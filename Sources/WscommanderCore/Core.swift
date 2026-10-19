@@ -168,22 +168,67 @@ public struct PaneNavigation: Sendable {
         revision &+= 1
     }
 }
+public struct PaneTabs: Sendable {
+    public private(set) var navigations: [PaneNavigation]
+    public private(set) var activeIndex: Int
+    private let home: URL
 
-public enum NavigationError: Error, Equatable, LocalizedError {
-    case notAFileURL
-    case stalePlan
+    public init(paths: [String], activeIndex: Int, home: URL) {
+        let validPaths = paths.isEmpty ? [home.path] : paths
+        navigations = validPaths.map { PaneNavigation(location: URL(fileURLWithPath: $0, isDirectory: true), home: home) }
+        self.activeIndex = min(max(activeIndex, 0), navigations.count - 1)
+        self.home = home
+    }
 
-    public var errorDescription: String? {
-        switch self {
-        case .notAFileURL: return "Only local file locations can be opened."
-        case .stalePlan: return "This navigation request was superseded by a newer location."
+    public var activeNavigation: PaneNavigation {
+        get { navigations[activeIndex] }
+        set { navigations[activeIndex] = newValue }
+    }
+
+    @discardableResult
+    public mutating func createTab(at location: URL) -> Int {
+        navigations.append(PaneNavigation(location: location, home: home))
+        activeIndex = navigations.count - 1
+        return activeIndex
+    }
+
+    @discardableResult
+    public mutating func switchToTab(at index: Int) -> Bool {
+        guard navigations.indices.contains(index) else { return false }
+        guard activeIndex != index else { return true }
+        activeIndex = index
+        return true
+    }
+
+    @discardableResult
+    public mutating func closeActiveTab() -> Bool {
+        guard navigations.count > 1 else { return false }
+        navigations.remove(at: activeIndex)
+        activeIndex = min(activeIndex, navigations.count - 1)
+        return true
+    }
+    public mutating func restoreRecentLocations(_ urls: [URL]) {
+        for index in navigations.indices {
+            var navigation = navigations[index]
+            navigation.restoreRecentLocations(urls)
+            navigations[index] = navigation
         }
     }
 }
 
 public struct WorkspaceState: Codable, Equatable, Sendable {
-    public var leftPath: String
-    public var rightPath: String
+    public var leftTabPaths: [String]
+    public var rightTabPaths: [String]
+    public var leftActiveTabIndex: Int
+    public var rightActiveTabIndex: Int
+    public var leftPath: String {
+        get { leftTabPaths[leftActiveTabIndex] }
+        set { leftTabPaths[leftActiveTabIndex] = newValue }
+    }
+    public var rightPath: String {
+        get { rightTabPaths[rightActiveTabIndex] }
+        set { rightTabPaths[rightActiveTabIndex] = newValue }
+    }
     public var sort: DirectorySort
     public var windowWidth: Double
     public var windowHeight: Double
@@ -192,9 +237,11 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
     public var showHiddenFiles: Bool
     public var recentPaths: [String]
 
-    public init(leftPath: String, rightPath: String, sort: DirectorySort = .nameAscending, windowX: Double = 0, windowY: Double = 0, windowWidth: Double = 1100, windowHeight: Double = 680, showHiddenFiles: Bool = false, recentPaths: [String] = []) {
-        self.leftPath = leftPath
-        self.rightPath = rightPath
+    public init(leftPath: String, rightPath: String, sort: DirectorySort = .nameAscending, windowX: Double = 0, windowY: Double = 0, windowWidth: Double = 1100, windowHeight: Double = 680, showHiddenFiles: Bool = false, recentPaths: [String] = [], leftTabPaths: [String]? = nil, rightTabPaths: [String]? = nil, leftActiveTabIndex: Int = 0, rightActiveTabIndex: Int = 0) {
+        self.leftTabPaths = Self.validPaths(leftTabPaths, fallback: leftPath)
+        self.rightTabPaths = Self.validPaths(rightTabPaths, fallback: rightPath)
+        self.leftActiveTabIndex = min(max(leftActiveTabIndex, 0), self.leftTabPaths.count - 1)
+        self.rightActiveTabIndex = min(max(rightActiveTabIndex, 0), self.rightTabPaths.count - 1)
         self.sort = sort
         self.windowX = windowX
         self.windowY = windowY
@@ -202,12 +249,19 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
         self.windowHeight = windowHeight
         self.showHiddenFiles = showHiddenFiles
         self.recentPaths = recentPaths
+        self.leftPath = leftPath
+        self.rightPath = rightPath
+    }
+
+    private static func validPaths(_ paths: [String]?, fallback: String) -> [String] {
+        guard let paths, !paths.isEmpty, paths.allSatisfy({ !$0.isEmpty }) else { return [fallback] }
+        return paths
     }
 }
 
 public struct WorkspaceStore: Sendable {
     private let fileURL: URL
-    private let currentVersion = 3
+    private let currentVersion = 4
     public init(fileURL: URL) { self.fileURL = fileURL }
 
     public func load() throws -> WorkspaceState {
@@ -219,16 +273,42 @@ public struct WorkspaceStore: Sendable {
         guard let dictionary = object as? [String: Any], let version = dictionary["version"] as? Int else { throw WorkspaceStoreError.invalidDocument }
         guard (1...currentVersion).contains(version) else { throw WorkspaceStoreError.unsupportedVersion(version) }
         guard let left = dictionary["leftPath"] as? String, let right = dictionary["rightPath"] as? String else { throw WorkspaceStoreError.invalidDocument }
+        let leftTabs: [String]
+        let rightTabs: [String]
+        let leftIndex: Int
+        let rightIndex: Int
+        if version == 4 {
+            guard let storedLeftTabs = dictionary["leftTabPaths"] as? [String],
+                  !storedLeftTabs.isEmpty, storedLeftTabs.allSatisfy({ !$0.isEmpty }),
+                  let storedRightTabs = dictionary["rightTabPaths"] as? [String],
+                  !storedRightTabs.isEmpty, storedRightTabs.allSatisfy({ !$0.isEmpty }),
+                  let storedLeftIndex = dictionary["leftActiveTabIndex"] as? Int,
+                  let storedRightIndex = dictionary["rightActiveTabIndex"] as? Int else { throw WorkspaceStoreError.invalidDocument }
+            leftTabs = storedLeftTabs
+            rightTabs = storedRightTabs
+            leftIndex = storedLeftIndex
+            rightIndex = storedRightIndex
+            guard leftTabs.indices.contains(leftIndex), rightTabs.indices.contains(rightIndex),
+                  leftTabs[leftIndex] == left, rightTabs[rightIndex] == right else { throw WorkspaceStoreError.invalidDocument }
+        } else {
+            leftTabs = [left]
+            rightTabs = [right]
+            leftIndex = 0
+            rightIndex = 0
+        }
         return WorkspaceState(
-            leftPath: left,
-            rightPath: right,
+            leftPath: left, rightPath: right,
             sort: DirectorySort(rawValue: dictionary["sort"] as? String ?? "") ?? .nameAscending,
             windowX: (dictionary["windowX"] as? NSNumber)?.doubleValue ?? 0,
             windowY: (dictionary["windowY"] as? NSNumber)?.doubleValue ?? 0,
             windowWidth: (dictionary["windowWidth"] as? NSNumber)?.doubleValue ?? 1100,
             windowHeight: (dictionary["windowHeight"] as? NSNumber)?.doubleValue ?? 680,
             showHiddenFiles: dictionary["showHiddenFiles"] as? Bool ?? false,
-            recentPaths: dictionary["recentPaths"] as? [String] ?? []
+            recentPaths: dictionary["recentPaths"] as? [String] ?? [],
+            leftTabPaths: leftTabs,
+            rightTabPaths: rightTabs,
+            leftActiveTabIndex: leftIndex,
+            rightActiveTabIndex: rightIndex
         )
     }
 
@@ -237,6 +317,10 @@ public struct WorkspaceStore: Sendable {
             "version": currentVersion,
             "leftPath": state.leftPath,
             "rightPath": state.rightPath,
+            "leftTabPaths": state.leftTabPaths,
+            "rightTabPaths": state.rightTabPaths,
+            "leftActiveTabIndex": state.leftActiveTabIndex,
+            "rightActiveTabIndex": state.rightActiveTabIndex,
             "sort": state.sort.rawValue,
             "windowX": state.windowX,
             "windowY": state.windowY,
@@ -254,4 +338,16 @@ public struct WorkspaceStore: Sendable {
 public enum WorkspaceStoreError: Error, Equatable {
     case invalidDocument
     case unsupportedVersion(Int)
+}
+
+public enum NavigationError: Error, Equatable, LocalizedError {
+    case notAFileURL
+    case stalePlan
+
+    public var errorDescription: String? {
+        switch self {
+        case .notAFileURL: return "Only local file locations can be opened."
+        case .stalePlan: return "This navigation request was superseded by a newer location."
+        }
+    }
 }

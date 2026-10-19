@@ -16,6 +16,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var searchWindowController: SearchWindowController?
     private var batchRenameWindowController: BatchRenameWindowController?
     private var fileInspectorWindowController: FileInspectorWindowController?
+    private var operationSummaries: [FileOperationReport] = []
+    private var isShowingOperationSummary = false
+    private var isTerminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -24,8 +27,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let saved = (try? store.load()) ?? WorkspaceState(leftPath: NSHomeDirectory(), rightPath: NSHomeDirectory())
         sort = saved.sort
         showHiddenFiles = saved.showHiddenFiles
-        leftPane = PaneViewController(paneID: "left", path: saved.leftPath, sort: sort, showHidden: showHiddenFiles, recents: saved.recentPaths)
-        rightPane = PaneViewController(paneID: "right", path: saved.rightPath, sort: sort, showHidden: showHiddenFiles, recents: saved.recentPaths)
+        leftPane = PaneViewController(paneID: "left", tabPaths: saved.leftTabPaths, activeTabIndex: saved.leftActiveTabIndex, sort: sort, showHidden: showHiddenFiles, recents: saved.recentPaths)
+        rightPane = PaneViewController(paneID: "right", tabPaths: saved.rightTabPaths, activeTabIndex: saved.rightActiveTabIndex, sort: sort, showHidden: showHiddenFiles, recents: saved.recentPaths)
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
 
@@ -57,6 +60,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard operationPresenter.hasPendingOperations else { return .terminateNow }
+        isTerminating = true
+        operationPresenter.cancelOperationsForTermination {
+            NSApplication.shared.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
 
     func windowWillClose(_ notification: Notification) {
         persistenceWorkItem?.cancel()
@@ -91,6 +102,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         setActivePane(activePaneIndex == 0 ? 1 : 0)
         activePane.focusTable()
     }
+    @objc private func createPaneTab(_ sender: Any?) { activePane.createTab() }
+    @objc private func closeActiveTab(_ sender: Any?) { activePane.closeTab() }
+    @objc private func goToNextTab(_ sender: Any?) { activePane.selectNextTab() }
+    @objc private func goToPreviousTab(_ sender: Any?) { activePane.selectPreviousTab() }
+    @objc private func toggleOperations(_ sender: Any?) { operationPresenter.toggleOperations(in: window) }
 
     @objc private func goUp(_ sender: Any?) { activePane.goUp() }
     @objc private func goHome(_ sender: Any?) { activePane.goHome() }
@@ -265,11 +281,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self else { return }
             leftPane.refresh()
             rightPane.refresh()
-            showOperationSummary(report)
+            if !isTerminating { showOperationSummary(report) }
         }
     }
 
     private func showOperationSummary(_ report: FileOperationReport) {
+        operationSummaries.append(report)
+        presentNextOperationSummary()
+    }
+
+    private func presentNextOperationSummary() {
+        guard !isTerminating, window.attachedSheet == nil,
+              !operationSummaries.isEmpty else { return }
+        let report = operationSummaries.removeFirst()
         let lines = report.items.map { result -> String in
             let name = result.source?.lastPathComponent ?? result.destination?.lastPathComponent ?? "Folder"
             switch result.outcome {
@@ -289,13 +313,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.alertStyle = hasFailures ? .warning : .informational
         alert.messageText = report.wasCancelled ? "Operation cancelled" : (hasFailures ? "Operation finished with issues" : "Operation complete")
         alert.informativeText = lines.isEmpty ? "No items were selected." : lines.joined(separator: "\n")
-        alert.addButton(withTitle: "OK")
-        alert.beginSheetModal(for: window)
+        let dismissButton = alert.addButton(withTitle: "OK")
+        dismissButton.setAccessibilityIdentifier("operation-summary-acknowledge")
+        isShowingOperationSummary = true
+        alert.beginSheetModal(for: window) { [weak self] _ in
+            guard let self else { return }
+            isShowingOperationSummary = false
+            DispatchQueue.main.async { [weak self] in self?.presentNextOperationSummary() }
+        }
     }
 
     private func persistWorkspace() {
         guard let window, let leftPane, let rightPane, let store else { return }
-        let recent = Array((leftPane.navigation.recentLocations + rightPane.navigation.recentLocations).reduce(into: [URL]()) { result, url in
+        let recent = Array((leftPane.recentPaths + rightPane.recentPaths).reduce(into: [URL]()) { result, url in
             if !result.contains(url) { result.append(url) }
         }.suffix(20)).map(\.path)
         let state = WorkspaceState(
@@ -307,7 +337,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             windowWidth: window.frame.width,
             windowHeight: window.frame.height,
             showHiddenFiles: showHiddenFiles,
-            recentPaths: recent
+            recentPaths: recent,
+            leftTabPaths: leftPane.tabs.navigations.map { $0.location.path },
+            rightTabPaths: rightPane.tabs.navigations.map { $0.location.path },
+            leftActiveTabIndex: leftPane.tabs.activeIndex,
+            rightActiveTabIndex: rightPane.tabs.activeIndex
         )
         try? store.save(state)
     }
@@ -361,6 +395,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         terminal.target = self
         let share = file.addItem(withTitle: "Share…", action: #selector(shareSelection(_:)), keyEquivalent: "")
         share.target = self
+        file.addItem(.separator())
+        let newTab = file.addItem(withTitle: "New Tab", action: #selector(createPaneTab(_:)), keyEquivalent: "t")
+        newTab.keyEquivalentModifierMask = .command
+        newTab.target = self
+        let closeTab = file.addItem(withTitle: "Close Tab", action: #selector(closeActiveTab(_:)), keyEquivalent: "w")
+        closeTab.keyEquivalentModifierMask = [.command, .option]
+        closeTab.target = self
         file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         fileMenuItem.submenu = file
 
@@ -393,6 +434,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let refresh = navigate.addItem(withTitle: "Refresh", action: #selector(refresh(_:)), keyEquivalent: "r")
         refresh.keyEquivalentModifierMask = .command
         refresh.target = self
+        navigate.addItem(.separator())
+        let nextTab = navigate.addItem(withTitle: "Next Tab", action: #selector(goToNextTab(_:)), keyEquivalent: "\u{F703}")
+        nextTab.keyEquivalentModifierMask = [.command, .option]
+        nextTab.target = self
+        let previousTab = navigate.addItem(withTitle: "Previous Tab", action: #selector(goToPreviousTab(_:)), keyEquivalent: "\u{F702}")
+        previousTab.keyEquivalentModifierMask = [.command, .option]
+        previousTab.target = self
         navigateMenuItem.submenu = navigate
 
         let viewMenuItem = NSMenuItem()
@@ -410,6 +458,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let descending = view.addItem(withTitle: "Sort by Name (Z–A)", action: #selector(sortDescending(_:)), keyEquivalent: "")
         descending.target = self
         viewMenuItem.submenu = view
+        let windowMenuItem = NSMenuItem()
+        main.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "Window")
+        let operationsItem = windowMenu.addItem(withTitle: "Show/Hide Operations", action: #selector(toggleOperations(_:)), keyEquivalent: "")
+        operationsItem.target = self
+        windowMenuItem.submenu = windowMenu
         NSApplication.shared.mainMenu = main
     }
 }

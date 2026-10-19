@@ -62,109 +62,460 @@ private final class ProgressUpdateCoalescer: @unchecked Sendable {
         return latest
     }
 }
+private final class ProgressCoalescerRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var coalescers: [UUID: ProgressUpdateCoalescer] = [:]
+
+    func register(_ id: UUID) {
+        lock.lock()
+        coalescers[id] = ProgressUpdateCoalescer()
+        lock.unlock()
+    }
+
+    func submit(_ update: FileOperationProgress, for id: UUID, deliver: @escaping @Sendable (FileOperationProgress) -> Void) {
+        lock.lock()
+        let coalescer = coalescers[id]
+        lock.unlock()
+        coalescer?.submit(update, deliver: deliver)
+    }
+
+    func flush(_ id: UUID) -> FileOperationProgress? {
+        lock.lock()
+        let coalescer = coalescers[id]
+        lock.unlock()
+        return coalescer?.flush()
+    }
+
+    func remove(_ id: UUID) {
+        lock.lock()
+        coalescers.removeValue(forKey: id)
+        lock.unlock()
+    }
+}
+
+private final class OperationTokenRelay: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending: [UUID] = []
+
+    func register(_ id: UUID) {
+        lock.lock()
+        pending.append(id)
+        lock.unlock()
+    }
+
+    func startNext() -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !pending.isEmpty else { return nil }
+        return pending.removeFirst()
+    }
+
+    func clear() {
+        lock.lock()
+        pending.removeAll(keepingCapacity: false)
+        lock.unlock()
+    }
+}
+
+private struct TrackedFileOperations: FileOperations {
+    let base: any FileOperations
+    let relay: OperationTokenRelay
+    let progressRegistry: ProgressCoalescerRegistry
+    let onStart: @Sendable (UUID) -> Void
+    let onProgress: @Sendable (UUID, FileOperationProgress) -> Void
+    let onFinish: @Sendable (UUID, FileOperationReport) -> Void
+    private static let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "File Operations")
+
+    func perform(
+        _ operation: FileOperation,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void
+    ) async -> FileOperationReport {
+        let interval = Self.signposter.beginInterval("File Operation")
+        defer { Self.signposter.endInterval("File Operation", interval) }
+        guard let id = relay.startNext() else {
+            return await base.perform(operation, resolveConflict: resolveConflict, progress: progress)
+        }
+        onStart(id)
+        let report = await base.perform(operation, resolveConflict: resolveConflict) { update in
+            progress(update)
+            progressRegistry.submit(update, for: id) { [onProgress] update in onProgress(id, update) }
+        }
+        onFinish(id, report)
+        return report
+    }
+}
 
 @MainActor
-final class FileOperationPresenter: NSObject, NSWindowDelegate {
-    private let operations: any FileOperations = LocalFileOperations()
-    private let progressUpdates = ProgressUpdateCoalescer()
-    private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "File Operations")
-    private weak var ownerWindow: NSWindow?
-    private var panel: NSPanel?
-    private var statusLabel: NSTextField?
-    private var progressIndicator: NSProgressIndicator?
-    private var cancelButton: NSButton?
-    private var task: Task<Void, Never>?
-    private var finishing = false
+final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private struct OperationRow {
+        let id: UUID
+        let title: String
+        let totalItems: Int
+        var state: FileOperationQueueState = .queued
+        var progress: FileOperationProgress
+        var queueID: UUID?
+        var countsTowardAggregate = true
+        var hasUnfinishedWork = true
+        var cancelRequested = false
+    }
+
+    private let tokenRelay = OperationTokenRelay()
+    private let progressRegistry = ProgressCoalescerRegistry()
+    private var ownerWindow: NSWindow?
+    private var operationsPanel: NSPanel?
+    private var operationsTable: NSTableView?
+    private var aggregateLabel: NSTextField?
+    private var aggregateIndicator: NSProgressIndicator?
+    private var pauseButton: NSButton?
+    private var resumeButton: NSButton?
+    private var cancelActiveButton: NSButton?
+    private var rows: [OperationRow] = []
+    private var completions: [UUID: (FileOperationReport) -> Void] = [:]
+    private var activeOperationID: UUID?
+    private var isQueuePaused = false
+    private var isTerminating = false
+    private var enqueueTail: Task<Void, Never>?
+    private var enqueueTailID: UUID?
+    private var terminationCompletion: (() -> Void)?
+    private var aggregateProgress = FileOperationProgress(completedItems: 0, totalItems: 0, currentPath: nil, bytesCopied: 0)
+
+    private lazy var trackedOperations = TrackedFileOperations(
+        base: LocalFileOperations(),
+        relay: tokenRelay,
+        progressRegistry: progressRegistry,
+        onStart: { [weak self] id in
+            Task { @MainActor [weak self] in self?.operationStarted(id) }
+        },
+        onProgress: { [weak self] id, update in
+            Task { @MainActor [weak self] in self?.updateProgress(update, for: id) }
+        },
+        onFinish: { [weak self] id, report in
+            Task { @MainActor [weak self] in self?.operationFinished(id, report: report) }
+        }
+    )
+    private lazy var queue = FileOperationQueue(operations: trackedOperations, resolveConflict: { [weak self] conflict in
+        guard let self else { return .cancelRemaining }
+        return await self.resolve(conflict)
+    })
+
+    var hasPendingOperations: Bool { rows.contains(where: \.hasUnfinishedWork) }
 
     func run(_ operation: FileOperation, in window: NSWindow, completion: @escaping (FileOperationReport) -> Void) {
-        guard task == nil else {
-            statusLabel?.stringValue = "An operation is already in progress."
+        guard !isTerminating else {
+            completion(FileOperationReport(items: [], wasCancelled: true))
             return
         }
         ownerWindow = window
-        finishing = false
-        showProgressPanel()
-        let progressUpdates = self.progressUpdates
-        task = Task { [weak self] in
+        let id = UUID()
+        let totalItems = Self.itemCount(for: operation)
+        rows.append(OperationRow(
+            id: id,
+            title: Self.title(for: operation),
+            totalItems: totalItems,
+            progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
+            queueID: id
+        ))
+        completions[id] = completion
+        progressRegistry.register(id)
+        tokenRelay.register(id)
+        pruneDisplayedHistory()
+        updateQueueUI()
+
+        let previousEnqueue = enqueueTail
+        let enqueueTask = Task { [weak self] in
+            await previousEnqueue?.value
             guard let self else { return }
-            let interval = signposter.beginInterval("File Operation")
-            defer { signposter.endInterval("File Operation", interval) }
-            let report = await operations.perform(
-                operation,
-                resolveConflict: { [weak self] conflict in
-                    guard let self else { return .cancelRemaining }
-                    return await self.resolve(conflict)
-                },
-                progress: { [weak self] update in
-                    progressUpdates.submit(update) { [weak self] update in
-                        Task { @MainActor [weak self] in self?.updateProgress(update) }
+            guard !isTerminating else {
+                if let index = rows.firstIndex(where: { $0.id == id }) {
+                    rows[index].state = .cancelled
+                    rows[index].hasUnfinishedWork = false
+                    rows[index].countsTowardAggregate = false
+                }
+                progressRegistry.remove(id)
+                let completion = completions.removeValue(forKey: id)
+                completion?(FileOperationReport(items: [], wasCancelled: true))
+                updateQueueUI()
+                return
+            }
+            if isQueuePaused { await queue.pause() }
+            _ = await queue.enqueue(operation, id: id)
+            await refreshQueueSnapshot()
+            if enqueueTailID == id {
+                enqueueTail = nil
+                enqueueTailID = nil
+            }
+        }
+        enqueueTail = enqueueTask
+        enqueueTailID = id
+    }
+
+    func toggleOperations(in window: NSWindow) {
+        ownerWindow = window
+        ensureOperationsPanel()
+        if operationsPanel?.isVisible == true { operationsPanel?.orderOut(nil) }
+        else { showOperationsPanel() }
+    }
+
+    func cancelOperationsForTermination(completion: @escaping () -> Void) {
+        isTerminating = true
+        terminationCompletion = completion
+        isQueuePaused = true
+        updateQueueUI()
+        let pendingEnqueues = enqueueTail
+        Task { [weak self] in
+            guard let self else { return }
+            await pendingEnqueues?.value
+            await queue.pause()
+            let snapshot = await queue.snapshot()
+            for operation in snapshot.operations where Self.isPending(operation.state) {
+                if let index = rows.firstIndex(where: { $0.queueID == operation.id }) {
+                    rows[index].cancelRequested = true
+                    rows[index].state = .cancelled
+                    if operation.state == .queued {
+                        rows[index].hasUnfinishedWork = false
+                        rows[index].countsTowardAggregate = false
                     }
                 }
-            )
-            complete(report, completion: completion)
+                _ = await queue.cancel(operation.id)
+            }
+            for operation in snapshot.operations {
+                await queue.waitUntilFinished(operation.id)
+            }
+            await queue.discardCompletedEntries()
+            tokenRelay.clear()
+            await refreshQueueSnapshot()
+            await finishTerminationIfReady()
         }
     }
 
-    @objc private func cancelOperation(_ sender: Any?) {
-        guard task != nil else { return }
-        cancelButton?.isEnabled = false
-        cancelButton?.title = "Cancelling…"
-        statusLabel?.stringValue = "Cancelling after the current filesystem step…"
-        task?.cancel()
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard sender === operationsPanel else { return true }
+        sender.orderOut(nil)
+        return false
     }
 
-    func windowWillClose(_ notification: Notification) {
-        guard !finishing, task != nil else { return }
-        cancelOperation(nil)
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard rows.indices.contains(row) else { return nil }
+        let item = rows[row]
+        let identifier = tableColumn?.identifier ?? NSUserInterfaceItemIdentifier("operation-name")
+        let text = NSTextField(labelWithString: "")
+        text.lineBreakMode = .byTruncatingMiddle
+        text.font = .systemFont(ofSize: 12)
+        text.setAccessibilityIdentifier("operation-queue-cell-\(identifier.rawValue)-\(row)")
+        switch identifier.rawValue {
+        case "operation-state":
+            text.stringValue = item.cancelRequested && item.hasUnfinishedWork ? "Cancelling…" : Self.stateTitle(item.state)
+        case "operation-progress":
+            text.stringValue = "\(item.progress.completedItems)/\(item.progress.totalItems) · \(ByteCountFormatter.string(fromByteCount: item.progress.bytesCopied, countStyle: .file))"
+        default: text.stringValue = item.title
+        }
+        return text
     }
 
-    private func showProgressPanel() {
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 132), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        panel.title = "File Operation"
+    @objc private func pauseQueue(_ sender: Any?) {
+        guard !isQueuePaused else { return }
+        isQueuePaused = true
+        if let activeOperationID, let index = rows.firstIndex(where: { $0.id == activeOperationID }) {
+            rows[index].state = .paused
+        }
+        updateQueueUI()
+        Task { [weak self] in
+            guard let self else { return }
+            await queue.pause()
+            await refreshQueueSnapshot()
+        }
+    }
+
+    @objc private func resumeQueue(_ sender: Any?) {
+        guard isQueuePaused else { return }
+        isQueuePaused = false
+        if let activeOperationID, let index = rows.firstIndex(where: { $0.id == activeOperationID }), rows[index].state == .paused {
+            rows[index].state = .running
+        }
+        updateQueueUI()
+        Task { [weak self] in
+            guard let self else { return }
+            await queue.resume()
+            await refreshQueueSnapshot()
+        }
+    }
+
+    @objc private func cancelActive(_ sender: Any?) {
+        guard let activeOperationID,
+              let row = rows.first(where: { $0.id == activeOperationID }),
+              let queueID = row.queueID else { return }
+        if let index = rows.firstIndex(where: { $0.id == activeOperationID }) {
+            rows[index].cancelRequested = true
+            rows[index].state = .cancelled
+        }
+        cancelActiveButton?.isEnabled = false
+        updateQueueUI()
+        Task { [weak self] in
+            guard let self else { return }
+            _ = await queue.cancel(queueID)
+            await refreshQueueSnapshot()
+        }
+    }
+
+    private func operationStarted(_ id: UUID) {
+        activeOperationID = id
+        if let index = rows.firstIndex(where: { $0.id == id }) { rows[index].state = isQueuePaused ? .paused : .running }
+        updateQueueUI()
+        Task { [weak self] in await self?.refreshQueueSnapshot() }
+    }
+
+
+    private func updateProgress(_ update: FileOperationProgress, for id: UUID) {
+        guard let index = rows.firstIndex(where: { $0.id == id }) else { return }
+        rows[index].progress = update
+        Task { [weak self] in await self?.refreshQueueSnapshot() }
+        updateQueueUI()
+    }
+
+    private func operationFinished(_ id: UUID, report: FileOperationReport) {
+        if let final = progressRegistry.flush(id) { updateProgress(final, for: id) }
+        progressRegistry.remove(id)
+        guard let index = rows.firstIndex(where: { $0.id == id }) else { return }
+        rows[index].countsTowardAggregate = false
+        rows[index].hasUnfinishedWork = false
+        rows[index].state = Self.state(for: report)
+        if activeOperationID == id { activeOperationID = nil }
+        let completion = completions.removeValue(forKey: id)
+        updateQueueUI()
+        completion?(report)
+        pruneDisplayedHistory()
+        updateQueueUI()
+        Task { [weak self] in
+            guard let self else { return }
+            await queue.waitUntilFinished(id)
+            await queue.discardCompletedEntries()
+            await refreshQueueSnapshot()
+            await finishTerminationIfReady()
+        }
+    }
+
+    private func refreshQueueSnapshot() async {
+        let snapshot = await queue.snapshot()
+        if snapshot.progress.totalItems > 0 { aggregateProgress = snapshot.progress }
+        for operation in snapshot.operations {
+            guard let row = rows.first(where: { $0.queueID == operation.id }),
+                  let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
+            rows[index].state = rows[index].cancelRequested ? .cancelled : operation.state
+            if let progress = operation.progress { rows[index].progress = progress }
+        }
+        if let active = snapshot.operations.first(where: { $0.state == .running || $0.state == .paused }),
+           let row = rows.first(where: { $0.queueID == active.id }) {
+            activeOperationID = row.id
+        }
+        updateQueueUI()
+    }
+
+    private func finishTerminationIfReady() async {
+        guard let terminationCompletion else { return }
+        let snapshot = await queue.snapshot()
+        guard snapshot.operations.allSatisfy({ !Self.isPending($0.state) }) else { return }
+        self.terminationCompletion = nil
+        terminationCompletion()
+    }
+
+    private func pruneDisplayedHistory() {
+        while rows.filter({ !$0.hasUnfinishedWork }).count > 20 {
+            guard let index = rows.firstIndex(where: { !$0.hasUnfinishedWork }) else { break }
+            let removed = rows.remove(at: index)
+            progressRegistry.remove(removed.id)
+            completions.removeValue(forKey: removed.id)
+        }
+    }
+
+    private func ensureOperationsPanel() {
+        guard operationsPanel == nil else { return }
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 350), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        panel.title = "Operations"
         panel.isReleasedWhenClosed = false
         panel.delegate = self
-        let label = NSTextField(labelWithString: "Preparing…")
-        label.lineBreakMode = .byTruncatingMiddle
-        let progress = NSProgressIndicator()
-        progress.isIndeterminate = false
-        progress.minValue = 0
-        progress.maxValue = 1
-        progress.doubleValue = 0
-        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancelOperation(_:)))
+
+        let pause = NSButton(title: "Pause", target: self, action: #selector(pauseQueue(_:)))
+        pause.bezelStyle = .rounded
+        pause.setAccessibilityIdentifier("operation-queue-pause")
+        let resume = NSButton(title: "Resume", target: self, action: #selector(resumeQueue(_:)))
+        resume.bezelStyle = .rounded
+        resume.setAccessibilityIdentifier("operation-queue-resume")
+        let cancel = NSButton(title: "Cancel Active", target: self, action: #selector(cancelActive(_:)))
         cancel.bezelStyle = .rounded
-        let stack = NSStackView(views: [label, progress, cancel])
+        cancel.setAccessibilityIdentifier("operation-queue-cancel-active")
+        let controls = NSStackView(views: [pause, resume, cancel])
+        controls.orientation = .horizontal
+        controls.spacing = 8
+        controls.alignment = .centerY
+
+        let aggregate = NSTextField(labelWithString: "Aggregate progress: 0 of 0 items · 0 bytes")
+        aggregate.setAccessibilityIdentifier("operation-queue-aggregate")
+        let indicator = NSProgressIndicator()
+        indicator.isIndeterminate = false
+        indicator.minValue = 0
+        indicator.maxValue = 1
+        indicator.doubleValue = 0
+        indicator.setAccessibilityIdentifier("operation-queue-progress")
+
+        let table = NSTableView()
+        table.setAccessibilityIdentifier("operation-queue-table")
+        table.usesAlternatingRowBackgroundColors = true
+        table.rowHeight = 22
+        table.dataSource = self
+        table.delegate = self
+        for (identifier, title, width) in [("operation-name", "Operation", 340.0), ("operation-state", "State", 120.0), ("operation-progress", "Progress", 190.0)] {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
+            column.title = title
+            column.width = width
+            table.addTableColumn(column)
+        }
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+
+        let stack = NSStackView(views: [controls, aggregate, indicator, scroll])
         stack.orientation = .vertical
-        stack.spacing = 12
+        stack.spacing = 10
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
+        stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
         panel.contentView?.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: panel.contentView!.trailingAnchor),
             stack.topAnchor.constraint(equalTo: panel.contentView!.topAnchor),
             stack.bottomAnchor.constraint(equalTo: panel.contentView!.bottomAnchor),
-            cancel.widthAnchor.constraint(equalToConstant: 96)
+            controls.heightAnchor.constraint(equalToConstant: 28),
+            indicator.heightAnchor.constraint(equalToConstant: 12)
         ])
-        self.panel = panel
-        statusLabel = label
-        progressIndicator = progress
-        cancelButton = cancel
-        panel.center()
-        panel.makeKeyAndOrderFront(nil)
+        operationsPanel = panel
+        operationsTable = table
+        aggregateLabel = aggregate
+        aggregateIndicator = indicator
+        pauseButton = pause
+        resumeButton = resume
+        cancelActiveButton = cancel
+        updateQueueUI()
     }
 
-    private func updateProgress(_ update: FileOperationProgress) {
-        guard task != nil else { return }
-        let itemName = update.currentPath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Preparing…"
-        statusLabel?.stringValue = "\(itemName) · \(update.completedItems) of \(update.totalItems) items · \(ByteCountFormatter.string(fromByteCount: update.bytesCopied, countStyle: .file))"
-        if update.bytesCopied > 0 {
-            progressIndicator?.isIndeterminate = true
-            progressIndicator?.startAnimation(nil)
-        } else {
-            progressIndicator?.stopAnimation(nil)
-            progressIndicator?.isIndeterminate = false
-            progressIndicator?.doubleValue = update.totalItems > 0 ? Double(update.completedItems) / Double(update.totalItems) : 0
-        }
+    private func showOperationsPanel() {
+        operationsPanel?.orderFront(nil)
+    }
+
+    private func updateQueueUI() {
+        operationsTable?.reloadData()
+        let progress = aggregateProgress
+        let byteText = ByteCountFormatter.string(fromByteCount: progress.bytesCopied, countStyle: .file)
+        aggregateLabel?.stringValue = "Aggregate progress: \(progress.completedItems) of \(progress.totalItems) items · \(byteText)"
+        aggregateIndicator?.doubleValue = progress.totalItems > 0 ? Double(progress.completedItems) / Double(progress.totalItems) : 0
+        pauseButton?.isEnabled = !isQueuePaused
+        resumeButton?.isEnabled = isQueuePaused
+        let canCancel = activeOperationID.flatMap { id in rows.first(where: { $0.id == id }) }
+            .map { !$0.cancelRequested && $0.queueID != nil } ?? false
+        cancelActiveButton?.isEnabled = canCancel
     }
 
     private func resolve(_ conflict: FileConflict) async -> ConflictResolution {
@@ -190,16 +541,44 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate {
         }
     }
 
-    private func complete(_ report: FileOperationReport, completion: (FileOperationReport) -> Void) {
-        if let pending = progressUpdates.flush() { updateProgress(pending) }
-        finishing = true
-        panel?.delegate = nil
-        panel?.close()
-        panel = nil
-        statusLabel = nil
-        progressIndicator = nil
-        cancelButton = nil
-        task = nil
-        completion(report)
+    private static func isPending(_ state: FileOperationQueueState) -> Bool {
+        switch state {
+        case .queued, .running, .paused: return true
+        case .completed, .failed, .cancelled: return false
+        }
+    }
+
+    private static func itemCount(for operation: FileOperation) -> Int {
+        switch operation {
+        case .copy(let sources, _), .move(let sources, _), .trash(let sources): return sources.count
+        case .rename, .createDirectory: return 1
+        }
+    }
+
+    private static func title(for operation: FileOperation) -> String {
+        switch operation {
+        case .copy(let sources, let destination): return "Copy \(sources.first?.lastPathComponent ?? "items") → \(destination.lastPathComponent)"
+        case .move(let sources, let destination): return "Move \(sources.first?.lastPathComponent ?? "items") → \(destination.lastPathComponent)"
+        case .rename(let source, let destination): return "Rename \(source.lastPathComponent) → \(destination.lastPathComponent)"
+        case .createDirectory(let location): return "Create Folder \(location.lastPathComponent)"
+        case .trash(let sources): return "Move \(sources.first?.lastPathComponent ?? "items") to Trash"
+        }
+    }
+
+    private static func state(for report: FileOperationReport) -> FileOperationQueueState {
+        if report.wasCancelled || report.items.contains(where: { if case .cancelled = $0.outcome { return true }; return false }) { return .cancelled }
+        if report.items.contains(where: { if case .failed = $0.outcome { return true }; if case .partialOutput = $0.outcome { return true }; return false }) { return .failed("Operation failed") }
+        return .completed
+    }
+
+    private static func stateTitle(_ state: FileOperationQueueState) -> String {
+        switch state {
+        case .queued: return "Queued"
+        case .running: return "Running"
+        case .paused: return "Paused"
+        case .completed: return "Completed"
+        case .failed(let message): return message
+        case .cancelled: return "Cancelled"
+        }
     }
 }

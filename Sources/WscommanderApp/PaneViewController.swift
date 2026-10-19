@@ -5,7 +5,7 @@ import os
 
 @MainActor
 final class PaneViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
-    private let listing: any DirectoryListing = LocalDirectoryListing()
+    private let listing: any DirectoryListing
     private var sourceEntries: [FileEntry] = []
     private var visibleEntries: [FileEntry] = []
     private var listingTask: Task<Void, Never>?
@@ -25,11 +25,16 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     private let status = NSTextField(labelWithString: "")
     private let scrollView = NSScrollView()
     private let locationMenu = NSPopUpButton()
+    private let tabStrip = NSStackView()
     private var isActive = false
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
     private var previewURLs: [URL] = []
 
-    var navigation: PaneNavigation
+    var tabs: PaneTabs
+    var navigation: PaneNavigation {
+        get { tabs.activeNavigation }
+        set { tabs.activeNavigation = newValue }
+    }
     var sort: DirectorySort
     var showHiddenFiles: Bool
     var onActivate: (() -> Void)?
@@ -46,16 +51,14 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         table.selectedRowIndexes.compactMap { row in visibleEntries.indices.contains(row) ? visibleEntries[row] : nil }
     }
 
-    init(paneID: String, path: String, sort: DirectorySort, showHidden: Bool, recents: [String]) {
+    init(paneID: String, tabPaths: [String], activeTabIndex: Int, sort: DirectorySort, showHidden: Bool, recents: [String], listing: any DirectoryListing = LocalDirectoryListing()) {
         self.paneID = paneID
-        self.navigation = PaneNavigation(
-            location: URL(fileURLWithPath: path, isDirectory: true),
-            home: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-        )
+        self.tabs = PaneTabs(paths: tabPaths, activeIndex: activeTabIndex, home: URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
         self.sort = sort
         self.showHiddenFiles = showHidden
+        self.listing = listing
         super.init(nibName: nil, bundle: nil)
-        navigation.restoreRecentLocations(recents.map { URL(fileURLWithPath: $0, isDirectory: true) })
+        tabs.restoreRecentLocations(recents.map { URL(fileURLWithPath: $0, isDirectory: true) })
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -85,10 +88,23 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged(_:))
+        tabStrip.orientation = .horizontal
+        tabStrip.spacing = 4
+        tabStrip.alignment = .centerY
+        tabStrip.setAccessibilityIdentifier("pane-\(paneID)-tabs")
         header.addArrangedSubview(locationMenu)
         header.addArrangedSubview(pathField)
         header.addArrangedSubview(filterField)
-
+        let addTab = NSButton(title: "+", target: self, action: #selector(createTab(_:)))
+        addTab.bezelStyle = .texturedRounded
+        addTab.setAccessibilityLabel("New tab")
+        addTab.setAccessibilityIdentifier("pane-\(paneID)-new-tab")
+        tabStrip.addArrangedSubview(addTab)
+        let closeTab = NSButton(title: "×", target: self, action: #selector(closeTab(_:)))
+        closeTab.bezelStyle = .texturedRounded
+        closeTab.setAccessibilityLabel("Close active tab")
+        closeTab.setAccessibilityIdentifier("pane-\(paneID)-close-tab")
+        tabStrip.addArrangedSubview(closeTab)
         let name = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
         name.title = "Name"
         name.width = 260
@@ -100,6 +116,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         table.setAccessibilityIdentifier("\(paneID)-pane-table")
         table.dataSource = self
         table.delegate = self
+        status.setAccessibilityIdentifier("pane-\(paneID)-status")
         table.allowsMultipleSelection = true
         table.onActivate = { [weak self] in self?.onActivate?() }
         table.onSwitchPane = { [weak self] in self?.onSwitchPane?() }
@@ -121,7 +138,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         status.font = .systemFont(ofSize: 11)
         status.textColor = .secondaryLabelColor
 
-        let stack = NSStackView(views: [header, scrollView, status])
+        let stack = NSStackView(views: [tabStrip, header, scrollView, status])
         stack.orientation = .vertical
         stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -132,12 +149,14 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             stack.topAnchor.constraint(equalTo: root.topAnchor),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            tabStrip.heightAnchor.constraint(equalToConstant: 26),
             header.heightAnchor.constraint(equalToConstant: 28),
             status.heightAnchor.constraint(equalToConstant: 18),
             locationMenu.widthAnchor.constraint(equalToConstant: 90),
             filterField.widthAnchor.constraint(equalToConstant: 150)
         ])
         view = root
+        updateTabStrip()
         updatePathDisplay()
     }
 
@@ -287,6 +306,63 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     func goBack() { navigate(.back) }
     func goForward() { navigate(.forward) }
     func refresh() { loadDirectory() }
+    var recentPaths: [URL] {
+        tabs.navigations.flatMap(\.recentLocations)
+    }
+
+    func createTab() {
+        onActivate?()
+        _ = tabs.createTab(at: navigation.location)
+        displayActiveTab()
+    }
+
+    func closeTab() {
+        onActivate?()
+        guard tabs.closeActiveTab() else { return }
+        displayActiveTab()
+    }
+
+    func selectNextTab() {
+        onActivate?()
+        guard tabs.navigations.count > 1 else { return }
+        _ = tabs.switchToTab(at: (tabs.activeIndex + 1) % tabs.navigations.count)
+        displayActiveTab()
+    }
+
+    func selectPreviousTab() {
+        onActivate?()
+        guard tabs.navigations.count > 1 else { return }
+        _ = tabs.switchToTab(at: (tabs.activeIndex + tabs.navigations.count - 1) % tabs.navigations.count)
+        displayActiveTab()
+    }
+
+    @objc private func createTab(_ sender: Any?) { createTab() }
+    @objc private func closeTab(_ sender: Any?) { closeTab() }
+    @objc private func selectTab(_ sender: NSButton) {
+        onActivate?()
+        guard tabs.navigations.indices.contains(sender.tag) else { return }
+        guard sender.tag != tabs.activeIndex else {
+            sender.state = .on
+            return
+        }
+        guard tabs.switchToTab(at: sender.tag) else { return }
+        displayActiveTab()
+    }
+
+    private func displayActiveTab() {
+        listingTask?.cancel()
+        stopWatching()
+        generation = UUID()
+        sourceEntries = []
+        visibleEntries = []
+        table.deselectAll(nil)
+        table.reloadData()
+        updatePathDisplay()
+        updateTabStrip()
+        onNavigationChanged?()
+        loadDirectory()
+        focusTable()
+    }
 
     func updateVisibleRows() {
         visibleEntries = DirectoryView(entries: sourceEntries, sort: sort, filter: filterField.stringValue, showHiddenFiles: showHiddenFiles).entries
@@ -315,6 +391,28 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
             item.representedObject = url.path
             locationMenu.menu?.addItem(item)
         }
+    }
+
+    private func updateTabStrip() {
+        guard isViewLoaded else { return }
+        let controls = tabStrip.arrangedSubviews
+        let fixedControls = Array(controls.suffix(2))
+        controls.dropLast(2).forEach { tabStrip.removeArrangedSubview($0); $0.removeFromSuperview() }
+        for (index, navigation) in tabs.navigations.enumerated() {
+            let path = navigation.location.path
+            let title = navigation.location.lastPathComponent.isEmpty ? path : navigation.location.lastPathComponent
+            let button = NSButton(title: title, target: self, action: #selector(selectTab(_:)))
+            button.tag = index
+            button.bezelStyle = .texturedRounded
+            button.setButtonType(.pushOnPushOff)
+            button.state = index == tabs.activeIndex ? .on : .off
+            button.setAccessibilityIdentifier("pane-\(paneID)-tab-\(index)")
+            button.setAccessibilityLabel("Tab \(index + 1): \(path)")
+            button.setAccessibilityValue(index == tabs.activeIndex ? "Active" : "Inactive")
+            button.toolTip = path
+            tabStrip.insertArrangedSubview(button, at: index)
+        }
+        if let close = fixedControls.last as? NSButton { close.isEnabled = tabs.navigations.count > 1 }
     }
     private func startWatching(_ location: URL) {
         stopWatching()
@@ -392,13 +490,18 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
                 let entries = try await listing.list(destination)
                 guard !Task.isCancelled, generation == request else { return }
                 if let plan {
-                    do { try navigation.commit(plan) }
+                    do {
+                        var navigation = self.navigation
+                        try navigation.commit(plan)
+                        self.navigation = navigation
+                    }
                     catch {
                         setStatus("\(destination.path): \(error.localizedDescription)")
                         startWatching(navigation.location)
                         return
                     }
                     updatePathDisplay()
+                    updateTabStrip()
                     onNavigationChanged?()
                 }
                 if plan != nil || watchToken == nil { startWatching(navigation.location) }
@@ -407,6 +510,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
             } catch is CancellationError {
                 return
             } catch {
+                guard !Task.isCancelled, generation == request else { return }
                 pathField.stringValue = navigation.location.path
                 setStatus("\(destination.path): \(error.localizedDescription)")
                 if watchToken == nil { startWatching(navigation.location) }

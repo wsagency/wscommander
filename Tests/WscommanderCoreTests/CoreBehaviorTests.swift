@@ -58,6 +58,35 @@ final class PaneNavigationTests: XCTestCase {
     }
 }
 
+final class PaneTabsTests: XCTestCase {
+    func testTabsKeepIndependentNavigationHistoriesWhenSwitching() throws {
+        let home = URL(fileURLWithPath: "/Users/test", isDirectory: true)
+        var tabs = PaneTabs(paths: ["/tmp/left", "/tmp/right"], activeIndex: 0, home: home)
+        let left = try XCTUnwrap(tabs.activeNavigation.prepare(.open(URL(fileURLWithPath: "/tmp/left/child", isDirectory: true))))
+        var navigation = tabs.activeNavigation
+        _ = try navigation.commit(left)
+        tabs.activeNavigation = navigation
+        XCTAssertTrue(tabs.switchToTab(at: 1))
+        XCTAssertEqual(tabs.activeNavigation.location.path, "/tmp/right")
+        XCTAssertNil(try tabs.activeNavigation.prepare(.back))
+        XCTAssertTrue(tabs.switchToTab(at: 0))
+        XCTAssertEqual(tabs.activeNavigation.location.path, "/tmp/left/child")
+        XCTAssertNotNil(try tabs.activeNavigation.prepare(.back))
+    }
+
+    func testClosingActiveTabSelectsAdjacentTabAndCannotCloseLastTab() {
+        var tabs = PaneTabs(paths: ["/tmp/one", "/tmp/two", "/tmp/three"], activeIndex: 1, home: URL(fileURLWithPath: "/Users/test", isDirectory: true))
+        XCTAssertTrue(tabs.closeActiveTab())
+        XCTAssertEqual(tabs.activeIndex, 1)
+        XCTAssertEqual(tabs.activeNavigation.location.path, "/tmp/three")
+        XCTAssertTrue(tabs.closeActiveTab())
+        XCTAssertEqual(tabs.activeIndex, 0)
+        XCTAssertFalse(tabs.closeActiveTab())
+        XCTAssertEqual(tabs.navigations.map { $0.location.path }, ["/tmp/one"])
+        XCTAssertFalse(tabs.switchToTab(at: 4))
+    }
+}
+
 final class DirectoryViewTests: XCTestCase {
     func testSortingIsDeterministicAndDirectoriesPrecedeFiles() {
         let entries = [
@@ -86,7 +115,12 @@ final class DirectoryViewTests: XCTestCase {
 final class WorkspacePersistenceTests: XCTestCase {
     func testCurrentWorkspaceRoundTripsPaneLocationsAndWindowState() throws {
         let store = WorkspaceStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json"))
-        let original = WorkspaceState(leftPath: "/tmp/left", rightPath: "/tmp/right", sort: .nameDescending, windowX: 320, windowY: 120, windowWidth: 1180, windowHeight: 720, showHiddenFiles: true)
+        let original = WorkspaceState(
+            leftPath: "/tmp/left-active", rightPath: "/tmp/right",
+            sort: .nameDescending, windowX: 320, windowY: 120, windowWidth: 1180, windowHeight: 720,
+            showHiddenFiles: true, leftTabPaths: ["/tmp/left", "/tmp/left-active"],
+            rightTabPaths: ["/tmp/right"], leftActiveTabIndex: 1
+        )
         try store.save(original)
 
         XCTAssertEqual(try store.load(), original)
@@ -102,5 +136,22 @@ final class WorkspacePersistenceTests: XCTestCase {
         XCTAssertEqual(state.rightPath, "/tmp/right")
         XCTAssertEqual(state.sort, .nameAscending)
         XCTAssertFalse(state.showHiddenFiles)
+    }
+    func testVersionsOneThroughThreeMigrateToSingleTabs() throws {
+        for version in 1...3 {
+            let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
+            try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let json = #"{"version":\#(version),"leftPath":"/tmp/left-v\#(version)","rightPath":"/tmp/right-v\#(version)","sort":"nameDescending","showHiddenFiles":true,"recentPaths":["/tmp/recent"]}"#
+            try Data(json.utf8).write(to: fileURL)
+
+            let state = try WorkspaceStore(fileURL: fileURL).load()
+            XCTAssertEqual(state.leftTabPaths, ["/tmp/left-v\(version)"])
+            XCTAssertEqual(state.rightTabPaths, ["/tmp/right-v\(version)"])
+            XCTAssertEqual(state.leftActiveTabIndex, 0)
+            XCTAssertEqual(state.rightActiveTabIndex, 0)
+            XCTAssertEqual(state.sort, .nameDescending)
+            XCTAssertTrue(state.showHiddenFiles)
+            XCTAssertEqual(state.recentPaths, ["/tmp/recent"])
+        }
     }
 }

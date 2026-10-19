@@ -56,44 +56,49 @@ private struct OwnedSmokeHome {
     }
 }
 
-private enum SmokeFailure: Error {
-    case failed
-}
-
 @MainActor
 @main
 enum WscommanderAppSmoke {
-    static func main() throws {
+    static func main() {
+        let exitStatus = run()
+        if exitStatus != 0 { Darwin.exit(exitStatus) }
+    }
+
+    private static func run() -> Int32 {
         guard let ownedHome = OwnedSmokeHome.create() else {
             fputs("SMOKE FAIL: unable to create and verify an owned temporary home.\n", stderr)
-            Darwin.exit(2)
+            return 2
         }
         defer { ownedHome.remove(using: FileManager.default) }
-        let home = URL(fileURLWithPath: ownedHome.path, isDirectory: true)
-        let fixture = home.appendingPathComponent("Fixtures", isDirectory: true)
-        let leftLocation = fixture.appendingPathComponent("left", isDirectory: true)
-        let rightLocation = fixture.appendingPathComponent("right", isDirectory: true)
-        let targetLocation = fixture.appendingPathComponent("target", isDirectory: true)
-        for location in [leftLocation, rightLocation, targetLocation] {
-            try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
+        do {
+            let home = URL(fileURLWithPath: ownedHome.path, isDirectory: true)
+            let fixture = home.appendingPathComponent("Fixtures", isDirectory: true)
+            let leftLocation = fixture.appendingPathComponent("left", isDirectory: true)
+            let rightLocation = fixture.appendingPathComponent("right", isDirectory: true)
+            let targetLocation = fixture.appendingPathComponent("target", isDirectory: true)
+            for location in [leftLocation, rightLocation, targetLocation] {
+                try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
+            }
+            try Data("left fixture".utf8).write(to: leftLocation.appendingPathComponent("left-marker.txt"))
+            try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
+            try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
+
+            let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
+            let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
+            try workspace.save(WorkspaceState(leftPath: leftLocation.path, rightPath: rightLocation.path, windowWidth: 1000, windowHeight: 680))
+
+            let application = NSApplication.shared
+            let appDelegate = AppDelegate()
+            application.delegate = appDelegate
+            application.setActivationPolicy(.regular)
+            let smoke = AppKitSmoke(application: application, leftPath: leftLocation, rightPath: rightLocation, targetPath: targetLocation)
+            smoke.start()
+            application.run()
+            return smoke.succeeded ? 0 : 1
+        } catch {
+            fputs("SMOKE FAIL: \(error.localizedDescription)\n", stderr)
+            return 1
         }
-        try Data("left fixture".utf8).write(to: leftLocation.appendingPathComponent("left-marker.txt"))
-        try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
-        try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
-
-        let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
-        let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
-        try workspace.save(WorkspaceState(leftPath: leftLocation.path, rightPath: rightLocation.path, windowWidth: 1000, windowHeight: 680))
-
-        let application = NSApplication.shared
-        let appDelegate = AppDelegate()
-        application.delegate = appDelegate
-        application.setActivationPolicy(.regular)
-        let smoke = AppKitSmoke(application: application, leftPath: leftLocation, rightPath: rightLocation, targetPath: targetLocation)
-        smoke.start()
-        application.run()
-
-        guard smoke.succeeded else { throw SmokeFailure.failed }
     }
 }
 @MainActor
@@ -105,6 +110,13 @@ private final class AppKitSmoke {
     private let deadline = Date().addingTimeInterval(120)
     private var timer: Timer?
     private var didSwitchPane = false
+    private var didCreatePaneTab = false
+    private var didVerifyActiveTabClick = false
+    private var didNavigatePaneTab = false
+    private var didReturnToOriginalTab = false
+    private var didVerifyOriginalBack = false
+    private var didVerifyOriginalForward = false
+    private var didClosePaneTab = false
     private var didSubmitPath = false
     private var didOpenSearch = false
     private var didSubmitSearch = false
@@ -128,6 +140,17 @@ private final class AppKitSmoke {
     private var copySettledAt: Date?
     private var didStartExternalFileCreation = false
     private var didCreateExternalFile = false
+    private var didCreateQueueSources = false
+    private var didOpenOperationsPanel = false
+    private var didPauseQueue = false
+    private var didStartFirstQueuedCopy = false
+    private var didStartSecondQueuedCopy = false
+    private var didCheckPausedDestinations = false
+    private var didResumeQueue = false
+    private var dismissedQueueSummaries = 0
+    private var didVerifyQueuedCopies = false
+    private var didVerifyExternalFSEvents = false
+    private var didCompleteSupersededFailureRegression = false
     private(set) var succeeded = false
 
     init(application: NSApplication, leftPath: URL, rightPath: URL, targetPath: URL) {
@@ -142,6 +165,7 @@ private final class AppKitSmoke {
             guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated { self.advance(timer) }
         }
+        startSupersededFailureRegression()
     }
 
     private func advance(_ timer: Timer) {
@@ -157,7 +181,7 @@ private final class AppKitSmoke {
             let leftRows = mainWindow?.contentView.flatMap {
                 findView($0, identifier: "left-pane-table", as: CommanderTableView.self)?.numberOfRows
             } ?? -1
-            fail("Timed out in native smoke: digestStatus=\(digest), didStartDigest=\(didStartDigest), didStartVerify=\(didStartVerify), didStartF5Copy=\(didStartF5Copy), didDismissOperationSummary=\(didDismissOperationSummary), didCreateExternalFile=\(didCreateExternalFile), attachedSheet=\(attachedSheetTitle), externalExists=\(externalExists), fixtureExists=\(fixtureExists), fixtureUnchanged=\(fixtureUnchanged), leftRows=\(leftRows).", timer: timer)
+            fail("Timed out in native smoke: staleErrorRegression=\(didCompleteSupersededFailureRegression), digestStatus=\(digest), didStartDigest=\(didStartDigest), didStartVerify=\(didStartVerify), didStartF5Copy=\(didStartF5Copy), didDismissOperationSummary=\(didDismissOperationSummary), didCreateExternalFile=\(didCreateExternalFile), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), queueSources=\(didCreateQueueSources), queueOpened=\(didOpenOperationsPanel), paused=\(didPauseQueue), firstEnqueued=\(didStartFirstQueuedCopy), secondEnqueued=\(didStartSecondQueuedCopy), destinationsCheckedPaused=\(didCheckPausedDestinations), resumed=\(didResumeQueue), summariesDismissed=\(dismissedQueueSummaries), queueBytesVerified=\(didVerifyQueuedCopies), attachedSheet=\(attachedSheetTitle), externalExists=\(externalExists), fixtureExists=\(fixtureExists), fixtureUnchanged=\(fixtureUnchanged), leftRows=\(leftRows).", timer: timer)
             return
         }
         guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
@@ -166,6 +190,7 @@ private final class AppKitSmoke {
         guard panes.count == 2, let content = window.contentView else { return }
         guard let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
               let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else { return }
+        guard didCompleteSupersededFailureRegression else { return }
 
         if !didStartF5Copy {
         if !didSwitchPane {
@@ -213,9 +238,92 @@ private final class AppKitSmoke {
         }
 
         guard didSubmitPath,
-              panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL,
-              panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL else { return }
-        if !didStartF5Copy && (leftTable.numberOfRows != 1 || rightTable.numberOfRows != 1) { return }
+              panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL else { return }
+        if !didCreatePaneTab && panes[1].navigation.location.standardizedFileURL != targetPath.standardizedFileURL { return }
+        guard panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL else {
+            fail("Navigating a right-pane tab changed the left pane location.", timer: timer)
+            return
+        }
+        if !didCreatePaneTab {
+            guard let item = findMenuItem(title: "New Tab", in: application.mainMenu),
+                  let action = item.action,
+                  application.sendAction(action, to: item.target, from: item) else {
+                fail("The New Tab menu command was not delivered.", timer: timer)
+                return
+            }
+            guard panes[1].tabs.navigations.count == 2, panes[1].tabs.activeIndex == 1,
+                  panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL else {
+                fail("New Tab did not create an independent right-pane location.", timer: timer)
+                return
+            }
+            didCreatePaneTab = true
+            return
+        }
+        if !didVerifyActiveTabClick {
+            guard let activeTab = findView(content, identifier: "pane-right-tab-1", as: NSButton.self) else { return }
+            activeTab.performClick(nil)
+            guard activeTab.state == .on,
+                  panes[1].tabs.activeIndex == 1,
+                  panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL else {
+                fail("Clicking the active tab deselected its visual state or changed the model.", timer: timer)
+                return
+            }
+            didVerifyActiveTabClick = true
+            return
+        }
+        if !didNavigatePaneTab {
+            guard let pathField = findView(content, identifier: "pane-right-path", as: NSTextField.self) else { return }
+            window.makeFirstResponder(pathField)
+            pathField.stringValue = rightPath.path
+            guard let action = pathField.action,
+                  application.sendAction(action, to: pathField.target, from: pathField) else {
+                fail("The new tab path navigation action was not delivered.", timer: timer)
+                return
+            }
+            didNavigatePaneTab = true
+            return
+        }
+        if !didReturnToOriginalTab {
+            guard panes[1].navigation.location.standardizedFileURL == rightPath.standardizedFileURL else { return }
+            guard let tab = findView(content, identifier: "pane-right-tab-0", as: NSButton.self) else { return }
+            tab.performClick(nil)
+            didReturnToOriginalTab = true
+            return
+        }
+        if !didVerifyOriginalBack {
+            guard panes[1].tabs.activeIndex == 0,
+                  panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
+                  let item = findMenuItem(title: "Back", in: application.mainMenu),
+                  let action = item.action,
+                  application.sendAction(action, to: item.target, from: item) else { return }
+            didVerifyOriginalBack = true
+            return
+        }
+        if !didVerifyOriginalForward {
+            guard panes[1].navigation.location.standardizedFileURL == rightPath.standardizedFileURL,
+                  let item = findMenuItem(title: "Forward", in: application.mainMenu),
+                  let action = item.action,
+                  application.sendAction(action, to: item.target, from: item) else { return }
+            didVerifyOriginalForward = true
+            return
+        }
+        if !didClosePaneTab {
+            guard panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
+                  let tab = findView(content, identifier: "pane-right-tab-1", as: NSButton.self) else { return }
+            tab.performClick(nil)
+            guard panes[1].tabs.activeIndex == 1,
+                  let item = findMenuItem(title: "Close Tab", in: application.mainMenu),
+                  let action = item.action,
+                  application.sendAction(action, to: item.target, from: item) else {
+                fail("The created right-pane tab could not be closed.", timer: timer)
+                return
+            }
+            didClosePaneTab = true
+            return
+        }
+        guard panes[1].tabs.navigations.count == 1, panes[1].tabs.activeIndex == 0,
+              panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
+              leftTable.numberOfRows == 1, rightTable.numberOfRows == 1 else { return }
         if !didCloseQuickLook {
             window.makeFirstResponder(rightTable)
             rightTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -400,15 +508,21 @@ private final class AppKitSmoke {
         }
         if !didDismissOperationSummary {
             guard let sheet = window.attachedSheet else { return }
-            guard let content = sheet.contentView, let okButton = findButton(content, title: "OK") else {
+            guard let content = sheet.contentView,
+                  let okButton = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self)
+                    ?? findButton(content, title: "OK") else {
                 fail("The real file-operation summary sheet did not expose its OK button.", timer: timer)
                 return
             }
             okButton.performClick(nil)
+            if application.windows.first(where: { $0.title == "Operations" && $0.isVisible }) != nil,
+               let item = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+               let action = item.action {
+                _ = application.sendAction(action, to: item.target, from: item)
+            }
             didDismissOperationSummary = true
-            return
         }
-        guard window.attachedSheet == nil else { return }
+        if !didCreateQueueSources { guard window.attachedSheet == nil else { return } }
         if !didStartExternalFileCreation {
             let copiedFile = leftPath.appendingPathComponent("target-marker.txt")
             guard leftTable.numberOfRows == 2,
@@ -435,13 +549,150 @@ private final class AppKitSmoke {
             return
         }
         let externalFile = leftPath.appendingPathComponent("external-added.txt")
-        guard didCreateExternalFile,
-              FileManager.default.fileExists(atPath: externalFile.path),
-              leftTable.numberOfRows == 3 else { return }
+        if !didVerifyExternalFSEvents {
+            guard didCreateExternalFile,
+                  FileManager.default.fileExists(atPath: externalFile.path),
+                  leftTable.numberOfRows == 3 else { return }
+            didVerifyExternalFSEvents = true
+        }
+
+        let firstSource = targetPath.appendingPathComponent("queue-one.txt")
+        let secondSource = targetPath.appendingPathComponent("queue-two.txt")
+        let firstDestination = leftPath.appendingPathComponent("queue-one.txt")
+        let secondDestination = leftPath.appendingPathComponent("queue-two.txt")
+        if !didCreateQueueSources {
+            do {
+                try Data("queue fixture one".utf8).write(to: firstSource)
+                try Data("queue fixture two".utf8).write(to: secondSource)
+                didCreateQueueSources = true
+            } catch {
+                fail("Could not create isolated operation-queue fixtures: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            return
+        }
+        guard let firstRow = rowIndex(named: "queue-one.txt", in: rightTable),
+              let secondRow = rowIndex(named: "queue-two.txt", in: rightTable) else { return }
+        if !didOpenOperationsPanel {
+            guard let item = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+                  let action = item.action,
+                  application.sendAction(action, to: item.target, from: item) else {
+                fail("The Show/Hide Operations menu command was not delivered.", timer: timer)
+                return
+            }
+            didOpenOperationsPanel = true
+            return
+        }
+        guard let operationsWindow = application.windows.first(where: { $0.title == "Operations" && $0.isVisible }),
+              let pause = findView(operationsWindow.contentView!, identifier: "operation-queue-pause", as: NSButton.self),
+              let resume = findView(operationsWindow.contentView!, identifier: "operation-queue-resume", as: NSButton.self),
+              let operationTable = findView(operationsWindow.contentView!, identifier: "operation-queue-table", as: NSTableView.self) else { return }
+        if !didPauseQueue {
+            guard pause.isEnabled else { return }
+            pause.performClick(nil)
+            didPauseQueue = true
+            return
+        }
+        if !didStartFirstQueuedCopy {
+            window.makeFirstResponder(rightTable)
+            rightTable.selectRowIndexes(IndexSet(integer: firstRow), byExtendingSelection: false)
+            rightTable.keyDown(with: f5Event(for: window))
+            didStartFirstQueuedCopy = true
+            return
+        }
+        if !didStartSecondQueuedCopy {
+            window.makeFirstResponder(rightTable)
+            rightTable.selectRowIndexes(IndexSet(integer: secondRow), byExtendingSelection: false)
+            rightTable.keyDown(with: f5Event(for: window))
+            didStartSecondQueuedCopy = true
+            return
+        }
+        if !didCheckPausedDestinations {
+            guard operationTable.numberOfRows >= 3,
+                  tableContainsRow(containing: "queue-one.txt", in: operationTable),
+                  tableContainsRow(containing: "queue-two.txt", in: operationTable),
+                  !FileManager.default.fileExists(atPath: firstDestination.path),
+                  !FileManager.default.fileExists(atPath: secondDestination.path) else { return }
+            didCheckPausedDestinations = true
+        }
+        if !didResumeQueue {
+            guard resume.isEnabled else { return }
+            resume.performClick(nil)
+            didResumeQueue = true
+            return
+        }
+        if dismissedQueueSummaries < 2 {
+            guard let sheet = window.attachedSheet,
+                  let content = sheet.contentView,
+                  let okButton = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) else {
+                fail("The real queued-operation summary sheet did not expose its acknowledge button.", timer: timer)
+                return
+            }
+            okButton.performClick(nil)
+            dismissedQueueSummaries += 1
+            return
+        }
+        let firstBytes = try? Data(contentsOf: firstDestination)
+        let secondBytes = try? Data(contentsOf: secondDestination)
+        guard firstBytes == Data("queue fixture one".utf8),
+              secondBytes == Data("queue fixture two".utf8) else { return }
+        didVerifyQueuedCopies = true
+        guard didVerifyQueuedCopies else { return }
         succeeded = true
-        print("SMOKE PASS: F3 text/SHA-256 inspection, F5 copy with summary dismissal/exact bytes, and external file arrival through FSEvents without pane refresh; fixture files remained unchanged after inspection.")
+        print("SMOKE PASS: stale listing errors were ignored; per-pane tabs preserve active state, history and location; paused queue held two real F5 copies until Resume, delivered/dismissed both summaries, and verified exact bytes; Inspector, FSEvents, and HOME safety passed.")
         timer.invalidate()
         stopApplication()
+    }
+    private func startSupersededFailureRegression() {
+        let listing = SupersededFailureListing()
+        let pane = PaneViewController(
+            paneID: "superseded-regression",
+            tabPaths: ["/tmp"],
+            activeTabIndex: 0,
+            sort: .nameAscending,
+            showHidden: false,
+            recents: [],
+            listing: listing
+        )
+        let paneView = pane.view
+        guard let timer else { return }
+        guard let pathField = findView(paneView, identifier: "pane-superseded-regression-path", as: NSTextField.self),
+              let status = findView(paneView, identifier: "pane-superseded-regression-status", as: NSTextField.self) else {
+            fail("The superseded-listing regression pane did not expose its controls.", timer: timer)
+            return
+        }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            pathField.stringValue = "/tmp/stale"
+            guard let action = pathField.action,
+                  application.sendAction(action, to: pathField.target, from: pathField) else {
+                fail("Could not start the superseded listing failure regression.", timer: timer)
+                return
+            }
+            await listing.waitForStaleRequest()
+            pathField.stringValue = "/tmp/new"
+            guard application.sendAction(action, to: pathField.target, from: pathField) else {
+                fail("Could not supersede the blocked directory listing.", timer: timer)
+                return
+            }
+            let deadline = Date().addingTimeInterval(2)
+            while Date() < deadline && !status.stringValue.contains("2 of 2 items") {
+                try? await Task.sleep(nanoseconds: 10_000_000)
+            }
+            guard status.stringValue.contains("2 of 2 items"),
+                  pane.navigation.location.path == "/tmp/new" else {
+                fail("The newer directory listing did not commit before the stale failure was released.", timer: timer)
+                return
+            }
+            await listing.failStaleRequest()
+            try? await Task.sleep(nanoseconds: 100_000_000)
+            guard !status.stringValue.contains("STALE_SUPERSEDED_FAILURE"),
+                  pane.navigation.location.path == "/tmp/new" else {
+                fail("A cancelled stale listing error overwrote the current pane state.", timer: timer)
+                return
+            }
+            didCompleteSupersededFailureRegression = true
+        }
     }
 
     private func findMenuItem(title: String, in menu: NSMenu?) -> NSMenuItem? {
@@ -451,6 +702,23 @@ private final class AppKitSmoke {
             if let nested = findMenuItem(title: title, in: item.submenu) { return nested }
         }
         return nil
+    }
+    private func rowIndex(named name: String, in table: NSTableView) -> Int? {
+        let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "name" }) ?? 0
+        for row in 0..<table.numberOfRows {
+            guard let cell = table.view(atColumn: nameColumn, row: row, makeIfNecessary: true) as? NSTableCellView else { continue }
+            let value = cell.textField?.stringValue.replacingOccurrences(of: "▸  ", with: "") ?? ""
+            if value == name { return row }
+        }
+        return nil
+    }
+    private func tableContainsRow(containing text: String, in table: NSTableView) -> Bool {
+        guard let column = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }) else { return false }
+        return (0..<table.numberOfRows).contains { row in
+            let view = table.view(atColumn: column, row: row, makeIfNecessary: true)
+            let cell = (view as? NSTableCellView)?.textField ?? (view as? NSTextField)
+            return cell?.stringValue.contains(text) == true
+        }
     }
     private func spaceEvent(for window: NSWindow) -> NSEvent {
         NSEvent.keyEvent(
@@ -532,5 +800,49 @@ private final class AppKitSmoke {
         ) {
             application.postEvent(event, atStart: true)
         }
+    }
+}
+private actor SupersededFailureListing: DirectoryListing {
+    private var staleContinuation: CheckedContinuation<[FileEntry], Error>?
+    private var staleStarted = false
+    private var staleWaiter: CheckedContinuation<Void, Never>?
+
+    func list(_ directory: URL) async throws -> [FileEntry] {
+        if directory.lastPathComponent == "stale" {
+            return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[FileEntry], Error>) in
+                staleContinuation = continuation
+                staleStarted = true
+                staleWaiter?.resume()
+                staleWaiter = nil
+            }
+        }
+        if directory.lastPathComponent == "new" {
+            return [entry("new-one.txt"), entry("new-two.txt")]
+        }
+        return [entry("initial.txt")]
+    }
+
+    func waitForStaleRequest() async {
+        if staleStarted { return }
+        await withCheckedContinuation { staleWaiter = $0 }
+    }
+
+    func failStaleRequest() {
+        staleContinuation?.resume(throwing: NSError(
+            domain: "SupersededFailureListing",
+            code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "STALE_SUPERSEDED_FAILURE"]
+        ))
+        staleContinuation = nil
+    }
+
+    private func entry(_ name: String) -> FileEntry {
+        FileEntry(
+            url: URL(fileURLWithPath: "/tmp/\(name)"),
+            name: name,
+            isDirectory: false,
+            size: 1,
+            modifiedAt: nil
+        )
     }
 }
