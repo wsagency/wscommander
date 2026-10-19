@@ -42,6 +42,7 @@ public actor FileOperationQueue {
     private var entries: [Entry] = []
     private let operations: any FileOperations
     private let resolveConflict: @Sendable (FileConflict) async -> ConflictResolution
+    private var typedQueue: PaneOperationQueue?
     private var activeID: UUID?
     private var isPaused = false
     private var discardCompletedWhenFinished = false
@@ -50,6 +51,13 @@ public actor FileOperationQueue {
     public init(operations: any FileOperations, resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution = { _ in .cancelRemaining }) {
         self.operations = operations
         self.resolveConflict = resolveConflict
+        self.typedQueue = nil
+    }
+
+    public init(paneOperations: PaneFileOperations, resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining }) {
+        self.operations = LocalFileOperations()
+        self.resolveConflict = { _ in .cancelRemaining }
+        self.typedQueue = PaneOperationQueue(executor: paneOperations, resolveConflict: resolveConflict)
     }
 
     @discardableResult
@@ -64,6 +72,18 @@ public actor FileOperationQueue {
         startNextIfPossible()
         return id
     }
+
+    @discardableResult
+    public func enqueue(_ operation: PaneOperation) async -> UUID {
+        guard let typedQueue else { preconditionFailure("Initialize with paneOperations before enqueuing a PaneOperation") }
+        return await typedQueue.enqueue(operation)
+    }
+    @discardableResult
+    public func enqueue(_ operation: PaneOperation, id: UUID) async -> UUID {
+        guard let typedQueue else { preconditionFailure("Initialize with paneOperations before enqueuing a PaneOperation") }
+        return await typedQueue.enqueue(operation, id: id)
+    }
+    public func paneSnapshot() async -> PaneOperationQueueSnapshot? { await typedQueue?.snapshot() }
 
     public func snapshot() -> FileOperationQueueSnapshot {
         let observed = entries.map { ($0, $0.gate.latestProgress()) }
@@ -88,14 +108,16 @@ public actor FileOperationQueue {
         entries.removeAll { Self.isTerminal($0.state) }
     }
     public func waitUntilFinished(_ id: UUID) async {
-        guard let entry = entries.first(where: { $0.id == id }),
-              !Self.isTerminal(entry.state) else { return }
-        await withCheckedContinuation { continuation in
-            terminalWaiters[id, default: []].append(continuation)
+        if let typedQueue, await typedQueue.snapshot().operations.contains(where: { $0.id == id }) {
+            await typedQueue.waitUntilFinished(id)
+            return
         }
+        guard let entry = entries.first(where: { $0.id == id }), !Self.isTerminal(entry.state) else { return }
+        await withCheckedContinuation { continuation in terminalWaiters[id, default: []].append(continuation) }
     }
 
-    public func pause() {
+    public func pause() async {
+        if let typedQueue { await typedQueue.pause(); return }
         guard !isPaused else { return }
         isPaused = true
         guard let id = activeID, let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .running else { return }
@@ -103,18 +125,18 @@ public actor FileOperationQueue {
         entries[i].gate.pause()
     }
 
-    public func resume() {
+    public func resume() async {
+        if let typedQueue { await typedQueue.resume(); return }
         guard isPaused else { return }
         isPaused = false
         for entry in entries { entry.gate.resume() }
-        if let id = activeID, let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .paused {
-            entries[i].state = .running
-        }
+        if let id = activeID, let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .paused { entries[i].state = .running }
         startNextIfPossible()
     }
 
     @discardableResult
-    public func cancel(_ id: UUID) -> Bool {
+    public func cancel(_ id: UUID) async -> Bool {
+        if let typedQueue { return await typedQueue.cancel(id) }
         guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .queued || entries[i].state == .running || entries[i].state == .paused else { return false }
         if let task = entries[i].task {
             entries[i].gate.cancel()
@@ -197,7 +219,7 @@ private extension FileOperation {
     }
 }
 
-private final class ProgressGate: @unchecked Sendable {
+final class ProgressGate: @unchecked Sendable {
     private let condition = NSCondition()
     private var paused: Bool
     private var cancelled = false

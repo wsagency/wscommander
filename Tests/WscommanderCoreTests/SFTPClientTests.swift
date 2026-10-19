@@ -153,6 +153,39 @@ final class SFTPClientTests: XCTestCase {
         }
     }
 
+    func testPaneProviderAndQueueTransferThroughSFTPServer() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let remoteRoot = root.appendingPathComponent("remote", isDirectory: true)
+        try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: true)
+        let profile = makeProfile(root: remoteRoot)
+        let transport = try makeTransport(root: remoteRoot)
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { profile in
+            SFTPClient(profile: profile, transport: transport)
+        }
+        let listing = try await provider.list(.remote(profileID: profile.id, path: profile.initialPath))
+        XCTAssertTrue(listing.entries.isEmpty)
+        XCTAssertEqual(listing.connectionState, .connected)
+        let localSource = root.appendingPathComponent("upload.bin")
+        let bytes = Data((0..<600_000).map { UInt8($0 % 251) })
+        try bytes.write(to: localSource)
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider))
+        let uploadID = await queue.enqueue(.copy([.local(localSource)], to: .remote(profileID: profile.id, path: profile.initialPath)))
+        await queue.waitUntilFinished(uploadID)
+        let uploadState = await queue.paneSnapshot()?.operations.first { $0.id == uploadID }?.state
+        XCTAssertEqual(uploadState, .completed)
+        XCTAssertEqual(try Data(contentsOf: remoteRoot.appendingPathComponent("upload.bin")), bytes)
+
+        let output = root.appendingPathComponent("download", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let downloadID = await queue.enqueue(.copy([.remote(profileID: profile.id, path: profile.initialPath + "/upload.bin")], to: .local(output)))
+        await queue.waitUntilFinished(downloadID)
+        let downloadState = await queue.paneSnapshot()?.operations.first { $0.id == downloadID }?.state
+        XCTAssertEqual(downloadState, .completed)
+        XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("upload.bin")), bytes)
+        await provider.disconnect(profileID: profile.id)
+    }
+
     private func temporaryRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

@@ -95,7 +95,7 @@ public struct RemoteEntry: Sendable, Equatable, Identifiable {
 }
 
 /// Conflict behavior for a remote upload or local download.
-public enum RemoteConflictPolicy: Sendable {
+public enum RemoteConflictPolicy: Sendable, Equatable {
     /// Leaves an existing destination unchanged and reports a skipped transfer.
     case skip
     /// Replaces an existing destination only when explicitly selected.
