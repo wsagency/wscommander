@@ -35,7 +35,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     private let modifiedDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short
-        formatter.timeStyle = .none
+        formatter.timeStyle = .short
         return formatter
     }()
     private static let fileByteFormatter: ByteCountFormatter = {
@@ -107,6 +107,8 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         header.orientation = .horizontal
         header.spacing = 6
         locationMenu.setAccessibilityLabel("Current volume and recent locations")
+        locationMenu.cell?.wraps = false
+        locationMenu.cell?.lineBreakMode = .byTruncatingTail
         locationMenu.setAccessibilityIdentifier("pane-\(paneID)-volume-menu")
         locationMenu.target = self
         locationMenu.action = #selector(selectRecent(_:))
@@ -121,13 +123,18 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged(_:))
-        tabStrip.orientation = .horizontal
-        tabStrip.spacing = 4
-        tabStrip.alignment = .centerY
-        tabStrip.setAccessibilityIdentifier("pane-\(paneID)-tabs")
         header.addArrangedSubview(locationMenu)
         header.addArrangedSubview(pathField)
         header.addArrangedSubview(filterField)
+        tabStrip.orientation = .horizontal
+        tabStrip.distribution = .fill
+        tabStrip.spacing = 4
+        tabStrip.alignment = .centerY
+        tabStrip.setAccessibilityIdentifier("pane-\(paneID)-tabs")
+        let tabSpacer = NSView()
+        tabSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        tabSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tabStrip.addArrangedSubview(tabSpacer)
         let addTab = NSButton(title: "+", target: self, action: #selector(createTab(_:)))
         addTab.bezelStyle = .texturedRounded
         addTab.setAccessibilityLabel("New tab")
@@ -138,19 +145,20 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         closeTab.setAccessibilityLabel("Close active tab")
         closeTab.setAccessibilityIdentifier("pane-\(paneID)-close-tab")
         tabStrip.addArrangedSubview(closeTab)
-        for (identifier, title, width) in [("name", "Name", 110.0), ("extension", "Ext", 32.0), ("size", "Size", 48.0), ("date", "Date", 82.0), ("attributes", "Attributes", 65.0)] {
+        for (identifier, title, width) in [("name", "Name", 180.0), ("extension", "Ext", 45.0), ("size", "Size", 70.0), ("date", "Date", 145.0), ("attributes", "Attributes", 75.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
             column.title = title
             column.width = width
             switch identifier {
-            case "name": column.minWidth = 105
-            case "extension": column.minWidth = 32
-            case "size": column.minWidth = 48
-            case "date": column.minWidth = 65
+            case "name": column.minWidth = 110
+            case "extension": column.minWidth = 35
+            case "size": column.minWidth = 55
+            case "date": column.minWidth = 125
             default: column.minWidth = 60
             }
             table.addTableColumn(column)
         }
+        table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.style = .fullWidth
         table.rowHeight = 20
         table.usesAlternatingRowBackgroundColors = true
@@ -202,7 +210,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
             tabStrip.heightAnchor.constraint(equalToConstant: 26),
             header.heightAnchor.constraint(equalToConstant: 28),
             status.heightAnchor.constraint(equalToConstant: 18),
-            locationMenu.widthAnchor.constraint(equalToConstant: 150),
+            locationMenu.widthAnchor.constraint(equalToConstant: 160),
             filterField.widthAnchor.constraint(equalToConstant: 120)
         ])
         view = root
@@ -573,6 +581,22 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         table.selectRowIndexes(indexes, byExtendingSelection: false)
         updateStatus()
     }
+    @discardableResult
+    func selectEntries(named names: Set<String>, extendSelection: Bool = false) -> [String] {
+        var indexes = extendSelection ? table.selectedRowIndexes : IndexSet()
+        var foundNames = Set<String>()
+        var firstRow: Int?
+        for (row, entry) in visibleEntries.enumerated()
+        where names.contains(entry.name) {
+            indexes.insert(row)
+            foundNames.insert(entry.name)
+            firstRow = firstRow ?? row
+        }
+        table.selectRowIndexes(indexes, byExtendingSelection: false)
+        if let firstRow { table.scrollRowToVisible(firstRow) }
+        updateStatus()
+        return names.subtracting(foundNames).sorted()
+    }
 
     func invertSelection() {
         let selected = table.selectedRowIndexes
@@ -638,8 +662,8 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     private func updateTabStrip() {
         guard isViewLoaded else { return }
         let controls = tabStrip.arrangedSubviews
-        let fixedControls = Array(controls.suffix(2))
-        controls.dropLast(2).forEach { tabStrip.removeArrangedSubview($0); $0.removeFromSuperview() }
+        let fixedControls = Array(controls.suffix(3))
+        controls.dropLast(3).forEach { tabStrip.removeArrangedSubview($0); $0.removeFromSuperview() }
         for (index, navigation) in tabs.navigations.enumerated() {
             let path = navigation.location.path
             let title = navigation.location.lastPathComponent.isEmpty ? path : navigation.location.lastPathComponent

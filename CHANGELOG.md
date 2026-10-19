@@ -6,6 +6,8 @@ All notable changes are recorded here. This file has no release or version claim
 
 - Added core engines for split/combine and checksum files, binary/text comparison, ZIP create/extract, directory compare/sync, directory hotlist/tree/branch listing, metadata editing, duplicate finding, hard/symbolic links, shell command parsing/execution, user commands, search criteria, listing export, Base64/uuencode, and FTP/SFTP remote filesystems. These are core engines not yet exposed in the UI; TLS FTPS behavior and live SSH/SFTP paths remain unobserved.
 - Expanded pane listings with sortable Name, Ext, Size, Date, and Attributes columns, per-pane sort persistence (workspace schema v5), parent navigation, volume selection, selection statistics, and a native function-key bar.
+- Polished pane layout with equal-width resizable panels, a flexible Name column, fixed metadata columns, compact single-line volume selectors, left-aligned tabs, and locale short date/time.
+- Added an exact-case visible-entry selection API with optional extension, first-match scrolling, status refresh, and missing-name reporting.
 - Added Commander wildcard group selection, Insert marking, background recursive directory sizing, F4 text editing and Shift+F4 new text files, toolbar commands, Swap Panes, and Target = Source.
 - Added a native AppKit dual-pane workspace with independent directory navigation, recent locations, filtering, and persisted workspace settings.
 - Added visible per-pane tabs with independent back/forward histories, native new/close/switch commands, and version 5 workspace persistence for tab paths, active indices, and independent sort modes; versions 1–4 migrate the legacy sort mode to both panes.

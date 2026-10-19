@@ -87,7 +87,7 @@ enum WscommanderAppSmoke {
 
             let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
             let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
-            try workspace.save(WorkspaceState(leftPath: leftLocation.path, rightPath: rightLocation.path, windowWidth: 1000, windowHeight: 680))
+            try workspace.save(WorkspaceState(leftPath: leftLocation.path, rightPath: rightLocation.path, windowWidth: 1100, windowHeight: 680))
 
             let application = NSApplication.shared
             let appDelegate = AppDelegate()
@@ -239,6 +239,11 @@ private final class AppKitSmoke {
         if !didSwitchPane {
             if !didCheckTrancheOneUI {
                 guard leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
+                let initialPaneWidths = panes.map { $0.view.frame.width }
+                guard initialPaneWidths.count == 2, abs(initialPaneWidths[0] - initialPaneWidths[1]) < 1 else {
+                    fail("The default split panes are not equal width: \(initialPaneWidths).", timer: timer)
+                    return
+                }
                 guard leftTable.tableColumns.map(\.identifier.rawValue) == ["name", "extension", "size", "date", "attributes"],
                       findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil,
                       rowIndex(named: "..", in: leftTable) == 0,
@@ -283,6 +288,19 @@ private final class AppKitSmoke {
                 continueButton.performClick(nil)
                 guard panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"] else {
                     fail("Wildcard Select Group did not select all matching fixtures.", timer: timer)
+                    return
+                }
+                let missingExactNames = panes[0].selectEntries(named: ["left-marker.txt", "NOTES.md", "missing.txt"])
+                guard missingExactNames == ["NOTES.md", "missing.txt"],
+                      panes[0].selectedEntries.map(\.name) == ["left-marker.txt"] else {
+                    fail("Exact-name selection did not return missing names or preserve case sensitivity.", timer: timer)
+                    return
+                }
+                let missingExtendedNames = panes[0].selectEntries(named: ["notes.md", "absent.txt"], extendSelection: true)
+                guard missingExtendedNames == ["absent.txt"],
+                      panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"],
+                      findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.contains("in 2 / 2 files") == true else {
+                    fail("Extended exact-name selection did not add the visible match or update status.", timer: timer)
                     return
                 }
                 guard let swap = findMenuItem(title: "Swap Panes", in: application.mainMenu), let action = swap.action else { return }

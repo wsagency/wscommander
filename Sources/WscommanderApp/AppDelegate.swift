@@ -93,9 +93,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
         window.makeKeyAndOrderFront(nil)
+        window.contentView?.layoutSubtreeIfNeeded()
+        let splitView = splitController.splitView
+        splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
         setActivePane(0)
         leftPane.focusTable()
         installMenus()
+    }
+    func windowDidResize(_ notification: Notification) {
+        if let splitView = splitController?.splitView, splitView.bounds.width > 0 {
+            splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
+        }
+        schedulePersistence()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -113,7 +122,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         persistWorkspace()
     }
 
-    func windowDidResize(_ notification: Notification) { schedulePersistence() }
     func windowDidMove(_ notification: Notification) { schedulePersistence() }
 
     private var activePane: PaneViewController { activePaneIndex == 0 ? leftPane : rightPane }
