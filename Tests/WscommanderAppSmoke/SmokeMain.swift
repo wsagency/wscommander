@@ -91,7 +91,7 @@ enum WscommanderAppSmoke {
             let appDelegate = AppDelegate()
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
-            let smoke = AppKitSmoke(application: application, leftPath: leftLocation, rightPath: rightLocation, targetPath: targetLocation)
+            let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation, rightPath: rightLocation, targetPath: targetLocation)
             smoke.start()
             application.run()
             return smoke.succeeded ? 0 : 1
@@ -104,6 +104,7 @@ enum WscommanderAppSmoke {
 @MainActor
 private final class AppKitSmoke {
     private let application: NSApplication
+    private let appDelegate: AppDelegate
     private let leftPath: URL
     private let rightPath: URL
     private let targetPath: URL
@@ -151,10 +152,23 @@ private final class AppKitSmoke {
     private var didVerifyQueuedCopies = false
     private var didVerifyExternalFSEvents = false
     private var didCompleteSupersededFailureRegression = false
+    private var didCreateCancelConflict = false
+    private var didStartCancelConflict = false
+    private var didClickCancelActive = false
+    private var didDismissCancelSummary = false
+    private var didCreateTerminationConflict = false
+    private var didStartTerminationConflict = false
+    private var cancelConflictCreatedAt: Date?
+    private var cancelConflictOperationStartedAt: Date?
+    private var terminationConflictStartedAt: Date?
+    private var didRequestTermination = false
+    private var terminationOperationTable: NSTableView?
     private(set) var succeeded = false
+    private var cancelSummaryDismissedAt: Date?
 
-    init(application: NSApplication, leftPath: URL, rightPath: URL, targetPath: URL) {
+    init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL, targetPath: URL) {
         self.application = application
+        self.appDelegate = appDelegate
         self.leftPath = leftPath
         self.rightPath = rightPath
         self.targetPath = targetPath
@@ -181,9 +195,17 @@ private final class AppKitSmoke {
             let leftRows = mainWindow?.contentView.flatMap {
                 findView($0, identifier: "left-pane-table", as: CommanderTableView.self)?.numberOfRows
             } ?? -1
-            fail("Timed out in native smoke: staleErrorRegression=\(didCompleteSupersededFailureRegression), digestStatus=\(digest), didStartDigest=\(didStartDigest), didStartVerify=\(didStartVerify), didStartF5Copy=\(didStartF5Copy), didDismissOperationSummary=\(didDismissOperationSummary), didCreateExternalFile=\(didCreateExternalFile), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), queueSources=\(didCreateQueueSources), queueOpened=\(didOpenOperationsPanel), paused=\(didPauseQueue), firstEnqueued=\(didStartFirstQueuedCopy), secondEnqueued=\(didStartSecondQueuedCopy), destinationsCheckedPaused=\(didCheckPausedDestinations), resumed=\(didResumeQueue), summariesDismissed=\(dismissedQueueSummaries), queueBytesVerified=\(didVerifyQueuedCopies), attachedSheet=\(attachedSheetTitle), externalExists=\(externalExists), fixtureExists=\(fixtureExists), fixtureUnchanged=\(fixtureUnchanged), leftRows=\(leftRows).", timer: timer)
+            let rightTableRows = mainWindow?.contentView.flatMap {
+                findView($0, identifier: "right-pane-table", as: CommanderTableView.self)?.numberOfRows
+            } ?? -1
+            let cancelSourceExists = FileManager.default.fileExists(atPath: targetPath.appendingPathComponent("cancel-conflict.txt").path)
+            let operationWindow = application.windows.first(where: { $0.title == "Operations" })
+            let operationTable = operationWindow.flatMap { owner in owner.contentView.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) } }
+            let terminationState = operationState(named: "termination-conflict.txt", in: operationTable)
+            fail("Timed out in native smoke: succeeded=\(succeeded), didRequestTermination=\(didRequestTermination), terminationState=\(terminationState), staleErrorRegression=\(didCompleteSupersededFailureRegression), digestStatus=\(digest), didStartDigest=\(didStartDigest), didStartVerify=\(didStartVerify), didStartF5Copy=\(didStartF5Copy), didDismissOperationSummary=\(didDismissOperationSummary), didCreateExternalFile=\(didCreateExternalFile), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), queueSources=\(didCreateQueueSources), queueOpened=\(didOpenOperationsPanel), paused=\(didPauseQueue), firstEnqueued=\(didStartFirstQueuedCopy), secondEnqueued=\(didStartSecondQueuedCopy), destinationsCheckedPaused=\(didCheckPausedDestinations), resumed=\(didResumeQueue), summariesDismissed=\(dismissedQueueSummaries), queueBytesVerified=\(didVerifyQueuedCopies), cancelCreated=\(didCreateCancelConflict), cancelStarted=\(didStartCancelConflict), cancelClicked=\(didClickCancelActive), cancelSummary=\(didDismissCancelSummary), cancelSource=\(cancelSourceExists), terminationCreated=\(didCreateTerminationConflict), terminationStarted=\(didStartTerminationConflict), rightRows=\(rightTableRows), attachedSheet=\(attachedSheetTitle), externalExists=\(externalExists), fixtureExists=\(fixtureExists), fixtureUnchanged=\(fixtureUnchanged), leftRows=\(leftRows).", timer: timer)
             return
         }
+        if succeeded { return }
         guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
               let split = window.contentViewController as? NSSplitViewController else { return }
         let panes = split.splitViewItems.compactMap { $0.viewController as? PaneViewController }
@@ -191,6 +213,10 @@ private final class AppKitSmoke {
         guard let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
               let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else { return }
         guard didCompleteSupersededFailureRegression else { return }
+        if didVerifyQueuedCopies {
+            advanceConflictCancellation(window: window, leftPane: panes[0], rightPane: panes[1], rightTable: rightTable, timer: timer)
+            return
+        }
 
         if !didStartF5Copy {
         if !didSwitchPane {
@@ -622,8 +648,8 @@ private final class AppKitSmoke {
             return
         }
         if dismissedQueueSummaries < 2 {
-            guard let sheet = window.attachedSheet,
-                  let content = sheet.contentView,
+            guard let sheet = window.attachedSheet else { return }
+            guard let content = sheet.contentView,
                   let okButton = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) else {
                 fail("The real queued-operation summary sheet did not expose its acknowledge button.", timer: timer)
                 return
@@ -636,12 +662,172 @@ private final class AppKitSmoke {
         let secondBytes = try? Data(contentsOf: secondDestination)
         guard firstBytes == Data("queue fixture one".utf8),
               secondBytes == Data("queue fixture two".utf8) else { return }
-        didVerifyQueuedCopies = true
-        guard didVerifyQueuedCopies else { return }
-        succeeded = true
-        print("SMOKE PASS: stale listing errors were ignored; per-pane tabs preserve active state, history and location; paused queue held two real F5 copies until Resume, delivered/dismissed both summaries, and verified exact bytes; Inspector, FSEvents, and HOME safety passed.")
-        timer.invalidate()
-        stopApplication()
+        if !didVerifyQueuedCopies {
+            didVerifyQueuedCopies = true
+            return
+        }
+        return
+    }
+    private func advanceConflictCancellation(window: NSWindow, leftPane: PaneViewController, rightPane: PaneViewController, rightTable: CommanderTableView, timer: Timer) {
+        let cancelSource = targetPath.appendingPathComponent("cancel-conflict.txt")
+        let cancelDestination = leftPath.appendingPathComponent("cancel-conflict.txt")
+        if !didCreateCancelConflict {
+            do {
+                try Data("source remains".utf8).write(to: cancelSource)
+                try Data("destination remains".utf8).write(to: cancelDestination)
+                didCreateCancelConflict = true
+                rightPane.refresh()
+            } catch {
+                fail("Could not create Cancel Active conflict fixtures: \(error.localizedDescription)", timer: timer)
+            }
+            return
+        }
+        if !didStartCancelConflict {
+            guard let row = rowIndex(named: "cancel-conflict.txt", in: rightTable) else {
+                let startedAt = cancelConflictCreatedAt ?? Date()
+                cancelConflictCreatedAt = startedAt
+                if Date().timeIntervalSince(startedAt) > 8 {
+                    fail("Cancel Active fixture never appeared in the right table (rows=\(rightTable.numberOfRows), rightLocation=\(rightPane.navigation.location.path), exists=\(FileManager.default.fileExists(atPath: cancelSource.path))).", timer: timer)
+                }
+                return
+            }
+            rightTable.onActivate?()
+            window.makeFirstResponder(rightTable)
+            rightTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            rightTable.keyDown(with: f5Event(for: window))
+            cancelConflictOperationStartedAt = Date()
+            didStartCancelConflict = true
+            return
+        }
+        if !didClickCancelActive {
+            if Date().timeIntervalSince(cancelConflictOperationStartedAt ?? Date()) > 8 {
+                let sheetText = window.attachedSheet?.contentView.flatMap { containsLabel("An item already exists", in: $0) } ?? false
+                let operationWindow = application.windows.first(where: { $0.title == "Operations" })
+                let operationTable = operationWindow.flatMap { owner in
+                    owner.contentView.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) }
+                }
+                let sourceUnchanged = (try? Data(contentsOf: cancelSource)) == Data("source remains".utf8)
+                let destinationUnchanged = (try? Data(contentsOf: cancelDestination)) == Data("destination remains".utf8)
+                fail("Cancel Active conflict did not present (sheet=\(window.attachedSheet?.title ?? "none"), sheetText=\(sheetText), operationRow=\(operationTable.map { tableContainsRow(containing: "cancel-conflict.txt", in: $0) } ?? false), sourceUnchanged=\(sourceUnchanged), destinationUnchanged=\(destinationUnchanged)).", timer: timer)
+                return
+            }
+            guard let sheet = window.attachedSheet,
+                  containsLabel("An item already exists", in: sheet.contentView),
+                  let operations = application.windows.first(where: { $0.title == "Operations" }),
+                  let cancel = findView(operations.contentView!, identifier: "operation-queue-cancel-active", as: NSButton.self) else { return }
+            if !operations.isVisible {
+                guard let item = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+                      let action = item.action else {
+                    fail("Could not open Operations to cancel the active conflict.", timer: timer)
+                    return
+                }
+                _ = application.sendAction(action, to: item.target, from: item)
+                return
+            }
+            guard cancel.isEnabled else { return }
+            cancel.performClick(nil)
+            didClickCancelActive = true
+            return
+        }
+        if !didDismissCancelSummary {
+            guard (try? Data(contentsOf: cancelSource)) == Data("source remains".utf8),
+                  (try? Data(contentsOf: cancelDestination)) == Data("destination remains".utf8) else { return }
+            guard let sheet = window.attachedSheet,
+                  containsLabel("Operation cancelled", in: sheet.contentView),
+                  let button = sheet.contentView.flatMap({
+                      findView($0, identifier: "operation-summary-acknowledge", as: NSButton.self)
+                  }) else { return }
+            button.performClick(nil)
+            didDismissCancelSummary = true
+            cancelSummaryDismissedAt = Date()
+            return
+        }
+        let terminationSource = targetPath.appendingPathComponent("termination-conflict.txt")
+        guard let cancelSummaryDismissedAt,
+              Date().timeIntervalSince(cancelSummaryDismissedAt) >= 1 else { return }
+        let terminationDestination = leftPane.navigation.location.appendingPathComponent("termination-conflict.txt")
+        if !didCreateTerminationConflict {
+            guard window.attachedSheet == nil else { return }
+            do {
+                try Data("termination source".utf8).write(to: terminationSource)
+                try Data("termination destination".utf8).write(to: terminationDestination)
+                didCreateTerminationConflict = true
+                rightPane.refresh()
+            } catch {
+                fail("Could not create termination conflict fixtures: \(error.localizedDescription)", timer: timer)
+            }
+            return
+        }
+        if !didStartTerminationConflict {
+            guard let row = rowIndex(named: "termination-conflict.txt", in: rightTable) else { return }
+            rightPane.onActivate?()
+            window.makeFirstResponder(rightTable)
+            rightTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            let selectedSources = rightPane.selectedEntries.map { $0.url.standardizedFileURL }
+            guard rightPane.navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
+                  selectedSources == [terminationSource.standardizedFileURL] else {
+                fail("Termination conflict source selection or destination pane was not deterministic: location=\(rightPane.navigation.location.path), selected=\(selectedSources.map(\.path)).", timer: timer)
+                return
+            }
+            rightTable.keyDown(with: f5Event(for: window))
+            didStartTerminationConflict = true
+            terminationConflictStartedAt = Date()
+            return
+        }
+        if didRequestTermination {
+            guard window.attachedSheet == nil,
+                  operationState(named: "termination-conflict.txt", in: terminationOperationTable) == "Cancelled",
+                  (try? Data(contentsOf: terminationSource)) == Data("termination source".utf8),
+                  (try? Data(contentsOf: terminationDestination)) == Data("termination destination".utf8) else { return }
+            succeeded = true
+            print("SMOKE PASS: existing native regressions plus Cancel Active conflict dismissal and deferred termination during an open conflict passed.")
+            fflush(stdout)
+            timer.invalidate()
+            stopApplication()
+            return
+        }
+        guard let sheet = window.attachedSheet,
+              containsLabel("An item already exists", in: sheet.contentView) else {
+            if Date().timeIntervalSince(terminationConflictStartedAt ?? Date()) > 8 {
+                let ops = application.windows.first(where: { $0.title == "Operations" })
+                let table = ops.flatMap { owner in owner.contentView.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) } }
+                fail("Termination conflict did not remain open (sheetText=\(window.attachedSheet?.contentView.flatMap { containsLabel("An item already exists", in: $0) } ?? false), destination=\(terminationDestination.path), operationState=\(operationState(named: "termination-conflict.txt", in: table))).", timer: timer)
+            }
+            return
+        }
+        let ops = application.windows.first(where: { $0.title == "Operations" })
+        let table = ops.flatMap { owner in owner.contentView.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) } }
+        let state = operationState(named: "termination-conflict.txt", in: table)
+        guard state == "Running" || state == "Paused" else {
+            if state == "Cancelled" {
+                fail("Termination conflict copy was cancelled before its conflict sheet could be tested.", timer: timer)
+            }
+            return
+        }
+        guard (try? Data(contentsOf: terminationSource)) == Data("termination source".utf8),
+              (try? Data(contentsOf: terminationDestination)) == Data("termination destination".utf8) else {
+            fail("Termination conflict changed source or destination bytes before cancellation.", timer: timer)
+            return
+        }
+        terminationOperationTable = table
+        guard appDelegate.applicationShouldTerminate(application) == .terminateLater else {
+            fail("applicationShouldTerminate did not defer termination while a conflict sheet was open.", timer: timer)
+            return
+        }
+        didRequestTermination = true
+    }
+    private func operationState(named name: String, in table: NSTableView?) -> String {
+        guard let table,
+              let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }),
+              let stateColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-state" }) else { return "unavailable" }
+        for row in 0..<table.numberOfRows {
+            let nameView = table.view(atColumn: nameColumn, row: row, makeIfNecessary: true)
+            let nameText = (nameView as? NSTableCellView)?.textField?.stringValue ?? (nameView as? NSTextField)?.stringValue
+            guard nameText?.contains(name) == true else { continue }
+            let stateView = table.view(atColumn: stateColumn, row: row, makeIfNecessary: true)
+            return (stateView as? NSTableCellView)?.textField?.stringValue ?? (stateView as? NSTextField)?.stringValue ?? "unknown"
+        }
+        return "not listed"
     }
     private func startSupersededFailureRegression() {
         let listing = SupersededFailureListing()
@@ -779,8 +965,14 @@ private final class AppKitSmoke {
         }
         return nil
     }
+    private func containsLabel(_ text: String, in view: NSView?) -> Bool {
+        guard let view else { return false }
+        if let field = view as? NSTextField, field.stringValue == text { return true }
+        return view.subviews.contains { containsLabel(text, in: $0) }
+    }
 
     private func fail(_ message: String, timer: Timer) {
+        succeeded = false
         timer.invalidate()
         fputs("SMOKE FAIL: \(message)\n", stderr)
         stopApplication()

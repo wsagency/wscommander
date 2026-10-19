@@ -160,6 +160,15 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var cancelRequested = false
     }
 
+    private struct PendingConflict {
+        let token: UUID
+        let alert: NSAlert
+        let window: NSWindow
+        let continuation: CheckedContinuation<ConflictResolution, Never>
+    }
+
+    private var pendingConflict: PendingConflict?
+    private var conflictGeneration = UUID()
     private let tokenRelay = OperationTokenRelay()
     private let progressRegistry = ProgressCoalescerRegistry()
     private var ownerWindow: NSWindow?
@@ -258,6 +267,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     func cancelOperationsForTermination(completion: @escaping () -> Void) {
+        cancelOutstandingConflict()
         isTerminating = true
         terminationCompletion = completion
         isQueuePaused = true
@@ -291,6 +301,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === operationsPanel else { return true }
+        if isTerminating { return true }
         sender.orderOut(nil)
         return false
     }
@@ -347,6 +358,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         guard let activeOperationID,
               let row = rows.first(where: { $0.id == activeOperationID }),
               let queueID = row.queueID else { return }
+        cancelOutstandingConflict()
         if let index = rows.firstIndex(where: { $0.id == activeOperationID }) {
             rows[index].cancelRequested = true
             rows[index].state = .cancelled
@@ -414,11 +426,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     private func finishTerminationIfReady() async {
-        guard let terminationCompletion else { return }
         let snapshot = await queue.snapshot()
-        guard snapshot.operations.allSatisfy({ !Self.isPending($0.state) }) else { return }
-        self.terminationCompletion = nil
-        terminationCompletion()
+        guard snapshot.operations.allSatisfy({ !Self.isPending($0.state) }),
+              let completion = terminationCompletion else { return }
+        terminationCompletion = nil
+        completion()
     }
 
     private func pruneDisplayedHistory() {
@@ -519,26 +531,47 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     private func resolve(_ conflict: FileConflict) async -> ConflictResolution {
-        await withCheckedContinuation { continuation in
-            guard let ownerWindow else {
-                continuation.resume(returning: .cancelRemaining)
-                return
-            }
-            let alert = NSAlert()
-            alert.alertStyle = .warning
-            alert.messageText = "An item already exists"
-            alert.informativeText = "\(conflict.destination.lastPathComponent) already exists at the destination. Choose whether to replace it, skip this item, or cancel the remaining operation."
-            alert.addButton(withTitle: "Replace")
-            alert.addButton(withTitle: "Skip")
-            alert.addButton(withTitle: "Cancel Remaining")
-            alert.beginSheetModal(for: ownerWindow) { response in
-                switch response {
-                case .alertFirstButtonReturn: continuation.resume(returning: .replace)
-                case .alertSecondButtonReturn: continuation.resume(returning: .skip)
-                default: continuation.resume(returning: .cancelRemaining)
+        let token = UUID()
+        conflictGeneration = token
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled,
+                      conflictGeneration == token,
+                      let ownerWindow else {
+                    continuation.resume(returning: .cancelRemaining)
+                    return
+                }
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "An item already exists"
+                alert.informativeText = "\(conflict.destination.lastPathComponent) already exists at the destination. Choose whether to replace it, skip this item, or cancel the remaining operation."
+                alert.addButton(withTitle: "Replace")
+                alert.addButton(withTitle: "Skip")
+                alert.addButton(withTitle: "Cancel Remaining")
+                pendingConflict = PendingConflict(token: token, alert: alert, window: ownerWindow, continuation: continuation)
+                alert.beginSheetModal(for: ownerWindow) { [weak self] response in
+                    guard let self, let pending = self.pendingConflict, pending.token == token else { return }
+                    self.pendingConflict = nil
+                    switch response {
+                    case .alertFirstButtonReturn: pending.continuation.resume(returning: .replace)
+                    case .alertSecondButtonReturn: pending.continuation.resume(returning: .skip)
+                    default: pending.continuation.resume(returning: .cancelRemaining)
+                    }
                 }
             }
+        } onCancel: { [weak self] in
+            Task { @MainActor [weak self] in self?.cancelOutstandingConflict(token: token) }
         }
+    }
+
+    private func cancelOutstandingConflict(token: UUID? = nil) {
+        guard let pending = pendingConflict,
+              token == nil || pending.token == token else { return }
+        pendingConflict = nil
+        conflictGeneration = UUID()
+        pending.continuation.resume(returning: .cancelRemaining)
+        pending.alert.window.orderOut(nil)
+        pending.window.endSheet(pending.alert.window, returnCode: .alertThirdButtonReturn)
     }
 
     private static func isPending(_ state: FileOperationQueueState) -> Bool {
