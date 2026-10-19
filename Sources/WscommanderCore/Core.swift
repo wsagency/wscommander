@@ -116,29 +116,18 @@ public protocol DirectoryListing: Sendable {
 }
 
 public struct LocalDirectoryListing: DirectoryListing {
+    private static let bufferSize = 256 * 1024
+
     public init() {}
 
     public func list(_ directory: URL) async throws -> [FileEntry] {
         let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
-            let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [])
-            var result: [FileEntry] = []
-            result.reserveCapacity(urls.count)
-            for url in urls {
-                try Task.checkCancellation()
-                var fileStat = stat()
-                guard lstat(url.path, &fileStat) == 0 else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-                let mode = fileStat.st_mode
-                let isDirectory = mode & S_IFMT == S_IFDIR
-                let hidden = url.lastPathComponent.hasPrefix(".") || fileStat.st_flags & UInt32(UF_HIDDEN) != 0
-                let symbolicLink = mode & S_IFMT == S_IFLNK
-                let attributes = "\((isDirectory ? "d" : "-"))\((mode & S_IRUSR != 0) ? "r" : "-")\((mode & S_IWUSR != 0) ? "w" : "-")\((mode & S_IXUSR != 0) ? "x" : "-")\(hidden ? "h" : "")\(symbolicLink ? "l" : "")"
-                let modifiedAt = Date(timeIntervalSince1970: TimeInterval(fileStat.st_mtimespec.tv_sec) + TimeInterval(fileStat.st_mtimespec.tv_nsec) / 1_000_000_000)
-                result.append(FileEntry(url: url, name: url.lastPathComponent, isDirectory: isDirectory, size: isDirectory ? 0 : Int64(fileStat.st_size), modifiedAt: modifiedAt, attributes: attributes))
+            do {
+                return try Self.bulkList(directory)
+            } catch let error as POSIXError where error.code == .ENOTSUP {
+                return try Self.fileManagerList(directory)
             }
-            return result
         }
         return try await withTaskCancellationHandler {
             try await task.value
@@ -147,6 +136,142 @@ public struct LocalDirectoryListing: DirectoryListing {
         }
     }
 
+    private static func fileManagerList(_ directory: URL) throws -> [FileEntry] {
+        let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [])
+        var result: [FileEntry] = []
+        result.reserveCapacity(urls.count)
+        for url in urls {
+            try Task.checkCancellation()
+            var fileStat = stat()
+            guard lstat(url.path, &fileStat) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            result.append(makeEntry(url: url, name: url.lastPathComponent, mode: fileStat.st_mode, flags: fileStat.st_flags,
+                                    size: fileStat.st_size, seconds: fileStat.st_mtimespec.tv_sec, nanoseconds: fileStat.st_mtimespec.tv_nsec))
+        }
+        return result
+    }
+
+    private static func bulkList(_ directory: URL) throws -> [FileEntry] {
+        let fd = open(directory.path, O_RDONLY | O_DIRECTORY)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS) | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_OBJTYPE) |
+            UInt32(ATTR_CMN_MODTIME) | UInt32(ATTR_CMN_ACCESSMASK) | UInt32(ATTR_CMN_FLAGS) |
+            UInt32(ATTR_CMN_FILEID) | UInt32(ATTR_CMN_ERROR)
+        attributes.fileattr = UInt32(ATTR_FILE_DATALENGTH)
+
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
+        defer { buffer.deallocate() }
+        var result: [FileEntry] = []
+        while true {
+            try Task.checkCancellation()
+            let count = getattrlistbulk(fd, &attributes, buffer, bufferSize, 0)
+            if count < 0 {
+                let code = errno
+                if code == ENOTSUP { throw POSIXError(.ENOTSUP) }
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+            }
+            if count == 0 { break }
+
+            var cursor = buffer
+            for _ in 0..<count {
+                let recordLength = Int(cursor.loadUnaligned(as: UInt32.self))
+                guard recordLength >= MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size,
+                      recordLength <= bufferSize else { throw POSIXError(.EIO) }
+                let recordEnd = cursor.advanced(by: recordLength)
+                var field = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                let returned = field.loadUnaligned(as: attribute_set_t.self)
+                field = field.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                var name: String?
+                var objectType: fsobj_type_t = 0
+                var mode: UInt32 = 0
+                var flags: UInt32 = 0
+                var seconds: Int64 = 0
+                var nanoseconds: Int64 = 0
+                var size: Int64 = 0
+                var entryError: Int32 = 0
+
+                if returned.commonattr & UInt32(ATTR_CMN_NAME) != 0 {
+                    let reference = field.loadUnaligned(as: attrreference_t.self)
+                    let nameStart = field.advanced(by: Int(reference.attr_dataoffset))
+                    let nameLength = Int(reference.attr_length)
+                    guard nameLength > 0, nameStart >= field, nameStart.advanced(by: nameLength) <= recordEnd else {
+                        throw POSIXError(.EIO)
+                    }
+                    let bytes = UnsafeBufferPointer(start: nameStart.assumingMemoryBound(to: UInt8.self), count: nameLength)
+                    name = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+                    field = field.advanced(by: MemoryLayout<attrreference_t>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_OBJTYPE) != 0 {
+                    objectType = field.loadUnaligned(as: fsobj_type_t.self)
+                    field = field.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_MODTIME) != 0 {
+                    let time = field.loadUnaligned(as: timespec.self)
+                    seconds = Int64(time.tv_sec)
+                    nanoseconds = Int64(time.tv_nsec)
+                    field = field.advanced(by: MemoryLayout<timespec>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_ACCESSMASK) != 0 {
+                    mode = field.loadUnaligned(as: UInt32.self)
+                    field = field.advanced(by: MemoryLayout<UInt32>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_FLAGS) != 0 {
+                    flags = field.loadUnaligned(as: UInt32.self)
+                    field = field.advanced(by: MemoryLayout<UInt32>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_FILEID) != 0 {
+                    field = field.advanced(by: MemoryLayout<UInt64>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_ERROR) != 0 {
+                    entryError = field.loadUnaligned(as: Int32.self)
+                    field = field.advanced(by: MemoryLayout<Int32>.size)
+                }
+                if returned.fileattr & UInt32(ATTR_FILE_DATALENGTH) != 0 {
+                    size = field.loadUnaligned(as: Int64.self)
+                }
+                guard field <= recordEnd, let name else { throw POSIXError(.EIO) }
+                if entryError != 0 {
+                    throw POSIXError(POSIXErrorCode(rawValue: entryError) ?? .EIO)
+                }
+                let directoryType = objectType == VDIR.rawValue
+                let symbolicLink = objectType == VLNK.rawValue
+                // URLResourceValues.isDirectory follows symlink targets; preserve that behavior
+                // for symlinks while bulk metadata reports the link object's own type.
+                let isDirectory = directoryType || (symbolicLink && isDirectoryTarget(fd: fd, name: name))
+                let url = directory.appendingPathComponent(name, isDirectory: isDirectory)
+                let hidden = name.hasPrefix(".") || flags & UInt32(UF_HIDDEN) != 0
+                let attributes = "\((directoryType ? "d" : "-"))\((mode & UInt32(S_IRUSR) != 0) ? "r" : "-")\((mode & UInt32(S_IWUSR) != 0) ? "w" : "-")\((mode & UInt32(S_IXUSR) != 0) ? "x" : "-")\(hidden ? "h" : "")\(symbolicLink ? "l" : "")"
+                result.append(FileEntry(url: url, name: name, isDirectory: isDirectory,
+                                        size: directoryType ? 0 : size,
+                                        modifiedAt: Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanoseconds) / 1_000_000_000),
+                                        attributes: attributes))
+                cursor = recordEnd
+            }
+        }
+        return result
+    }
+
+    private static func isDirectoryTarget(fd: Int32, name: String) -> Bool {
+        var targetStat = stat()
+        return fstatat(fd, name, &targetStat, 0) == 0 && targetStat.st_mode & S_IFMT == S_IFDIR
+    }
+
+    private static func makeEntry(url: URL, name: String, mode: mode_t, flags: UInt32, size: off_t,
+                                  seconds: Int, nanoseconds: Int) -> FileEntry {
+        let isDirectory = mode & S_IFMT == S_IFDIR
+        let hidden = name.hasPrefix(".") || flags & UInt32(UF_HIDDEN) != 0
+        let symbolicLink = mode & S_IFMT == S_IFLNK
+        let attributes = "\((isDirectory ? "d" : "-"))\((mode & S_IRUSR != 0) ? "r" : "-")\((mode & S_IWUSR != 0) ? "w" : "-")\((mode & S_IXUSR != 0) ? "x" : "-")\(hidden ? "h" : "")\(symbolicLink ? "l" : "")"
+        return FileEntry(url: url, name: name, isDirectory: isDirectory, size: isDirectory ? 0 : Int64(size),
+                         modifiedAt: Date(timeIntervalSince1970: TimeInterval(seconds) + TimeInterval(nanoseconds) / 1_000_000_000),
+                         attributes: attributes)
+    }
 }
 
 public enum FileNamePattern {

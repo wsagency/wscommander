@@ -27,3 +27,15 @@ The first attempt is not a verified cold filesystem-cache result: fixtures had j
 ## Follow-up after adding listing attributes
 
 On the same host and fixture volume, `LocalDirectoryListing` now derives size, modification date, directory kind, and the displayed mode/hidden/symlink attribute string from one detached `lstat` per entry instead of fetching resource values and then performing a second attribute lookup. The same benchmark script passed count and uniqueness checks for every fixture. Warm p50/p95 were 0.005499/0.009963 s (1,000), 0.063141/0.065624 s (10,000), and 0.723513/0.747354 s (100,000); the 100k p50 is 47.1% above the prior 0.491731 s baseline. The increase is the measured cost of eagerly populating the Attributes column, not main-thread cell I/O; optimizing attribute collection without losing required mode data remains warranted. First-process-call attempts were 0.016823, 0.075896, and 0.693104 s respectively. The same caveat applies: these are not verified cold-cache measurements.
+
+## After switching to `getattrlistbulk`
+
+Re-ran `Benchmarks/run-listing-benchmark.sh` from the isolated worktree on the same Mac17,2 arm64 host and local APFS volume. The benchmark compiles the production `Core.swift` listing implementation with `swiftc -O`, creates local 1k/10k/100k directories with every tenth entry a directory, measures one first-call attempt plus 10 warm repetitions per size, and validates count and unique names. The implementation now opens the directory once and consumes 256 KiB batches of bulk metadata; timings include listing and `FileEntry` construction, not fixture creation, build, UI, or sorting.
+
+| Entries | First-call attempt | Warm p50 | Warm p95 | Correctness |
+|---:|---:|---:|---:|---|
+| 1,000 | 0.008744 s | 0.002610 s | 0.005624 s | PASS |
+| 10,000 | 0.052603 s | 0.029931 s | 0.031353 s | PASS |
+| 100,000 | 0.356513 s | 0.328030 s | 0.334024 s | PASS |
+
+Warm p50/p95 use nearest-rank order statistics (for 10 repetitions, ranks 5 and 10). The 100k p50 is 33.3% below the prior 0.491731 s baseline and 54.7% below the 0.723513 s lstat-per-entry result. First-call attempts are not verified cold-cache timings; the OS cache was not evicted.

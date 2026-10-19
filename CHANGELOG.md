@@ -16,3 +16,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Debug and Release home-safety smoke verifies rich columns and sort direction, parent-row Return, Insert advance/selection, semicolon Select Group, status text, F7 folder creation/selection, Home volume navigation, pane swapping, tab history, paused F5 copies, Inspector, FSEvents, conflict cancellation, and preservation of ordinary HOME.
 - Hardened the AppKit smoke to create and clean up only its own verified temporary home, and added a fake-HOME regression script that checks an ordinary home and workspace file remain untouched.
 - Added core test, AppKit smoke, UI-test, and listing benchmark entry points; current verification evidence and measured listing timings are described in the product plan and performance results.
+
+### Performance
+
+- Replaced per-entry `lstat` directory metadata calls with 256 KiB `getattrlistbulk` batches, preserving listing metadata while reducing the 100k-entry warm p50 from 0.724 s to 0.328 s.

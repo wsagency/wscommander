@@ -149,6 +149,7 @@ final class DirectoryViewTests: XCTestCase {
         XCTAssertTrue(hidden.attributes.contains("h"))
     }
 
+
     func testWildcardPatternsSupportMultiplePatternsAndQuestionMark() {
         let matcher = FileNamePattern.Matcher(patterns: "*.md; *.txt")
         XCTAssertTrue(matcher.matches("Notes.TXT"))
@@ -167,6 +168,71 @@ final class DirectoryViewTests: XCTestCase {
         let view = DirectoryView(entries: entries, sort: .nameAscending, filter: "REP")
         XCTAssertEqual(view.entries.map(\.name), ["Report.txt"])
         XCTAssertEqual(entries.count, 2)
+    }
+}
+final class LocalDirectoryListingParityTests: XCTestCase {
+    func testBulkListingMatchesFileManagerMetadataAndPreservesNames() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let file = directory.appendingPathComponent("regular.bin")
+        try Data("sized payload".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0o751, .modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: file.path)
+        let folder = directory.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let hidden = directory.appendingPathComponent(".hidden")
+        try Data("hidden".utf8).write(to: hidden)
+        let nfdName = "cafe\u{301}.txt"
+        let unicode = directory.appendingPathComponent(nfdName)
+        try Data("unicode".utf8).write(to: unicode)
+        try FileManager.default.createSymbolicLink(atPath: directory.appendingPathComponent("file-link").path, withDestinationPath: file.path)
+        try FileManager.default.createSymbolicLink(atPath: directory.appendingPathComponent("folder-link").path, withDestinationPath: folder.path)
+
+        let expectedNames = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .map(\.lastPathComponent)
+        let entries = try await LocalDirectoryListing().list(directory)
+        XCTAssertEqual(Set(entries.map(\.name)), Set(expectedNames))
+        XCTAssertEqual(entries.count, expectedNames.count)
+
+        let values = try file.resourceValues(forKeys: [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey])
+        let entry = try XCTUnwrap(entries.first { $0.name == file.lastPathComponent })
+        XCTAssertEqual(entry.url, directory.appendingPathComponent(file.lastPathComponent, isDirectory: false))
+        XCTAssertEqual(entry.isDirectory, values.isDirectory ?? false)
+        XCTAssertEqual(entry.size, Int64(values.fileSize ?? -1))
+        XCTAssertEqual(entry.modifiedAt, values.contentModificationDate)
+        XCTAssertEqual(entry.attributes, "-rwx")
+
+        let folderEntry = try XCTUnwrap(entries.first { $0.name == "folder" })
+        XCTAssertTrue(folderEntry.isDirectory)
+        XCTAssertEqual(folderEntry.size, 0)
+        XCTAssertTrue(folderEntry.attributes.hasPrefix("d"))
+        let hiddenEntry = try XCTUnwrap(entries.first { $0.name == ".hidden" })
+        XCTAssertTrue(hiddenEntry.attributes.contains("h"))
+        let fileLink = try XCTUnwrap(entries.first { $0.name == "file-link" })
+        XCTAssertFalse(fileLink.isDirectory)
+        XCTAssertTrue(fileLink.attributes.hasSuffix("l"))
+        XCTAssertEqual(fileLink.size, Int64(try FileManager.default.destinationOfSymbolicLink(atPath: fileLink.url.path).utf8.count))
+        let folderLink = try XCTUnwrap(entries.first { $0.name == "folder-link" })
+        XCTAssertTrue(folderLink.isDirectory)
+        XCTAssertTrue(folderLink.attributes.hasSuffix("l"))
+        XCTAssertEqual(folderLink.size, Int64(try FileManager.default.destinationOfSymbolicLink(atPath: folderLink.url.path).utf8.count))
+    }
+
+    func testEmptyDirectoryAndPreCancelledListing() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let emptyEntries = try await LocalDirectoryListing().list(directory)
+        XCTAssertTrue(emptyEntries.isEmpty)
+
+        let task = Task { try await LocalDirectoryListing().list(directory) }
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("Expected cancelled listing")
+        } catch is CancellationError {
+        }
     }
 }
 
