@@ -23,3 +23,7 @@ Times are seconds. Warm p50/p95 use nearest-rank order statistics (for 10 runs, 
 | 100,000 | 0.504438 | 0.506798, 0.491731, 0.497865, 0.517216, 0.484751, 0.479540, 0.484402, 0.505564, 0.510462, 0.478067 | 0.491731 | 0.517216 | 100,000 entries; PASS |
 
 The first attempt is not a verified cold filesystem-cache result: fixtures had just been generated, and macOS cache eviction was not attempted. Warm repetitions can reflect OS metadata/data caching. Timings cover listing only, not app/UI startup, presentation, first-visible latency, memory, or CPU. Build and fixture generation are outside the measured intervals.
+
+## Follow-up after adding listing attributes
+
+On the same host and fixture volume, `LocalDirectoryListing` now derives size, modification date, directory kind, and the displayed mode/hidden/symlink attribute string from one detached `lstat` per entry instead of fetching resource values and then performing a second attribute lookup. The same benchmark script passed count and uniqueness checks for every fixture. Warm p50/p95 were 0.005499/0.009963 s (1,000), 0.063141/0.065624 s (10,000), and 0.723513/0.747354 s (100,000); the 100k p50 is 47.1% above the prior 0.491731 s baseline. The increase is the measured cost of eagerly populating the Attributes column, not main-thread cell I/O; optimizing attribute collection without losing required mode data remains warranted. First-process-call attempts were 0.016823, 0.075896, and 0.693104 s respectively. The same caveat applies: these are not verified cold-cache measurements.

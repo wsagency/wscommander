@@ -1,15 +1,50 @@
 import AppKit
+import UniformTypeIdentifiers
 import WscommanderCore
+import Darwin
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+final class CommanderWorkspaceViewController: NSViewController {
+    let splitController: NSSplitViewController
+    private let functionBar: NSStackView
+
+    init(splitController: NSSplitViewController, functionBar: NSStackView) {
+        self.splitController = splitController
+        self.functionBar = functionBar
+        super.init(nibName: nil, bundle: nil)
+        addChild(splitController)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func loadView() {
+        let root = NSView()
+        let split = splitController.view
+        split.translatesAutoresizingMaskIntoConstraints = false
+        functionBar.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(split)
+        root.addSubview(functionBar)
+        NSLayoutConstraint.activate([
+            split.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            split.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            split.topAnchor.constraint(equalTo: root.topAnchor),
+            split.bottomAnchor.constraint(equalTo: functionBar.topAnchor),
+            functionBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            functionBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            functionBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            functionBar.heightAnchor.constraint(equalToConstant: 27)
+        ])
+        view = root
+    }
+}
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate {
     private var window: NSWindow!
     private var splitController: NSSplitViewController!
     private var leftPane: PaneViewController!
     private var rightPane: PaneViewController!
     private var store: WorkspaceStore!
     private var operationPresenter = FileOperationPresenter()
-    private var sort: DirectorySort = .nameAscending
     private var showHiddenFiles = false
     private var persistenceWorkItem: DispatchWorkItem?
     private var activePaneIndex = 0
@@ -17,6 +52,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var batchRenameWindowController: BatchRenameWindowController?
     private var fileInspectorWindowController: FileInspectorWindowController?
     private var operationSummaries: [FileOperationReport] = []
+    private var folderSelectionAfterSummary: (url: URL, pane: PaneViewController, name: String)?
     private var isShowingOperationSummary = false
     private var isTerminating = false
 
@@ -25,10 +61,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             .appendingPathComponent("Wscommander", isDirectory: true)
         store = WorkspaceStore(fileURL: support.appendingPathComponent("workspace.json"))
         let saved = (try? store.load()) ?? WorkspaceState(leftPath: NSHomeDirectory(), rightPath: NSHomeDirectory())
-        sort = saved.sort
         showHiddenFiles = saved.showHiddenFiles
-        leftPane = PaneViewController(paneID: "left", tabPaths: saved.leftTabPaths, activeTabIndex: saved.leftActiveTabIndex, sort: sort, showHidden: showHiddenFiles, recents: saved.recentPaths)
-        rightPane = PaneViewController(paneID: "right", tabPaths: saved.rightTabPaths, activeTabIndex: saved.rightActiveTabIndex, sort: sort, showHidden: showHiddenFiles, recents: saved.recentPaths)
+        leftPane = PaneViewController(paneID: "left", tabPaths: saved.leftTabPaths, activeTabIndex: saved.leftActiveTabIndex, sort: saved.leftSort, showHidden: showHiddenFiles, recents: saved.recentPaths)
+        rightPane = PaneViewController(paneID: "right", tabPaths: saved.rightTabPaths, activeTabIndex: saved.rightActiveTabIndex, sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentPaths)
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
 
@@ -49,7 +84,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         window.title = "Wscommander"
         window.minSize = NSSize(width: 920, height: 520)
         window.delegate = self
-        window.contentViewController = splitController
+        window.contentViewController = CommanderWorkspaceViewController(splitController: splitController, functionBar: makeFunctionBar())
+        let toolbar = NSToolbar(identifier: "Wscommander.Toolbar")
+        toolbar.delegate = self
+        toolbar.displayMode = .iconOnly
+        window.toolbar = toolbar
         window.setFrame(savedFrame, display: false)
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
@@ -90,6 +129,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         pane.onCreateFolder = { [weak self] in self?.createFolder() }
         pane.onTrash = { [weak self] in self?.trashSelection() }
         pane.onInspect = { [weak self] in self?.inspectSelectedFile(nil) }
+        pane.onEdit = { [weak self] in self?.editSelectedFile(nil) }
+        pane.onCreateTextFile = { [weak self] in self?.createTextFile(nil) }
+        pane.onSortChanged = { [weak self] in self?.persistWorkspace() }
+        pane.onSelectGroup = { [weak self] in self?.promptForGroupSelection(selecting: true) }
+        pane.onUnselectGroup = { [weak self] in self?.promptForGroupSelection(selecting: false) }
+        pane.onInvertSelection = { [weak self] in self?.activePane.invertSelection() }
     }
 
     private func setActivePane(_ index: Int) {
@@ -101,6 +146,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func switchPane() {
         setActivePane(activePaneIndex == 0 ? 1 : 0)
         activePane.focusTable()
+    }
+    private func makeFunctionBar() -> NSStackView {
+        let bar = NSStackView()
+        bar.orientation = .horizontal
+        bar.distribution = .fillEqually
+        bar.spacing = 4
+        for (identifier, title, action) in [
+            ("f3", "F3 View", #selector(inspectSelectedFile(_:))),
+            ("f4", "F4 Edit", #selector(editSelectedFile(_:))),
+            ("f5", "F5 Copy", #selector(copySelection(_:))),
+            ("f6", "F6 Move", #selector(moveSelection(_:))),
+            ("f7", "F7 New Folder", #selector(createFolder(_:))),
+            ("f8", "F8 Delete", #selector(trashSelection(_:))),
+            ("exit", "⌥F4 Exit", #selector(functionExit(_:)))
+        ] {
+            let button = NSButton(title: title, target: self, action: action)
+            button.bezelStyle = .rounded
+            button.setAccessibilityIdentifier("commander-\(identifier)-button")
+            bar.addArrangedSubview(button)
+        }
+        return bar
+    }
+
+    @objc private func functionExit(_ sender: Any?) { NSApplication.shared.terminate(nil) }
+    @objc private func swapPanes(_ sender: Any?) {
+        leftPane.exchangeContents(with: rightPane)
+        persistWorkspace()
+    }
+    @objc private func targetSource(_ sender: Any?) {
+        otherPane.goToLocation(activePane.navigation.location)
     }
     @objc private func createPaneTab(_ sender: Any?) { activePane.createTab() }
     @objc private func closeActiveTab(_ sender: Any?) { activePane.closeTab() }
@@ -167,6 +242,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         controller.showWindow(self)
         controller.window?.makeKeyAndOrderFront(self)
     }
+    @objc private func editSelectedFile(_ sender: Any?) {
+        guard let entry = activePane.selectedEntries.first, !entry.isDirectory else {
+            activePane.setStatus("Select one text file to edit.")
+            return
+        }
+        let type = UTType(filenameExtension: entry.url.pathExtension)
+        guard type?.conforms(to: .text) == true else {
+            activePane.setStatus("The selected file is not recognized as plain text.")
+            return
+        }
+        NSWorkspace.shared.open(entry.url)
+    }
+
+    @objc private func createTextFile(_ sender: Any?) {
+        promptForName(title: "New Text File", message: "Enter a file name.", initialValue: "New Text File.txt") { [weak self] value in
+            guard let self, let name = self.validName(value, in: self.activePane) else { return }
+            let url = self.activePane.navigation.location.appendingPathComponent(name)
+            let descriptor = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH))
+            guard descriptor >= 0 else {
+                self.activePane.setStatus("Could not create \(name); an item with that name may already exist.")
+                return
+            }
+            guard Darwin.close(descriptor) == 0 else {
+                self.activePane.setStatus("Could not finish creating \(name).")
+                return
+            }
+            self.activePane.refresh()
+            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true {
+                NSWorkspace.shared.open(url)
+            } else {
+                self.activePane.setStatus("Created \(name); choose a text-file extension to edit it.")
+            }
+        }
+    }
 
     @objc private func quickLook(_ sender: Any?) { activePane.toggleQuickLook() }
 
@@ -198,8 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func sortDescending(_ sender: Any?) { setSort(.nameDescending) }
 
     private func setSort(_ value: DirectorySort) {
-        sort = value
-        [leftPane, rightPane].forEach { $0.sort = value; $0.updateVisibleRows() }
+        activePane.sort = value
         persistWorkspace()
     }
 
@@ -228,14 +336,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    @objc private func selectGroupMenu(_ sender: Any?) { promptForGroupSelection(selecting: true) }
+    @objc private func unselectGroupMenu(_ sender: Any?) { promptForGroupSelection(selecting: false) }
+    private func promptForGroupSelection(selecting: Bool) {
+        promptForName(title: selecting ? "Select Group" : "Unselect Group", message: "Enter wildcard patterns (separate multiple patterns with semicolons).", initialValue: "*.txt") { [weak self] pattern in
+            guard let self, let pattern, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            self.activePane.selectGroup(pattern: pattern, selecting: selecting)
+        }
+    }
     private func createFolder() {
         promptForName(title: "New Folder", message: "Enter a name for the new folder.", initialValue: "") { [weak self] name in
             guard let self, let name = self.validName(name, in: self.activePane) else { return }
-            let location = self.activePane.navigation.location.appendingPathComponent(name, isDirectory: true)
-            self.run(.createDirectory(at: location))
+            let pane = self.activePane
+            let location = pane.navigation.location.appendingPathComponent(name, isDirectory: true)
+            pane.selectEntry(named: name)
+            self.folderSelectionAfterSummary = (location, pane, name)
+            self.run(.createDirectory(at: location)) { pane.refresh(selecting: name) }
         }
-    }
 
+    }
     private func validName(_ input: String?, in pane: PaneViewController) -> String? {
         guard let name = input?.trimmingCharacters(in: .whitespacesAndNewlines),
               !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains(":"), !name.contains("\0") else {
@@ -276,11 +395,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    private func run(_ operation: FileOperation) {
+    private func run(_ operation: FileOperation, afterRefresh: (() -> Void)? = nil) {
         operationPresenter.run(operation, in: window) { [weak self] report in
             guard let self else { return }
             leftPane.refresh()
             rightPane.refresh()
+            afterRefresh?()
             if !isTerminating { showOperationSummary(report) }
         }
     }
@@ -319,6 +439,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         alert.beginSheetModal(for: window) { [weak self] _ in
             guard let self else { return }
             isShowingOperationSummary = false
+            if let selection = folderSelectionAfterSummary,
+               FileManager.default.fileExists(atPath: selection.url.path) {
+                selection.pane.selectEntry(named: selection.name)
+                folderSelectionAfterSummary = nil
+            }
             DispatchQueue.main.async { [weak self] in self?.presentNextOperationSummary() }
         }
     }
@@ -331,7 +456,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let state = WorkspaceState(
             leftPath: leftPane.navigation.location.path,
             rightPath: rightPane.navigation.location.path,
-            sort: sort,
+            leftSort: leftPane.sort,
+            rightSort: rightPane.sort,
             windowX: window.frame.minX,
             windowY: window.frame.minY,
             windowWidth: window.frame.width,
@@ -353,6 +479,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
     }
 
+    func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        let actions = ["back", "forward", "refresh", "newTab", "find", "batchRename", "operations", "hidden", "swap"].map { NSToolbarItem.Identifier(rawValue: $0) }
+        return Array(actions.prefix(3)) + [.flexibleSpace] + Array(actions.dropFirst(3))
+    }
+
+    func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
+        toolbarDefaultItemIdentifiers(toolbar) + [.space, .flexibleSpace]
+    }
+
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        let definitions: [String: (String, String, Selector)] = [
+            "back": ("Back", "chevron.left", #selector(goBack(_:))),
+            "forward": ("Forward", "chevron.right", #selector(goForward(_:))),
+            "refresh": ("Refresh", "arrow.clockwise", #selector(refresh(_:))),
+            "newTab": ("New Tab", "plus.square", #selector(createPaneTab(_:))),
+            "find": ("Find", "magnifyingglass", #selector(find(_:))),
+            "batchRename": ("Batch Rename", "pencil", #selector(batchRenameSelection(_:))),
+            "operations": ("Operations", "list.bullet.rectangle", #selector(toggleOperations(_:))),
+            "hidden": ("Hidden Files", "eye", #selector(toggleHiddenToolbar(_:))),
+            "swap": ("Swap Panes", "arrow.left.arrow.right", #selector(swapPanes(_:)))
+        ]
+        guard let (label, imageName, action) = definitions[itemIdentifier.rawValue] else { return nil }
+        let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+        item.label = label
+        item.paletteLabel = label
+        item.image = NSImage(systemSymbolName: imageName, accessibilityDescription: label)
+        item.toolTip = label
+        item.target = self
+        item.action = action
+        return item
+    }
+
+    @objc private func toggleHiddenToolbar(_ sender: Any?) {
+        showHiddenFiles.toggle()
+        [leftPane, rightPane].forEach { $0.showHiddenFiles = showHiddenFiles; $0.refresh() }
+        persistWorkspace()
+    }
     private func installMenus() {
         let main = NSMenu()
         let appMenuItem = NSMenuItem()
@@ -388,6 +551,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         folder.target = self
         let trash = file.addItem(withTitle: "Move to Trash", action: #selector(trashSelection(_:)), keyEquivalent: "")
         trash.target = self
+        let editFile = file.addItem(withTitle: "Edit Selected Text File", action: #selector(editSelectedFile(_:)), keyEquivalent: "\u{F70D}")
+        editFile.target = self
+        let newText = file.addItem(withTitle: "New Text File…", action: #selector(createTextFile(_:)), keyEquivalent: "\u{F70D}")
+        newText.keyEquivalentModifierMask = .shift
+        newText.target = self
         file.addItem(.separator())
         let reveal = file.addItem(withTitle: "Reveal in Finder", action: #selector(revealInFinder(_:)), keyEquivalent: "")
         reveal.target = self
@@ -415,6 +583,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        let selectGroup = edit.addItem(withTitle: "Select Group…", action: #selector(selectGroupMenu(_:)), keyEquivalent: "=")
+        selectGroup.keyEquivalentModifierMask = .command
+        selectGroup.target = self
+        let unselectGroup = edit.addItem(withTitle: "Unselect Group…", action: #selector(unselectGroupMenu(_:)), keyEquivalent: "-")
+        unselectGroup.keyEquivalentModifierMask = .command
+        unselectGroup.target = self
         editMenuItem.submenu = edit
 
         let navigateMenuItem = NSMenuItem()
@@ -434,6 +608,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let refresh = navigate.addItem(withTitle: "Refresh", action: #selector(refresh(_:)), keyEquivalent: "r")
         refresh.keyEquivalentModifierMask = .command
         refresh.target = self
+        let swap = navigate.addItem(withTitle: "Swap Panes", action: #selector(swapPanes(_:)), keyEquivalent: "u")
+        swap.keyEquivalentModifierMask = .command
+        swap.target = self
+        let target = navigate.addItem(withTitle: "Target = Source", action: #selector(targetSource(_:)), keyEquivalent: "s")
+        target.keyEquivalentModifierMask = [.command, .option]
+        target.target = self
         navigate.addItem(.separator())
         let nextTab = navigate.addItem(withTitle: "Next Tab", action: #selector(goToNextTab(_:)), keyEquivalent: "\u{F703}")
         nextTab.keyEquivalentModifierMask = [.command, .option]

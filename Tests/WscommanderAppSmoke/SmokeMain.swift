@@ -79,7 +79,9 @@ enum WscommanderAppSmoke {
             for location in [leftLocation, rightLocation, targetLocation] {
                 try FileManager.default.createDirectory(at: location, withIntermediateDirectories: true)
             }
+            try FileManager.default.createDirectory(at: leftLocation.appendingPathComponent("Projects", isDirectory: true), withIntermediateDirectories: false)
             try Data("left fixture".utf8).write(to: leftLocation.appendingPathComponent("left-marker.txt"))
+            try Data("Project notes for visual review".utf8).write(to: leftLocation.appendingPathComponent("notes.md"))
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
 
@@ -111,6 +113,20 @@ private final class AppKitSmoke {
     private let deadline = Date().addingTimeInterval(120)
     private var timer: Timer?
     private var didSwitchPane = false
+    private var didCheckTrancheOneUI = false
+    private var didStartF7Prompt = false
+    private var didConfirmF7Prompt = false
+    private var didVerifyF7Folder = false
+    private var didVerifyHomeVolumeSelection = false
+    private var didStartHomeSelection = false
+    private var didRequestHomeRestore = false
+    private var didObserveHomeSelection = false
+    private var didPrepareCollision = false
+    private var didStartCollisionPrompt = false
+    private var didConfirmCollisionPrompt = false
+    private var didRequestCollisionGoUp = false
+    private var collisionGoUpStartedAt: Date?
+    private var didFinishCollisionCheck = false
     private var didCreatePaneTab = false
     private var didVerifyActiveTabClick = false
     private var didNavigatePaneTab = false
@@ -184,30 +200,31 @@ private final class AppKitSmoke {
 
     private func advance(_ timer: Timer) {
         guard Date() < deadline else {
-            let inspectorContent = application.windows.first(where: { $0.title.hasPrefix("File Inspector") && $0.isVisible })?.contentView
-            let digest = inspectorContent.flatMap { findView($0, identifier: "inspector-digest-result", as: NSTextField.self)?.stringValue } ?? "no Inspector window"
-            let fixtureURL = targetPath.appendingPathComponent("target-marker.txt")
-            let fixtureExists = FileManager.default.fileExists(atPath: fixtureURL.path)
-            let fixtureUnchanged = (try? Data(contentsOf: fixtureURL)) == Data("target fixture".utf8)
             let mainWindow = application.windows.first(where: { $0.title == "Wscommander" })
             let attachedSheetTitle = mainWindow?.attachedSheet?.title ?? "none"
-            let externalExists = FileManager.default.fileExists(atPath: leftPath.appendingPathComponent("external-added.txt").path)
             let leftRows = mainWindow?.contentView.flatMap {
                 findView($0, identifier: "left-pane-table", as: CommanderTableView.self)?.numberOfRows
             } ?? -1
+            let leftPane = (mainWindow?.contentViewController as? CommanderWorkspaceViewController)?.splitController.splitViewItems.compactMap { $0.viewController as? PaneViewController }.first
+            let selectedNames = leftPane?.selectedEntries.map(\.name) ?? []
+            let newFolderExists = FileManager.default.fileExists(atPath: leftPath.appendingPathComponent("smoke-created-folder").path)
+            let leftStatus = mainWindow?.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? "missing"
             let rightTableRows = mainWindow?.contentView.flatMap {
                 findView($0, identifier: "right-pane-table", as: CommanderTableView.self)?.numberOfRows
             } ?? -1
-            let cancelSourceExists = FileManager.default.fileExists(atPath: targetPath.appendingPathComponent("cancel-conflict.txt").path)
-            let operationWindow = application.windows.first(where: { $0.title == "Operations" })
-            let operationTable = operationWindow.flatMap { owner in owner.contentView.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) } }
-            let terminationState = operationState(named: "termination-conflict.txt", in: operationTable)
-            fail("Timed out in native smoke: succeeded=\(succeeded), didRequestTermination=\(didRequestTermination), terminationState=\(terminationState), staleErrorRegression=\(didCompleteSupersededFailureRegression), digestStatus=\(digest), didStartDigest=\(didStartDigest), didStartVerify=\(didStartVerify), didStartF5Copy=\(didStartF5Copy), didDismissOperationSummary=\(didDismissOperationSummary), didCreateExternalFile=\(didCreateExternalFile), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), queueSources=\(didCreateQueueSources), queueOpened=\(didOpenOperationsPanel), paused=\(didPauseQueue), firstEnqueued=\(didStartFirstQueuedCopy), secondEnqueued=\(didStartSecondQueuedCopy), destinationsCheckedPaused=\(didCheckPausedDestinations), resumed=\(didResumeQueue), summariesDismissed=\(dismissedQueueSummaries), queueBytesVerified=\(didVerifyQueuedCopies), cancelCreated=\(didCreateCancelConflict), cancelStarted=\(didStartCancelConflict), cancelClicked=\(didClickCancelActive), cancelSummary=\(didDismissCancelSummary), cancelSource=\(cancelSourceExists), terminationCreated=\(didCreateTerminationConflict), terminationStarted=\(didStartTerminationConflict), rightRows=\(rightTableRows), attachedSheet=\(attachedSheetTitle), externalExists=\(externalExists), fixtureExists=\(fixtureExists), fixtureUnchanged=\(fixtureUnchanged), leftRows=\(leftRows).", timer: timer)
+            let paneSnapshot = (mainWindow?.contentViewController as? CommanderWorkspaceViewController)?.splitController.splitViewItems.compactMap { $0.viewController as? PaneViewController } ?? []
+            let paneLocations = paneSnapshot.map { $0.navigation.location.path }
+            let paneTabs = paneSnapshot.map { "\($0.tabs.activeIndex)/\($0.tabs.navigations.count)" }
+            let collisionStatus = mainWindow?.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? "missing"
+            let markerUnchanged = (try? Data(contentsOf: targetPath.appendingPathComponent("target-marker.txt"))) == Data("target fixture".utf8)
+            let diagnostic = "Timed out in native smoke: f7Prompt=\(didStartF7Prompt), f7Confirmed=\(didConfirmF7Prompt), f7Folder=\(didVerifyF7Folder), newFolderExists=\(newFolderExists), selected=\(selectedNames), leftStatus=\(leftStatus), collisionPrepared=\(didPrepareCollision), collisionPrompt=\(didStartCollisionPrompt), collisionConfirmed=\(didConfirmCollisionPrompt), collisionStatus=\(collisionStatus), sentinelUnchanged=\(markerUnchanged), parentRequest=\(didRequestCollisionGoUp), collisionDone=\(didFinishCollisionCheck), homeDone=\(didVerifyHomeVolumeSelection), quickLookOpen=\(didOpenQuickLook), quickLookClosed=\(didCloseQuickLook), indexed=\(didCompleteIndexedSearch), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), paneLocations=\(paneLocations), paneTabs=\(paneTabs), leftRows=\(leftRows), rightRows=\(rightTableRows), sheet=\(attachedSheetTitle)"
+            fail(diagnostic, timer: timer)
             return
         }
         if succeeded { return }
         guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
-              let split = window.contentViewController as? NSSplitViewController else { return }
+              let workspace = window.contentViewController as? CommanderWorkspaceViewController else { return }
+        let split = workspace.splitController
         let panes = split.splitViewItems.compactMap { $0.viewController as? PaneViewController }
         guard panes.count == 2, let content = window.contentView else { return }
         guard let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
@@ -220,7 +237,203 @@ private final class AppKitSmoke {
 
         if !didStartF5Copy {
         if !didSwitchPane {
-            guard leftTable.numberOfRows == 1, rightTable.numberOfRows == 1 else { return }
+            if !didCheckTrancheOneUI {
+                guard leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
+                guard leftTable.tableColumns.map(\.identifier.rawValue) == ["name", "extension", "size", "date", "attributes"],
+                      findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil,
+                      rowIndex(named: "..", in: leftTable) == 0,
+                      let volumeSelector = findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self),
+                      volumeSelector.title != "Recent",
+                      volumeSelector.image != nil,
+                      let status = findView(content, identifier: "pane-left-status", as: NSTextField.self),
+                      status.stringValue.contains("in 0 / 2 files") &&
+                        status.stringValue.contains("0 / 1 folders ·") &&
+                        !status.stringValue.contains("Zero KB") else {
+                    fail("Rich pane UI missing: columns=\(leftTable.tableColumns.map(\.identifier.rawValue)), f7=\(findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil), parent=\(String(describing: rowIndex(named: "..", in: leftTable))), volume=\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.title ?? "missing")/\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.image != nil), status=\(findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing")", timer: timer)
+                    return
+                }
+                guard let nameColumn = leftTable.tableColumns.first(where: { $0.identifier.rawValue == "name" }) else { return }
+                clickHeader(nameColumn, in: leftTable, window: window)
+                guard panes[0].sort == .nameDescending else {
+                    fail("Clicking the Name header did not toggle its sort direction.", timer: timer)
+                    return
+                }
+                panes[0].sort = .nameAscending
+                guard let markerRow = rowIndex(named: "left-marker.txt", in: leftTable) else { return }
+                leftTable.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
+                leftTable.keyDown(with: insertEvent(for: window))
+                guard let noteRow = rowIndex(named: "notes.md", in: leftTable),
+                      panes[0].selectedEntries.map(\.name) == ["notes.md"],
+                      leftTable.selectedRow == noteRow else {
+                    fail("Insert did not toggle the current mark off and advance to the next row.", timer: timer)
+                    return
+                }
+                guard let selectGroup = findMenuItem(title: "Select Group…", in: application.mainMenu),
+                      let action = selectGroup.action,
+                      application.sendAction(action, to: selectGroup.target, from: selectGroup),
+                      let sheet = window.attachedSheet,
+                      containsLabel("Select Group", in: sheet.contentView),
+                      let sheetContent = sheet.contentView,
+                      let patternField = findEditableTextField(sheetContent),
+                      let continueButton = findButton(sheetContent, title: "Continue") else {
+                    fail("Select Group did not open its wildcard prompt.", timer: timer)
+                    return
+                }
+                patternField.stringValue = "*.txt;*.md"
+                continueButton.performClick(nil)
+                guard panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"] else {
+                    fail("Wildcard Select Group did not select all matching fixtures.", timer: timer)
+                    return
+                }
+                guard let swap = findMenuItem(title: "Swap Panes", in: application.mainMenu), let action = swap.action else { return }
+                _ = application.sendAction(action, to: swap.target, from: swap)
+                guard panes[0].navigation.location.standardizedFileURL == rightPath.standardizedFileURL,
+                      panes[1].navigation.location.standardizedFileURL == leftPath.standardizedFileURL else {
+                    fail("Swap Panes did not exchange the pane locations.", timer: timer)
+                    return
+                }
+                _ = application.sendAction(action, to: swap.target, from: swap)
+                window.makeFirstResponder(leftTable)
+                didCheckTrancheOneUI = true
+            }
+            if !didVerifyF7Folder {
+                if !didStartF7Prompt {
+                    guard let button = findView(content, identifier: "commander-f7-button", as: NSButton.self) else { return }
+                    button.performClick(nil)
+                    guard let sheet = window.attachedSheet, containsLabel("New Folder", in: sheet.contentView) else {
+                        fail("The F7 button did not open the New Folder prompt sheet.", timer: timer)
+                        return
+                    }
+                    didStartF7Prompt = true
+                    return
+                }
+                if !didConfirmF7Prompt {
+                    guard let sheet = window.attachedSheet,
+                          let sheetContent = sheet.contentView,
+                          let field = findEditableTextField(sheetContent),
+                          let continueButton = findButton(sheetContent, title: "Continue") else { return }
+                    field.stringValue = "smoke-created-folder"
+                    continueButton.performClick(nil)
+                    didConfirmF7Prompt = true
+                    return
+                }
+                let createdFolder = leftPath.appendingPathComponent("smoke-created-folder", isDirectory: true)
+                guard FileManager.default.fileExists(atPath: createdFolder.path) else { return }
+                if let summary = window.attachedSheet,
+                   let summaryContent = summary.contentView,
+                   let acknowledge = findView(summaryContent, identifier: "operation-summary-acknowledge", as: NSButton.self) {
+                    acknowledge.performClick(nil)
+                    return
+                } else if window.attachedSheet != nil {
+                    return
+                }
+                guard panes[0].selectedEntries.contains(where: { $0.name == "smoke-created-folder" }) else { return }
+                didVerifyF7Folder = true
+            }
+            let createdFolder = leftPath.appendingPathComponent("smoke-created-folder", isDirectory: true)
+            if !didFinishCollisionCheck {
+                let collision = createdFolder.appendingPathComponent("New Text File.txt")
+                let sentinel = targetPath.appendingPathComponent("target-marker.txt")
+                if !didPrepareCollision {
+                    do {
+                        try FileManager.default.createSymbolicLink(at: collision, withDestinationURL: sentinel)
+                    } catch {
+                        fail("Could not create the isolated Shift-F4 collision symlink: \(error.localizedDescription)", timer: timer)
+                        return
+                    }
+                    guard let row = rowIndex(named: "smoke-created-folder", in: leftTable) else { return }
+                    leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    leftTable.keyDown(with: returnEvent(for: window))
+                    didPrepareCollision = true
+                    return
+                }
+                if didRequestCollisionGoUp {
+                    if panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL {
+                        didFinishCollisionCheck = true
+                    } else if let startedAt = collisionGoUpStartedAt, Date().timeIntervalSince(startedAt) > 2 {
+                        let status = findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing"
+                        fail("Parent Return did not commit: location=\(panes[0].navigation.location.path), status=\(status)", timer: timer)
+                    }
+                    return
+                }
+                if panes[0].navigation.location.standardizedFileURL == createdFolder.standardizedFileURL {
+                    if !didStartCollisionPrompt {
+                        leftTable.keyDown(with: shiftF4Event(for: window))
+                        guard let sheet = window.attachedSheet, containsLabel("New Text File", in: sheet.contentView) else {
+                            fail("Shift-F4 did not open its New Text File prompt.", timer: timer)
+                            return
+                        }
+                        didStartCollisionPrompt = true
+                        return
+                    }
+                    if !didConfirmCollisionPrompt {
+                        guard let sheet = window.attachedSheet,
+                              let sheetContent = sheet.contentView,
+                              let continueButton = findButton(sheetContent, title: "Continue") else { return }
+                        continueButton.performClick(nil)
+                        didConfirmCollisionPrompt = true
+                        return
+                    }
+                    let markerBytes = try? Data(contentsOf: sentinel)
+                    guard markerBytes == Data("target fixture".utf8) else {
+                        fail("Shift-F4 changed its existing symlink target: \(markerBytes.map { String(decoding: $0, as: UTF8.self) } ?? "missing").", timer: timer)
+                        return
+                    }
+                    guard (try? FileManager.default.destinationOfSymbolicLink(atPath: collision.path)) == sentinel.path else {
+                        fail("Shift-F4 replaced the existing symbolic link.", timer: timer)
+                        return
+                    }
+                    guard let parentRow = rowIndex(named: "..", in: leftTable) else {
+                        fail("The parent row was not shown for the current directory.", timer: timer)
+                        return
+                    }
+                    leftTable.selectRowIndexes(IndexSet(integer: parentRow), byExtendingSelection: false)
+                    leftTable.keyDown(with: returnEvent(for: window))
+                    guard findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.hasPrefix("Loading ") == true else {
+                        fail("Return on the parent row did not start its directory load.", timer: timer)
+                        return
+                    }
+                    didRequestCollisionGoUp = true
+                    collisionGoUpStartedAt = Date()
+                    return
+                }
+                return
+            }
+            if !didVerifyHomeVolumeSelection {
+                guard let volumeMenu = findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self) else { return }
+                if !didStartHomeSelection {
+                    guard volumeMenu.menu?.items.contains(where: { $0.title == "Home" && $0.representedObject as? String == NSHomeDirectory() }) == true else {
+                        fail("The volume popup did not offer Home.", timer: timer)
+                        return
+                    }
+                    volumeMenu.selectItem(withTitle: "Home")
+                    guard let action = volumeMenu.action,
+                          application.sendAction(action, to: volumeMenu.target, from: volumeMenu) else {
+                        fail("Selecting Home from the volume popup did not dispatch navigation.", timer: timer)
+                        return
+                    }
+                    didStartHomeSelection = true
+                    return
+                }
+                let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).standardizedFileURL
+                if !didObserveHomeSelection {
+                    guard panes[0].navigation.location.standardizedFileURL == home else { return }
+                    didObserveHomeSelection = true
+                    return
+                }
+                if !didRequestHomeRestore {
+                    guard let pathField = findView(content, identifier: "pane-left-path", as: NSTextField.self),
+                          let action = pathField.action else { return }
+                    window.makeFirstResponder(pathField)
+                    pathField.stringValue = leftPath.path
+                    guard application.sendAction(action, to: pathField.target, from: pathField) else { return }
+                    didRequestHomeRestore = true
+                    return
+                }
+                guard panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL else { return }
+                didVerifyHomeVolumeSelection = true
+            }
+            window.makeFirstResponder(leftTable)
             guard window.frame.width >= 920, window.frame.height >= 520 else {
                 fail("Native window minimum frame was not applied: \(window.frame).", timer: timer)
                 return
@@ -349,10 +562,11 @@ private final class AppKitSmoke {
         }
         guard panes[1].tabs.navigations.count == 1, panes[1].tabs.activeIndex == 0,
               panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
-              leftTable.numberOfRows == 1, rightTable.numberOfRows == 1 else { return }
+              leftTable.numberOfRows == 5, rightTable.numberOfRows == 2 else { return }
         if !didCloseQuickLook {
             window.makeFirstResponder(rightTable)
-            rightTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
+            rightTable.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
             guard let panel = QLPreviewPanel.shared() else {
                 fail("Quick Look did not provide its system preview panel.", timer: timer)
                 return
@@ -487,7 +701,8 @@ private final class AppKitSmoke {
               FileManager.default.fileExists(atPath: targetPath.appendingPathComponent("target-marker.txt").path) else { return }
             batchWindow.close()
             window.makeFirstResponder(rightTable)
-            rightTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
+            rightTable.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
             rightTable.keyDown(with: f3Event(for: window))
             didOpenInspector = true
         }
@@ -527,7 +742,8 @@ private final class AppKitSmoke {
             guard digestMatches, fixtureExists, fixtureUnchanged else { return }
             inspectorWindow.close()
             window.makeFirstResponder(rightTable)
-            rightTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
+            rightTable.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
             rightTable.keyDown(with: f5Event(for: window))
             didStartF5Copy = true
             return
@@ -551,7 +767,7 @@ private final class AppKitSmoke {
         if !didCreateQueueSources { guard window.attachedSheet == nil else { return } }
         if !didStartExternalFileCreation {
             let copiedFile = leftPath.appendingPathComponent("target-marker.txt")
-            guard leftTable.numberOfRows == 2,
+            guard leftTable.numberOfRows == 6,
                   (try? Data(contentsOf: copiedFile)) == Data("target fixture".utf8) else { return }
             guard let copySettledAt else {
                 copySettledAt = Date()
@@ -578,7 +794,7 @@ private final class AppKitSmoke {
         if !didVerifyExternalFSEvents {
             guard didCreateExternalFile,
                   FileManager.default.fileExists(atPath: externalFile.path),
-                  leftTable.numberOfRows == 3 else { return }
+                  leftTable.numberOfRows == 7 else { return }
             didVerifyExternalFSEvents = true
         }
 
@@ -862,10 +1078,10 @@ private final class AppKitSmoke {
                 return
             }
             let deadline = Date().addingTimeInterval(2)
-            while Date() < deadline && !status.stringValue.contains("2 of 2 items") {
+            while Date() < deadline && !status.stringValue.contains("in 0 / 2 files") {
                 try? await Task.sleep(nanoseconds: 10_000_000)
             }
-            guard status.stringValue.contains("2 of 2 items"),
+            guard status.stringValue.contains("in 0 / 2 files"),
                   pane.navigation.location.path == "/tmp/new" else {
                 fail("The newer directory listing did not commit before the stale failure was released.", timer: timer)
                 return
@@ -889,11 +1105,41 @@ private final class AppKitSmoke {
         }
         return nil
     }
+
+    private func clickHeader(_ column: NSTableColumn, in table: NSTableView, window: NSWindow) {
+        guard let header = table.headerView,
+              let columnIndex = table.tableColumns.firstIndex(of: column) else { return }
+        let x = table.tableColumns.prefix(columnIndex).reduce(0.0) { $0 + $1.width } + column.width / 2
+        let location = header.convert(NSPoint(x: x, y: header.bounds.midY), to: nil)
+        guard let down = NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: location,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ), let up = NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: location,
+            modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ) else { return }
+        application.postEvent(up, atStart: true)
+        header.mouseDown(with: down)
+    }
     private func rowIndex(named name: String, in table: NSTableView) -> Int? {
         let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "name" }) ?? 0
         for row in 0..<table.numberOfRows {
             guard let cell = table.view(atColumn: nameColumn, row: row, makeIfNecessary: true) as? NSTableCellView else { continue }
-            let value = cell.textField?.stringValue.replacingOccurrences(of: "▸  ", with: "") ?? ""
+            let value = cell.textField?.stringValue.replacingOccurrences(of: "▸  ", with: "").replacingOccurrences(of: "↰  ", with: "") ?? ""
             if value == name { return row }
         }
         return nil
@@ -905,6 +1151,15 @@ private final class AppKitSmoke {
             let cell = (view as? NSTableCellView)?.textField ?? (view as? NSTextField)
             return cell?.stringValue.contains(text) == true
         }
+    }
+    private func returnEvent(for window: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: false, keyCode: 36)!
+    }
+    private func shiftF4Event(for window: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 118)!
+    }
+    private func insertEvent(for window: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 114)!
     }
     private func spaceEvent(for window: NSWindow) -> NSEvent {
         NSEvent.keyEvent(
@@ -962,6 +1217,16 @@ private final class AppKitSmoke {
         if let button = view as? NSButton, button.title == title { return button }
         for child in view.subviews {
             if let match = findButton(child, title: title) { return match }
+        }
+        return nil
+    }
+    private func findEditableTextField(_ view: NSView?) -> NSTextField? {
+        guard let view else { return nil }
+        if let field = view as? NSTextField, field.isEditable { return field }
+        if let scroll = view as? NSScrollView, let documentView = scroll.documentView,
+           let field = findEditableTextField(documentView) { return field }
+        for child in view.subviews {
+            if let field = findEditableTextField(child) { return field }
         }
         return nil
     }

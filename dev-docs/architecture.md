@@ -6,7 +6,7 @@ Wscommander is a Swift macOS application with a native AppKit front end and a Fo
 
 ### AppKit layer
 
-`AppDelegate` constructs the split workspace, owns the active-pane choice, installs menus, connects pane actions to operations, opens search/rename/Inspector windows, and schedules workspace persistence. `PaneViewController` owns each pane's table, path and quick-filter fields, current listing, listing task, navigation state, and directory watch. `CommanderTableView` maps keyboard commands to pane callbacks. `FileOperationPresenter` connects core operations with conflict choices, progress, cancellation, and status presentation. `SearchWindowController`, `BatchRenameWindowController`, and `FileInspectorWindowController` are focused AppKit interfaces around core contracts. Quick Look, Finder reveal, Terminal handoff, and the sharing picker use macOS public interfaces.
+`AppDelegate` constructs the split workspace, owns the active-pane choice, installs the native toolbar and menus, connects pane actions to operations, opens search/rename/Inspector windows, and schedules workspace persistence. `PaneViewController` owns each pane's tabs, rich sortable table columns, path/volume popup, quick filter, selection/status, current listing task, navigation state, and directory watch. `CommanderTableView` maps keyboard commands to the same pane callbacks used by the function-key bar. `FileOperationPresenter` connects core operations with conflict choices, progress, cancellation, and status presentation. `SearchWindowController`, `BatchRenameWindowController`, and `FileInspectorWindowController` are focused AppKit interfaces around core contracts. Quick Look, Finder reveal, Terminal handoff, and the sharing picker use macOS public interfaces.
 
 ### Core modules and contracts
 
@@ -53,7 +53,7 @@ The read-only Inspector accepts one regular file only; it rejects directories an
 
 ## Persistence
 
-`WorkspaceStore` reads and writes versioned JSON at `~/Library/Application Support/Wscommander/workspace.json`, supports migration-compatible reads of versions 1 through 3, and atomically writes the current version. Persisted state covers left/right paths, sort order, hidden-file preference, recent paths, and window geometry. Navigation updates and window geometry changes trigger saves; per-pane navigation histories and selection are not part of the persisted state.
+`WorkspaceStore` reads and writes versioned JSON at `~/Library/Application Support/Wscommander/workspace.json`, supports migration-compatible reads of versions 1 through 5, and atomically writes the current version. Persisted state covers left/right tab paths and active indices, independent left/right sort modes, hidden-file preference, recent paths, and window geometry. Navigation histories and selection are not persisted.
 
 ## Verification entry points
 

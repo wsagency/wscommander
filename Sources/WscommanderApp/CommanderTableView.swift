@@ -13,28 +13,46 @@ final class CommanderTableView: NSTableView {
     var onCreateFolder: (() -> Void)?
     var onTrash: (() -> Void)?
     var onQuickLook: (() -> Void)?
+    var onEdit: (() -> Void)?
+    var onCreateTextFile: (() -> Void)?
+    var onSelectGroup: (() -> Void)?
+    var onUnselectGroup: (() -> Void)?
+    var onInvertSelection: (() -> Void)?
+    var onMarkCurrent: (() -> Void)?
     var onInspect: (() -> Void)?
-
     override func mouseDown(with event: NSEvent) {
         onActivate?()
         super.mouseDown(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
+        onActivate?()
         let command = event.modifierFlags.contains(.command)
         if event.keyCode == 48 { onSwitchPane?(); return }
         if event.keyCode == 49 { onQuickLook?(); return }
         if event.keyCode == 36 || event.keyCode == 76 { onOpen?(); return }
+        if event.keyCode == 114 { onMarkCurrent?(); return }
         if event.keyCode == 51, command { onTrash?(); return }
         if event.keyCode == 51 { onGoUp?(); return }
         if command, event.keyCode == 126 { onGoUp?(); return }
         if command, event.charactersIgnoringModifiers?.lowercased() == "r" { onRefresh?(); return }
+        if command, event.charactersIgnoringModifiers == "=" { onSelectGroup?(); return }
+        if command, event.charactersIgnoringModifiers == "-" { onUnselectGroup?(); return }
+        if event.keyCode == 69 { onSelectGroup?(); return }
+        if event.keyCode == 78 { onUnselectGroup?(); return }
+        if event.keyCode == 67 { onInvertSelection?(); return }
+        if event.keyCode == 118 {
+            if event.modifierFlags.contains(.option) { NSApplication.shared.terminate(nil) }
+            else if event.modifierFlags.contains(.shift) { onCreateTextFile?() }
+            else { onEdit?() }
+            return
+        }
         switch event.keyCode {
         case 120: onRename?()       // F2
         case 96: onCopy?()          // F5
         case 97: onMove?()          // F6
         case 98: onCreateFolder?()  // F7
-        case 99: onInspect?()   // F3
+        case 99: onInspect?()       // F3
         case 100: onTrash?()        // F8
         default: super.keyDown(with: event)
         }

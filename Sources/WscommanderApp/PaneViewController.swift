@@ -1,3 +1,4 @@
+import Darwin
 import AppKit
 import WscommanderCore
 import QuickLookUI
@@ -9,7 +10,11 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     private var sourceEntries: [FileEntry] = []
     private var visibleEntries: [FileEntry] = []
     private var listingTask: Task<Void, Never>?
+    private var recursiveSizeTask: Task<Void, Never>?
+    private var recursiveSizes: [String: Int64] = [:]
+    private var pendingSelectionName: String?
     private let directoryWatcher: any DirectoryWatching = FSEventsDirectoryWatcher()
+    private var recursiveSizeRequest = UUID()
     private var watchState = DirectoryWatchState()
     private var watchToken: DirectoryWatchToken?
     private var watchSession: DirectoryWatchSession?
@@ -27,6 +32,22 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     private let locationMenu = NSPopUpButton()
     private let tabStrip = NSStackView()
     private var isActive = false
+    private let modifiedDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .none
+        return formatter
+    }()
+    private static let fileByteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        formatter.allowsNonnumericFormatting = false
+        return formatter
+    }()
+    private static func displayBytes(_ value: Int64) -> String {
+        guard value >= 1_024 else { return "\(max(value, 0)) B" }
+        return fileByteFormatter.string(fromByteCount: value)
+    }
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
     private var previewURLs: [URL] = []
 
@@ -35,20 +56,30 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         get { tabs.activeNavigation }
         set { tabs.activeNavigation = newValue }
     }
-    var sort: DirectorySort
+    var sort: DirectorySort {
+        didSet { if isViewLoaded { updateVisibleRows(); onSortChanged?() } }
+    }
     var showHiddenFiles: Bool
     var onActivate: (() -> Void)?
     var onSwitchPane: (() -> Void)?
     var onNavigationChanged: (() -> Void)?
+    var onSortChanged: (() -> Void)?
     var onCopy: (() -> Void)?
     var onMove: (() -> Void)?
     var onRename: (() -> Void)?
     var onCreateFolder: (() -> Void)?
     var onTrash: (() -> Void)?
     var onInspect: (() -> Void)?
+    var onEdit: (() -> Void)?
+    var onCreateTextFile: (() -> Void)?
+    var onSelectGroup: (() -> Void)?
+    var onUnselectGroup: (() -> Void)?
+    var onInvertSelection: (() -> Void)?
 
     var selectedEntries: [FileEntry] {
-        table.selectedRowIndexes.compactMap { row in visibleEntries.indices.contains(row) ? visibleEntries[row] : nil }
+        table.selectedRowIndexes.compactMap { row in
+            visibleEntries.indices.contains(row) && visibleEntries[row].name != ".." ? visibleEntries[row] : nil
+        }
     }
 
     init(paneID: String, tabPaths: [String], activeTabIndex: Int, sort: DirectorySort, showHidden: Bool, recents: [String], listing: any DirectoryListing = LocalDirectoryListing()) {
@@ -64,6 +95,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     deinit {
         listingTask?.cancel()
+        recursiveSizeTask?.cancel()
         watchRefreshTask?.cancel()
         watchTask?.cancel()
         watchSession?.stop()
@@ -74,7 +106,8 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         let header = NSStackView()
         header.orientation = .horizontal
         header.spacing = 6
-        locationMenu.addItem(withTitle: "Recent")
+        locationMenu.setAccessibilityLabel("Current volume and recent locations")
+        locationMenu.setAccessibilityIdentifier("pane-\(paneID)-volume-menu")
         locationMenu.target = self
         locationMenu.action = #selector(selectRecent(_:))
         pathField.setAccessibilityIdentifier("pane-\(paneID)-path")
@@ -105,14 +138,24 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         closeTab.setAccessibilityLabel("Close active tab")
         closeTab.setAccessibilityIdentifier("pane-\(paneID)-close-tab")
         tabStrip.addArrangedSubview(closeTab)
-        let name = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("name"))
-        name.title = "Name"
-        name.width = 260
-        table.addTableColumn(name)
-        let size = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("size"))
-        size.title = "Size"
-        size.width = 90
-        table.addTableColumn(size)
+        for (identifier, title, width) in [("name", "Name", 110.0), ("extension", "Ext", 32.0), ("size", "Size", 48.0), ("date", "Date", 82.0), ("attributes", "Attributes", 65.0)] {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
+            column.title = title
+            column.width = width
+            switch identifier {
+            case "name": column.minWidth = 105
+            case "extension": column.minWidth = 32
+            case "size": column.minWidth = 48
+            case "date": column.minWidth = 65
+            default: column.minWidth = 60
+            }
+            table.addTableColumn(column)
+        }
+        table.style = .fullWidth
+        table.rowHeight = 20
+        table.usesAlternatingRowBackgroundColors = true
+        table.intercellSpacing = NSSize(width: 2, height: 0)
+        table.selectionHighlightStyle = .regular
         table.setAccessibilityIdentifier("\(paneID)-pane-table")
         table.dataSource = self
         table.delegate = self
@@ -127,6 +170,12 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         table.onCopy = { [weak self] in self?.onCopy?() }
         table.onMove = { [weak self] in self?.onMove?() }
         table.onRename = { [weak self] in self?.onRename?() }
+        table.onMarkCurrent = { [weak self] in self?.toggleCurrentMarkAndAdvance() }
+        table.onEdit = { [weak self] in self?.onEdit?() }
+        table.onCreateTextFile = { [weak self] in self?.onCreateTextFile?() }
+        table.onSelectGroup = { [weak self] in self?.onSelectGroup?() }
+        table.onUnselectGroup = { [weak self] in self?.onUnselectGroup?() }
+        table.onInvertSelection = { [weak self] in self?.onInvertSelection?() }
         table.onCreateFolder = { [weak self] in self?.onCreateFolder?() }
         table.onTrash = { [weak self] in self?.onTrash?() }
         table.onInspect = { [weak self] in self?.onInspect?() }
@@ -135,7 +184,8 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         scrollView.documentView = table
         scrollView.hasVerticalScroller = true
         status.alignment = .left
-        status.font = .systemFont(ofSize: 11)
+        status.font = .systemFont(ofSize: 10)
+        status.lineBreakMode = .byTruncatingTail
         status.textColor = .secondaryLabelColor
 
         let stack = NSStackView(views: [tabStrip, header, scrollView, status])
@@ -152,8 +202,8 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
             tabStrip.heightAnchor.constraint(equalToConstant: 26),
             header.heightAnchor.constraint(equalToConstant: 28),
             status.heightAnchor.constraint(equalToConstant: 18),
-            locationMenu.widthAnchor.constraint(equalToConstant: 90),
-            filterField.widthAnchor.constraint(equalToConstant: 150)
+            locationMenu.widthAnchor.constraint(equalToConstant: 150),
+            filterField.widthAnchor.constraint(equalToConstant: 120)
         ])
         view = root
         updateTabStrip()
@@ -200,7 +250,41 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
             focusTable()
             return
         }
-        showQuickLook()
+        if let directory = selectedEntries.first(where: \.isDirectory) {
+            calculateRecursiveSize(of: directory)
+        } else {
+            showQuickLook()
+        }
+    }
+
+    private func calculateRecursiveSize(of entry: FileEntry) {
+        recursiveSizeTask?.cancel()
+        let request = UUID()
+        recursiveSizeRequest = request
+        setStatus("Calculating size of \(entry.name)…")
+        let url = entry.url
+        let worker = Task.detached(priority: .utility) { () -> Int64 in
+            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
+            guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: []) else { return 0 }
+            var total: Int64 = 0
+            while let item = enumerator.nextObject() as? URL {
+                if Task.isCancelled { return -1 }
+                guard let values = try? item.resourceValues(forKeys: keys) else { continue }
+                if values.isSymbolicLink == true {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                guard values.isDirectory != true else { continue }
+                total += Int64(values.fileSize ?? 0)
+            }
+            return total
+        }
+        recursiveSizeTask = Task { [weak self] in
+            let size = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+            guard let self, !Task.isCancelled, size >= 0, request == self.recursiveSizeRequest else { return }
+            self.recursiveSizes[url.path] = size
+            self.updateVisibleRows()
+        }
     }
 
     func presentSharePicker() {
@@ -231,39 +315,85 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     func focusPathField() { view.window?.makeFirstResponder(pathField); pathField.selectText(nil) }
     func setStatus(_ message: String) { status.stringValue = message }
     func numberOfRows(in tableView: NSTableView) -> Int { visibleEntries.count }
+    private func toggleCurrentMarkAndAdvance() {
+        let row = table.selectedRow >= 0 ? table.selectedRow : 0
+        guard visibleEntries.indices.contains(row) else { return }
+        var selected = table.selectedRowIndexes
+        if selected.contains(row) { selected.remove(row) } else { selected.insert(row) }
+        table.selectRowIndexes(selected, byExtendingSelection: false)
+        if row + 1 < visibleEntries.count {
+            table.selectRowIndexes(IndexSet(integer: row + 1), byExtendingSelection: true)
+            table.scrollRowToVisible(row + 1)
+        }
+    }
 
+    func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
+        let key = tableColumn.identifier.rawValue
+        guard let column = SortColumn(rawValue: key) else { return }
+        sort = sort.toggled(for: column)
+    }
+    func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
+        guard let tableColumn, tableColumn.identifier.rawValue == "name", visibleEntries.indices.contains(row) else { return nil }
+        return visibleEntries[row].name
+    }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let entry = visibleEntries[row]
         let columnID = tableColumn?.identifier ?? NSUserInterfaceItemIdentifier("name")
         let cell = tableView.makeView(withIdentifier: columnID, owner: self) as? NSTableCellView ?? {
             let result = NSTableCellView()
+            let image = NSImageView()
+            image.translatesAutoresizingMaskIntoConstraints = false
+            image.imageScaling = .scaleProportionallyDown
             let text = NSTextField(labelWithString: "")
             text.lineBreakMode = .byTruncatingMiddle
             text.translatesAutoresizingMaskIntoConstraints = false
+            result.addSubview(image)
             result.addSubview(text)
+            result.imageView = image
             result.textField = text
             NSLayoutConstraint.activate([
-                text.leadingAnchor.constraint(equalTo: result.leadingAnchor, constant: 4),
+                image.leadingAnchor.constraint(equalTo: result.leadingAnchor, constant: 3),
+                image.centerYAnchor.constraint(equalTo: result.centerYAnchor),
+                image.widthAnchor.constraint(equalToConstant: 16),
+                image.heightAnchor.constraint(equalToConstant: 16),
+                text.leadingAnchor.constraint(equalTo: columnID.rawValue == "name" ? image.trailingAnchor : result.leadingAnchor, constant: 4),
                 text.trailingAnchor.constraint(equalTo: result.trailingAnchor, constant: -4),
                 text.centerYAnchor.constraint(equalTo: result.centerYAnchor)
             ])
             result.identifier = columnID
             return result
         }()
-        if columnID.rawValue == "name" {
-            cell.textField?.stringValue = entry.isDirectory ? "▸  \(entry.name)" : entry.name
-            cell.textField?.font = .systemFont(ofSize: 13)
-        } else {
-            cell.textField?.stringValue = entry.isDirectory ? "—" : ByteCountFormatter.string(fromByteCount: entry.size, countStyle: .file)
+        switch columnID.rawValue {
+        case "name":
+            cell.textField?.stringValue = entry.name
+            cell.textField?.font = .systemFont(ofSize: 12.5)
+            cell.imageView?.image = entry.name == ".."
+                ? NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: "Parent folder")
+                : NSWorkspace.shared.icon(forFile: entry.url.path)
+        case "extension":
+            cell.textField?.stringValue = entry.isDirectory ? "" : URL(fileURLWithPath: entry.name).pathExtension
+        case "size":
+            if let size = recursiveSizes[entry.url.path] {
+                cell.textField?.stringValue = Self.displayBytes(size)
+            } else {
+                cell.textField?.stringValue = entry.isDirectory ? "<DIR>" : Self.displayBytes(entry.size)
+            }
             cell.textField?.alignment = .right
+            cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        case "date":
+            cell.textField?.stringValue = entry.modifiedAt.map(modifiedDateFormatter.string(from:)) ?? ""
+            cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        default:
+            cell.textField?.stringValue = entry.attributes
+            cell.textField?.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
         }
+        cell.textField?.textColor = .labelColor
         return cell
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         onActivate?()
-        let selected = table.selectedRowIndexes.count
-        status.stringValue = selected == 0 ? "\(visibleEntries.count) items" : "\(selected) selected · \(visibleEntries.count) items"
+        updateStatus()
     }
 
     func controlTextDidBeginEditing(_ notification: Notification) { onActivate?() }
@@ -295,17 +425,46 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     }
 
     @objc private func openSelected(_ sender: Any?) {
-        guard let entry = selectedEntries.first else { return }
-        if entry.isDirectory { navigate(.open(entry.url)) }
+        guard let entry = selectedEntries.first ?? (table.selectedRow >= 0 && visibleEntries.indices.contains(table.selectedRow) ? visibleEntries[table.selectedRow] : nil) else { return }
+        if entry.name == ".." { goUp() }
+        else if entry.isDirectory { navigate(.open(entry.url)) }
         else if NSWorkspace.shared.open(entry.url) { setStatus("Opened \(entry.name)") }
         else { setStatus("Could not open \(entry.name)") }
     }
 
+    func exchangeContents(with other: PaneViewController) {
+        let previousTabs = tabs
+        let previousSort = sort
+        tabs = other.tabs
+        other.tabs = previousTabs
+        sort = other.sort
+        other.sort = previousSort
+        displayActiveTab()
+        other.displayActiveTab()
+    }
     func goUp() { navigate(.up) }
     func goHome() { navigate(.home) }
+    func goToLocation(_ url: URL) { navigate(.open(url)) }
     func goBack() { navigate(.back) }
     func goForward() { navigate(.forward) }
-    func refresh() { loadDirectory() }
+    func refresh(selecting name: String? = nil) {
+        pendingSelectionName = name
+        loadDirectory(selecting: name)
+    }
+
+    private func selectPendingEntryIfAvailable(named name: String) {
+        guard let row = visibleEntries.firstIndex(where: { $0.name == name }) else { return }
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        table.scrollRowToVisible(row)
+    }
+    func selectEntry(named name: String) {
+        pendingSelectionName = name
+        selectPendingEntryIfAvailable(named: name)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.pendingSelectionName == name else { return }
+            self.pendingSelectionName = nil
+        }
+    }
     var recentPaths: [URL] {
         tabs.navigations.flatMap(\.recentLocations)
     }
@@ -365,12 +524,63 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     }
 
     func updateVisibleRows() {
-        visibleEntries = DirectoryView(entries: sourceEntries, sort: sort, filter: filterField.stringValue, showHiddenFiles: showHiddenFiles).entries
+        let sorted = DirectoryView(entries: sourceEntries, sort: sort, filter: filterField.stringValue, showHiddenFiles: showHiddenFiles).entries
+        visibleEntries = sorted
+        if navigation.location.deletingLastPathComponent() != navigation.location {
+            visibleEntries.insert(FileEntry(url: navigation.location.deletingLastPathComponent(), name: "..", isDirectory: true, size: 0, modifiedAt: nil), at: 0)
+        }
         table.reloadData()
-        let countStatus = "\(visibleEntries.count) of \(sourceEntries.count) items"
-        status.stringValue = watcherWarning.map { "\(countStatus) · Watching unavailable: \($0)" } ?? countStatus
+        updateStatus()
+        let labels = ["name": "Name", "extension": "Ext", "size": "Size", "date": "Date", "attributes": "Attributes"]
+        table.tableColumns.forEach { column in
+            let identifier = column.identifier.rawValue
+            column.title = (labels[identifier] ?? identifier) + (identifier == sort.column.rawValue ? (sort.ascending ? " ▲" : " ▼") : "")
+        }
+        if let requestedName = pendingSelectionName {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingSelectionName == requestedName else { return }
+                self.selectPendingEntryIfAvailable(named: requestedName)
+            }
+        }
     }
 
+    private func updateStatus() {
+        let files = visibleEntries.filter { $0.name != ".." }
+        let selected = selectedEntries
+        let fileCount = files.filter { !$0.isDirectory }.count
+        let folderCount = files.count - fileCount
+        let selectedFileCount = selected.filter { !$0.isDirectory }.count
+        let selectedFolderCount = selected.count - selectedFileCount
+        let selectedSize = selected.reduce(Int64(0)) { total, entry in
+            total + (entry.isDirectory ? recursiveSizes[entry.url.path] ?? 0 : entry.size)
+        }
+        let totalSize = files.reduce(Int64(0)) { total, entry in
+            total + (entry.isDirectory ? recursiveSizes[entry.url.path] ?? 0 : entry.size)
+        }
+        let capacity = try? navigation.location.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
+        let free = capacity?.volumeAvailableCapacity.map { Self.displayBytes(Int64($0)) } ?? "?"
+        let total = capacity?.volumeTotalCapacity.map { Self.displayBytes(Int64($0)) } ?? "?"
+        let message = "\(Self.displayBytes(selectedSize)) / \(Self.displayBytes(totalSize)) in \(selectedFileCount) / \(fileCount) files, \(selectedFolderCount) / \(folderCount) folders · \(free) free of \(total)"
+        status.stringValue = watcherWarning.map { "\(message) · Watching unavailable: \($0)" } ?? message
+    }
+
+    func selectGroup(pattern: String, selecting: Bool) {
+        let matcher = FileNamePattern.Matcher(patterns: pattern)
+        var indexes = table.selectedRowIndexes
+        for (row, entry) in visibleEntries.enumerated() where entry.name != ".." && matcher.matches(entry.name) {
+            if selecting { indexes.insert(row) } else { indexes.remove(row) }
+        }
+        table.selectRowIndexes(indexes, byExtendingSelection: false)
+        updateStatus()
+    }
+
+    func invertSelection() {
+        let selected = table.selectedRowIndexes
+        var indexes = IndexSet()
+        for row in visibleEntries.indices where visibleEntries[row].name != ".." && !selected.contains(row) { indexes.insert(row) }
+        table.selectRowIndexes(indexes, byExtendingSelection: false)
+        updateStatus()
+    }
     private func navigate(_ action: NavigationAction) {
         do {
             guard let plan = try navigation.prepare(action) else { return }
@@ -384,13 +594,45 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         guard isViewLoaded else { return }
         pathField.stringValue = navigation.location.path
         locationMenu.removeAllItems()
-        locationMenu.addItem(withTitle: "Recent")
+        let mountedVolumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
+        let locationPath = navigation.location.standardizedFileURL.path
+        let currentVolume = mountedVolumes.first { volume in
+            let volumePath = volume.standardizedFileURL.path
+            return locationPath == volumePath || locationPath.hasPrefix(volumePath.hasSuffix("/") ? volumePath : volumePath + "/")
+        } ?? navigation.location
+        let values = try? currentVolume.resourceValues(forKeys: [.volumeNameKey, .volumeAvailableCapacityKey])
+        let currentTitle = values?.volumeName ?? currentVolume.lastPathComponent
+        let current = NSMenuItem(title: currentTitle.isEmpty ? currentVolume.path : currentTitle, action: #selector(chooseRecent(_:)), keyEquivalent: "")
+        current.target = self
+        current.representedObject = navigation.location.path
+        current.image = NSWorkspace.shared.icon(forFile: currentVolume.path)
+        locationMenu.menu?.addItem(current)
+
+        locationMenu.menu?.addItem(.separator())
+        let recentHeader = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
+        recentHeader.isEnabled = false
+        locationMenu.menu?.addItem(recentHeader)
         for url in navigation.recentLocations.reversed() {
             let item = NSMenuItem(title: url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent, action: #selector(chooseRecent(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = url.path
             locationMenu.menu?.addItem(item)
         }
+
+        locationMenu.menu?.addItem(.separator())
+        addLocationMenuItem(title: "Home", url: FileManager.default.homeDirectoryForCurrentUser)
+        for volume in mountedVolumes {
+            let capacity = try? volume.resourceValues(forKeys: [.volumeNameKey, .volumeAvailableCapacityKey])
+            let available = capacity?.volumeAvailableCapacity.map { Self.displayBytes(Int64($0)) } ?? "?"
+            let name = capacity?.volumeName ?? volume.lastPathComponent
+            addLocationMenuItem(title: "\(name) · \(available) free", url: volume)
+        }
+    }
+    private func addLocationMenuItem(title: String, url: URL) {
+        let item = NSMenuItem(title: title, action: #selector(chooseRecent(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = url.path
+        locationMenu.menu?.addItem(item)
     }
 
     private func updateTabStrip() {
@@ -475,8 +717,11 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         }
     }
 
-    private func loadDirectory(using plan: NavigationPlan? = nil, statusMessage: String? = nil) {
+    private func loadDirectory(using plan: NavigationPlan? = nil, statusMessage: String? = nil, selecting selectionName: String? = nil) {
         listingTask?.cancel()
+        recursiveSizeRequest = UUID()
+        recursiveSizeTask?.cancel()
+        recursiveSizeTask = nil
         if plan != nil { stopWatching() }
         let request = UUID()
         generation = request
@@ -507,6 +752,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
                 if plan != nil || watchToken == nil { startWatching(navigation.location) }
                 sourceEntries = entries
                 updateVisibleRows()
+                if let selectionName { selectEntry(named: selectionName) }
             } catch is CancellationError {
                 return
             } catch {

@@ -1,8 +1,53 @@
 import Foundation
+import Darwin
 
-public enum DirectorySort: String, Codable, Equatable, Sendable {
-    case nameAscending
-    case nameDescending
+public enum SortColumn: String, Codable, Equatable, Sendable {
+    case name
+    case `extension`
+    case size
+    case date
+    case attributes
+
+}
+public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
+    case nameAscending, nameDescending
+    case extensionAscending, extensionDescending
+    case sizeAscending, sizeDescending
+    case dateAscending, dateDescending
+    case attributesAscending, attributesDescending
+
+    public var ascending: Bool {
+        switch self {
+        case .nameAscending, .extensionAscending, .sizeAscending, .dateAscending, .attributesAscending: true
+        case .nameDescending, .extensionDescending, .sizeDescending, .dateDescending, .attributesDescending: false
+        }
+    }
+
+    public var column: SortColumn {
+        switch self {
+        case .nameAscending, .nameDescending: .name
+        case .extensionAscending, .extensionDescending: .extension
+        case .sizeAscending, .sizeDescending: .size
+        case .dateAscending, .dateDescending: .date
+        case .attributesAscending, .attributesDescending: .attributes
+        }
+    }
+
+    public func toggled(for column: SortColumn) -> DirectorySort {
+        let ascending = self.column == column ? !self.ascending : true
+        return switch (column, ascending) {
+        case (.extension, true): .extensionAscending
+        case (.extension, false): .extensionDescending
+        case (.size, true): .sizeAscending
+        case (.size, false): .sizeDescending
+        case (.date, true): .dateAscending
+        case (.date, false): .dateDescending
+        case (.attributes, true): .attributesAscending
+        case (.attributes, false): .attributesDescending
+        case (_, true): .nameAscending
+        case (_, false): .nameDescending
+        }
+    }
 }
 
 public struct FileEntry: Equatable, Sendable, Identifiable {
@@ -11,15 +56,17 @@ public struct FileEntry: Equatable, Sendable, Identifiable {
     public let isDirectory: Bool
     public let size: Int64
     public let modifiedAt: Date?
+    public let attributes: String
 
     public var id: String { url.path }
 
-    public init(url: URL, name: String, isDirectory: Bool, size: Int64, modifiedAt: Date?) {
+    public init(url: URL, name: String, isDirectory: Bool, size: Int64, modifiedAt: Date?, attributes: String = "") {
         self.url = url
         self.name = name
         self.isDirectory = isDirectory
         self.size = size
         self.modifiedAt = modifiedAt
+        self.attributes = attributes
     }
 }
 
@@ -31,12 +78,36 @@ public struct DirectoryView: Sendable {
             (showHiddenFiles || !entry.name.hasPrefix(".")) &&
             (filter.isEmpty || entry.name.range(of: filter, options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")) != nil)
         }
-        self.entries = visible.sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            let comparison = lhs.name.compare(rhs.name, options: [.caseInsensitive, .numeric], locale: Locale(identifier: "en_US_POSIX"))
-            if comparison == .orderedSame { return lhs.url.path < rhs.url.path }
-            return sort == .nameAscending ? comparison == .orderedAscending : comparison == .orderedDescending
+        let locale = Locale.current
+        let decorated = visible.map { entry -> (entry: FileEntry, fileExtension: String) in
+            let suffix: String
+            if let dot = entry.name.lastIndex(of: "."), dot != entry.name.startIndex {
+                suffix = String(entry.name[entry.name.index(after: dot)...])
+            } else {
+                suffix = ""
+            }
+            return (entry, suffix)
         }
+        self.entries = decorated.sorted { left, right in
+            let lhs = left.entry
+            let rhs = right.entry
+            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+            let comparison: ComparisonResult
+            switch sort.column {
+            case .extension:
+                comparison = left.fileExtension.compare(right.fileExtension, options: [.caseInsensitive, .numeric], locale: locale)
+            case .size:
+                comparison = lhs.size == rhs.size ? .orderedSame : (lhs.size < rhs.size ? .orderedAscending : .orderedDescending)
+            case .attributes:
+                comparison = lhs.attributes.compare(rhs.attributes, options: [.caseInsensitive], locale: locale)
+            case .date:
+                comparison = lhs.modifiedAt == rhs.modifiedAt ? .orderedSame : ((lhs.modifiedAt ?? .distantPast) < (rhs.modifiedAt ?? .distantPast) ? .orderedAscending : .orderedDescending)
+            case .name:
+                comparison = lhs.name.compare(rhs.name, options: [.caseInsensitive, .numeric], locale: locale)
+            }
+            if comparison == .orderedSame { return lhs.url.path < rhs.url.path }
+            return sort.ascending ? comparison == .orderedAscending : comparison == .orderedDescending
+        }.map(\.entry)
     }
 }
 
@@ -50,14 +121,22 @@ public struct LocalDirectoryListing: DirectoryListing {
     public func list(_ directory: URL) async throws -> [FileEntry] {
         let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
-            let keys: [URLResourceKey] = [.isDirectoryKey, .fileSizeKey]
-            let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: keys, options: [])
+            let urls = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: [])
             var result: [FileEntry] = []
             result.reserveCapacity(urls.count)
             for url in urls {
                 try Task.checkCancellation()
-                let values = try url.resourceValues(forKeys: Set(keys))
-                result.append(FileEntry(url: url, name: url.lastPathComponent, isDirectory: values.isDirectory ?? false, size: Int64(values.fileSize ?? 0), modifiedAt: nil))
+                var fileStat = stat()
+                guard lstat(url.path, &fileStat) == 0 else {
+                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                let mode = fileStat.st_mode
+                let isDirectory = mode & S_IFMT == S_IFDIR
+                let hidden = url.lastPathComponent.hasPrefix(".") || fileStat.st_flags & UInt32(UF_HIDDEN) != 0
+                let symbolicLink = mode & S_IFMT == S_IFLNK
+                let attributes = "\((isDirectory ? "d" : "-"))\((mode & S_IRUSR != 0) ? "r" : "-")\((mode & S_IWUSR != 0) ? "w" : "-")\((mode & S_IXUSR != 0) ? "x" : "-")\(hidden ? "h" : "")\(symbolicLink ? "l" : "")"
+                let modifiedAt = Date(timeIntervalSince1970: TimeInterval(fileStat.st_mtimespec.tv_sec) + TimeInterval(fileStat.st_mtimespec.tv_nsec) / 1_000_000_000)
+                result.append(FileEntry(url: url, name: url.lastPathComponent, isDirectory: isDirectory, size: isDirectory ? 0 : Int64(fileStat.st_size), modifiedAt: modifiedAt, attributes: attributes))
             }
             return result
         }
@@ -67,8 +146,35 @@ public struct LocalDirectoryListing: DirectoryListing {
             task.cancel()
         }
     }
+
 }
 
+public enum FileNamePattern {
+    public struct Matcher {
+        private let expressions: [NSRegularExpression]
+
+        public init(patterns: String) {
+            expressions = patterns.split(separator: ";").compactMap { part in
+                let pattern = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !pattern.isEmpty else { return nil }
+                let expression = pattern.reduce(into: "^") { result, character in
+                    switch character {
+                    case "*": result += ".*"
+                    case "?": result += "."
+                    default: result += NSRegularExpression.escapedPattern(for: String(character))
+                    }
+                } + "$"
+                return try? NSRegularExpression(pattern: expression, options: [.caseInsensitive])
+            }
+        }
+
+        public func matches(_ name: String) -> Bool {
+            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+            return expressions.contains { $0.firstMatch(in: name, range: range) != nil }
+        }
+    }
+
+}
 public enum NavigationAction: Sendable {
     case open(URL)
     case up
@@ -229,7 +335,8 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
         get { rightTabPaths[rightActiveTabIndex] }
         set { rightTabPaths[rightActiveTabIndex] = newValue }
     }
-    public var sort: DirectorySort
+    public var leftSort: DirectorySort
+    public var rightSort: DirectorySort
     public var windowWidth: Double
     public var windowHeight: Double
     public var windowX: Double
@@ -237,12 +344,13 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
     public var showHiddenFiles: Bool
     public var recentPaths: [String]
 
-    public init(leftPath: String, rightPath: String, sort: DirectorySort = .nameAscending, windowX: Double = 0, windowY: Double = 0, windowWidth: Double = 1100, windowHeight: Double = 680, showHiddenFiles: Bool = false, recentPaths: [String] = [], leftTabPaths: [String]? = nil, rightTabPaths: [String]? = nil, leftActiveTabIndex: Int = 0, rightActiveTabIndex: Int = 0) {
+    public init(leftPath: String, rightPath: String, leftSort: DirectorySort = .nameAscending, rightSort: DirectorySort = .nameAscending, windowX: Double = 0, windowY: Double = 0, windowWidth: Double = 1100, windowHeight: Double = 680, showHiddenFiles: Bool = false, recentPaths: [String] = [], leftTabPaths: [String]? = nil, rightTabPaths: [String]? = nil, leftActiveTabIndex: Int = 0, rightActiveTabIndex: Int = 0) {
         self.leftTabPaths = Self.validPaths(leftTabPaths, fallback: leftPath)
         self.rightTabPaths = Self.validPaths(rightTabPaths, fallback: rightPath)
         self.leftActiveTabIndex = min(max(leftActiveTabIndex, 0), self.leftTabPaths.count - 1)
         self.rightActiveTabIndex = min(max(rightActiveTabIndex, 0), self.rightTabPaths.count - 1)
-        self.sort = sort
+        self.leftSort = leftSort
+        self.rightSort = rightSort
         self.windowX = windowX
         self.windowY = windowY
         self.windowWidth = windowWidth
@@ -261,7 +369,7 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
 
 public struct WorkspaceStore: Sendable {
     private let fileURL: URL
-    private let currentVersion = 4
+    private let currentVersion = 5
     public init(fileURL: URL) { self.fileURL = fileURL }
 
     public func load() throws -> WorkspaceState {
@@ -277,7 +385,7 @@ public struct WorkspaceStore: Sendable {
         let rightTabs: [String]
         let leftIndex: Int
         let rightIndex: Int
-        if version == 4 {
+        if version >= 4 {
             guard let storedLeftTabs = dictionary["leftTabPaths"] as? [String],
                   !storedLeftTabs.isEmpty, storedLeftTabs.allSatisfy({ !$0.isEmpty }),
                   let storedRightTabs = dictionary["rightTabPaths"] as? [String],
@@ -296,9 +404,24 @@ public struct WorkspaceStore: Sendable {
             leftIndex = 0
             rightIndex = 0
         }
+        let leftSort: DirectorySort
+        let rightSort: DirectorySort
+        if version == 5 {
+            guard let leftRaw = dictionary["leftSort"] as? String,
+                  let rightRaw = dictionary["rightSort"] as? String,
+                  let storedLeftSort = DirectorySort(rawValue: leftRaw),
+                  let storedRightSort = DirectorySort(rawValue: rightRaw) else { throw WorkspaceStoreError.invalidDocument }
+            leftSort = storedLeftSort
+            rightSort = storedRightSort
+        } else {
+            let legacySort = DirectorySort(rawValue: dictionary["sort"] as? String ?? "") ?? .nameAscending
+            leftSort = legacySort
+            rightSort = legacySort
+        }
         return WorkspaceState(
             leftPath: left, rightPath: right,
-            sort: DirectorySort(rawValue: dictionary["sort"] as? String ?? "") ?? .nameAscending,
+            leftSort: leftSort,
+            rightSort: rightSort,
             windowX: (dictionary["windowX"] as? NSNumber)?.doubleValue ?? 0,
             windowY: (dictionary["windowY"] as? NSNumber)?.doubleValue ?? 0,
             windowWidth: (dictionary["windowWidth"] as? NSNumber)?.doubleValue ?? 1100,
@@ -321,7 +444,8 @@ public struct WorkspaceStore: Sendable {
             "rightTabPaths": state.rightTabPaths,
             "leftActiveTabIndex": state.leftActiveTabIndex,
             "rightActiveTabIndex": state.rightActiveTabIndex,
-            "sort": state.sort.rawValue,
+            "leftSort": state.leftSort.rawValue,
+            "rightSort": state.rightSort.rawValue,
             "windowX": state.windowX,
             "windowY": state.windowY,
             "windowWidth": state.windowWidth,

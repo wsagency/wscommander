@@ -99,6 +99,64 @@ final class DirectoryViewTests: XCTestCase {
         XCTAssertEqual(DirectoryView(entries: entries, sort: .nameAscending, filter: "").entries.map(\.name), ["Alpha", "beta", "a.txt", "z.txt"])
         XCTAssertEqual(DirectoryView(entries: entries, sort: .nameDescending, filter: "").entries.map(\.name), ["beta", "Alpha", "z.txt", "a.txt"])
     }
+    func testSortHeaderToggleUsesTypedColumn() {
+        XCTAssertEqual(DirectorySort.nameAscending.toggled(for: .extension), .extensionAscending)
+        XCTAssertEqual(DirectorySort.extensionAscending.toggled(for: .extension), .extensionDescending)
+        XCTAssertEqual(DirectorySort.extensionDescending.toggled(for: .size), .sizeAscending)
+    }
+    func testSortingByExtensionSizeAndDateKeepsDirectoriesFirst() {
+        let entries = [
+            FileEntry(url: URL(fileURLWithPath: "/x/b.txt"), name: "b.txt", isDirectory: false, size: 5, modifiedAt: Date(timeIntervalSince1970: 20)),
+            FileEntry(url: URL(fileURLWithPath: "/x/a.md"), name: "a.md", isDirectory: false, size: 1, modifiedAt: Date(timeIntervalSince1970: 10)),
+            FileEntry(url: URL(fileURLWithPath: "/x/folder"), name: "folder", isDirectory: true, size: 0, modifiedAt: nil)
+        ]
+        XCTAssertEqual(DirectoryView(entries: entries, sort: .extensionAscending, filter: "").entries.map(\.name), ["folder", "a.md", "b.txt"])
+        XCTAssertEqual(DirectoryView(entries: entries, sort: .sizeDescending, filter: "").entries.map(\.name), ["folder", "b.txt", "a.md"])
+        XCTAssertEqual(DirectoryView(entries: entries, sort: .dateAscending, filter: "").entries.map(\.name), ["folder", "a.md", "b.txt"])
+        XCTAssertEqual(DirectoryView(entries: entries, sort: .extensionDescending, filter: "").entries.map(\.name), ["folder", "b.txt", "a.md"])
+        XCTAssertEqual(DirectoryView(entries: entries, sort: .sizeAscending, filter: "").entries.map(\.name), ["folder", "a.md", "b.txt"])
+        XCTAssertEqual(DirectoryView(entries: entries, sort: .dateDescending, filter: "").entries.map(\.name), ["folder", "b.txt", "a.md"])
+    }
+
+    func testSortingByAttributesAndToggle() {
+        let entries = [
+            FileEntry(url: URL(fileURLWithPath: "/x/write.txt"), name: "write.txt", isDirectory: false, size: 1, modifiedAt: nil, attributes: "-rw--"),
+            FileEntry(url: URL(fileURLWithPath: "/x/read.txt"), name: "read.txt", isDirectory: false, size: 1, modifiedAt: nil, attributes: "-r---")
+        ]
+        XCTAssertEqual(DirectorySort.nameAscending.toggled(for: .attributes), .attributesAscending)
+        XCTAssertEqual(DirectorySort.attributesAscending.toggled(for: .attributes), .attributesDescending)
+        XCTAssertEqual(DirectoryView(entries: entries, sort: .attributesAscending, filter: "").entries.map(\.name), ["read.txt", "write.txt"])
+    }
+
+    func testLocalListingPopulatesModeAttributesAndMetadata() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data("fixture".utf8).write(to: directory.appendingPathComponent("visible.txt"))
+        try FileManager.default.createDirectory(at: directory.appendingPathComponent("folder"), withIntermediateDirectories: false)
+        try Data("hidden".utf8).write(to: directory.appendingPathComponent(".hidden"))
+
+        let entries = try await LocalDirectoryListing().list(directory)
+        let file = try XCTUnwrap(entries.first { $0.name == "visible.txt" })
+        let folder = try XCTUnwrap(entries.first { $0.name == "folder" })
+        let hidden = try XCTUnwrap(entries.first { $0.name == ".hidden" })
+        XCTAssertEqual(file.size, 7)
+        XCTAssertNotNil(file.modifiedAt)
+        XCTAssertTrue(file.attributes.hasPrefix("-"))
+        XCTAssertTrue(file.attributes.contains("r"))
+        XCTAssertTrue(folder.isDirectory)
+        XCTAssertTrue(folder.attributes.hasPrefix("d"))
+        XCTAssertTrue(hidden.attributes.contains("h"))
+    }
+
+    func testWildcardPatternsSupportMultiplePatternsAndQuestionMark() {
+        let matcher = FileNamePattern.Matcher(patterns: "*.md; *.txt")
+        XCTAssertTrue(matcher.matches("Notes.TXT"))
+        XCTAssertFalse(matcher.matches("notes.log"))
+        let anyCharacter = FileNamePattern.Matcher(patterns: "a?.log")
+        XCTAssertTrue(anyCharacter.matches("a1.log"))
+        XCTAssertFalse(anyCharacter.matches("abc.log"))
+    }
 
     func testQuickFilterMatchesNamesWithoutChangingBackingSnapshot() {
         let entries = [
@@ -117,7 +175,8 @@ final class WorkspacePersistenceTests: XCTestCase {
         let store = WorkspaceStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json"))
         let original = WorkspaceState(
             leftPath: "/tmp/left-active", rightPath: "/tmp/right",
-            sort: .nameDescending, windowX: 320, windowY: 120, windowWidth: 1180, windowHeight: 720,
+            leftSort: .extensionAscending, rightSort: .sizeDescending,
+            windowX: 320, windowY: 120, windowWidth: 1180, windowHeight: 720,
             showHiddenFiles: true, leftTabPaths: ["/tmp/left", "/tmp/left-active"],
             rightTabPaths: ["/tmp/right"], leftActiveTabIndex: 1
         )
@@ -134,7 +193,8 @@ final class WorkspacePersistenceTests: XCTestCase {
         let state = try WorkspaceStore(fileURL: fileURL).load()
         XCTAssertEqual(state.leftPath, "/tmp/left")
         XCTAssertEqual(state.rightPath, "/tmp/right")
-        XCTAssertEqual(state.sort, .nameAscending)
+        XCTAssertEqual(state.leftSort, .nameAscending)
+        XCTAssertEqual(state.rightSort, .nameAscending)
         XCTAssertFalse(state.showHiddenFiles)
     }
     func testVersionsOneThroughThreeMigrateToSingleTabs() throws {
@@ -149,9 +209,37 @@ final class WorkspacePersistenceTests: XCTestCase {
             XCTAssertEqual(state.rightTabPaths, ["/tmp/right-v\(version)"])
             XCTAssertEqual(state.leftActiveTabIndex, 0)
             XCTAssertEqual(state.rightActiveTabIndex, 0)
-            XCTAssertEqual(state.sort, .nameDescending)
+            XCTAssertEqual(state.leftSort, .nameDescending)
+            XCTAssertEqual(state.rightSort, .nameDescending)
             XCTAssertTrue(state.showHiddenFiles)
             XCTAssertEqual(state.recentPaths, ["/tmp/recent"])
+        }
+    }
+    func testVersionFourWorkspaceMigratesOneSortToBothPanes() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let json = #"{"version":4,"leftPath":"/tmp/left","rightPath":"/tmp/right","leftTabPaths":["/tmp/left"],"rightTabPaths":["/tmp/right"],"leftActiveTabIndex":0,"rightActiveTabIndex":0,"sort":"sizeDescending"}"#
+        try Data(json.utf8).write(to: fileURL)
+        let state = try WorkspaceStore(fileURL: fileURL).load()
+        XCTAssertEqual(state.leftSort, .sizeDescending)
+        XCTAssertEqual(state.rightSort, .sizeDescending)
+    }
+    func testVersionFiveRequiresTwoValidPaneSortsAndDoesNotWriteLegacySort() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let store = WorkspaceStore(fileURL: fileURL)
+        try store.save(WorkspaceState(leftPath: "/tmp/left", rightPath: "/tmp/right", leftSort: .dateAscending, rightSort: .sizeDescending))
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        XCTAssertNil(document["sort"])
+        XCTAssertEqual(document["leftSort"] as? String, DirectorySort.dateAscending.rawValue)
+        XCTAssertEqual(document["rightSort"] as? String, DirectorySort.sizeDescending.rawValue)
+
+        let common = #""version":5,"leftPath":"/tmp/left","rightPath":"/tmp/right","leftTabPaths":["/tmp/left"],"rightTabPaths":["/tmp/right"],"leftActiveTabIndex":0,"rightActiveTabIndex":0,"#
+        for sortFields in [#""leftSort":"dateAscending""#, #""leftSort":"unknown","rightSort":"sizeDescending""#] {
+            try Data("{\(common)\(sortFields)}".utf8).write(to: fileURL)
+            XCTAssertThrowsError(try store.load()) { error in
+                XCTAssertEqual(error as? WorkspaceStoreError, .invalidDocument)
+            }
         }
     }
 }
