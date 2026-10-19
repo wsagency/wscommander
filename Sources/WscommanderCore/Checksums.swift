@@ -28,20 +28,20 @@ public enum ChecksumError: Error, Equatable, LocalizedError, Sendable {
 
 public enum Checksums {
     public static func sha256(of url: URL, bufferSize: Int = 64 * 1024) throws -> ChecksumResult {
-        guard bufferSize > 0 else { throw POSIXError(EINVAL) }
+        guard bufferSize > 0 else { throw CorePOSIXError(EINVAL) }
         var info = stat()
-        guard lstat(url.path, &info) == 0 else { throw POSIXError(errno) }
+        guard lstat(url.path, &info) == 0 else { throw CorePOSIXError(errno) }
         guard (info.st_mode & S_IFMT) == S_IFREG else { throw ChecksumError.notRegularFile }
 
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW)
-        guard descriptor >= 0 else { throw POSIXError(errno) }
+        guard descriptor >= 0 else { throw CorePOSIXError(errno) }
         defer { _ = close(descriptor) }
 
         var openedInfo = stat()
-        guard fstat(descriptor, &openedInfo) == 0 else { throw POSIXError(errno) }
+        guard fstat(descriptor, &openedInfo) == 0 else { throw CorePOSIXError(errno) }
         guard (openedInfo.st_mode & S_IFMT) == S_IFREG else { throw ChecksumError.notRegularFile }
         guard info.st_dev == openedInfo.st_dev, info.st_ino == openedInfo.st_ino else {
-            throw POSIXError(ESTALE)
+            throw CorePOSIXError(ESTALE)
         }
 
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 1)
@@ -54,7 +54,7 @@ public enum Checksums {
             if count == 0 { break }
             if count < 0 {
                 if errno == EINTR { continue }
-                throw POSIXError(errno)
+                throw CorePOSIXError(errno)
             }
             buffer.withMemoryRebound(to: UInt8.self, capacity: count) { bytes in
                 hasher.update(bufferPointer: UnsafeRawBufferPointer(start: bytes, count: count))
@@ -75,8 +75,3 @@ public enum Checksums {
     }
 }
 
-private struct POSIXError: Error, LocalizedError {
-    let code: Int32
-    init(_ code: Int32) { self.code = code }
-    var errorDescription: String? { String(cString: strerror(code)) }
-}

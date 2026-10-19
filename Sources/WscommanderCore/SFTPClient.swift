@@ -1,0 +1,1331 @@
+import Darwin
+import Foundation
+
+/// SFTP version 3 client using SSH subsystem pipes or an injected byte transport.
+public actor SFTPClient: RemoteFileSystem {
+    private let profile: RemoteConnectionProfile
+    private let transport: any SFTPByteTransport
+    private var initialized = false
+    private var canonicalInitialPath: String?
+    private var nextRequestID: UInt32 = 1
+    private var handles = Set<Data>()
+    private var operationInProgress = false
+    private var operationWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Creates a client that launches `/usr/bin/ssh -s sftp`.
+    /// SSH keys, agents, configuration, and known-hosts settings are honored.
+    /// Password prompts are disabled; authentication must be available non-interactively.
+    public init(profile: RemoteConnectionProfile) {
+        self.profile = profile
+        self.transport = SFTPProcessTransport(
+            executableURL: URL(fileURLWithPath: "/usr/bin/ssh"),
+            arguments: [
+                "-s",
+                "-p", String(profile.port),
+                "-o", "BatchMode=yes",
+                "-o", "ConnectTimeout=15",
+                "-l", profile.username,
+                profile.host,
+                "sftp"
+            ]
+        )
+    }
+
+    /// Internal transport seam used by the local sftp-server integration tests.
+    init(profile: RemoteConnectionProfile, transport: any SFTPByteTransport) {
+        self.profile = profile
+        self.transport = transport
+    }
+
+    /// Lists entries using OPENDIR and READDIR.
+    public func list(path: String) async throws -> [RemoteEntry] {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let remotePath = try resolve(path)
+        let handle = try await openDirectory(remotePath)
+        do {
+            var entries: [RemoteEntry] = []
+            while true {
+                try Task.checkCancellation()
+                let response = try await sendRequest(type: .readDirectory) { packet in
+                    packet.putString(handle)
+                }
+                if response.type == SFTPMessageType.status {
+                    let status = try Self.readStatus(response)
+                    if status.code == SFTPStatus.eof {
+                        break
+                    }
+                    throw Self.mapStatus(status, path: remotePath)
+                }
+                guard response.type == SFTPMessageType.name else {
+                    throw RemoteFileSystemError.invalidResponse("READDIR returned packet type \(response.type).")
+                }
+                var reader = SFTPPacketReader(response.payload)
+                let count = try reader.readUInt32()
+                guard count <= 65_536 else {
+                    throw RemoteFileSystemError.invalidResponse("READDIR returned too many entries.")
+                }
+                for _ in 0..<count {
+                    let nameData = try reader.readString()
+                    let name = String(decoding: nameData, as: UTF8.self)
+                    _ = try reader.readString() // SFTP v3 longname
+                    let attributes = try Self.readAttributes(from: &reader)
+                    if name == "." || name == ".." {
+                        continue
+                    }
+                    entries.append(Self.entry(name: name, attributes: attributes))
+                }
+            }
+            try await closeHandle(handle)
+            return entries
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                await terminateAfterCancellation(handlesToClose: [handle])
+                throw CancellationError()
+            }
+            await closeHandleAfterFailure(handle)
+            throw Self.normalized(error, from: transport, path: remotePath)
+        }
+    }
+
+    /// Returns file metadata using the SFTP STAT request.
+    public func stat(path: String) async throws -> RemoteEntry {
+        try await metadata(path: path, requestType: .stat)
+    }
+
+    /// Returns link metadata without following a symbolic link using LSTAT.
+    public func lstat(path: String) async throws -> RemoteEntry {
+        try await metadata(path: path, requestType: .lstat)
+    }
+
+    /// Downloads a regular file with bounded, pipelined SFTP READ requests.
+    public func download(
+        from remotePath: String,
+        to localURL: URL,
+        conflict: RemoteConflictPolicy = .fail,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void = { _ in }
+    ) async throws -> RemoteTransferOutcome {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let path = try resolve(remotePath)
+        let attributes = try await attributes(path: path, requestType: .stat)
+        guard let totalSize = attributes.size else {
+            throw RemoteFileSystemError.invalidResponse("SFTP STAT did not report the file size.")
+        }
+
+        let destination = localURL.standardizedFileURL
+        try FileManager.default.createDirectory(
+            at: destination.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try prepareDownloadDestination(destination, conflict: conflict)
+        guard conflict != .skip || !FileManager.default.fileExists(atPath: destination.path) else {
+            return .skipped
+        }
+        let outputDescriptor = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard outputDescriptor >= 0 else {
+            if errno == EEXIST {
+                throw RemoteFileSystemError.conflict(destination.path)
+            }
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        var complete = false
+        defer {
+            _ = close(outputDescriptor)
+            if !complete {
+                _ = unlink(destination.path)
+            }
+        }
+
+        let handle = try await openFile(path, flags: SFTPOpenFlags.read)
+        do {
+            try await readFile(
+                handle: handle,
+                path: remotePath,
+                size: totalSize,
+                outputDescriptor: outputDescriptor,
+                progress: progress
+            )
+            try Task.checkCancellation()
+            try await closeHandle(handle)
+            complete = true
+            return .completed
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                await terminateAfterCancellation(handlesToClose: [handle])
+                throw CancellationError()
+            }
+            await closeHandleAfterFailure(handle)
+            throw Self.normalized(error, from: transport, path: remotePath)
+        }
+    }
+
+    /// Uploads a regular file with bounded, pipelined SFTP WRITE requests.
+    public func upload(
+        from localURL: URL,
+        to remotePath: String,
+        conflict: RemoteConflictPolicy = .fail,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void = { _ in }
+    ) async throws -> RemoteTransferOutcome {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let path = try resolve(remotePath)
+        let sourceDescriptor = try Self.openRegularFile(localURL)
+        defer { _ = close(sourceDescriptor) }
+        var sourceInfo = Darwin.stat()
+        guard fstat(sourceDescriptor, &sourceInfo) == 0 else {
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        let size = UInt64(max(0, sourceInfo.st_size))
+
+        let existingAttributes: SFTPFileAttributes?
+        do {
+            existingAttributes = try await attributes(path: path, requestType: .lstat)
+        } catch RemoteFileSystemError.notFound {
+            existingAttributes = nil
+        }
+        if let existingAttributes {
+            if existingAttributes.isSymlink || existingAttributes.isDirectory {
+                throw RemoteFileSystemError.conflict(path)
+            }
+            switch conflict {
+            case .skip:
+                return .skipped
+            case .fail:
+                throw RemoteFileSystemError.conflict(path)
+            case .replace:
+                break
+            }
+        }
+
+        let flags: UInt32 = existingAttributes == nil
+            ? SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive
+            : SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.truncate
+        let handle = try await openFile(path, flags: flags)
+        do {
+            try await writeFile(
+                handle: handle,
+                path: remotePath,
+                size: size,
+                sourceDescriptor: sourceDescriptor,
+                progress: progress
+            )
+            try Task.checkCancellation()
+            try await closeHandle(handle)
+            return .completed
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                await terminateAfterCancellation(handlesToClose: [handle])
+                throw CancellationError()
+            }
+            await closeHandleAfterFailure(handle)
+            throw Self.normalized(error, from: transport, path: remotePath)
+        }
+    }
+
+    /// Creates a remote directory with MKDIR.
+    public func makeDirectory(path: String) async throws {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let remotePath = try resolve(path)
+        let response = try await sendRequest(type: .makeDirectory) { packet in
+            packet.putString(remotePath)
+            packet.putEmptyAttributes()
+        }
+        try Self.requireSuccess(response, path: remotePath)
+    }
+
+    /// Removes a remote file or an empty directory.
+    public func delete(path: String, isDirectory: Bool) async throws {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let remotePath = try resolve(path)
+        let type: SFTPRequestType = isDirectory ? .removeDirectory : .remove
+        let response = try await sendRequest(type: type) { packet in
+            packet.putString(remotePath)
+        }
+        try Self.requireSuccess(response, path: remotePath)
+    }
+
+    /// Renames a remote path without replacing an existing destination.
+    public func rename(from sourcePath: String, to destinationPath: String) async throws {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let source = try resolve(sourcePath)
+        let destination = try resolve(destinationPath)
+        do {
+            _ = try await attributes(path: destination, requestType: .lstat)
+            throw RemoteFileSystemError.conflict(destination)
+        } catch RemoteFileSystemError.notFound {
+            // The destination does not exist; continue with the SFTP v3 RENAME request.
+        }
+        let response = try await sendRequest(type: .rename) { packet in
+            packet.putString(source)
+            packet.putString(destination)
+        }
+        try Self.requireSuccess(response, path: destination)
+    }
+
+    /// Resolves a path with SFTP REALPATH.
+    public func realPath(path: String) async throws -> String {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let remotePath = try resolve(path)
+        return try await realPathRequest(remotePath)
+    }
+
+    /// Closes outstanding handles and terminates the owned SSH process group.
+    public func disconnect() async {
+        await acquireOperation()
+        defer { releaseOperation() }
+        await closeOutstandingHandles()
+        await transport.close()
+        initialized = false
+        canonicalInitialPath = nil
+    }
+
+    private func ensureInitialized() async throws {
+        guard !initialized else {
+            return
+        }
+        guard profile.protocolKind == .sftp else {
+            throw RemoteFileSystemError.unsupported("The profile does not select SFTP.")
+        }
+        do {
+            try await transport.start()
+            var initPacket = SFTPPacketBuilder(type: SFTPMessageType.initialize)
+            initPacket.putUInt32(3)
+            try await transport.writePacket(initPacket.packet())
+            let versionPacket = try await transport.readPacket()
+            guard versionPacket.type == SFTPMessageType.version else {
+                throw RemoteFileSystemError.invalidResponse("Expected SFTP VERSION.")
+            }
+            var versionReader = SFTPPacketReader(versionPacket.payload)
+            let version = try versionReader.readUInt32()
+            guard version == 3 else {
+                throw RemoteFileSystemError.unsupported("SFTP version \(version) is not supported.")
+            }
+            canonicalInitialPath = try await realPathRequest(profile.initialPath)
+            initialized = true
+        } catch {
+            await transport.close()
+            throw Self.normalized(error, from: transport, path: profile.host)
+        }
+    }
+
+    private func resolve(_ path: String) throws -> String {
+        let value: String
+        if path.isEmpty {
+            value = canonicalInitialPath ?? profile.initialPath
+        } else if path.hasPrefix("/") {
+            value = path
+        } else {
+            let base = canonicalInitialPath ?? profile.initialPath
+            value = (base as NSString).appendingPathComponent(path)
+        }
+        guard !value.contains("\0") else {
+            throw RemoteFileSystemError.invalidResponse("SFTP path contains a NUL byte.")
+        }
+        return value
+    }
+
+    private func realPathRequest(_ path: String) async throws -> String {
+        let response = try await sendRequest(type: .realPath) { packet in
+            packet.putString(path)
+        }
+        guard response.type == SFTPMessageType.name else {
+            try Self.requireSuccess(response, path: path)
+            throw RemoteFileSystemError.invalidResponse("REALPATH did not return a name packet.")
+        }
+        var reader = SFTPPacketReader(response.payload)
+        let count = try reader.readUInt32()
+        guard count > 0 else {
+            throw RemoteFileSystemError.invalidResponse("REALPATH returned no canonical path.")
+        }
+        let canonical = try reader.readString()
+        _ = try reader.readString()
+        _ = try Self.readAttributes(from: &reader)
+        return String(decoding: canonical, as: UTF8.self)
+    }
+
+    private func metadata(path: String, requestType: SFTPRequestType) async throws -> RemoteEntry {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let remotePath = try resolve(path)
+        let attributes = try await attributes(path: remotePath, requestType: requestType)
+        return Self.entry(name: (remotePath as NSString).lastPathComponent, attributes: attributes)
+    }
+
+    private func attributes(path: String, requestType: SFTPRequestType) async throws -> SFTPFileAttributes {
+        let response = try await sendRequest(type: requestType) { packet in
+            packet.putString(path)
+        }
+        guard response.type == SFTPMessageType.attributes else {
+            try Self.requireSuccess(response, path: path)
+            throw RemoteFileSystemError.invalidResponse("STAT did not return attributes.")
+        }
+        var reader = SFTPPacketReader(response.payload)
+        return try Self.readAttributes(from: &reader)
+    }
+
+    private func openDirectory(_ path: String) async throws -> Data {
+        let response = try await sendRequest(type: .openDirectory) { packet in
+            packet.putString(path)
+        }
+        let handle = try Self.readHandle(response, path: path)
+        handles.insert(handle)
+        return handle
+    }
+
+    private func openFile(_ path: String, flags: UInt32) async throws -> Data {
+        let response = try await sendRequest(type: .open) { packet in
+            packet.putString(path)
+            packet.putUInt32(flags)
+            packet.putEmptyAttributes()
+        }
+        let handle = try Self.readHandle(response, path: path)
+        handles.insert(handle)
+        return handle
+    }
+
+    private func closeHandle(_ handle: Data) async throws {
+        let response = try await sendRequest(type: .close) { packet in
+            packet.putString(handle)
+        }
+        try Self.requireSuccess(response, path: "handle")
+        handles.remove(handle)
+    }
+
+    private func closeHandleWithoutWaiting(_ handle: Data) async {
+        var builder = SFTPPacketBuilder(type: SFTPMessageType.close, id: allocateRequestID())
+        builder.putString(handle)
+        try? await transport.writePacket(builder.packet())
+        handles.remove(handle)
+    }
+    private func closeHandleAfterFailure(_ handle: Data) async {
+        do {
+            try await closeHandle(handle)
+        } catch {
+            await transport.close()
+            initialized = false
+            canonicalInitialPath = nil
+        }
+    }
+
+    private func closeOutstandingHandles() async {
+        let handlesToClose = Array(handles)
+        for handle in handlesToClose {
+            await closeHandleWithoutWaiting(handle)
+        }
+        handles.removeAll()
+    }
+
+    private func terminateAfterCancellation(handlesToClose: [Data]) async {
+        for handle in handlesToClose {
+            await closeHandleWithoutWaiting(handle)
+        }
+        await closeOutstandingHandles()
+        await transport.close()
+        initialized = false
+        canonicalInitialPath = nil
+    }
+
+    private func readFile(
+        handle: Data,
+        path: String,
+        size: UInt64,
+        outputDescriptor: Int32,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void
+    ) async throws {
+        let chunkSize: UInt32 = 64 * 1024
+        let maximumOutstanding = 4
+        var nextOffset: UInt64 = 0
+        var bytesReceived: UInt64 = 0
+        var pending: [UInt32: (offset: UInt64, requested: UInt32)] = [:]
+
+        while nextOffset < size || !pending.isEmpty {
+            try Task.checkCancellation()
+            while nextOffset < size && pending.count < maximumOutstanding {
+                let length = UInt32(min(UInt64(chunkSize), size - nextOffset))
+                let offset = nextOffset
+                let requestID = try await sendRequestPacket(type: .read) { packet in
+                    packet.putString(handle)
+                    packet.putUInt64(offset)
+                    packet.putUInt32(length)
+                }
+                pending[requestID] = (offset, length)
+                nextOffset += UInt64(length)
+            }
+
+            let response = try await transport.readPacket()
+            guard let requestID = response.id,
+                  let request = pending.removeValue(forKey: requestID) else {
+                throw RemoteFileSystemError.invalidResponse("READ response had an unknown request id.")
+            }
+            guard response.type == SFTPMessageType.data else {
+                try Self.requireSuccess(response, path: path, allowEOF: true)
+                continue
+            }
+            var reader = SFTPPacketReader(response.payload)
+            let data = try reader.readString()
+            guard !data.isEmpty, data.count <= Int(request.requested) else {
+                throw RemoteFileSystemError.invalidResponse("SFTP READ returned an invalid data length.")
+            }
+            try Self.pwriteAll(outputDescriptor, data: data, offset: request.offset)
+            bytesReceived += UInt64(data.count)
+            progress(RemoteTransferProgress(
+                path: path,
+                bytesTransferred: bytesReceived,
+                totalBytes: size
+            ))
+        }
+        guard bytesReceived == size else {
+            throw RemoteFileSystemError.connectionLost("SFTP file ended before its STAT size.")
+        }
+    }
+
+    private func writeFile(
+        handle: Data,
+        path: String,
+        size: UInt64,
+        sourceDescriptor: Int32,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void
+    ) async throws {
+        let chunkSize = 64 * 1024
+        let maximumOutstanding = 4
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
+        defer { buffer.deallocate() }
+        var nextOffset: UInt64 = 0
+        var bytesWritten: UInt64 = 0
+        var pending: [UInt32: UInt32] = [:]
+
+        while nextOffset < size || !pending.isEmpty {
+            try Task.checkCancellation()
+            while nextOffset < size && pending.count < maximumOutstanding {
+                let requested = Int(min(UInt64(chunkSize), size - nextOffset))
+                let data = try Self.preadChunk(sourceDescriptor, into: buffer, count: requested, offset: nextOffset)
+                guard data > 0 else {
+                    throw RemoteFileSystemError.io("Local upload file ended before its recorded size.")
+                }
+                let offset = nextOffset
+                let length = UInt32(data)
+                let payload = Data(bytes: buffer, count: data)
+                let requestID = try await sendRequestPacket(type: .write) { packet in
+                    packet.putString(handle)
+                    packet.putUInt64(offset)
+                    packet.putString(payload)
+                }
+                pending[requestID] = length
+                nextOffset += UInt64(data)
+            }
+
+            let response = try await transport.readPacket()
+            guard let requestID = response.id,
+                  let length = pending.removeValue(forKey: requestID) else {
+                throw RemoteFileSystemError.invalidResponse("WRITE response had an unknown request id.")
+            }
+            try Self.requireSuccess(response, path: path)
+            bytesWritten += UInt64(length)
+            progress(RemoteTransferProgress(
+                path: path,
+                bytesTransferred: bytesWritten,
+                totalBytes: size
+            ))
+        }
+    }
+
+    private func sendRequest(
+        type: SFTPRequestType,
+        encode: (inout SFTPPacketBuilder) -> Void
+    ) async throws -> SFTPPacket {
+        let requestID = try await sendRequestPacket(type: type, encode: encode)
+        let response = try await transport.readPacket()
+        guard response.id == requestID else {
+            throw RemoteFileSystemError.invalidResponse("SFTP response request id did not match.")
+        }
+        return response
+    }
+
+    private func sendRequestPacket(
+        type: SFTPRequestType,
+        encode: (inout SFTPPacketBuilder) -> Void
+    ) async throws -> UInt32 {
+        let requestID = allocateRequestID()
+        var packet = SFTPPacketBuilder(type: type.rawValue, id: requestID)
+        encode(&packet)
+        try await transport.writePacket(packet.packet())
+        return requestID
+    }
+
+    private func allocateRequestID() -> UInt32 {
+        defer { nextRequestID &+= 1 }
+        return nextRequestID
+    }
+
+    private func acquireOperation() async {
+        if !operationInProgress {
+            operationInProgress = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            operationWaiters.append(continuation)
+        }
+    }
+
+    private func releaseOperation() {
+        if operationWaiters.isEmpty {
+            operationInProgress = false
+        } else {
+            operationWaiters.removeFirst().resume()
+        }
+    }
+
+    private static func readHandle(_ packet: SFTPPacket, path: String) throws -> Data {
+        guard packet.type == SFTPMessageType.handle else {
+            try requireSuccess(packet, path: path)
+            throw RemoteFileSystemError.invalidResponse("SFTP OPEN did not return a handle.")
+        }
+        var reader = SFTPPacketReader(packet.payload)
+        return try reader.readString()
+    }
+
+    private static func readAttributes(from reader: inout SFTPPacketReader) throws -> SFTPFileAttributes {
+        let flags = try reader.readUInt32()
+        let size = flags & SFTPAttributeFlags.size != 0 ? try reader.readUInt64() : nil
+        if flags & SFTPAttributeFlags.uidGid != 0 {
+            _ = try reader.readUInt32()
+            _ = try reader.readUInt32()
+        }
+        let permissions = flags & SFTPAttributeFlags.permissions != 0 ? try reader.readUInt32() : nil
+        var modified: Date?
+        if flags & SFTPAttributeFlags.accessModifyTime != 0 {
+            _ = try reader.readUInt32()
+            let seconds = try reader.readUInt32()
+            modified = Date(timeIntervalSince1970: TimeInterval(seconds))
+        }
+        if flags & SFTPAttributeFlags.extended != 0 {
+            let count = try reader.readUInt32()
+            guard count <= 4096 else {
+                throw RemoteFileSystemError.invalidResponse("SFTP attributes contain too many extensions.")
+            }
+            for _ in 0..<count {
+                _ = try reader.readString()
+                _ = try reader.readString()
+            }
+        }
+        return SFTPFileAttributes(size: size, permissions: permissions, modified: modified)
+    }
+
+    private static func entry(name: String, attributes: SFTPFileAttributes) -> RemoteEntry {
+        let mode = attributes.permissions ?? 0
+        let fileType = mode & UInt32(S_IFMT)
+        let isDirectory = fileType == UInt32(S_IFDIR)
+        let isSymlink = fileType == UInt32(S_IFLNK)
+        let permissionString = attributes.permissions.map { String($0 & 0o7777, radix: 8) }
+        return RemoteEntry(
+            name: name,
+            isDirectory: isDirectory,
+            isSymlink: isSymlink,
+            size: attributes.size,
+            modified: attributes.modified,
+            permissions: permissionString
+        )
+    }
+
+    private static func readStatus(_ packet: SFTPPacket) throws -> SFTPStatus {
+        guard packet.type == SFTPMessageType.status else {
+            throw RemoteFileSystemError.invalidResponse("Expected an SFTP STATUS packet.")
+        }
+        var reader = SFTPPacketReader(packet.payload)
+        let code = try reader.readUInt32()
+        let message = String(decoding: try reader.readString(), as: UTF8.self)
+        _ = try reader.readString() // language tag
+        return SFTPStatus(code: code, message: message)
+    }
+
+    private static func requireSuccess(
+        _ packet: SFTPPacket,
+        path: String,
+        allowEOF: Bool = false
+    ) throws {
+        let status = try readStatus(packet)
+        if status.code == SFTPStatus.ok || (allowEOF && status.code == SFTPStatus.eof) {
+            return
+        }
+        throw mapStatus(status, path: path)
+    }
+
+    private static func mapStatus(_ status: SFTPStatus, path: String) -> RemoteFileSystemError {
+        switch status.code {
+        case SFTPStatus.noSuchFile:
+            return .notFound(path)
+        case SFTPStatus.permissionDenied:
+            return .permissionDenied(path)
+        case SFTPStatus.noConnection, SFTPStatus.connectionLost:
+            return .connectionLost(status.message)
+        case SFTPStatus.operationUnsupported:
+            return .unsupported(status.message)
+        default:
+            return .io("SFTP status \(status.code) for \(path): \(status.message)")
+        }
+    }
+
+    private static func normalized(
+        _ error: Error,
+        from transport: any SFTPByteTransport,
+        path: String
+    ) -> Error {
+        if error is CancellationError {
+            return error
+        }
+        let reason: String
+        if let remoteError = error as? RemoteFileSystemError {
+            if case .connectionLost(let message) = remoteError {
+                let diagnostic = transport.stderrText
+                reason = diagnostic.isEmpty ? message : diagnostic
+            } else {
+                return remoteError
+            }
+        } else {
+            let diagnostic = transport.stderrText
+            reason = diagnostic.isEmpty ? error.localizedDescription : diagnostic
+        }
+        let lowercased = reason.lowercased()
+        if lowercased.contains("host key verification failed")
+            || lowercased.contains("remote host identification has changed") {
+            return RemoteFileSystemError.hostKeyRejected(reason)
+        }
+        if lowercased.contains("permission denied") || lowercased.contains("authentication failed") {
+            return RemoteFileSystemError.authenticationFailed
+        }
+        return RemoteFileSystemError.connectionLost(reason.isEmpty ? path : reason)
+    }
+
+    private static func openRegularFile(_ url: URL) throws -> Int32 {
+        var original = Darwin.stat()
+        guard Darwin.lstat(url.path, &original) == 0 else {
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        guard (original.st_mode & S_IFMT) == S_IFREG else {
+            throw RemoteFileSystemError.permissionDenied(url.path)
+        }
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        var opened = Darwin.stat()
+        guard fstat(descriptor, &opened) == 0,
+              opened.st_dev == original.st_dev,
+              opened.st_ino == original.st_ino else {
+            _ = close(descriptor)
+            throw RemoteFileSystemError.permissionDenied(url.path)
+        }
+        return descriptor
+    }
+
+    private func prepareDownloadDestination(_ url: URL, conflict: RemoteConflictPolicy) throws {
+        var info = Darwin.stat()
+        if Darwin.lstat(url.path, &info) == 0 {
+            guard (info.st_mode & S_IFMT) == S_IFREG else {
+                throw RemoteFileSystemError.conflict(url.path)
+            }
+            switch conflict {
+            case .skip:
+                return
+            case .fail:
+                throw RemoteFileSystemError.conflict(url.path)
+            case .replace:
+                try FileManager.default.removeItem(at: url)
+            }
+        } else if errno != ENOENT {
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+    }
+
+
+    private static func pwriteAll(_ descriptor: Int32, data: Data, offset: UInt64) throws {
+        try data.withUnsafeBytes { bytes in
+            var written = 0
+            while written < bytes.count {
+                guard let base = bytes.baseAddress else {
+                    throw RemoteFileSystemError.io("Missing SFTP download data.")
+                }
+                let result = pwrite(
+                    descriptor,
+                    base.advanced(by: written),
+                    bytes.count - written,
+                    off_t(offset + UInt64(written))
+                )
+                if result > 0 {
+                    written += result
+                } else if result < 0 && errno == EINTR {
+                    continue
+                } else {
+                    throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+                }
+            }
+        }
+    }
+
+    private static func preadChunk(
+        _ descriptor: Int32,
+        into buffer: UnsafeMutablePointer<UInt8>,
+        count: Int,
+        offset: UInt64
+    ) throws -> Int {
+        while true {
+            let result = pread(descriptor, buffer, count, off_t(offset))
+            if result >= 0 {
+                return result
+            }
+            if errno != EINTR {
+                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+            }
+        }
+    }
+}
+
+protocol SFTPByteTransport: Sendable {
+    func start() async throws
+    func writePacket(_ packet: Data) async throws
+    func readPacket() async throws -> SFTPPacket
+    func close() async
+    var stderrText: String { get }
+}
+
+/// Pipe-backed process transport. The process owns a process group so cancellation
+/// cannot leave an ssh or sftp-server child running.
+final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
+    private let executableURL: URL
+    private let arguments: [String]
+    private let lock = NSLock()
+    private let writeLock = NSLock()
+    private var processID: pid_t = 0
+    private var inputDescriptor: Int32 = -1
+    private var outputDescriptor: Int32 = -1
+    private var stderrDescriptor: Int32 = -1
+    private var stderrSource: DispatchSourceRead?
+    private var stderrData = Data()
+    private var isClosed = false
+
+    init(executableURL: URL, arguments: [String]) {
+        self.executableURL = executableURL
+        self.arguments = arguments
+    }
+    deinit {
+        terminateProcessGroup()
+    }
+
+    var stderrText: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: stderrData, as: UTF8.self)
+    }
+    var isTerminated: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isClosed
+    }
+
+    func start() async throws {
+        guard prepareStart() else {
+            return
+        }
+        try spawnProcess()
+    }
+
+    private func prepareStart() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if processID > 0 && !isClosed {
+            return false
+        }
+        isClosed = false
+        stderrData.removeAll(keepingCapacity: true)
+        return true
+    }
+
+    func writePacket(_ packet: Data) async throws {
+        let descriptor = activeInputDescriptor()
+        guard descriptor >= 0 else {
+            throw connectionError("SFTP process stdin is closed.")
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try self.writeSynchronously(descriptor, bytes: packet)
+        }.value
+    }
+
+    func readPacket() async throws -> SFTPPacket {
+        let descriptor = activeOutputDescriptor()
+        guard descriptor >= 0 else {
+            throw connectionError("SFTP process stdout is closed.")
+        }
+        let header = try await Task.detached(priority: .userInitiated) {
+            try self.readExactlySynchronously(descriptor, count: 4)
+        }.value
+        let packetLength = header.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        guard packetLength >= 1, packetLength <= 16 * 1024 * 1024 else {
+            throw RemoteFileSystemError.invalidResponse("SFTP packet length is invalid.")
+        }
+        let body = try await Task.detached(priority: .userInitiated) {
+            try self.readExactlySynchronously(descriptor, count: Int(packetLength))
+        }.value
+        guard let type = body.first else {
+            throw RemoteFileSystemError.invalidResponse("SFTP packet has no type.")
+        }
+        if type == SFTPMessageType.version {
+            return SFTPPacket(type: type, id: nil, payload: Data(body.dropFirst()))
+        }
+        guard body.count >= 5 else {
+            throw RemoteFileSystemError.invalidResponse("SFTP response packet has no request id.")
+        }
+        let id = body[1..<5].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        return SFTPPacket(type: type, id: id, payload: Data(body.dropFirst(5)))
+    }
+
+    func close() async {
+        await Task.detached(priority: .utility) {
+            self.terminateProcessGroup()
+        }.value
+    }
+
+    private func spawnProcess() throws {
+        var inputPipe: [Int32] = [0, 0]
+        var outputPipe: [Int32] = [0, 0]
+        var errorPipe: [Int32] = [0, 0]
+        guard Darwin.pipe(&inputPipe) == 0 else {
+            throw RemoteFileSystemError.connectionLost(String(cString: strerror(errno)))
+        }
+        guard Darwin.pipe(&outputPipe) == 0 else {
+            Self.closeDescriptors(inputPipe)
+            throw RemoteFileSystemError.connectionLost(String(cString: strerror(errno)))
+        }
+        guard Darwin.pipe(&errorPipe) == 0 else {
+            Self.closeDescriptors(inputPipe + outputPipe)
+            throw RemoteFileSystemError.connectionLost(String(cString: strerror(errno)))
+        }
+        for descriptor in inputPipe + outputPipe + errorPipe {
+            let flags = fcntl(descriptor, F_GETFD, 0)
+            if flags >= 0 {
+                _ = fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC)
+            }
+        }
+
+        var actions: posix_spawn_file_actions_t? = nil
+        let actionStatus = posix_spawn_file_actions_init(&actions)
+        guard actionStatus == 0 else {
+            Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
+            throw RemoteFileSystemError.io(String(cString: strerror(actionStatus)))
+        }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        var attributes: posix_spawnattr_t? = nil
+        let attributeStatus = posix_spawnattr_init(&attributes)
+        guard attributeStatus == 0 else {
+            Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
+            throw RemoteFileSystemError.io(String(cString: strerror(attributeStatus)))
+        }
+        defer { posix_spawnattr_destroy(&attributes) }
+
+        let setupStatuses = [
+            posix_spawn_file_actions_adddup2(&actions, inputPipe[0], STDIN_FILENO),
+            posix_spawn_file_actions_adddup2(&actions, outputPipe[1], STDOUT_FILENO),
+            posix_spawn_file_actions_adddup2(&actions, errorPipe[1], STDERR_FILENO),
+            posix_spawn_file_actions_addclose(&actions, inputPipe[0]),
+            posix_spawn_file_actions_addclose(&actions, inputPipe[1]),
+            posix_spawn_file_actions_addclose(&actions, outputPipe[0]),
+            posix_spawn_file_actions_addclose(&actions, outputPipe[1]),
+            posix_spawn_file_actions_addclose(&actions, errorPipe[0]),
+            posix_spawn_file_actions_addclose(&actions, errorPipe[1]),
+            posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP)),
+            posix_spawnattr_setpgroup(&attributes, 0)
+        ]
+        if let setupStatus = setupStatuses.compactMap({ $0 }).first(where: { $0 != 0 }) {
+            Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
+            throw RemoteFileSystemError.io(String(cString: strerror(setupStatus)))
+        }
+
+        let arguments = [executableURL.path] + arguments
+        let argumentPointers = arguments.map { strdup($0)! }
+        let environment = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
+        let environmentPointers = environment.map { strdup($0)! }
+        defer {
+            for pointer in argumentPointers { free(pointer) }
+            for pointer in environmentPointers { free(pointer) }
+        }
+        var argumentVector = argumentPointers.map(Optional.some)
+        var environmentVector = environmentPointers.map(Optional.some)
+        argumentVector.append(nil)
+        environmentVector.append(nil)
+        var childID: pid_t = 0
+        let spawnStatus = executableURL.path.withCString { executable in
+            argumentVector.withUnsafeMutableBufferPointer { argumentBuffer in
+                environmentVector.withUnsafeMutableBufferPointer { environmentBuffer in
+                    posix_spawn(
+                        &childID,
+                        executable,
+                        &actions,
+                        &attributes,
+                        argumentBuffer.baseAddress!,
+                        environmentBuffer.baseAddress!
+                    )
+                }
+            }
+        }
+        guard spawnStatus == 0 else {
+            Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
+            throw RemoteFileSystemError.connectionLost(String(cString: strerror(spawnStatus)))
+        }
+
+        _ = Darwin.close(inputPipe[0])
+        _ = Darwin.close(outputPipe[1])
+        _ = Darwin.close(errorPipe[1])
+        let stderrFlags = fcntl(errorPipe[0], F_GETFL, 0)
+        if stderrFlags >= 0 {
+            _ = fcntl(errorPipe[0], F_SETFL, stderrFlags | O_NONBLOCK)
+        }
+        lock.lock()
+        processID = childID
+        inputDescriptor = inputPipe[1]
+        outputDescriptor = outputPipe[0]
+        stderrDescriptor = errorPipe[0]
+        isClosed = false
+        lock.unlock()
+        startStderrReader(errorPipe[0])
+    }
+
+    private func startStderrReader(_ descriptor: Int32) {
+        let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: .global(qos: .utility))
+        source.setEventHandler { [weak self] in
+            self?.drainStderr(descriptor)
+        }
+        source.resume()
+        lock.lock()
+        stderrSource = source
+        lock.unlock()
+    }
+
+    private func drainStderr(_ descriptor: Int32) {
+        var buffer = [UInt8](repeating: 0, count: 2048)
+        while true {
+            let count = Darwin.read(descriptor, &buffer, buffer.count)
+            if count <= 0 {
+                return
+            }
+            lock.lock()
+            stderrData.append(contentsOf: buffer.prefix(count))
+            if stderrData.count > 8192 {
+                stderrData.removeFirst(stderrData.count - 8192)
+            }
+            lock.unlock()
+        }
+    }
+
+    private func activeInputDescriptor() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return isClosed ? -1 : inputDescriptor
+    }
+
+    private func activeOutputDescriptor() -> Int32 {
+        lock.lock()
+        defer { lock.unlock() }
+        return isClosed ? -1 : outputDescriptor
+    }
+
+    private func readExactlySynchronously(_ descriptor: Int32, count: Int) throws -> Data {
+        var data = Data(count: count)
+        try data.withUnsafeMutableBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else {
+                throw RemoteFileSystemError.invalidResponse("SFTP receive buffer is empty.")
+            }
+            var offset = 0
+            while offset < count {
+                let received = Darwin.read(descriptor, baseAddress.advanced(by: offset), count - offset)
+                if received > 0 {
+                    offset += received
+                } else if received < 0 && errno == EINTR {
+                    continue
+                } else if received == 0 {
+                    throw connectionError("SFTP subprocess closed its output stream.")
+                } else {
+                    throw connectionError(String(cString: strerror(errno)))
+                }
+            }
+        }
+        return data
+    }
+
+    private func writeSynchronously(_ descriptor: Int32, bytes: Data) throws {
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        try bytes.withUnsafeBytes { buffer in
+            guard let baseAddress = buffer.baseAddress else {
+                return
+            }
+            var offset = 0
+            while offset < buffer.count {
+                let sent = Darwin.write(descriptor, baseAddress.advanced(by: offset), buffer.count - offset)
+                if sent > 0 {
+                    offset += sent
+                } else if sent < 0 && errno == EINTR {
+                    continue
+                } else {
+                    throw connectionError(String(cString: strerror(errno)))
+                }
+            }
+        }
+    }
+    private func drainPendingStderr() {
+        lock.lock()
+        let descriptor = stderrDescriptor
+        lock.unlock()
+        if descriptor >= 0 {
+            drainStderr(descriptor)
+        }
+    }
+
+    private func connectionError(_ fallback: String) -> RemoteFileSystemError {
+        drainPendingStderr()
+        let diagnostic = stderrText
+        if !diagnostic.isEmpty {
+            return .connectionLost(diagnostic)
+        }
+        return .connectionLost(fallback)
+    }
+
+    private func terminateProcessGroup() {
+        lock.lock()
+        if isClosed {
+            lock.unlock()
+            return
+        }
+        isClosed = true
+        let childID = processID
+        processID = 0
+        let descriptors = [inputDescriptor, outputDescriptor, stderrDescriptor]
+        inputDescriptor = -1
+        outputDescriptor = -1
+        stderrDescriptor = -1
+        let source = stderrSource
+        stderrSource = nil
+        lock.unlock()
+
+        source?.cancel()
+        Self.closeDescriptors(descriptors)
+        if childID > 0 {
+            _ = kill(-childID, SIGTERM)
+            var status: Int32 = 0
+            while waitpid(childID, &status, 0) < 0 && errno == EINTR {}
+        }
+    }
+
+    private static func closeDescriptors(_ descriptors: [Int32]) {
+        for descriptor in descriptors where descriptor >= 0 {
+            _ = Darwin.close(descriptor)
+        }
+    }
+}
+
+private struct SFTPFileAttributes {
+    let size: UInt64?
+    let permissions: UInt32?
+    let modified: Date?
+
+    var isDirectory: Bool {
+        guard let permissions else { return false }
+        return permissions & UInt32(S_IFMT) == UInt32(S_IFDIR)
+    }
+
+    var isSymlink: Bool {
+        guard let permissions else { return false }
+        return permissions & UInt32(S_IFMT) == UInt32(S_IFLNK)
+    }
+}
+
+private struct SFTPStatus {
+    static let ok: UInt32 = 0
+    static let eof: UInt32 = 1
+    static let noSuchFile: UInt32 = 2
+    static let permissionDenied: UInt32 = 3
+    static let noConnection: UInt32 = 6
+    static let connectionLost: UInt32 = 7
+    static let operationUnsupported: UInt32 = 8
+
+    let code: UInt32
+    let message: String
+}
+
+struct SFTPPacket {
+    let type: UInt8
+    let id: UInt32?
+    let payload: Data
+}
+
+private enum SFTPMessageType {
+    static let initialize: UInt8 = 1
+    static let version: UInt8 = 2
+    static let open: UInt8 = 3
+    static let close: UInt8 = 4
+    static let read: UInt8 = 5
+    static let write: UInt8 = 6
+    static let lstat: UInt8 = 7
+    static let openDirectory: UInt8 = 11
+    static let readDirectory: UInt8 = 12
+    static let remove: UInt8 = 13
+    static let makeDirectory: UInt8 = 14
+    static let removeDirectory: UInt8 = 15
+    static let realPath: UInt8 = 16
+    static let stat: UInt8 = 17
+    static let rename: UInt8 = 18
+    static let status: UInt8 = 101
+    static let handle: UInt8 = 102
+    static let data: UInt8 = 103
+    static let name: UInt8 = 104
+    static let attributes: UInt8 = 105
+}
+
+private enum SFTPRequestType {
+    case open
+    case close
+    case read
+    case write
+    case lstat
+    case openDirectory
+    case readDirectory
+    case remove
+    case makeDirectory
+    case removeDirectory
+    case realPath
+    case stat
+    case rename
+
+    var rawValue: UInt8 {
+        switch self {
+        case .open: SFTPMessageType.open
+        case .close: SFTPMessageType.close
+        case .read: SFTPMessageType.read
+        case .write: SFTPMessageType.write
+        case .lstat: SFTPMessageType.lstat
+        case .openDirectory: SFTPMessageType.openDirectory
+        case .readDirectory: SFTPMessageType.readDirectory
+        case .remove: SFTPMessageType.remove
+        case .makeDirectory: SFTPMessageType.makeDirectory
+        case .removeDirectory: SFTPMessageType.removeDirectory
+        case .realPath: SFTPMessageType.realPath
+        case .stat: SFTPMessageType.stat
+        case .rename: SFTPMessageType.rename
+        }
+    }
+}
+
+private enum SFTPOpenFlags {
+    static let read: UInt32 = 1
+    static let write: UInt32 = 2
+    static let create: UInt32 = 8
+    static let truncate: UInt32 = 16
+    static let exclusive: UInt32 = 32
+}
+
+private enum SFTPAttributeFlags {
+    static let size: UInt32 = 1
+    static let uidGid: UInt32 = 2
+    static let permissions: UInt32 = 4
+    static let accessModifyTime: UInt32 = 8
+    static let extended: UInt32 = 0x8000_0000
+}
+
+private struct SFTPPacketBuilder {
+    private(set) var data = Data()
+
+    init(type: UInt8, id: UInt32? = nil) {
+        data.append(type)
+        if let id {
+            putUInt32(id)
+        }
+    }
+
+    mutating func putUInt32(_ value: UInt32) {
+        data.append(UInt8((value >> 24) & 0xff))
+        data.append(UInt8((value >> 16) & 0xff))
+        data.append(UInt8((value >> 8) & 0xff))
+        data.append(UInt8(value & 0xff))
+    }
+
+    mutating func putUInt64(_ value: UInt64) {
+        putUInt32(UInt32(value >> 32))
+        putUInt32(UInt32(value & 0xffff_ffff))
+    }
+
+    mutating func putString(_ string: String) {
+        putString(Data(string.utf8))
+    }
+
+    mutating func putString(_ string: Data) {
+        putUInt32(UInt32(string.count))
+        data.append(string)
+    }
+
+    mutating func putEmptyAttributes() {
+        putUInt32(0)
+    }
+
+    func packet() -> Data {
+        var packet = Data()
+        let length = UInt32(data.count)
+        packet.append(UInt8((length >> 24) & 0xff))
+        packet.append(UInt8((length >> 16) & 0xff))
+        packet.append(UInt8((length >> 8) & 0xff))
+        packet.append(UInt8(length & 0xff))
+        packet.append(data)
+        return packet
+    }
+}
+
+private struct SFTPPacketReader {
+    private let data: Data
+    private var offset = 0
+
+    init(_ data: Data) {
+        self.data = data
+    }
+
+    mutating func readUInt32() throws -> UInt32 {
+        guard offset + 4 <= data.count else {
+            throw RemoteFileSystemError.invalidResponse("SFTP packet ended inside a 32-bit field.")
+        }
+        let value = data[offset..<(offset + 4)].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        offset += 4
+        return value
+    }
+
+    mutating func readUInt64() throws -> UInt64 {
+        let high = UInt64(try readUInt32())
+        let low = UInt64(try readUInt32())
+        return (high << 32) | low
+    }
+
+    mutating func readString() throws -> Data {
+        let length = Int(try readUInt32())
+        guard length >= 0, offset + length <= data.count else {
+            throw RemoteFileSystemError.invalidResponse("SFTP string exceeds its packet.")
+        }
+        defer { offset += length }
+        return data.subdata(in: offset..<(offset + length))
+    }
+}

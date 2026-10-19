@@ -1,0 +1,208 @@
+import Foundation
+import XCTest
+@testable import WscommanderCore
+
+final class SFTPClientTests: XCTestCase {
+    func testSFTPProfileDefaultsToSSHPort() {
+        let profile = RemoteConnectionProfile(host: "example.test", username: "user", protocolKind: .sftp)
+        XCTAssertEqual(profile.port, 22)
+    }
+
+    func testListStatLstatAndRealPath() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let directory = root.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let file = directory.appendingPathComponent("entry.txt")
+        try Data("entry".utf8).write(to: file)
+        let link = root.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file)
+        let (client, _) = try makeClient(root: root)
+        defer { Task { await client.disconnect() } }
+
+        let entries = try await client.list(path: "")
+        XCTAssertTrue(entries.contains { $0.name == "sub" && $0.isDirectory })
+        XCTAssertTrue(entries.contains { $0.name == "link" && $0.isSymlink })
+        let stat = try await client.stat(path: "sub/entry.txt")
+        XCTAssertEqual(stat.size, 5)
+        XCTAssertFalse(stat.isSymlink)
+        let linkMetadata = try await client.lstat(path: "link")
+        XCTAssertTrue(linkMetadata.isSymlink)
+        let canonicalDirectory = try await client.realPath(path: "sub")
+        XCTAssertEqual(URL(fileURLWithPath: canonicalDirectory).lastPathComponent, "sub")
+    }
+
+    func testPipelinedMultiChunkUploadAndDownloadAreByteIdentical() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let transport = try makeTransport(root: root)
+        let profile = makeProfile(root: root)
+        let client = SFTPClient(profile: profile, transport: transport)
+        defer { Task { await client.disconnect() } }
+
+        let source = root.appendingPathComponent("local.bin")
+        let bytes = Data((0..<(3 * 1024 * 1024)).map { UInt8($0 % 251) })
+        try bytes.write(to: source)
+        let upload = try await client.upload(from: source, to: "uploaded.bin")
+        XCTAssertEqual(upload, .completed)
+        let remoteMetadata = try await client.stat(path: "uploaded.bin")
+        XCTAssertEqual(remoteMetadata.size, UInt64(bytes.count))
+
+        let destination = root.appendingPathComponent("downloaded.bin")
+        let download = try await client.download(from: "uploaded.bin", to: destination)
+        XCTAssertEqual(download, .completed)
+        let downloadedBytes = try Data(contentsOf: destination)
+        XCTAssertEqual(downloadedBytes, bytes)
+        let existingDestination = root.appendingPathComponent("preserved.bin")
+        try Data("keep".utf8).write(to: existingDestination)
+        do {
+            _ = try await client.download(from: "uploaded.bin", to: existingDestination)
+            XCTFail("Expected the default SFTP download conflict.")
+        } catch RemoteFileSystemError.conflict {
+            let preservedBytes = try Data(contentsOf: existingDestination)
+            XCTAssertEqual(preservedBytes, Data("keep".utf8))
+        }
+    }
+
+    func testNoOverwriteRenameAndFileDirectoryOperations() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (client, _) = try makeClient(root: root)
+        defer { Task { await client.disconnect() } }
+        let source = root.appendingPathComponent("source.txt")
+        try Data("source".utf8).write(to: source)
+        let first = try await client.upload(from: source, to: "first.txt")
+        XCTAssertEqual(first, .completed)
+        do {
+            _ = try await client.upload(from: source, to: "first.txt")
+            XCTFail("Expected default SFTP upload conflict.")
+        } catch RemoteFileSystemError.conflict {
+            let existingBytes = try Data(contentsOf: root.appendingPathComponent("first.txt"))
+            XCTAssertEqual(existingBytes, Data("source".utf8))
+        }
+        _ = try await client.upload(from: source, to: "existing.txt")
+        do {
+            try await client.rename(from: "first.txt", to: "existing.txt")
+            XCTFail("Expected SFTP RENAME not to overwrite an existing file.")
+        } catch RemoteFileSystemError.conflict {
+            let firstBytes = try Data(contentsOf: root.appendingPathComponent("first.txt"))
+            let existingBytes = try Data(contentsOf: root.appendingPathComponent("existing.txt"))
+            XCTAssertEqual(firstBytes, Data("source".utf8))
+            XCTAssertEqual(existingBytes, Data("source".utf8))
+        }
+
+        try await client.makeDirectory(path: "folder")
+        try await client.rename(from: "first.txt", to: "folder/renamed.txt")
+        let renamedBytes = try Data(contentsOf: root.appendingPathComponent("folder/renamed.txt"))
+        XCTAssertEqual(renamedBytes, Data("source".utf8))
+        try await client.delete(path: "folder/renamed.txt", isDirectory: false)
+        try await client.delete(path: "folder", isDirectory: true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("folder").path))
+    }
+
+    func testNonexistentPathMapsToNotFound() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (client, _) = try makeClient(root: root)
+        defer { Task { await client.disconnect() } }
+
+        do {
+            _ = try await client.stat(path: "missing.txt")
+            XCTFail("Expected a missing SFTP path to fail.")
+        } catch RemoteFileSystemError.notFound {
+        }
+    }
+
+    func testCancellationClosesProcessAndRemovesPartialDownload() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("large.bin")
+        try Data(repeating: 0x53, count: 16 * 1024 * 1024).write(to: source)
+        let (client, transport) = try makeClient(root: root)
+        let destination = root.appendingPathComponent("partial.bin")
+        let started = AsyncSignal()
+        let release = DispatchSemaphore(value: 0)
+        let transfer = Task {
+            try await client.download(from: "large.bin", to: destination) { _ in
+                Task { await started.signal() }
+                release.wait()
+            }
+        }
+        await started.wait()
+        transfer.cancel()
+        release.signal()
+        do {
+            _ = try await transfer.value
+            XCTFail("Expected an SFTP transfer cancellation.")
+        } catch is CancellationError {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            XCTAssertTrue(transport.isTerminated)
+        }
+    }
+
+    func testSFTPServerExitMapsToConnectionLost() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (client, transport) = try makeClient(root: root)
+        _ = try await client.stat(path: ".")
+        await transport.close()
+        do {
+            _ = try await client.stat(path: ".")
+            XCTFail("Expected a terminated sftp-server to be reported.")
+        } catch RemoteFileSystemError.connectionLost {
+        }
+    }
+
+    private func temporaryRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    private func makeProfile(root: URL) -> RemoteConnectionProfile {
+        RemoteConnectionProfile(
+            id: UUID().uuidString,
+            host: "127.0.0.1",
+            port: 22,
+            username: "test-user",
+            protocolKind: .sftp,
+            initialPath: root.path
+        )
+    }
+
+    private func makeTransport(root: URL) throws -> SFTPProcessTransport {
+        let executable = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw XCTSkip("/usr/libexec/sftp-server is unavailable")
+        }
+        return SFTPProcessTransport(executableURL: executable, arguments: ["-d", root.path])
+    }
+
+    private func makeClient(root: URL) throws -> (SFTPClient, SFTPProcessTransport) {
+        let transport = try makeTransport(root: root)
+        return (SFTPClient(profile: makeProfile(root: root), transport: transport), transport)
+    }
+}
+
+private actor AsyncSignal {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isSignalled = false
+
+    func wait() async {
+        if isSignalled {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    func signal() {
+        if let continuation {
+            self.continuation = nil
+            continuation.resume()
+        } else {
+            isSignalled = true
+        }
+    }
+}

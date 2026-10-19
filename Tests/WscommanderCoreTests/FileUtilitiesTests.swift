@@ -1,0 +1,163 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import WscommanderCore
+
+final class FileUtilitiesTests: XCTestCase {
+    func testKnownDigestVectorsForEmptyAndABCFixtures() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("input")
+        let vectors: [(String, [String])] = [
+            ("", [
+                "d41d8cd98f00b204e9800998ecf8427e",
+                "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+            ]),
+            ("abc", [
+                "900150983cd24fb0d6963f7d28e17f72",
+                "a9993e364706816aba3e25717850c26c9cd0d89d",
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+            ])
+        ]
+
+        for (contents, expectedDigests) in vectors {
+            try Data(contents.utf8).write(to: file)
+            for (index, algorithm) in ChecksumAlgorithm.allCases.enumerated() {
+                XCTAssertEqual(try FileChecksums.digest(file, algorithm: algorithm), expectedDigests[index])
+            }
+        }
+    }
+
+    func testSplitCombineRoundTripAndNoOverwrite() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("fixture.bin")
+        let contents = Data((0..<100_000).map { UInt8($0 % 251) })
+        try contents.write(to: source)
+
+        let split = try FileUtilities.split(source, partSize: 17_000, to: directory)
+        XCTAssertThrowsError(try FileUtilities.split(source, partSize: 17_000, to: directory))
+
+        let destination = directory.appendingPathComponent("joined")
+        try FileUtilities.combine(firstPart: split.parts[0], to: destination)
+        XCTAssertEqual(try Data(contentsOf: destination), contents)
+    }
+
+    func testCombineRejectsMissingAndCorruptedParts() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let contents = Data((0..<100_000).map { UInt8($0 % 251) })
+
+        let corruptedSource = directory.appendingPathComponent("corrupted.bin")
+        try contents.write(to: corruptedSource)
+        let corruptedSplit = try FileUtilities.split(corruptedSource, partSize: 17_000, to: directory)
+        try Data("bad".utf8).write(to: corruptedSplit.parts[1])
+        let corruptedOutput = directory.appendingPathComponent("corrupted-output")
+        XCTAssertThrowsError(try FileUtilities.combine(firstPart: corruptedSplit.parts[0], to: corruptedOutput))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: corruptedOutput.path))
+
+        let missingSource = directory.appendingPathComponent("missing.bin")
+        try contents.write(to: missingSource)
+        let missingSplit = try FileUtilities.split(missingSource, partSize: 17_000, to: directory)
+        try FileManager.default.removeItem(at: missingSplit.parts[1])
+        XCTAssertThrowsError(
+            try FileUtilities.combine(
+                firstPart: missingSplit.parts[0],
+                to: directory.appendingPathComponent("missing-output")
+            )
+        ) { error in
+            XCTAssertTrue(error is FileUtilitiesError)
+        }
+    }
+
+    func testChecksumWriteFormatAndVerificationStatuses() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let matchingFile = directory.appendingPathComponent("matching")
+        let mismatchingFile = directory.appendingPathComponent("mismatching")
+        let checksumFile = directory.appendingPathComponent("checksums.sha256")
+        try Data("abc".utf8).write(to: matchingFile)
+        try Data("wrong".utf8).write(to: mismatchingFile)
+
+        try FileChecksums.write([matchingFile, mismatchingFile], algorithm: .sha256, to: checksumFile, relativeTo: directory)
+        let text = try String(contentsOf: checksumFile, encoding: .utf8)
+        XCTAssertTrue(text.hasPrefix("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  matching\n"))
+        let incorrectDigest = String(repeating: "0", count: 64)
+        try "\(try FileChecksums.digest(matchingFile, algorithm: .sha256))  matching\n\(incorrectDigest)  mismatching\n"
+            .write(to: checksumFile, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try FileChecksums.verify(checksumFile).entries.map(\.status), [.ok, .mismatch])
+        XCTAssertThrowsError(try FileChecksums.write([matchingFile], algorithm: .sha256, to: checksumFile, relativeTo: directory))
+
+        let missingAndMalformed = directory.appendingPathComponent("entries.sha256")
+        let correctDigest = try FileChecksums.digest(matchingFile, algorithm: .sha256)
+        let contents = "\(correctDigest)  matching\n\(correctDigest)  absent\nBAD\n"
+        try contents.write(to: missingAndMalformed, atomically: true, encoding: .utf8)
+        let verification = try FileChecksums.verify(missingAndMalformed)
+        XCTAssertEqual(verification.entries.map(\.status), [.ok, .missing])
+        XCTAssertEqual(verification.malformedLines, [3])
+
+        let unreadable = directory.appendingPathComponent("unreadable.sha256")
+        try (String(repeating: "0", count: 64) + "  .\n").write(to: unreadable, atomically: true, encoding: .utf8)
+        XCTAssertEqual(try FileChecksums.verify(unreadable).entries.first?.status, .unreadable)
+    }
+
+    func testVerifyRejectsUnknownChecksumExtension() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("checksums.txt")
+        try "not a checksum list\n".write(to: file, atomically: true, encoding: .utf8)
+
+        XCTAssertThrowsError(try FileChecksums.verify(file)) { error in
+            guard case FileUtilitiesError.unsupportedChecksumExtension = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+    }
+
+    func testCancellationOfSplitCombineAndHash() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let largeFile = directory.appendingPathComponent("large")
+        let descriptor = open(largeFile.path, O_WRONLY | O_CREAT, 0o600)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: 64 * 1024, alignment: 1)
+        buffer.initializeMemory(as: UInt8.self, repeating: 1, count: 64 * 1024)
+        for _ in 0..<512 { _ = Darwin.write(descriptor, buffer, 64 * 1024) }
+        _ = close(descriptor)
+        buffer.deallocate()
+
+        let splitTask = Task { try FileUtilities.split(largeFile, partSize: 1_024, to: directory) }
+        splitTask.cancel()
+        do {
+            _ = try await splitTask.value
+            XCTFail("Split should observe cancellation.")
+        } catch is CancellationError {}
+
+        let seed = directory.appendingPathComponent("seed")
+        try Data(repeating: 1, count: 100).write(to: seed)
+        let parts = try FileUtilities.split(seed, partSize: 20, to: directory)
+        let combineTask = Task {
+            try FileUtilities.combine(firstPart: parts.parts[0], to: directory.appendingPathComponent("cancelled"))
+        }
+        combineTask.cancel()
+        do {
+            _ = try await combineTask.value
+            XCTFail("Combine should observe cancellation.")
+        } catch is CancellationError {}
+
+        let hashTask = Task { try FileChecksums.digest(largeFile, algorithm: .sha256) }
+        hashTask.cancel()
+        do {
+            _ = try await hashTask.value
+            XCTFail("Hashing should observe cancellation.")
+        } catch is CancellationError {}
+    }
+
+    private func makeTemporaryDirectory() throws -> URL {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+}

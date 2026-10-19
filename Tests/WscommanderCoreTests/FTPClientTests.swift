@@ -1,0 +1,673 @@
+import Foundation
+import Network
+import XCTest
+@testable import WscommanderCore
+
+final class FTPClientTests: XCTestCase {
+    func testProfileCodableDoesNotContainPassword() throws {
+        let profile = RemoteConnectionProfile(
+            id: "profile-1",
+            host: "localhost",
+            username: "tester",
+            initialPath: "/home/tester",
+            passive: true,
+            tlsMode: .explicit
+        )
+        let encoded = try JSONEncoder().encode(profile)
+        let text = String(decoding: encoded, as: UTF8.self)
+        XCTAssertFalse(text.lowercased().contains("password"))
+        let decoded = try JSONDecoder().decode(RemoteConnectionProfile.self, from: encoded)
+        XCTAssertEqual(decoded, profile)
+    }
+
+    func testMLSDAndListParserFixtures() throws {
+        let mlsd = FTPListingParser.parseMLSD(
+            "type=file;size=42;modify=20240102123456;perm=adfr; hello world.txt\r\n" +
+            "type=dir;modify=20240102123456;perm=el; folder\r\n" +
+            "type=cdir; .\r\n"
+        )
+        XCTAssertEqual(mlsd.count, 2)
+        XCTAssertEqual(mlsd[0].name, "hello world.txt")
+        XCTAssertEqual(mlsd[0].size, 42)
+        XCTAssertEqual(mlsd[0].permissions, "adfr")
+        XCTAssertTrue(mlsd[1].isDirectory)
+
+        let unix = FTPListingParser.parseLIST(
+            "-rw-r--r-- 1 ftp ftp 123 Jan  2 12:34 report final.txt\n" +
+            "lrwxrwxrwx 1 ftp ftp 4 Jan  2 2024 link -> file\n"
+        )
+        XCTAssertEqual(unix.count, 2)
+        XCTAssertEqual(unix[0].name, "report final.txt")
+        XCTAssertEqual(unix[0].size, 123)
+        XCTAssertEqual(unix[0].permissions, "-rw-r--r--")
+        XCTAssertTrue(unix[1].isSymlink)
+
+        let dos = FTPListingParser.parseLIST(
+            "01-02-24  03:04PM       <DIR>          Folder Name\r\n" +
+            "12-31-23  11:59AM                 55 file name.txt\r\n"
+        )
+        XCTAssertEqual(dos.count, 2)
+        XCTAssertTrue(dos[0].isDirectory)
+        XCTAssertEqual(dos[0].name, "Folder Name")
+        XCTAssertEqual(dos[1].size, 55)
+        XCTAssertEqual(dos[1].name, "file name.txt")
+    }
+
+    func testLoginFeatureNegotiationAndMLSD() async throws {
+        let server = try ScriptedFTPServer(files: ["/hello.txt": Data("hello".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+
+        let entries = try await client.list(path: "/")
+        XCTAssertEqual(entries.map(\.name), ["hello.txt"])
+        XCTAssertTrue(server.commands.contains("OPTS UTF8 ON"))
+        XCTAssertTrue(server.commands.contains("FEAT"))
+    }
+
+    func testAuthenticationFailureIsMapped() async throws {
+        let server = try ScriptedFTPServer(password: "correct")
+        let port = try await server.start()
+        defer { server.stop() }
+        let credentials = MemoryCredentialStore(passwords: ["profile": "incorrect"])
+        let client = FTPClient(
+            profile: RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user"),
+            credentials: credentials
+        )
+        do {
+            _ = try await client.list(path: "/")
+            XCTFail("Expected an authentication failure.")
+        } catch RemoteFileSystemError.authenticationFailed {
+            XCTAssertTrue(server.commands.contains("PASS incorrect"))
+        }
+    }
+
+    func testEPSVAndPASVFallback() async throws {
+        let epsvServer = try ScriptedFTPServer(files: ["/one": Data("1".utf8)])
+        let epsvPort = try await epsvServer.start()
+        defer { epsvServer.stop() }
+        let epsvClient = try makeClient(port: epsvPort)
+        _ = try await epsvClient.list(path: "/")
+        XCTAssertTrue(epsvServer.commands.contains("EPSV"))
+        XCTAssertFalse(epsvServer.commands.contains("PASV"))
+        await epsvClient.disconnect()
+
+        let pasvServer = try ScriptedFTPServer(supportsEPSV: false, files: ["/one": Data("1".utf8)])
+        let pasvPort = try await pasvServer.start()
+        defer { pasvServer.stop() }
+        let pasvClient = try makeClient(port: pasvPort)
+        _ = try await pasvClient.list(path: "/")
+        XCTAssertTrue(pasvServer.commands.contains("EPSV"))
+        XCTAssertTrue(pasvServer.commands.contains("PASV"))
+        await pasvClient.disconnect()
+    }
+
+    func testLISTFallbackDownloadUploadAndNoOverwrite() async throws {
+        let original = Data(String(repeating: "ftp transfer bytes", count: 2_000).utf8)
+        let server = try ScriptedFTPServer(supportsMLSD: false, files: ["/remote.bin": original])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+
+        let entries = try await client.list(path: "/")
+        XCTAssertEqual(entries.first?.name, "remote.bin")
+        XCTAssertTrue(server.commands.contains("LIST /"))
+
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let downloaded = root.appendingPathComponent("downloaded.bin")
+        _ = try await client.download(from: "/remote.bin", to: downloaded)
+        let downloadedBytes = try Data(contentsOf: downloaded)
+        XCTAssertEqual(downloadedBytes, original)
+
+        let uploadSource = root.appendingPathComponent("upload.bin")
+        let uploadBytes = Data("upload round trip".utf8)
+        try uploadBytes.write(to: uploadSource)
+        _ = try await client.upload(from: uploadSource, to: "/uploaded.bin")
+        XCTAssertEqual(server.file(at: "/uploaded.bin"), uploadBytes)
+        do {
+            _ = try await client.upload(from: uploadSource, to: "/uploaded.bin")
+            XCTFail("Expected the default remote no-overwrite policy to fail.")
+        } catch RemoteFileSystemError.conflict {
+            XCTAssertEqual(server.file(at: "/uploaded.bin"), uploadBytes)
+        }
+
+        let existing = root.appendingPathComponent("existing.bin")
+        try Data("keep".utf8).write(to: existing)
+        do {
+            _ = try await client.download(from: "/remote.bin", to: existing)
+            XCTFail("Expected the default no-overwrite policy to fail.")
+        } catch RemoteFileSystemError.conflict {
+            let existingBytes = try Data(contentsOf: existing)
+            XCTAssertEqual(existingBytes, Data("keep".utf8))
+        }
+    }
+
+    func testMakeDirectoryRenameAndDelete() async throws {
+        let server = try ScriptedFTPServer(files: ["/old.txt": Data("old".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+
+        try await client.makeDirectory(path: "/folder")
+        try await client.rename(from: "/old.txt", to: "/folder/new.txt")
+        XCTAssertEqual(server.file(at: "/folder/new.txt"), Data("old".utf8))
+        try await client.delete(path: "/folder/new.txt", isDirectory: false)
+        try await client.delete(path: "/folder", isDirectory: true)
+        XCTAssertNil(server.file(at: "/folder/new.txt"))
+    }
+
+    func testCancellationAbortsTransferAndDisconnectMapsToConnectionLost() async throws {
+        let huge = Data(repeating: 0x42, count: 8 * 1024 * 1024)
+        let cancelServer = try ScriptedFTPServer(slowTransfers: true, files: ["/huge.bin": huge])
+        let cancelPort = try await cancelServer.start()
+        defer { cancelServer.stop() }
+        let client = try makeClient(port: cancelPort)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let started = AsyncSignal()
+        let release = DispatchSemaphore(value: 0)
+        let destination = root.appendingPathComponent("cancelled.bin")
+        let transfer = Task {
+            try await client.download(from: "/huge.bin", to: destination) { _ in
+                Task {
+                    await started.signal()
+                }
+                release.wait()
+            }
+        }
+        await started.wait()
+        transfer.cancel()
+        release.signal()
+        do {
+            _ = try await transfer.value
+            XCTFail("Expected cancellation.")
+        } catch is CancellationError {
+            XCTAssertTrue(cancelServer.commands.contains("ABOR"))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        }
+        await client.disconnect()
+
+        let disconnectServer = try ScriptedFTPServer(disconnectOnCommand: "MLSD")
+        let disconnectPort = try await disconnectServer.start()
+        defer { disconnectServer.stop() }
+        let disconnectClient = try makeClient(port: disconnectPort)
+        do {
+            _ = try await disconnectClient.list(path: "/")
+            XCTFail("Expected the server disconnect to be reported.")
+        } catch RemoteFileSystemError.connectionLost {
+            XCTAssertTrue(disconnectServer.commands.contains("MLSD /"))
+        }
+    }
+
+    private func makeClient(port: UInt16) throws -> FTPClient {
+        FTPClient(
+            profile: RemoteConnectionProfile(
+                id: "profile",
+                host: "127.0.0.1",
+                port: port,
+                username: "user"
+            ),
+            credentials: MemoryCredentialStore(passwords: ["profile": "secret"])
+        )
+    }
+}
+private actor AsyncSignal {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isSignalled = false
+
+    func wait() async {
+        if isSignalled {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            self.continuation = continuation
+        }
+    }
+
+    func signal() {
+        if let continuation {
+            self.continuation = nil
+            continuation.resume()
+        } else {
+            isSignalled = true
+        }
+    }
+}
+
+
+private actor MemoryCredentialStore: RemoteCredentialStore {
+    private var passwords: [String: String]
+
+    init(passwords: [String: String] = [:]) {
+        self.passwords = passwords
+    }
+
+    func password(for profileID: String) async throws -> String? {
+        passwords[profileID]
+    }
+
+    func setPassword(_ password: String, for profileID: String) async throws {
+        passwords[profileID] = password
+    }
+
+    func removePassword(for profileID: String) async throws {
+        passwords.removeValue(forKey: profileID)
+    }
+}
+
+private final class ScriptedFTPServer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "FTPClientTests.ScriptedServer")
+    private let lock = NSLock()
+    private let listener: NWListener
+    private let password: String
+    private let supportsEPSV: Bool
+    private let supportsMLSD: Bool
+    private let slowTransfers: Bool
+    private let disconnectOnCommand: String?
+    private var files: [String: Data]
+    private var directories: Set<String> = ["/"]
+    private var observedCommands: [String] = []
+    private var sessions: [ScriptedFTPConnection] = []
+    private var readyContinuation: CheckedContinuation<UInt16, Error>?
+
+    var commands: [String] {
+        lock.withLock { observedCommands }
+    }
+
+    init(
+        password: String = "secret",
+        supportsEPSV: Bool = true,
+        supportsMLSD: Bool = true,
+        slowTransfers: Bool = false,
+        disconnectOnCommand: String? = nil,
+        files: [String: Data] = [:]
+    ) throws {
+        self.password = password
+        self.supportsEPSV = supportsEPSV
+        self.supportsMLSD = supportsMLSD
+        self.slowTransfers = slowTransfers
+        self.disconnectOnCommand = disconnectOnCommand
+        self.files = files
+        self.listener = try NWListener(using: .tcp, on: .any)
+    }
+
+    func start() async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { continuation in
+            readyContinuation = continuation
+            listener.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                switch state {
+                case .ready:
+                    guard let port = listener.port?.rawValue else {
+                        readyContinuation?.resume(throwing: RemoteFileSystemError.io("Listener has no bound port."))
+                        readyContinuation = nil
+                        return
+                    }
+                    readyContinuation?.resume(returning: port)
+                    readyContinuation = nil
+                case .failed(let error):
+                    readyContinuation?.resume(throwing: error)
+                    readyContinuation = nil
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self else { return }
+                let session = ScriptedFTPConnection(server: self, connection: connection, queue: queue)
+                self.lock.withLock { self.sessions.append(session) }
+                session.start()
+            }
+            listener.start(queue: queue)
+        }
+    }
+
+    func stop() {
+        listener.cancel()
+    }
+
+    fileprivate func record(_ command: String) {
+        lock.withLock { observedCommands.append(command) }
+    }
+
+    fileprivate func matchesPassword(_ value: String) -> Bool {
+        value == password
+    }
+
+    fileprivate func supports(_ feature: String) -> Bool {
+        feature == "EPSV" ? supportsEPSV : supportsMLSD
+    }
+
+    fileprivate func shouldDisconnect(on command: String) -> Bool {
+        disconnectOnCommand == command
+    }
+
+    fileprivate func isSlowTransfer() -> Bool {
+        slowTransfers
+    }
+
+    fileprivate func file(at path: String) -> Data? {
+        lock.withLock { files[Self.normalize(path)] }
+    }
+
+    fileprivate func storeFile(_ data: Data, at path: String) {
+        lock.withLock { files[Self.normalize(path)] = data }
+    }
+
+    fileprivate func removeFile(at path: String) -> Bool {
+        lock.withLock { files.removeValue(forKey: Self.normalize(path)) != nil }
+    }
+
+    fileprivate func createDirectory(at path: String) -> Bool {
+        lock.withLock { directories.insert(Self.normalize(path)).inserted }
+    }
+
+    fileprivate func removeDirectory(at path: String) -> Bool {
+        lock.withLock {
+            let normalized = Self.normalize(path)
+            guard !files.keys.contains(where: { Self.parent($0) == normalized }),
+                  !directories.contains(where: { $0 != normalized && Self.parent($0) == normalized }) else {
+                return false
+            }
+            return directories.remove(normalized) != nil
+        }
+    }
+
+    fileprivate func move(from source: String, to destination: String) -> Bool {
+        lock.withLock {
+            let source = Self.normalize(source)
+            let destination = Self.normalize(destination)
+            guard let data = files.removeValue(forKey: source) else { return false }
+            files[destination] = data
+            return true
+        }
+    }
+
+    fileprivate func listing(at path: String) -> [(String, Data)] {
+        lock.withLock {
+            let directory = Self.normalize(path)
+            return files.compactMap { name, data in
+                Self.parent(name) == directory ? (URL(fileURLWithPath: name).lastPathComponent, data) : nil
+            }
+        }
+    }
+
+    fileprivate static func normalize(_ path: String) -> String {
+        let prefixed = path.hasPrefix("/") ? path : "/" + path
+        let normalized = URL(fileURLWithPath: prefixed).standardizedFileURL.path
+        return normalized.isEmpty ? "/" : normalized
+    }
+
+    fileprivate static func parent(_ path: String) -> String {
+        let parent = (path as NSString).deletingLastPathComponent
+        return parent.isEmpty ? "/" : parent
+    }
+}
+
+private final class ScriptedFTPConnection: @unchecked Sendable {
+    private let server: ScriptedFTPServer
+    private let connection: NWConnection
+    private let queue: DispatchQueue
+    private var controlBuffer = Data()
+    private var passiveListener: NWListener?
+    private var pendingDataConnection: NWConnection?
+    private var dataConnectionWaiter: CheckedContinuation<NWConnection, Never>?
+    private var renameSource: String?
+
+    init(server: ScriptedFTPServer, connection: NWConnection, queue: DispatchQueue) {
+        self.server = server
+        self.connection = connection
+        self.queue = queue
+    }
+
+    func start() {
+        connection.stateUpdateHandler = { [weak self] state in
+            if case .ready = state {
+                self?.send("220 Scripted FTP ready\r\n")
+            }
+        }
+        connection.start(queue: queue)
+        receiveControl()
+    }
+
+    private func receiveControl() {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, complete, error in
+            guard let self else { return }
+            if let data { controlBuffer.append(data) }
+            while let range = controlBuffer.range(of: Data([0x0d, 0x0a])) {
+                let lineData = controlBuffer.subdata(in: 0..<range.lowerBound)
+                controlBuffer.removeSubrange(0..<range.upperBound)
+                let line = String(decoding: lineData, as: UTF8.self)
+                handle(line)
+            }
+            if complete || error != nil {
+                connection.cancel()
+            } else {
+                receiveControl()
+            }
+        }
+    }
+
+    private func handle(_ line: String) {
+        let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: false)
+        let command = String(parts.first ?? "").uppercased()
+        let argument = parts.count > 1 ? String(parts[1]) : ""
+        server.record(line)
+        if server.shouldDisconnect(on: command) {
+            connection.cancel()
+            return
+        }
+
+        switch command {
+        case "USER":
+            send("331 Password required\r\n")
+        case "PASS":
+            send(server.matchesPassword(argument) ? "230 Logged in\r\n" : "530 Login incorrect\r\n")
+        case "FEAT":
+            send("211-Features\r\n UTF8\r\n MLST type*;size*;modify*;perm*;\r\n MLSD\r\n EPSV\r\n211 End\r\n")
+        case "OPTS":
+            send("200 UTF8 enabled\r\n")
+        case "TYPE":
+            send("200 Binary type set\r\n")
+        case "EPSV":
+            guard server.supports("EPSV") else {
+                closePassiveListener()
+                send("502 EPSV unsupported\r\n")
+                return
+            }
+            openPassiveListener { [weak self] port in
+                self?.send("229 Entering Extended Passive Mode (|||\(port)|)\r\n")
+            }
+        case "PASV":
+            openPassiveListener { [weak self] port in
+                let high = port / 256
+                let low = port % 256
+                self?.send("227 Entering Passive Mode (127,0,0,1,\(high),\(low))\r\n")
+            }
+        case "MLSD":
+            guard server.supports("MLSD") else {
+                closePassiveListener()
+                send("502 MLSD unsupported\r\n")
+                return
+            }
+            beginDownload(command: command, path: argument, listing: true)
+        case "LIST":
+            beginDownload(command: command, path: argument, listing: false)
+        case "RETR":
+            beginDownload(command: command, path: argument, listing: false, directFile: true)
+        case "STOR":
+            beginUpload(path: argument)
+        case "SIZE":
+            let value = server.file(at: argument)
+            if let value {
+                send("213 \(value.count)\r\n")
+            } else {
+                send("550 File not found\r\n")
+            }
+        case "MKD":
+            send(server.createDirectory(at: argument) ? "257 Directory created\r\n" : "550 Directory exists\r\n")
+        case "DELE":
+            send(server.removeFile(at: argument) ? "250 File deleted\r\n" : "550 File not found\r\n")
+        case "RMD":
+            send(server.removeDirectory(at: argument) ? "250 Directory removed\r\n" : "550 Directory not empty\r\n")
+        case "RNFR":
+            renameSource = argument
+            send(server.file(at: argument) == nil ? "550 File not found\r\n" : "350 Ready for destination\r\n")
+        case "RNTO":
+            guard let renameSource, server.move(from: renameSource, to: argument) else {
+                send("550 Rename failed\r\n")
+                return
+            }
+            self.renameSource = nil
+            send("250 Rename complete\r\n")
+        case "ABOR":
+            closePassiveListener()
+            pendingDataConnection?.cancel()
+            pendingDataConnection = nil
+            send("226 Abort complete\r\n")
+        case "QUIT":
+            send("221 Goodbye\r\n")
+            connection.cancel()
+        default:
+            send("502 Command unsupported\r\n")
+        }
+    }
+
+    private func openPassiveListener(reply: @escaping (UInt16) -> Void) {
+        closePassiveListener()
+        do {
+            let listener = try NWListener(using: .tcp, on: .any)
+            passiveListener = listener
+            listener.newConnectionHandler = { [weak self] dataConnection in
+                guard let self else { return }
+                dataConnection.start(queue: queue)
+                if let waiter = dataConnectionWaiter {
+                    dataConnectionWaiter = nil
+                    waiter.resume(returning: dataConnection)
+                } else {
+                    pendingDataConnection = dataConnection
+                }
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                guard let self else { return }
+                if case .ready = state, let port = listener.port?.rawValue {
+                    reply(port)
+                } else if case .failed = state {
+                    self.send("425 Cannot open passive listener\r\n")
+                }
+            }
+            listener.start(queue: queue)
+        } catch {
+            send("425 Cannot open passive listener\r\n")
+        }
+    }
+
+    private func beginDownload(command: String, path: String, listing: Bool, directFile: Bool = false) {
+        let data: Data
+        if directFile {
+            guard let file = server.file(at: path) else {
+                send("550 File not found\r\n")
+                closePassiveListener()
+                return
+            }
+            data = file
+        } else if listing {
+            let rows = server.listing(at: path.isEmpty ? "/" : path).map { name, bytes in
+                "type=file;size=\(bytes.count);modify=20240102030405;perm=adfr; \(name)\r\n"
+            }
+            data = Data(rows.joined().utf8)
+        } else if command == "LIST" {
+            let rows = server.listing(at: path.isEmpty ? "/" : path).map { name, bytes in
+                "-rw-r--r-- 1 ftp ftp \(bytes.count) Jan  2 2024 \(name)\r\n"
+            }
+            data = Data(rows.joined().utf8)
+        } else {
+            data = Data()
+        }
+        send("150 Opening data connection\r\n")
+        Task { [weak self] in
+            guard let self else { return }
+            let dataConnection = await waitForDataConnection()
+            var offset = 0
+            while offset < data.count {
+                let count = min(server.isSlowTransfer() ? 4096 : 64 * 1024, data.count - offset)
+                let chunk = data.subdata(in: offset..<(offset + count))
+                await send(dataConnection, data: chunk)
+                offset += count
+                if server.isSlowTransfer() {
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+            }
+            dataConnection.cancel()
+            closePassiveListener()
+            send("226 Transfer complete\r\n")
+        }
+    }
+
+    private func beginUpload(path: String) {
+        send("150 Opening upload connection\r\n")
+        Task { [weak self] in
+            guard let self else { return }
+            let dataConnection = await waitForDataConnection()
+            let data = await receiveAll(from: dataConnection)
+            server.storeFile(data, at: path)
+            closePassiveListener()
+            send("226 Upload complete\r\n")
+        }
+    }
+
+    private func waitForDataConnection() async -> NWConnection {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                if let pending = self.pendingDataConnection {
+                    self.pendingDataConnection = nil
+                    continuation.resume(returning: pending)
+                } else {
+                    self.dataConnectionWaiter = continuation
+                }
+            }
+        }
+    }
+
+    private func receiveAll(from dataConnection: NWConnection) async -> Data {
+        await withCheckedContinuation { continuation in
+            var bytes = Data()
+            func receiveNext() {
+                dataConnection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1024) { data, _, complete, error in
+                    if let data { bytes.append(data) }
+                    if complete || error != nil {
+                        continuation.resume(returning: bytes)
+                    } else {
+                        receiveNext()
+                    }
+                }
+            }
+            receiveNext()
+        }
+    }
+
+    private func send(_ connection: NWConnection, data: Data) async {
+        await withCheckedContinuation { continuation in
+            connection.send(content: data, completion: .contentProcessed { error in
+                continuation.resume()
+            })
+        }
+    }
+
+    private func send(_ response: String) {
+        connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in })
+    }
+
+    private func closePassiveListener() {
+        pendingDataConnection?.cancel()
+        pendingDataConnection = nil
+        passiveListener?.cancel()
+        passiveListener = nil
+    }
+}

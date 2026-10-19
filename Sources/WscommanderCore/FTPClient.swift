@@ -1,0 +1,889 @@
+import Darwin
+import Foundation
+
+/// A serialized FTP or FTPS client backed by URLSessionStreamTask.
+public actor FTPClient: RemoteFileSystem {
+    private let profile: RemoteConnectionProfile
+    private let credentials: any RemoteCredentialStore
+    private let session: URLSession
+    private var controlTask: URLSessionStreamTask?
+    private var controlBuffer = Data()
+    private var supportsUTF8 = false
+    private var protectsData = false
+    private var activeDataTask: URLSessionStreamTask?
+    private var operationInProgress = false
+    private var operationWaiters: [CheckedContinuation<Void, Never>] = []
+
+    public init(
+        profile: RemoteConnectionProfile,
+        credentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
+    ) {
+        self.profile = profile
+        self.credentials = credentials
+        self.session = URLSession(configuration: .ephemeral)
+    }
+
+    /// Lists immediate remote directory entries using MLSD or a LIST fallback.
+    public func list(path: String) async throws -> [RemoteEntry] {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        let directory = path.isEmpty ? profile.initialPath : Self.resolve(path, relativeTo: profile.initialPath)
+        let safePath = try Self.safeArgument(directory)
+        do {
+            let bytes = try await receiveData(command: "MLSD \(safePath)")
+            return FTPListingParser.parseMLSD(String(decoding: bytes, as: UTF8.self))
+        } catch let error as FTPReplyError where [500, 501, 502, 504].contains(error.code) {
+            do {
+                let bytes = try await receiveData(command: "LIST \(safePath)")
+                return FTPListingParser.parseLIST(String(decoding: bytes, as: UTF8.self))
+            } catch {
+                throw Self.normalized(error, path: directory)
+            }
+        } catch {
+            throw Self.normalized(error, path: directory)
+        }
+    }
+
+    /// Downloads a file to a local URL without overwriting unless requested.
+    public func download(
+        from remotePath: String,
+        to localURL: URL,
+        conflict: RemoteConflictPolicy = .fail,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void = { _ in }
+    ) async throws -> RemoteTransferOutcome {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        let resolvedPath = Self.resolve(remotePath, relativeTo: profile.initialPath)
+        let safePath = try Self.safeArgument(resolvedPath)
+        let expectedSize: UInt64?
+        do {
+            expectedSize = try await remoteSize(of: safePath)
+        } catch {
+            throw Self.normalized(error, path: remotePath)
+        }
+        let destination = localURL.standardizedFileURL
+        try FileManager.default.createDirectory(
+            at: destination.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+
+        var destinationInfo = stat()
+        if lstat(destination.path, &destinationInfo) == 0 {
+            guard (destinationInfo.st_mode & S_IFMT) != S_IFLNK else {
+                throw RemoteFileSystemError.conflict(destination.path)
+            }
+            switch conflict {
+            case .skip:
+                return .skipped
+            case .fail:
+                throw RemoteFileSystemError.conflict(destination.path)
+            case .replace:
+                guard (destinationInfo.st_mode & S_IFMT) == S_IFREG else {
+                    throw RemoteFileSystemError.conflict(destination.path)
+                }
+                try FileManager.default.removeItem(at: destination)
+            }
+        } else if errno != ENOENT {
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+
+        let descriptor = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else {
+            if errno == EEXIST {
+                throw RemoteFileSystemError.conflict(destination.path)
+            }
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        var complete = false
+        defer {
+            _ = close(descriptor)
+            if !complete {
+                _ = unlink(destination.path)
+            }
+        }
+
+        var dataTask: URLSessionStreamTask?
+        var received: UInt64 = 0
+        do {
+            try Task.checkCancellation()
+            let transferTask = try await beginDataTransfer(command: "RETR \(safePath)")
+            dataTask = transferTask
+            while true {
+                try Task.checkCancellation()
+                let chunk = try await readStream(transferTask)
+                if !chunk.data.isEmpty {
+                    try Self.writeAll(descriptor, bytes: chunk.data)
+                    received += UInt64(chunk.data.count)
+                    progress(RemoteTransferProgress(
+                        path: remotePath,
+                        bytesTransferred: received,
+                        totalBytes: expectedSize
+                    ))
+                }
+                if chunk.atEOF {
+                    break
+                }
+            }
+            try await finishDataTransfer(transferTask)
+            complete = true
+            return .completed
+        } catch {
+            if let dataTask {
+                await abortDataTransfer(dataTask)
+            }
+            throw Self.normalized(error, path: remotePath)
+        }
+    }
+
+    /// Uploads a local regular file without overwriting unless requested.
+    public func upload(
+        from localURL: URL,
+        to remotePath: String,
+        conflict: RemoteConflictPolicy = .fail,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void = { _ in }
+    ) async throws -> RemoteTransferOutcome {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        let resolvedPath = Self.resolve(remotePath, relativeTo: profile.initialPath)
+        let path = try Self.safeArgument(resolvedPath)
+        let sourceDescriptor = try Self.openRegularFile(localURL)
+        defer { _ = close(sourceDescriptor) }
+        var sourceInfo = stat()
+        guard fstat(sourceDescriptor, &sourceInfo) == 0 else {
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        let size = UInt64(max(0, sourceInfo.st_size))
+        let exists: Bool
+        do {
+            exists = try await remotePathExists(path)
+        } catch {
+            throw Self.normalized(error, path: remotePath)
+        }
+        if exists {
+            switch conflict {
+            case .skip:
+                return .skipped
+            case .fail:
+                throw RemoteFileSystemError.conflict(path)
+            case .replace:
+                break
+            }
+        }
+
+        let bufferSize = 64 * 1024
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer { buffer.deallocate() }
+        var dataTask: URLSessionStreamTask?
+        var sent: UInt64 = 0
+        do {
+            try Task.checkCancellation()
+            let transferTask = try await beginDataTransfer(command: "STOR \(path)")
+            dataTask = transferTask
+            while true {
+                try Task.checkCancellation()
+                let count = try Self.readChunk(sourceDescriptor, into: buffer, count: bufferSize)
+                if count == 0 {
+                    break
+                }
+                let data = Data(bytes: buffer, count: count)
+                try await writeStream(transferTask, data: data)
+                sent += UInt64(count)
+                progress(RemoteTransferProgress(
+                    path: remotePath,
+                    bytesTransferred: sent,
+                    totalBytes: size
+                ))
+            }
+            try Task.checkCancellation()
+            transferTask.closeWrite()
+            transferTask.closeRead()
+            try await finishDataTransfer(transferTask)
+            return .completed
+        } catch {
+            if let dataTask {
+                await abortDataTransfer(dataTask)
+            }
+            throw Self.normalized(error, path: remotePath)
+        }
+    }
+
+    /// Creates a remote directory.
+    public func makeDirectory(path: String) async throws {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        do {
+            let resolvedPath = Self.resolve(path, relativeTo: profile.initialPath)
+            let reply = try await sendCommand("MKD \(try Self.safeArgument(resolvedPath))")
+            try Self.require(reply, accepted: [257], path: resolvedPath)
+        } catch {
+            throw Self.normalized(error, path: path)
+        }
+    }
+
+    /// Deletes a remote file or an empty remote directory.
+    public func delete(path: String, isDirectory: Bool) async throws {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        do {
+            let command = isDirectory ? "RMD" : "DELE"
+            let resolvedPath = Self.resolve(path, relativeTo: profile.initialPath)
+            let reply = try await sendCommand("\(command) \(try Self.safeArgument(resolvedPath))")
+            try Self.require(reply, accepted: [250, 200], path: resolvedPath)
+        } catch {
+            throw Self.normalized(error, path: path)
+        }
+    }
+
+    /// Renames a remote path.
+    public func rename(from sourcePath: String, to destinationPath: String) async throws {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        do {
+            let resolvedSource = Self.resolve(sourcePath, relativeTo: profile.initialPath)
+            let resolvedDestination = Self.resolve(destinationPath, relativeTo: profile.initialPath)
+            let safeSource = try Self.safeArgument(resolvedSource)
+            let safeDestination = try Self.safeArgument(resolvedDestination)
+            let fromReply = try await sendCommand("RNFR \(safeSource)")
+            try Self.require(fromReply, accepted: [350], path: resolvedSource)
+            let toReply = try await sendCommand("RNTO \(safeDestination)")
+            try Self.require(toReply, accepted: [250], path: resolvedDestination)
+        } catch {
+            throw Self.normalized(error, path: destinationPath)
+        }
+    }
+
+    /// Sends QUIT when possible and closes the control connection.
+    public func disconnect() async {
+        await acquireOperation()
+        defer { releaseOperation() }
+        if controlTask != nil {
+            _ = try? await sendCommand("QUIT")
+        }
+        closeControlConnection()
+    }
+
+    private func ensureConnected() async throws {
+        guard controlTask == nil else {
+            return
+        }
+        guard profile.protocolKind == .ftp else {
+            throw RemoteFileSystemError.unsupported("Only FTP is currently available.")
+        }
+        guard let password = try await credentials.password(for: profile.id) else {
+            throw RemoteFileSystemError.authenticationFailed
+        }
+
+        let task = session.streamTask(withHostName: profile.host, port: Int(profile.port))
+        controlTask = task
+        task.resume()
+        do {
+            if profile.tlsMode == .implicit {
+                task.startSecureConnection()
+            }
+            let greeting = try await readReply()
+            try Self.require(greeting, accepted: [220], path: profile.host)
+            if profile.tlsMode == .explicit {
+                let tlsReply = try await sendCommand("AUTH TLS")
+                try Self.require(tlsReply, accepted: [234], path: profile.host)
+                task.startSecureConnection()
+            }
+
+            let userReply = try await sendCommand("USER \(try Self.safeArgument(profile.username))")
+            if userReply.code == 331 {
+                let passwordReply = try await sendCommand("PASS \(try Self.safeArgument(password))")
+                try Self.require(passwordReply, accepted: [230], path: profile.username)
+            } else {
+                try Self.require(userReply, accepted: [230], path: profile.username)
+            }
+
+            let featureReply = try await sendCommand("FEAT")
+            if featureReply.code == 211 {
+                let normalizedFeatures = featureReply.lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+                supportsUTF8 = normalizedFeatures.contains { $0 == "utf8" || $0 == "utf-8" || $0.hasPrefix("utf8 ") }
+            }
+            if supportsUTF8 {
+                let utf8Reply = try await sendCommand("OPTS UTF8 ON")
+                try Self.require(utf8Reply, accepted: [200, 202], path: profile.host)
+            }
+
+            if profile.tlsMode != .none {
+                let bufferReply = try await sendCommand("PBSZ 0")
+                try Self.require(bufferReply, accepted: [200], path: profile.host)
+                let protectionReply = try await sendCommand("PROT P")
+                try Self.require(protectionReply, accepted: [200], path: profile.host)
+                protectsData = true
+            }
+        } catch {
+            closeControlConnection()
+            throw Self.normalized(error, path: profile.host)
+        }
+    }
+
+    private func beginDataTransfer(command: String) async throws -> URLSessionStreamTask {
+        guard profile.passive else {
+            throw RemoteFileSystemError.unsupported("Active FTP mode is not implemented.")
+        }
+        let typeReply = try await sendCommand("TYPE I")
+        try Self.require(typeReply, accepted: [200], path: profile.host)
+        let dataTask = try await openPassiveDataConnection()
+        let preliminary: FTPReply
+        do {
+            preliminary = try await sendCommand(command)
+            try Self.require(preliminary, accepted: [125, 150], path: command)
+        } catch {
+            dataTask.cancel()
+            throw error
+        }
+        activeDataTask = dataTask
+        return dataTask
+    }
+
+    private func finishDataTransfer(_ dataTask: URLSessionStreamTask) async throws {
+        dataTask.closeWrite()
+        dataTask.closeRead()
+        activeDataTask = nil
+        let reply = try await readReply()
+        try Self.require(reply, accepted: [226, 250], path: profile.host)
+    }
+
+    private func abortDataTransfer(_ dataTask: URLSessionStreamTask) async {
+        dataTask.cancel()
+        activeDataTask = nil
+        if let controlTask {
+            await writeAbortCommand(to: controlTask)
+        }
+        closeControlConnection()
+    }
+
+    private func writeAbortCommand(to task: URLSessionStreamTask) async {
+        let command = Data("ABOR\r\n".utf8)
+        await withCheckedContinuation { continuation in
+            task.write(command, timeout: 2) { _ in
+                continuation.resume()
+            }
+        }
+    }
+
+    private func receiveData(command: String) async throws -> Data {
+        let dataTask = try await beginDataTransfer(command: command)
+        var result = Data()
+        do {
+            while true {
+                try Task.checkCancellation()
+                let chunk = try await readStream(dataTask)
+                result.append(chunk.data)
+                if chunk.atEOF {
+                    break
+                }
+            }
+            try Task.checkCancellation()
+            try await finishDataTransfer(dataTask)
+            return result
+        } catch {
+            await abortDataTransfer(dataTask)
+            throw Self.normalized(error, path: command)
+        }
+    }
+
+    private func openPassiveDataConnection() async throws -> URLSessionStreamTask {
+        let epsvReply = try await sendCommand("EPSV")
+        let port: Int
+        if epsvReply.code == 229, let parsedPort = Self.epsvPort(from: epsvReply.text) {
+            port = parsedPort
+        } else {
+            let pasvReply = try await sendCommand("PASV")
+            try Self.require(pasvReply, accepted: [227], path: profile.host)
+            guard let parsedPort = Self.pasvPort(from: pasvReply.text) else {
+                throw RemoteFileSystemError.invalidResponse("PASV did not contain a valid port.")
+            }
+            port = parsedPort
+        }
+
+        let dataTask = session.streamTask(withHostName: profile.host, port: port)
+        dataTask.resume()
+        if protectsData {
+            dataTask.startSecureConnection()
+        }
+        return dataTask
+    }
+
+    private func remoteSize(of path: String) async throws -> UInt64? {
+        let reply = try await sendCommand("SIZE \(path)")
+        guard reply.code == 213 else {
+            if [500, 502, 504].contains(reply.code) {
+                return nil
+            }
+            if reply.code == 550 {
+                return nil
+            }
+            try Self.require(reply, accepted: [213], path: path)
+            return nil
+        }
+        let value = reply.text.split(whereSeparator: { !$0.isNumber }).last
+        return value.flatMap { UInt64($0) }
+    }
+
+    private func remotePathExists(_ path: String) async throws -> Bool {
+        let reply = try await sendCommand("SIZE \(path)")
+        if reply.code == 213 {
+            return true
+        }
+        if reply.code == 550 {
+            let parent = (path as NSString).deletingLastPathComponent
+            let basename = (path as NSString).lastPathComponent
+            let listing = try await listEntries(path: parent.isEmpty ? "." : parent)
+            return listing.contains { $0.name == basename }
+        }
+        if [500, 502, 504].contains(reply.code) {
+            let parent = (path as NSString).deletingLastPathComponent
+            let basename = (path as NSString).lastPathComponent
+            let listing = try await listEntries(path: parent.isEmpty ? "." : parent)
+            return listing.contains { $0.name == basename }
+        }
+        try Self.require(reply, accepted: [213], path: path)
+        return false
+    }
+
+    private func listEntries(path: String) async throws -> [RemoteEntry] {
+        let safePath = try Self.safeArgument(path)
+        do {
+            let bytes = try await receiveData(command: "MLSD \(safePath)")
+            return FTPListingParser.parseMLSD(String(decoding: bytes, as: UTF8.self))
+        } catch let error as FTPReplyError where [500, 501, 502, 504].contains(error.code) {
+            let bytes = try await receiveData(command: "LIST \(safePath)")
+            return FTPListingParser.parseLIST(String(decoding: bytes, as: UTF8.self))
+        }
+    }
+
+    private func sendCommand(_ command: String) async throws -> FTPReply {
+        try await writeControlLine(command)
+        let reply = try await readReply()
+        return reply
+    }
+
+    private func writeControlLine(_ line: String) async throws {
+        guard let task = controlTask else {
+            throw RemoteFileSystemError.connectionLost("Control connection is not open.")
+        }
+        let data = Data((line + "\r\n").utf8)
+        do {
+            try await writeStream(task, data: data)
+        } catch {
+            throw Self.normalized(error, path: profile.host)
+        }
+    }
+
+    private func readReply() async throws -> FTPReply {
+        let firstLine = try await readControlLine()
+        guard firstLine.count >= 3, let code = Int(firstLine.prefix(3)) else {
+            throw RemoteFileSystemError.invalidResponse(firstLine)
+        }
+        var lines = [firstLine]
+        if firstLine.count > 3,
+           firstLine[firstLine.index(firstLine.startIndex, offsetBy: 3)] == "-" {
+            let terminator = String(format: "%03d ", code)
+            while true {
+                let line = try await readControlLine()
+                lines.append(line)
+                if line.hasPrefix(terminator) {
+                    break
+                }
+                guard lines.count < 256 else {
+                    throw RemoteFileSystemError.invalidResponse("Multi-line reply is too long.")
+                }
+            }
+        }
+        let text = lines.joined(separator: "\n")
+        return FTPReply(code: code, text: text, lines: lines)
+    }
+
+    private func readControlLine() async throws -> String {
+        while true {
+            if let newline = controlBuffer.firstRange(of: Data([0x0a])) {
+                let lineData = controlBuffer.subdata(in: 0..<newline.lowerBound)
+                controlBuffer.removeSubrange(0..<newline.upperBound)
+                let line = String(data: lineData, encoding: .utf8) ?? String(decoding: lineData, as: UTF8.self)
+                return line.trimmingCharacters(in: CharacterSet(charactersIn: "\r"))
+            }
+            guard controlBuffer.count < 65_536 else {
+                throw RemoteFileSystemError.invalidResponse("FTP reply line exceeds the size limit.")
+            }
+            guard let task = controlTask else {
+                throw RemoteFileSystemError.connectionLost("Control connection closed.")
+            }
+            let chunk = try await readStream(task)
+            controlBuffer.append(chunk.data)
+            if chunk.atEOF && chunk.data.isEmpty {
+                throw RemoteFileSystemError.connectionLost("Server closed the control connection.")
+            }
+        }
+    }
+
+    private func readStream(_ task: URLSessionStreamTask) async throws -> FTPStreamChunk {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                task.readData(ofMinLength: 1, maxLength: 64 * 1024, timeout: 30) { data, atEOF, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume(returning: FTPStreamChunk(data: data ?? Data(), atEOF: atEOF))
+                    }
+                }
+            }
+        } onCancel: {
+            task.closeRead()
+            task.closeWrite()
+        }
+    }
+
+    private func writeStream(_ task: URLSessionStreamTask, data: Data) async throws {
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                task.write(data, timeout: 30) { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            }
+        } onCancel: {
+            task.closeRead()
+            task.closeWrite()
+        }
+    }
+
+    private func acquireOperation() async {
+        if !operationInProgress {
+            operationInProgress = true
+            return
+        }
+        await withCheckedContinuation { continuation in
+            operationWaiters.append(continuation)
+        }
+    }
+
+    private func releaseOperation() {
+        if operationWaiters.isEmpty {
+            operationInProgress = false
+        } else {
+            operationWaiters.removeFirst().resume()
+        }
+    }
+
+    private func closeControlConnection() {
+        activeDataTask?.cancel()
+        activeDataTask = nil
+        controlTask?.cancel()
+        controlTask = nil
+        controlBuffer.removeAll(keepingCapacity: false)
+        supportsUTF8 = false
+        protectsData = false
+    }
+
+    private static func require(_ reply: FTPReply, accepted: Set<Int>, path: String) throws {
+        guard accepted.contains(reply.code) else {
+            throw FTPReplyError(code: reply.code, message: reply.text, path: path)
+        }
+    }
+
+    private static func normalized(_ error: Error, path: String) -> Error {
+        if error is CancellationError {
+            return error
+        }
+        if Task.isCancelled {
+            return CancellationError()
+        }
+        if let remoteError = error as? RemoteFileSystemError {
+            return remoteError
+        }
+        if let ftpError = error as? FTPReplyError {
+            switch ftpError.code {
+            case 530, 532:
+                return RemoteFileSystemError.authenticationFailed
+            case 421:
+                return RemoteFileSystemError.connectionLost(ftpError.message)
+            case 550, 553:
+                let message = ftpError.message.lowercased()
+                if message.contains("permission") || message.contains("denied") || message.contains("not permitted") {
+                    return RemoteFileSystemError.permissionDenied(ftpError.path)
+                }
+                return RemoteFileSystemError.notFound(ftpError.path)
+            case 500, 501, 502, 504:
+                return RemoteFileSystemError.unsupported(ftpError.message)
+            default:
+                return RemoteFileSystemError.io("FTP \(ftpError.code): \(ftpError.message)")
+            }
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            if [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
+                NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid].contains(nsError.code) {
+                return RemoteFileSystemError.certificateRejected(nsError.localizedDescription)
+            }
+            if [NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet, NSURLErrorTimedOut,
+                NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost].contains(nsError.code) {
+                return RemoteFileSystemError.connectionLost(nsError.localizedDescription)
+            }
+        }
+        return RemoteFileSystemError.io(error.localizedDescription)
+    }
+
+    private static func resolve(_ path: String, relativeTo initialPath: String) -> String {
+        guard !path.hasPrefix("/") else {
+            return path
+        }
+        let base = initialPath.hasSuffix("/") ? String(initialPath.dropLast()) : initialPath
+        if base.isEmpty {
+            return "/" + path
+        }
+        return base + "/" + path
+    }
+
+    private static func safeArgument(_ value: String) throws -> String {
+        guard !value.contains("\r"), !value.contains("\n"), !value.contains("\0") else {
+            throw RemoteFileSystemError.invalidResponse("FTP command argument contains a line break.")
+        }
+        return value
+    }
+
+    private static func readChunk(
+        _ descriptor: Int32,
+        into buffer: UnsafeMutablePointer<UInt8>,
+        count: Int
+    ) throws -> Int {
+        while true {
+            let result = read(descriptor, buffer, count)
+            if result >= 0 {
+                return result
+            }
+            if errno != EINTR {
+                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+            }
+        }
+    }
+
+    private static func writeAll(_ descriptor: Int32, bytes: Data) throws {
+        try bytes.withUnsafeBytes { rawBuffer in
+            var offset = 0
+            while offset < rawBuffer.count {
+                guard let baseAddress = rawBuffer.baseAddress else {
+                    throw RemoteFileSystemError.io("Missing download buffer.")
+                }
+                let result = write(descriptor, baseAddress.advanced(by: offset), rawBuffer.count - offset)
+                if result > 0 {
+                    offset += result
+                } else if result < 0 && errno == EINTR {
+                    continue
+                } else {
+                    throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+                }
+            }
+        }
+    }
+
+    private static func openRegularFile(_ url: URL) throws -> Int32 {
+        var originalInfo = stat()
+        guard lstat(url.path, &originalInfo) == 0 else {
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        guard (originalInfo.st_mode & S_IFMT) == S_IFREG else {
+            throw RemoteFileSystemError.permissionDenied(url.path)
+        }
+        let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        var openedInfo = stat()
+        guard fstat(descriptor, &openedInfo) == 0,
+              (openedInfo.st_mode & S_IFMT) == S_IFREG,
+              openedInfo.st_dev == originalInfo.st_dev,
+              openedInfo.st_ino == originalInfo.st_ino else {
+            _ = close(descriptor)
+            throw RemoteFileSystemError.permissionDenied(url.path)
+        }
+        return descriptor
+    }
+
+    private static func epsvPort(from text: String) -> Int? {
+        guard let opening = text.lastIndex(of: "("), let closing = text[opening...].firstIndex(of: ")") else {
+            return nil
+        }
+        let fields = text[text.index(after: opening)..<closing]
+            .split(separator: text[text.index(after: opening)], omittingEmptySubsequences: true)
+        return fields.last.flatMap { Int($0) }
+    }
+
+    private static func pasvPort(from text: String) -> Int? {
+        guard let opening = text.lastIndex(of: "("), let closing = text[opening...].firstIndex(of: ")") else {
+            return nil
+        }
+        let values = text[text.index(after: opening)..<closing]
+            .split(separator: ",")
+            .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        guard values.count == 6 else {
+            return nil
+        }
+        return values[4] * 256 + values[5]
+    }
+}
+
+/// Parses common MLSD, Unix LIST, and DOS/IIS LIST directory listings.
+public enum FTPListingParser {
+    /// Parses machine-readable MLSD facts.
+    public static func parseMLSD(_ listing: String) -> [RemoteEntry] {
+        listing.split(whereSeparator: \.isNewline).compactMap { rawLine in
+            let line = String(rawLine).trimmingCharacters(in: .newlines)
+            guard let separator = line.firstIndex(of: " ") else {
+                return nil
+            }
+            let facts = line[..<separator]
+            let name = String(line[line.index(after: separator)...])
+            guard !name.isEmpty else {
+                return nil
+            }
+            var values: [String: String] = [:]
+            for fact in facts.split(separator: ";") {
+                guard let equals = fact.firstIndex(of: "=") else {
+                    continue
+                }
+                values[String(fact[..<equals]).lowercased()] = String(fact[fact.index(after: equals)...])
+            }
+            let type = values["type"]?.lowercased() ?? "file"
+            if type == "cdir" || type == "pdir" {
+                return nil
+            }
+            let isDirectory = type == "dir"
+            let isSymlink = type.contains("slink") || type == "symlink"
+            let size = values["size"].flatMap(UInt64.init)
+            return RemoteEntry(
+                name: name,
+                isDirectory: isDirectory,
+                isSymlink: isSymlink,
+                size: size,
+                modified: values["modify"].flatMap(parseMLSDDate),
+                permissions: values["perm"]
+            )
+        }
+    }
+
+    /// Parses Unix `ls -l` and DOS/IIS LIST records, ignoring unrecognized lines.
+    public static func parseLIST(_ listing: String) -> [RemoteEntry] {
+        listing.split(whereSeparator: \.isNewline).compactMap { rawLine in
+            let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let unix = parseUnixLIST(line) {
+                return unix
+            }
+            return parseDOSLIST(line)
+        }
+    }
+
+    private static func parseUnixLIST(_ line: String) -> RemoteEntry? {
+        let pattern = "^([bcdlps-][rwxStTs-]{9})\\s+\\d+\\s+\\S+\\s+\\S+\\s+(\\d+)\\s+(\\w{3})\\s+(\\d{1,2})\\s+(\\d{1,2}:\\d{2}|\\d{4})\\s+(.+)$"
+        guard let match = firstMatch(pattern, in: line), match.count == 7,
+              let size = UInt64(match[2]), let day = Int(match[4]) else {
+            return nil
+        }
+        let permissions = match[1]
+        let type = permissions.first
+        let name = match[6]
+        return RemoteEntry(
+            name: name,
+            isDirectory: type == "d",
+            isSymlink: type == "l",
+            size: size,
+            modified: unixDate(month: match[2], day: day, timeOrYear: match[4]),
+            permissions: permissions
+        )
+    }
+
+    private static func parseDOSLIST(_ line: String) -> RemoteEntry? {
+        let pattern = "^(\\d{2})-(\\d{2})-(\\d{2,4})\\s+(\\d{1,2}:\\d{2})(AM|PM)\\s+(<DIR>|\\d+)\\s+(.+)$"
+        guard let match = firstMatch(pattern, in: line), match.count == 8,
+              let month = Int(match[1]), let day = Int(match[2]), let yearValue = Int(match[3]) else {
+            return nil
+        }
+        let year = match[3].count == 2 ? (yearValue >= 80 ? 1900 + yearValue : 2000 + yearValue) : yearValue
+        let isDirectory = match[6].uppercased() == "<DIR>"
+        let size = isDirectory ? nil : UInt64(match[6])
+        return RemoteEntry(
+            name: match[7],
+            isDirectory: isDirectory,
+            isSymlink: false,
+            size: size,
+            modified: dosDate(year: year, month: month, day: day, time: match[4], meridiem: match[5]),
+            permissions: nil
+        )
+    }
+
+    private static func firstMatch(_ pattern: String, in line: String) -> [String]? {
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) else {
+            return nil
+        }
+        return (0..<match.numberOfRanges).map { index in
+            guard let range = Range(match.range(at: index), in: line) else {
+                return ""
+            }
+            return String(line[range])
+        }
+    }
+
+    private static func parseMLSDDate(_ value: String) -> Date? {
+        let base = String(value.prefix(14))
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = "yyyyMMddHHmmss"
+        return formatter.date(from: base)
+    }
+
+    private static func unixDate(month: String, day: Int, timeOrYear: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        if timeOrYear.contains(":") {
+            formatter.dateFormat = "MMM d HH:mm yyyy"
+            return formatter.date(from: "\(month) \(day) \(timeOrYear) \(Calendar.current.component(.year, from: Date()))")
+        }
+        formatter.dateFormat = "MMM d yyyy"
+        return Int(timeOrYear).flatMap { formatter.date(from: "\(month) \(day) \($0)") }
+    }
+
+    private static func dosDate(year: Int, month: Int, day: Int, time: String, meridiem: String) -> Date? {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone.current
+        formatter.dateFormat = "yyyy-MM-dd h:mm a"
+        return formatter.date(from: String(format: "%04d-%02d-%02d %@ %@", year, month, day, time, meridiem))
+    }
+}
+
+private struct FTPReply {
+    let code: Int
+    let text: String
+    let lines: [String]
+}
+
+private struct FTPReplyError: Error {
+    let code: Int
+    let message: String
+    let path: String
+}
+
+private struct FTPStreamChunk {
+    let data: Data
+    let atEOF: Bool
+}

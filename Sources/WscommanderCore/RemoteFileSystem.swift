@@ -1,0 +1,311 @@
+import Foundation
+import Security
+
+/// The remote protocol selected by a saved connection profile.
+public enum RemoteProtocol: String, Codable, Sendable {
+    /// File Transfer Protocol.
+    case ftp
+    /// SFTP version 3 carried over an SSH session.
+    case sftp
+
+}
+/// TLS mode for a remote control and data connection.
+public enum RemoteTLSMode: String, Codable, Sendable {
+    /// Plain FTP without TLS.
+    case none
+    /// Upgrade the control connection with the FTP AUTH TLS command.
+    case explicit
+    /// Start TLS immediately when opening the control connection.
+    case implicit
+}
+
+/// A Codable remote connection configuration. Passwords are never serialized here.
+public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiable {
+    /// Stable identifier used to look up a credential in the credential store.
+    public let id: String
+    /// Remote server host name or address.
+    public var host: String
+    /// Remote server control port.
+    public var port: UInt16
+    /// User name used for login.
+    public var username: String
+    /// Remote protocol.
+    public var protocolKind: RemoteProtocol
+    /// Initial remote working directory.
+    public var initialPath: String
+    /// Whether the client uses passive data connections.
+    public var passive: Bool
+    /// TLS mode for the connection.
+    public var tlsMode: RemoteTLSMode
+
+    public init(
+        id: String = UUID().uuidString,
+        host: String,
+        port: UInt16? = nil,
+        username: String,
+        protocolKind: RemoteProtocol = .ftp,
+        initialPath: String = "/",
+        passive: Bool = true,
+        tlsMode: RemoteTLSMode = .none
+    ) {
+        self.id = id
+        self.host = host
+        self.port = port ?? (protocolKind == .sftp ? 22 : 21)
+        self.username = username
+        self.protocolKind = protocolKind
+        self.initialPath = initialPath
+        self.passive = passive
+        self.tlsMode = tlsMode
+    }
+}
+
+/// A remote directory entry.
+public struct RemoteEntry: Sendable, Equatable, Identifiable {
+    /// Name relative to its containing directory.
+    public let name: String
+    /// Whether this entry is a directory.
+    public let isDirectory: Bool
+    /// Whether this entry is a symbolic link.
+    public let isSymlink: Bool
+    /// File size in bytes, when available.
+    public let size: UInt64?
+    /// Modification time, when available.
+    public let modified: Date?
+    /// Server-reported permission string, when available.
+    public let permissions: String?
+
+    /// Stable identity for a directory row.
+    public var id: String { name }
+
+    public init(
+        name: String,
+        isDirectory: Bool,
+        isSymlink: Bool,
+        size: UInt64?,
+        modified: Date?,
+        permissions: String?
+    ) {
+        self.name = name
+        self.isDirectory = isDirectory
+        self.isSymlink = isSymlink
+        self.size = size
+        self.modified = modified
+        self.permissions = permissions
+    }
+}
+
+/// Conflict behavior for a remote upload or local download.
+public enum RemoteConflictPolicy: Sendable {
+    /// Leaves an existing destination unchanged and reports a skipped transfer.
+    case skip
+    /// Replaces an existing destination only when explicitly selected.
+    case replace
+    /// Fails when the destination exists.
+    case fail
+}
+
+/// Outcome of a transfer that may be skipped under its conflict policy.
+public enum RemoteTransferOutcome: Sendable, Equatable {
+    /// The transfer completed.
+    case completed
+    /// A destination already existed and the policy requested a skip.
+    case skipped
+}
+
+/// Progress for one remote file transfer.
+public struct RemoteTransferProgress: Sendable, Equatable {
+    /// Remote path currently being transferred.
+    public let path: String
+    /// Bytes transferred so far.
+    public let bytesTransferred: UInt64
+    /// Expected total size, if known.
+    public let totalBytes: UInt64?
+
+    public init(path: String, bytesTransferred: UInt64, totalBytes: UInt64?) {
+        self.path = path
+        self.bytesTransferred = bytesTransferred
+        self.totalBytes = totalBytes
+    }
+}
+
+/// Errors surfaced by a remote filesystem implementation.
+public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
+    case authenticationFailed
+    case notFound(String)
+    case permissionDenied(String)
+    case connectionLost(String)
+    case certificateRejected(String)
+    case hostKeyRejected(String)
+    case conflict(String)
+    case invalidResponse(String)
+    case unsupported(String)
+    case io(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .authenticationFailed:
+            return "Remote authentication failed."
+        case .notFound(let path):
+            return "Remote path not found: \(path)"
+        case .permissionDenied(let path):
+            return "Permission denied for remote path: \(path)"
+        case .connectionLost(let reason):
+            return "Remote connection lost: \(reason)"
+        case .certificateRejected(let reason):
+            return "Remote TLS certificate rejected: \(reason)"
+        case .hostKeyRejected(let reason):
+            return "SSH host key rejected: \(reason)"
+        case .conflict(let path):
+            return "Remote or local destination already exists: \(path)"
+        case .invalidResponse(let reason):
+            return "Invalid remote protocol response: \(reason)"
+        case .unsupported(let reason):
+            return "Unsupported remote operation: \(reason)"
+        case .io(let reason):
+            return reason
+        }
+    }
+}
+
+/// Operations required by a remote pane.
+public protocol RemoteFileSystem: Sendable {
+    /// Lists immediate entries at a remote path.
+    func list(path: String) async throws -> [RemoteEntry]
+
+    /// Downloads a remote file without silently overwriting a local destination.
+    func download(
+        from remotePath: String,
+        to localURL: URL,
+        conflict: RemoteConflictPolicy,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void
+    ) async throws -> RemoteTransferOutcome
+
+    /// Uploads a local file without silently overwriting a remote destination.
+    func upload(
+        from localURL: URL,
+        to remotePath: String,
+        conflict: RemoteConflictPolicy,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void
+    ) async throws -> RemoteTransferOutcome
+
+    /// Creates a remote directory.
+    func makeDirectory(path: String) async throws
+
+    /// Deletes a remote file or an empty remote directory.
+    func delete(path: String, isDirectory: Bool) async throws
+
+    /// Renames a remote path.
+    func rename(from sourcePath: String, to destinationPath: String) async throws
+
+    /// Closes the remote control connection.
+    func disconnect() async
+}
+public extension RemoteFileSystem {
+    /// Downloads using the default no-overwrite policy.
+    func download(
+        from remotePath: String,
+        to localURL: URL,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void = { _ in }
+    ) async throws -> RemoteTransferOutcome {
+        try await download(
+            from: remotePath,
+            to: localURL,
+            conflict: .fail,
+            progress: progress
+        )
+    }
+
+    /// Uploads using the default no-overwrite policy.
+    func upload(
+        from localURL: URL,
+        to remotePath: String,
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void = { _ in }
+    ) async throws -> RemoteTransferOutcome {
+        try await upload(
+            from: localURL,
+            to: remotePath,
+            conflict: .fail,
+            progress: progress
+        )
+    }
+}
+
+
+/// Injectable password storage keyed by a profile identifier.
+public protocol RemoteCredentialStore: Sendable {
+    /// Retrieves the password for a profile, or nil when none is stored.
+    func password(for profileID: String) async throws -> String?
+
+    /// Stores a password for a profile.
+    func setPassword(_ password: String, for profileID: String) async throws
+
+    /// Removes a stored password.
+    func removePassword(for profileID: String) async throws
+}
+
+/// Stores profile passwords in the macOS Keychain generic-password class.
+public struct KeychainRemoteCredentialStore: RemoteCredentialStore {
+    private let service: String
+
+    public init(service: String = Bundle.main.bundleIdentifier ?? "Wscommander") {
+        self.service = service
+    }
+
+    public func password(for profileID: String) async throws -> String? {
+        var query = baseQuery(profileID: profileID)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound {
+            return nil
+        }
+        guard status == errSecSuccess else {
+            throw keychainError(status)
+        }
+        guard let data = result as? Data, let password = String(data: data, encoding: .utf8) else {
+            throw RemoteFileSystemError.io("The Keychain password is not valid UTF-8.")
+        }
+        return password
+    }
+
+    public func setPassword(_ password: String, for profileID: String) async throws {
+        let query = baseQuery(profileID: profileID)
+        let data = Data(password.utf8)
+        let updateStatus = SecItemUpdate(
+            query as CFDictionary,
+            [kSecValueData as String: data] as CFDictionary
+        )
+        if updateStatus == errSecSuccess {
+            return
+        }
+        guard updateStatus == errSecItemNotFound else {
+            throw keychainError(updateStatus)
+        }
+        var insert = query
+        insert[kSecValueData as String] = data
+        let status = SecItemAdd(insert as CFDictionary, nil)
+        guard status == errSecSuccess else {
+            throw keychainError(status)
+        }
+    }
+
+    public func removePassword(for profileID: String) async throws {
+        let status = SecItemDelete(baseQuery(profileID: profileID) as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw keychainError(status)
+        }
+    }
+
+    private func baseQuery(profileID: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: profileID
+        ]
+    }
+
+    private func keychainError(_ status: OSStatus) -> RemoteFileSystemError {
+        .io("Keychain operation failed with status \(status).")
+    }
+}

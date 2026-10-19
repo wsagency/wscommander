@@ -35,7 +35,7 @@ public struct DarwinFileSystemCapabilities: FileSystemCapabilities {
         guard result != 0 else { return true }
         let code = errno
         if code == EXDEV || code == ENOTSUP || code == EOPNOTSUPP || code == EINVAL { return false }
-        throw POSIXError(code: code, path: source.path)
+        throw CorePOSIXError(code: code, path: source.path)
     }
 }
 
@@ -289,7 +289,7 @@ public struct LocalFileOperations: FileOperations {
                         }
                     }
                     if renamed == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
-                    if errno != EXDEV { throw POSIXError(code: errno, path: destination.path) }
+                    if errno != EXDEV { throw CorePOSIXError(code: errno, path: destination.path) }
                 }
                 var bytesCopied: Int64 = 0
                 do {
@@ -403,7 +403,7 @@ public struct LocalFileOperations: FileOperations {
 
     private func renameCaseOnly(_ source: URL, to destination: URL) throws {
         let temporary = source.deletingLastPathComponent().appendingPathComponent(".wscommander-rename-\(UUID().uuidString)")
-        guard renameExclusive(source, to: temporary) == 0 else { throw POSIXError(code: errno, path: source.path) }
+        guard renameExclusive(source, to: temporary) == 0 else { throw CorePOSIXError(code: errno, path: source.path) }
         guard renameExclusive(temporary, to: destination) != 0 else { return }
         let destinationError = errno
         guard renameExclusive(temporary, to: source) == 0 else {
@@ -412,7 +412,7 @@ public struct LocalFileOperations: FileOperations {
                 reason: "Case-only rename failed (\(String(cString: strerror(destinationError)))) and restoring the original name also failed (\(String(cString: strerror(errno))))."
             )
         }
-        throw POSIXError(code: destinationError, path: destination.path)
+        throw CorePOSIXError(code: destinationError, path: destination.path)
     }
 
     private func renameExclusive(_ source: URL, to destination: URL) -> Int32 {
@@ -445,7 +445,7 @@ public struct LocalFileOperations: FileOperations {
                 return Darwin.copyfile(sourcePath, destinationPath, nil, UInt32(COPYFILE_METADATA | COPYFILE_NOFOLLOW))
             }
         }
-        guard result == 0 else { throw POSIXError(code: errno, path: destination.path) }
+        guard result == 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
     }
     private func copyRegularFile(_ source: URL, to destination: URL, sourceInfo: stat, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
         let sourceDescriptor = try openFile(source, flags: O_RDONLY | O_NOFOLLOW)
@@ -469,7 +469,7 @@ public struct LocalFileOperations: FileOperations {
             if readCount == 0 { break }
             if readCount < 0 {
                 if errno == EINTR { continue }
-                throw POSIXError(code: errno, path: source.path)
+                throw CorePOSIXError(code: errno, path: source.path)
             }
             var written = 0
             while written < readCount {
@@ -477,10 +477,10 @@ public struct LocalFileOperations: FileOperations {
                 let writeCount = buffer.withUnsafeBytes { bytes in
                     Darwin.write(destinationDescriptor, bytes.baseAddress!.advanced(by: written), readCount - written)
                 }
-                if writeCount == 0 { throw POSIXError(code: EIO, path: destination.path) }
+                if writeCount == 0 { throw CorePOSIXError(code: EIO, path: destination.path) }
                 if writeCount < 0 {
                     if errno == EINTR { continue }
-                    throw POSIXError(code: errno, path: destination.path)
+                    throw CorePOSIXError(code: errno, path: destination.path)
                 }
                 written += writeCount
             }
@@ -488,14 +488,14 @@ public struct LocalFileOperations: FileOperations {
             progress(bytesCopied)
         }
         guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil, UInt32(COPYFILE_METADATA)) == 0 else {
-            throw POSIXError(code: errno, path: destination.path)
+            throw CorePOSIXError(code: errno, path: destination.path)
         }
         keepOutput = true
     }
 
     private func makeDirectory(_ url: URL, mode: mode_t) throws {
         let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.mkdir($0, mode) } ?? -1 }
-        guard result == 0 else { throw POSIXError(code: errno, path: url.path) }
+        guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
     }
 
     private func openFile(_ url: URL, flags: Int32, mode: mode_t = 0) throws -> Int32 {
@@ -504,7 +504,7 @@ public struct LocalFileOperations: FileOperations {
             if flags & O_CREAT != 0 { return Darwin.open(path, flags, mode) }
             return Darwin.open(path, flags)
         }
-        guard descriptor >= 0 else { throw POSIXError(code: errno, path: url.path) }
+        guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
         return descriptor
     }
 
@@ -517,10 +517,10 @@ public struct LocalFileOperations: FileOperations {
                 try removeNode(child)
             }
             let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.rmdir($0) } ?? -1 }
-            guard result == 0 else { throw POSIXError(code: errno, path: url.path) }
+            guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
         } else {
             let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 }
-            guard result == 0 else { throw POSIXError(code: errno, path: url.path) }
+            guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
         }
     }
 
@@ -555,23 +555,10 @@ private enum OperationFailure: Error, LocalizedError {
     }
 }
 
-private struct POSIXError: LocalizedError {
-    let code: Int32
-    let path: String
-
-    init(code: Int32, path: String) {
-        self.code = code
-        self.path = path
-    }
-
-    var errorDescription: String? {
-        "\(String(cString: strerror(code))) (\(path))"
-    }
-}
 
 private func fileStat(_ url: URL) throws -> stat {
     var info = stat()
     let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.lstat($0, &info) } ?? -1 }
-    guard result == 0 else { throw POSIXError(code: errno, path: url.path) }
+    guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
     return info
 }

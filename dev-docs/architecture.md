@@ -17,6 +17,11 @@ Wscommander is a Swift macOS application with a native AppKit front end and a Fo
 - `BatchRenaming.swift`: rules, preview pairs/plans/issues and `BatchRenamePlanner`; filesystem seam and `BatchRenameExecutor` provide validation, staged execution, progress, outcomes, and rollback attempts.
 - `FileInspector.swift`: bounded `FileInspectionRequest` / result and `LocalFileInspector` for read-only regular-file text/hex inspection.
 - `Checksums.swift`: explicit SHA-256 compute and verify operations, returning digest and bytes read.
+- `FileUtilities.swift`, `FileComparison.swift`, `ZipArchive.swift`, `DirectorySync.swift`, `DirectoryHotlist.swift`, `BranchListing.swift`, `FileAttributesEditing.swift`, `DuplicateFinder.swift`, and `LinkCreation.swift`: local filesystem engines for split/checksum utilities, byte/text comparison, ZIP archives, compare/sync planning and execution, favorites/tree-like listings, metadata changes, duplicate searches, and link creation.
+- `CommandLineInterpreter.swift` and `UserCommands.swift`: command parsing/execution and parameterized user-command persistence.
+- `DirectoryTree.swift` and `SearchCriteria.swift`: lazy directory-tree state and criteria-driven local traversal/content search.
+- `ListingExport.swift` and `FileEncoding.swift`: listing/selection export and streaming Base64/uuencode codecs.
+- `RemoteFileSystem.swift`, `FTPClient.swift`, and `SFTPClient.swift`: async remote filesystem/credential contracts with FTP/FTPS and SSH/SFTP clients. These are core APIs only; AppKit integration is pending, TLS FTPS behavior and live SSH/SFTP paths are unobserved.
 
 These boundaries keep AppKit presentation out of the core workflow models; asynchronous work reports values/progress that the controllers present.
 

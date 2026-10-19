@@ -23,7 +23,7 @@ Wscommander is a native macOS dual-pane file manager focused on keyboard-first l
 
 Cancellation is cooperative. Cancel Active also dismisses an outstanding conflict sheet and cancels that operation; choosing Replace or Skip retains its existing behavior when cancellation is not requested. Application termination cancels and dismisses any conflict decision before waiting for queued operations to settle. An incomplete regular-file copy is removed; completed earlier items remain. A cancelled recursive directory copy retains its partially created destination tree and reports the location. A cross-volume move keeps its source until copying has completed; a source-removal failure is reported separately from the completed destination copy. Delete-to-Trash uses the macOS Trash and returns the resulting location. Choosing Replace explicitly removes the existing destination before starting the replacement, so cancellation or a later error can leave that destination absent or partial.
 
-Archives, remote filesystems, and plugins are not part of this slice.
+The AppKit UI does not yet expose archive or remote workflows, and plugins remain out of scope. Core-only engines now implement and test ZIP browsing/creation/extraction and FTP/FTPS/SFTP operations; TLS FTPS behavior and live SSH/SFTP paths remain unobserved.
 
 ## Build
 
