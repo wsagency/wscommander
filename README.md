@@ -1,0 +1,88 @@
+# Wscommander
+
+Wscommander is a native macOS dual-pane file manager focused on keyboard-first local directory navigation. The app is implemented in Swift with AppKit; the filesystem and workspace logic are in a Foundation-only `WscommanderCore` framework. The deployment target is macOS 13.0. No third-party packages are used.
+
+## Current slice
+
+- Two side-by-side, independently navigable file panes with click-to-focus, multi-selection, location path fields, and per-pane recent locations.
+- Asynchronous local directory listings with cancellation, displayed name/size metadata, deterministic directory-first sorting, and hidden-file filtering.
+- Per-pane FSEvents monitoring with debounced refresh, stale-watch rejection, and full-list reconciliation when events are dropped. Event delivery is only a hint; current directory listings remain authoritative.
+- Live quick filtering, path entry, transactional home/up/back/forward/recent navigation, and error/status text. Failed directory loads do not alter the pane location or history.
+- Versioned JSON workspace persistence for pane locations, sort order, hidden-file preference, recent locations, and window geometry.
+- Multi-item copy/move, single-item rename, create-directory, and reversible move-to-Trash operations with per-item results, a progress window, cancellation, and explicit Replace/Skip/Cancel conflict choices. Progress callbacks are coalesced to at most about 10 UI updates per second, with the final update delivered.
+- System Quick Look for selected items (`Space` toggles the panel; View > Quick Look is also available), Reveal in Finder, Open in Terminal via the native file-URL handoff, and the macOS sharing picker for selected items.
+- `⌘F` opens a search window scoped to the active pane. Complete search checks names and optionally bounded UTF-8 text under that root, skips symlink traversal, reports inaccessible paths, and skips binary or over-1 MiB content files. Indexed Spotlight mode is separately labeled eventually consistent and discards results that no longer exist.
+- Batch Rename (`⌘⇧M`) previews basename-only literal find/replace, prefix/suffix, basename and extension case transforms, and an ordered zero-padded counter. It validates filename components and volume-aware collisions before any mutation, stages all selected names to unique sibling paths to permit swaps/cycles, and reports per-item outcomes with best-effort rollback; it is not atomic.
+- `F3` or File > Inspect Selected File… opens a read-only Inspector for one selected regular file; directories and symlinks are rejected. It shows a bounded prefix (64 KiB by default, with 256 KiB and 1 MiB options) as Text or offset/hex/ASCII, tries UTF-8 first with the selected fallback encoding, and marks truncated prefixes clearly. SHA-256 is never computed on open; Compute and Verify are explicit actions showing lowercase digest, bytes read, and expected-hex validation.
+- Privacy-conscious signpost intervals around listings, file operations, batch rename, and both search modes; intervals contain no paths. Progress callbacks are coalesced before reaching the UI.
+- Recursive copy preserves symlinks without traversing them. The streaming fallback copies bytes and uses public Darwin `COPYFILE_METADATA` support for stat, ACL, and extended-attribute metadata; fixture tests verify file and directory xattrs plus file permissions/modification time. Same-volume moves use exclusive atomic rename; cross-volume moves copy first and remove the source only after a successful copy. APFS clone attempts fall back to streaming copy.
+- Commander shortcuts when a file table has focus: `Tab` switches panes, `Return` opens folders or the selected file's default app, `Space` previews the selection, `F3` inspects one selected file, `Backspace` or `⌘↑` goes to parent, `⌘R` refreshes, `⌘⇧M` opens Batch Rename, `F2` rename, `F5` copy, `F6` move, `F7` new folder, `F8` and `⌘Delete` move selection to Trash.
+
+Cancellation is cooperative. An incomplete regular-file copy is removed; completed earlier items remain. A cancelled recursive directory copy retains its partially created destination tree and reports the location. A cross-volume move keeps its source until copying has completed; a source-removal failure is reported separately from the completed destination copy. Delete-to-Trash uses the macOS Trash and returns the resulting location. Choosing Replace explicitly removes the existing destination before starting the replacement, so cancellation or a later error can leave that destination absent or partial.
+
+Archives, remote filesystems, plugins, and operation queues are not part of this slice.
+
+## Build
+
+Requires Xcode with the macOS SDK. From the repository root:
+
+```sh
+xcodebuild build \
+  -project Wscommander.xcodeproj \
+  -scheme Wscommander \
+  -configuration Debug \
+  -destination 'platform=macOS' \
+  -derivedDataPath build/DerivedData \
+  CODE_SIGNING_ALLOWED=NO
+```
+
+## Run
+
+After building:
+
+```sh
+open build/DerivedData/Build/Products/Debug/Wscommander.app
+```
+
+The unhosted core suite exercises navigation, sorting/filtering, workspace persistence/migration, temporary-fixture file operations, direct search name/content matching and safeguards, batch-rename transforms/counters/Unicode/invalid names, volume-aware collisions, swaps/cycles, cancellation and rollback reporting, bounded file inspection (hex offsets/ASCII, UTF-8/fallbacks, truncation and unsafe inputs), SHA-256 known vectors, byte counts, malformed expected digests, deterministic watch-state behavior, and a bounded real-filesystem FSEvents notification. Spotlight queries are intentionally not tested against temporary directories because their indexing is eventually consistent. Build and run the suite directly:
+
+```sh
+xcodebuild build-for-testing \
+  -project Wscommander.xcodeproj \
+  -scheme Wscommander \
+  -destination 'platform=macOS' \
+  -derivedDataPath build/DerivedData \
+  -only-testing:WscommanderCoreTests \
+  CODE_SIGNING_ALLOWED=NO
+xcrun xctest build/DerivedData/Build/Products/Debug/WscommanderCoreTests.xctest
+```
+
+The unhosted AppKit smoke target compiles production app view/controller sources (excluding `main.swift`), launches `AppDelegate` against fixtures under a smoke-owned temporary home, and exercises real tables/navigation, Quick Look, direct and Indexed search probes, batch preview/reopen without Apply, and F3 text inspection with on-demand SHA-256 compute/verify. It then closes Inspector, uses F5 to copy the selected target file into the opposite fixture, dismisses the real operation-summary sheet, and verifies exact copied bytes. Finally, it creates a file directly in the left fixture without calling pane refresh and requires the new row to appear through FSEvents. It does not use XCUITest or Accessibility automation, and it never asks Spotlight to index temporary fixtures:
+
+```sh
+xcodebuild build \
+  -project Wscommander.xcodeproj \
+  -scheme WscommanderAppSmoke \
+  -destination 'platform=macOS' \
+  -derivedDataPath build/DerivedData \
+  CODE_SIGNING_ALLOWED=NO
+build/DerivedData/Build/Products/Debug/WscommanderAppSmoke
+Tests/WscommanderAppSmoke/verify-home-safety.sh \
+  build/DerivedData/Build/Products/Debug/WscommanderAppSmoke
+```
+The smoke always creates, verifies, and cleans up its own unique temporary home; it does not require HOME overrides. `verify-home-safety.sh` launches the smoke with a separate ordinary fake HOME and verifies its marker and preexisting workspace file are unchanged, no fixtures were written there, and the printed owned home was removed. Pass either Debug or Release smoke binary to this regression script.
+
+The shared scheme also contains a host XCUITest configured to exercise Tab pane switching and path navigation. It was not run for the AppKit smoke integration; the unhosted smoke target avoids Accessibility permission and UI-test hosting requirements. If needed on a macOS host where Xcode UI automation is enabled, the XCTest target can be run separately:
+
+```sh
+xcodebuild test \
+  -project Wscommander.xcodeproj \
+  -scheme Wscommander \
+  -destination 'platform=macOS' \
+  -derivedDataPath build/DerivedData \
+  -only-testing:WscommanderUITests \
+  CODE_SIGNING_ALLOWED=YES \
+  CODE_SIGN_IDENTITY=-
+```
+
+Workspace settings are stored at `~/Library/Application Support/Wscommander/workspace.json`.

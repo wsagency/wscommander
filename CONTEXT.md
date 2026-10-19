@@ -1,0 +1,23 @@
+# Wscommander glossary
+
+- **Active pane** — The file-list pane that currently receives navigation and command focus.
+- **Archive location** — A path inside an archive, treated as a navigable location when the archive format and operation support it.
+- **Authorization** — Permission to access a filesystem location; distinct from knowing or displaying its path.
+- **Compare** — A presentation of differences between two files or directory trees, without implying that either side has been changed.
+- **Directory listing** — The set of filesystem entries presented for one location.
+- **Entry** — A file, directory, package, or other filesystem object represented in a listing.
+- **File operation** — An action that changes, transfers, inspects, or derives information from one or more filesystem entries.
+- **Location** — A filesystem or supported provider address at which a pane or operation is positioned.
+- **Pane** — One independently navigable file-list area in the two-panel workspace.
+- **Preview** — A non-destructive presentation of an entry's contents or metadata.
+- **Reconciliation** — Updating a directory listing so it reflects the authoritative current filesystem state after a change notification or operation.
+- **Search result** — A reference to an entry matching a search request; it is not itself a filesystem location or a copy of the entry.
+- **Selection** — The set of entries marked for a subsequent command in a pane.
+- **Synchronization** — A user-directed operation that applies selected changes to make two compared locations more alike.
+- **Transfer** — A copy or move of entries between locations.
+- **Batch rename** — A previewed set of filename changes applied to multiple selected entries as one user-requested operation.
+- **Staging** — Temporarily moving entries to unique intermediate names before applying a set of final names, so cycles and swaps can be expressed without target-name collisions.
+- **Rollback** — Best-effort reversal of changes already made when an operation fails or is cancelled; it does not promise atomicity.
+- **Inspection** — Read-only, bounded presentation of a regular file's contents or representation, distinct from editing.
+- **Complete search** — Search mode that traverses the requested filesystem scope rather than relying on an index; individual matching limits and inaccessible entries can still constrain results.
+- **Indexed search** — Search mode using an external metadata index whose coverage and freshness can vary.

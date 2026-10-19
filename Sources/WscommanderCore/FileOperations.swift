@@ -1,0 +1,577 @@
+import Darwin
+import Foundation
+
+public protocol FileSystemCapabilities: Sendable {
+    func volumeIdentifier(for url: URL) throws -> UInt64
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool
+    func isCaseSensitive(at url: URL) -> Bool
+}
+
+public extension FileSystemCapabilities {
+    func isCaseSensitive(at url: URL) -> Bool { true }
+}
+
+public struct DarwinFileSystemCapabilities: FileSystemCapabilities {
+    public init() {}
+
+    public func volumeIdentifier(for url: URL) throws -> UInt64 {
+        let info = try fileStat(url)
+        return UInt64(info.st_dev)
+    }
+
+    public func isCaseSensitive(at url: URL) -> Bool {
+        let parent = url.resolvingSymlinksInPath().standardizedFileURL
+        let result = parent.withUnsafeFileSystemRepresentation { path in path.map { Darwin.pathconf($0, _PC_CASE_SENSITIVE) } ?? -1 }
+        return result != 0
+    }
+
+    public func cloneFile(from source: URL, to destination: URL) throws -> Bool {
+        let result = source.withUnsafeFileSystemRepresentation { sourcePath -> Int32 in
+            destination.withUnsafeFileSystemRepresentation { destinationPath -> Int32 in
+                guard let sourcePath, let destinationPath else { return -1 }
+                return Darwin.clonefile(sourcePath, destinationPath, UInt32(CLONE_NOFOLLOW))
+            }
+        }
+        guard result != 0 else { return true }
+        let code = errno
+        if code == EXDEV || code == ENOTSUP || code == EOPNOTSUPP || code == EINVAL { return false }
+        throw POSIXError(code: code, path: source.path)
+    }
+}
+
+public enum FileOperation: Sendable {
+    case copy(sources: [URL], destinationDirectory: URL)
+    case move(sources: [URL], destinationDirectory: URL)
+    case rename(source: URL, destination: URL)
+    case createDirectory(at: URL)
+    case trash(sources: [URL])
+}
+
+public enum ConflictResolution: Sendable {
+    case skip
+    case replace
+    case cancelRemaining
+}
+
+public struct FileConflict: Sendable, Equatable {
+    public let source: URL?
+    public let destination: URL
+
+    public init(source: URL?, destination: URL) {
+        self.source = source
+        self.destination = destination
+    }
+}
+
+public enum FileOperationOutcome: Sendable, Equatable {
+    case completed
+    case skipped
+    case failed(String)
+    case cancelled
+    case partialOutput(URL?, String)
+}
+
+public struct FileOperationItemResult: Sendable, Equatable {
+    public let source: URL?
+    public let destination: URL?
+    public let outcome: FileOperationOutcome
+
+    public init(source: URL?, destination: URL?, outcome: FileOperationOutcome) {
+        self.source = source
+        self.destination = destination
+        self.outcome = outcome
+    }
+}
+
+public struct FileOperationReport: Sendable, Equatable {
+    public let items: [FileOperationItemResult]
+    public let wasCancelled: Bool
+
+    public init(items: [FileOperationItemResult], wasCancelled: Bool) {
+        self.items = items
+        self.wasCancelled = wasCancelled
+    }
+}
+
+public struct FileOperationProgress: Sendable, Equatable {
+    public let completedItems: Int
+    public let totalItems: Int
+    public let currentPath: String?
+    public let bytesCopied: Int64
+
+    public init(completedItems: Int, totalItems: Int, currentPath: String?, bytesCopied: Int64) {
+        self.completedItems = completedItems
+        self.totalItems = totalItems
+        self.currentPath = currentPath
+        self.bytesCopied = bytesCopied
+    }
+}
+
+public protocol FileOperations: Sendable {
+    func perform(
+        _ operation: FileOperation,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void
+    ) async -> FileOperationReport
+}
+
+public struct LocalFileOperations: FileOperations {
+    private let capabilities: any FileSystemCapabilities
+
+    public init(capabilities: any FileSystemCapabilities = DarwinFileSystemCapabilities()) {
+        self.capabilities = capabilities
+    }
+
+    public func perform(
+        _ operation: FileOperation,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void
+    ) async -> FileOperationReport {
+        let items = workItems(for: operation)
+        var results: [FileOperationItemResult] = []
+        results.reserveCapacity(items.count)
+        var wasCancelled = false
+
+        for (index, item) in items.enumerated() {
+            if Task.isCancelled {
+                wasCancelled = true
+                results.append(contentsOf: items[index...].map { FileOperationItemResult(source: $0.source, destination: $0.destination, outcome: .cancelled) })
+                break
+            }
+            progress(FileOperationProgress(completedItems: index, totalItems: items.count, currentPath: item.source?.path ?? item.destination?.path, bytesCopied: 0))
+            let result = await perform(item, resolveConflict: resolveConflict, progress: progress, completedItems: index, totalItems: items.count)
+            results.append(result)
+            if result.outcome == .cancelled {
+                wasCancelled = true
+                if index + 1 < items.count {
+                    results.append(contentsOf: items[(index + 1)...].map { FileOperationItemResult(source: $0.source, destination: $0.destination, outcome: .cancelled) })
+                }
+                break
+            }
+            progress(FileOperationProgress(completedItems: index + 1, totalItems: items.count, currentPath: item.destination?.path, bytesCopied: 0))
+        }
+        return FileOperationReport(items: results, wasCancelled: wasCancelled || Task.isCancelled)
+    }
+
+    private struct WorkItem: Sendable {
+        let kind: Kind
+        let source: URL?
+        let destination: URL?
+    }
+
+    private enum Kind: Sendable {
+        case copy
+        case move
+        case rename
+        case createDirectory
+        case trash
+    }
+    private final class StreamingCopyBuffer {
+        var bytes: [UInt8]?
+    }
+    private enum DirectoryEntryAlias {
+        case sameName
+        case caseOnly
+    }
+
+    private func workItems(for operation: FileOperation) -> [WorkItem] {
+        switch operation {
+        case .copy(let sources, let directory):
+            return sources.map { WorkItem(kind: .copy, source: $0, destination: directory.appendingPathComponent($0.lastPathComponent)) }
+        case .move(let sources, let directory):
+            return sources.map { WorkItem(kind: .move, source: $0, destination: directory.appendingPathComponent($0.lastPathComponent)) }
+        case .rename(let source, let destination):
+            return [WorkItem(kind: .rename, source: source, destination: destination)]
+        case .createDirectory(let directory):
+            return [WorkItem(kind: .createDirectory, source: nil, destination: directory)]
+        case .trash(let sources):
+            return sources.map { WorkItem(kind: .trash, source: $0, destination: nil) }
+        }
+    }
+
+    private func perform(
+        _ item: WorkItem,
+        resolveConflict: @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @Sendable (FileOperationProgress) -> Void,
+        completedItems: Int,
+        totalItems: Int
+    ) async -> FileOperationItemResult {
+        let streamingBuffer = StreamingCopyBuffer()
+        var replacedDestination: URL?
+        var isCaseOnlyRename = false
+        if let source = item.source, let destination = item.destination {
+            do {
+                _ = try fileStat(source)
+                if source.standardizedFileURL == destination.standardizedFileURL {
+                    let outcome: FileOperationOutcome
+                    switch item.kind {
+                    case .copy: outcome = .failed("Source and destination are the same item.")
+                    default: outcome = .completed
+                    }
+                    return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
+                }
+                if pathExists(destination), let alias = try directoryEntryAlias(source, destination) {
+                    switch (alias, item.kind) {
+                    case (.sameName, .copy), (.caseOnly, .copy):
+                        return FileOperationItemResult(source: source, destination: destination, outcome: .failed("Source and destination are the same item."))
+                    case (.sameName, _):
+                        return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
+                    case (.caseOnly, _):
+                        isCaseOnlyRename = true
+                    }
+                }
+                if !isCaseOnlyRename, try destinationIsInsideDirectory(source, destination) {
+                    return FileOperationItemResult(source: source, destination: destination, outcome: .failed(OperationFailure.destinationInsideSource.localizedDescription))
+                }
+                if isCaseOnlyRename {
+                    do {
+                        try renameCaseOnly(source, to: destination)
+                        return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
+                    } catch let failure as PartialCaseRenameFailure {
+                        return FileOperationItemResult(source: source, destination: failure.stagingURL, outcome: .partialOutput(failure.stagingURL, failure.localizedDescription))
+                    }
+                }
+            } catch {
+                return FileOperationItemResult(source: source, destination: destination, outcome: .failed(error.localizedDescription))
+            }
+        }
+        if let destination = item.destination, pathExists(destination), !isCaseOnlyRename {
+            switch await resolveConflict(FileConflict(source: item.source, destination: destination)) {
+            case .skip:
+                return FileOperationItemResult(source: item.source, destination: destination, outcome: .skipped)
+            case .cancelRemaining:
+                return FileOperationItemResult(source: item.source, destination: destination, outcome: .cancelled)
+            case .replace:
+                do { try removeNode(destination) }
+                catch {
+                    let outcome: FileOperationOutcome
+                    if Task.isCancelled {
+                        outcome = .partialOutput(destination, pathExists(destination) ? "Replacement was cancelled during removal; the existing destination may be partial." : "Replacement was cancelled after removing the existing destination and before creating its replacement.")
+                    } else if pathExists(destination) {
+                        outcome = .partialOutput(destination, "The existing destination may be partial after replacement cleanup failed: \(error.localizedDescription)")
+                    } else {
+                        outcome = .partialOutput(destination, "The existing destination was removed, but replacement did not start: \(error.localizedDescription)")
+                    }
+                    return FileOperationItemResult(source: item.source, destination: destination, outcome: outcome)
+                }
+                replacedDestination = destination
+            }
+        }
+
+        do {
+            try Task.checkCancellation()
+            switch item.kind {
+            case .copy:
+                guard let source = item.source, let destination = item.destination else { throw OperationFailure.invalidRequest }
+                var bytesCopied: Int64 = 0
+                do {
+                    try copyNode(source, to: destination, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                        progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, bytesCopied: currentBytes))
+                    }
+                } catch let failure as CopyFailure {
+                    return FileOperationItemResult(source: source, destination: failure.partialDirectory, outcome: .partialOutput(failure.partialDirectory, failure.error.localizedDescription))
+                } catch {
+                    let outcome = replacedDestination.map { replacementFailure($0, error: error) } ?? partialOrFailure(error, output: destination)
+                    return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
+                }
+            case .move, .rename:
+                guard let source = item.source, let destination = item.destination else { throw OperationFailure.invalidRequest }
+                if source.standardizedFileURL == destination.standardizedFileURL {
+                    return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
+                }
+                let sourceVolume = try capabilities.volumeIdentifier(for: source)
+                let destinationVolume = try capabilities.volumeIdentifier(for: destination.deletingLastPathComponent())
+                if sourceVolume == destinationVolume {
+                    let renamed = source.withUnsafeFileSystemRepresentation { sourcePath in
+                        destination.withUnsafeFileSystemRepresentation { destinationPath in
+                            guard let sourcePath, let destinationPath else { return Int32(-1) }
+                            return Darwin.renamex_np(sourcePath, destinationPath, UInt32(RENAME_EXCL))
+                        }
+                    }
+                    if renamed == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
+                    if errno != EXDEV { throw POSIXError(code: errno, path: destination.path) }
+                }
+                var bytesCopied: Int64 = 0
+                do {
+                    try copyNode(source, to: destination, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                        progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, bytesCopied: currentBytes))
+                    }
+                } catch {
+                    let outcome = replacedDestination.map { replacementFailure($0, error: error) } ?? partialOrFailure(error, output: destination)
+                    return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
+                }
+                if Task.isCancelled {
+                    return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, "Copy completed, but the source was kept because the move was cancelled before source removal."))
+                }
+                do { try removeNode(source) }
+                catch { return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, "Copy completed, but source removal failed: \(error.localizedDescription)")) }
+            case .createDirectory:
+                guard let destination = item.destination else { throw OperationFailure.invalidRequest }
+                try makeDirectory(destination, mode: 0o755)
+            case .trash:
+                guard let source = item.source else { throw OperationFailure.invalidRequest }
+                var resultingURL: NSURL?
+                try FileManager.default.trashItem(at: source, resultingItemURL: &resultingURL)
+                return FileOperationItemResult(source: source, destination: resultingURL as URL?, outcome: .completed)
+            }
+            return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .completed)
+        } catch is CancellationError {
+            let outcome = replacedDestination.map { replacementFailure($0, error: CancellationError()) } ?? partialOrFailure(CancellationError(), output: item.destination)
+            return FileOperationItemResult(source: item.source, destination: item.destination, outcome: outcome)
+        } catch {
+            let outcome = replacedDestination.map { replacementFailure($0, error: error) } ?? .failed(error.localizedDescription)
+            return FileOperationItemResult(source: item.source, destination: item.destination, outcome: outcome)
+        }
+    }
+
+    private func partialOrFailure(_ error: Error, output: URL?) -> FileOperationOutcome {
+        if Task.isCancelled {
+            if let output, pathExists(output) { return .partialOutput(output, "Operation cancelled. Partial output was retained at \(output.path).") }
+            return .cancelled
+        }
+        if let output, pathExists(output) { return .partialOutput(output, error.localizedDescription) }
+        return .failed(error.localizedDescription)
+    }
+    private func replacementFailure(_ destination: URL, error: Error) -> FileOperationOutcome {
+        if pathExists(destination) {
+            return .partialOutput(destination, "Replacement was interrupted; partial output may remain: \(error.localizedDescription)")
+        }
+        return .partialOutput(destination, "The previous destination was removed and no complete replacement was installed: \(error.localizedDescription)")
+    }
+
+    private func copyNode(_ source: URL, to destination: URL, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
+        try Task.checkCancellation()
+        let sourceInfo = try fileStat(source)
+        let type = sourceInfo.st_mode & mode_t(S_IFMT)
+        if type == mode_t(S_IFLNK) {
+            let target = try FileManager.default.destinationOfSymbolicLink(atPath: source.path)
+            try FileManager.default.createSymbolicLink(atPath: destination.path, withDestinationPath: target)
+            return
+        }
+        if type == mode_t(S_IFDIR) {
+            try makeDirectory(destination, mode: 0o700)
+            do {
+                let children = try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: []).sorted { $0.lastPathComponent < $1.lastPathComponent }
+                for child in children {
+                    try Task.checkCancellation()
+                    try copyNode(child, to: destination.appendingPathComponent(child.lastPathComponent), streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
+                }
+                try copyMetadata(from: source, to: destination)
+                return
+            } catch {
+                throw CopyFailure(error: error, partialDirectory: destination)
+            }
+        }
+        guard type == mode_t(S_IFREG) else { throw OperationFailure.unsupportedFileType(source.path) }
+
+        if try capabilities.cloneFile(from: source, to: destination) {
+            bytesCopied += Int64(sourceInfo.st_size)
+            progress(bytesCopied)
+            return
+        }
+
+        try copyRegularFile(source, to: destination, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
+    }
+    private func directoryEntryAlias(_ source: URL, _ destination: URL) throws -> DirectoryEntryAlias? {
+        let sourceInfo = try fileStat(source)
+        let destinationInfo = try fileStat(destination)
+        guard sourceInfo.st_dev == destinationInfo.st_dev, sourceInfo.st_ino == destinationInfo.st_ino else { return nil }
+        let sourceParent = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let destinationParent = destination.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
+        let sourceParentInfo = try fileStat(sourceParent)
+        let destinationParentInfo = try fileStat(destinationParent)
+        guard sourceParentInfo.st_dev == destinationParentInfo.st_dev,
+              sourceParentInfo.st_ino == destinationParentInfo.st_ino else { return nil }
+        if source.lastPathComponent == destination.lastPathComponent { return .sameName }
+        guard !capabilities.isCaseSensitive(at: sourceParent) else { return nil }
+        let comparison = source.lastPathComponent.compare(
+            destination.lastPathComponent,
+            options: [.caseInsensitive],
+            locale: Locale(identifier: "en_US_POSIX")
+        )
+        return comparison == .orderedSame ? .caseOnly : nil
+    }
+
+    private func destinationIsInsideDirectory(_ source: URL, _ destination: URL) throws -> Bool {
+        let sourceInfo = try fileStat(source)
+        guard (sourceInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else { return false }
+        let sourceRoot = source.resolvingSymlinksInPath().standardizedFileURL.path
+        let destinationParent = destination.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL
+        let destinationPath = destinationParent.appendingPathComponent(destination.lastPathComponent).standardizedFileURL.path
+        return pathIsAtOrBelow(destinationPath, root: sourceRoot, caseSensitive: capabilities.isCaseSensitive(at: source))
+    }
+
+    private func renameCaseOnly(_ source: URL, to destination: URL) throws {
+        let temporary = source.deletingLastPathComponent().appendingPathComponent(".wscommander-rename-\(UUID().uuidString)")
+        guard renameExclusive(source, to: temporary) == 0 else { throw POSIXError(code: errno, path: source.path) }
+        guard renameExclusive(temporary, to: destination) != 0 else { return }
+        let destinationError = errno
+        guard renameExclusive(temporary, to: source) == 0 else {
+            throw PartialCaseRenameFailure(
+                stagingURL: temporary,
+                reason: "Case-only rename failed (\(String(cString: strerror(destinationError)))) and restoring the original name also failed (\(String(cString: strerror(errno))))."
+            )
+        }
+        throw POSIXError(code: destinationError, path: destination.path)
+    }
+
+    private func renameExclusive(_ source: URL, to destination: URL) -> Int32 {
+        source.withUnsafeFileSystemRepresentation { sourcePath -> Int32 in
+            guard let sourcePath else { return -1 }
+            return destination.withUnsafeFileSystemRepresentation { destinationPath -> Int32 in
+                guard let destinationPath else { return -1 }
+                return Darwin.renamex_np(sourcePath, destinationPath, UInt32(RENAME_EXCL))
+            }
+        }
+    }
+
+    private func pathIsAtOrBelow(_ path: String, root: String, caseSensitive: Bool) -> Bool {
+        if root == "/" { return path.hasPrefix("/") }
+        if caseSensitive {
+            return path == root || path.hasPrefix(root + "/")
+        }
+        let candidate = path as NSString
+        let rootRange = candidate.range(of: root, options: [.anchored, .caseInsensitive], range: NSRange(location: 0, length: candidate.length), locale: Locale(identifier: "en_US_POSIX"))
+        guard rootRange.location == 0 else { return false }
+        if rootRange.length == candidate.length { return true }
+        return candidate.substring(with: NSRange(location: rootRange.length, length: 1)) == "/"
+    }
+
+    private func copyMetadata(from source: URL, to destination: URL) throws {
+        let result = source.withUnsafeFileSystemRepresentation { sourcePath -> Int32 in
+            guard let sourcePath else { return -1 }
+            return destination.withUnsafeFileSystemRepresentation { destinationPath -> Int32 in
+                guard let destinationPath else { return -1 }
+                return Darwin.copyfile(sourcePath, destinationPath, nil, UInt32(COPYFILE_METADATA | COPYFILE_NOFOLLOW))
+            }
+        }
+        guard result == 0 else { throw POSIXError(code: errno, path: destination.path) }
+    }
+    private func copyRegularFile(_ source: URL, to destination: URL, sourceInfo: stat, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
+        let sourceDescriptor = try openFile(source, flags: O_RDONLY | O_NOFOLLOW)
+        defer { _ = Darwin.close(sourceDescriptor) }
+        let destinationDescriptor = try openFile(destination, flags: O_WRONLY | O_CREAT | O_EXCL, mode: sourceInfo.st_mode & 0o7777)
+        var keepOutput = false
+        defer {
+            _ = Darwin.close(destinationDescriptor)
+            if !keepOutput { _ = destination.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 } }
+        }
+
+        if streamingBuffer.bytes == nil {
+            streamingBuffer.bytes = [UInt8](repeating: 0, count: 1024 * 1024)
+        }
+        var buffer = streamingBuffer.bytes!
+        streamingBuffer.bytes = nil
+        defer { streamingBuffer.bytes = buffer }
+        while true {
+            try Task.checkCancellation()
+            let readCount = buffer.withUnsafeMutableBytes { bytes in Darwin.read(sourceDescriptor, bytes.baseAddress, bytes.count) }
+            if readCount == 0 { break }
+            if readCount < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(code: errno, path: source.path)
+            }
+            var written = 0
+            while written < readCount {
+                try Task.checkCancellation()
+                let writeCount = buffer.withUnsafeBytes { bytes in
+                    Darwin.write(destinationDescriptor, bytes.baseAddress!.advanced(by: written), readCount - written)
+                }
+                if writeCount == 0 { throw POSIXError(code: EIO, path: destination.path) }
+                if writeCount < 0 {
+                    if errno == EINTR { continue }
+                    throw POSIXError(code: errno, path: destination.path)
+                }
+                written += writeCount
+            }
+            bytesCopied += Int64(readCount)
+            progress(bytesCopied)
+        }
+        guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil, UInt32(COPYFILE_METADATA)) == 0 else {
+            throw POSIXError(code: errno, path: destination.path)
+        }
+        keepOutput = true
+    }
+
+    private func makeDirectory(_ url: URL, mode: mode_t) throws {
+        let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.mkdir($0, mode) } ?? -1 }
+        guard result == 0 else { throw POSIXError(code: errno, path: url.path) }
+    }
+
+    private func openFile(_ url: URL, flags: Int32, mode: mode_t = 0) throws -> Int32 {
+        let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            if flags & O_CREAT != 0 { return Darwin.open(path, flags, mode) }
+            return Darwin.open(path, flags)
+        }
+        guard descriptor >= 0 else { throw POSIXError(code: errno, path: url.path) }
+        return descriptor
+    }
+
+
+    private func removeNode(_ url: URL) throws {
+        try Task.checkCancellation()
+        let info = try fileStat(url)
+        if (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) {
+            for child in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: []) {
+                try removeNode(child)
+            }
+            let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.rmdir($0) } ?? -1 }
+            guard result == 0 else { throw POSIXError(code: errno, path: url.path) }
+        } else {
+            let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 }
+            guard result == 0 else { throw POSIXError(code: errno, path: url.path) }
+        }
+    }
+
+    private func pathExists(_ url: URL) -> Bool {
+        (try? fileStat(url)) != nil
+    }
+}
+
+private struct CopyFailure: LocalizedError {
+    let error: Error
+    let partialDirectory: URL
+    var errorDescription: String? { "\(error.localizedDescription); partial directory retained at \(partialDirectory.path)" }
+}
+private struct PartialCaseRenameFailure: LocalizedError {
+    let stagingURL: URL
+    let reason: String
+    var errorDescription: String? { reason }
+}
+
+
+private enum OperationFailure: Error, LocalizedError {
+    case invalidRequest
+    case unsupportedFileType(String)
+    case destinationInsideSource
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidRequest: return "The file operation request is incomplete."
+        case .unsupportedFileType(let path): return "Unsupported filesystem object: \(path)"
+        case .destinationInsideSource: return "A directory cannot be copied, moved, or renamed into its own descendant."
+        }
+    }
+}
+
+private struct POSIXError: LocalizedError {
+    let code: Int32
+    let path: String
+
+    init(code: Int32, path: String) {
+        self.code = code
+        self.path = path
+    }
+
+    var errorDescription: String? {
+        "\(String(cString: strerror(code))) (\(path))"
+    }
+}
+
+private func fileStat(_ url: URL) throws -> stat {
+    var info = stat()
+    let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.lstat($0, &info) } ?? -1 }
+    guard result == 0 else { throw POSIXError(code: errno, path: url.path) }
+    return info
+}

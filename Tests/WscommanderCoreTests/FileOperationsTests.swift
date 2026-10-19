@@ -1,0 +1,554 @@
+import Darwin
+import Foundation
+import XCTest
+import WscommanderCore
+
+final class FileOperationsTests: XCTestCase {
+    func testCopyReportsCompletedAndProducesByteIdenticalFile() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source.bin")
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let contents = Data((0..<4096).map { UInt8($0 % 251) })
+        try contents.write(to: source)
+
+        let report = await LocalFileOperations().perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source.bin")), contents)
+    }
+
+    func testCopyTransfersEverySelectedItemIndependently() async throws {
+        let fixture = try Fixture()
+        let first = fixture.root.appendingPathComponent("first.txt")
+        let second = fixture.root.appendingPathComponent("second.txt")
+        let destination = fixture.root.appendingPathComponent("multi-destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("one".utf8).write(to: first)
+        try Data("two".utf8).write(to: second)
+
+        let report = await LocalFileOperations().perform(
+            .copy(sources: [first, second], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .completed])
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("first.txt"), encoding: .utf8), "one")
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("second.txt"), encoding: .utf8), "two")
+    }
+
+    func testExistingDestinationIsNotOverwrittenWithoutExplicitChoice() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source.txt")
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("new bytes".utf8).write(to: source)
+        let target = destination.appendingPathComponent("source.txt")
+        try Data("keep existing".utf8).write(to: target)
+
+        let report = await LocalFileOperations().perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { conflict in
+                XCTAssertEqual(conflict.destination, target)
+                return .skip
+            },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped])
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "keep existing")
+    }
+
+    func testExplicitReplaceReplacesConflictingDestination() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source.txt")
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("new value".utf8).write(to: source)
+        let target = destination.appendingPathComponent("source.txt")
+        try Data("old value".utf8).write(to: target)
+
+        let report = await LocalFileOperations().perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .replace },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "new value")
+    }
+
+    func testCaseOnlyRenameDoesNotTreatTheSourceAsAConflict() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("Report.txt")
+        let destination = fixture.root.appendingPathComponent("report.txt")
+        try Data("case rename".utf8).write(to: source)
+        var sourceInfo = stat()
+        var destinationInfo = stat()
+        XCTAssertEqual(lstat(source.path, &sourceInfo), 0)
+        guard lstat(destination.path, &destinationInfo) == 0,
+              sourceInfo.st_dev == destinationInfo.st_dev,
+              sourceInfo.st_ino == destinationInfo.st_ino else {
+            throw XCTSkip("The fixture volume does not resolve case-only names to the same entry.")
+        }
+        let conflicts = ResolutionRecorder()
+
+        let report = await LocalFileOperations().perform(
+            .rename(source: source, destination: destination),
+            resolveConflict: { _ in conflicts.record(); return .replace },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(conflicts.count, 0)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.root.path), ["report.txt"])
+        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "case rename")
+    }
+
+    func testExactPathCopyFailsWithoutRemovingItsSource() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("same.txt")
+        try Data("keep me".utf8).write(to: source)
+
+        let report = await LocalFileOperations().perform(
+            .copy(sources: [source], destinationDirectory: fixture.root),
+            resolveConflict: { _ in .replace },
+            progress: { _ in }
+        )
+
+        guard case .failed = report.items.first?.outcome else {
+            return XCTFail("Copying an item onto itself must fail safely.")
+        }
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "keep me")
+    }
+
+    func testHardlinkWithDifferentNameStillUsesConflictDecision() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("Report.txt")
+        let hardlink = fixture.root.appendingPathComponent("different-name.txt")
+        try Data("hardlinked".utf8).write(to: source)
+        try FileManager.default.linkItem(at: source, to: hardlink)
+        let conflicts = ResolutionRecorder()
+
+        let report = await LocalFileOperations().perform(
+            .rename(source: source, destination: hardlink),
+            resolveConflict: { _ in conflicts.record(); return .skip },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped])
+        XCTAssertEqual(conflicts.count, 1)
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "hardlinked")
+        XCTAssertEqual(try String(contentsOf: hardlink, encoding: .utf8), "hardlinked")
+    }
+
+    func testCopyMoveAndRenameIntoDirectoryDescendantAreRejectedBeforeConflictPrompt() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("tree", isDirectory: true)
+        let descendant = source.appendingPathComponent("inside", isDirectory: true)
+        try FileManager.default.createDirectory(at: descendant, withIntermediateDirectories: true)
+        let copyTarget = descendant.appendingPathComponent("tree", isDirectory: true)
+        let renameTarget = descendant.appendingPathComponent("renamed", isDirectory: true)
+        try FileManager.default.createDirectory(at: copyTarget, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: renameTarget, withIntermediateDirectories: true)
+        try Data("preserve".utf8).write(to: copyTarget.appendingPathComponent("marker.txt"))
+        try Data("preserve".utf8).write(to: renameTarget.appendingPathComponent("marker.txt"))
+        let conflicts = ResolutionRecorder()
+        let service = LocalFileOperations()
+        let requests: [FileOperation] = [
+            .copy(sources: [source], destinationDirectory: descendant),
+            .move(sources: [source], destinationDirectory: descendant),
+            .rename(source: source, destination: renameTarget)
+        ]
+
+        let reports = await withTaskGroup(of: FileOperationReport.self) { group in
+            for request in requests {
+                group.addTask {
+                    await service.perform(
+                        request,
+                        resolveConflict: { _ in conflicts.record(); return .skip },
+                        progress: { _ in }
+                    )
+                }
+            }
+            var results: [FileOperationReport] = []
+            for await result in group { results.append(result) }
+            return results
+        }
+
+        XCTAssertEqual(reports.flatMap(\.items).count, 3)
+        XCTAssertTrue(reports.flatMap(\.items).allSatisfy { if case .failed = $0.outcome { return true }; return false })
+        XCTAssertEqual(conflicts.count, 0)
+        XCTAssertEqual(try String(contentsOf: copyTarget.appendingPathComponent("marker.txt"), encoding: .utf8), "preserve")
+        XCTAssertEqual(try String(contentsOf: renameTarget.appendingPathComponent("marker.txt"), encoding: .utf8), "preserve")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+    }
+
+    func testDescendantThroughSymlinkedDestinationParentIsRejected() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source", isDirectory: true)
+        let descendant = source.appendingPathComponent("inside", isDirectory: true)
+        let alias = fixture.root.appendingPathComponent("inside-alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: descendant, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: alias.path, withDestinationPath: "source/inside")
+        let target = descendant.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("still here".utf8).write(to: target.appendingPathComponent("marker.txt"))
+        let conflicts = ResolutionRecorder()
+
+        let report = await LocalFileOperations().perform(
+            .copy(sources: [source], destinationDirectory: alias),
+            resolveConflict: { _ in conflicts.record(); return .skip },
+            progress: { _ in }
+        )
+
+        guard case .failed = report.items.first?.outcome else {
+            return XCTFail("Destination paths resolving inside the source must be rejected.")
+        }
+        XCTAssertEqual(conflicts.count, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("marker.txt"), encoding: .utf8), "still here")
+    }
+
+    func testRecursiveCopyPreservesSymlinksWithoutCopyingTheirTargets() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let outside = fixture.root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data("outside content".utf8).write(to: outside.appendingPathComponent("secret.txt"))
+        try FileManager.default.createSymbolicLink(atPath: source.appendingPathComponent("shortcut").path, withDestinationPath: "../outside")
+
+        let report = await LocalFileOperations().perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+        let copied = destination.appendingPathComponent("source", isDirectory: true)
+        var info = stat()
+        XCTAssertEqual(lstat(copied.appendingPathComponent("shortcut").path, &info), 0)
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertTrue((info.st_mode & S_IFMT) == S_IFLNK)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copied.appendingPathComponent("shortcut/secret.txt").path))
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: copied.appendingPathComponent("shortcut").path), "../outside")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("outside/secret.txt").path))
+    }
+
+    func testCloneFastPathProducesIdenticalContents() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("clone-source.bin")
+        let destination = fixture.root.appendingPathComponent("clone-destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let contents = Data(repeating: 0xA7, count: 256 * 1024)
+        try contents.write(to: source)
+
+        let capabilities = CloneRecordingCapabilities()
+        let report = await LocalFileOperations(capabilities: capabilities).perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(capabilities.cloneAttempts, 1)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("clone-source.bin")), contents)
+    }
+
+    func testOrdinaryCopyFallbackProducesIdenticalContentsWhenCloningIsUnavailable() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("fallback-source.bin")
+        let destination = fixture.root.appendingPathComponent("fallback-destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let contents = Data((0..<100_000).map { UInt8(($0 * 7) % 253) })
+        try contents.write(to: source)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_650_000_123), .posixPermissions: 0o640], ofItemAtPath: source.path)
+
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("fallback-source.bin")), contents)
+        let copied = destination.appendingPathComponent("fallback-source.bin")
+        let attributes = try FileManager.default.attributesOfItem(atPath: copied.path)
+        XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o640)
+        XCTAssertEqual((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0, 1_650_000_123, accuracy: 0.002)
+    }
+
+    func testStreamingFallbackPreservesFileAndDirectoryExtendedAttributes() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("with-metadata", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("metadata-destination", isDirectory: true)
+        let sourceFile = source.appendingPathComponent("contents.bin")
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("metadata payload".utf8).write(to: sourceFile)
+        let fileAttributeName = "com.wscommander.file-metadata"
+        let directoryAttributeName = "com.wscommander.directory-metadata"
+        let fileAttribute = Data("file-xattr".utf8)
+        let directoryAttribute = Data("directory-xattr".utf8)
+        let fileSet = fileAttribute.withUnsafeBytes { value in
+            sourceFile.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return Darwin.setxattr(path, fileAttributeName, value.baseAddress, value.count, 0, 0)
+            }
+        }
+        let directorySet = directoryAttribute.withUnsafeBytes { value in
+            source.withUnsafeFileSystemRepresentation { path -> Int32 in
+                guard let path else { return -1 }
+                return Darwin.setxattr(path, directoryAttributeName, value.baseAddress, value.count, 0, 0)
+            }
+        }
+        XCTAssertEqual(fileSet, 0)
+        XCTAssertEqual(directorySet, 0)
+
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+        let copiedDirectory = destination.appendingPathComponent("with-metadata", isDirectory: true)
+        let copiedFile = copiedDirectory.appendingPathComponent("contents.bin")
+        var fileXattr = Data(count: fileAttribute.count)
+        var directoryXattr = Data(count: directoryAttribute.count)
+        let fileXattrSize = fileXattr.withUnsafeMutableBytes { buffer in
+            copiedFile.withUnsafeFileSystemRepresentation { path in
+                guard let path else { return -1 }
+                return fileAttributeName.withCString { name in Darwin.getxattr(path, name, buffer.baseAddress, buffer.count, 0, 0) }
+            }
+        }
+        let directoryXattrSize = directoryXattr.withUnsafeMutableBytes { buffer in
+            copiedDirectory.withUnsafeFileSystemRepresentation { path in
+                guard let path else { return -1 }
+                return directoryAttributeName.withCString { name in Darwin.getxattr(path, name, buffer.baseAddress, buffer.count, 0, 0) }
+            }
+        }
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(fileXattrSize, fileAttribute.count)
+        XCTAssertEqual(directoryXattrSize, directoryAttribute.count)
+        XCTAssertEqual(fileXattr, fileAttribute)
+        XCTAssertEqual(directoryXattr, directoryAttribute)
+    }
+
+    func testCancellationReportsPartialDirectoryOutputAndRetainsCompletedBytes() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("large-source", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("large-destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let chunk = Data(repeating: 0x45, count: 1024 * 1024)
+        for index in 0..<24 {
+            try chunk.write(to: source.appendingPathComponent("part-\(index).bin"))
+        }
+        let progressStream = AsyncStream<FileOperationProgress>.makeStream(bufferingPolicy: .unbounded)
+        let task = Task {
+            await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+                .copy(sources: [source], destinationDirectory: destination),
+                resolveConflict: { _ in .cancelRemaining },
+                progress: { progressStream.continuation.yield($0) }
+            )
+        }
+
+        for await progress in progressStream.stream {
+            if progress.bytesCopied >= 1024 * 1024 {
+                task.cancel()
+                break
+            }
+        }
+        let report = await task.value
+        let partialDirectory = destination.appendingPathComponent("large-source", isDirectory: true)
+
+        XCTAssertEqual(report.items.count, 1)
+        guard case .partialOutput(let path, _) = report.items[0].outcome else {
+            return XCTFail("Cancellation during recursive copy must report partial output")
+        }
+        XCTAssertEqual(path?.standardizedFileURL, partialDirectory.standardizedFileURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: partialDirectory.path))
+        XCTAssertTrue(report.wasCancelled)
+    }
+
+    func testSameVolumeMoveUsesAtomicRename() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("same-volume.txt")
+        let destination = fixture.root.appendingPathComponent("same-volume-destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("move without recopy".utf8).write(to: source)
+        var sourceStat = stat()
+        XCTAssertEqual(lstat(source.path, &sourceStat), 0)
+
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .move(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+        let moved = destination.appendingPathComponent(source.lastPathComponent)
+        var movedStat = stat()
+        XCTAssertEqual(lstat(moved.path, &movedStat), 0)
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(sourceStat.st_ino, movedStat.st_ino)
+    }
+
+    func testCrossVolumeMoveCopiesCompletelyBeforeRemovingSource() async throws {
+        let fixture = try Fixture()
+        let sourceVolume = fixture.root.appendingPathComponent("volume-a", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("volume-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceVolume, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let source = sourceVolume.appendingPathComponent("cross-volume.txt")
+        let contents = Data("copy then delete".utf8)
+        try contents.write(to: source)
+
+        let report = await LocalFileOperations(capabilities: CrossVolumeCapabilities(sourcePrefix: sourceVolume.path)).perform(
+            .move(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("cross-volume.txt")), contents)
+    }
+
+    func testCrossVolumeMoveFailureKeepsOriginalSource() async throws {
+        let fixture = try Fixture()
+        let sourceVolume = fixture.root.appendingPathComponent("failure-volume-a", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("failure-volume-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceVolume, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let source = sourceVolume.appendingPathComponent("unsupported-tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let fifo = source.appendingPathComponent("unsupported.pipe")
+        let fifoCreated = fifo.withUnsafeFileSystemRepresentation { path in path.map { Darwin.mkfifo($0, mode_t(0o600)) } ?? -1 }
+        XCTAssertEqual(fifoCreated, 0)
+
+        let report = await LocalFileOperations(capabilities: CrossVolumeCapabilities(sourcePrefix: sourceVolume.path)).perform(
+            .move(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertFalse(report.items.isEmpty)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        guard case .partialOutput = report.items[0].outcome else {
+            return XCTFail("Failed cross-volume copy must report its partial destination")
+        }
+    }
+
+    func testCreateDirectoryAndRenameUseRequestedPaths() async throws {
+        let fixture = try Fixture()
+        let service = LocalFileOperations()
+        let folder = fixture.root.appendingPathComponent("created", isDirectory: true)
+        let create = await service.perform(.createDirectory(at: folder), resolveConflict: { _ in .cancelRemaining }, progress: { _ in })
+        let source = fixture.root.appendingPathComponent("before.txt")
+        try Data("rename me".utf8).write(to: source)
+        let renamed = fixture.root.appendingPathComponent("after.txt")
+        let rename = await service.perform(.rename(source: source, destination: renamed), resolveConflict: { _ in .cancelRemaining }, progress: { _ in })
+
+        XCTAssertEqual(create.items.map(\.outcome), [.completed])
+        XCTAssertEqual(rename.items.map(\.outcome), [.completed])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try String(contentsOf: renamed, encoding: .utf8), "rename me")
+    }
+
+    func testTrashOperationReturnsRestorableFixtureLocation() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("temporary-to-trash.txt")
+        var trashLocation: URL?
+        defer {
+            if let trashLocation, FileManager.default.fileExists(atPath: trashLocation.path) {
+                try? FileManager.default.moveItem(at: trashLocation, to: source)
+            }
+        }
+        try Data("reversible".utf8).write(to: source)
+
+        let report = await LocalFileOperations().perform(
+            .trash(sources: [source]),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        let trashed = try XCTUnwrap(report.items[0].destination)
+        trashLocation = trashed
+        XCTAssertTrue(FileManager.default.fileExists(atPath: trashed.path))
+        let restored = fixture.root.appendingPathComponent("restored.txt")
+        try FileManager.default.moveItem(at: trashed, to: restored)
+        trashLocation = nil
+        XCTAssertEqual(try String(contentsOf: restored, encoding: .utf8), "reversible")
+}
+}
+
+private final class Fixture {
+    let root: URL
+
+    init() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("Wscommander-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    deinit { try? FileManager.default.removeItem(at: root) }
+}
+
+private struct NoCloneCapabilities: FileSystemCapabilities {
+    func volumeIdentifier(for url: URL) throws -> UInt64 { 1 }
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool { false }
+}
+
+private struct CrossVolumeCapabilities: FileSystemCapabilities {
+    let sourcePrefix: String
+    func volumeIdentifier(for url: URL) throws -> UInt64 { url.path.hasPrefix(sourcePrefix + "/") ? 1 : 2 }
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool { false }
+}
+private final class CloneRecordingCapabilities: FileSystemCapabilities, @unchecked Sendable {
+    private let lock = NSLock()
+    private var attempts = 0
+    private let platform = DarwinFileSystemCapabilities()
+
+    var cloneAttempts: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return attempts
+    }
+
+    func volumeIdentifier(for url: URL) throws -> UInt64 { try platform.volumeIdentifier(for: url) }
+
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool {
+        let cloned = try platform.cloneFile(from: source, to: destination)
+        lock.lock()
+        attempts += 1
+        lock.unlock()
+        return cloned
+    }
+}
+
+private final class ResolutionRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resolutions = 0
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolutions
+    }
+
+    func record() {
+        lock.lock()
+        resolutions += 1
+        lock.unlock()
+    }
+}
