@@ -86,16 +86,42 @@ enum WscommanderAppSmoke {
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
             try runSearchCriteriaSmoke(home: home)
+            let archiveSource = home.appendingPathComponent("archive-source", isDirectory: true)
+            try FileManager.default.createDirectory(at: archiveSource, withIntermediateDirectories: false)
+            try Data("archive smoke payload".utf8).write(to: archiveSource.appendingPathComponent("archive-payload.txt"))
+            let archiveURL = targetLocation.appendingPathComponent("typed-smoke.zip")
+            _ = try ZipArchiveWriter.create(from: [archiveSource], at: archiveURL, method: .deflate)
+            let remoteRoot = home.appendingPathComponent("sftp-server", isDirectory: true)
+            try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: false)
+            let remoteProfile = RemoteConnectionProfile(id: "smoke-sftp", host: "127.0.0.1", username: "smoke",
+                                                        protocolKind: .sftp, initialPath: remoteRoot.path)
+            let uploadSource = targetLocation.appendingPathComponent("upload-source", isDirectory: true)
+            let downloadTarget = targetLocation.appendingPathComponent("download-target", isDirectory: true)
+            let smokeOutput = targetLocation.appendingPathComponent("smoke-output", isDirectory: true)
+            let unpackTarget = targetLocation.appendingPathComponent("unpack-target", isDirectory: true)
+            for folder in [uploadSource, downloadTarget, smokeOutput, unpackTarget] {
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            }
+            let revealFolder = uploadSource.appendingPathComponent("search-nested", isDirectory: true)
+            try FileManager.default.createDirectory(at: revealFolder, withIntermediateDirectories: false)
+            try Data("search reveal target".utf8).write(to: revealFolder.appendingPathComponent("reveal-marker.txt"))
+            try Data("byte-identical remote transfer".utf8).write(to: uploadSource.appendingPathComponent("remote-upload.txt"))
 
             let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
             let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
-            try workspace.save(WorkspaceState(leftPath: leftLocation.path, rightPath: rightLocation.path, windowWidth: 1100, windowHeight: 680))
+            try workspace.save(WorkspaceState(leftLocation: .local(leftLocation), rightLocation: .local(rightLocation), windowWidth: 1100, windowHeight: 680))
+            try JSONEncoder().encode([remoteProfile]).write(to: appSupport.appendingPathComponent("remote-profiles.json"))
 
             let application = NSApplication.shared
             let appDelegate = AppDelegate()
+            appDelegate.remoteFileSystemFactory = { profile in
+                SFTPClient(profile: profile, transport: SmokeSFTPTransport(root: remoteRoot))
+            }
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
-            let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation, rightPath: rightLocation, targetPath: targetLocation)
+            let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation,
+                                    rightPath: rightLocation, targetPath: targetLocation,
+                                    archiveURL: archiveURL, remoteRoot: remoteRoot, remoteProfile: remoteProfile)
             smoke.start()
             application.run()
             return smoke.succeeded ? 0 : 1
@@ -186,11 +212,25 @@ private final class AppKitSmoke {
     private let leftPath: URL
     private let rightPath: URL
     private let targetPath: URL
-    private let deadline = Date().addingTimeInterval(120)
+    private let archiveURL: URL
+    private let remoteRoot: URL
+    private let remoteProfile: RemoteConnectionProfile
+    private var smokeOutput: URL { targetPath.appendingPathComponent("smoke-output", isDirectory: true) }
+    private var uploadSource: URL { targetPath.appendingPathComponent("upload-source", isDirectory: true) }
+    private var downloadTarget: URL { targetPath.appendingPathComponent("download-target", isDirectory: true) }
+    private var unpackTarget: URL { targetPath.appendingPathComponent("unpack-target", isDirectory: true) }
+    private let deadline = Date().addingTimeInterval(300)
     private var timer: Timer?
     private var didSwitchPane = false
     private var didCheckTrancheOneUI = false
+    private var didPrepareTrancheOneUI = false
+    private var didRequestSelectGroupPrompt = false
+    private var selectGroupPromptRequestedAt: Date?
+    private var didCompleteSelectGroupPrompt = false
     private var didStartF7Prompt = false
+    private var didRequestF7Prompt = false
+    private var f7PromptRequestedAt: Date?
+    private var f7CapabilityWaitStartedAt: Date?
     private var didConfirmF7Prompt = false
     private var didVerifyF7Folder = false
     private var didVerifyHomeVolumeSelection = false
@@ -218,7 +258,12 @@ private final class AppKitSmoke {
     private var didStartUtilityComparison = false
     private var didVerifyUtilityComparison = false
     private var didSubmitSearch = false
+    private var searchRequestedAt: Date?
     private var didStartUtilityAttributes = false
+    private var didRevealSearchResult = false
+    private var searchRevealRequestedAt: Date?
+    private var didRestoreSearchPane = false
+    private var searchRestoreRequestedAt: Date?
     private var didOpenQuickLook = false
     private var didCloseQuickLook = false
     private var utilityDialogScenarioStarted = false
@@ -246,6 +291,7 @@ private final class AppKitSmoke {
     private var didPreviewInspectorText = false
     private var didStartF5Copy = false
     private var didDismissOperationSummary = false
+    private var waitingForOperationSummaryDismissal = false
     private var copySettledAt: Date?
     private var didStartExternalFileCreation = false
     private var didCreateExternalFile = false
@@ -259,6 +305,9 @@ private final class AppKitSmoke {
     private var dismissedQueueSummaries = 0
     private var didVerifyQueuedCopies = false
     private var didVerifyExternalFSEvents = false
+    private var paneSourcesPhase = 0
+    private var didCompletePaneSourcesSmoke = false
+    private var paneSourcesPhaseStartedAt: Date?
     private var didCompleteSupersededFailureRegression = false
     private var didCreateCancelConflict = false
     private var didStartCancelConflict = false
@@ -276,14 +325,18 @@ private final class AppKitSmoke {
     private var utilityPromptAnswers: [String] = []
     private var cancelSummaryDismissedAt: Date?
 
-    init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL, targetPath: URL) {
+    init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL,
+         targetPath: URL, archiveURL: URL, remoteRoot: URL, remoteProfile: RemoteConnectionProfile) {
         self.application = application
         self.appDelegate = appDelegate
         self.leftPath = leftPath
         self.rightPath = rightPath
         self.targetPath = targetPath
-    }
+        self.archiveURL = archiveURL
+        self.remoteRoot = remoteRoot
+        self.remoteProfile = remoteProfile
 
+    }
     func start() {
         timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
@@ -360,8 +413,9 @@ private final class AppKitSmoke {
                 findView($0, identifier: "right-pane-table", as: CommanderTableView.self)?.numberOfRows
             } ?? -1
             let paneSnapshot = (mainWindow?.contentViewController as? CommanderWorkspaceViewController)?.splitController.splitViewItems.compactMap { $0.viewController as? PaneViewController } ?? []
-            let paneLocations = paneSnapshot.map { $0.navigation.location.path }
+            let paneLocations = paneSnapshot.map { $0.router.displayString(for: $0.navigation.location) }
             let paneTabs = paneSnapshot.map { "\($0.tabs.activeIndex)/\($0.tabs.navigations.count)" }
+            let paneSelections = paneSnapshot.map { $0.selectedEntries.map(\.name) }
             let collisionStatus = mainWindow?.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? "missing"
             let markerUnchanged = (try? Data(contentsOf: targetPath.appendingPathComponent("target-marker.txt"))) == Data("target fixture".utf8)
             if utilityDialogScenarioStarted {
@@ -369,7 +423,11 @@ private final class AppKitSmoke {
                 let duplicateRows = application.windows.first(where: { $0.title == "Duplicate Files" }).flatMap { $0.contentView }.flatMap { findView($0, identifier: "utility-duplicate-results-table", as: NSTableView.self)?.numberOfRows } ?? -1
                 fputs("UTILITY_SMOKE_STATE stage=\(utilityDialogScenarioStage) advances=\(utilityAdvanceCount) launched=\(utilityDialogActionLaunched) duplicateRows=\(duplicateRows) rowWait=\(String(describing: utilityLaunchWaitStartedAt)) prompts=\(utilityPromptAnswers) selected=\(leftPane?.selectedEntries.map(\.name) ?? []) left=\(utilityLeftDirectory?.path ?? "nil") right=\(utilityRightDirectory?.path ?? "nil") files=\(leftFixtureNames) part=\(utilityRightDirectory.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("utility-source.txt.001").path) } ?? false) checksum=\(utilityLeftDirectory.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("checksums.sha256").path) } ?? false) syncDone=\(utilitySyncExecuted)\n", stderr)
             }
-            let diagnostic = "Timed out in native smoke: f7Prompt=\(didStartF7Prompt), f7Confirmed=\(didConfirmF7Prompt), f7Folder=\(didVerifyF7Folder), newFolderExists=\(newFolderExists), selected=\(selectedNames), leftStatus=\(leftStatus), collisionPrepared=\(didPrepareCollision), collisionPrompt=\(didStartCollisionPrompt), collisionConfirmed=\(didConfirmCollisionPrompt), collisionStatus=\(collisionStatus), sentinelUnchanged=\(markerUnchanged), parentRequest=\(didRequestCollisionGoUp), collisionDone=\(didFinishCollisionCheck), homeDone=\(didVerifyHomeVolumeSelection), quickLookOpen=\(didOpenQuickLook), quickLookClosed=\(didCloseQuickLook), indexed=\(didCompleteIndexedSearch), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), paneLocations=\(paneLocations), paneTabs=\(paneTabs), leftRows=\(leftRows), rightRows=\(rightTableRows), sheet=\(attachedSheetTitle)"
+            let searchWindow = application.windows.first(where: { $0.title == "Search" })
+            let searchRows = searchWindow?.contentView.flatMap { findView($0, identifier: "search-results-table", as: NSTableView.self)?.numberOfRows } ?? -1
+            let searchStatus = searchWindow?.contentView.flatMap { findView($0, identifier: "search-status-label", as: NSTextField.self)?.stringValue } ?? "missing"
+            fputs("SEARCH_STATE submitted=\(didSubmitSearch) revealed=\(didRevealSearchResult) restored=\(didRestoreSearchPane) openedBatch=\(didOpenBatchRename) openedInspector=\(didOpenInspector) visible=\(searchWindow?.isVisible ?? false) rows=\(searchRows) status=\(searchStatus) selections=\(paneSelections) locations=\(paneLocations)\n", stderr)
+            let diagnostic = "Timed out in native smoke: tranchePrepared=\(didPrepareTrancheOneUI), groupRequested=\(didRequestSelectGroupPrompt), groupDone=\(didCompleteSelectGroupPrompt), trancheDone=\(didCheckTrancheOneUI), searchSubmitted=\(didSubmitSearch), searchReveal=\(didRevealSearchResult), searchRestore=\(didRestoreSearchPane), paneSelections=\(paneSelections), f7Prompt=\(didStartF7Prompt), f7Confirmed=\(didConfirmF7Prompt), f7Folder=\(didVerifyF7Folder), newFolderExists=\(newFolderExists), selected=\(selectedNames), leftStatus=\(leftStatus), collisionPrepared=\(didPrepareCollision), collisionPrompt=\(didStartCollisionPrompt), collisionConfirmed=\(didConfirmCollisionPrompt), collisionStatus=\(collisionStatus), sentinelUnchanged=\(markerUnchanged), parentRequest=\(didRequestCollisionGoUp), collisionDone=\(didFinishCollisionCheck), homeDone=\(didVerifyHomeVolumeSelection), quickLookOpen=\(didOpenQuickLook), quickLookClosed=\(didCloseQuickLook), indexed=\(didCompleteIndexedSearch), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), paneLocations=\(paneLocations), paneTabs=\(paneTabs), leftRows=\(leftRows), rightRows=\(rightTableRows), sheet=\(attachedSheetTitle)"
             fail(diagnostic, timer: timer)
             return
         }
@@ -381,6 +439,17 @@ private final class AppKitSmoke {
         guard panes.count == 2, let content = window.contentView else { return }
         guard let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
               let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else { return }
+        if didRevealSearchResult && !didRestoreSearchPane {
+            let revealFolder = targetPath.appendingPathComponent("upload-source", isDirectory: true)
+                .appendingPathComponent("search-nested", isDirectory: true)
+            guard let currentURL = panes[1].navigation.location.localStandardizedURL,
+                  currentURL.path == revealFolder.standardizedFileURL.path,
+                  panes[1].selectedEntries.contains(where: { $0.name == "reveal-marker.txt" }) else { return }
+            panes[1].goToLocation(.local(targetPath))
+            didRestoreSearchPane = true
+            searchRestoreRequestedAt = Date()
+            return
+        }
         if !didCheckUtilityMenuItems {
             guard leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
             guard verifyUtilityMenusAndCopyNames(leftPane: panes[0], table: leftTable) else {
@@ -412,6 +481,10 @@ private final class AppKitSmoke {
             return
         }
         guard didCompleteSupersededFailureRegression else { return }
+        if !didCompletePaneSourcesSmoke {
+            advancePaneSourcesSmoke(window: window, panes: panes, leftTable: leftTable, rightTable: rightTable, timer: timer)
+            return
+        }
         if didVerifyQueuedCopies {
             advanceConflictCancellation(window: window, leftPane: panes[0], rightPane: panes[1], rightTable: rightTable, timer: timer)
             return
@@ -420,6 +493,7 @@ private final class AppKitSmoke {
         if !didStartF5Copy {
         if !didSwitchPane {
             if !didCheckTrancheOneUI {
+            if !didPrepareTrancheOneUI {
                 guard leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
                 let initialPaneWidths = panes.map { $0.view.frame.width }
                 guard initialPaneWidths.count == 2, abs(initialPaneWidths[0] - initialPaneWidths[1]) < 1 else {
@@ -455,53 +529,91 @@ private final class AppKitSmoke {
                     fail("Insert did not toggle the current mark off and advance to the next row.", timer: timer)
                     return
                 }
+                didPrepareTrancheOneUI = true
+            }
+            if !didRequestSelectGroupPrompt {
+                if window.attachedSheet != nil {
+                    _ = acknowledgeOperationSummary(in: window)
+                    return
+                }
                 guard let selectGroup = findMenuItem(title: "Select Group…", in: application.mainMenu),
                       let action = selectGroup.action,
-                      application.sendAction(action, to: selectGroup.target, from: selectGroup),
-                      let sheet = window.attachedSheet,
-                      containsLabel("Select Group", in: sheet.contentView),
-                      let sheetContent = sheet.contentView,
-                      let patternField = findEditableTextField(sheetContent),
-                      let continueButton = findButton(sheetContent, title: "Continue") else {
-                    fail("Select Group did not open its wildcard prompt.", timer: timer)
+                      application.sendAction(action, to: selectGroup.target, from: selectGroup) else { return }
+                didRequestSelectGroupPrompt = true
+                selectGroupPromptRequestedAt = Date()
+                return
+            }
+            if !didCompleteSelectGroupPrompt {
+                guard let sheet = window.attachedSheet,
+                      containsLabel("Select Group", in: sheet.contentView) else {
+                    if let selectGroupPromptRequestedAt, Date().timeIntervalSince(selectGroupPromptRequestedAt) > 5 {
+                        fail("Select Group prompt missing; location=\(panes[0].router.displayString(for: panes[0].navigation.location)), rows=\(leftTable.numberOfRows), status=\(findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing").", timer: timer)
+                    }
                     return
                 }
+                guard let sheetContent = sheet.contentView,
+                      let patternField = findEditableTextField(sheetContent),
+                      let continueButton = findButton(sheetContent, title: "Continue") else { return }
                 patternField.stringValue = "*.txt;*.md"
                 continueButton.performClick(nil)
-                guard panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"] else {
-                    fail("Wildcard Select Group did not select all matching fixtures.", timer: timer)
-                    return
-                }
-                let missingExactNames = panes[0].selectEntries(named: ["left-marker.txt", "NOTES.md", "missing.txt"])
-                guard missingExactNames == ["NOTES.md", "missing.txt"],
-                      panes[0].selectedEntries.map(\.name) == ["left-marker.txt"] else {
-                    fail("Exact-name selection did not return missing names or preserve case sensitivity.", timer: timer)
-                    return
-                }
-                let missingExtendedNames = panes[0].selectEntries(named: ["notes.md", "absent.txt"], extendSelection: true)
-                guard missingExtendedNames == ["absent.txt"],
-                      panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"],
-                      findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.contains("in 2 / 2 files") == true else {
-                    fail("Extended exact-name selection did not add the visible match or update status.", timer: timer)
-                    return
-                }
-                guard let swap = findMenuItem(title: "Swap Panes", in: application.mainMenu), let action = swap.action else { return }
-                _ = application.sendAction(action, to: swap.target, from: swap)
-                guard panes[0].navigation.location.standardizedFileURL == rightPath.standardizedFileURL,
-                      panes[1].navigation.location.standardizedFileURL == leftPath.standardizedFileURL else {
-                    fail("Swap Panes did not exchange the pane locations.", timer: timer)
-                    return
-                }
-                _ = application.sendAction(action, to: swap.target, from: swap)
-                window.makeFirstResponder(leftTable)
-                didCheckTrancheOneUI = true
+                didCompleteSelectGroupPrompt = true
+                return
             }
+            guard window.attachedSheet == nil,
+                  panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"] else { return }
+            let missingExactNames = panes[0].selectEntries(named: ["left-marker.txt", "NOTES.md", "missing.txt"])
+            guard missingExactNames == ["NOTES.md", "missing.txt"],
+                  panes[0].selectedEntries.map(\.name) == ["left-marker.txt"] else {
+                fail("Exact-name selection did not return missing names or preserve case sensitivity.", timer: timer)
+                return
+            }
+            let missingExtendedNames = panes[0].selectEntries(named: ["notes.md", "absent.txt"], extendSelection: true)
+            guard missingExtendedNames == ["absent.txt"],
+                  panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"],
+                  findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.contains("in 2 / 2 files") == true else {
+                fail("Extended exact-name selection did not add the visible match or update status.", timer: timer)
+                return
+            }
+            guard let swap = findMenuItem(title: "Swap Panes", in: application.mainMenu), let action = swap.action else { return }
+            _ = application.sendAction(action, to: swap.target, from: swap)
+            guard panes[0].navigation.location.localStandardizedURL == rightPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == leftPath.standardizedFileURL else {
+                fail("Swap Panes did not exchange the pane locations.", timer: timer)
+                return
+            }
+            _ = application.sendAction(action, to: swap.target, from: swap)
+            panes[0].onActivate?()
+            window.makeFirstResponder(leftTable)
+            didCheckTrancheOneUI = true
+        }
             if !didVerifyF7Folder {
                 if !didStartF7Prompt {
-                    guard let button = findView(content, identifier: "commander-f7-button", as: NSButton.self) else { return }
-                    button.performClick(nil)
+                    if window.attachedSheet != nil {
+                        _ = acknowledgeOperationSummary(in: window)
+                        return
+                    }
+                    if !panes[0].currentCapabilities.contains(.create) {
+                        if f7CapabilityWaitStartedAt == nil { f7CapabilityWaitStartedAt = Date() }
+                        if let f7CapabilityWaitStartedAt, Date().timeIntervalSince(f7CapabilityWaitStartedAt) > 5 {
+                            fail("Local pane did not regain create capability; location=\(panes[0].router.displayString(for: panes[0].navigation.location)), capabilities=\(panes[0].currentCapabilities.rawValue).", timer: timer)
+                        }
+                        return
+                    }
+                    f7CapabilityWaitStartedAt = nil
+                    if !didRequestF7Prompt {
+                        guard let button = findView(content, identifier: "commander-f7-button", as: NSButton.self),
+                              let action = button.action,
+                              application.sendAction(action, to: button.target, from: button) else {
+                            fail("The F7 function-bar action was not delivered.", timer: timer)
+                            return
+                        }
+                        didRequestF7Prompt = true
+                        f7PromptRequestedAt = Date()
+                    }
                     guard let sheet = window.attachedSheet, containsLabel("New Folder", in: sheet.contentView) else {
-                        fail("The F7 button did not open the New Folder prompt sheet.", timer: timer)
+                        if let f7PromptRequestedAt, Date().timeIntervalSince(f7PromptRequestedAt) > 5 {
+                            fail("F7 prompt missing; location=\(panes[0].router.displayString(for: panes[0].navigation.location)), capabilities=\(panes[0].currentCapabilities.rawValue), buttonEnabled=\(findView(content, identifier: "commander-f7-button", as: NSButton.self)?.isEnabled ?? false), status=\(findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing").", timer: timer)
+                        }
                         return
                     }
                     didStartF7Prompt = true
@@ -548,15 +660,15 @@ private final class AppKitSmoke {
                     return
                 }
                 if didRequestCollisionGoUp {
-                    if panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL {
+                    if panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL {
                         didFinishCollisionCheck = true
                     } else if let startedAt = collisionGoUpStartedAt, Date().timeIntervalSince(startedAt) > 2 {
                         let status = findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing"
-                        fail("Parent Return did not commit: location=\(panes[0].navigation.location.path), status=\(status)", timer: timer)
+                        fail("Parent Return did not commit: location=\(panes[0].router.displayString(for: panes[0].navigation.location)), status=\(status)", timer: timer)
                     }
                     return
                 }
-                if panes[0].navigation.location.standardizedFileURL == createdFolder.standardizedFileURL {
+                if panes[0].navigation.location.localStandardizedURL == createdFolder.standardizedFileURL {
                     if !didStartCollisionPrompt {
                         leftTable.keyDown(with: shiftF4Event(for: window))
                         guard let sheet = window.attachedSheet, containsLabel("New Text File", in: sheet.contentView) else {
@@ -602,7 +714,10 @@ private final class AppKitSmoke {
             if !didVerifyHomeVolumeSelection {
                 guard let volumeMenu = findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self) else { return }
                 if !didStartHomeSelection {
-                    guard volumeMenu.menu?.items.contains(where: { $0.title == "Home" && $0.representedObject as? String == NSHomeDirectory() }) == true else {
+                    guard volumeMenu.menu?.items.contains(where: { item in
+                        guard item.title == "Home", let location = item.representedObject as? PaneLocation else { return false }
+                        return location.localStandardizedURL == URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).standardizedFileURL
+                    }) == true else {
                         fail("The volume popup did not offer Home.", timer: timer)
                         return
                     }
@@ -617,7 +732,7 @@ private final class AppKitSmoke {
                 }
                 let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).standardizedFileURL
                 if !didObserveHomeSelection {
-                    guard panes[0].navigation.location.standardizedFileURL == home else { return }
+                    guard panes[0].navigation.location.localStandardizedURL == home else { return }
                     didObserveHomeSelection = true
                     return
                 }
@@ -630,7 +745,7 @@ private final class AppKitSmoke {
                     didRequestHomeRestore = true
                     return
                 }
-                guard panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL else { return }
+                guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL else { return }
                 didVerifyHomeVolumeSelection = true
             }
             window.makeFirstResponder(leftTable)
@@ -677,9 +792,9 @@ private final class AppKitSmoke {
         }
 
         guard didSubmitPath,
-              panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL else { return }
-        if !didCreatePaneTab && panes[1].navigation.location.standardizedFileURL != targetPath.standardizedFileURL { return }
-        guard panes[0].navigation.location.standardizedFileURL == leftPath.standardizedFileURL else {
+              panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL else { return }
+        if !didCreatePaneTab && panes[1].navigation.location.localStandardizedURL != targetPath.standardizedFileURL { return }
+        guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL else {
             fail("Navigating a right-pane tab changed the left pane location.", timer: timer)
             return
         }
@@ -691,7 +806,7 @@ private final class AppKitSmoke {
                 return
             }
             guard panes[1].tabs.navigations.count == 2, panes[1].tabs.activeIndex == 1,
-                  panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL else {
+                  panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL else {
                 fail("New Tab did not create an independent right-pane location.", timer: timer)
                 return
             }
@@ -703,7 +818,7 @@ private final class AppKitSmoke {
             activeTab.performClick(nil)
             guard activeTab.state == .on,
                   panes[1].tabs.activeIndex == 1,
-                  panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL else {
+                  panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL else {
                 fail("Clicking the active tab deselected its visual state or changed the model.", timer: timer)
                 return
             }
@@ -723,7 +838,7 @@ private final class AppKitSmoke {
             return
         }
         if !didReturnToOriginalTab {
-            guard panes[1].navigation.location.standardizedFileURL == rightPath.standardizedFileURL else { return }
+            guard panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
             guard let tab = findView(content, identifier: "pane-right-tab-0", as: NSButton.self) else { return }
             tab.performClick(nil)
             didReturnToOriginalTab = true
@@ -731,7 +846,7 @@ private final class AppKitSmoke {
         }
         if !didVerifyOriginalBack {
             guard panes[1].tabs.activeIndex == 0,
-                  panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   let item = findMenuItem(title: "Back", in: application.mainMenu),
                   let action = item.action,
                   application.sendAction(action, to: item.target, from: item) else { return }
@@ -739,7 +854,7 @@ private final class AppKitSmoke {
             return
         }
         if !didVerifyOriginalForward {
-            guard panes[1].navigation.location.standardizedFileURL == rightPath.standardizedFileURL,
+            guard panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL,
                   let item = findMenuItem(title: "Forward", in: application.mainMenu),
                   let action = item.action,
                   application.sendAction(action, to: item.target, from: item) else { return }
@@ -747,7 +862,7 @@ private final class AppKitSmoke {
             return
         }
         if !didClosePaneTab {
-            guard panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
+            guard panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   let tab = findView(content, identifier: "pane-right-tab-1", as: NSButton.self) else { return }
             tab.performClick(nil)
             guard panes[1].tabs.activeIndex == 1,
@@ -761,8 +876,8 @@ private final class AppKitSmoke {
             return
         }
         guard panes[1].tabs.navigations.count == 1, panes[1].tabs.activeIndex == 0,
-              panes[1].navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
-              leftTable.numberOfRows == 5, rightTable.numberOfRows == 2 else { return }
+              panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+              leftTable.numberOfRows == 5, rightTable.numberOfRows == 7 else { return }
         if !didCloseQuickLook {
             window.makeFirstResponder(rightTable)
             guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
@@ -832,6 +947,11 @@ private final class AppKitSmoke {
                 fail("The Cmd-F search menu command was not installed.", timer: timer)
                 return
             }
+            panes[1].onActivate?()
+            window.makeFirstResponder(rightTable)
+            guard rowIndex(named: "upload-source", in: rightTable) != nil else { return }
+            _ = panes[1].selectEntries(named: ["upload-source"])
+            guard panes[1].selectedEntries.contains(where: { $0.name == "upload-source" }) else { return }
             guard findItem.keyEquivalent == "f", findItem.keyEquivalentModifierMask.contains(.command),
                   let action = findItem.action,
                   application.sendAction(action, to: findItem.target, from: findItem) else {
@@ -840,24 +960,72 @@ private final class AppKitSmoke {
             }
             didOpenSearch = true
         }
+        if didRevealSearchResult && !didRestoreSearchPane {
+            let revealFolder = targetPath.appendingPathComponent("upload-source", isDirectory: true)
+                .appendingPathComponent("search-nested", isDirectory: true)
+            guard panes[1].navigation.location.localStandardizedURL == revealFolder.standardizedFileURL,
+                  panes[1].selectedEntries.contains(where: { $0.name == "reveal-marker.txt" }) else {
+                if let searchRevealRequestedAt, Date().timeIntervalSince(searchRevealRequestedAt) > 5 {
+                    fail("Search result was not selected in the active pane; location=\(panes[1].router.displayString(for: panes[1].navigation.location)), selected=\(panes[1].selectedEntries.map(\.name)).", timer: timer)
+                }
+                return
+            }
+            panes[1].goToLocation(.local(targetPath))
+            didRestoreSearchPane = true
+            searchRestoreRequestedAt = Date()
+            return
+        }
         if !didOpenInspector {
         if !didOpenBatchRename {
-            guard let searchWindow = application.windows.first(where: { $0.title == "Search" && $0.isVisible }),
-                  let searchContent = searchWindow.contentView,
-                  let queryField = findView(searchContent, identifier: "search-query-field", as: NSSearchField.self),
-                  let resultsTable = findView(searchContent, identifier: "search-results-table", as: NSTableView.self) else { return }
-            if !didSubmitSearch {
-                searchWindow.makeFirstResponder(queryField)
-                queryField.stringValue = "target-marker"
-                guard let action = queryField.action,
-                      application.sendAction(action, to: queryField.target, from: queryField) else {
-                    fail("The native search query action was not delivered.", timer: timer)
+            if !didRevealSearchResult {
+                guard let searchWindow = application.windows.first(where: { $0.title == "Search" && $0.isVisible }),
+                      let searchContent = searchWindow.contentView,
+                      let queryField = findView(searchContent, identifier: "search-query-field", as: NSSearchField.self),
+                      let rootChoice = findView(searchContent, identifier: "search-root-choice", as: NSPopUpButton.self),
+                      let resultsTable = findView(searchContent, identifier: "search-results-table", as: NSTableView.self),
+                      let goToFile = findView(searchContent, identifier: "search-go-to-file", as: NSButton.self) else { return }
+                if !didSubmitSearch {
+                    guard rootChoice.item(at: 1)?.isEnabled == true else {
+                        fail("Find Files did not receive the selected directory root.", timer: timer)
+                        return
+                    }
+                    rootChoice.selectItem(at: 1)
+                    searchWindow.makeFirstResponder(queryField)
+                    queryField.stringValue = "*marker*"
+                    guard let action = queryField.action,
+                          application.sendAction(action, to: queryField.target, from: queryField) else {
+                        fail("The native search query action was not delivered.", timer: timer)
+                        return
+                    }
+                    didSubmitSearch = true
+                    searchRequestedAt = Date()
+                }
+                guard didSubmitSearch else { return }
+                if resultsTable.numberOfRows != 1 {
+                    if let searchRequestedAt, Date().timeIntervalSince(searchRequestedAt) > 5 {
+                        let searchStatus = findView(searchContent, identifier: "search-status-label", as: NSTextField.self)?.stringValue ?? "missing"
+                        fail("Selected-root search result count=\(resultsTable.numberOfRows), rootChoice=\(rootChoice.indexOfSelectedItem), enabled=\(rootChoice.item(at: 1)?.isEnabled ?? false), selected=\(panes[1].selectedEntries.map(\.name)), status=\(searchStatus).", timer: timer)
+                    }
                     return
                 }
-                didSubmitSearch = true
+                resultsTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                goToFile.performClick(nil)
+                searchRevealRequestedAt = Date()
+                didRevealSearchResult = true
+                return
             }
-            guard didSubmitSearch, resultsTable.numberOfRows == 1 else { return }
-            searchWindow.close()
+
+            guard panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  rowIndex(named: "target-marker.txt", in: rightTable) != nil else {
+                if let searchRestoreRequestedAt, Date().timeIntervalSince(searchRestoreRequestedAt) > 5 {
+                    let rightStatus = findView(window.contentView!, identifier: "pane-right-status", as: NSTextField.self)?.stringValue ?? "missing"
+                    fail("Search restore failed; location=\(panes[1].router.displayString(for: panes[1].navigation.location)), status=\(rightStatus).", timer: timer)
+                }
+                return
+            }
+            _ = panes[1].selectEntries(named: ["target-marker.txt"])
+            window.makeFirstResponder(rightTable)
+            application.windows.first(where: { $0.title == "Search" })?.close()
             guard let batchItem = findMenuItem(title: "Batch Rename…", in: application.mainMenu),
                   batchItem.keyEquivalent == "m",
                   batchItem.keyEquivalentModifierMask.contains([.command, .shift]),
@@ -900,14 +1068,16 @@ private final class AppKitSmoke {
               applyButton.isEnabled,
               FileManager.default.fileExists(atPath: targetPath.appendingPathComponent("target-marker.txt").path) else { return }
             batchWindow.close()
+            panes[1].onActivate?()
+            panes[1].sort = .nameAscending
             window.makeFirstResponder(rightTable)
             guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
             rightTable.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
             rightTable.keyDown(with: f3Event(for: window))
             didOpenInspector = true
         }
-            guard let inspectorWindow = application.windows.first(where: { $0.title.hasPrefix("File Inspector") && $0.isVisible }),
-                  let inspectorContent = inspectorWindow.contentView,
+            guard let inspectorWindow = application.windows.first(where: { $0.title.hasPrefix("File Inspector") && $0.isVisible }) else { return }
+            guard let inspectorContent = inspectorWindow.contentView,
                   let textView = findView(inspectorContent, identifier: "inspector-text-view", as: NSTextView.self),
                   let digestStatus = findView(inspectorContent, identifier: "inspector-digest-result", as: NSTextField.self),
                   let computeButton = findView(inspectorContent, identifier: "inspector-compute-hash", as: NSButton.self),
@@ -1084,6 +1254,251 @@ private final class AppKitSmoke {
         }
         return
     }
+
+    private func advancePaneSourcesSmoke(window: NSWindow, panes: [PaneViewController], leftTable: CommanderTableView,
+                                         rightTable: CommanderTableView, timer: Timer) {
+        if let started = paneSourcesPhaseStartedAt, Date().timeIntervalSince(started) > 40 {
+            let remoteNames = (try? FileManager.default.contentsOfDirectory(atPath: remoteRoot.path)) ?? []
+            let remoteStatus = window.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? "missing"
+            let remoteLocation = panes[0].router.displayString(for: panes[0].navigation.location)
+            let visibleNames = (0..<leftTable.numberOfRows).compactMap { row in
+                (leftTable.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue
+            }
+            let sheetTitle = window.attachedSheet?.title ?? "none"
+            fail("Typed pane/archive/remote smoke timed out in phase \(paneSourcesPhase); remoteNames=\(remoteNames), remoteLocation=\(remoteLocation), selected=\(panes[0].selectedEntries.map(\.name)), status=\(remoteStatus), leftRows=\(leftTable.numberOfRows), visibleNames=\(visibleNames), sheet=\(sheetTitle).", timer: timer)
+            return
+        }
+        func advance(_ phase: Int) {
+            paneSourcesPhase = phase
+            paneSourcesPhaseStartedAt = Date()
+        }
+        switch paneSourcesPhase {
+        case 0:
+            panes[0].createTab()
+            panes[0].goToLocation(.local(targetPath))
+            panes[1].createTab()
+            panes[1].goToLocation(.local(smokeOutput))
+            advance(1)
+        case 1:
+            guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL,
+                  let row = rowIndex(named: archiveURL.lastPathComponent, in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(2)
+        case 2:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
+                  let row = rowIndex(named: "archive-source", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(3)
+        case 3:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner == "archive-source",
+                  let row = rowIndex(named: "archive-payload.txt", in: leftTable) else { return }
+            panes[0].onActivate?()
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: f5Event(for: window))
+            advance(4)
+        case 4:
+            let extracted = smokeOutput.appendingPathComponent("archive-source/archive-payload.txt")
+            guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8) else { return }
+            guard acknowledgeOperationSummary(in: window) else { return }
+            guard let parent = rowIndex(named: "..", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: parent), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(5)
+        case 5:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
+                  let parent = rowIndex(named: "..", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: parent), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(6)
+        case 6:
+            guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  let row = rowIndex(named: "upload-source", in: leftTable) else { return }
+            panes[0].onActivate?()
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: optionF5Event(for: window))
+            advance(7)
+        case 7:
+            guard let sheet = window.attachedSheet, containsLabel("Pack Selection", in: sheet.contentView),
+                  let content = sheet.contentView,
+                  let name = findView(content, identifier: "pack-archive-name", as: NSTextField.self),
+                  let compression = findView(content, identifier: "pack-compression", as: NSPopUpButton.self),
+                  let pack = findButton(content, title: "Pack") else { return }
+            name.stringValue = "smoke-packed"
+            compression.selectItem(at: 0)
+            pack.performClick(nil)
+            advance(8)
+        case 8:
+            let packed = smokeOutput.appendingPathComponent("smoke-packed.zip")
+            guard FileManager.default.fileExists(atPath: packed.path), isValidZip(packed) else { return }
+            guard acknowledgeOperationSummary(in: window) else { return }
+            panes[0].goToLocation(.local(unpackTarget))
+            panes[1].goToLocation(.local(smokeOutput))
+            advance(9)
+        case 9:
+            guard panes[0].navigation.location.localStandardizedURL == unpackTarget.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL,
+                  let row = rowIndex(named: "smoke-packed.zip", in: rightTable) else { return }
+            panes[1].onActivate?()
+            rightTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            rightTable.keyDown(with: optionF9Event(for: window))
+            advance(10)
+        case 10:
+            let unpacked = unpackTarget.appendingPathComponent("upload-source/remote-upload.txt")
+            guard (try? Data(contentsOf: unpacked)) == Data("byte-identical remote transfer".utf8) else { return }
+            guard acknowledgeOperationSummary(in: window) else { return }
+            panes[1].goToLocation(.archive(archiveURL: archiveURL, innerPath: ""))
+            panes[0].goToLocation(.local(targetPath))
+            advance(11)
+        case 11:
+            guard case .archive(let url, let inner) = panes[1].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
+                  let row = rowIndex(named: "target-marker.txt", in: leftTable) else { return }
+            panes[0].onActivate?()
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: f5Event(for: window))
+            advance(12)
+        case 12:
+            guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
+                  containsLabel("Unsupported operation", in: sheetContent),
+                  containsLabel("Copying into an archive is unsupported", in: sheetContent),
+                  let ok = findButton(sheetContent, title: "OK") else { return }
+            ok.performClick(nil)
+            panes[1].goToLocation(.local(smokeOutput))
+            advance(13)
+        case 13:
+            guard panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL,
+                  let item = findMenuItem(title: "Connect to Remote…", in: application.mainMenu),
+                  let action = item.action else { return }
+            panes[0].onActivate?()
+            _ = application.sendAction(action, to: item.target, from: item)
+            advance(14)
+        case 14:
+            guard let connection = application.windows.first(where: { $0.title == "Connect to Remote Server" && $0.isVisible }),
+                  let content = connection.contentView,
+                  let protocolPicker = findView(content, identifier: "remote-protocol-picker", as: NSPopUpButton.self),
+                  let host = findView(content, identifier: "remote-host", as: NSTextField.self),
+                  let username = findView(content, identifier: "remote-username", as: NSTextField.self),
+                  let connect = findView(content, identifier: "remote-connect", as: NSButton.self),
+                  let validation = findView(content, identifier: "remote-validation", as: NSTextField.self) else { return }
+            protocolPicker.selectItem(at: 0)
+            if let action = protocolPicker.action { _ = application.sendAction(action, to: protocolPicker.target, from: protocolPicker) }
+            host.stringValue = ""
+            username.stringValue = ""
+            connect.performClick(nil)
+            guard validation.stringValue.contains("valid port") else { return }
+            guard let profilePicker = findView(content, identifier: "remote-profile-picker", as: NSPopUpButton.self) else { return }
+            profilePicker.selectItem(at: 1)
+            if let action = profilePicker.action { _ = application.sendAction(action, to: profilePicker.target, from: profilePicker) }
+            advance(15)
+        case 15:
+            guard let connection = application.windows.first(where: { $0.title == "Connect to Remote Server" && $0.isVisible }),
+                  let connect = findView(connection.contentView!, identifier: "remote-connect", as: NSButton.self) else { return }
+            connect.performClick(nil)
+            advance(16)
+        case 16:
+            guard case .remote(let profileID, _) = panes[0].navigation.location,
+                  profileID == remoteProfile.id else { return }
+
+            panes[0].onActivate?()
+            panes[1].goToLocation(.local(uploadSource))
+            advance(17)
+        case 17:
+            guard panes[1].navigation.location.localStandardizedURL == uploadSource.standardizedFileURL,
+                  let row = rowIndex(named: "remote-upload.txt", in: rightTable) else { return }
+            panes[1].onActivate?()
+            rightTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            rightTable.keyDown(with: f5Event(for: window))
+            advance(18)
+        case 18:
+            let uploaded = remoteRoot.appendingPathComponent("remote-upload.txt")
+            guard (try? Data(contentsOf: uploaded)) == Data("byte-identical remote transfer".utf8) else { return }
+            guard acknowledgeOperationSummary(in: window) else { return }
+            panes[1].goToLocation(.local(downloadTarget))
+            advance(19)
+        case 19:
+            guard panes[1].navigation.location.localStandardizedURL == downloadTarget.standardizedFileURL,
+                  let row = rowIndex(named: "remote-upload.txt", in: leftTable) else { return }
+            panes[0].onActivate?()
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: f5Event(for: window))
+            advance(20)
+        case 20:
+            let downloaded = downloadTarget.appendingPathComponent("remote-upload.txt")
+            guard (try? Data(contentsOf: downloaded)) == Data("byte-identical remote transfer".utf8) else { return }
+            guard acknowledgeOperationSummary(in: window) else { return }
+            leftTable.keyDown(with: f7Event(for: window))
+            advance(21)
+        case 21:
+            guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
+                  containsLabel("New Folder", in: sheetContent),
+                  let field = findEditableTextField(sheetContent),
+                  let create = findButton(sheetContent, title: "Continue") else { return }
+            field.stringValue = "smoke-remote-folder"
+            create.performClick(nil)
+            advance(22)
+        case 22:
+            let folder = remoteRoot.appendingPathComponent("smoke-remote-folder", isDirectory: true)
+            guard FileManager.default.fileExists(atPath: folder.path) else { return }
+            guard acknowledgeOperationSummary(in: window) else { return }
+            guard let row = rowIndex(named: "remote-upload.txt", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: f2Event(for: window))
+            advance(23)
+        case 23:
+            guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
+                  containsLabel("Rename Item", in: sheetContent),
+                  let field = findEditableTextField(sheetContent),
+                  let rename = findButton(sheetContent, title: "Continue") else { return }
+            field.stringValue = "remote-renamed.txt"
+            rename.performClick(nil)
+            advance(24)
+        case 24:
+            guard FileManager.default.fileExists(atPath: remoteRoot.appendingPathComponent("remote-renamed.txt").path) else { return }
+            if window.attachedSheet != nil {
+                _ = acknowledgeOperationSummary(in: window)
+                return
+            }
+            guard let row = rowIndex(named: "remote-renamed.txt", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: f8Event(for: window))
+            advance(25)
+        case 25:
+            guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
+                  let delete = findButton(sheetContent, title: "Delete") else { return }
+            delete.performClick(nil)
+            advance(26)
+        case 26:
+            guard !FileManager.default.fileExists(atPath: remoteRoot.appendingPathComponent("remote-renamed.txt").path) else { return }
+            if window.attachedSheet != nil {
+                _ = acknowledgeOperationSummary(in: window)
+                return
+            }
+            guard let disconnect = findMenuItem(title: "Disconnect Remote", in: application.mainMenu),
+                  let action = disconnect.action else { return }
+            panes[0].onActivate?()
+            _ = application.sendAction(action, to: disconnect.target, from: disconnect)
+            advance(27)
+        case 27:
+            let status = window.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? ""
+            guard status.localizedCaseInsensitiveContains("disconnected") else { return }
+            panes[0].closeTab()
+            panes[1].closeTab()
+            advance(28)
+        case 28:
+            guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
+            didCompletePaneSourcesSmoke = true
+            print("SMOKE_PANE_SOURCES_PASS")
+        default: break
+        }
+    }
+
     private func advanceConflictCancellation(window: NSWindow, leftPane: PaneViewController, rightPane: PaneViewController, rightTable: CommanderTableView, timer: Timer) {
         let cancelSource = targetPath.appendingPathComponent("cancel-conflict.txt")
         let cancelDestination = leftPath.appendingPathComponent("cancel-conflict.txt")
@@ -1103,7 +1518,7 @@ private final class AppKitSmoke {
                 let startedAt = cancelConflictCreatedAt ?? Date()
                 cancelConflictCreatedAt = startedAt
                 if Date().timeIntervalSince(startedAt) > 8 {
-                    fail("Cancel Active fixture never appeared in the right table (rows=\(rightTable.numberOfRows), rightLocation=\(rightPane.navigation.location.path), exists=\(FileManager.default.fileExists(atPath: cancelSource.path))).", timer: timer)
+                    fail("Cancel Active fixture never appeared in the right table (rows=\(rightTable.numberOfRows), rightLocation=\(rightPane.router.displayString(for: rightPane.navigation.location)), exists=\(FileManager.default.fileExists(atPath: cancelSource.path))).", timer: timer)
                 }
                 return
             }
@@ -1161,7 +1576,11 @@ private final class AppKitSmoke {
         let terminationSource = targetPath.appendingPathComponent("termination-conflict.txt")
         guard let cancelSummaryDismissedAt,
               Date().timeIntervalSince(cancelSummaryDismissedAt) >= 1 else { return }
-        let terminationDestination = leftPane.navigation.location.appendingPathComponent("termination-conflict.txt")
+        guard let localLeft = leftPane.navigation.location.localStandardizedURL else {
+            fail("Expected the smoke pane to hold a local location.", timer: timer)
+            return
+        }
+        let terminationDestination = localLeft.appendingPathComponent("termination-conflict.txt")
         if !didCreateTerminationConflict {
             guard window.attachedSheet == nil else { return }
             do {
@@ -1179,10 +1598,10 @@ private final class AppKitSmoke {
             rightPane.onActivate?()
             window.makeFirstResponder(rightTable)
             rightTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            let selectedSources = rightPane.selectedEntries.map { $0.url.standardizedFileURL }
-            guard rightPane.navigation.location.standardizedFileURL == targetPath.standardizedFileURL,
+            let selectedSources = rightPane.localURLs(for: rightPane.selectedEntries).map(\.standardizedFileURL)
+            guard rightPane.navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   selectedSources == [terminationSource.standardizedFileURL] else {
-                fail("Termination conflict source selection or destination pane was not deterministic: location=\(rightPane.navigation.location.path), selected=\(selectedSources.map(\.path)).", timer: timer)
+                fail("Termination conflict source selection or destination pane was not deterministic: location=\(rightPane.router.displayString(for: rightPane.navigation.location)), selected=\(selectedSources.map(\.path)).", timer: timer)
                 return
             }
             rightTable.keyDown(with: f5Event(for: window))
@@ -1263,14 +1682,16 @@ private final class AppKitSmoke {
     }
     private func startSupersededFailureRegression() {
         let listing = SupersededFailureListing()
+        let remote = RemotePaneLocationProvider(profiles: []) { _ in SmokeRemoteFileSystem() }
+        let router = PaneLocationRouter(local: LocalPaneLocationProvider(listing: listing), remote: remote)
         let pane = PaneViewController(
             paneID: "superseded-regression",
-            tabPaths: ["/tmp"],
+            tabLocations: [.local(URL(fileURLWithPath: "/tmp", isDirectory: true))],
             activeTabIndex: 0,
             sort: .nameAscending,
             showHidden: false,
             recents: [],
-            listing: listing
+            router: router
         )
         let paneView = pane.view
         guard let timer else { return }
@@ -1298,14 +1719,14 @@ private final class AppKitSmoke {
                 try? await Task.sleep(nanoseconds: 10_000_000)
             }
             guard status.stringValue.contains("in 0 / 2 files"),
-                  pane.navigation.location.path == "/tmp/new" else {
+                  pane.navigation.location.localStandardizedURL?.path == "/tmp/new" else {
                 fail("The newer directory listing did not commit before the stale failure was released.", timer: timer)
                 return
             }
             await listing.failStaleRequest()
             try? await Task.sleep(nanoseconds: 100_000_000)
             guard !status.stringValue.contains("STALE_SUPERSEDED_FAILURE"),
-                  pane.navigation.location.path == "/tmp/new" else {
+                  pane.navigation.location.localStandardizedURL?.path == "/tmp/new" else {
                 fail("A cancelled stale listing error overwrote the current pane state.", timer: timer)
                 return
             }
@@ -1358,6 +1779,7 @@ private final class AppKitSmoke {
             "Find Duplicate Files…", "Copy Names", "Copy Full Paths", "Copy Names with Details", "Save Selection…",
             "Load Selection…", "Restore Selection from Clipboard"
         ]
+        var utilityItems: [NSMenuItem] = []
         for title in expected {
             guard let item = findMenuItem(title: title, in: application.mainMenu) else {
                 fputs("SMOKE FAIL: missing utility menu item \(title)\n", stderr); return false
@@ -1365,6 +1787,25 @@ private final class AppKitSmoke {
             guard item.action != nil else {
                 fputs("SMOKE FAIL: utility menu item has no action: \(title)\n", stderr); return false
             }
+            utilityItems.append(item)
+        }
+        guard let utilityTarget = utilityItems.first?.target as? CommanderUtilityMenus else {
+            fputs("SMOKE FAIL: utility menu items have no validation target.\n", stderr); return false
+        }
+        let originalNavigation = leftPane.navigation
+        leftPane.onActivate?()
+        guard utilityItems.allSatisfy({ utilityTarget.validateMenuItem($0) }) else {
+            fputs("SMOKE FAIL: local panes did not enable all utility menu items.\n", stderr); return false
+        }
+        leftPane.navigation = PaneNavigation(location: .archive(archiveURL: targetPath.appendingPathComponent("typed-smoke.zip"), innerPath: ""),
+                                            home: originalNavigation.location)
+        let archiveDisabled = utilityItems.allSatisfy { !utilityTarget.validateMenuItem($0) }
+        leftPane.navigation = PaneNavigation(location: .remote(profileID: "smoke-sftp", path: "/"),
+                                            home: originalNavigation.location)
+        let remoteDisabled = utilityItems.allSatisfy { !utilityTarget.validateMenuItem($0) }
+        leftPane.navigation = originalNavigation
+        guard archiveDisabled, remoteDisabled else {
+            fputs("SMOKE FAIL: archive/remote locations did not disable utility menu items.\n", stderr); return false
         }
         guard let row = rowIndex(named: "left-marker.txt", in: table) else {
             fputs("SMOKE FAIL: left-marker.txt row not found for Copy Names.\n", stderr); return false
@@ -1395,7 +1836,7 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: Copy Names pasteboard contained \(board.string(forType: .string) ?? "<none>").\n", stderr); return false
         }
         let expectedClipboardActions = [
-            ("Copy Full Paths", { (leftPane.selectedEntries.first?.url.path ?? "") }),
+            ("Copy Full Paths", { (leftPane.localURLs(for: leftPane.selectedEntries).first?.path ?? "") }),
             ("Copy Names with Details", { "left-marker.txt\t" })
         ]
         for (title, expectedValue) in expectedClipboardActions {
@@ -1486,6 +1927,38 @@ private final class AppKitSmoke {
             keyCode: 96
         )!
     }
+    private func optionF5Event(for window: NSWindow) -> NSEvent { functionEvent(96, modifiers: .option, window: window) }
+    private func optionF9Event(for window: NSWindow) -> NSEvent { functionEvent(101, modifiers: .option, window: window) }
+    private func f2Event(for window: NSWindow) -> NSEvent { functionEvent(120, modifiers: [], window: window) }
+    private func f7Event(for window: NSWindow) -> NSEvent { functionEvent(98, modifiers: [], window: window) }
+    private func f8Event(for window: NSWindow) -> NSEvent { functionEvent(100, modifiers: [], window: window) }
+    private func functionEvent(_ keyCode: UInt16, modifiers: NSEvent.ModifierFlags, window: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                         windowNumber: window.windowNumber, context: nil, characters: "",
+                         charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode)!
+    }
+
+    private func acknowledgeOperationSummary(in window: NSWindow) -> Bool {
+        if waitingForOperationSummaryDismissal {
+            waitingForOperationSummaryDismissal = false
+            return true
+        }
+        guard let sheet = window.attachedSheet,
+              let content = sheet.contentView,
+              let acknowledge = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) else { return false }
+        acknowledge.performClick(nil)
+        waitingForOperationSummaryDismissal = true
+        return false
+    }
+    private func isValidZip(_ url: URL) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/unzip")
+        process.arguments = ["-t", url.path]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+        do { try process.run(); process.waitUntilExit(); return process.terminationStatus == 0 }
+        catch { return false }
+    }
 
     private func findView<T: NSView>(_ view: NSView, identifier: String, as type: T.Type) -> T? {
         if let match = view as? T, match.accessibilityIdentifier() == identifier { return match }
@@ -1537,8 +2010,8 @@ private final class AppKitSmoke {
             try source.write(to: left.appendingPathComponent("utility-duplicate-a.txt"))
             try source.write(to: left.appendingPathComponent("utility-duplicate-b.txt"))
             try Data("synchronize from the left pane".utf8).write(to: syncLeft.appendingPathComponent("sync-left-only.txt"))
-            leftPane.goToLocation(left)
-            rightPane.goToLocation(right)
+            leftPane.goToLocation(.local(left))
+            rightPane.goToLocation(.local(right))
             utilityDialogScenarioStarted = true
         } catch {
             fail("Could not prepare utility dialog fixtures: \(error.localizedDescription)", timer: timer)
@@ -1717,8 +2190,8 @@ private final class AppKitSmoke {
             return settle((try? Data(contentsOf: left.appendingPathComponent("utility-source.txt.uue.decoded"))) == (try? Data(contentsOf: left.appendingPathComponent("utility-source.txt"))), refresh: leftPane)
 
         case 13: // DirectorySync compare, plan, and execute
-            if leftPane.navigation.location != syncLeft || rightPane.navigation.location != syncRight {
-                leftPane.goToLocation(syncLeft); rightPane.goToLocation(syncRight); return false
+            if leftPane.navigation.location != .local(syncLeft) || rightPane.navigation.location != .local(syncRight) {
+                leftPane.goToLocation(.local(syncLeft)); rightPane.goToLocation(.local(syncRight)); return false
             }
             if !utilityDialogActionLaunched && !utilitySyncExecuted {
                 _ = launch("Synchronize Directories…", pane: leftPane, table: leftTable, names: [], answers: ["yes", "no", "0", ""])
@@ -1742,8 +2215,8 @@ private final class AppKitSmoke {
             return false
 
         case 14: // Find Duplicate Files… and verify grouped results.
-            if leftPane.navigation.location != left || rightPane.navigation.location != right {
-                leftPane.goToLocation(left); rightPane.goToLocation(right); return false
+            if leftPane.navigation.location != .local(left) || rightPane.navigation.location != .local(right) {
+                leftPane.goToLocation(.local(left)); rightPane.goToLocation(.local(right)); return false
             }
             if !utilityDialogActionLaunched {
                 _ = launch("Find Duplicate Files…", pane: leftPane, table: leftTable, names: ["utility-duplicate-a.txt", "utility-duplicate-b.txt"], answers: ["no", "1"])
@@ -1953,6 +2426,92 @@ private extension AppKitSmoke {
         }
         press("\u{1b}")
         guard !window.isVisible else { throw NSError(domain: "Lister smoke", code: 8, userInfo: [NSLocalizedDescriptionKey: "Escape did not close Lister."]) }
+
+    }
+}
+
+private extension PaneLocation {
+    var localStandardizedURL: URL? {
+        guard case .local(let url) = self else { return nil }
+        return url.standardizedFileURL
+    }
+}
+
+private struct SmokeRemoteFileSystem: RemoteFileSystem {
+    func list(path: String) async throws -> [RemoteEntry] { [] }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func makeDirectory(path: String) async throws {}
+    func delete(path: String, isDirectory: Bool) async throws {}
+    func rename(from sourcePath: String, to destinationPath: String) async throws {}
+    func disconnect() async {}
+}
+
+private final class SmokeSFTPTransport: SFTPByteTransport, @unchecked Sendable {
+    private let process = Process()
+    private let input = Pipe()
+    private let output = Pipe()
+    private let lock = NSLock()
+    private var started = false
+
+    init(root: URL) {
+        process.executableURL = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        process.arguments = ["-d", root.path]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+    }
+    var stderrText: String { "" }
+    func start() async throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !started else { return }
+        try process.run()
+        started = true
+    }
+    func writePacket(_ packet: Data) async throws {
+        let handle = input.fileHandleForWriting
+        try await Task.detached { try handle.write(contentsOf: packet) }.value
+    }
+    func readPacket() async throws -> SFTPPacket {
+        let handle = output.fileHandleForReading
+        return try await Task.detached {
+            let header = try Self.readExactly(handle, count: 4)
+            let packetLength = header.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            guard packetLength > 0, packetLength <= 16 * 1024 * 1024 else {
+                throw RemoteFileSystemError.invalidResponse("Smoke SFTP packet length is invalid.")
+            }
+            let body = try Self.readExactly(handle, count: Int(packetLength))
+            guard let type = body.first else { throw RemoteFileSystemError.invalidResponse("Smoke SFTP packet is empty.") }
+            if type == 2 { return SFTPPacket(type: type, id: nil, payload: Data(body.dropFirst())) }
+            guard body.count >= 5 else { throw RemoteFileSystemError.invalidResponse("Smoke SFTP response has no request id.") }
+            let id = body[1..<5].reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            return SFTPPacket(type: type, id: id, payload: Data(body.dropFirst(5)))
+        }.value
+    }
+    func close() async {
+        lock.lock()
+        let running = started && process.isRunning
+        started = false
+        lock.unlock()
+        try? input.fileHandleForWriting.close()
+        if running {
+            process.terminate()
+            process.waitUntilExit()
+        }
+        try? output.fileHandleForReading.close()
+    }
+    private static func readExactly(_ handle: FileHandle, count: Int) throws -> Data {
+        var result = Data()
+        while result.count < count {
+            guard let bytes = try handle.read(upToCount: count - result.count), !bytes.isEmpty else {
+                throw RemoteFileSystemError.connectionLost("Smoke SFTP server closed its output.")
+            }
+            result.append(bytes)
+        }
+        return result
     }
 }
 @MainActor

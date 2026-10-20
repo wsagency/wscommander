@@ -57,6 +57,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+    var onWillClose: (() -> Void)?
 
     func inspect(_ url: URL) {
         let standardized = url.standardizedFileURL
@@ -83,8 +84,20 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         digestStatus.stringValue = "SHA-256 has not been computed."
         loadPreview()
     }
+    func inspect(_ url: URL, orderedFileURLs: [URL]) {
+        let standardized = url.standardizedFileURL
+        self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
+        if let index = self.orderedFileURLs.firstIndex(of: standardized) {
+            siblingIndex = index
+        } else {
+            self.orderedFileURLs.insert(standardized, at: 0)
+            siblingIndex = 0
+        }
+        inspect(standardized)
+    }
 
     func windowWillClose(_ notification: Notification) {
+        onWillClose?()
         inspectionGeneration = UUID()
         checksumGeneration = UUID()
         inspectionTask?.cancel()

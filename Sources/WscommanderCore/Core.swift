@@ -301,8 +301,6 @@ public enum FileNamePattern {
 
 }
 public enum NavigationAction: Sendable {
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    case open(URL)
     case openLocation(PaneLocation)
     case up
     case home
@@ -326,8 +324,6 @@ public struct PaneNavigation: Sendable {
     private var revision: UInt64 = 0
     public private(set) var recentLocations: [PaneLocation]
 
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public init(location: URL, home: URL) { self.init(location: .local(location.standardizedFileURL), home: .local(home.standardizedFileURL)) }
     public init(location: PaneLocation, home: PaneLocation) {
         self.location = location
         self.home = home
@@ -340,10 +336,6 @@ public struct PaneNavigation: Sendable {
         let destination: PaneLocation
         let intent: NavigationPlan.Intent
         switch action {
-        case .open(let url):
-            guard url.isFileURL else { throw NavigationError.notAFileURL }
-            destination = .local(url.standardizedFileURL)
-            intent = .open
         case .openLocation(let location):
             destination = location
             intent = .open
@@ -415,22 +407,12 @@ public struct PaneNavigation: Sendable {
         revision &+= 1
     }
 
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public mutating func restoreRecentLocations(_ urls: [URL]) { restoreRecentLocations(urls.map { .local($0) }) }
 }
 
 public struct PaneTabs: Sendable {
     public private(set) var navigations: [PaneNavigation]
     public private(set) var activeIndex: Int
     private let home: PaneLocation
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public init(paths: [String], activeIndex: Int, home: URL) {
-        let paths = paths.isEmpty ? [home.path] : paths
-        let values = paths.map { PaneLocation.local(URL(fileURLWithPath: $0, isDirectory: true)) }
-        navigations = values.map { PaneNavigation(location: $0, home: .local(home)) }
-        self.activeIndex = min(max(activeIndex, 0), navigations.count - 1)
-        self.home = .local(home)
-    }
     public init(locations: [PaneLocation], activeIndex: Int, home: PaneLocation) {
         let values = locations.isEmpty ? [home] : locations
         navigations = values.map { PaneNavigation(location: $0, home: home) }
@@ -444,8 +426,6 @@ public struct PaneTabs: Sendable {
     @discardableResult public mutating func createTab(at location: PaneLocation) -> Int {
         navigations.append(PaneNavigation(location: location, home: home)); activeIndex = navigations.count - 1; return activeIndex
     }
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    @discardableResult public mutating func createTab(at location: URL) -> Int { createTab(at: .local(location)) }
     @discardableResult public mutating func switchToTab(at index: Int) -> Bool {
         guard navigations.indices.contains(index) else { return false }
         activeIndex = index
@@ -458,8 +438,6 @@ public struct PaneTabs: Sendable {
     public mutating func restoreRecentLocations(_ locations: [PaneLocation]) {
         for index in navigations.indices { var nav = navigations[index]; nav.restoreRecentLocations(locations); navigations[index] = nav }
     }
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public mutating func restoreRecentLocations(_ urls: [URL]) { restoreRecentLocations(urls.map { .local($0) }) }
 }
 
 public struct WorkspaceState: Codable, Equatable, Sendable {
@@ -475,20 +453,6 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
         get { rightTabLocations[rightActiveTabIndex] }
         set { rightTabLocations[rightActiveTabIndex] = newValue }
     }
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public var leftPath: String {
-        get { leftLocation.path }
-        set { leftLocation = .local(URL(fileURLWithPath: newValue, isDirectory: true)) }
-    }
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public var rightPath: String {
-        get { rightLocation.path }
-        set { rightLocation = .local(URL(fileURLWithPath: newValue, isDirectory: true)) }
-    }
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public var leftTabPaths: [String] { leftTabLocations.map(\.path) }
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public var rightTabPaths: [String] { rightTabLocations.map(\.path) }
     public var leftSort: DirectorySort
     public var rightSort: DirectorySort
     public var windowWidth: Double
@@ -497,23 +461,7 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
     public var windowY: Double
     public var showHiddenFiles: Bool
     public var recentLocations: [PaneLocation]
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public var recentPaths: [String] { recentLocations.map(\.path) }
 
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public init(leftPath: String, rightPath: String, leftSort: DirectorySort = .nameAscending, rightSort: DirectorySort = .nameAscending,
-                windowX: Double = 0, windowY: Double = 0, windowWidth: Double = 1100, windowHeight: Double = 680,
-                showHiddenFiles: Bool = false, recentPaths: [String] = [], leftTabPaths: [String]? = nil, rightTabPaths: [String]? = nil,
-                leftActiveTabIndex: Int = 0, rightActiveTabIndex: Int = 0) {
-        self.init(leftLocation: .local(URL(fileURLWithPath: leftPath, isDirectory: true)),
-                  rightLocation: .local(URL(fileURLWithPath: rightPath, isDirectory: true)),
-                  leftTabLocations: leftTabPaths?.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) },
-                  rightTabLocations: rightTabPaths?.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) },
-                  leftSort: leftSort, rightSort: rightSort, windowX: windowX, windowY: windowY,
-                  windowWidth: windowWidth, windowHeight: windowHeight, showHiddenFiles: showHiddenFiles,
-                  recentLocations: recentPaths.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) },
-                  leftActiveTabIndex: leftActiveTabIndex, rightActiveTabIndex: rightActiveTabIndex)
-    }
     public init(leftLocation: PaneLocation, rightLocation: PaneLocation, leftTabLocations: [PaneLocation]? = nil,
                 rightTabLocations: [PaneLocation]? = nil, leftSort: DirectorySort = .nameAscending,
                 rightSort: DirectorySort = .nameAscending, windowX: Double = 0, windowY: Double = 0,
@@ -523,9 +471,14 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
         self.rightTabLocations = rightTabLocations.flatMap { $0.isEmpty ? nil : $0 } ?? [rightLocation]
         self.leftActiveTabIndex = min(max(leftActiveTabIndex, 0), self.leftTabLocations.count - 1)
         self.rightActiveTabIndex = min(max(rightActiveTabIndex, 0), self.rightTabLocations.count - 1)
-        self.leftSort = leftSort; self.rightSort = rightSort
-        self.windowX = windowX; self.windowY = windowY; self.windowWidth = windowWidth; self.windowHeight = windowHeight
-        self.showHiddenFiles = showHiddenFiles; self.recentLocations = recentLocations
+        self.leftSort = leftSort
+        self.rightSort = rightSort
+        self.windowX = windowX
+        self.windowY = windowY
+        self.windowWidth = windowWidth
+        self.windowHeight = windowHeight
+        self.showHiddenFiles = showHiddenFiles
+        self.recentLocations = recentLocations
     }
 }
 
@@ -542,57 +495,81 @@ public struct WorkspaceStore: Sendable {
         guard let dictionary = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let version = dictionary["version"] as? Int else { throw WorkspaceStoreError.invalidDocument }
         guard (1...currentVersion).contains(version) else { throw WorkspaceStoreError.unsupportedVersion(version) }
-        guard let left = dictionary["leftPath"] as? String, let right = dictionary["rightPath"] as? String else { throw WorkspaceStoreError.invalidDocument }
+
         let leftLocations: [PaneLocation]
         let rightLocations: [PaneLocation]
         let leftIndex: Int
         let rightIndex: Int
+        let recents: [PaneLocation]
         if version == 6 {
-            guard let ldata = try? JSONSerialization.data(withJSONObject: dictionary["leftTabLocations"] ?? NSNull()),
-                  let rdata = try? JSONSerialization.data(withJSONObject: dictionary["rightTabLocations"] ?? NSNull()),
-                  let l = try? JSONDecoder().decode([PaneLocation].self, from: ldata),
-                  let r = try? JSONDecoder().decode([PaneLocation].self, from: rdata),
-                  !l.isEmpty, !r.isEmpty,
-                  let li = dictionary["leftActiveTabIndex"] as? Int, let ri = dictionary["rightActiveTabIndex"] as? Int,
-                  l.indices.contains(li), r.indices.contains(ri) else { throw WorkspaceStoreError.invalidDocument }
-            leftLocations = l; rightLocations = r; leftIndex = li; rightIndex = ri
-            guard leftLocations[li].path == left, rightLocations[ri].path == right else { throw WorkspaceStoreError.invalidDocument }
+            guard let leftData = try? JSONSerialization.data(withJSONObject: dictionary["leftTabLocations"] ?? NSNull()),
+                  let rightData = try? JSONSerialization.data(withJSONObject: dictionary["rightTabLocations"] ?? NSNull()),
+                  let recentData = try? JSONSerialization.data(withJSONObject: dictionary["recentLocations"] ?? NSNull()),
+                  let left = try? JSONDecoder().decode([PaneLocation].self, from: leftData),
+                  let right = try? JSONDecoder().decode([PaneLocation].self, from: rightData),
+                  let recent = try? JSONDecoder().decode([PaneLocation].self, from: recentData),
+                  !left.isEmpty, !right.isEmpty,
+                  let li = dictionary["leftActiveTabIndex"] as? Int,
+                  let ri = dictionary["rightActiveTabIndex"] as? Int,
+                  left.indices.contains(li), right.indices.contains(ri) else { throw WorkspaceStoreError.invalidDocument }
+            leftLocations = left
+            rightLocations = right
+            leftIndex = li
+            rightIndex = ri
+            recents = recent
         } else {
-            let lt: [String]; let rt: [String]
+            guard let left = dictionary["leftPath"] as? String,
+                  let right = dictionary["rightPath"] as? String else { throw WorkspaceStoreError.invalidDocument }
+            let leftTabs: [String]
+            let rightTabs: [String]
             if version >= 4 {
                 guard let l = dictionary["leftTabPaths"] as? [String], !l.isEmpty, l.allSatisfy({ !$0.isEmpty }),
                       let r = dictionary["rightTabPaths"] as? [String], !r.isEmpty, r.allSatisfy({ !$0.isEmpty }),
-                      let li = dictionary["leftActiveTabIndex"] as? Int, let ri = dictionary["rightActiveTabIndex"] as? Int,
-                      l.indices.contains(li), r.indices.contains(ri), l[li] == left, r[ri] == right else { throw WorkspaceStoreError.invalidDocument }
-                lt = l; rt = r; leftIndex = li; rightIndex = ri
-            } else { lt = [left]; rt = [right]; leftIndex = 0; rightIndex = 0 }
-            leftLocations = lt.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) }
-            rightLocations = rt.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) }
+                      let li = dictionary["leftActiveTabIndex"] as? Int,
+                      let ri = dictionary["rightActiveTabIndex"] as? Int,
+                      l.indices.contains(li), r.indices.contains(ri),
+                      l[li] == left, r[ri] == right else { throw WorkspaceStoreError.invalidDocument }
+                leftTabs = l
+                rightTabs = r
+                leftIndex = li
+                rightIndex = ri
+            } else {
+                leftTabs = [left]
+                rightTabs = [right]
+                leftIndex = 0
+                rightIndex = 0
+            }
+            leftLocations = leftTabs.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) }
+            rightLocations = rightTabs.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) }
+            recents = (dictionary["recentPaths"] as? [String] ?? []).map { .local(URL(fileURLWithPath: $0, isDirectory: true)) }
         }
+
         let leftSort: DirectorySort
         let rightSort: DirectorySort
         if version >= 5 {
-            guard let l = dictionary["leftSort"] as? String, let r = dictionary["rightSort"] as? String,
-                  let ls = DirectorySort(rawValue: l), let rs = DirectorySort(rawValue: r) else { throw WorkspaceStoreError.invalidDocument }
-            leftSort = ls; rightSort = rs
+            guard let leftRaw = dictionary["leftSort"] as? String,
+                  let rightRaw = dictionary["rightSort"] as? String,
+                  let left = DirectorySort(rawValue: leftRaw),
+                  let right = DirectorySort(rawValue: rightRaw) else { throw WorkspaceStoreError.invalidDocument }
+            leftSort = left
+            rightSort = right
         } else {
-            let sort = DirectorySort(rawValue: dictionary["sort"] as? String ?? "") ?? .nameAscending
-            leftSort = sort; rightSort = sort
+            let legacy = DirectorySort(rawValue: dictionary["sort"] as? String ?? "") ?? .nameAscending
+            leftSort = legacy
+            rightSort = legacy
         }
-        let recents: [PaneLocation]
-        if version == 6, let value = dictionary["recentLocations"],
-           let recentData = try? JSONSerialization.data(withJSONObject: value),
-           let decoded = try? JSONDecoder().decode([PaneLocation].self, from: recentData) { recents = decoded }
-        else { recents = (dictionary["recentPaths"] as? [String] ?? []).map { .local(URL(fileURLWithPath: $0, isDirectory: true)) } }
-        return WorkspaceState(leftLocation: leftLocations[leftIndex], rightLocation: rightLocations[rightIndex],
-                              leftTabLocations: leftLocations, rightTabLocations: rightLocations,
-                              leftSort: leftSort, rightSort: rightSort,
-                              windowX: (dictionary["windowX"] as? NSNumber)?.doubleValue ?? 0,
-                              windowY: (dictionary["windowY"] as? NSNumber)?.doubleValue ?? 0,
-                              windowWidth: (dictionary["windowWidth"] as? NSNumber)?.doubleValue ?? 1100,
-                              windowHeight: (dictionary["windowHeight"] as? NSNumber)?.doubleValue ?? 680,
-                              showHiddenFiles: dictionary["showHiddenFiles"] as? Bool ?? false,
-                              recentLocations: recents, leftActiveTabIndex: leftIndex, rightActiveTabIndex: rightIndex)
+        return WorkspaceState(
+            leftLocation: leftLocations[leftIndex], rightLocation: rightLocations[rightIndex],
+            leftTabLocations: leftLocations, rightTabLocations: rightLocations,
+            leftSort: leftSort, rightSort: rightSort,
+            windowX: (dictionary["windowX"] as? NSNumber)?.doubleValue ?? 0,
+            windowY: (dictionary["windowY"] as? NSNumber)?.doubleValue ?? 0,
+            windowWidth: (dictionary["windowWidth"] as? NSNumber)?.doubleValue ?? 1100,
+            windowHeight: (dictionary["windowHeight"] as? NSNumber)?.doubleValue ?? 680,
+            showHiddenFiles: dictionary["showHiddenFiles"] as? Bool ?? false,
+            recentLocations: recents,
+            leftActiveTabIndex: leftIndex, rightActiveTabIndex: rightIndex
+        )
     }
     public func save(_ state: WorkspaceState) throws {
         let encoder = JSONEncoder()
@@ -600,12 +577,19 @@ public struct WorkspaceStore: Sendable {
         let right = try JSONSerialization.jsonObject(with: encoder.encode(state.rightTabLocations))
         let recents = try JSONSerialization.jsonObject(with: encoder.encode(state.recentLocations))
         let document: [String: Any] = [
-            "version": currentVersion, "leftPath": state.leftPath, "rightPath": state.rightPath,
-            "leftTabLocations": left, "rightTabLocations": right,
-            "leftActiveTabIndex": state.leftActiveTabIndex, "rightActiveTabIndex": state.rightActiveTabIndex,
-            "leftSort": state.leftSort.rawValue, "rightSort": state.rightSort.rawValue,
-            "windowX": state.windowX, "windowY": state.windowY, "windowWidth": state.windowWidth,
-            "windowHeight": state.windowHeight, "showHiddenFiles": state.showHiddenFiles, "recentLocations": recents
+            "version": currentVersion,
+            "leftTabLocations": left,
+            "rightTabLocations": right,
+            "leftActiveTabIndex": state.leftActiveTabIndex,
+            "rightActiveTabIndex": state.rightActiveTabIndex,
+            "leftSort": state.leftSort.rawValue,
+            "rightSort": state.rightSort.rawValue,
+            "windowX": state.windowX,
+            "windowY": state.windowY,
+            "windowWidth": state.windowWidth,
+            "windowHeight": state.windowHeight,
+            "showHiddenFiles": state.showHiddenFiles,
+            "recentLocations": recents
         ]
         let data = try JSONSerialization.data(withJSONObject: document, options: [.sortedKeys])
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -8,6 +8,10 @@
 - **Entry** — A file, directory, package, or other filesystem object represented in a listing.
 - **File operation** — An action that changes, transfers, inspects, or derives information from one or more filesystem entries.
 - **Location** — A filesystem or supported provider address at which a pane or operation is positioned.
+- **Pane entry** — A typed listing item with a stable provider-specific ID, source reference, name, kind, and optional metadata.
+- **Typed selection** — The selected `PaneEntry` values in one pane; their `PaneEntryID` and `PaneEntryReference` preserve provider identity instead of treating every item as a local URL.
+- **Location provider** — A component that gives a supported location its listing and parent/child navigation behavior while reporting the operations that location permits.
+- **Pane location** — A pane address represented as a local directory, an archive and its inner path, or a remote profile identifier and remote path.
 - **Pane** — One independently navigable file-list area in the two-panel workspace.
 - **Preview** — A non-destructive presentation of an entry's contents or metadata.
 - **Reconciliation** — Updating a directory listing so it reflects the authoritative current filesystem state after a change notification or operation.

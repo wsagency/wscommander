@@ -20,6 +20,8 @@ final class CommanderTableView: NSTableView {
     var onInvertSelection: (() -> Void)?
     var onMarkCurrent: (() -> Void)?
     var onInspect: (() -> Void)?
+    var onPack: (() -> Void)?
+    var onUnpack: (() -> Void)?
     override func mouseDown(with event: NSEvent) {
         onActivate?()
         super.mouseDown(with: event)
@@ -34,6 +36,7 @@ final class CommanderTableView: NSTableView {
         if event.keyCode == 114 { onMarkCurrent?(); return }
         if event.keyCode == 51, command { onTrash?(); return }
         if event.keyCode == 51 { onGoUp?(); return }
+        if event.modifierFlags.contains(.control), event.keyCode == 121 { onOpen?(); return }
         if command, event.keyCode == 126 { onGoUp?(); return }
         if command, event.charactersIgnoringModifiers?.lowercased() == "r" { onRefresh?(); return }
         if command, event.charactersIgnoringModifiers == "=" { onSelectGroup?(); return }
@@ -49,11 +52,14 @@ final class CommanderTableView: NSTableView {
         }
         switch event.keyCode {
         case 120: onRename?()       // F2
-        case 96: onCopy?()          // F5
+        case 96:
+            if event.modifierFlags.contains(.option) { onPack?() } else { onCopy?() }
         case 97: onMove?()          // F6
         case 98: onCreateFolder?()  // F7
         case 99: onInspect?()       // F3
         case 100: onTrash?()        // F8
+        case 101:
+            if event.modifierFlags.contains(.option) { onUnpack?() } else { super.keyDown(with: event) }
         default: super.keyDown(with: event)
         }
     }

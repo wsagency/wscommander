@@ -2,10 +2,10 @@
 
 ## Method
 
-Executed `Benchmarks/run-listing-benchmark.sh`, compiling the current `Sources/WscommanderCore/Core.swift` directly with `swiftc -O` and the standalone harness; it does not duplicate `LocalDirectoryListing`. The build command emitted by this run was:
+The benchmark script compiles every production Swift source in `Sources/WscommanderCore` with `swiftc -O` and the standalone harness; it does not duplicate `LocalDirectoryListing`. This keeps the listing benchmark executable as the Core API grows beyond `Core.swift`. The build command is:
 
 ```sh
-swiftc -O /Users/klukacin/projects/development/wscommander/Sources/WscommanderCore/Core.swift /Users/klukacin/projects/development/wscommander/Benchmarks/ListingBenchmark.swift -o <temporary>/ListingBenchmark
+swiftc -O Sources/WscommanderCore/*.swift Benchmarks/ListingBenchmark.swift -o <temporary>/ListingBenchmark
 ```
 
 The script creates temporary local single-directory fixtures containing exactly 1,000, 10,000 and 100,000 entries. Sequential deterministic names are used; every tenth entry is an empty directory and the others are empty files, bounding storage to metadata and empty files. Each call times complete `LocalDirectoryListing.list` with a monotonic clock and validates exact count plus unique names. It reports one first-process-call attempt per fixture, followed by 10 warm repetitions. Fixtures are removed on exit. No network or third-party tools are involved.
@@ -39,3 +39,15 @@ Re-ran `Benchmarks/run-listing-benchmark.sh` from the isolated worktree on the s
 | 100,000 | 0.356513 s | 0.328030 s | 0.334024 s | PASS |
 
 Warm p50/p95 use nearest-rank order statistics (for 10 repetitions, ranks 5 and 10). The 100k p50 is 33.3% below the prior 0.491731 s baseline and 54.7% below the 0.723513 s lstat-per-entry result. First-call attempts are not verified cold-cache timings; the OS cache was not evicted.
+
+## After typed Core provider integration
+
+Ran `Benchmarks/run-listing-benchmark.sh` on the same Mac17,2 arm64 host (macOS 26.1, local APFS) after `PaneLocation` and provider types were split into separate Core source files. The updated script compiles the full Core source set. It passed exact-count and uniqueness checks for all fixtures; timings are complete `LocalDirectoryListing.list` calls, not UI latency.
+
+| Entries | First-call attempt | Warm p50 | Warm p95 | Correctness |
+|---:|---:|---:|---:|---|
+| 1,000 | 0.007324 s | 0.002962 s | 0.005632 s | PASS |
+| 10,000 | 0.036138 s | 0.029910 s | 0.033412 s | PASS |
+| 100,000 | 0.332872 s | 0.328689 s | 0.335638 s | PASS |
+
+The 100k warm p50 remains below the 0.36 s sanity threshold. First-call timings are cold-start attempts only; filesystem cache eviction was not attempted.

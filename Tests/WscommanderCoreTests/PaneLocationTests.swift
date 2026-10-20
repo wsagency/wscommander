@@ -115,7 +115,7 @@ final class PaneLocationTests: XCTestCase {
         var navigation = PaneNavigation(location: .local(root), home: .local(root))
         let plan = try XCTUnwrap(navigation.prepare(.openLocation(.remote(profileID: "p", path: "/home"))))
         XCTAssertEqual(navigation.location, .local(root))
-        let another = try XCTUnwrap(navigation.prepare(.open(URL(fileURLWithPath: "/tmp/other", isDirectory: true))))
+        let another = try XCTUnwrap(navigation.prepare(.openLocation(.local(URL(fileURLWithPath: "/tmp/other", isDirectory: true)))))
         try navigation.commit(another)
         XCTAssertThrowsError(try navigation.commit(plan)) { error in
             XCTAssertEqual(error as? NavigationError, .stalePlan)
@@ -152,6 +152,23 @@ final class PaneLocationTests: XCTestCase {
         let unsupported = await queue.paneSnapshot()?.operations.first { $0.id == copyIntoArchive }?.report?.items.first?.outcome
         if case .unsupported = unsupported {} else { XCTFail("Copying into an archive must be explicitly unsupported") }
     }
+    func testLateRemoteConflictNeedsExplicitReplaceBeforeRetry() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source.bin")
+        try Data("source".utf8).write(to: source)
+        let profile = RemoteConnectionProfile(id: "race-profile", host: "example.test", username: "user")
+        let racingFileSystem = RaceRemoteFileSystem()
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in racingFileSystem }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider), resolveConflict: { _ in .replace })
+        let id = await queue.enqueue(.copy([.local(source)], to: .remote(profileID: profile.id, path: "/destination")))
+        await queue.waitUntilFinished(id)
+        let row = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(row?.state, .completed)
+        let policies = await racingFileSystem.uploadPolicies()
+        XCTAssertEqual(policies, [.fail, .replace])
+    }
 }
 
 private struct StubRemoteFileSystem: RemoteFileSystem {
@@ -162,4 +179,21 @@ private struct StubRemoteFileSystem: RemoteFileSystem {
     func delete(path: String, isDirectory: Bool) async throws {}
     func rename(from sourcePath: String, to destinationPath: String) async throws {}
     func disconnect() async {}
+}
+private actor RaceRemoteFileSystem: RemoteFileSystem {
+    private var policies: [RemoteConflictPolicy] = []
+    func list(path: String) async throws -> [RemoteEntry] { [] }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        policies.append(conflict)
+        if conflict == .fail && policies.count == 1 { throw RemoteFileSystemError.conflict(remotePath) }
+        return .completed
+    }
+    func makeDirectory(path: String) async throws {}
+    func delete(path: String, isDirectory: Bool) async throws {}
+    func rename(from sourcePath: String, to destinationPath: String) async throws {}
+    func disconnect() async {}
+    func uploadPolicies() -> [RemoteConflictPolicy] { policies }
 }

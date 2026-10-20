@@ -13,14 +13,6 @@ public enum PaneLocation: Codable, Equatable, Sendable, Hashable {
         }
     }
 
-    /// App migration bridge: remove once PaneViewController uses PaneLocation.
-    public var path: String {
-        switch self {
-        case .local(let url): return url.path
-        case .archive(let url, let inner): return inner.isEmpty ? url.path : "\(url.path)!/\(inner)"
-        case .remote(_, let path): return path
-        }
-    }
 }
 
 public enum PaneEntryKind: String, Codable, Sendable { case file, directory, symbolicLink }

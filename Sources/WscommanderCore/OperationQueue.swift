@@ -84,6 +84,7 @@ public actor FileOperationQueue {
         return await typedQueue.enqueue(operation, id: id)
     }
     public func paneSnapshot() async -> PaneOperationQueueSnapshot? { await typedQueue?.snapshot() }
+    public func discardPaneCompletedEntries() async { await typedQueue?.discardCompletedEntries() }
 
     public func snapshot() -> FileOperationQueueSnapshot {
         let observed = entries.map { ($0, $0.gate.latestProgress()) }

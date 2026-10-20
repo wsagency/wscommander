@@ -72,6 +72,7 @@ public actor PaneOperationQueue {
         }
         return true
     }
+    public func discardCompletedEntries() { entries.removeAll { Self.terminal($0.state) } }
     private func startNext() {
         guard !paused, activeID == nil, let index = entries.firstIndex(where: { $0.state == .queued }) else { return }
         let id = entries[index].id; activeID = id; entries[index].state = .running

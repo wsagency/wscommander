@@ -6,8 +6,8 @@ trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/ListingBenchmark"
 FIXTURES="$TMP/fixtures"
 mkdir -p "$FIXTURES"
-printf 'Build command: swiftc -O %s/Sources/WscommanderCore/Core.swift %s/Benchmarks/ListingBenchmark.swift -o %s\n' "$ROOT" "$ROOT" "$BIN"
-swiftc -O "$ROOT/Sources/WscommanderCore/Core.swift" "$ROOT/Benchmarks/ListingBenchmark.swift" -o "$BIN"
+printf 'Build command: swiftc -O %s/Sources/WscommanderCore/*.swift %s/Benchmarks/ListingBenchmark.swift -o %s\n' "$ROOT" "$ROOT" "$BIN"
+swiftc -O "$ROOT"/Sources/WscommanderCore/*.swift "$ROOT/Benchmarks/ListingBenchmark.swift" -o "$BIN"
 for count in 1000 10000 100000; do
   directory="$FIXTURES/entries-$count"
   mkdir "$directory"

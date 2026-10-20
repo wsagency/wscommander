@@ -35,7 +35,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     private let directoriesOnlyButton = NSButton(checkboxWithTitle: "Directories only", target: nil, action: nil)
     private let templateButton = NSButton(title: "Save Template…", target: nil, action: nil)
     private let loadTemplateButton = NSButton(title: "Load Template…", target: nil, action: nil)
-    var revealHandler: ((URL) -> Void)?
+    var revealHandler: ((URL) -> Void)? {
+        didSet { revealButton.title = revealHandler == nil ? "Reveal in Finder" : "Reveal in Pane" }
+    }
     private let status = NSTextField(labelWithString: "Enter a query to search this folder and its descendants.")
     private let progress = NSProgressIndicator()
     private let searchButton = NSButton(title: "Search", target: nil, action: nil)

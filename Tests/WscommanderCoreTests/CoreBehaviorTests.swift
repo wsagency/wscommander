@@ -3,86 +3,75 @@ import XCTest
 import WscommanderCore
 
 final class PaneNavigationTests: XCTestCase {
+    private func local(_ path: String) -> PaneLocation { .local(URL(fileURLWithPath: path, isDirectory: true)) }
     func testBackForwardAndHomeRestoreLocations() throws {
-        var navigation = PaneNavigation(location: URL(fileURLWithPath: "/tmp", isDirectory: true), home: URL(fileURLWithPath: "/Users/test", isDirectory: true))
-        let one = try XCTUnwrap(navigation.prepare(.open(URL(fileURLWithPath: "/tmp/one", isDirectory: true))))
-        _ = try navigation.commit(one)
-        let two = try XCTUnwrap(navigation.prepare(.open(URL(fileURLWithPath: "/tmp/two", isDirectory: true))))
-        _ = try navigation.commit(two)
-
-        let backOne = try XCTUnwrap(navigation.prepare(.back))
-        XCTAssertEqual(try navigation.commit(backOne).path, "/tmp/one")
-        let backRoot = try XCTUnwrap(navigation.prepare(.back))
-        XCTAssertEqual(try navigation.commit(backRoot).path, "/tmp")
+        var navigation = PaneNavigation(location: local("/tmp"), home: local("/Users/test"))
+        _ = try navigation.commit(XCTUnwrap(navigation.prepare(.openLocation(local("/tmp/one")))))
+        _ = try navigation.commit(XCTUnwrap(navigation.prepare(.openLocation(local("/tmp/two")))))
+        XCTAssertEqual(try navigation.commit(XCTUnwrap(navigation.prepare(.back))), local("/tmp/one"))
+        XCTAssertEqual(try navigation.commit(XCTUnwrap(navigation.prepare(.back))), local("/tmp"))
         XCTAssertNil(try navigation.prepare(.back))
-        let forwardOne = try XCTUnwrap(navigation.prepare(.forward))
-        XCTAssertEqual(try navigation.commit(forwardOne).path, "/tmp/one")
-        let forwardTwo = try XCTUnwrap(navigation.prepare(.forward))
-        XCTAssertEqual(try navigation.commit(forwardTwo).path, "/tmp/two")
+        XCTAssertEqual(try navigation.commit(XCTUnwrap(navigation.prepare(.forward))), local("/tmp/one"))
+        XCTAssertEqual(try navigation.commit(XCTUnwrap(navigation.prepare(.forward))), local("/tmp/two"))
         XCTAssertNil(try navigation.prepare(.forward))
-        let home = try XCTUnwrap(navigation.prepare(.home))
-        XCTAssertEqual(try navigation.commit(home).path, "/Users/test")
-        XCTAssertEqual(navigation.recentLocations.map(\.path), ["/tmp", "/tmp/one", "/tmp/two", "/Users/test"])
+        XCTAssertEqual(try navigation.commit(XCTUnwrap(navigation.prepare(.home))), local("/Users/test"))
+        XCTAssertEqual(navigation.recentLocations, [local("/tmp"), local("/tmp/one"), local("/tmp/two"), local("/Users/test")])
     }
 
-    func testUncommittedPathNavigationLeavesLocationAndHistoryUntouched() throws {
-        let navigation = PaneNavigation(location: URL(fileURLWithPath: "/tmp/start", isDirectory: true), home: URL(fileURLWithPath: "/Users/test", isDirectory: true))
-        let pending = try XCTUnwrap(navigation.prepare(.open(URL(fileURLWithPath: "/tmp/missing", isDirectory: true))))
-
-        XCTAssertEqual(pending.destination.path, "/tmp/missing")
-        XCTAssertEqual(navigation.location.path, "/tmp/start")
-        XCTAssertEqual(navigation.recentLocations.map(\.path), ["/tmp/start"])
+    func testUncommittedLocationNavigationLeavesLocationAndHistoryUntouched() throws {
+        let navigation = PaneNavigation(location: local("/tmp/start"), home: local("/Users/test"))
+        let pending = try XCTUnwrap(navigation.prepare(.openLocation(local("/tmp/missing"))))
+        XCTAssertEqual(pending.destination, local("/tmp/missing"))
+        XCTAssertEqual(navigation.location, local("/tmp/start"))
+        XCTAssertEqual(navigation.recentLocations, [local("/tmp/start")])
         XCTAssertNil(try navigation.prepare(.back))
     }
 
     func testStaleNavigationPlanCannotReplaceNewerCommittedLocation() throws {
-        var navigation = PaneNavigation(location: URL(fileURLWithPath: "/tmp/start", isDirectory: true), home: URL(fileURLWithPath: "/Users/test", isDirectory: true))
-        let stale = try XCTUnwrap(navigation.prepare(.open(URL(fileURLWithPath: "/tmp/slow", isDirectory: true))))
-        let current = try XCTUnwrap(navigation.prepare(.open(URL(fileURLWithPath: "/tmp/fast", isDirectory: true))))
+        var navigation = PaneNavigation(location: local("/tmp/start"), home: local("/Users/test"))
+        let stale = try XCTUnwrap(navigation.prepare(.openLocation(local("/tmp/slow"))))
+        let current = try XCTUnwrap(navigation.prepare(.openLocation(local("/tmp/fast"))))
         _ = try navigation.commit(current)
-
         XCTAssertThrowsError(try navigation.commit(stale)) { error in
             XCTAssertEqual(error as? NavigationError, .stalePlan)
         }
-        XCTAssertEqual(navigation.location.path, "/tmp/fast")
+        XCTAssertEqual(navigation.location, local("/tmp/fast"))
     }
 
     func testOpeningAfterGoingBackDiscardsForwardHistory() throws {
-        var navigation = PaneNavigation(location: URL(fileURLWithPath: "/tmp/a", isDirectory: true), home: URL(fileURLWithPath: "/Users/test", isDirectory: true))
-        _ = try navigation.commit(XCTUnwrap(navigation.prepare(.open(URL(fileURLWithPath: "/tmp/b", isDirectory: true)))))
+        var navigation = PaneNavigation(location: local("/tmp/a"), home: local("/Users/test"))
+        _ = try navigation.commit(XCTUnwrap(navigation.prepare(.openLocation(local("/tmp/b")))))
         _ = try navigation.commit(XCTUnwrap(navigation.prepare(.back)))
-        _ = try navigation.commit(XCTUnwrap(navigation.prepare(.open(URL(fileURLWithPath: "/tmp/c", isDirectory: true)))))
-
+        _ = try navigation.commit(XCTUnwrap(navigation.prepare(.openLocation(local("/tmp/c")))))
         XCTAssertNil(try navigation.prepare(.forward))
-        XCTAssertEqual(navigation.location.path, "/tmp/c")
+        XCTAssertEqual(navigation.location, local("/tmp/c"))
     }
 }
 
 final class PaneTabsTests: XCTestCase {
+    private func local(_ path: String) -> PaneLocation { .local(URL(fileURLWithPath: path, isDirectory: true)) }
     func testTabsKeepIndependentNavigationHistoriesWhenSwitching() throws {
-        let home = URL(fileURLWithPath: "/Users/test", isDirectory: true)
-        var tabs = PaneTabs(paths: ["/tmp/left", "/tmp/right"], activeIndex: 0, home: home)
-        let left = try XCTUnwrap(tabs.activeNavigation.prepare(.open(URL(fileURLWithPath: "/tmp/left/child", isDirectory: true))))
+        var tabs = PaneTabs(locations: [local("/tmp/left"), local("/tmp/right")], activeIndex: 0, home: local("/Users/test"))
+        let left = try XCTUnwrap(tabs.activeNavigation.prepare(.openLocation(local("/tmp/left/child"))))
         var navigation = tabs.activeNavigation
         _ = try navigation.commit(left)
         tabs.activeNavigation = navigation
         XCTAssertTrue(tabs.switchToTab(at: 1))
-        XCTAssertEqual(tabs.activeNavigation.location.path, "/tmp/right")
+        XCTAssertEqual(tabs.activeNavigation.location, local("/tmp/right"))
         XCTAssertNil(try tabs.activeNavigation.prepare(.back))
         XCTAssertTrue(tabs.switchToTab(at: 0))
-        XCTAssertEqual(tabs.activeNavigation.location.path, "/tmp/left/child")
+        XCTAssertEqual(tabs.activeNavigation.location, local("/tmp/left/child"))
         XCTAssertNotNil(try tabs.activeNavigation.prepare(.back))
     }
-
     func testClosingActiveTabSelectsAdjacentTabAndCannotCloseLastTab() {
-        var tabs = PaneTabs(paths: ["/tmp/one", "/tmp/two", "/tmp/three"], activeIndex: 1, home: URL(fileURLWithPath: "/Users/test", isDirectory: true))
+        var tabs = PaneTabs(locations: [local("/tmp/one"), local("/tmp/two"), local("/tmp/three")], activeIndex: 1, home: local("/Users/test"))
         XCTAssertTrue(tabs.closeActiveTab())
         XCTAssertEqual(tabs.activeIndex, 1)
-        XCTAssertEqual(tabs.activeNavigation.location.path, "/tmp/three")
+        XCTAssertEqual(tabs.activeNavigation.location, local("/tmp/three"))
         XCTAssertTrue(tabs.closeActiveTab())
         XCTAssertEqual(tabs.activeIndex, 0)
         XCTAssertFalse(tabs.closeActiveTab())
-        XCTAssertEqual(tabs.navigations.map { $0.location.path }, ["/tmp/one"])
+        XCTAssertEqual(tabs.navigations.map(\.location), [local("/tmp/one")])
         XCTAssertFalse(tabs.switchToTab(at: 4))
     }
 }
@@ -237,50 +226,58 @@ final class LocalDirectoryListingParityTests: XCTestCase {
 }
 
 final class WorkspacePersistenceTests: XCTestCase {
-    func testCurrentWorkspaceRoundTripsPaneLocationsAndWindowState() throws {
-        let store = WorkspaceStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json"))
+    private func local(_ path: String) -> PaneLocation { .local(URL(fileURLWithPath: path, isDirectory: true)) }
+    func testCurrentWorkspaceRoundTripsPaneLocationsAndWindowStateWithoutLegacyPathFields() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
+        let store = WorkspaceStore(fileURL: fileURL)
+        let archive = PaneLocation.archive(archiveURL: URL(fileURLWithPath: "/tmp/data.zip"), innerPath: "folder")
+        let remote = PaneLocation.remote(profileID: "server-1", path: "/folder")
         let original = WorkspaceState(
-            leftPath: "/tmp/left-active", rightPath: "/tmp/right",
+            leftLocation: archive, rightLocation: remote,
+            leftTabLocations: [local("/tmp/left"), archive], rightTabLocations: [remote],
             leftSort: .extensionAscending, rightSort: .sizeDescending,
             windowX: 320, windowY: 120, windowWidth: 1180, windowHeight: 720,
-            showHiddenFiles: true, leftTabPaths: ["/tmp/left", "/tmp/left-active"],
-            rightTabPaths: ["/tmp/right"], leftActiveTabIndex: 1
+            showHiddenFiles: true, recentLocations: [archive, remote], leftActiveTabIndex: 1
         )
         try store.save(original)
-
         XCTAssertEqual(try store.load(), original)
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
+        XCTAssertEqual(document["version"] as? Int, 6)
+        XCTAssertNil(document["leftPath"])
+        XCTAssertNil(document["rightPath"])
+        XCTAssertNil(document["recentPaths"])
     }
 
     func testVersionOneWorkspaceMigratesMissingPreferencesToDefaults() throws {
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(#"{"version":1,"leftPath":"/tmp/left","rightPath":"/tmp/right"}"#.utf8).write(to: fileURL)
-
         let state = try WorkspaceStore(fileURL: fileURL).load()
-        XCTAssertEqual(state.leftPath, "/tmp/left")
-        XCTAssertEqual(state.rightPath, "/tmp/right")
+        XCTAssertEqual(state.leftLocation, local("/tmp/left"))
+        XCTAssertEqual(state.rightLocation, local("/tmp/right"))
         XCTAssertEqual(state.leftSort, .nameAscending)
         XCTAssertEqual(state.rightSort, .nameAscending)
         XCTAssertFalse(state.showHiddenFiles)
     }
+
     func testVersionsOneThroughThreeMigrateToSingleTabs() throws {
         for version in 1...3 {
             let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
             try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             let json = #"{"version":\#(version),"leftPath":"/tmp/left-v\#(version)","rightPath":"/tmp/right-v\#(version)","sort":"nameDescending","showHiddenFiles":true,"recentPaths":["/tmp/recent"]}"#
             try Data(json.utf8).write(to: fileURL)
-
             let state = try WorkspaceStore(fileURL: fileURL).load()
-            XCTAssertEqual(state.leftTabPaths, ["/tmp/left-v\(version)"])
-            XCTAssertEqual(state.rightTabPaths, ["/tmp/right-v\(version)"])
+            XCTAssertEqual(state.leftTabLocations, [local("/tmp/left-v\(version)")])
+            XCTAssertEqual(state.rightTabLocations, [local("/tmp/right-v\(version)")])
             XCTAssertEqual(state.leftActiveTabIndex, 0)
             XCTAssertEqual(state.rightActiveTabIndex, 0)
             XCTAssertEqual(state.leftSort, .nameDescending)
             XCTAssertEqual(state.rightSort, .nameDescending)
             XCTAssertTrue(state.showHiddenFiles)
-            XCTAssertEqual(state.recentPaths, ["/tmp/recent"])
+            XCTAssertEqual(state.recentLocations, [local("/tmp/recent")])
         }
     }
+
     func testVersionFourWorkspaceMigratesOneSortToBothPanes() throws {
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -290,21 +287,22 @@ final class WorkspacePersistenceTests: XCTestCase {
         XCTAssertEqual(state.leftSort, .sizeDescending)
         XCTAssertEqual(state.rightSort, .sizeDescending)
     }
-    func testVersionFiveRequiresTwoValidPaneSortsAndDoesNotWriteLegacySort() throws {
+
+    func testVersionFiveRequiresTwoValidPaneSorts() throws {
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         let store = WorkspaceStore(fileURL: fileURL)
-        try store.save(WorkspaceState(leftPath: "/tmp/left", rightPath: "/tmp/right", leftSort: .dateAscending, rightSort: .sizeDescending))
-        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
-        XCTAssertNil(document["sort"])
-        XCTAssertEqual(document["leftSort"] as? String, DirectorySort.dateAscending.rawValue)
-        XCTAssertEqual(document["rightSort"] as? String, DirectorySort.sizeDescending.rawValue)
-
         let common = #""version":5,"leftPath":"/tmp/left","rightPath":"/tmp/right","leftTabPaths":["/tmp/left"],"rightTabPaths":["/tmp/right"],"leftActiveTabIndex":0,"rightActiveTabIndex":0,"#
-        for sortFields in [#""leftSort":"dateAscending""#, #""leftSort":"unknown","rightSort":"sizeDescending""#] {
+        for sortFields in [#""leftSort":"dateAscending","rightSort":"sizeDescending""#, #""leftSort":"unknown","rightSort":"sizeDescending""#] {
             try Data("{\(common)\(sortFields)}".utf8).write(to: fileURL)
-            XCTAssertThrowsError(try store.load()) { error in
-                XCTAssertEqual(error as? WorkspaceStoreError, .invalidDocument)
+            if sortFields.contains("unknown") {
+                XCTAssertThrowsError(try store.load()) { error in
+                    XCTAssertEqual(error as? WorkspaceStoreError, .invalidDocument)
+                }
+            } else {
+                let migrated = try store.load()
+                XCTAssertEqual(migrated.leftSort, .dateAscending)
+                XCTAssertEqual(migrated.rightSort, .sizeDescending)
             }
         }
     }

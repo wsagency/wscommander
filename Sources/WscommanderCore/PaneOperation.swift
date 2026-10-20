@@ -122,70 +122,99 @@ public struct PaneFileOperations: Sendable {
     }
 
     private struct CopyResult { let reference: PaneEntryReference; let skipped: Bool }
-    private func copy(_ source: PaneEntryReference, destination: PaneLocation, conflict: ConflictResolver,
+    private func copy(_ source: PaneEntryReference, destination: PaneLocation, conflict: @escaping ConflictResolver,
                       progress: @escaping @Sendable (UInt64) -> Void) async throws -> CopyResult {
         switch (source, destination) {
         case (.local(let sourceURL), .local(let folder)):
             let target = folder.appendingPathComponent(sourceURL.lastPathComponent)
-            let resolution = try await resolveConflict(source, destination: .local(target), callback: conflict)
-            if resolution == .skip { return CopyResult(reference: .local(target), skipped: true) }
             let op = FileOperation.copy(sources: [sourceURL], destinationDirectory: folder)
-            let report = await local.perform(op, resolveConflict: { _ in resolution }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
+            let report = await local.perform(op, resolveConflict: { fileConflict in
+                let sourceReference = fileConflict.source.map(PaneEntryReference.local)
+                return await conflict(PaneFileConflict(source: sourceReference, destination: .local(fileConflict.destination)))
+            }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
             try check(report)
-            return CopyResult(reference: .local(target), skipped: false)
+            return CopyResult(reference: .local(target), skipped: report.items.first?.outcome == .skipped)
         case (.local(let sourceURL), .remote(let id, let path)):
             let target = Self.join(path, sourceURL.lastPathComponent)
-            let policy = try await remotePolicy(source, target: .remote(profileID: id, path: target), callback: conflict)
-            let out = try await remoteFileSystem(id).upload(from: sourceURL, to: target, conflict: policy) { progress($0.bytesTransferred) }
-            return CopyResult(reference: .remote(profileID: id, path: target), skipped: out == .skipped)
+            let destination = PaneEntryReference.remote(profileID: id, path: target)
+            let policy = try await remotePolicy(source, target: destination, callback: conflict)
+            let fs = try await remoteFileSystem(id)
+            let out = try await performRemoteTransfer(source: source, destination: destination, policy: policy, callback: conflict) { policy in
+                try await fs.upload(from: sourceURL, to: target, conflict: policy) { progress($0.bytesTransferred) }
+            }
+            return CopyResult(reference: destination, skipped: out == .skipped)
         case (.remote(let id, let path), .local(let folder)):
             let target = folder.appendingPathComponent((path as NSString).lastPathComponent)
-            let policy = try await remotePolicy(source, target: .local(target), callback: conflict)
-            let out = try await remoteFileSystem(id).download(from: path, to: target, conflict: policy) { progress($0.bytesTransferred) }
-            return CopyResult(reference: .local(target), skipped: out == .skipped)
+            let destination = PaneEntryReference.local(target)
+            let policy = try await remotePolicy(source, target: destination, callback: conflict)
+            let fs = try await remoteFileSystem(id)
+            let out = try await performRemoteTransfer(source: source, destination: destination, policy: policy, callback: conflict) { policy in
+                try await fs.download(from: path, to: target, conflict: policy) { progress($0.bytesTransferred) }
+            }
+            return CopyResult(reference: destination, skipped: out == .skipped)
         case (.archive(let archiveURL, let path), .local(let folder)):
             let archive = try await ArchiveDirectoryCache().archive(at: archiveURL)
-            let selected = archive.entries.filter { $0.path == path || $0.path.hasPrefix(path.hasSuffix("/") ? path : path + "/") }
+            let selected = path.isEmpty ? archive.entries : archive.entries.filter { $0.path == path || $0.path.hasPrefix(path.hasSuffix("/") ? path : path + "/") }
             guard !selected.isEmpty else { throw ZipArchiveError.invalidArchive("archive entry not found: \(path)") }
-            let target = folder.appendingPathComponent((path as NSString).lastPathComponent)
-            let policy = try await remotePolicy(source, target: .local(target), callback: conflict)
+            let target = path.isEmpty ? folder : folder.appendingPathComponent((path as NSString).lastPathComponent)
+            let policy: RemoteConflictPolicy = path.isEmpty ? .fail : try await remotePolicy(source, target: .local(target), callback: conflict)
             let zipPolicy: ZipConflictPolicy = policy == .replace ? .replace : (policy == .skip ? .skip : .fail)
             let extracted = try archive.extract(selected, to: folder, conflict: zipPolicy) { _, amount, _ in progress(amount) }
             return CopyResult(reference: .local(target), skipped: extracted.extracted.isEmpty && !extracted.skipped.isEmpty)
         case (.archive(let archiveURL, let path), .remote(let id, let remotePath)):
             let archive = try await ArchiveDirectoryCache().archive(at: archiveURL)
-            let selected = archive.entries.filter { $0.path == path || $0.path.hasPrefix(path.hasSuffix("/") ? path : path + "/") }
+            let selected = path.isEmpty ? archive.entries : archive.entries.filter { $0.path == path || $0.path.hasPrefix(path.hasSuffix("/") ? path : path + "/") }
             guard !selected.isEmpty else { throw ZipArchiveError.invalidArchive("archive entry not found: \(path)") }
             let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: staging) }
             try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
             _ = try archive.extract(selected, to: staging, conflict: .fail) { _, amount, _ in progress(amount) }
-            let root = staging.appendingPathComponent((path as NSString).lastPathComponent)
-            let policy = try await remotePolicy(source, target: .remote(profileID: id, path: Self.join(remotePath, root.lastPathComponent)), callback: conflict)
-            let uploaded = try await uploadTree(root, to: Self.join(remotePath, root.lastPathComponent), profileID: id, policy: policy, progress: progress)
-            return CopyResult(reference: .remote(profileID: id, path: Self.join(remotePath, root.lastPathComponent)), skipped: !uploaded)
+            let targetPath = path.isEmpty ? remotePath : Self.join(remotePath, (path as NSString).lastPathComponent)
+            let root = path.isEmpty ? staging : staging.appendingPathComponent(path)
+            let policy: RemoteConflictPolicy = path.isEmpty ? .fail : try await remotePolicy(source, target: .remote(profileID: id, path: targetPath), callback: conflict)
+            let uploaded = try await uploadTree(root, to: targetPath, profileID: id, policy: policy, createRoot: !path.isEmpty, progress: progress)
+            return CopyResult(reference: .remote(profileID: id, path: targetPath), skipped: !uploaded)
         case (.remote, .remote): throw PaneOperationFailure.unsupported("Remote-to-remote copy is unsupported")
         case (_, .archive): throw PaneOperationFailure.unsupported("Copying into an archive is unsupported")
         }
     }
+    private func performRemoteTransfer(
+        source: PaneEntryReference,
+        destination: PaneEntryReference,
+        policy: RemoteConflictPolicy,
+        callback: ConflictResolver,
+        transfer: @escaping @Sendable (RemoteConflictPolicy) async throws -> RemoteTransferOutcome
+    ) async throws -> RemoteTransferOutcome {
+        do {
+            return try await transfer(policy)
+        } catch RemoteFileSystemError.conflict {
+            guard policy == .fail else { throw RemoteFileSystemError.conflict(label(destination)) }
+            switch await callback(PaneFileConflict(source: source, destination: destination)) {
+            case .skip: return .skipped
+            case .replace: return try await transfer(.replace)
+            case .cancelRemaining: throw CancellationError()
+            }
+        }
+    }
+
     private func remotePolicy(_ source: PaneEntryReference, target: PaneEntryReference, callback: ConflictResolver) async throws -> RemoteConflictPolicy {
-        switch try await resolveConflict(source, destination: target, callback: callback) {
+        guard try await destinationExists(target) else { return .fail }
+        switch await callback(PaneFileConflict(source: source, destination: target)) {
         case .skip: return .skip
         case .replace: return .replace
         case .cancelRemaining: throw CancellationError()
         }
     }
-    private func resolveConflict(_ source: PaneEntryReference, destination: PaneEntryReference, callback: ConflictResolver) async throws -> ConflictResolution {
-        var exists = false
+
+    private func destinationExists(_ destination: PaneEntryReference) async throws -> Bool {
         switch destination {
-        case .local(let url): exists = FileManager.default.fileExists(atPath: url.path)
+        case .local(let url): return FileManager.default.fileExists(atPath: url.path)
         case .remote(let id, let path):
             let parent = (path as NSString).deletingLastPathComponent
             let name = (path as NSString).lastPathComponent
-            exists = try await remoteFileSystem(id).list(path: parent).contains { $0.name == name }
-        case .archive: return .cancelRemaining
+            return try await remoteFileSystem(id).list(path: parent).contains { $0.name == name }
+        case .archive: return false
         }
-        return exists ? await callback(PaneFileConflict(source: source, destination: destination)) : .replace
     }
     private func remoteFileSystem(_ id: String) async throws -> any RemoteFileSystem {
         guard let profile = remote.profile(profileID: id) else { throw RemoteFileSystemError.connectionLost("Remote profile is unavailable") }
@@ -217,6 +246,7 @@ public struct PaneFileOperations: Sendable {
 
 private extension PaneFileOperations {
     func uploadTree(_ root: URL, to destination: String, profileID: String, policy: RemoteConflictPolicy,
+                    createRoot: Bool = true,
                     progress: @escaping @Sendable (UInt64) -> Void) async throws -> Bool {
         let fs = try await remoteFileSystem(profileID)
         var isDirectory = ObjCBool(false)
@@ -224,7 +254,7 @@ private extension PaneFileOperations {
             throw PaneOperationFailure.failed("Extracted staging path is missing")
         }
         if isDirectory.boolValue {
-            try await fs.makeDirectory(path: destination)
+            if createRoot { try await fs.makeDirectory(path: destination) }
             guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
                 throw PaneOperationFailure.failed("Could not enumerate extracted archive content")
             }

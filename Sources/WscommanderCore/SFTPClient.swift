@@ -31,8 +31,8 @@ public actor SFTPClient: RemoteFileSystem {
         )
     }
 
-    /// Internal transport seam used by the local sftp-server integration tests.
-    init(profile: RemoteConnectionProfile, transport: any SFTPByteTransport) {
+    /// Creates an SFTP client with an injected packet transport.
+    public init(profile: RemoteConnectionProfile, transport: any SFTPByteTransport) {
         self.profile = profile
         self.transport = transport
     }
@@ -801,7 +801,7 @@ public actor SFTPClient: RemoteFileSystem {
     }
 }
 
-protocol SFTPByteTransport: Sendable {
+public protocol SFTPByteTransport: Sendable {
     func start() async throws
     func writePacket(_ packet: Data) async throws
     func readPacket() async throws -> SFTPPacket
@@ -1171,10 +1171,15 @@ private struct SFTPStatus {
     let message: String
 }
 
-struct SFTPPacket {
-    let type: UInt8
-    let id: UInt32?
-    let payload: Data
+public struct SFTPPacket: Sendable {
+    public let type: UInt8
+    public let id: UInt32?
+    public let payload: Data
+    public init(type: UInt8, id: UInt32?, payload: Data) {
+        self.type = type
+        self.id = id
+        self.payload = payload
+    }
 }
 
 private enum SFTPMessageType {

@@ -38,20 +38,28 @@ final class CommanderWorkspaceViewController: NSViewController {
     }
 }
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation {
     private var window: NSWindow!
     private var splitController: NSSplitViewController!
     private var leftPane: PaneViewController!
     private var rightPane: PaneViewController!
     private var store: WorkspaceStore!
+    private var remoteProfileStore: RemoteProfileStore!
+    private let remoteSessions = RemotePaneSessionRegistry()
+    private let remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
+    var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     private var operationPresenter = FileOperationPresenter()
     private var showHiddenFiles = false
     private var persistenceWorkItem: DispatchWorkItem?
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
     private var batchRenameWindowController: BatchRenameWindowController?
+    private var remoteConnectionWindowController: RemoteConnectionWindowController?
     private var fileInspectorWindowController: FileInspectorWindowController?
+    private var inspectorStagingURL: URL?
+    private var inspectorStagingRoots: Set<URL> = []
     private var operationSummaries: [FileOperationReport] = []
+    private var paneOperationSummaries: [PaneOperationReport] = []
     private var folderSelectionAfterSummary: (url: URL, pane: PaneViewController, name: String)?
     private var isShowingOperationSummary = false
     private var isTerminating = false
@@ -60,10 +68,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wscommander", isDirectory: true)
         store = WorkspaceStore(fileURL: support.appendingPathComponent("workspace.json"))
-        let saved = (try? store.load()) ?? WorkspaceState(leftPath: NSHomeDirectory(), rightPath: NSHomeDirectory())
+        remoteProfileStore = RemoteProfileStore(fileURL: support.appendingPathComponent("remote-profiles.json"))
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let saved = (try? store.load()) ?? WorkspaceState(leftLocation: .local(home), rightLocation: .local(home))
         showHiddenFiles = saved.showHiddenFiles
-        leftPane = PaneViewController(paneID: "left", tabPaths: saved.leftTabPaths, activeTabIndex: saved.leftActiveTabIndex, sort: saved.leftSort, showHidden: showHiddenFiles, recents: saved.recentPaths)
-        rightPane = PaneViewController(paneID: "right", tabPaths: saved.rightTabPaths, activeTabIndex: saved.rightActiveTabIndex, sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentPaths)
+        leftPane = PaneViewController(paneID: "left", tabLocations: saved.leftTabLocations, activeTabIndex: saved.leftActiveTabIndex,
+                                      sort: saved.leftSort, showHidden: showHiddenFiles, recents: saved.recentLocations, router: locationRouter())
+        rightPane = PaneViewController(paneID: "right", tabLocations: saved.rightTabLocations, activeTabIndex: saved.rightActiveTabIndex,
+                                       sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentLocations, router: locationRouter())
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
 
@@ -92,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.setFrame(savedFrame, display: false)
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
+        operationPresenter.configurePaneOperations(PaneFileOperations(remote: locationRouter().remote))
         window.makeKeyAndOrderFront(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         let splitView = splitController.splitView
@@ -118,6 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func windowWillClose(_ notification: Notification) {
+        guard notification.object as? NSWindow === window else { return }
         persistenceWorkItem?.cancel()
         persistWorkspace()
     }
@@ -126,17 +140,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private var activePane: PaneViewController { activePaneIndex == 0 ? leftPane : rightPane }
     private var otherPane: PaneViewController { activePaneIndex == 0 ? rightPane : leftPane }
+    private func locationRouter() -> PaneLocationRouter {
+        let remote = RemotePaneLocationProvider(profiles: remoteProfileStore?.load() ?? [],
+                                                sessions: remoteSessions,
+                                                credentials: remoteCredentials,
+                                                factory: remoteFileSystemFactory)
+        return PaneLocationRouter(remote: remote)
+    }
 
+    private func showRemoteConnectionWindow(profileID: String? = nil) {
+        let profiles = remoteProfileStore?.load() ?? []
+        let controller = RemoteConnectionWindowController(profiles: profiles, credentialStore: remoteCredentials, selectedProfileID: profileID)
+        controller.onConnect = { [weak self] profile, password in self?.connectRemote(profile, password: password) }
+        controller.onDisconnect = { [weak self] in self?.disconnectRemote() }
+        remoteConnectionWindowController = controller
+        controller.showWindow(self)
+        controller.window?.makeKeyAndOrderFront(self)
+    }
+    private func reconnectRemote(_ profileID: String) {
+        guard remoteProfileStore?.load().contains(where: { $0.id == profileID }) == true else {
+            activePane.setStatus("The saved remote profile is unavailable. Open Connect to choose another profile.")
+            return
+        }
+        showRemoteConnectionWindow(profileID: profileID)
+    }
+    private func connectRemote(_ profile: RemoteConnectionProfile, password: String?) {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                if profile.protocolKind == .ftp, let password, !password.isEmpty {
+                    try await remoteCredentials.setPassword(password, for: profile.id)
+                }
+                try remoteProfileStore.upsert(profile)
+                let router = locationRouter()
+                leftPane.router = router
+                rightPane.router = router
+                operationPresenter.configurePaneOperations(PaneFileOperations(remote: router.remote))
+                try await router.remote.connect(profileID: profile.id)
+                let location = PaneLocation.remote(profileID: profile.id, path: profile.initialPath)
+                activePane.goToLocation(location)
+                activePane.setStatus("Connected to \(router.displayString(for: location))")
+                persistWorkspace()
+            } catch {
+                activePane.setStatus(error.localizedDescription)
+            }
+        }
+    }
+    private func disconnectRemote() {
+        guard case .remote(let profileID, _) = activePane.navigation.location else {
+            activePane.setStatus("The active pane is not remote.")
+            return
+        }
+        Task { @MainActor in
+            await remoteSessions.disconnect(profileID: profileID)
+            activePane.refresh()
+            activePane.setStatus("Remote location disconnected.")
+        }
+    }
     private func wire(_ pane: PaneViewController, index: Int) {
         pane.onActivate = { [weak self] in self?.setActivePane(index) }
         pane.onSwitchPane = { [weak self] in self?.switchPane() }
         pane.onNavigationChanged = { [weak self] in self?.persistWorkspace() }
+        pane.onReconnectRemote = { [weak self] profileID in self?.reconnectRemote(profileID) }
         pane.onCopy = { [weak self] in self?.copySelection() }
         pane.onMove = { [weak self] in self?.moveSelection() }
         pane.onRename = { [weak self] in self?.renameSelection() }
         pane.onCreateFolder = { [weak self] in self?.createFolder() }
         pane.onTrash = { [weak self] in self?.trashSelection() }
         pane.onInspect = { [weak self] in self?.inspectSelectedFile(nil) }
+        pane.onPack = { [weak self] in self?.packSelection() }
+        pane.onUnpack = { [weak self] in self?.unpackSelection() }
         pane.onEdit = { [weak self] in self?.editSelectedFile(nil) }
         pane.onCreateTextFile = { [weak self] in self?.createTextFile(nil) }
         pane.onSortChanged = { [weak self] in self?.persistWorkspace() }
@@ -144,6 +217,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         pane.onUnselectGroup = { [weak self] in self?.promptForGroupSelection(selecting: false) }
         pane.onInvertSelection = { [weak self] in self?.activePane.invertSelection() }
     }
+    @objc private func openRemoteConnection(_ sender: Any?) { showRemoteConnectionWindow() }
+    @objc private func disconnectRemoteCommand(_ sender: Any?) { disconnectRemote() }
 
     private func setActivePane(_ index: Int) {
         activePaneIndex = index
@@ -197,12 +272,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func goForward(_ sender: Any?) { activePane.goForward() }
     @objc private func openLocation(_ sender: Any?) { activePane.focusPathField() }
     @objc private func find(_ sender: Any?) {
-        let root = activePane.navigation.location
+        guard case .local(let root) = activePane.navigation.location else {
+            activePane.setStatus("Find Files is available only for local locations.")
+            return
+        }
+        let selectedDirectories = activePane.selectedEntries.filter(\.isDirectory)
+        let selectedRoots = activePane.localURLs(for: selectedDirectories)
         if let searchWindowController {
             searchWindowController.setRoot(root)
+            searchWindowController.setSelectedRoots(selectedRoots)
             searchWindowController.showWindow(self)
         } else {
             let controller = SearchWindowController(root: root)
+            controller.revealHandler = { [weak self] fileURL in
+                self?.activePane.reveal(fileURL)
+            }
+            controller.setSelectedRoots(selectedRoots)
             searchWindowController = controller
             controller.showWindow(self)
         }
@@ -214,9 +299,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func createFolder(_ sender: Any? = nil) { createFolder() }
     @objc private func trashSelection(_ sender: Any? = nil) { trashSelection() }
     @objc private func batchRenameSelection(_ sender: Any?) {
-        let selection = activePane.selectedEntries.map(\.url)
-        guard !selection.isEmpty else {
-            activePane.setStatus("Select one or more items for batch rename.")
+        let selected = activePane.selectedEntries
+        let selection = activePane.localURLs(for: selected)
+        guard !selection.isEmpty, selection.count == selected.count else {
+            activePane.setStatus("Batch Rename is available only for selected local files.")
             return
         }
         if let controller = batchRenameWindowController {
@@ -239,34 +325,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Select one file to inspect.")
             return
         }
+        if let local = activePane.localURLs(for: [entry]).first {
+            presentInspector(for: local, orderedFileURLs: activePane.orderedFileURLs)
+            return
+        }
+        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-inspect-\(UUID().uuidString)", isDirectory: true)
+        do { try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false) }
+        catch { activePane.setStatus("Could not prepare inspection: \(error.localizedDescription)"); return }
+        run(PaneOperation.copy([entry.reference], to: .local(staging))) { [weak self] report in
+            guard let self else { try? FileManager.default.removeItem(at: staging); return }
+            guard report.succeeded else { try? FileManager.default.removeItem(at: staging); return }
+            let materializedPath: String
+            switch entry.reference {
+            case .archive(_, let path): materializedPath = path
+            case .remote(_, let path): materializedPath = (path as NSString).lastPathComponent
+            case .local(let url): materializedPath = url.lastPathComponent
+            }
+            self.inspectorStagingRoots.insert(staging)
+            let materialized = staging.appendingPathComponent(materializedPath)
+            self.presentInspector(for: materialized, orderedFileURLs: [materialized])
+        }
+    }
+    private func presentInspector(for url: URL, orderedFileURLs: [URL]) {
         let controller: FileInspectorWindowController
         if let existing = fileInspectorWindowController {
             controller = existing
-            controller.inspect(entry.url)
+            controller.inspect(url, orderedFileURLs: orderedFileURLs)
         } else {
-            controller = FileInspectorWindowController(url: entry.url)
+            controller = FileInspectorWindowController(url: url, orderedFileURLs: orderedFileURLs)
             fileInspectorWindowController = controller
+        }
+        controller.onWillClose = { [weak self] in
+            guard let self else { return }
+            for root in inspectorStagingRoots { try? FileManager.default.removeItem(at: root) }
+            inspectorStagingRoots.removeAll()
         }
         controller.showWindow(self)
         controller.window?.makeKeyAndOrderFront(self)
     }
     @objc private func editSelectedFile(_ sender: Any?) {
-        guard let entry = activePane.selectedEntries.first, !entry.isDirectory else {
-            activePane.setStatus("Select one text file to edit.")
+        guard let entry = activePane.selectedEntries.first, !entry.isDirectory,
+              let url = activePane.localURLs(for: [entry]).first else {
+            activePane.setStatus("Edit is available only for local text files.")
             return
         }
-        let type = UTType(filenameExtension: entry.url.pathExtension)
+        let type = UTType(filenameExtension: url.pathExtension)
         guard type?.conforms(to: .text) == true else {
             activePane.setStatus("The selected file is not recognized as plain text.")
             return
         }
-        NSWorkspace.shared.open(entry.url)
+        NSWorkspace.shared.open(url)
     }
 
     @objc private func createTextFile(_ sender: Any?) {
         promptForName(title: "New Text File", message: "Enter a file name.", initialValue: "New Text File.txt") { [weak self] value in
             guard let self, let name = self.validName(value, in: self.activePane) else { return }
-            let url = self.activePane.navigation.location.appendingPathComponent(name)
+            guard case .local(let directory) = self.activePane.navigation.location else {
+                self.activePane.setStatus("New text files can only be created in local folders.")
+                return
+            }
+            let url = directory.appendingPathComponent(name)
             let descriptor = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH))
             guard descriptor >= 0 else {
                 self.activePane.setStatus("Could not create \(name); an item with that name may already exist.")
@@ -277,23 +395,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 return
             }
             self.activePane.refresh()
-            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true {
-                NSWorkspace.shared.open(url)
-            } else {
-                self.activePane.setStatus("Created \(name); choose a text-file extension to edit it.")
-            }
+            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true { NSWorkspace.shared.open(url) }
+            else { self.activePane.setStatus("Created \(name); choose a text-file extension to edit it.") }
         }
     }
 
     @objc private func quickLook(_ sender: Any?) { activePane.toggleQuickLook() }
 
     @objc private func revealInFinder(_ sender: Any?) {
-        let selected = activePane.selectedEntries.map(\.url)
-        NSWorkspace.shared.activateFileViewerSelecting(selected.isEmpty ? [activePane.navigation.location] : selected)
+        let selected = activePane.localURLs(for: activePane.selectedEntries)
+        let urls: [URL]
+        if selected.count == activePane.selectedEntries.count && !selected.isEmpty { urls = selected }
+        else if case .local(let url) = activePane.navigation.location { urls = [url] }
+        else { activePane.setStatus("Finder reveal is available only for local locations."); return }
+        NSWorkspace.shared.activateFileViewerSelecting(urls)
     }
 
     @objc private func openInTerminal(_ sender: Any?) {
-        let location = activePane.terminalLocation
+        guard case .local(let location) = activePane.terminalLocation else {
+            activePane.setStatus("Terminal is available only for local locations.")
+            return
+        }
         let configuration = NSWorkspace.OpenConfiguration()
         let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
         NSWorkspace.shared.open([location], withApplicationAt: terminal, configuration: configuration) { [weak self] _, error in
@@ -320,27 +442,104 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func copySelection() {
-        let selected = activePane.selectedEntries.map(\.url)
+        let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus("Select one or more items to copy."); return }
-        run(.copy(sources: selected, destinationDirectory: otherPane.navigation.location))
+        run(PaneOperation.copy(selected.map(\.reference), to: otherPane.navigation.location))
     }
 
     private func moveSelection() {
-        let selected = activePane.selectedEntries.map(\.url)
+        guard activePane.currentCapabilities.contains(.write) else { activePane.setStatus("This location is read-only."); return }
+        let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus("Select one or more items to move."); return }
-        run(.move(sources: selected, destinationDirectory: otherPane.navigation.location))
+        run(PaneOperation.move(selected.map(\.reference), to: otherPane.navigation.location))
+    }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        let location = activePane.navigation.location
+        let isLocal: Bool
+        if case .local = location { isLocal = true } else { isLocal = false }
+        if menuItem.action == #selector(renameSelection(_:)) { return activePane.currentCapabilities.contains(.rename) }
+        if menuItem.action == #selector(createFolder(_:)) { return activePane.currentCapabilities.contains(.create) }
+        if menuItem.action == #selector(trashSelection(_:)) { return activePane.currentCapabilities.contains(.delete) }
+        if menuItem.action == #selector(moveSelection(_:)) { return activePane.currentCapabilities.contains(.write) }
+        if menuItem.action == #selector(editSelectedFile(_:)) ||
+           menuItem.action == #selector(revealInFinder(_:)) ||
+           menuItem.action == #selector(openInTerminal(_:)) ||
+           menuItem.action == #selector(shareSelection(_:)) ||
+           menuItem.action == #selector(batchRenameSelection(_:)) { return isLocal }
+        if menuItem.action == #selector(packSelectionMenu(_:)) || menuItem.action == #selector(unpackSelectionMenu(_:)) { return isLocal }
+        return true
+    }
+
+    private func packSelection() {
+        let entries = activePane.selectedEntries
+        let sources = activePane.localURLs(for: entries)
+        guard !sources.isEmpty, sources.count == entries.count else {
+            activePane.setStatus("Pack is currently available for local selections.")
+            return
+        }
+        promptForArchiveName { [weak self] name, method in
+            guard let self, let name, let valid = self.validName(name, in: self.activePane) else { return }
+            let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-pack-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+                let zip = staging.appendingPathComponent(valid.hasSuffix(".zip") ? valid : valid + ".zip")
+                _ = try ZipArchiveWriter.create(from: sources, at: zip, method: method)
+                self.run(PaneOperation.copy([.local(zip)], to: self.otherPane.navigation.location)) { _ in
+                    try? FileManager.default.removeItem(at: staging)
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: staging)
+                self.activePane.setStatus("Could not create archive: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    private func unpackSelection() {
+        let selected = activePane.selectedEntries
+        let archives: [PaneEntryReference] = selected.compactMap { entry -> PaneEntryReference? in
+            guard case .local(let url) = entry.reference, url.pathExtension.lowercased() == "zip" else { return nil }
+            return .archive(archiveURL: url, path: "")
+        }
+        guard !archives.isEmpty else {
+            activePane.setStatus("Select one or more local ZIP archives to unpack.")
+            return
+        }
+        run(PaneOperation.extract(archives, to: otherPane.navigation.location))
+    }
+
+    @objc private func packSelectionMenu(_ sender: Any?) { packSelection() }
+    @objc private func unpackSelectionMenu(_ sender: Any?) { unpackSelection() }
+    private func promptForArchiveName(completion: @escaping (String?, ZipCompressionMethod) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Pack Selection"
+        alert.informativeText = "Enter an archive name and compression method."
+        alert.addButton(withTitle: "Pack")
+        alert.addButton(withTitle: "Cancel")
+        let name = NSTextField(string: "Archive.zip")
+        let method = NSPopUpButton()
+        method.addItems(withTitles: ["Deflate", "Store"])
+        name.setAccessibilityIdentifier("pack-archive-name")
+        method.setAccessibilityIdentifier("pack-compression")
+        let accessory = NSStackView(views: [name, method])
+        accessory.orientation = .vertical
+        accessory.spacing = 8
+        alert.accessoryView = accessory
+        alert.beginSheetModal(for: window) { response in
+            guard response == .alertFirstButtonReturn else { completion(nil, .deflate); return }
+            completion(name.stringValue, method.indexOfSelectedItem == 0 ? .deflate : .store)
+        }
     }
 
     private func renameSelection() {
         let selected = activePane.selectedEntries
+        guard activePane.currentCapabilities.contains(.rename) else { activePane.setStatus("This location is read-only."); return }
         guard selected.count == 1, let entry = selected.first else {
             activePane.setStatus("Select exactly one item to rename.")
             return
         }
         promptForName(title: "Rename Item", message: "Enter the new name for \(entry.name).", initialValue: entry.name) { [weak self] name in
             guard let self, let name = self.validName(name, in: self.activePane) else { return }
-            let destination = entry.url.deletingLastPathComponent().appendingPathComponent(name, isDirectory: entry.isDirectory)
-            self.run(.rename(source: entry.url, destination: destination))
+            self.run(PaneOperation.rename(entry.reference, to: name))
         }
     }
 
@@ -353,15 +552,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
     private func createFolder() {
+        guard activePane.currentCapabilities.contains(.create) else {
+            activePane.setStatus("This location does not support creating directories.")
+            return
+        }
         promptForName(title: "New Folder", message: "Enter a name for the new folder.", initialValue: "") { [weak self] name in
             guard let self, let name = self.validName(name, in: self.activePane) else { return }
             let pane = self.activePane
-            let location = pane.navigation.location.appendingPathComponent(name, isDirectory: true)
             pane.selectEntry(named: name)
-            self.folderSelectionAfterSummary = (location, pane, name)
-            self.run(.createDirectory(at: location)) { pane.refresh(selecting: name) }
+            self.run(PaneOperation.createDirectory(named: name, in: pane.navigation.location)) { _ in pane.refresh(selecting: name) }
         }
-
     }
     private func validName(_ input: String?, in pane: PaneViewController) -> String? {
         guard let name = input?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -389,17 +589,101 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func trashSelection() {
-        let selected = activePane.selectedEntries.map(\.url)
-        guard !selected.isEmpty else { activePane.setStatus("Select one or more items to move to Trash."); return }
+        let selected = activePane.selectedEntries
+        guard !selected.isEmpty else { activePane.setStatus("Select one or more items to delete."); return }
+        if case .archive = activePane.navigation.location {
+            activePane.setStatus("Archives are read-only.")
+            return
+        }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Move \(selected.count) item(s) to the Trash?"
-        alert.informativeText = "Items can be restored from the Trash until it is emptied."
-        alert.addButton(withTitle: "Move to Trash")
+        alert.messageText = "Delete \(selected.count) item(s)?"
+        alert.informativeText = "Deleted items cannot be restored."
+        alert.addButton(withTitle: "Delete")
         alert.addButton(withTitle: "Cancel")
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
-            self.run(.trash(sources: selected))
+            if case .local = self.activePane.navigation.location {
+                let urls = self.activePane.localURLs(for: selected)
+                guard urls.count == selected.count else { return }
+                self.run(.trash(sources: urls))
+            } else {
+                self.run(PaneOperation.delete(selected.map(\.reference)))
+            }
+        }
+    }
+    private func run(_ operation: PaneOperation, afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
+        operationPresenter.run(operation, in: window) { [weak self] report in
+            guard let self else { return }
+            leftPane.refresh()
+            rightPane.refresh()
+            afterRefresh?(report)
+            let failures = report.items.filter {
+                if case .failed = $0.outcome { return true }
+                if case .unsupported = $0.outcome { return true }
+                return false
+            }.count
+            let cancelled = report.wasCancelled || report.items.contains { $0.outcome == .cancelled }
+            let firstIssue = report.items.compactMap { item -> String? in
+                switch item.outcome {
+                case .failed(let message), .unsupported(let message): message
+                default: nil
+                }
+            }.first
+            if let unsupported = report.items.compactMap({ item -> String? in
+                if case .unsupported(let message) = item.outcome { return message }
+                return nil
+            }).first {
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Unsupported operation"
+                alert.informativeText = unsupported
+                alert.addButton(withTitle: "OK")
+                alert.beginSheetModal(for: window)
+                return
+            }
+            activePane.setStatus(cancelled ? "Operation cancelled." : (failures > 0 ? firstIssue ?? "Operation finished with issues." : "Operation complete."))
+            if !isTerminating { showPaneOperationSummary(report) }
+        }
+    }
+
+    private func showPaneOperationSummary(_ report: PaneOperationReport) {
+        paneOperationSummaries.append(report)
+        presentNextPaneOperationSummary()
+    }
+    private func presentNextPaneOperationSummary() {
+        guard !isTerminating, window.attachedSheet == nil, !isShowingOperationSummary,
+              let report = paneOperationSummaries.first else { return }
+        paneOperationSummaries.removeFirst()
+        let lines = report.items.map { item -> String in
+            let name: String
+            switch item.source ?? item.destination {
+            case .local(let url): name = url.lastPathComponent
+            case .archive(_, let path), .remote(_, let path): name = (path as NSString).lastPathComponent
+            case nil: name = "Folder"
+            }
+            switch item.outcome {
+            case .completed: return "\(name) — Completed"
+            case .skipped: return "\(name) — Skipped"
+            case .cancelled: return "\(name) — Cancelled"
+            case .failed(let message), .unsupported(let message): return "\(name) — \(message)"
+            }
+        }
+        let hasFailure = report.items.contains { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }
+        let alert = NSAlert()
+        alert.alertStyle = hasFailure ? .warning : (report.wasCancelled ? .warning : .informational)
+        alert.messageText = report.wasCancelled ? "Operation cancelled" : (hasFailure ? "Operation finished with issues" : "Operation complete")
+        alert.informativeText = lines.isEmpty ? "No items were selected." : lines.joined(separator: "\n")
+        let button = alert.addButton(withTitle: "OK")
+        button.setAccessibilityIdentifier("operation-summary-acknowledge")
+        isShowingOperationSummary = true
+        alert.beginSheetModal(for: window) { [weak self] _ in
+            guard let self else { return }
+            isShowingOperationSummary = false
+            DispatchQueue.main.async { [weak self] in
+                self?.presentNextPaneOperationSummary()
+                self?.presentNextOperationSummary()
+            }
         }
     }
 
@@ -458,12 +742,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func persistWorkspace() {
         guard let window, let leftPane, let rightPane, let store else { return }
-        let recent = Array((leftPane.recentPaths + rightPane.recentPaths).reduce(into: [URL]()) { result, url in
-            if !result.contains(url) { result.append(url) }
-        }.suffix(20)).map(\.path)
+        let recent = Array((leftPane.recentLocations + rightPane.recentLocations).reduce(into: [PaneLocation]()) { result, location in
+            if !result.contains(location) { result.append(location) }
+        }.suffix(20))
         let state = WorkspaceState(
-            leftPath: leftPane.navigation.location.path,
-            rightPath: rightPane.navigation.location.path,
+            leftLocation: leftPane.navigation.location,
+            rightLocation: rightPane.navigation.location,
+            leftTabLocations: leftPane.tabs.navigations.map(\.location),
+            rightTabLocations: rightPane.tabs.navigations.map(\.location),
             leftSort: leftPane.sort,
             rightSort: rightPane.sort,
             windowX: window.frame.minX,
@@ -471,9 +757,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             windowWidth: window.frame.width,
             windowHeight: window.frame.height,
             showHiddenFiles: showHiddenFiles,
-            recentPaths: recent,
-            leftTabPaths: leftPane.tabs.navigations.map { $0.location.path },
-            rightTabPaths: rightPane.tabs.navigations.map { $0.location.path },
+            recentLocations: recent,
             leftActiveTabIndex: leftPane.tabs.activeIndex,
             rightActiveTabIndex: rightPane.tabs.activeIndex
         )
@@ -543,11 +827,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let search = file.addItem(withTitle: "Find…", action: #selector(find(_:)), keyEquivalent: "f")
         search.keyEquivalentModifierMask = .command
         search.target = self
+        let connectF = file.addItem(withTitle: "Connect to Remote…", action: #selector(openRemoteConnection(_:)), keyEquivalent: "f")
+        connectF.keyEquivalentModifierMask = .control
+        connectF.target = self
+        let connectN = file.addItem(withTitle: "Connect to Saved Remote…", action: #selector(openRemoteConnection(_:)), keyEquivalent: "n")
+        connectN.keyEquivalentModifierMask = .control
+        connectN.target = self
+        let disconnect = file.addItem(withTitle: "Disconnect Remote", action: #selector(disconnectRemoteCommand(_:)), keyEquivalent: "")
+        disconnect.target = self
         file.addItem(.separator())
         let copy = file.addItem(withTitle: "Copy to Other Pane", action: #selector(copySelection(_:)), keyEquivalent: "")
         copy.target = self
         let move = file.addItem(withTitle: "Move to Other Pane", action: #selector(moveSelection(_:)), keyEquivalent: "")
         move.target = self
+        let pack = file.addItem(withTitle: "Pack…", action: #selector(packSelectionMenu(_:)), keyEquivalent: "\u{F704}")
+        pack.keyEquivalentModifierMask = .option
+        pack.target = self
+        let unpack = file.addItem(withTitle: "Unpack…", action: #selector(unpackSelectionMenu(_:)), keyEquivalent: "\u{F708}")
+        unpack.keyEquivalentModifierMask = .option
+        unpack.target = self
         let rename = file.addItem(withTitle: "Rename…", action: #selector(renameSelection(_:)), keyEquivalent: "")
         rename.target = self
         let batchRename = file.addItem(withTitle: "Batch Rename…", action: #selector(batchRenameSelection(_:)), keyEquivalent: "m")

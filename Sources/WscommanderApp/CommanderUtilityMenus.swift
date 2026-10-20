@@ -3,7 +3,7 @@ import WscommanderCore
 import UniformTypeIdentifiers
 
 @MainActor
-final class CommanderUtilityMenus: NSObject {
+final class CommanderUtilityMenus: NSObject, NSMenuItemValidation {
     private static var retained: CommanderUtilityMenus?
     private let activePane: () -> PaneViewController
     private let otherPane: () -> PaneViewController
@@ -54,7 +54,41 @@ final class CommanderUtilityMenus: NSObject {
     }
 
     private var pane: PaneViewController { activePane() }
-    private var files: [URL] { pane.selectedEntries.map(\.url) }
+    private var localDirectory: URL? { localDirectory(for: pane) }
+    private func localDirectory(for pane: PaneViewController) -> URL? {
+        guard case .local(let url) = pane.navigation.location else { return nil }
+        return url
+    }
+    private var selectedLocalEntries: [(PaneEntry, URL)] {
+        pane.selectedEntries.compactMap { entry in
+            guard case .local(let url) = entry.reference else { return nil }
+            return (entry, url)
+        }
+    }
+    private var files: [URL] { selectedLocalEntries.map { $0.1 } }
+    private var selectedFileEntries: [FileEntry] {
+        selectedLocalEntries.map { selection in
+            let (entry, url) = selection
+            return FileEntry(url: url, name: entry.name, isDirectory: entry.isDirectory,
+                             size: Int64(clamping: entry.size ?? 0), modifiedAt: entry.modifiedAt)
+        }
+    }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard localDirectory(for: pane) != nil, let action = menuItem.action else { return false }
+        if action == #selector(synchronize(_:)) {
+            return localDirectory(for: leftPane()) != nil && localDirectory(for: rightPane()) != nil
+        }
+        let requiresOtherPane: [Selector] = [
+            #selector(splitFile(_:)), #selector(combineFiles(_:)),
+            #selector(createSymbolicLink(_:)), #selector(createHardLink(_:)),
+            #selector(encodeFile(_:)), #selector(decodeFile(_:))
+        ]
+        if requiresOtherPane.contains(action) { return localDirectory(for: otherPane()) != nil }
+        if action == #selector(compareFiles(_:)) {
+            return selectedLocalEntries.count >= 2 || localDirectory(for: otherPane()) != nil
+        }
+        return true
+    }
     private func showError(_ error: Error) { alert("Operation Failed", error.localizedDescription) }
     private func alert(_ title: String, _ message: String) {
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = message; alert.alertStyle = .informational
@@ -83,8 +117,9 @@ final class CommanderUtilityMenus: NSObject {
         }
     }
     private func chooseFile(_ title: String, directory: URL? = nil) -> URL? {
+        guard let localDirectory else { return nil }
         let panel = NSOpenPanel(); panel.title = title; panel.canChooseFiles = true; panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
-        panel.directoryURL = directory ?? pane.navigation.location
+        panel.directoryURL = directory ?? localDirectory
         return panel.runModal() == .OK ? panel.url : nil
     }
     private func run<T: Sendable>(_ title: String, operation: @escaping @Sendable () async throws -> T, completion: @escaping @MainActor (Result<T, Error>) -> Void) {
@@ -131,24 +166,27 @@ final class CommanderUtilityMenus: NSObject {
         case "4 gb": size = 4 * 1_024 * 1_024 * 1_024
         default: guard let custom = UInt64(choice), custom > 0 else { alert("Split File", "Enter a listed preset or a positive byte count."); return }; size = custom
         }
-        let destination = otherPane().navigation.location
+        guard let destination = localDirectory(for: otherPane()) else { return }
         run("Splitting File") { _ = try FileUtilities.split(file, partSize: size, to: destination); return "Split \(file.lastPathComponent) into \(destination.path)." } completion: { [weak self] in self?.completed($0) }
     }
 
     @objc private func combineFiles(_ sender: Any?) {
         guard let part = files.first(where: { $0.path.hasSuffix(".001") || $0.path.hasSuffix(".crc") }) ?? chooseFile("Choose .001 or .crc file") else { return }
-        guard let name = prompt("Combine Files", message: "Output filename in the other pane.", value: part.deletingPathExtension().lastPathComponent) else { return }
-        let directory = otherPane().navigation.location; let output = directory.appendingPathComponent(name)
+        guard let directory = localDirectory(for: otherPane()),
+              let name = prompt("Combine Files", message: "Output filename in the other pane.", value: part.deletingPathExtension().lastPathComponent) else { return }
+        let output = directory.appendingPathComponent(name)
         let firstPart = part.pathExtension.lowercased() == "crc" ? part.deletingPathExtension().appendingPathExtension("001") : part
         run("Combining File") { _ = try FileUtilities.combine(firstPart: firstPart, to: output); return "Combined file written to \(output.path)." } completion: { [weak self] in self?.completed($0) }
     }
 
     @objc private func createChecksums(_ sender: Any?) {
-        let selected = files; guard !selected.isEmpty else { alert("Create Checksum Files", "Select one or more files."); return }
+        let selected = files
+        guard !selected.isEmpty else { alert("Create Checksum Files", "Select one or more local files."); return }
+        guard let directory = localDirectory else { return }
         guard let algorithmName = prompt("Create Checksum Files", message: "Algorithm: md5, sha1, sha256, or sha512.", value: "sha256"), let algorithm = Self.algorithm(algorithmName) else { return }
         let mode = prompt("Checksum Output", message: "Choose combined or per-file output.", value: "combined")?.lowercased()
         guard let mode, mode == "combined" || mode == "per-file" else { return }
-        let directory = pane.navigation.location; let base = pane.navigation.location
+        let base = directory
         if mode == "combined" {
             guard let name = prompt("Checksum Output", message: "Output filename.", value: "checksums.\(algorithmName.lowercased())") else { return }
             let output = directory.appendingPathComponent(name)
@@ -181,7 +219,12 @@ final class CommanderUtilityMenus: NSObject {
         let selected = files
         let pair: [URL]
         if selected.count >= 2 { pair = Array(selected.prefix(2)) }
-        else { let left = selected.first ?? chooseFile("Choose left file"); guard let left, let right = chooseFile("Choose right file", directory: otherPane().navigation.location) else { return }; pair = [left, right] }
+        else {
+            let left = selected.first ?? chooseFile("Choose left file")
+            guard let left, let directory = localDirectory(for: otherPane()),
+                  let right = chooseFile("Choose right file", directory: directory) else { return }
+            pair = [left, right]
+        }
         run("Comparing Files") {
             do { return UtilityComparison.text(try FileComparison.text(pair[0], pair[1])) }
             catch FileComparisonError.invalidText { return UtilityComparison.binary(try FileComparison.binary(pair[0], pair[1])) }
@@ -197,7 +240,7 @@ final class CommanderUtilityMenus: NSObject {
         }
     }
     @objc private func synchronize(_ sender: Any?) {
-        let left = leftPane().navigation.location; let right = rightPane().navigation.location
+        guard let left = localDirectory(for: leftPane()), let right = localDirectory(for: rightPane()) else { return }
         guard let recursiveText = prompt("Synchronize Directories", message: "Recursive comparison? Type yes or no.", value: "yes")?.lowercased(), recursiveText == "yes" || recursiveText == "no" else { return }
         guard let compareText = prompt("Synchronize Directories", message: "Compare file contents? Type yes or no.", value: "no")?.lowercased(), compareText == "yes" || compareText == "no" else { return }
         let recursive = recursiveText == "yes"; let compareContent = compareText == "yes"
@@ -236,7 +279,8 @@ final class CommanderUtilityMenus: NSObject {
 
 
     @objc private func findDuplicates(_ sender: Any?) {
-        let roots = files.isEmpty ? [pane.navigation.location] : files
+        guard let localDirectory else { return }
+        let roots = files.isEmpty ? [localDirectory] : files
         guard let sameNameAnswer = prompt("Find Duplicate Files", message: "Require the same filename? Type yes or no.", value: "no")?.lowercased() else { return }
         guard let minimumText = prompt("Find Duplicate Files", message: "Minimum file size in bytes (0 includes empty files).", value: "1"), let minimumSize = UInt64(minimumText) else { return }
         run("Finding Duplicate Files") {
@@ -248,12 +292,11 @@ final class CommanderUtilityMenus: NSObject {
             case .failure(let error): self.showError(error)
             case .success(let result):
                 UtilityDuplicateResultsWindowController.open(result, trashURLs: self.trashURLs, selectURLsInPane: { [weak self] urls in
-                    guard let self else { return (0, urls.map(\.lastPathComponent)) }
-                    let directory = self.pane.navigation.location.standardizedFileURL
-                    let inPaneURLs = urls.filter { $0.deletingLastPathComponent().standardizedFileURL == directory }
+                    guard let self, let directory = self.localDirectory else { return (0, urls.map(\.lastPathComponent)) }
+                    let inPaneURLs = urls.filter { $0.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL }
                     let names = Set(inPaneURLs.map(\.lastPathComponent))
                     let missing = self.pane.selectEntries(named: names)
-                    let outsidePane = urls.filter { $0.deletingLastPathComponent().standardizedFileURL != directory }.map(\.lastPathComponent)
+                    let outsidePane = urls.filter { $0.deletingLastPathComponent().standardizedFileURL != directory.standardizedFileURL }.map(\.lastPathComponent)
                     return (names.count - missing.count, Array(Set(missing + outsidePane)).sorted())
                 })
             }
@@ -336,7 +379,7 @@ final class CommanderUtilityMenus: NSObject {
     @objc private func createHardLink(_ sender: Any?) { createLink(hard: true) }
     private func createLink(hard: Bool) {
         guard let source = files.first ?? chooseFile("Choose link target"), let name = prompt(hard ? "Create Hard Link" : "Create Symbolic Link", message: hard ? "Link name in the other pane." : "Link name in the other pane.", value: source.lastPathComponent) else { return }
-        let destination = otherPane().navigation.location
+        guard let destination = localDirectory(for: otherPane()) else { return }
         if hard {
             run("Creating Hard Link") { try LinkCreation.hardLink(to: source, named: name, in: destination).path } completion: { [weak self] in self?.completed($0) }
         } else {
@@ -352,7 +395,8 @@ final class CommanderUtilityMenus: NSObject {
         guard let format = prompt(decode ? "Decode File" : "Encode File", message: "Format: base64 or uue.", value: "base64")?.lowercased(), format == "base64" || format == "uue" else { return }
         let fallbackName = source.lastPathComponent + (decode ? ".decoded" : (format == "uue" ? ".uue" : ".base64"))
         guard let outputName = prompt(decode ? "Decode File" : "Encode File", message: "Output filename in the other pane.", value: fallbackName) else { return }
-        let destination = otherPane().navigation.location.appendingPathComponent(outputName)
+        guard let outputDirectory = localDirectory(for: otherPane()) else { return }
+        let destination = outputDirectory.appendingPathComponent(outputName)
         run(decode ? "Decoding File" : "Encoding File") {
             if format == "uue" {
                 if decode { try FileEncoding.decodeUU(from: source, to: destination) }
@@ -370,29 +414,37 @@ final class CommanderUtilityMenus: NSObject {
     @objc private func copyPaths(_ sender: Any?) { copy(style: .fullPaths) }
     @objc private func copyDetails(_ sender: Any?) { copy(style: .detailed) }
     private func copy(style: ListingExportStyle) {
-        let selected = pane.selectedEntries; guard !selected.isEmpty else { alert("Copy Selection", "Select one or more items."); return }
-        NSPasteboard.general.clearContents(); NSPasteboard.general.setString(ListingExport.format(selected, style: style), forType: .string)
+        let selected = selectedFileEntries
+        guard !selected.isEmpty else { alert("Copy Selection", "Select one or more local items."); return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(ListingExport.format(selected, style: style), forType: .string)
     }
-    private func selectionURL(_ value: String) -> URL {
-        value.hasPrefix("/") ? URL(fileURLWithPath: value) : pane.navigation.location.appendingPathComponent(value)
+    private func selectionURL(_ value: String) -> URL? {
+        if value.hasPrefix("/") { return URL(fileURLWithPath: value) }
+        guard let localDirectory else { return nil }
+        return localDirectory.appendingPathComponent(value)
     }
     private func currentDirectoryEntries() throws -> [FileEntry] {
+        guard let localDirectory else {
+            throw NSError(domain: "CommanderUtilityMenus", code: 2, userInfo: [NSLocalizedDescriptionKey: "This utility requires a local pane."])
+        }
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-        return try FileManager.default.contentsOfDirectory(at: pane.navigation.location, includingPropertiesForKeys: Array(keys))
+        return try FileManager.default.contentsOfDirectory(at: localDirectory, includingPropertiesForKeys: Array(keys))
             .map { url in
                 let values = try url.resourceValues(forKeys: keys)
                 return FileEntry(url: url, name: url.lastPathComponent, isDirectory: values.isDirectory ?? false, size: Int64(values.fileSize ?? 0), modifiedAt: values.contentModificationDate)
             }
     }
     @objc private func saveSelection(_ sender: Any?) {
-        let selected = pane.selectedEntries; guard !selected.isEmpty else { alert("Save Selection", "Select one or more items."); return }
-        guard let value = prompt("Save Selection", message: "Enter a selection filename in the current pane, or an absolute path.", value: "selection.txt") else { return }
-        let url = selectionURL(value)
+        let selected = selectedFileEntries
+        guard !selected.isEmpty else { alert("Save Selection", "Select one or more local items."); return }
+        guard let value = prompt("Save Selection", message: "Enter a selection filename in the current pane, or an absolute path.", value: "selection.txt"),
+              let url = selectionURL(value) else { return }
         do { try ListingExport.saveSelection(selected, to: url); alert("Selection Saved", url.path) } catch { showError(error) }
     }
     @objc private func loadSelection(_ sender: Any?) {
         guard let value = prompt("Load Selection", message: "Enter a saved selection filename in the current pane, or an absolute path.", value: "selection.txt") else { return }
-        let url = selectionURL(value)
+        guard let url = selectionURL(value) else { return }
         do {
             let result = try ListingExport.restoreSelection(from: url, availableEntries: currentDirectoryEntries())
             applySelection(result, title: "Load Selection")
