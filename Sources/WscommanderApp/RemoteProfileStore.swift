@@ -1,13 +1,26 @@
+import Darwin
 import Foundation
 import WscommanderCore
 
 struct RemoteProfileStore: Sendable {
     private let fileURL: URL
     init(fileURL: URL) { self.fileURL = fileURL }
-    func load() -> [RemoteConnectionProfile] {
-        guard let data = try? Data(contentsOf: fileURL),
-              let profiles = try? JSONDecoder().decode([RemoteConnectionProfile].self, from: data) else { return [] }
-        return profiles
+    func load() throws -> [RemoteConnectionProfile] {
+        var info = stat()
+        guard lstat(fileURL.path, &info) == 0 else {
+            let code = errno
+            if code == ENOENT { return [] }
+            throw NSError(
+                domain: NSPOSIXErrorDomain,
+                code: Int(code),
+                userInfo: [
+                    NSLocalizedDescriptionKey: "\(fileURL.path): \(String(cString: strerror(code)))",
+                    NSFilePathErrorKey: fileURL.path
+                ]
+            )
+        }
+        let data = try Data(contentsOf: fileURL)
+        return try JSONDecoder().decode([RemoteConnectionProfile].self, from: data)
     }
     func save(_ profiles: [RemoteConnectionProfile]) throws {
         let data = try JSONEncoder().encode(profiles)
@@ -15,7 +28,7 @@ struct RemoteProfileStore: Sendable {
         try data.write(to: fileURL, options: .atomic)
     }
     func upsert(_ profile: RemoteConnectionProfile) throws {
-        var profiles = load()
+        var profiles = try load()
         if let index = profiles.firstIndex(where: { $0.id == profile.id }) { profiles[index] = profile }
         else { profiles.append(profile) }
         try save(profiles)

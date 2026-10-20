@@ -3,6 +3,24 @@ import CoreServices
 import os
 import WscommanderCore
 
+private struct SearchResultMetadata: Sendable {
+    let size: Int64?
+    let modifiedAt: Date?
+}
+
+private struct SearchDisplayResult: Sendable {
+    let result: DirectorySearchResult
+    let size: Int64?
+    let modifiedAt: Date?
+
+    var url: URL { result.url }
+}
+
+private struct SpotlightSearchResults: Sendable {
+    let report: DirectorySearchReport
+    let metadata: [URL: SearchResultMetadata]
+}
+
 @MainActor
 final class SearchWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     private var root: URL
@@ -43,7 +61,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     private let searchButton = NSButton(title: "Search", target: nil, action: nil)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     private let revealButton = NSButton(title: "Reveal in Finder", target: nil, action: nil)
-    private var results: [DirectorySearchResult] = []
+    private var results: [SearchDisplayResult] = []
     private var searchTask: Task<Void, Never>?
     private var searchGeneration = UUID()
     private let progressRelay = SearchProgressRelay()
@@ -101,18 +119,17 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             view.identifier = identifier
             return view
         }()
-        let attributes = try? FileManager.default.attributesOfItem(atPath: result.url.path)
         switch identifier.rawValue {
         case "name":
             cell.textField?.stringValue = result.url.lastPathComponent
         case "location":
             cell.textField?.stringValue = result.url.deletingLastPathComponent().path
         case "size":
-            let bytes = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
-            cell.textField?.stringValue = ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
+            cell.textField?.stringValue = result.size.map {
+                ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+            } ?? ""
         case "date":
-            let date = attributes?[.modificationDate] as? Date
-            cell.textField?.stringValue = date?.formatted(date: .numeric, time: .shortened) ?? ""
+            cell.textField?.stringValue = result.modifiedAt?.formatted(date: .numeric, time: .shortened) ?? ""
         default:
             cell.textField?.stringValue = ""
         }
@@ -287,9 +304,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             return
         }
         persistCurrentCriteria()
+        let generation = UUID()
         searchTask?.cancel()
         progressRelay.finish()
-        let generation = UUID()
         searchGeneration = generation
         results = []
         table.reloadData()
@@ -309,8 +326,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             defer { signposter.endInterval(indexed ? "Indexed Search" : "Direct Search", interval) }
             do {
                 let report: DirectorySearchReport
+                var metadata: [URL: SearchResultMetadata]
                 if indexed {
-                    report = try await SpotlightDirectorySearcher().search(request) { update in
+                    let indexedResults = try await SpotlightDirectorySearcher().search(request) { update in
                         relay.submit(update) { [weak self] progress in
                             Task { @MainActor [weak self] in
                                 guard let self, self.searchGeneration == generation else { return }
@@ -318,6 +336,8 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                             }
                         }
                     }
+                    report = indexedResults.report
+                    metadata = indexedResults.metadata
                 } else {
                     let worker = Task.detached(priority: .userInitiated) {
                         try SearchCriteria.walk(roots: roots, criteria: criteria) { update in
@@ -325,7 +345,13 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                                 Task { @MainActor [weak self] in
                                     guard let self, self.searchGeneration == generation else { return }
                                     let start = self.results.count
-                                    self.results.append(contentsOf: batch.map { DirectorySearchResult(url: $0.url, matches: [.name]) })
+                                    self.results.append(contentsOf: batch.map {
+                                        SearchDisplayResult(
+                                            result: DirectorySearchResult(url: $0.url, matches: [.name]),
+                                            size: Int64(clamping: $0.size),
+                                            modifiedAt: $0.modifiedAt
+                                        )
+                                    })
                                     if !batch.isEmpty {
                                         self.table.insertRows(at: IndexSet(integersIn: start..<self.results.count), withAnimation: [])
                                     }
@@ -334,15 +360,23 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                             }
                         }
                     }
-                    report = try await withTaskCancellationHandler {
+                    (report, metadata) = try await withTaskCancellationHandler {
                         let walk = try await worker.value
-                        return DirectorySearchReport(
+                        var metadata: [URL: SearchResultMetadata] = [:]
+                        for match in walk.matches {
+                            metadata[match.url] = SearchResultMetadata(
+                                size: Int64(clamping: match.size),
+                                modifiedAt: match.modifiedAt
+                            )
+                        }
+                        let report = DirectorySearchReport(
                             results: walk.matches.map { DirectorySearchResult(url: $0.url, matches: [.name]) },
                             issues: walk.issues.map { DirectorySearchIssue(url: $0.url, message: $0.message) },
                             visitedEntries: walk.visitedCount,
                             skippedBinaryFiles: 0,
                             skippedLargeFiles: 0
                         )
+                        return (report, metadata)
                     } onCancel: {
                         worker.cancel()
                     }
@@ -350,7 +384,14 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 guard !Task.isCancelled, searchGeneration == generation else { return }
                 searchGeneration = UUID()
                 progressRelay.finish()
-                results = report.results
+                results = report.results.map { result in
+                    let itemMetadata = metadata[result.url]
+                    return SearchDisplayResult(
+                        result: result,
+                        size: itemMetadata?.size,
+                        modifiedAt: itemMetadata?.modifiedAt
+                    )
+                }
                 table.reloadData()
                 setSearching(false)
                 let method = indexed ? "Indexed results (eventually consistent)" : "Complete results"
@@ -627,11 +668,11 @@ private final class SearchProgressRelay: @unchecked Sendable {
     }
 }
 
-private struct SpotlightDirectorySearcher: DirectorySearching {
+private struct SpotlightDirectorySearcher {
     func search(
         _ request: DirectorySearchRequest,
         progress: @escaping @Sendable (DirectorySearchProgress) -> Void
-    ) async throws -> DirectorySearchReport {
+    ) async throws -> SpotlightSearchResults {
         let worker = Task.detached(priority: .userInitiated) {
             try Self.perform(request, progress: progress)
         }
@@ -645,7 +686,7 @@ private struct SpotlightDirectorySearcher: DirectorySearching {
     private static func perform(
         _ request: DirectorySearchRequest,
         progress: @escaping @Sendable (DirectorySearchProgress) -> Void
-    ) throws -> DirectorySearchReport {
+    ) throws -> SpotlightSearchResults {
         try Task.checkCancellation()
         let escaped = request.query
             .replacingOccurrences(of: "\\", with: "\\\\")
@@ -687,6 +728,7 @@ private struct SpotlightDirectorySearcher: DirectorySearching {
         }
         try Task.checkCancellation()
         var results: [DirectorySearchResult] = []
+        var metadata: [URL: SearchResultMetadata] = [:]
         let count = MDQueryGetResultCount(query)
         for index in 0..<count {
             try Task.checkCancellation()
@@ -696,9 +738,20 @@ private struct SpotlightDirectorySearcher: DirectorySearching {
             let url = URL(fileURLWithPath: path).standardizedFileURL
             guard isWithinRoot(url, root: root), FileManager.default.fileExists(atPath: url.path) else { continue }
             results.append(DirectorySearchResult(url: url, matches: [request.includeContents ? .content : .name]))
+            metadata[url] = SearchResultMetadata(
+                size: (MDItemCopyAttribute(item, kMDItemFSSize) as? NSNumber)?.int64Value,
+                modifiedAt: MDItemCopyAttribute(item, kMDItemContentModificationDate) as? Date
+            )
         }
         progress(DirectorySearchProgress(visitedEntries: count, matchCount: results.count))
-        return DirectorySearchReport(results: results.sorted { $0.url.path < $1.url.path }, issues: [], visitedEntries: count, skippedBinaryFiles: 0, skippedLargeFiles: 0)
+        let report = DirectorySearchReport(
+            results: results.sorted { $0.url.path < $1.url.path },
+            issues: [],
+            visitedEntries: count,
+            skippedBinaryFiles: 0,
+            skippedLargeFiles: 0
+        )
+        return SpotlightSearchResults(report: report, metadata: metadata)
     }
 
     private static func isWithinRoot(_ url: URL, root: URL) -> Bool {

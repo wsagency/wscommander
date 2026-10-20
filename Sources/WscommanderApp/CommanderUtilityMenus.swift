@@ -424,38 +424,51 @@ final class CommanderUtilityMenus: NSObject, NSMenuItemValidation {
         guard let localDirectory else { return nil }
         return localDirectory.appendingPathComponent(value)
     }
-    private func currentDirectoryEntries() throws -> [FileEntry] {
-        guard let localDirectory else {
-            throw NSError(domain: "CommanderUtilityMenus", code: 2, userInfo: [NSLocalizedDescriptionKey: "This utility requires a local pane."])
-        }
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
-        return try FileManager.default.contentsOfDirectory(at: localDirectory, includingPropertiesForKeys: Array(keys))
-            .map { url in
-                let values = try url.resourceValues(forKeys: keys)
-                return FileEntry(url: url, name: url.lastPathComponent, isDirectory: values.isDirectory ?? false, size: Int64(values.fileSize ?? 0), modifiedAt: values.contentModificationDate)
-            }
-    }
     @objc private func saveSelection(_ sender: Any?) {
         let selected = selectedFileEntries
         guard !selected.isEmpty else { alert("Save Selection", "Select one or more local items."); return }
         guard let value = prompt("Save Selection", message: "Enter a selection filename in the current pane, or an absolute path.", value: "selection.txt"),
               let url = selectionURL(value) else { return }
-        do { try ListingExport.saveSelection(selected, to: url); alert("Selection Saved", url.path) } catch { showError(error) }
+        run("Saving Selection") {
+            try ListingExport.saveSelection(selected, to: url)
+            return url.path
+        } completion: { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let path): alert("Selection Saved", path)
+            case .failure(let error): showError(error)
+            }
+        }
     }
     @objc private func loadSelection(_ sender: Any?) {
-        guard let value = prompt("Load Selection", message: "Enter a saved selection filename in the current pane, or an absolute path.", value: "selection.txt") else { return }
-        guard let url = selectionURL(value) else { return }
-        do {
-            let result = try ListingExport.restoreSelection(from: url, availableEntries: currentDirectoryEntries())
-            applySelection(result, title: "Load Selection")
-        } catch { showError(error) }
+        guard let directory = localDirectory,
+              let value = prompt("Load Selection", message: "Enter a saved selection filename in the current pane, or an absolute path."),
+              let url = selectionURL(value) else { return }
+        run("Loading Selection") {
+            try ListingExport.restoreSelection(from: url, availableEntries: readCurrentDirectoryEntries(at: directory))
+        } completion: { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let selection): applySelection(selection, title: "Load Selection")
+            case .failure(let error): showError(error)
+            }
+        }
     }
     @objc private func restoreSelection(_ sender: Any?) {
-        guard let text = NSPasteboard.general.string(forType: .string) else { alert("Restore Selection", "Clipboard does not contain text."); return }
-        do {
-            let result = ListingExport.restoreSelection(fromText: text, availableEntries: try currentDirectoryEntries())
-            applySelection(result, title: "Restore Selection")
-        } catch { showError(error) }
+        guard let directory = localDirectory else { return }
+        guard let text = NSPasteboard.general.string(forType: .string) else {
+            alert("Restore Selection", "Clipboard does not contain text.")
+            return
+        }
+        run("Restoring Selection") {
+            ListingExport.restoreSelection(fromText: text, availableEntries: try readCurrentDirectoryEntries(at: directory))
+        } completion: { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .success(let selection): applySelection(selection, title: "Restore Selection")
+            case .failure(let error): showError(error)
+            }
+        }
     }
     private func applySelection(_ result: SelectionRestoreResult, title: String) {
         let names = Set(result.selectedEntries.map(\.name))
@@ -469,6 +482,21 @@ final class CommanderUtilityMenus: NSObject, NSMenuItemValidation {
 
 private extension String {
     static let separator = "<separator>"
+}
+
+private func readCurrentDirectoryEntries(at localDirectory: URL) throws -> [FileEntry] {
+    let keys: Set<URLResourceKey> = [.isDirectoryKey, .fileSizeKey, .contentModificationDateKey]
+    return try FileManager.default.contentsOfDirectory(at: localDirectory, includingPropertiesForKeys: Array(keys))
+        .map { url in
+            let values = try url.resourceValues(forKeys: keys)
+            return FileEntry(
+                url: url,
+                name: url.lastPathComponent,
+                isDirectory: values.isDirectory ?? false,
+                size: Int64(values.fileSize ?? 0),
+                modifiedAt: values.contentModificationDate
+            )
+        }
 }
 private struct UtilitySyncPreview: Sendable {
     let comparisons: [SyncComparison]
@@ -594,13 +622,19 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
     private var lines: [TextDiffLine]
     private var differences: [Int] = []
     private var differenceCursor = -1
+    private var comparisonGeneration = UUID()
+    private var comparisonTask: Task<Void, Never>?
 
     static func open(left: URL, right: URL, lines: [TextDiffLine]) {
         let controller = UtilityTextDiffWindowController(left: left, right: right, lines: lines)
         retainedControllers.append(controller)
         controller.showWindow(nil)
     }
-    func windowWillClose(_ notification: Notification) { Self.retainedControllers.removeAll { $0 === self } }
+    func windowWillClose(_ notification: Notification) {
+        comparisonTask?.cancel()
+        comparisonGeneration = UUID()
+        Self.retainedControllers.removeAll { $0 === self }
+    }
 
     init(left: URL, right: URL, lines: [TextDiffLine]) {
         self.left = left; self.right = right; self.lines = lines
@@ -661,13 +695,30 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
         status.stringValue = "Difference \(differenceCursor + 1) of \(differences.count)"
     }
     @objc private func optionsChanged(_ sender: Any?) {
+        comparisonTask?.cancel()
+        let generation = UUID()
+        comparisonGeneration = generation
         let left = self.left, right = self.right
         let options = TextComparisonOptions(ignoreWhitespace: ignoreWhitespace.state == .on, ignoreCase: ignoreCase.state == .on)
-        Task {
+        let worker = Task.detached(priority: .userInitiated) {
+            try FileComparison.text(left, right, options: options)
+        }
+        comparisonTask = Task { [weak self] in
             do {
-                let result = try await Task.detached(priority: .userInitiated) { try FileComparison.text(left, right, options: options) }.value
-                lines = result; updateDifferences()
-            } catch { status.stringValue = error.localizedDescription }
+                let result = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    worker.cancel()
+                }
+                guard let self, !Task.isCancelled, self.comparisonGeneration == generation else { return }
+                self.lines = result
+                self.updateDifferences()
+                self.comparisonTask = nil
+            } catch {
+                guard let self, !Task.isCancelled, self.comparisonGeneration == generation else { return }
+                self.status.stringValue = error.localizedDescription
+                self.comparisonTask = nil
+            }
         }
     }
 }

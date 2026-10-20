@@ -5,6 +5,7 @@ All notable changes are recorded here. This file has no release or version claim
 ## Unreleased
 - Fixed replace transfers to stage local copies, downloads, uploads, ZIP extraction, and ZIP packing before committing, preserving existing destinations on transfer failure; hardened ZIP extraction with descriptor-relative, no-follow parent traversal.
 - Fixed FTP Unix LIST date parsing for recent-time and older-year entries.
+- Defaulted new FTP profiles to explicit TLS and require a persisted, per-profile confirmation before plaintext FTP; malformed remote-profile data now surfaces errors without being overwritten. Search result metadata and selection save/load/restore work off the main thread, and text-diff option changes cancel stale comparisons.
 - Fixed pane and workspace chrome backgrounds, active-pane borders, and table-header text across runtime light/dark appearance changes.
 - Added typed local, archive, and remote pane locations with provider-based listings/navigation; workspace schema v6 persists typed tabs and recents, migrates v1–v5 local paths, and never stores remote credentials.
 - Routed archive and FTP/SFTP browsing and location-aware file operations through the panes and operation queue, and wired F3 Lister navigation to the pane's ordered local files.

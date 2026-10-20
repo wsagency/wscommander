@@ -20,6 +20,32 @@ final class FTPClientTests: XCTestCase {
         XCTAssertEqual(decoded, profile)
     }
 
+    func testFTPProfilesDefaultToExplicitTLSAndPreserveLegacySecurityMode() throws {
+        let newProfile = RemoteConnectionProfile(host: "example.test", username: "tester")
+        XCTAssertEqual(newProfile.tlsMode, .explicit)
+        XCTAssertFalse(newProfile.allowsInsecureFTP)
+        XCTAssertEqual(RemoteConnectionProfile(host: "ssh.example.test", username: "tester", protocolKind: .sftp).tlsMode, .none)
+
+        let oldProfileJSON = """
+        {"id":"legacy","host":"legacy.test","port":21,"username":"tester","protocolKind":"ftp","initialPath":"/","passive":true,"tlsMode":"none"}
+        """
+        let oldProfile = try JSONDecoder().decode(RemoteConnectionProfile.self, from: Data(oldProfileJSON.utf8))
+        XCTAssertEqual(oldProfile.tlsMode, .none)
+        XCTAssertFalse(oldProfile.allowsInsecureFTP)
+
+        let confirmed = RemoteConnectionProfile(
+            host: "legacy.test",
+            username: "tester",
+            tlsMode: RemoteTLSMode.none,
+            allowsInsecureFTP: true
+        )
+        let roundTrip = try JSONDecoder().decode(
+            RemoteConnectionProfile.self,
+            from: JSONEncoder().encode(confirmed)
+        )
+        XCTAssertEqual(roundTrip, confirmed)
+    }
+
     func testMLSDAndListParserFixtures() throws {
         let mlsd = FTPListingParser.parseMLSD(
             "type=file;size=42;modify=20240102123456;perm=adfr; hello world.txt\r\n" +
@@ -80,7 +106,7 @@ final class FTPClientTests: XCTestCase {
         defer { server.stop() }
         let credentials = MemoryCredentialStore(passwords: ["profile": "incorrect"])
         let client = FTPClient(
-            profile: RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user"),
+            profile: RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user", tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true),
             credentials: credentials
         )
         do {
@@ -274,7 +300,9 @@ final class FTPClientTests: XCTestCase {
                 id: "profile",
                 host: "127.0.0.1",
                 port: port,
-                username: "user"
+                username: "user",
+                tlsMode: RemoteTLSMode.none,
+                allowsInsecureFTP: true
             ),
             credentials: MemoryCredentialStore(passwords: ["profile": "secret"])
         )

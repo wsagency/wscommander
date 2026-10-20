@@ -35,8 +35,10 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
     public var initialPath: String
     /// Whether the client uses passive data connections.
     public var passive: Bool
-    /// TLS mode for the connection.
+    /// TLS mode for a remote control and data connection.
     public var tlsMode: RemoteTLSMode
+    /// Whether the user explicitly confirmed unencrypted FTP for this profile.
+    public var allowsInsecureFTP: Bool
 
     public init(
         id: String = UUID().uuidString,
@@ -46,7 +48,31 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
         protocolKind: RemoteProtocol = .ftp,
         initialPath: String = "/",
         passive: Bool = true,
-        tlsMode: RemoteTLSMode = .none
+        allowsInsecureFTP: Bool = false
+    ) {
+        self.init(
+            id: id,
+            host: host,
+            port: port,
+            username: username,
+            protocolKind: protocolKind,
+            initialPath: initialPath,
+            passive: passive,
+            tlsMode: protocolKind == .ftp ? .explicit : .none,
+            allowsInsecureFTP: allowsInsecureFTP
+        )
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        host: String,
+        port: UInt16? = nil,
+        username: String,
+        protocolKind: RemoteProtocol = .ftp,
+        initialPath: String = "/",
+        passive: Bool = true,
+        tlsMode: RemoteTLSMode,
+        allowsInsecureFTP: Bool = false
     ) {
         self.id = id
         self.host = host
@@ -56,6 +82,24 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
         self.initialPath = initialPath
         self.passive = passive
         self.tlsMode = tlsMode
+        self.allowsInsecureFTP = allowsInsecureFTP
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, host, port, username, protocolKind, initialPath, passive, tlsMode, allowsInsecureFTP
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(String.self, forKey: .id)
+        host = try values.decode(String.self, forKey: .host)
+        port = try values.decode(UInt16.self, forKey: .port)
+        username = try values.decode(String.self, forKey: .username)
+        protocolKind = try values.decode(RemoteProtocol.self, forKey: .protocolKind)
+        initialPath = try values.decode(String.self, forKey: .initialPath)
+        passive = try values.decode(Bool.self, forKey: .passive)
+        tlsMode = try values.decodeIfPresent(RemoteTLSMode.self, forKey: .tlsMode) ?? .explicit
+        allowsInsecureFTP = try values.decodeIfPresent(Bool.self, forKey: .allowsInsecureFTP) ?? false
     }
 }
 

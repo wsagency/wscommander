@@ -90,6 +90,9 @@ enum WscommanderAppSmoke {
             try Data("Project notes for visual review".utf8).write(to: leftLocation.appendingPathComponent("notes.md"))
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
+            let application = NSApplication.shared
+            try runRemoteProfileStoreSmoke(home: home)
+            try runRemoteConnectionSecuritySmoke()
             try runSearchCriteriaSmoke(home: home)
             let archiveSource = home.appendingPathComponent("archive-source", isDirectory: true)
             try FileManager.default.createDirectory(at: archiveSource, withIntermediateDirectories: false)
@@ -120,7 +123,7 @@ enum WscommanderAppSmoke {
             try workspace.save(WorkspaceState(leftLocation: .local(leftLocation), rightLocation: .local(rightLocation), windowWidth: 1100, windowHeight: 680))
             try JSONEncoder().encode([remoteProfile]).write(to: appSupport.appendingPathComponent("remote-profiles.json"))
 
-            let application = NSApplication.shared
+
             let appDelegate = AppDelegate()
             appDelegate.remoteFileSystemFactory = { profile in
                 SFTPClient(profile: profile, transport: SmokeSFTPTransport(root: remoteRoot))
@@ -2620,14 +2623,17 @@ private final class AppKitSmoke {
 
         case 5: // Compare by Content…
             if !utilityDialogActionLaunched {
-                _ = launch("Compare by Content…", pane: leftPane, table: leftTable, names: ["utility-source.txt", "utility-different.txt"])
+                _ = launch("Compare by Content…", pane: leftPane, table: leftTable,
+                           names: ["utility-source.txt", "utility-different.txt"])
                 return false
             }
             if let resultWindow = application.windows.first(where: { $0.title == "Compare by Content" }),
                let resultContent = resultWindow.contentView,
                let resultTable = findView(resultContent, identifier: "utility-diff-table", as: NSTableView.self),
                resultTable.numberOfRows > 0 {
-                resultWindow.performClose(nil); utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+                resultWindow.performClose(nil)
+                utilityDialogActionLaunched = false
+                utilityDialogScenarioStage += 1
             }
             return false
 
@@ -3451,6 +3457,19 @@ private func runSearchCriteriaSmoke(home: URL) throws {
             NSLocalizedDescriptionKey: "Find Files smoke did not display the expected result."
         ])
     }
+    guard let sizeColumn = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("size")),
+          let sizeCell = controller.tableView(table, viewFor: sizeColumn, row: 0) as? NSTableCellView,
+          let sizeText = sizeCell.textField?.stringValue,
+          let dateColumn = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("date")),
+          let dateCell = controller.tableView(table, viewFor: dateColumn, row: 0) as? NSTableCellView,
+          let dateText = dateCell.textField?.stringValue,
+          !sizeText.isEmpty,
+          !dateText.isEmpty else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 9, userInfo: [
+            NSLocalizedDescriptionKey: "Search result metadata was not captured for the size and date columns."
+        ])
+    }
     table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
     goToFile.performClick(nil)
     guard revealedURL == matching.standardizedFileURL else {
@@ -3686,4 +3705,126 @@ private extension AppKitSmoke {
               let lightAgainColor = backgroundColor(for: .aqua) else { return false }
         return lightColor != darkColor && lightColor == lightAgainColor
     }
+}
+
+@MainActor
+private func runRemoteProfileStoreSmoke(home: URL) throws {
+    let directory = home.appendingPathComponent("remote-profile-store-smoke", isDirectory: true)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let file = directory.appendingPathComponent("remote-profiles.json")
+    let store = RemoteProfileStore(fileURL: file)
+    guard try store.load().isEmpty else {
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "A missing remote profile store did not load as empty."
+        ])
+    }
+    let original = RemoteConnectionProfile(host: "saved.test", username: "smoke")
+    try store.upsert(original)
+    guard try store.load() == [original] else {
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "Remote profile persistence did not round-trip."
+        ])
+    }
+    let plaintext = RemoteConnectionProfile(
+        host: "plaintext.test",
+        username: "smoke",
+        tlsMode: RemoteTLSMode.none,
+        allowsInsecureFTP: true
+    )
+    try store.upsert(plaintext)
+    guard try store.load() == [original, plaintext] else {
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 12, userInfo: [
+            NSLocalizedDescriptionKey: "Plaintext FTP confirmation was not persisted with its profile."
+        ])
+    }
+    let malformed = Data("{malformed".utf8)
+    try malformed.write(to: file)
+    do {
+        _ = try store.load()
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: "Malformed remote profile data was silently accepted."
+        ])
+    } catch is DecodingError {
+        // Expected: malformed data is surfaced without replacing the file.
+    }
+    do {
+        try store.upsert(RemoteConnectionProfile(host: "new.test", username: "smoke"))
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 4, userInfo: [
+            NSLocalizedDescriptionKey: "Upsert replaced unreadable remote profile data."
+        ])
+    } catch is DecodingError {
+        // Expected: failed upsert must preserve the existing bytes.
+    }
+    guard try Data(contentsOf: file) == malformed else {
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 5, userInfo: [
+            NSLocalizedDescriptionKey: "Failed remote profile upsert changed the original file."
+        ])
+    }
+}
+
+@MainActor
+private func runRemoteConnectionSecuritySmoke() throws {
+    var connectedProfile: RemoteConnectionProfile?
+    let controller = RemoteConnectionWindowController(profiles: [])
+    controller.onConnect = { profile, _ in connectedProfile = profile }
+    controller.showWindow(nil)
+    guard let window = controller.window,
+          let content = window.contentView,
+          let host = findSearchSmokeView("remote-host", in: content) as? NSTextField,
+          let username = findSearchSmokeView("remote-username", in: content) as? NSTextField,
+          let tls = findSearchSmokeView("remote-tls-mode", in: content) as? NSPopUpButton,
+          let confirmation = findSearchSmokeView("remote-plaintext-ftp-confirmation", in: content) as? NSButton,
+          let connect = findSearchSmokeView("remote-connect", in: content) as? NSButton,
+          let validation = findSearchSmokeView("remote-validation", in: content) as? NSTextField else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 6, userInfo: [
+            NSLocalizedDescriptionKey: "Remote connection security controls were unavailable."
+        ])
+    }
+    host.stringValue = "ftp-smoke.test"
+    username.stringValue = "smoke"
+    guard tls.indexOfSelectedItem == 1 else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 7, userInfo: [
+            NSLocalizedDescriptionKey: "New FTP profiles did not default to explicit TLS."
+        ])
+    }
+    connect.performClick(nil)
+    guard connectedProfile?.tlsMode == .explicit else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 8, userInfo: [
+            NSLocalizedDescriptionKey: "The default secure FTP mode was not used for connection."
+        ])
+    }
+    connectedProfile = nil
+    tls.selectItem(at: 0)
+    if let action = tls.action { _ = NSApp.sendAction(action, to: tls.target, from: tls) }
+    guard !confirmation.isHidden else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 9, userInfo: [
+            NSLocalizedDescriptionKey: "Plain FTP did not display its explicit security warning."
+        ])
+    }
+    connect.performClick(nil)
+    guard connectedProfile == nil, validation.stringValue.localizedCaseInsensitiveContains("without encryption") else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 10, userInfo: [
+            NSLocalizedDescriptionKey: "Plain FTP connected without an explicit warning confirmation."
+        ])
+    }
+    confirmation.performClick(nil)
+    if let action = confirmation.action { _ = NSApp.sendAction(action, to: confirmation.target, from: confirmation) }
+    if let action = connect.action { _ = NSApp.sendAction(action, to: connect.target, from: connect) }
+    let connectedDescription = connectedProfile.map {
+        "tls=\($0.tlsMode) insecure=\($0.allowsInsecureFTP)"
+    } ?? "no connection callback"
+    guard confirmation.state == .on,
+          connectedProfile?.tlsMode == RemoteTLSMode.none,
+          connectedProfile?.allowsInsecureFTP == true else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.RemoteProfiles", code: 11, userInfo: [
+            NSLocalizedDescriptionKey: "Confirmed plaintext FTP was not recorded in the profile (checkbox=\(confirmation.state.rawValue), \(connectedDescription), validation=\(validation.stringValue))."
+        ])
+    }
+    controller.close()
 }

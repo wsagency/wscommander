@@ -146,6 +146,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var treeChooserSource: DirectoryTreeViewController?
     private var store: WorkspaceStore!
     private var remoteProfileStore: RemoteProfileStore!
+    private var pendingRemoteProfileStoreError: String?
+    private var didPresentRemoteProfileStoreError = false
     private let remoteSessions = RemotePaneSessionRegistry()
     private let remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
@@ -247,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         setActivePane(0)
         leftPane.focusTable()
         installMenus()
+        presentPendingRemoteProfileStoreError()
     }
     func windowDidResize(_ notification: Notification) {
         if window.frame.width < 900 {
@@ -298,29 +301,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var activePane: PaneViewController { activePaneIndex == 0 ? leftPane : rightPane }
     private var otherPane: PaneViewController { activePaneIndex == 0 ? rightPane : leftPane }
     private func locationRouter() -> PaneLocationRouter {
-        let remote = RemotePaneLocationProvider(profiles: remoteProfileStore?.load() ?? [],
+        let remote = RemotePaneLocationProvider(profiles: loadRemoteProfiles(),
                                                 sessions: remoteSessions,
                                                 credentials: remoteCredentials,
                                                 factory: remoteFileSystemFactory)
         return PaneLocationRouter(remote: remote)
     }
 
+    private func loadRemoteProfiles() -> [RemoteConnectionProfile] {
+        do {
+            return try remoteProfileStore.load()
+        } catch {
+            if pendingRemoteProfileStoreError == nil {
+                pendingRemoteProfileStoreError = error.localizedDescription
+            }
+            presentPendingRemoteProfileStoreError()
+            return []
+        }
+    }
+
+    private func presentPendingRemoteProfileStoreError() {
+        guard !didPresentRemoteProfileStoreError,
+              let message = pendingRemoteProfileStoreError,
+              let window,
+              window.isVisible else { return }
+        didPresentRemoteProfileStoreError = true
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not load saved remote profiles"
+        alert.informativeText = message
+        alert.addButton(withTitle: "OK")
+        alert.beginSheetModal(for: window)
+    }
+
     private func showRemoteConnectionWindow(profileID: String? = nil) {
-        let profiles = remoteProfileStore?.load() ?? []
+        let profiles = loadRemoteProfiles()
         let controller = RemoteConnectionWindowController(profiles: profiles, credentialStore: remoteCredentials, selectedProfileID: profileID)
         controller.onConnect = { [weak self] profile, password in self?.connectRemote(profile, password: password) }
         controller.onDisconnect = { [weak self] in self?.disconnectRemote() }
         remoteConnectionWindowController = controller
         controller.showWindow(self)
         controller.window?.makeKeyAndOrderFront(self)
+        presentPendingRemoteProfileStoreError()
     }
+
     private func reconnectRemote(_ profileID: String) {
-        guard remoteProfileStore?.load().contains(where: { $0.id == profileID }) == true else {
+        guard loadRemoteProfiles().contains(where: { $0.id == profileID }) else {
             activePane.setStatus("The saved remote profile is unavailable. Open Connect to choose another profile.")
             return
         }
         showRemoteConnectionWindow(profileID: profileID)
     }
+
     private func connectRemote(_ profile: RemoteConnectionProfile, password: String?) {
         Task { @MainActor [weak self] in
             guard let self else { return }
