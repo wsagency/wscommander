@@ -2587,7 +2587,9 @@ private final class AppKitSmoke {
                 fail("Utility action is disabled for \(title): selected=\(selectedNames), left=\(leftPane.navigation.location), right=\(rightPane.navigation.location).", timer: timer)
                 return false
             }
-            _ = application.sendAction(action, to: target, from: item)
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [self] in
+                _ = self.application.sendAction(action, to: target, from: item)
+            }
             utilityDialogActionLaunched = true
             return true
         }
@@ -2693,7 +2695,13 @@ private final class AppKitSmoke {
             let started = utilityLaunchWaitStartedAt ?? Date()
             utilityLaunchWaitStartedAt = started
             if Date().timeIntervalSince(started) > 20 {
-                fail("Create Symbolic Link did not create the expected link.", timer: timer)
+                var leftLinkInfo = stat()
+                var rightLinkInfo = stat()
+                let leftLinkExists = lstat(left.appendingPathComponent("utility-symbolic-link").path, &leftLinkInfo) == 0
+                let rightLinkExists = lstat(right.appendingPathComponent("utility-symbolic-link").path, &rightLinkInfo) == 0
+                let modalTitle = mainWindow.attachedSheet?.title ?? application.modalWindow?.title ?? "none"
+                let leftStatus = findView(mainWindow.contentView ?? NSView(), identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing"
+                fail("Create Symbolic Link did not create the expected link: left=\(leftLinkExists), right=\(rightLinkExists), modal=\(modalTitle), pendingPrompts=\(utilityPromptAnswers), leftStatus=\(leftStatus).", timer: timer)
             }
             return false
 
@@ -2851,7 +2859,13 @@ private final class AppKitSmoke {
                 return false
             }
             if leftPane.selectedEntries.map(\.name) == ["utility-source.txt"] {
-                utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+                utilityDialogActionLaunched = false; utilityLaunchWaitStartedAt = nil; utilityDialogScenarioStage += 1
+            } else {
+                let started = utilityLaunchWaitStartedAt ?? Date()
+                utilityLaunchWaitStartedAt = started
+                if Date().timeIntervalSince(started) > 20 {
+                    fail("Load Selection did not restore the expected entry; prompts=\(utilityPromptAnswers), modal=\(application.modalWindow?.title ?? "none"), left=\(leftPane.navigation.location).", timer: timer)
+                }
             }
             return false
 
@@ -2868,12 +2882,21 @@ private final class AppKitSmoke {
                 }
                 board.clearContents(); board.setString(selectionText, forType: .string)
                 _ = launch("Restore Selection from Clipboard", pane: leftPane, table: leftTable, names: ["utility-duplicate-b.txt"], answers: [])
-                board.clearContents()
-                if !originalItems.isEmpty { board.writeObjects(originalItems) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) {
+                    board.clearContents()
+                    if !originalItems.isEmpty { board.writeObjects(originalItems) }
+                }
                 return false
             }
             if leftPane.selectedEntries.map(\.name) == ["utility-source.txt"] {
                 utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+                utilityLaunchWaitStartedAt = nil
+            } else {
+                let started = utilityLaunchWaitStartedAt ?? Date()
+                utilityLaunchWaitStartedAt = started
+                if Date().timeIntervalSince(started) > 20 {
+                    fail("Restore Selection from Clipboard did not restore the expected entry.", timer: timer)
+                }
             }
             return false
 
@@ -4324,6 +4347,7 @@ private func runRemoteConnectionSecuritySmoke() throws {
         ])
     }
     controller.close()
+}
 private struct SmokePerformanceDirectoryListing: DirectoryListing {
     let entries: [FileEntry]
 
