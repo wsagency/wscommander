@@ -1,8 +1,9 @@
 import AppKit
 import WscommanderCore
 
+@MainActor
 public protocol UserCommandContextProvider: AnyObject {
-    func userCommandParameters() -> UserCommandParameters
+    func userCommandParameters() -> UserCommandParameters?
 }
 
 @MainActor
@@ -46,33 +47,86 @@ public final class UserCommandBarViewController: NSViewController {
         for command in commands.entries {
             let image = NSImage(systemSymbolName: command.symbolName.isEmpty ? "play.fill" : command.symbolName, accessibilityDescription: command.title)
             let button = NSButton(image: image ?? NSImage(), target: self, action: #selector(runCommand(_:)))
-            button.identifier = NSUserInterfaceItemIdentifier(command.id.uuidString); button.bezelStyle = .texturedRounded; button.toolTip = command.title
-            button.setAccessibilityLabel(command.title); button.setAccessibilityHelp(Self.accessibilityDescription(for: command.kind))
+            button.identifier = NSUserInterfaceItemIdentifier("user-command-\(command.id.uuidString)"); button.setAccessibilityIdentifier("user-command-\(command.id.uuidString)")
+            button.bezelStyle = .texturedRounded; button.toolTip = command.title; button.setAccessibilityLabel(command.title); button.setAccessibilityHelp(Self.accessibilityDescription(for: command.kind))
             stack.addArrangedSubview(button)
         }
     }
+    @objc private func configureCommands() {
+        guard let parent = view.window else { return }
+        let controller = UserCommandEditorWindowController(store: store)
+        controller.onSaved = { [weak self] in self?.reload() }
+        editor = controller
+        parent.beginSheet(controller.window!) { [weak self] _ in self?.editor = nil }
+    }
     @objc private func runCommand(_ sender: NSButton) {
-        guard let id = sender.identifier.flatMap({ UUID(uuidString: $0.rawValue) }), let entry = commands.entries.first(where: { $0.id == id }) else { return }
-        let context = contextProvider?.userCommandParameters() ?? UserCommandParameters()
+        let identifierPrefix = "user-command-"
+        guard let rawIdentifier = sender.identifier?.rawValue,
+              rawIdentifier.hasPrefix(identifierPrefix),
+              let id = UUID(uuidString: String(rawIdentifier.dropFirst(identifierPrefix.count))),
+              let entry = commands.entries.first(where: { $0.id == id }) else { return }
+        let providedContext = contextProvider?.userCommandParameters()
+        var tokens = Self.parameterTokens(in: entry.parameterTemplate)
+        if case .shell(let command) = entry.kind { tokens.formUnion(Self.parameterTokens(in: command)) }
+        if !tokens.isEmpty {
+            guard let providedContext else {
+                onStatus?("Command parameters require a local pane context.")
+                return
+            }
+            guard !tokens.contains(where: { Self.isParameterUnavailable($0, in: providedContext) }) else {
+                onStatus?("One or more requested parameters are unavailable for the active pane selection.")
+                return
+            }
+        }
+        if case .openApplication = entry.kind {
+            guard let providedContext, !providedContext.selectedPaths.isEmpty else {
+                onStatus?("Select local files before opening an application.")
+                return
+            }
+        }
+        let context = providedContext ?? UserCommandParameters()
         let parameters = UserCommands.expandParameters(in: entry.parameterTemplate, using: context)
         switch entry.kind {
         case .shell(let raw):
             let command = UserCommands.expandParameters(in: raw, using: context)
             let working = entry.startInPath.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? context.sourcePath.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.homeDirectoryForCurrentUser
             Task { [weak self] in
-                do { let result = try await CommandLineInterpreter.execute(command: command + (parameters.isEmpty ? "" : " " + parameters), workingDirectory: working); await MainActor.run { self?.onStatus?("Exit status: \(result.exitStatus)") } }
-                catch { await MainActor.run { self?.onStatus?(error.localizedDescription) } }
+                do {
+                    let result = try await CommandLineInterpreter.execute(command: command + (parameters.isEmpty ? "" : " " + parameters), workingDirectory: working)
+                    let output = [result.standardOutput, result.standardError].filter { !$0.isEmpty }.joined(separator: "\n")
+                    await MainActor.run { self?.onStatus?(output.isEmpty ? "Exit status: \(result.exitStatus)" : "\(output)\nExit status: \(result.exitStatus)") }
+                } catch {
+                    await MainActor.run { self?.onStatus?(error.localizedDescription) }
+                }
             }
         case .openApplication(let bundlePath):
             let appURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
-            let urls = context.selectedPaths.isEmpty ? context.currentFileName.map { [URL(fileURLWithPath: $0)] } ?? [] : context.selectedPaths.map { URL(fileURLWithPath: $0) }
+            let urls = context.selectedPaths.map { URL(fileURLWithPath: $0) }
             NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
                 if let error { DispatchQueue.main.async { self?.onStatus?("Could not open application: \(error.localizedDescription)") } }
             }
         case .internalCommand(let identifier): onInternalCommand?(identifier)
         }
     }
-    @objc private func configureCommands() { editor = UserCommandEditorWindowController(store: store); editor?.onSaved = { [weak self] in self?.reload() }; editor?.showWindow(nil) }
+    private static func parameterTokens(in template: String) -> Set<Character> {
+        var tokens = Set<Character>()
+        var iterator = template.makeIterator()
+        while let character = iterator.next() {
+            guard character == "%", let token = iterator.next() else { continue }
+            if "PTNnESF".contains(token) { tokens.insert(token) }
+        }
+        return tokens
+    }
+    private static func isParameterUnavailable(_ token: Character, in parameters: UserCommandParameters) -> Bool {
+        switch token {
+        case "P": return parameters.sourcePath == nil
+        case "T": return parameters.targetPath == nil
+        case "N", "n", "E": return parameters.currentFileName == nil
+        case "S": return parameters.selectedNames.isEmpty
+        case "F": return parameters.selectedPaths.isEmpty
+        default: return false
+        }
+    }
     private static func accessibilityDescription(for kind: UserCommandKind) -> String {
         switch kind { case .shell: return "Run shell command"; case .openApplication: return "Open selection in application"; case .internalCommand(let identifier): return "Run internal command \(identifier)" }
     }
@@ -85,6 +139,8 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
     private var entries: [UserCommandEntry] = []
     private var loading = true
     private var persistenceGeneration = 0
+    private let persistenceQueue = DispatchQueue(label: "io.wsagency.Wscommander.user-command-store", qos: .utility)
+    private var activeForm: UserCommandEditWindowController?
     var onSaved: (() -> Void)?
 
     init(store: UserCommandsStore) {
@@ -115,9 +171,13 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
     private func edit(_ row: Int?) {
         let existing = row.map { entries[$0] }
         let form = UserCommandEditWindowController(entry: existing) { [weak self] result in
-            guard let self else { return }; if let row { self.entries[row] = result } else { self.entries.append(result) }; self.table.reloadData(); self.persist()
+            guard let self else { return }
+            if let row { self.entries[row] = result } else { self.entries.append(result) }
+            self.table.reloadData(); self.persist()
         }
-        form.showWindow(nil); window?.beginSheet(form.window!) { _ in }
+        form.onClose = { [weak self] in self?.activeForm = nil }
+        activeForm = form
+        window?.beginSheet(form.window!) { _ in }
     }
     @objc private func removeCommand() { let row = table.selectedRow; guard entries.indices.contains(row) else { return }; entries.remove(at: row); table.reloadData(); persist() }
     @objc private func moveCommandUp() { moveSelected(by: -1) }
@@ -125,9 +185,13 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
     private func moveSelected(by offset: Int) { let source = table.selectedRow; let target = source + offset; guard entries.indices.contains(source), entries.indices.contains(target) else { return }; let entry = entries.remove(at: source); entries.insert(entry, at: target); table.reloadData(); table.selectRowIndexes(IndexSet(integer: target), byExtendingSelection: false); persist() }
     private func persist() {
         guard !loading, let value = try? UserCommands(entries: entries) else { return }; persistenceGeneration += 1; let current = persistenceGeneration; let store = self.store
-        DispatchQueue.global(qos: .utility).async { [weak self] in do { try store.save(value); DispatchQueue.main.async { guard let self, self.persistenceGeneration == current else { return }; self.onSaved?() } } catch { DispatchQueue.main.async { NSSound.beep() } } }
+        persistenceQueue.async { [weak self] in do { try store.save(value); DispatchQueue.main.async { guard let self, self.persistenceGeneration == current else { return }; self.onSaved?() } } catch { DispatchQueue.main.async { NSSound.beep() } } }
     }
-    @objc private func closeWindow() { window?.close() }
+    @objc private func closeWindow() {
+        guard let window else { return }
+        if let parent = window.sheetParent { parent.endSheet(window) }
+        else { window.close() }
+    }
 }
 
 @MainActor
@@ -140,6 +204,7 @@ private final class UserCommandEditWindowController: NSWindowController {
     private let startPathField = NSTextField(string: "")
     private var existing: UserCommandEntry?
     private let completion: (UserCommandEntry) -> Void
+    var onClose: (() -> Void)?
     init(entry: UserCommandEntry?, completion: @escaping (UserCommandEntry) -> Void) {
         existing = entry; self.completion = completion
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 330), styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -160,11 +225,15 @@ private final class UserCommandEditWindowController: NSWindowController {
         switch entry.kind { case .shell(let value): kind.selectItem(at: 0); commandField.stringValue = value; case .openApplication(let value): kind.selectItem(at: 1); commandField.stringValue = value; case .internalCommand(let value): kind.selectItem(at: 2); commandField.stringValue = value }
     }
     @objc private func save() {
+        guard !titleField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            NSSound.beep()
+            return
+        }
         let action: UserCommandKind
         switch kind.indexOfSelectedItem { case 0: action = .shell(command: commandField.stringValue); case 1: action = .openApplication(bundlePath: commandField.stringValue); default: action = .internalCommand(identifier: commandField.stringValue) }
         let result = UserCommandEntry(id: existing?.id ?? UUID(), title: titleField.stringValue, symbolName: symbolField.stringValue, kind: action, parameterTemplate: parametersField.stringValue, startInPath: startPathField.stringValue.isEmpty ? nil : startPathField.stringValue)
         completion(result); finish()
     }
     @objc private func cancel() { finish() }
-    private func finish() { guard let window else { return }; if let parent = window.sheetParent { parent.endSheet(window) }; window.close() }
+    private func finish() { guard let window else { return }; if let parent = window.sheetParent { parent.endSheet(window) }; window.close(); onClose?() }
 }

@@ -13,11 +13,11 @@ private struct OwnedSmokeHome {
     static func create() -> OwnedSmokeHome? {
         let inheritedHome = getenv("HOME").map { String(cString: $0) }
         let inheritedFixedHome = getenv("CFFIXED_USER_HOME").map { String(cString: $0) }
-        var template = Array("/tmp/wscommander-smoke.XXXXXX".utf8CString)
+        var template = Array("/Users/Shared/wscommander-smoke.XXXXXX".utf8CString)
         guard let created = mkdtemp(&template) else { return nil }
         let path = String(cString: created)
         var directory = stat()
-        guard path.hasPrefix("/tmp/wscommander-smoke."),
+        guard path.hasPrefix("/Users/Shared/wscommander-smoke."),
               path != "/",
               path != inheritedHome,
               path != inheritedFixedHome,
@@ -36,6 +36,11 @@ private struct OwnedSmokeHome {
         }
         print("SMOKE_OWNED_HOME=\(path)")
         return OwnedSmokeHome(path: path, device: directory.st_dev, inode: directory.st_ino)
+    }
+    var canonicalURL: URL {
+        guard let resolved = realpath(path, nil) else { return URL(fileURLWithPath: path, isDirectory: true) }
+        defer { free(resolved) }
+        return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
     }
 
     func remove(using fileManager: FileManager) {
@@ -72,7 +77,7 @@ enum WscommanderAppSmoke {
         }
         defer { ownedHome.remove(using: FileManager.default) }
         do {
-            let home = URL(fileURLWithPath: ownedHome.path, isDirectory: true)
+            let home = ownedHome.canonicalURL
             let fixture = home.appendingPathComponent("Fixtures", isDirectory: true)
             let leftLocation = fixture.appendingPathComponent("left", isDirectory: true)
             let rightLocation = fixture.appendingPathComponent("right", isDirectory: true)
@@ -250,7 +255,11 @@ private final class AppKitSmoke {
             .appendingPathComponent("pack-cancel-source.bin")
     }
     private var cancelledPackArchive: URL { smokeOutput.appendingPathComponent("cancelled-pack.zip") }
-    private let deadline = Date().addingTimeInterval(300)
+    private var advancedCommandDirectory: URL { targetPath.appendingPathComponent("advanced-command-fixture", isDirectory: true) }
+    private var advancedCommandSubdirectory: URL { advancedCommandDirectory.appendingPathComponent("sub", isDirectory: true) }
+    private let advancedMaliciousFilename = "safe; touch injected-marker; #.txt"
+    private var advancedTerminalMarker: URL { targetPath.appendingPathComponent("terminal-command-marker.txt") }
+    private let deadline = Date().addingTimeInterval(840)
     private var timer: Timer?
     private var didSwitchPane = false
     private var didCheckTrancheOneUI = false
@@ -338,6 +347,11 @@ private final class AppKitSmoke {
     private var didVerifyExternalFSEvents = false
     private var paneSourcesPhase = 0
     private var didCompletePaneSourcesSmoke = false
+    private var advancedComponentsStage = 0
+    private var advancedStageStartedAt: Date?
+    private var didCompleteAdvancedComponentsSmoke = false
+    private var advancedCommandID = ""
+    private var advancedUserCommandStatus = ""
     private var paneSourcesPhaseStartedAt: Date?
     private var didCompleteSupersededFailureRegression = false
     private var didCreateCancelConflict = false
@@ -379,6 +393,7 @@ private final class AppKitSmoke {
         }
         utilityModalAutomationTimer = modalTimer
         RunLoop.main.add(modalTimer, forMode: .common)
+        RunLoop.main.add(modalTimer, forMode: .modalPanel)
         let fixtureRoot = leftPath.deletingLastPathComponent()
         let engineTask = Task.detached { try await verifyUtilityEnginePaths(in: fixtureRoot) }
         Task { @MainActor [weak self] in
@@ -393,15 +408,39 @@ private final class AppKitSmoke {
     }
 
     private func automateUtilityModal() {
-        let modalWindows = application.windows.flatMap { window in [window, window.attachedSheet].compactMap { $0 } }
+        var modalWindows = application.windows.filter(\.isVisible).flatMap { window in
+            [window, window.attachedSheet].compactMap { $0 }.filter(\.isVisible)
+        }
+        if let modalWindow = application.modalWindow, modalWindow.isVisible,
+           !modalWindows.contains(where: { $0 === modalWindow }) {
+            modalWindows.append(modalWindow)
+        }
         for window in modalWindows {
             guard let content = window.contentView else { continue }
+            if window.title == "Choose Directory from Tree",
+               let outline = findView(content, identifier: "directory-tree-outline", as: NSOutlineView.self),
+               let choose = findButton(content, title: "Choose") {
+                let row = outline.row(forItem: advancedCommandSubdirectory.path)
+                guard row >= 0 else { continue }
+                outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                choose.performClick(nil)
+                return
+            }
             if let field = findView(content, identifier: "utility-prompt-field", as: NSTextField.self),
                !utilityPromptAnswers.isEmpty,
                let accept = findView(content, identifier: "utility-prompt-accept", as: NSButton.self) {
                 let answer = utilityPromptAnswers.removeFirst()
                 field.stringValue = answer
                 accept.performClick(nil)
+                return
+            }
+            if let _ = window as? NSOpenPanel,
+               !utilityPromptAnswers.isEmpty,
+               let open = findButton(content, title: "Open") {
+                let answer = utilityPromptAnswers[0]
+                guard selectOpenPanelFile(answer, in: content) else { continue }
+                utilityPromptAnswers.removeFirst()
+                open.performClick(nil)
                 return
             }
             if let leftToRight = findView(content, identifier: "utility-sync-direction-left", as: NSButton.self) {
@@ -457,6 +496,11 @@ private final class AppKitSmoke {
             let searchWindow = application.windows.first(where: { $0.title == "Search" })
             let searchRows = searchWindow?.contentView.flatMap { findView($0, identifier: "search-results-table", as: NSTableView.self)?.numberOfRows } ?? -1
             let searchStatus = searchWindow?.contentView.flatMap { findView($0, identifier: "search-status-label", as: NSTextField.self)?.stringValue } ?? "missing"
+            let treeController = (mainWindow?.contentViewController as? CommanderWorkspaceViewController)?.splitController.splitViewItems.compactMap { $0.viewController as? DirectoryTreeViewController }.first
+            let treeOutline = treeController.flatMap { findView($0.view, identifier: "directory-tree-outline", as: NSOutlineView.self) }
+            let treeState = "rows=\(treeOutline?.numberOfRows ?? -1) targetRow=\(treeOutline?.row(forItem: advancedCommandSubdirectory.path) ?? -1) selectedRow=\(treeOutline?.selectedRow ?? -1)"
+            fputs("TREE_SMOKE_STATE stage=\(advancedComponentsStage) \(treeState) activePaneLocation=\(paneSnapshot.first.map { $0.router.displayString(for: $0.navigation.location) } ?? "missing")\n", stderr)
+            fputs("ADVANCED_COMPONENT_STATE stage=\(advancedComponentsStage) completed=\(didCompleteAdvancedComponentsSmoke) commands=\(menu(named: "Commands") != nil) view=\(menu(named: "View") != nil) controllers=\((application.windows.first(where: { $0.title == "Wscommander" })?.contentViewController as? CommanderWorkspaceViewController)?.children.map { String(describing: type(of: $0)) } ?? [])\n", stderr)
             fputs("SEARCH_STATE submitted=\(didSubmitSearch) revealed=\(didRevealSearchResult) restored=\(didRestoreSearchPane) openedBatch=\(didOpenBatchRename) openedInspector=\(didOpenInspector) visible=\(searchWindow?.isVisible ?? false) rows=\(searchRows) status=\(searchStatus) selections=\(paneSelections) locations=\(paneLocations)\n", stderr)
             let diagnostic = "Timed out in native smoke: tranchePrepared=\(didPrepareTrancheOneUI), groupRequested=\(didRequestSelectGroupPrompt), groupDone=\(didCompleteSelectGroupPrompt), trancheDone=\(didCheckTrancheOneUI), searchSubmitted=\(didSubmitSearch), searchReveal=\(didRevealSearchResult), searchRestore=\(didRestoreSearchPane), paneSelections=\(paneSelections), f7Prompt=\(didStartF7Prompt), f7Confirmed=\(didConfirmF7Prompt), f7Folder=\(didVerifyF7Folder), newFolderExists=\(newFolderExists), selected=\(selectedNames), leftStatus=\(leftStatus), collisionPrepared=\(didPrepareCollision), collisionPrompt=\(didStartCollisionPrompt), collisionConfirmed=\(didConfirmCollisionPrompt), collisionStatus=\(collisionStatus), sentinelUnchanged=\(markerUnchanged), parentRequest=\(didRequestCollisionGoUp), collisionDone=\(didFinishCollisionCheck), homeDone=\(didVerifyHomeVolumeSelection), quickLookOpen=\(didOpenQuickLook), quickLookClosed=\(didCloseQuickLook), indexed=\(didCompleteIndexedSearch), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), paneLocations=\(paneLocations), paneTabs=\(paneTabs), leftRows=\(leftRows), rightRows=\(rightTableRows), sheet=\(attachedSheetTitle)"
             fail(diagnostic, timer: timer)
@@ -469,7 +513,14 @@ private final class AppKitSmoke {
         let panes = split.splitViewItems.compactMap { $0.viewController as? PaneViewController }
         guard panes.count == 2, let content = window.contentView else { return }
         guard let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
-              let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else { return }
+              let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else {
+            fail("AppKit smoke could not find the two pane tables in the workspace view.", timer: timer)
+            return
+        }
+        if !didCompleteAdvancedComponentsSmoke {
+            guard advanceAdvancedComponentsSmoke(window: window, workspace: workspace, panes: panes, timer: timer) else { return }
+            didCompleteAdvancedComponentsSmoke = true
+        }
         if didRevealSearchResult && !didRestoreSearchPane {
             let revealFolder = targetPath.appendingPathComponent("upload-source", isDirectory: true)
                 .appendingPathComponent("search-nested", isDirectory: true)
@@ -505,7 +556,7 @@ private final class AppKitSmoke {
         if utilityDialogScenarioStarted {
             if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
                 succeeded = true
-                print("SMOKE PASS: native regressions plus queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation, menu-driven split/combine (.001/.crc), checksum create/verify, content compare, sync plan/execute, duplicate results and Select in Pane, attributes, links, Base64/UUE, clipboard exports, and selection save/load/restore passed.")
+                print("SMOKE PASS: hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; native regressions and queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
                 fflush(stdout)
                 timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
             }
@@ -2130,6 +2181,41 @@ private final class AppKitSmoke {
         }
         return nil
     }
+    private func selectOpenPanelFile(_ name: String, in view: NSView) -> Bool {
+        if let browser = view as? NSBrowser, browser.lastColumn >= 0 {
+            for column in 0...browser.lastColumn {
+                for row in 0..<1024 {
+                    guard let item = browser.item(atRow: row, inColumn: column) else { break }
+                    let itemName = (item as? URL)?.lastPathComponent ?? (item as? String)
+                    let cellName = (browser.loadedCell(atRow: row, column: column) as? NSBrowserCell)?.stringValue
+                    if itemName == name || cellName == name {
+                        browser.selectRow(row, inColumn: column)
+                        return true
+                    }
+                }
+            }
+        }
+        if let table = view as? NSTableView {
+            for row in 0..<table.numberOfRows {
+                for column in 0..<table.numberOfColumns {
+                    guard let cell = table.view(atColumn: column, row: row, makeIfNecessary: true) else { continue }
+                    if viewContainsText(name, in: cell) {
+                        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                        return true
+                    }
+                }
+            }
+        }
+        if let scroll = view as? NSScrollView, let documentView = scroll.documentView,
+           selectOpenPanelFile(name, in: documentView) { return true }
+        for child in view.subviews where selectOpenPanelFile(name, in: child) { return true }
+        return false
+    }
+    private func viewContainsText(_ text: String, in view: NSView) -> Bool {
+        if let field = view as? NSTextField, field.stringValue == text { return true }
+        for child in view.subviews where viewContainsText(text, in: child) { return true }
+        return false
+    }
     private func findButton(_ view: NSView, title: String) -> NSButton? {
         if let button = view as? NSButton, button.title == title { return button }
         for child in view.subviews {
@@ -2231,6 +2317,13 @@ private final class AppKitSmoke {
             utilityDialogScenarioStage += 1
             return false
         }
+        func existingOutput(_ name: String) -> (pane: PaneViewController, table: CommanderTableView, url: URL)? {
+            for (directory, pane, table) in [(left, leftPane, leftTable), (right, rightPane, rightTable)] {
+                let url = directory.appendingPathComponent(name)
+                if FileManager.default.fileExists(atPath: url.path) { return (pane, table, url) }
+            }
+            return nil
+        }
 
         switch utilityDialogScenarioStage {
         case 0: // Split File…
@@ -2315,11 +2408,26 @@ private final class AppKitSmoke {
                 _ = launch("Create Hard Link…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["utility-hard-link"])
                 return false
             }
-            var sourceInfo = stat(); var linkInfo = stat()
             let sourcePath = left.appendingPathComponent("utility-source.txt").path
-            let linkPath = right.appendingPathComponent("utility-hard-link").path
-            let linked = lstat(sourcePath, &sourceInfo) == 0 && lstat(linkPath, &linkInfo) == 0 && sourceInfo.st_ino == linkInfo.st_ino && sourceInfo.st_dev == linkInfo.st_dev
-            return settle(linked, refresh: rightPane)
+            var sourceInfo = stat()
+            if lstat(sourcePath, &sourceInfo) == 0 {
+                for (directory, pane) in [(left, leftPane), (right, rightPane)] {
+                    let linkPath = directory.appendingPathComponent("utility-hard-link").path
+                    var linkInfo = stat()
+                    if lstat(linkPath, &linkInfo) == 0, sourceInfo.st_ino == linkInfo.st_ino, sourceInfo.st_dev == linkInfo.st_dev {
+                        utilityLaunchWaitStartedAt = nil
+                        return settle(true, refresh: pane)
+                    }
+                }
+            }
+            let started = utilityLaunchWaitStartedAt ?? Date()
+            utilityLaunchWaitStartedAt = started
+            if Date().timeIntervalSince(started) > 20 {
+                let leftExists = FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-hard-link").path)
+                let rightExists = FileManager.default.fileExists(atPath: right.appendingPathComponent("utility-hard-link").path)
+                fail("Hard-link utility did not create an inode-sharing link; left=\(leftExists), right=\(rightExists).", timer: timer)
+            }
+            return false
 
         case 9: // Encode File… as Base64
             if !utilityDialogActionLaunched {
@@ -2345,25 +2453,31 @@ private final class AppKitSmoke {
 
         case 10: // Decode File… as Base64
             if !utilityDialogActionLaunched {
-                _ = launch("Decode File…", pane: rightPane, table: rightTable, names: ["utility-source.txt.base64"], answers: ["base64", "utility-source.txt.base64.decoded"])
+                guard let encoded = existingOutput("utility-source.txt.base64") else { return false }
+                _ = launch("Decode File…", pane: encoded.pane, table: encoded.table, names: ["utility-source.txt.base64"], answers: ["base64", "utility-source.txt.base64.decoded"])
                 return false
             }
-            let decoded = left.appendingPathComponent("utility-source.txt.base64.decoded")
-            return settle((try? Data(contentsOf: decoded)) == (try? Data(contentsOf: left.appendingPathComponent("utility-source.txt"))), refresh: leftPane)
+            guard let decoded = existingOutput("utility-source.txt.base64.decoded"),
+                  (try? Data(contentsOf: decoded.url)) == (try? Data(contentsOf: left.appendingPathComponent("utility-source.txt"))) else { return false }
+            return settle(true, refresh: decoded.pane)
 
         case 11: // Encode File… as uuencode
             if !utilityDialogActionLaunched {
                 _ = launch("Encode File…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["uue", "utility-source.txt.uue"])
                 return false
             }
-            return settle(FileManager.default.fileExists(atPath: right.appendingPathComponent("utility-source.txt.uue").path), refresh: rightPane)
+            guard let output = existingOutput("utility-source.txt.uue") else { return false }
+            return settle(true, refresh: output.pane)
 
         case 12: // Decode File… as uuencode
             if !utilityDialogActionLaunched {
-                _ = launch("Decode File…", pane: rightPane, table: rightTable, names: ["utility-source.txt.uue"], answers: ["uue", "utility-source.txt.uue.decoded"])
+                guard let encoded = existingOutput("utility-source.txt.uue") else { return false }
+                _ = launch("Decode File…", pane: encoded.pane, table: encoded.table, names: ["utility-source.txt.uue"], answers: ["uue", "utility-source.txt.uue.decoded"])
                 return false
             }
-            return settle((try? Data(contentsOf: left.appendingPathComponent("utility-source.txt.uue.decoded"))) == (try? Data(contentsOf: left.appendingPathComponent("utility-source.txt"))), refresh: leftPane)
+            guard let decoded = existingOutput("utility-source.txt.uue.decoded"),
+                  (try? Data(contentsOf: decoded.url)) == (try? Data(contentsOf: left.appendingPathComponent("utility-source.txt"))) else { return false }
+            return settle(true, refresh: decoded.pane)
 
         case 13: // DirectorySync compare, plan, and execute
             if leftPane.navigation.location != .local(syncLeft) || rightPane.navigation.location != .local(syncRight) {
@@ -2541,6 +2655,292 @@ private actor SupersededFailureListing: DirectoryListing {
     }
 }
 @MainActor
+private extension AppKitSmoke {
+    func advanceAdvancedComponentsSmoke(window: NSWindow, workspace: CommanderWorkspaceViewController,
+                                        panes: [PaneViewController], timer: Timer) -> Bool {
+        guard panes.count == 2 else { return false }
+        guard let commandsMenu = menu(named: "Commands"),
+              let hotlistMenu = commandsMenu.item(withTitle: "Directory Hotlist")?.submenu,
+              let viewMenu = menu(named: "View"),
+              let commandLine = workspace.children.compactMap({ $0 as? CommandLineBarViewController }).first,
+              let buttonBar = workspace.children.compactMap({ $0 as? UserCommandBarViewController }).first else {
+            let menuTitles = application.mainMenu?.items.map { "\($0.title):\($0.submenu?.title ?? "none")" } ?? []
+            let children = workspace.children.map { String(describing: type(of: $0)) }
+            fail("Advanced smoke bootstrap failed; menus=\(menuTitles), children=\(children).", timer: timer)
+            return false
+        }
+        let leftPane = panes[0]
+        if advancedComponentsStage == 0 {
+            guard let content = window.contentView,
+                  let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+                  let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self),
+                  leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return false }
+        }
+
+        switch advancedComponentsStage {
+        case 0:
+            guard let userBarToggle = viewMenu.item(withTitle: "Show User Command Bar"),
+                  let treeToggle = viewMenu.item(withTitle: "Toggle Directory Tree"),
+                  let treeChooser = viewMenu.item(withTitle: "Choose Directory from Tree…"),
+                  let hotlistShortcut = menu(named: "File")?.item(withTitle: "Directory Hotlist") else {
+                fail("Hotlist, tree, or button-bar menu items are missing.", timer: timer)
+                return false
+            }
+            guard hotlistShortcut.keyEquivalent == "d", hotlistShortcut.keyEquivalentModifierMask == .control,
+                  treeToggle.keyEquivalentModifierMask == .control, treeChooser.keyEquivalentModifierMask == .option else {
+                fail("Advanced navigation shortcut mappings are incorrect.", timer: timer)
+                return false
+            }
+            let barWasVisible = !buttonBar.view.isHidden
+            guard barWasVisible == (userBarToggle.state == .on) else {
+                fail("The persisted button-bar visibility and View menu state disagree.", timer: timer)
+                return false
+            }
+            _ = application.sendAction(userBarToggle.action!, to: userBarToggle.target, from: userBarToggle)
+            guard UserDefaults.standard.bool(forKey: "WscommanderShowUserCommandBar") == !barWasVisible else {
+                fail("Button-bar visibility did not persist.", timer: timer)
+                return false
+            }
+            _ = application.sendAction(userBarToggle.action!, to: userBarToggle.target, from: userBarToggle)
+            do {
+                try FileManager.default.createDirectory(at: advancedCommandSubdirectory, withIntermediateDirectories: true)
+                try Data("parameter smoke".utf8).write(to: advancedCommandSubdirectory.appendingPathComponent(advancedMaliciousFilename))
+            } catch {
+                fail("Could not prepare advanced-component fixture: \(error.localizedDescription)", timer: timer)
+                return false
+            }
+            guard renderAdvancedAppearance(window, named: .aqua, to: "/tmp/wscommander-advanced-light.png"),
+                  renderAdvancedAppearance(window, named: .darkAqua, to: "/tmp/wscommander-advanced-dark.png") else {
+                fail("Could not render light/dark advanced-component previews.", timer: timer)
+                return false
+            }
+            hotlistMenu.update()
+            guard let add = hotlistMenu.item(withTitle: "Add Current Directory…") else {
+                fail("The local Directory Hotlist does not offer Add Current Directory.", timer: timer)
+                return false
+            }
+            _ = application.sendAction(add.action!, to: add.target, from: add)
+            advancedComponentsStage = 1
+            return false
+
+        case 1:
+            let store = DirectoryHotlistStore(url: HotlistMenuController.defaultStoreURL)
+            guard (try? store.load().entries.contains(where: { $0.path == leftPath.path })) == true else { return false }
+            application.windows.first(where: { $0.title == "Directory Hotlist" })?.performClose(nil)
+            leftPane.goToLocation(.local(targetPath))
+            advancedComponentsStage = 2
+            return false
+
+        case 2:
+            guard leftPane.navigation.location == .local(targetPath) else { return false }
+            (hotlistMenu.delegate as? HotlistMenuController)?.menuNeedsUpdate(hotlistMenu)
+            guard let destination = findMenuItem(hotlistMenu, toolTip: leftPath.path),
+                  let action = destination.action else { return false }
+            _ = application.sendAction(action, to: destination.target, from: destination)
+            advancedComponentsStage = 3
+            return false
+
+        case 3:
+            guard leftPane.navigation.location == .local(leftPath) else { return false }
+            guard let toggle = viewMenu.item(withTitle: "Toggle Directory Tree"), let action = toggle.action else { return false }
+            _ = application.sendAction(action, to: toggle.target, from: toggle)
+            advancedComponentsStage = 4
+            return false
+
+        case 4:
+            guard let tree = workspace.splitController.splitViewItems.compactMap({ $0.viewController as? DirectoryTreeViewController }).first else { return false }
+            tree.reveal(advancedCommandSubdirectory)
+            advancedComponentsStage = 5
+            return false
+
+        case 5:
+            guard leftPane.navigation.location == .local(advancedCommandSubdirectory) else { return false }
+            guard let choose = viewMenu.item(withTitle: "Choose Directory from Tree…"), let action = choose.action else { return false }
+            _ = application.sendAction(action, to: choose.target, from: choose)
+            advancedComponentsStage = 6
+            return false
+
+        case 6:
+            guard let sheet = window.attachedSheet, sheet.title == "Choose Directory from Tree",
+                  let content = sheet.contentView,
+                  let outline = findView(content, identifier: "directory-tree-outline", as: NSOutlineView.self),
+                  let choose = findButton(content, title: "Choose") else { return false }
+            let row = outline.row(forItem: advancedCommandSubdirectory.path)
+            guard row >= 0 else { return false }
+            outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            choose.performClick(nil)
+            advancedComponentsStage = 7
+            return false
+
+        case 7:
+            guard window.attachedSheet == nil, leftPane.navigation.location == .local(advancedCommandSubdirectory) else { return false }
+            leftPane.goToLocation(.local(advancedCommandDirectory))
+            advancedComponentsStage = 8
+            return false
+
+        case 8:
+            guard leftPane.navigation.location == .local(advancedCommandDirectory) else { return false }
+            commandLine.submit("cd sub")
+            advancedComponentsStage = 9
+            return false
+
+        case 9:
+            guard leftPane.navigation.location == .local(advancedCommandSubdirectory) else { return false }
+            commandLine.submit("echo advanced-components-smoke")
+            advancedComponentsStage = 10
+            advancedStageStartedAt = Date()
+            return false
+
+        case 10:
+            guard let output = findView(workspace.view, identifier: "command-output-text", as: NSTextView.self),
+                  output.string.contains("advanced-components-smoke") else {
+                if let start = advancedStageStartedAt, Date().timeIntervalSince(start) > 20 {
+                    fail("Command-line shell output was not shown.", timer: timer)
+                }
+                return false
+            }
+            leftPane.selectEntry(named: advancedMaliciousFilename)
+            advancedComponentsStage = 11
+            return false
+
+        case 11:
+            guard leftPane.selectedEntries.first?.name == advancedMaliciousFilename,
+                  let field = findView(workspace.view, identifier: "command-line-input", as: NSTextField.self) else { return false }
+            commandLine.focusCommandLine()
+            guard let editor = field.currentEditor() as? NSTextView else { return false }
+            editor.string = ""
+            let newline = NSSelectorFromString("insertNewline:")
+            guard commandLine.handleTextInputCommand(newline, modifiers: .control),
+                  editor.string == "'\(advancedMaliciousFilename)'" else {
+                fail("Control+Enter did not insert a shell-quoted current filename.", timer: timer)
+                return false
+            }
+            editor.string = ""
+            guard commandLine.handleTextInputCommand(newline, modifiers: [.control, .shift]),
+                  editor.string == "'\(advancedCommandSubdirectory.appendingPathComponent(advancedMaliciousFilename).path)'" else {
+                fail("Control+Shift+Enter did not insert the shell-quoted full path.", timer: timer)
+                return false
+            }
+            do {
+                let entry = UserCommandEntry(title: "Smoke %N", symbolName: "terminal",
+                                             kind: .shell(command: "printf '%s' %N"),
+                                             startInPath: advancedCommandSubdirectory.path)
+                try UserCommandsStore(url: UserCommandBarViewController.defaultStoreURL).save(try UserCommands(entries: [entry]))
+                buttonBar.reload()
+            } catch {
+                fail("Could not persist the shell-safe user-command fixture: \(error.localizedDescription)", timer: timer)
+                return false
+            }
+            advancedComponentsStage = 12
+            return false
+
+        case 12:
+            guard let button = findView(workspace.view, identifier: "user-command-\(advancedCommandID)", as: NSButton.self) else {
+                let entries = (try? UserCommandsStore(url: UserCommandBarViewController.defaultStoreURL).load().entries) ?? []
+                if let id = entries.first?.id { advancedCommandID = id.uuidString }
+                return false
+            }
+            let previousStatusHandler = buttonBar.onStatus
+            buttonBar.onStatus = { [weak self] message in
+                self?.advancedUserCommandStatus = message
+                previousStatusHandler?(message)
+            }
+            leftPane.onActivate?()
+            guard let action = button.action,
+                  application.sendAction(action, to: button.target, from: button) else {
+                fail("The user-command button did not dispatch its action.", timer: timer)
+                return false
+            }
+            advancedComponentsStage = 13
+            advancedStageStartedAt = Date()
+            return false
+
+        case 13:
+            let status = findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? ""
+            let output = advancedUserCommandStatus
+            guard output.contains(advancedMaliciousFilename), output.contains("Exit status: 0"),
+                  status.contains(advancedMaliciousFilename), status.contains("Exit status: 0"),
+                  !FileManager.default.fileExists(atPath: advancedCommandSubdirectory.appendingPathComponent("injected-marker").path) else {
+                if let start = advancedStageStartedAt, Date().timeIntervalSince(start) > 20 {
+                    let rightStatus = findView(panes[1].view, identifier: "pane-right-status", as: NSTextField.self)?.stringValue ?? ""
+                    let context = buttonBar.contextProvider?.userCommandParameters()
+                    fail("The %N user command failed or expanded a hostile filename unsafely: output=\(output), left=\(status), right=\(rightStatus), context=\(context.map { "\($0.sourcePath ?? "nil")|\($0.currentFileName ?? "nil")|\($0.selectedNames)" } ?? "nil")", timer: timer)
+                }
+                return false
+            }
+            guard renderAdvancedAppearance(window, named: .aqua, to: "/tmp/wscommander-advanced-light.png"),
+                  renderAdvancedAppearance(window, named: .darkAqua, to: "/tmp/wscommander-advanced-dark.png") else {
+                fail("Could not render the completed tree and button-bar view.", timer: timer)
+                return false
+            }
+            guard let terminal = findView(workspace.view, identifier: "command-line-terminal-toggle", as: NSButton.self) else { return false }
+            terminal.state = .on
+            commandLine.submit("printf terminal-smoke > \(shellQuote(advancedTerminalMarker.path))")
+            advancedComponentsStage = 14
+            advancedStageStartedAt = Date()
+            return false
+
+        case 14:
+            if (try? String(contentsOf: advancedTerminalMarker, encoding: .utf8)) == "terminal-smoke" {
+                if let terminal = findView(workspace.view, identifier: "command-line-terminal-toggle", as: NSButton.self) { terminal.state = .off }
+                if let toggle = viewMenu.item(withTitle: "Toggle Directory Tree"), let action = toggle.action {
+                    _ = application.sendAction(action, to: toggle.target, from: toggle)
+                }
+                leftPane.goToLocation(.local(leftPath))
+                advancedComponentsStage = 15
+                return false
+            }
+            if let start = advancedStageStartedAt, Date().timeIntervalSince(start) > 35 {
+                fail("Run in Terminal did not execute the entered command.", timer: timer)
+            }
+            return false
+
+        case 15:
+            guard leftPane.navigation.location == .local(leftPath),
+                  workspace.splitController.splitViewItems.compactMap({ $0.viewController as? PaneViewController }).count == 2 else { return false }
+            try? FileManager.default.removeItem(at: advancedCommandDirectory)
+            try? FileManager.default.removeItem(at: advancedTerminalMarker)
+            print("SMOKE_ADVANCED_COMPONENTS_PASS")
+            return true
+
+        default: return true
+        }
+    }
+
+    private func menu(named title: String) -> NSMenu? {
+        application.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == title })
+    }
+    private func findMenuItem(_ menu: NSMenu, toolTip: String) -> NSMenuItem? {
+        for item in menu.items {
+            if item.toolTip == toolTip { return item }
+            if let submenu = item.submenu, let nested = findMenuItem(submenu, toolTip: toolTip) { return nested }
+        }
+        return nil
+    }
+    private func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+    private func renderAdvancedAppearance(_ window: NSWindow, named name: NSAppearance.Name, to path: String) -> Bool {
+        guard let appearance = NSAppearance(named: name), let content = window.contentView else { return false }
+        let originalAppearance = window.appearance
+        let originalWantsLayer = content.wantsLayer
+        let originalBackground = content.layer?.backgroundColor
+        defer {
+            window.appearance = originalAppearance
+            content.layer?.backgroundColor = originalBackground
+            content.wantsLayer = originalWantsLayer
+        }
+        window.appearance = appearance
+        content.wantsLayer = true
+        content.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        content.layoutSubtreeIfNeeded()
+        content.displayIfNeeded()
+        guard let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { return false }
+        content.cacheDisplay(in: content.bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else { return false }
+        return (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil
+    }
+}
 private extension AppKitSmoke {
     func runListerSmoke() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-lister-smoke-\(UUID().uuidString)", isDirectory: true)

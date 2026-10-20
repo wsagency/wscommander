@@ -18,7 +18,10 @@ mkdir -p "$ordinary_home/Library/Application Support/Wscommander"
 printf '%s\n' 'ordinary-home-marker' > "$ordinary_home/marker.txt"
 printf '%s\n' 'preexisting-workspace-sentinel' > "$ordinary_home/Library/Application Support/Wscommander/workspace.json"
 
-HOME="$ordinary_home" CFFIXED_USER_HOME="$ordinary_home" "$smoke_binary" >"$output_file" 2>&1
+if ! HOME="$ordinary_home" CFFIXED_USER_HOME="$ordinary_home" "$smoke_binary" >"$output_file" 2>&1; then
+  cat "$output_file"
+  exit 1
+fi
 cat "$output_file"
 grep -Fq 'SMOKE PASS:' "$output_file" || { echo 'SMOKE FAIL: expected normal smoke pass' >&2; exit 1; }
 

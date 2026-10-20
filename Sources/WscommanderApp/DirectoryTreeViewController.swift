@@ -13,6 +13,7 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
     private let backgroundState: DirectoryTreeWorkerState
     private var generation = 0
     private var filterText = ""
+    private var revealedLocation: URL?
     private var activeChooser: DirectoryTreeChooserWindowController?
     public var onSelectDirectory: ((URL) -> Void)?
 
@@ -26,11 +27,11 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
 
     public override func loadView() {
         let root = NSView()
-        filterField.placeholderString = "Filter folders"; filterField.delegate = self; filterField.setAccessibilityLabel("Filter directories")
+        filterField.placeholderString = "Filter folders"; filterField.delegate = self; filterField.setAccessibilityLabel("Filter directories"); filterField.setAccessibilityIdentifier("directory-tree-filter")
         showHiddenButton.state = tree.showsHiddenDirectories ? .on : .off; showHiddenButton.target = self; showHiddenButton.action = #selector(toggleHidden)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("directory")); column.title = "Directories"
         outline.addTableColumn(column); outline.outlineTableColumn = column; outline.dataSource = self; outline.delegate = self
-        outline.headerView = nil; outline.rowHeight = 22; outline.setAccessibilityLabel("Directory tree")
+        outline.headerView = nil; outline.rowHeight = 22; outline.setAccessibilityLabel("Directory tree"); outline.setAccessibilityIdentifier("directory-tree-outline")
         outline.doubleAction = #selector(activateSelection); outline.target = self
         scroll.documentView = outline; scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true
         let controls = NSStackView(views: [filterField, showHiddenButton]); controls.orientation = .horizontal; controls.spacing = 8
@@ -43,6 +44,7 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
 
     public func reveal(_ url: URL) {
         let target = url.standardizedFileURL
+        revealedLocation = target
         generation += 1; let request = generation
         let state = backgroundState
         worker.async { [weak self] in
@@ -52,8 +54,25 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
             state.tree = copy
             DispatchQueue.main.async {
                 guard let self, request == self.generation else { return }
-                self.tree = copy; self.outline.reloadData()
-                if let node = copy.node(at: target) { self.outline.expandItem(self.rootURL.path); self.outline.selectRowIndexes(IndexSet(integer: self.outline.row(forItem: node.url.path)), byExtendingSelection: false); self.outline.scrollRowToVisible(self.outline.row(forItem: node.url.path)) }
+                self.tree = copy
+                self.outline.reloadData()
+                let rootPath = self.rootURL.path
+                let prefix = rootPath == "/" ? "/" : rootPath + "/"
+                guard target.path == rootPath || target.path.hasPrefix(prefix) else { return }
+                var ancestorPaths: [String] = []
+                var current = target.deletingLastPathComponent()
+                while current.path != rootPath && current.path.hasPrefix(prefix) {
+                    ancestorPaths.append(current.path)
+                    current.deleteLastPathComponent()
+                }
+                ancestorPaths.append(rootPath)
+                for path in ancestorPaths.reversed() where copy.node(at: URL(fileURLWithPath: path))?.isExpanded == true {
+                    self.outline.expandItem(path)
+                }
+                let row = self.outline.row(forItem: target.path)
+                guard row >= 0 else { return }
+                self.outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                self.outline.scrollRowToVisible(row)
             }
         }
     }
@@ -98,31 +117,39 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
         let row = outline.selectedRow; guard row >= 0, let path = outline.item(atRow: row) as? String, let node = node(for: path), !node.isSymlink else { return }
         onSelectDirectory?(node.url)
     }
-    public func controlTextDidChange(_ obj: Notification) { filterText = filterField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).localizedLowercase; outline.reloadData(); if !filterText.isEmpty { outline.expandItem(nil, expandChildren: true) } }
+    public func controlTextDidChange(_ obj: Notification) { filterText = filterField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).localizedLowercase; outline.reloadData() }
     @objc private func toggleHidden() {
         let show = showHiddenButton.state == .on
         let rootURL = self.rootURL
         let state = backgroundState
+        generation += 1; let request = generation
         worker.async { [weak self] in
-            guard let self, let value = try? DirectoryTree(root: rootURL, showsHiddenDirectories: show) else { return }
+            guard self != nil, let value = try? DirectoryTree(root: rootURL, showsHiddenDirectories: show) else { return }
             state.tree = value
-            DispatchQueue.main.async { self.tree = value; self.outline.reloadData(); self.outline.expandItem(rootURL.path) }
+            DispatchQueue.main.async {
+                guard let self, request == self.generation else { return }
+                self.tree = value; self.outline.reloadData()
+                if let location = self.revealedLocation { self.reveal(location) }
+                else { self.outline.expandItem(rootURL.path) }
+            }
         }
     }
     @objc private func activateSelection() {
         let row = outline.selectedRow; guard row >= 0, let path = outline.item(atRow: row) as? String, let node = node(for: path), !node.isSymlink else { return }; onSelectDirectory?(node.url)
     }
     private func node(for item: Any?) -> DirectoryTreeNode? { guard let item, let path = item as? String else { return nil }; return tree.node(at: URL(fileURLWithPath: path)) }
-    private func path(for item: Any) -> String { (item as? String) ?? rootURL.path }
     private func filtered(_ nodes: [DirectoryTreeNode]) -> [DirectoryTreeNode] {
         guard !filterText.isEmpty else { return nodes }
-        return nodes.filter { $0.name.localizedLowercase.contains(filterText) || ($0.children?.contains(where: { $0.name.localizedLowercase.contains(filterText) }) ?? false) }
+        return nodes.filter(matchesFilter)
     }
-
-    public func presentDirectoryChooser(from parent: NSWindow, completion: @escaping (URL?) -> Void) {
+    private func matchesFilter(_ node: DirectoryTreeNode) -> Bool {
+        node.name.localizedLowercase.contains(filterText) || (node.children?.contains(where: matchesFilter) ?? false)
+    }
+    public func presentDirectoryChooser(from parent: NSWindow, revealing url: URL? = nil, completion: @escaping (URL?) -> Void) {
         let chooser = DirectoryTreeChooserWindowController(root: rootURL, showsHiddenDirectories: tree.showsHiddenDirectories) { [weak self] value in self?.activeChooser = nil; completion(value) }
         activeChooser = chooser
         parent.beginSheet(chooser.window!) { _ in }
+        if let url { chooser.reveal(url) }
     }
 }
 
@@ -130,6 +157,7 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
 private final class DirectoryTreeChooserWindowController: NSWindowController {
     private let completion: (URL?) -> Void
     private var selected: URL?
+    private var treeController: DirectoryTreeViewController?
     init(root: URL, showsHiddenDirectories: Bool, completion: @escaping (URL?) -> Void) {
         self.completion = completion
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 520), styleMask: [.titled, .closable], backing: .buffered, defer: false)
@@ -137,6 +165,7 @@ private final class DirectoryTreeChooserWindowController: NSWindowController {
         super.init(window: window)
         do {
             let tree = try DirectoryTreeViewController(root: root, showsHiddenDirectories: showsHiddenDirectories)
+            treeController = tree
             tree.onSelectDirectory = { [weak self] in self?.selected = $0 }
             let ok = NSButton(title: "Choose", target: self, action: #selector(choose)); ok.keyEquivalent = "\r"
             let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancel)); cancel.keyEquivalent = "\u{1b}"
@@ -148,6 +177,7 @@ private final class DirectoryTreeChooserWindowController: NSWindowController {
     @objc private func choose() { finish(selected) }
     @objc private func cancel() { finish(nil) }
     private func finish(_ value: URL?) { guard let window else { return }; if let parent = window.sheetParent { parent.endSheet(window) }; window.close(); completion(value) }
+    func reveal(_ url: URL) { treeController?.reveal(url) }
 }
 private final class DirectoryTreeWorkerState: @unchecked Sendable {
     var tree: DirectoryTree

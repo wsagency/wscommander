@@ -7,42 +7,76 @@ import Darwin
 final class CommanderWorkspaceViewController: NSViewController {
     let splitController: NSSplitViewController
     private let functionBar: NSStackView
+    private let commandLineBar: CommandLineBarViewController
+    private let buttonBar: UserCommandBarViewController
+    private let stack = NSStackView()
+    private let splitContainer = NSView()
 
-    init(splitController: NSSplitViewController, functionBar: NSStackView) {
+    init(splitController: NSSplitViewController, functionBar: NSStackView,
+         commandLineBar: CommandLineBarViewController, buttonBar: UserCommandBarViewController) {
         self.splitController = splitController
         self.functionBar = functionBar
+        self.commandLineBar = commandLineBar
+        self.buttonBar = buttonBar
         super.init(nibName: nil, bundle: nil)
         addChild(splitController)
+        addChild(commandLineBar)
+        addChild(buttonBar)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     override func loadView() {
         let root = NSView()
-        let split = splitController.view
-        split.translatesAutoresizingMaskIntoConstraints = false
-        functionBar.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(split)
-        root.addSubview(functionBar)
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.distribution = .fill
+        stack.spacing = 0
+        buttonBar.view.setContentHuggingPriority(.required, for: .vertical)
+        commandLineBar.view.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        splitController.view.setContentHuggingPriority(.defaultLow, for: .vertical)
+        let splitView = splitController.view
+        splitView.translatesAutoresizingMaskIntoConstraints = false
+        splitContainer.addSubview(splitView)
         NSLayoutConstraint.activate([
-            split.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            split.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            split.topAnchor.constraint(equalTo: root.topAnchor),
-            split.bottomAnchor.constraint(equalTo: functionBar.topAnchor),
-            functionBar.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            functionBar.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            functionBar.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            splitView.leadingAnchor.constraint(equalTo: splitContainer.leadingAnchor),
+            splitView.trailingAnchor.constraint(equalTo: splitContainer.trailingAnchor),
+            splitView.topAnchor.constraint(equalTo: splitContainer.topAnchor),
+            splitView.bottomAnchor.constraint(equalTo: splitContainer.bottomAnchor)
+        ])
+        stack.addArrangedSubview(buttonBar.view)
+        stack.addArrangedSubview(splitContainer)
+        stack.addArrangedSubview(commandLineBar.view)
+        stack.addArrangedSubview(functionBar)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: root.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            splitContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 240),
+            buttonBar.view.heightAnchor.constraint(equalToConstant: 32),
             functionBar.heightAnchor.constraint(equalToConstant: 27)
         ])
         view = root
     }
+
+    func setButtonBarVisible(_ visible: Bool) { buttonBar.view.isHidden = !visible }
 }
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation, UserCommandContextProvider {
     private var window: NSWindow!
     private var splitController: NSSplitViewController!
+    private var workspaceController: CommanderWorkspaceViewController!
     private var leftPane: PaneViewController!
     private var rightPane: PaneViewController!
+    private var commandLineBar: CommandLineBarViewController!
+    private var userCommandBar: UserCommandBarViewController!
+    private var hotlistMenuController: HotlistMenuController!
+    private var treePanelController: DirectoryTreeViewController?
+    private var treePanelItem: NSSplitViewItem?
+    private var treeChooserSource: DirectoryTreeViewController?
     private var store: WorkspaceStore!
     private var remoteProfileStore: RemoteProfileStore!
     private let remoteSessions = RemotePaneSessionRegistry()
@@ -78,6 +112,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                        sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentLocations, router: locationRouter())
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
+        UserDefaults.standard.register(defaults: ["WscommanderShowUserCommandBar": true])
+        commandLineBar = CommandLineBarViewController(directory: home)
+        commandLineBar.onChangeDirectory = { [weak self] url in self?.activePane.goToLocation(.local(url)) }
+        commandLineBar.onOpen = { [weak self] url in self?.openCommandLineItem(url) }
+        commandLineBar.currentFilePathProvider = { [weak self] in
+            guard let self, let entry = self.activePane.selectedEntries.first else { return nil }
+            return self.activePane.localURLs(for: [entry]).first
+        }
+        commandLineBar.currentFileNameProvider = { [weak self] in self?.activePane.selectedEntries.first?.name }
+        commandLineBar.onCommand = { [weak self] command in self?.handleNonLocalCommand(command) ?? false }
+        userCommandBar = UserCommandBarViewController()
+        userCommandBar.contextProvider = self
+        userCommandBar.onStatus = { [weak self] message in self?.activePane.setStatus(message) }
+        userCommandBar.onInternalCommand = { [weak self] identifier in self?.runInternalUserCommand(identifier) }
+        hotlistMenuController = HotlistMenuController { [weak self] in
+            guard let self, case .local(let url) = self.activePane.navigation.location else { return nil }
+            return url
+        }
+        hotlistMenuController.onNavigate = { [weak self] url in self?.activePane.goToLocation(.local(url)) }
 
         splitController = NSSplitViewController()
         splitController.splitView.isVertical = true
@@ -96,7 +149,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.title = "Wscommander"
         window.minSize = NSSize(width: 920, height: 520)
         window.delegate = self
-        window.contentViewController = CommanderWorkspaceViewController(splitController: splitController, functionBar: makeFunctionBar())
+        workspaceController = CommanderWorkspaceViewController(splitController: splitController, functionBar: makeFunctionBar(), commandLineBar: commandLineBar, buttonBar: userCommandBar)
+        workspaceController.setButtonBarVisible(UserDefaults.standard.bool(forKey: "WscommanderShowUserCommandBar"))
+        window.contentViewController = workspaceController
         let toolbar = NSToolbar(identifier: "Wscommander.Toolbar")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
@@ -107,14 +162,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         operationPresenter.configurePaneOperations(PaneFileOperations(remote: locationRouter().remote))
         window.makeKeyAndOrderFront(nil)
         window.contentView?.layoutSubtreeIfNeeded()
+        splitController.view.layoutSubtreeIfNeeded()
         let splitView = splitController.splitView
-        splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
+        if splitView.bounds.width > 0 {
+            splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
+        }
         setActivePane(0)
         leftPane.focusTable()
         installMenus()
     }
     func windowDidResize(_ notification: Notification) {
-        if let splitView = splitController?.splitView, splitView.bounds.width > 0 {
+        if treePanelItem == nil, let splitView = splitController?.splitView, splitView.bounds.width > 0 {
             splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
         }
         schedulePersistence()
@@ -200,7 +258,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func wire(_ pane: PaneViewController, index: Int) {
         pane.onActivate = { [weak self] in self?.setActivePane(index) }
         pane.onSwitchPane = { [weak self] in self?.switchPane() }
-        pane.onNavigationChanged = { [weak self] in self?.persistWorkspace() }
+        pane.onNavigationChanged = { [weak self] in
+            guard let self else { return }
+            self.persistWorkspace()
+            self.refreshAdvancedBars()
+        }
         pane.onReconnectRemote = { [weak self] profileID in self?.reconnectRemote(profileID) }
         pane.onCopy = { [weak self] in self?.copySelection() }
         pane.onMove = { [weak self] in self?.moveSelection() }
@@ -221,14 +283,181 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func disconnectRemoteCommand(_ sender: Any?) { disconnectRemote() }
 
     private func setActivePane(_ index: Int) {
+        let tree = treePanelController
+        if let treePanelItem { splitController?.removeSplitViewItem(treePanelItem); self.treePanelItem = nil }
         activePaneIndex = index
         leftPane?.setActive(index == 0)
         rightPane?.setActive(index == 1)
-    }
+        refreshAdvancedBars()
+        if tree != nil, treePanelController != nil { insertTreePanel() }
 
+    }
     private func switchPane() {
         setActivePane(activePaneIndex == 0 ? 1 : 0)
         activePane.focusTable()
+    }
+    private func refreshAdvancedBars() {
+        let location = activePane.navigation.location
+        let prompt = activePane.router.displayString(for: location) + " ›"
+        if case .local(let url) = location {
+            commandLineBar.setCurrentDirectory(url)
+            commandLineBar.setPrompt(prompt)
+            treePanelController?.reveal(url)
+        } else {
+            let reason: String
+            if case .archive = location { reason = "Shell commands are unavailable in ZIP archives; use cd to navigate." }
+            else { reason = "Shell commands are unavailable for remote locations; use cd to navigate." }
+            commandLineBar.setPrompt(prompt, shellUnavailableMessage: reason)
+            removeTreePanel()
+        }
+    }
+
+    @objc private func openHotlist(_ sender: Any?) {
+        guard let content = window.contentView else { return }
+        hotlistMenuController.makeMenu().popUp(positioning: nil, at: NSPoint(x: content.bounds.midX, y: content.bounds.midY), in: content)
+    }
+    @objc private func toggleTreePanel(_ sender: Any?) {
+        guard case .local(let location) = activePane.navigation.location else {
+            activePane.setStatus("The directory tree is available only for local locations.")
+            return
+        }
+        if treePanelItem != nil {
+            removeTreePanel()
+            (sender as? NSMenuItem)?.state = .off
+            return
+        }
+        do {
+            let tree = try DirectoryTreeViewController(root: URL(fileURLWithPath: "/", isDirectory: true))
+            tree.onSelectDirectory = { [weak self] url in
+                guard let self, self.activePane.navigation.location != .local(url) else { return }
+                self.activePane.goToLocation(.local(url))
+            }
+            treePanelController = tree
+            insertTreePanel()
+            (sender as? NSMenuItem)?.state = .on
+            tree.reveal(location)
+        } catch {
+            activePane.setStatus("Could not open directory tree: \(error.localizedDescription)")
+        }
+    }
+    @objc private func chooseDirectoryFromTree(_ sender: Any?) {
+        guard case .local(let location) = activePane.navigation.location else {
+            activePane.setStatus("Choose Directory from Tree is available only for local locations.")
+            return
+        }
+        guard let tree = treePanelController ?? (try? DirectoryTreeViewController(root: URL(fileURLWithPath: "/", isDirectory: true))) else {
+            activePane.setStatus("Could not open directory tree.")
+            return
+        }
+        treeChooserSource = tree
+        tree.presentDirectoryChooser(from: window, revealing: location) { [weak self] url in
+            guard let self else { return }
+            self.treeChooserSource = nil
+            if let url { self.activePane.goToLocation(.local(url)) }
+        }
+    }
+    private func insertTreePanel() {
+        guard let treePanelController else { return }
+        let item = NSSplitViewItem(viewController: treePanelController)
+        item.minimumThickness = 190
+        splitController.insertSplitViewItem(item, at: activePaneIndex)
+        treePanelItem = item
+    }
+    private func removeTreePanel() {
+        if let treePanelItem { splitController.removeSplitViewItem(treePanelItem) }
+        treePanelItem = nil
+        NSApplication.shared.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "View" })?
+            .item(withTitle: "Toggle Directory Tree")?.state = .off
+        treePanelController = nil
+    }
+    @objc private func toggleUserCommandBar(_ sender: Any?) {
+        let visible = userCommandBar.view.isHidden
+        workspaceController.setButtonBarVisible(visible)
+        UserDefaults.standard.set(visible, forKey: "WscommanderShowUserCommandBar")
+        (sender as? NSMenuItem)?.state = visible ? .on : .off
+    }
+
+    private func openCommandLineItem(_ url: URL) {
+        var isDirectory = ObjCBool(false)
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+            activePane.setStatus("Command target no longer exists: \(url.path)")
+            return
+        }
+        if isDirectory.boolValue { activePane.goToLocation(.local(url)) }
+        else if url.pathExtension.lowercased() == "zip" { activePane.goToLocation(.archive(archiveURL: url, innerPath: "")) }
+        else { NSWorkspace.shared.open(url) }
+    }
+
+    private func handleNonLocalCommand(_ command: String) -> Bool {
+        let start = activePane.navigation.location
+        guard case .local = start else {
+            let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed == "cd" || trimmed.hasPrefix("cd ") else {
+                commandLineBar.setCommandStatus("Shell commands are unavailable for this location.")
+                return true
+            }
+            let argument = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !argument.isEmpty else {
+                commandLineBar.setCommandStatus("Enter a directory name after cd.")
+                return true
+            }
+            let pane = activePane
+            let router = pane.router
+            Task { @MainActor [weak self] in
+                do {
+                    var location = start
+                    if argument.hasPrefix("/") {
+                        switch start {
+                        case .archive(let archiveURL, _): location = .archive(archiveURL: archiveURL, innerPath: "")
+                        case .remote(let profileID, _): location = .remote(profileID: profileID, path: "/")
+                        case .local: break
+                        }
+                    }
+                    for component in argument.split(separator: "/", omittingEmptySubsequences: true).map(String.init) {
+                        if component == "." { continue }
+                        if component == ".." {
+                            if let parent = router.parent(of: location) { location = parent }
+                            continue
+                        }
+                        let listing = try await router.list(location)
+                        guard let directory = listing.entries.first(where: { $0.name == component && $0.kind == .directory }),
+                              let next = router.childLocation(for: directory, in: location) else {
+                            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "No directory named \(component)."])
+                        }
+                        location = next
+                    }
+                    guard let self, self.activePane === pane, pane.navigation.location == start else { return }
+                    pane.goToLocation(location)
+                } catch {
+                    self?.commandLineBar.setCommandStatus("cd failed: \(error.localizedDescription)")
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    func userCommandParameters() -> UserCommandParameters? {
+        guard case .local(let source) = activePane.navigation.location else { return nil }
+        let target: String?
+        if case .local(let url) = otherPane.navigation.location { target = url.path }
+        else { target = nil }
+        let selection = activePane.selectedEntries
+        let paths = activePane.localURLs(for: selection)
+        guard paths.count == selection.count else { return nil }
+        return UserCommandParameters(sourcePath: source.path, targetPath: target,
+                                    currentFileName: selection.first?.name,
+                                    selectedNames: selection.map(\.name), selectedPaths: paths.map(\.path))
+    }
+
+    private func runInternalUserCommand(_ identifier: String) {
+        switch identifier {
+        case "refresh": activePane.refresh()
+        case "up": activePane.goUp()
+        case "home": activePane.goHome()
+        case "tree": toggleTreePanel(nil)
+        default: activePane.setStatus("Unknown internal command: \(identifier)")
+        }
     }
     private func makeFunctionBar() -> NSStackView {
         let bar = NSStackView()
@@ -467,6 +696,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
            menuItem.action == #selector(shareSelection(_:)) ||
            menuItem.action == #selector(batchRenameSelection(_:)) { return isLocal }
         if menuItem.action == #selector(packSelectionMenu(_:)) || menuItem.action == #selector(unpackSelectionMenu(_:)) { return isLocal }
+        if menuItem.action == #selector(toggleTreePanel(_:)) ||
+           menuItem.action == #selector(chooseDirectoryFromTree(_:)) { return isLocal }
         return true
     }
 
@@ -821,6 +1052,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let openLocation = file.addItem(withTitle: "Open Location…", action: #selector(openLocation(_:)), keyEquivalent: "l")
         openLocation.keyEquivalentModifierMask = [.command, .shift]
         openLocation.target = self
+        let hotlistShortcut = file.addItem(withTitle: "Directory Hotlist", action: #selector(openHotlist(_:)), keyEquivalent: "d")
+        hotlistShortcut.keyEquivalentModifierMask = .control
+        hotlistShortcut.target = self
         let search = file.addItem(withTitle: "Find…", action: #selector(find(_:)), keyEquivalent: "f")
         search.keyEquivalentModifierMask = .command
         search.target = self
@@ -933,6 +1167,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         hiddenItem.keyEquivalentModifierMask = [.command, .shift]
         hiddenItem.state = showHiddenFiles ? .on : .off
         hiddenItem.target = self
+        let treeToggle = view.addItem(withTitle: "Toggle Directory Tree", action: #selector(toggleTreePanel(_:)), keyEquivalent: "\u{F70B}")
+        treeToggle.keyEquivalentModifierMask = .control
+        treeToggle.target = self
+        let treeChooser = view.addItem(withTitle: "Choose Directory from Tree…", action: #selector(chooseDirectoryFromTree(_:)), keyEquivalent: "\u{F70D}")
+        treeChooser.keyEquivalentModifierMask = .option
+        treeChooser.target = self
+        let userBar = view.addItem(withTitle: "Show User Command Bar", action: #selector(toggleUserCommandBar(_:)), keyEquivalent: "")
+        userBar.state = userCommandBar.view.isHidden ? .off : .on
+        userBar.target = self
         view.addItem(.separator())
         let preview = view.addItem(withTitle: "Quick Look", action: #selector(quickLook(_:)), keyEquivalent: " ")
         preview.target = self
@@ -942,6 +1185,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         descending.target = self
         viewMenuItem.submenu = view
         CommanderUtilityMenus.install(on: main, activePane: { self.activePane }, otherPane: { self.otherPane }, leftPane: { self.leftPane }, rightPane: { self.rightPane }, trashURLs: { urls, afterRefresh in self.run(.trash(sources: urls), afterRefresh: afterRefresh) })
+        if let commandsMenu = main.items.compactMap(\.submenu).first(where: { $0.title == "Commands" }) {
+            commandsMenu.addItem(.separator())
+            let hotlist = NSMenuItem(title: "Directory Hotlist", action: nil, keyEquivalent: "")
+            hotlist.submenu = hotlistMenuController.makeMenu()
+            commandsMenu.addItem(hotlist)
+        }
         let windowMenuItem = NSMenuItem()
         main.addItem(windowMenuItem)
         let windowMenu = NSMenu(title: "Window")

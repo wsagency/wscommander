@@ -162,6 +162,9 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         for (identifier, title, width) in [("name", "Name", 180.0), ("extension", "Ext", 45.0), ("size", "Size", 70.0), ("date", "Date", 145.0), ("attributes", "Attributes", 75.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
             column.title = title
+            column.headerCell.textColor = NSColor(name: NSColor.Name("Wscommander.PaneHeaderText"), dynamicProvider: { appearance in
+                appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black
+            })
             column.width = width
             switch identifier {
             case "name": column.minWidth = 110

@@ -4,12 +4,12 @@ import WscommanderCore
 @MainActor
 public final class HotlistMenuController: NSObject, NSMenuDelegate {
     private let store: DirectoryHotlistStore
-    private let currentDirectory: () -> URL
+    private let currentDirectory: () -> URL?
     private var hotlist = try! DirectoryHotlist()
     private var editor: HotlistEditorWindowController?
     public var onNavigate: ((URL) -> Void)?
 
-    public init(storeURL: URL = HotlistMenuController.defaultStoreURL, currentDirectory: @escaping () -> URL) {
+    public init(storeURL: URL = HotlistMenuController.defaultStoreURL, currentDirectory: @escaping () -> URL?) {
         self.store = DirectoryHotlistStore(url: storeURL)
         self.currentDirectory = currentDirectory
         super.init()
@@ -57,10 +57,11 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
             groupItem.submenu = submenu
             menu.addItem(groupItem)
         }
-        if !hotlist.entries.isEmpty { menu.addItem(.separator()) }
-        let add = NSMenuItem(title: "Add Current Directory…", action: #selector(addCurrentDirectory), keyEquivalent: "")
-        add.target = self
-        menu.addItem(add)
+        if currentDirectory() != nil {
+            let add = NSMenuItem(title: "Add Current Directory…", action: #selector(addCurrentDirectory), keyEquivalent: "")
+            add.target = self
+            menu.addItem(add)
+        }
         let configure = NSMenuItem(title: "Configure…", action: #selector(configure), keyEquivalent: "")
         configure.target = self
         menu.addItem(configure)
@@ -69,9 +70,13 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
     private func item(for entry: DirectoryHotlistEntry) -> NSMenuItem {
         let title = entry.shortcutIndex.map { "\($0).  \(entry.name)" } ?? entry.name
         let item = NSMenuItem(title: title, action: #selector(navigate(_:)), keyEquivalent: "")
-        item.target = self
+        if let shortcutIndex = entry.shortcutIndex, (1...9).contains(shortcutIndex) {
+            item.keyEquivalent = String(shortcutIndex)
+            item.keyEquivalentModifierMask = .control
+        }
         item.representedObject = entry.path
         item.toolTip = entry.path
+        item.target = self
         return item
     }
 
@@ -81,13 +86,15 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
     }
 
     @objc private func addCurrentDirectory() {
-        let value = currentDirectory()
+        guard let value = currentDirectory() else { return }
         editor = HotlistEditorWindowController(store: store, initialDirectory: value)
+        editor?.onSaved = { [weak self] in self?.reload() }
         editor?.showWindow(nil)
     }
 
     @objc private func configure() {
         editor = HotlistEditorWindowController(store: store)
+        editor?.onSaved = { [weak self] in self?.reload() }
         editor?.showWindow(nil)
     }
 }
@@ -99,6 +106,8 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
     private var entries: [DirectoryHotlistEntry] = []
     private var loading = false
     private var saveGeneration = 0
+    private let persistenceQueue = DispatchQueue(label: "io.wsagency.Wscommander.hotlist-store", qos: .utility)
+    var onSaved: (() -> Void)?
 
     public init(storeURL: URL = HotlistMenuController.defaultStoreURL, initialDirectory: URL? = nil) {
         self.store = DirectoryHotlistStore(url: storeURL)
@@ -118,7 +127,7 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
     private func buildUI() {
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.documentView = table
         for (key, title, width) in [("name", "Name", 180.0), ("path", "Path", 270.0), ("group", "Group", 110.0), ("shortcut", "Shortcut", 75.0)] {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key)); column.title = title; column.width = width; table.addTableColumn(column)
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key)); column.title = title; column.width = width; column.isEditable = true; table.addTableColumn(column)
         }
         table.dataSource = self; table.delegate = self; table.allowsMultipleSelection = false; table.registerForDraggedTypes([.string]); table.setAccessibilityLabel("Directory hotlist entries")
         let add = button("Add", #selector(addEntry)); let remove = button("Remove", #selector(removeEntry))
@@ -137,11 +146,14 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.entries = loaded
+                var addedCurrentDirectory = false
                 if let directory = initialDirectory, !loaded.contains(where: { URL(fileURLWithPath: $0.path).standardizedFileURL == directory.standardizedFileURL }) {
                     self.entries.append(DirectoryHotlistEntry(name: directory.lastPathComponent.isEmpty ? directory.path : directory.lastPathComponent, path: directory.path))
+                    addedCurrentDirectory = true
                 }
                 self.loading = false; self.table.reloadData()
                 if initialDirectory != nil, let row = self.entries.indices.last { self.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+                if addedCurrentDirectory { self.persist() }
             }
         }
     }
@@ -155,6 +167,8 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
     public func tableView(_ tableView: NSTableView, setObjectValue value: Any?, for tableColumn: NSTableColumn?, row: Int) {
         guard entries.indices.contains(row), let key = tableColumn?.identifier.rawValue else { return }
         let text = (value as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if (key == "name" || key == "path"), text.isEmpty { NSSound.beep(); return }
+        if key == "shortcut", !text.isEmpty, Int(text) == nil { NSSound.beep(); return }
         switch key {
         case "name": entries[row].name = text
         case "path": entries[row].path = text
@@ -189,8 +203,14 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
     private func persist() {
         guard !loading else { return }
         saveGeneration += 1; let generation = saveGeneration; let entries = self.entries; let store = self.store
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            do { try store.save(DirectoryHotlist(entries: entries)) }
+        persistenceQueue.async { [weak self] in
+            do {
+                try store.save(DirectoryHotlist(entries: entries))
+                DispatchQueue.main.async {
+                    guard let self, self.saveGeneration == generation else { return }
+                    self.onSaved?()
+                }
+            }
             catch { DispatchQueue.main.async { guard let self, self.saveGeneration == generation else { return }; NSSound.beep() } }
         }
     }
