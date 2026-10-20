@@ -268,7 +268,23 @@ private final class AppKitSmoke {
     private var advancedCommandSubdirectory: URL { advancedCommandDirectory.appendingPathComponent("sub", isDirectory: true) }
     private let advancedMaliciousFilename = "safe; touch injected-marker; #.txt"
     private var advancedTerminalMarker: URL { targetPath.appendingPathComponent("terminal-command-marker.txt") }
-    private let deadline = Date().addingTimeInterval(840)
+    private let deadline = Date().addingTimeInterval(895)
+    private var panePerformanceStage = 0
+    private var panePerformancePane: PaneViewController?
+    private var panePerformanceWindow: NSWindow?
+    private var panePerformanceStartedAt: Date?
+    private var paneViewsStage = 0
+    private var paneViewFixture: URL?
+    private var paneViewCopyDestination: URL?
+    private var paneViewPreviewURL: URL?
+    private var paneViewOriginalLeftLocation: PaneLocation?
+    private var paneViewOriginalRightLocation: PaneLocation?
+    private var paneViewOriginalLeftMode: PaneViewMode?
+    private var paneViewOriginalRightMode: PaneViewMode?
+    private var paneViewOriginalPanes: [PaneViewController]?
+    private var paneViewOriginalLeftTabCount: Int?
+    private var paneViewOriginalLeftTabIndex: Int?
+    private var paneViewStageStartedAt: Date?
     private var timer: Timer?
     private var didSwitchPane = false
     private var didCheckTrancheOneUI = false
@@ -393,10 +409,14 @@ private final class AppKitSmoke {
 
     }
     func start() {
-        timer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] timer in
+        let mainTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated { self.advance(timer) }
         }
+        timer = mainTimer
+        RunLoop.main.add(mainTimer, forMode: .common)
+        RunLoop.main.add(mainTimer, forMode: .modalPanel)
+        RunLoop.main.add(mainTimer, forMode: .eventTracking)
         let modalTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             guard let self else { return }
             MainActor.assumeIsolated { self.automateUtilityModal() }
@@ -427,7 +447,7 @@ private final class AppKitSmoke {
         }
         for window in modalWindows {
             guard let content = window.contentView else { continue }
-            if window.title == "Choose Directory from Tree",
+            if advancedComponentsStage != 6, window.title == "Choose Directory from Tree",
                let outline = findView(content, identifier: "directory-tree-outline", as: NSOutlineView.self),
                let choose = findButton(content, title: "Choose") {
                 let row = outline.row(forItem: advancedCommandSubdirectory.path)
@@ -522,11 +542,20 @@ private final class AppKitSmoke {
               let workspace = window.contentViewController as? CommanderWorkspaceViewController else { return }
         let split = workspace.splitController
         let panes = split.splitViewItems.compactMap { $0.viewController as? PaneViewController }
-        guard panes.count == 2, let content = window.contentView else { return }
+        guard let content = window.contentView else { return }
+        if paneViewsStage == 8, panes.count == 1,
+           let originalPanes = paneViewOriginalPanes {
+            guard advancePaneViewModesSmoke(window: window, workspace: workspace, panes: originalPanes, timer: timer) else { return }
+            return
+        }
+        guard panes.count == 2 else { return }
         guard let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
               let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else {
             fail("AppKit smoke could not find the two pane tables in the workspace view.", timer: timer)
             return
+        }
+        if paneViewsStage != 10 {
+            guard advancePaneViewModesSmoke(window: window, workspace: workspace, panes: panes, timer: timer) else { return }
         }
         if !didCompleteAdvancedComponentsSmoke {
             guard advanceAdvancedComponentsSmoke(window: window, workspace: workspace, panes: panes, timer: timer) else { return }
@@ -593,7 +622,8 @@ private final class AppKitSmoke {
                     fail("The default split panes differ by more than one point: \(initialPaneWidths).", timer: timer)
                     return
                 }
-                guard leftTable.tableColumns.map(\.identifier.rawValue) == ["name", "extension", "size", "date", "attributes"],
+                guard leftTable.tableColumns.map(\.identifier.rawValue) == ["name", "extension", "size", "date", "attributes", "path"],
+                      leftTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden == true,
                       findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil,
                       rowIndex(named: "..", in: leftTable) == 0,
                       let volumeSelector = findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self),
@@ -2549,12 +2579,15 @@ private final class AppKitSmoke {
                 return false
             }
             mainWindow.makeFirstResponder(table); pane.onActivate?()
+            application.mainMenu?.update()
             utilityLaunchWaitStartedAt = nil
             utilityPromptAnswers = answers
             fputs("UTILITY_MENU_START: \(title) stage \(utilityDialogScenarioStage) answers=\(answers)\n", stderr)
-            guard application.sendAction(action, to: target, from: item) else {
-                fail("NSApplication rejected utility action: \(title)", timer: timer); return false
+            guard item.isEnabled else {
+                fail("Utility action is disabled for \(title): selected=\(selectedNames), left=\(leftPane.navigation.location), right=\(rightPane.navigation.location).", timer: timer)
+                return false
             }
+            _ = application.sendAction(action, to: target, from: item)
             utilityDialogActionLaunched = true
             return true
         }
@@ -2653,7 +2686,16 @@ private final class AppKitSmoke {
                 return false
             }
             var info = stat()
-            return settle(lstat(right.appendingPathComponent("utility-symbolic-link").path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK, refresh: rightPane)
+            if lstat(right.appendingPathComponent("utility-symbolic-link").path, &info) == 0,
+               (info.st_mode & S_IFMT) == S_IFLNK {
+                return settle(true, refresh: rightPane)
+            }
+            let started = utilityLaunchWaitStartedAt ?? Date()
+            utilityLaunchWaitStartedAt = started
+            if Date().timeIntervalSince(started) > 20 {
+                fail("Create Symbolic Link did not create the expected link.", timer: timer)
+            }
+            return false
 
         case 8: // Create Hard Link…
             if !utilityDialogActionLaunched {
@@ -2908,6 +2950,437 @@ private actor SupersededFailureListing: DirectoryListing {
 }
 @MainActor
 private extension AppKitSmoke {
+    func advancePanePerformanceSmoke(timer: Timer) -> Bool {
+        if panePerformanceStage == 2 { return true }
+        if panePerformanceStage == 0 {
+            let directory = URL(fileURLWithPath: "/tmp/wscommander-pane-performance", isDirectory: true)
+            let entries = (0..<100_000).map { index -> FileEntry in
+                let extensionName = index.isMultiple(of: 2) ? "txt" : "md"
+                let name = "perf-\(index).\(extensionName)"
+                return FileEntry(url: directory.appendingPathComponent(name), name: name,
+                                 isDirectory: false, size: 1, modifiedAt: nil)
+            }
+            let listing = SmokePerformanceDirectoryListing(entries: entries)
+            let remote = RemotePaneLocationProvider(profiles: []) { _ in SmokeRemoteFileSystem() }
+            let router = PaneLocationRouter(local: LocalPaneLocationProvider(listing: listing), remote: remote)
+            let pane = PaneViewController(paneID: "performance",
+                                          tabLocations: [.local(directory)],
+                                          activeTabIndex: 0,
+                                          sort: .extensionAscending,
+                                          showHidden: false,
+                                          recents: [],
+                                          router: router)
+            let hiddenWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                                        styleMask: .borderless, backing: .buffered, defer: false)
+            hiddenWindow.isReleasedWhenClosed = false
+            hiddenWindow.contentViewController = pane
+            hiddenWindow.orderOut(nil)
+            hiddenWindow.contentView?.layoutSubtreeIfNeeded()
+            panePerformancePane = pane
+            panePerformanceWindow = hiddenWindow
+            panePerformanceStartedAt = Date()
+            panePerformanceStage = 1
+            return false
+        }
+        guard panePerformanceStage == 1,
+              let pane = panePerformancePane,
+              let table = findView(pane.view, identifier: "performance-pane-table", as: CommanderTableView.self),
+              let status = findView(pane.view, identifier: "pane-performance-status", as: NSTextField.self) else {
+            if panePerformanceStage == 1 {
+                fail("The synthetic 100k-entry pane did not expose its table and status.", timer: timer)
+                panePerformanceStage = -1
+            }
+            return false
+        }
+        guard table.numberOfRows == 100_001 else {
+            if let started = panePerformanceStartedAt, Date().timeIntervalSince(started) > 60 {
+                fail("The synthetic 100k-entry listing did not finish within 60 seconds.", timer: timer)
+                panePerformanceStage = -1
+            }
+            return false
+        }
+        let clock = ContinuousClock()
+        let selectAllStarted = clock.now
+        table.selectRowIndexes(IndexSet(integersIn: 0..<table.numberOfRows), byExtendingSelection: false)
+        let selectAllDuration = selectAllStarted.duration(to: clock.now)
+        let selectAllStatusStarted = clock.now
+        pane.updateStatus()
+        let selectAllStatusDuration = selectAllStatusStarted.duration(to: clock.now)
+        let toggleStarted = clock.now
+        table.deselectRow(1)
+        let toggleDuration = toggleStarted.duration(to: clock.now)
+        let toggleStatusStarted = clock.now
+        pane.updateStatus()
+        let toggleStatusDuration = toggleStatusStarted.duration(to: clock.now)
+        guard selectAllDuration < .milliseconds(250), toggleDuration < .milliseconds(50),
+              selectAllStatusDuration < .milliseconds(50), toggleStatusDuration < .milliseconds(50),
+              table.selectedRowIndexes.count == 100_000,
+              status.stringValue.contains("99999 / 100000 files") else {
+            fail("The 100k-entry selection/status hot path exceeded its bound or reported incorrect counts: select-all \(selectAllDuration), toggle \(toggleDuration), status \(max(selectAllStatusDuration, toggleStatusDuration)); \(status.stringValue).", timer: timer)
+            panePerformanceStage = -1
+            return false
+        }
+        panePerformanceWindow?.close()
+        panePerformanceWindow = nil
+        panePerformancePane = nil
+        panePerformanceStage = 2
+        print("SMOKE_PANE_PERFORMANCE_PASS select-all=\(selectAllDuration) toggle=\(toggleDuration) status=\(max(selectAllStatusDuration, toggleStatusDuration))")
+        return true
+    }
+    func advancePaneViewModesSmoke(window: NSWindow, workspace: CommanderWorkspaceViewController,
+                                   panes: [PaneViewController], timer: Timer) -> Bool {
+        if paneViewsStage == 10 { return true }
+        guard panes.count == 2, let viewMenu = menu(named: "View") else { return false }
+        let leftPane = panes[0]
+        let rightPane = panes[1]
+        guard let fullItem = viewMenu.item(withTitle: "Full View"),
+              let briefItem = viewMenu.item(withTitle: "Brief View"),
+              let thumbnailItem = viewMenu.item(withTitle: "Thumbnails"),
+              let branchItem = viewMenu.item(withTitle: "Branch View"),
+              let selectedBranchItem = viewMenu.item(withTitle: "Branch View (Selected Directories)"),
+              let quickViewItem = viewMenu.item(withTitle: "Quick View Pane") else {
+            fail("Pane mode, branch, or Quick View menu entries are missing.", timer: timer)
+            paneViewsStage = -1
+            return false
+        }
+        func activate(_ item: NSMenuItem) -> Bool {
+            guard let action = item.action else { return false }
+            return application.sendAction(action, to: item.target, from: item)
+        }
+        switch paneViewsStage {
+        case 0:
+            let fixture = leftPath.deletingLastPathComponent().appendingPathComponent("pane-views-smoke", isDirectory: true)
+            let nested = fixture.appendingPathComponent("nested", isDirectory: true)
+            let copyDestination = rightPath
+            do {
+                try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+                for index in 0..<80 {
+                    try Data("brief \(index)".utf8).write(to: fixture.appendingPathComponent("brief-\(String(format: "%02d", index)).txt"))
+                }
+                try Data("nested copy".utf8).write(to: nested.appendingPathComponent("nested-copy.txt"))
+                let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 32,
+                                              bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                              isPlanar: false, colorSpaceName: .deviceRGB,
+                                              bytesPerRow: 0, bitsPerPixel: 0)
+                guard let bitmap else { throw NSError(domain: "PaneViewSmoke", code: 1) }
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: bitmap)
+                NSColor.systemPurple.setFill()
+                NSBezierPath(rect: NSRect(x: 0, y: 0, width: 32, height: 32)).fill()
+                NSGraphicsContext.restoreGraphicsState()
+                guard let png = bitmap.representation(using: .png, properties: [:]) else {
+                    throw NSError(domain: "PaneViewSmoke", code: 2)
+                }
+                try png.write(to: fixture.appendingPathComponent("0-preview.png"))
+            } catch {
+                fail("Could not create pane view-mode fixtures: \(error.localizedDescription)", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            paneViewOriginalLeftLocation = leftPane.navigation.location
+            paneViewOriginalRightLocation = rightPane.navigation.location
+            paneViewOriginalLeftMode = leftPane.viewMode
+            paneViewOriginalRightMode = rightPane.viewMode
+            paneViewOriginalPanes = panes
+            paneViewOriginalLeftTabCount = leftPane.tabs.navigations.count
+            paneViewOriginalLeftTabIndex = leftPane.tabs.activeIndex
+            paneViewFixture = fixture
+            paneViewCopyDestination = copyDestination
+            paneViewPreviewURL = fixture.appendingPathComponent("0-preview.png")
+            leftPane.onActivate?()
+            leftPane.createTab(at: .local(fixture))
+            leftPane.setViewMode(.full)
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 1
+            return false
+        case 1:
+            guard let fixture = paneViewFixture,
+                  leftPane.navigation.location == .local(fixture),
+                  let table = findView(leftPane.view, identifier: "left-pane-table", as: CommanderTableView.self),
+                  table.numberOfRows == 83,
+                  let pathColumn = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path")) else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
+                    fail("The Full view fixture did not load the expected rows and Path column.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            guard leftPane.viewMode == .full, pathColumn.isHidden, table.tableColumns.count == 6,
+                  fullItem.keyEquivalent == "1", fullItem.keyEquivalentModifierMask == [.command, .option],
+                  briefItem.keyEquivalent == "2", briefItem.keyEquivalentModifierMask == [.command, .option],
+                  thumbnailItem.keyEquivalent == "3", thumbnailItem.keyEquivalentModifierMask == [.command, .option],
+                  branchItem.keyEquivalent == "b", branchItem.keyEquivalentModifierMask == [.command, .option],
+                  selectedBranchItem.keyEquivalentModifierMask == [.command, .option, .shift],
+                  quickViewItem.keyEquivalent == "q", quickViewItem.keyEquivalentModifierMask == [.command, .option] else {
+                fail("Pane view shortcuts, Full columns, or Path-column visibility are incorrect.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            guard activate(briefItem) else {
+                fail("View > Brief View did not activate the active pane's Brief mode.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 11
+            return false
+        case 11:
+            guard let table = findView(leftPane.view, identifier: "left-pane-table", as: CommanderTableView.self),
+                  let collection = findView(leftPane.view, identifier: "pane-left-collection-view", as: NSCollectionView.self),
+                  leftPane.viewMode == .brief, collection.numberOfItems(inSection: 0) == table.numberOfRows else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 20 {
+                    fail("Brief mode did not install the expected virtualized collection items.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            let selection = leftPane.selectEntries(named: ["brief-00.txt"])
+            guard selection.isEmpty, let before = leftPane.cursorEntry?.name else {
+                fail("Brief mode could not establish a keyboard cursor: missing \(selection), cursor \(String(describing: leftPane.cursorEntry?.name)).", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            collection.keyDown(with: functionEvent(124, modifiers: [], window: window))
+            guard let after = leftPane.cursorEntry?.name, after != before else {
+                fail("Brief mode did not move the cursor right between columns: before \(before), after \(String(describing: leftPane.cursorEntry?.name)).", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            collection.keyDown(with: functionEvent(123, modifiers: [], window: window))
+            guard leftPane.cursorEntry?.name == before else {
+                fail("Brief mode did not navigate back left to the original column.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            collection.keyDown(with: functionEvent(125, modifiers: .shift, window: window))
+            guard leftPane.selectedEntries.count >= 2 else {
+                fail("Brief mode Shift-arrow marking did not extend selection.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            guard activate(thumbnailItem), leftPane.viewMode == .thumbnails,
+                  collection.numberOfItems(inSection: 0) == table.numberOfRows else {
+                fail("View > Thumbnails did not activate the virtualized thumbnail grid.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            let missing = leftPane.selectEntries(named: ["0-preview.png"])
+            guard missing.isEmpty else {
+                fail("The generated PNG was not visible in the pane: missing \(missing).", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 2
+            return false
+        case 2:
+            guard paneViewPreviewURL != nil,
+                  findView(leftPane.view, identifier: "thumbnail-real-left-0-preview.png", as: NSImageView.self) != nil else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 20 {
+                    fail("Thumbnail mode did not produce a real Quick Look thumbnail for the generated PNG.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            _ = activate(fullItem)
+            guard leftPane.viewMode == .full,
+                  let table = findView(leftPane.view, identifier: "left-pane-table", as: CommanderTableView.self),
+                  table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden == true else {
+                fail("Full mode did not restore before Branch view.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            _ = leftPane.selectEntries(named: ["nested"])
+            leftPane.toggleBranchView(selectedOnly: true)
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 3
+            return false
+        case 3:
+            guard let table = findView(leftPane.view, identifier: "left-pane-table", as: CommanderTableView.self),
+                  leftPane.isBranchViewActive,
+                  table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden == false,
+                  rowIndex(named: "nested-copy.txt", in: table) != nil else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
+                    fail("Selected-only Branch view did not list the nested file with a Path column.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            guard findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?
+                .stringValue.contains("Selected branch view") == true else {
+                fail("Selected-only Branch view did not report its active mode.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            leftPane.toggleBranchView(selectedOnly: false)
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 4
+            return false
+        case 4:
+            guard let fixture = paneViewFixture,
+                  leftPane.navigation.location == .local(fixture),
+                  let table = findView(leftPane.view, identifier: "left-pane-table", as: CommanderTableView.self),
+                  table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden == true else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
+                    fail("Selected-only Branch view did not restore the Full listing.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            leftPane.toggleBranchView(selectedOnly: false)
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 5
+            return false
+        case 5:
+            guard let table = findView(leftPane.view, identifier: "left-pane-table", as: CommanderTableView.self),
+                  leftPane.isBranchViewActive else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
+                    fail("Branch view did not start for the current local directory.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            guard table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden == false,
+                  let row = rowIndex(named: "nested-copy.txt", in: table),
+                  let pathIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "path" }),
+                  let pathCell = table.view(atColumn: pathIndex, row: row, makeIfNecessary: true) as? NSTableCellView,
+                  pathCell.textField?.stringValue == "nested" else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
+                    fail("Branch view did not expose the expected nested Path cell.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            _ = leftPane.selectEntries(named: ["nested-copy.txt"])
+            leftPane.onActivate?()
+            let copyEvent = functionEvent(96, modifiers: [], window: window)
+            table.keyDown(with: copyEvent)
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 6
+            return false
+        case 6:
+            guard let destination = paneViewCopyDestination,
+                  let expected = try? Data(contentsOf: paneViewFixture!.appendingPathComponent("nested/nested-copy.txt")),
+                  let copied = try? Data(contentsOf: destination.appendingPathComponent("nested-copy.txt")),
+                  expected == copied else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 45 {
+                    fail("F5 from Branch view did not copy the selected nested file into the other pane.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            if let sheet = window.attachedSheet {
+                if let acknowledge = findView(sheet.contentView ?? NSView(),
+                                              identifier: "operation-summary-acknowledge",
+                                              as: NSButton.self) {
+                    acknowledge.performClick(nil)
+                } else if let started = paneViewStageStartedAt,
+                          Date().timeIntervalSince(started) > 45 {
+                    fail("Branch-view F5 left an unexpected sheet open: \(sheet.title).", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) < 1 {
+                return false
+            }
+            do {
+                try FileManager.default.removeItem(at: destination.appendingPathComponent("nested-copy.txt"))
+                rightPane.refresh()
+            } catch {
+                fail("Could not clean the Branch view copy fixture: \(error.localizedDescription)", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            leftPane.toggleBranchView(selectedOnly: false)
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 7
+            return false
+        case 7:
+            guard let fixture = paneViewFixture,
+                  leftPane.navigation.location == .local(fixture),
+                  leftPane.viewMode == .full,
+                  let table = findView(leftPane.view, identifier: "left-pane-table", as: CommanderTableView.self),
+                  table.numberOfRows == 83 else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
+                    fail("The original full listing was not restored before Quick View.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            let missing = leftPane.selectEntries(named: ["0-preview.png"])
+            guard missing.isEmpty, leftPane.cursorEntry?.name == "0-preview.png" else {
+                fail("Quick View smoke could not select its local cursor fixture: \(missing), cursor \(String(describing: leftPane.cursorEntry?.name)).", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            leftPane.onActivate?()
+            guard activate(quickViewItem) else {
+                fail("Quick View could not replace the inactive pane.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 8
+            return false
+        case 8:
+            let previewView = findView(window.contentView ?? NSView(), identifier: "quick-view-preview", as: QLPreviewView.self)
+            let actualPreviewURL = previewView?.previewItem?.previewItemURL
+            let previewMatches = paneViewPreviewURL.map {
+                actualPreviewURL?.standardizedFileURL == $0.standardizedFileURL
+            } ?? false
+            guard previewMatches else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 20 {
+                    let message = findView(window.contentView ?? NSView(), identifier: "quick-view-message", as: NSTextField.self)?.stringValue ?? "missing"
+                    fail("Quick View did not follow the active pane cursor to the local PNG: previewView=\(previewView != nil), actual=\(String(describing: actualPreviewURL)), expected=\(String(describing: paneViewPreviewURL)), cursor=\(String(describing: leftPane.cursorEntry?.name)), message=\(message), splitControllers=\(workspace.splitController.splitViewItems.count).", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            guard workspace.splitController.splitViewItems.compactMap({ $0.viewController as? PaneViewController }).count == 1,
+                  activate(quickViewItem) else {
+                fail("Quick View did not restore the inactive pane.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            guard workspace.splitController.splitViewItems.compactMap({ $0.viewController as? PaneViewController }).count == 2,
+                  leftPane.viewMode == .full, leftPane.cursorEntry?.name == "0-preview.png" else {
+                fail("Quick View restoration did not preserve the inactive pane and active cursor state.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            guard let originalTabCount = paneViewOriginalLeftTabCount,
+                  leftPane.tabs.navigations.count == originalTabCount + 1 else {
+                fail("Quick View smoke could not identify its temporary pane tab for cleanup.", timer: timer)
+                paneViewsStage = -1
+                return false
+            }
+            leftPane.closeTab()
+            paneViewStageStartedAt = Date()
+            paneViewsStage = 9
+            return false
+        case 9:
+            guard leftPane.navigation.location == paneViewOriginalLeftLocation,
+                  rightPane.navigation.location == paneViewOriginalRightLocation,
+                  leftPane.viewMode == paneViewOriginalLeftMode,
+                  rightPane.viewMode == paneViewOriginalRightMode,
+                  leftPane.tabs.navigations.count == paneViewOriginalLeftTabCount,
+                  leftPane.tabs.activeIndex == paneViewOriginalLeftTabIndex,
+                  let rightTable = findView(rightPane.view, identifier: "right-pane-table", as: CommanderTableView.self),
+                  rightTable.numberOfRows == 2 else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
+                    fail("Quick View restored, but pane locations, tabs, modes, or the other pane's listing did not return to their saved state.", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            paneViewsStage = 10
+            print("SMOKE_PANE_VIEW_MODES_PASS")
+            return true
+        default:
+            return false
+        }
+    }
     func advanceAdvancedComponentsSmoke(window: NSWindow, workspace: CommanderWorkspaceViewController,
                                         panes: [PaneViewController], timer: Timer) -> Bool {
         guard panes.count == 2 else { return false }
@@ -2922,6 +3395,7 @@ private extension AppKitSmoke {
             return false
         }
         let leftPane = panes[0]
+        guard advancePanePerformanceSmoke(timer: timer) else { return false }
         if advancedComponentsStage == 0 {
             guard let content = window.contentView,
                   let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
@@ -3007,25 +3481,44 @@ private extension AppKitSmoke {
 
         case 5:
             guard leftPane.navigation.location == .local(advancedCommandSubdirectory) else { return false }
-            guard let choose = viewMenu.item(withTitle: "Choose Directory from Tree…"), let action = choose.action else { return false }
-            _ = application.sendAction(action, to: choose.target, from: choose)
+            guard let choose = viewMenu.item(withTitle: "Choose Directory from Tree…"), let action = choose.action,
+                  application.sendAction(action, to: choose.target, from: choose) else {
+                fail("Choose Directory from Tree did not dispatch its menu action.", timer: timer)
+                return false
+            }
             advancedComponentsStage = 6
+            advancedStageStartedAt = Date()
             return false
 
         case 6:
             guard let sheet = window.attachedSheet, sheet.title == "Choose Directory from Tree",
                   let content = sheet.contentView,
                   let outline = findView(content, identifier: "directory-tree-outline", as: NSOutlineView.self),
-                  let choose = findButton(content, title: "Choose") else { return false }
+                  let choose = findButton(content, title: "Choose") else {
+                if let started = advancedStageStartedAt, Date().timeIntervalSince(started) > 10 {
+                    fail("Choose Directory from Tree did not present its expected sheet.", timer: timer)
+                }
+                return false
+            }
             let row = outline.row(forItem: advancedCommandSubdirectory.path)
-            guard row >= 0 else { return false }
+            guard row >= 0 else {
+                if let started = advancedStageStartedAt, Date().timeIntervalSince(started) > 10 {
+                    fail("The tree chooser did not reveal the requested directory.", timer: timer)
+                }
+                return false
+            }
             outline.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             choose.performClick(nil)
             advancedComponentsStage = 7
+            advancedStageStartedAt = Date()
             return false
-
         case 7:
-            guard window.attachedSheet == nil, leftPane.navigation.location == .local(advancedCommandSubdirectory) else { return false }
+            guard window.attachedSheet == nil, leftPane.navigation.location == .local(advancedCommandSubdirectory) else {
+                if let started = advancedStageStartedAt, Date().timeIntervalSince(started) > 20 {
+                    fail("The tree chooser did not navigate to the confirmed directory.", timer: timer)
+                }
+                return false
+            }
             leftPane.goToLocation(.local(advancedCommandDirectory))
             advancedComponentsStage = 8
             return false
@@ -3587,10 +4080,14 @@ private extension AppKitSmoke {
               let treeToggle = viewMenu.item(withTitle: "Toggle Directory Tree") else {
             return "Window composition controls are missing."
         }
-        let expectedToolbarItems = ["back", "forward", "refresh", "newTab", "find", "batchRename", "operations", "hidden", "swap"]
+        let expectedToolbarItems = ["back", "forward", "refresh", "paneViewMode", "newTab", "find", "batchRename", "operations", "hidden", "swap"]
         let visibleToolbarItems = window.toolbar?.items.map(\.itemIdentifier.rawValue).filter { expectedToolbarItems.contains($0) } ?? []
         guard visibleToolbarItems == expectedToolbarItems else {
             return "NSToolbar is missing or reordering commander actions: \(visibleToolbarItems)."
+        }
+        guard let modeControl = window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "paneViewMode" })?.view as? NSSegmentedControl,
+              modeControl.segmentCount == 3 else {
+            return "The pane view mode toolbar segmented control is missing."
         }
         guard let appearanceProbePane = panes.first,
               verifyRuntimeAppearanceSwitch(window: window, pane: appearanceProbePane) else {
@@ -3827,4 +4324,8 @@ private func runRemoteConnectionSecuritySmoke() throws {
         ])
     }
     controller.close()
+private struct SmokePerformanceDirectoryListing: DirectoryListing {
+    let entries: [FileEntry]
+
+    func list(_ directory: URL) async throws -> [FileEntry] { entries }
 }
