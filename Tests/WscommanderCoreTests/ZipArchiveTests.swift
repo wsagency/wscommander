@@ -80,6 +80,37 @@ final class ZipArchiveTests: XCTestCase {
         _ = try parsed.extract(to: root.appendingPathComponent("zip-out"))
     }
 
+    func testFailedReplacementExtractionPreservesDestinationAndRemovesStage() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceFile = source.appendingPathComponent("payload.txt")
+        try Data("archive payload".utf8).write(to: sourceFile)
+        let archiveURL = root.appendingPathComponent("corrupt-replacement.zip")
+        _ = try ZipArchiveWriter.create(from: [sourceFile], at: archiveURL, method: .store)
+        let archive = try ZipArchive(url: archiveURL)
+        let entry = try XCTUnwrap(archive.entries.first)
+        var bytes = try Data(contentsOf: archiveURL)
+        let localOffset = Int(entry.localOffset)
+        let fileNameLength = Int(bytes[localOffset + 26]) | (Int(bytes[localOffset + 27]) << 8)
+        let extraFieldLength = Int(bytes[localOffset + 28]) | (Int(bytes[localOffset + 29]) << 8)
+        bytes[localOffset + 30 + fileNameLength + extraFieldLength] ^= 1
+        try bytes.write(to: archiveURL)
+
+        let destination = root.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let existing = destination.appendingPathComponent(sourceFile.lastPathComponent)
+        let original = Data("previous complete file".utf8)
+        try original.write(to: existing)
+
+        XCTAssertThrowsError(try ZipArchive(url: archiveURL).extract(to: destination, conflict: .replace))
+        XCTAssertEqual(try Data(contentsOf: existing), original)
+        XCTAssertEqual(
+            try FileManager.default.contentsOfDirectory(atPath: destination.path),
+            [existing.lastPathComponent]
+        )
+    }
+
     func testCRCZipSlipEncryptedUnsupportedAndSymlinkRejection() throws {
         let (root, source) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -176,6 +207,42 @@ final class ZipArchiveTests: XCTestCase {
         )
         XCTAssertThrowsError(try ZipArchive(url: treeArchiveURL).extract(to: destination))
         XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("victim.txt").path))
+    }
+
+    func testExtractionRejectsSymlinkAsFileParent() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sourceFile = source.appendingPathComponent("payload.txt")
+        let contents = Data("confined extraction".utf8)
+        try contents.write(to: sourceFile)
+        let archiveURL = root.appendingPathComponent("parent-symlink.zip")
+        _ = try ZipArchiveWriter.create(from: [sourceFile], at: archiveURL, method: .store)
+        let archive = try ZipArchive(url: archiveURL)
+        let original = try XCTUnwrap(archive.entries.first)
+        let redirected = ZipEntry(
+            path: "link/payload.txt",
+            uncompressedSize: original.uncompressedSize,
+            compressedSize: original.compressedSize,
+            modificationDate: original.modificationDate,
+            isDirectory: false,
+            method: original.method,
+            isEncrypted: original.isEncrypted,
+            crc32: original.crc32,
+            localOffset: original.localOffset,
+            externalAttributes: original.externalAttributes
+        )
+        let destination = root.appendingPathComponent("symlink-parent-out", isDirectory: true)
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: destination.appendingPathComponent("link"),
+            withDestinationURL: outside
+        )
+
+        XCTAssertThrowsError(try archive.extract([redirected], to: destination))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("payload.txt").path))
     }
 
     func testTruncatedDeflateStreamTerminatesWithError() throws {

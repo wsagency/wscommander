@@ -350,6 +350,15 @@ public struct ZipArchive: Sendable {
         let chosenEntries = selected ?? entries
         var extracted: [String] = []
         var skipped: [String] = []
+        let requestedBase = destination.standardizedFileURL
+        var destinationInfo = stat()
+        if lstat(requestedBase.path, &destinationInfo) == 0,
+           (destinationInfo.st_mode & S_IFMT) == S_IFLNK {
+            throw ZipArchiveError.unsafePath(requestedBase.path)
+        }
+        let base = try Self.canonicalDestination(requestedBase)
+        let rootDescriptor = try Self.openDirectoryPath(base.path)
+        defer { _ = close(rootDescriptor) }
 
         for entry in chosenEntries {
             try Task.checkCancellation()
@@ -364,24 +373,23 @@ public struct ZipArchive: Sendable {
                 throw ZipArchiveError.unsupportedMethod(entry.method)
             }
 
-            let requestedBase = destination.standardizedFileURL
-            var destinationInfo = stat()
-            if lstat(requestedBase.path, &destinationInfo) == 0,
-               (destinationInfo.st_mode & S_IFMT) == S_IFLNK {
-                throw ZipArchiveError.unsafePath(requestedBase.path)
-            }
-            let base = try Self.canonicalDestination(requestedBase)
-            let target = base.appendingPathComponent(relativePath, isDirectory: entry.isDirectory)
-            guard target.path == base.path || target.path.hasPrefix(base.path + "/") else {
-                throw ZipArchiveError.unsafePath(entry.path)
-            }
-            try Self.prepareSafeParents(base: base, target: target, includeTarget: entry.isDirectory)
+            let components = relativePath.split(separator: "/").map(String.init)
+            guard let leaf = components.last else { continue }
+            let parentDescriptor = try Self.openDirectoryPath(
+                Array(components.dropLast()),
+                relativeTo: rootDescriptor
+            )
+            defer { _ = close(parentDescriptor) }
+
             if entry.isDirectory {
+                let directoryDescriptor = try Self.openOrCreateDirectory(leaf, at: parentDescriptor)
+                _ = close(directoryDescriptor)
                 continue
             }
 
             var existing = stat()
-            if lstat(target.path, &existing) == 0 {
+            let exists = fstatat(parentDescriptor, leaf, &existing, AT_SYMLINK_NOFOLLOW) == 0
+            if exists {
                 guard (existing.st_mode & S_IFMT) != S_IFLNK else {
                     throw ZipArchiveError.unsafePath(entry.path)
                 }
@@ -390,13 +398,38 @@ public struct ZipArchive: Sendable {
                     skipped.append(entry.path)
                     continue
                 case .fail:
-                    throw ZipArchiveError.conflict(target)
+                    throw ZipArchiveError.conflict(base.appendingPathComponent(relativePath))
                 case .replace:
-                    try FileManager.default.removeItem(at: target)
+                    break
                 }
+            } else if errno != ENOENT {
+                throw ZipArchiveError.io(String(cString: strerror(errno)))
             }
 
-            try extractEntry(entry, to: target, progress: progress)
+            let stagedName = ".wscommander-extract-\(UUID().uuidString)"
+            var outputDescriptor = openat(parentDescriptor, stagedName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+            guard outputDescriptor >= 0 else {
+                throw ZipArchiveError.io(String(cString: strerror(errno)))
+            }
+            var stageExists = true
+            defer {
+                if outputDescriptor >= 0 { _ = close(outputDescriptor) }
+                if stageExists { _ = unlinkat(parentDescriptor, stagedName, 0) }
+            }
+            try extractEntry(entry, to: outputDescriptor, progress: progress)
+            guard fsync(outputDescriptor) == 0 else {
+                throw ZipArchiveError.io(String(cString: strerror(errno)))
+            }
+            guard close(outputDescriptor) == 0 else {
+                outputDescriptor = -1
+                throw ZipArchiveError.io(String(cString: strerror(errno)))
+            }
+            outputDescriptor = -1
+            let flags = exists ? 0 : UInt32(RENAME_EXCL)
+            guard renameatx_np(parentDescriptor, stagedName, parentDescriptor, leaf, flags) == 0 else {
+                throw ZipArchiveError.io(String(cString: strerror(errno)))
+            }
+            stageExists = false
             extracted.append(entry.path)
         }
         return ZipExtractionResult(extracted: extracted, skipped: skipped)
@@ -432,48 +465,62 @@ public struct ZipArchive: Sendable {
         return result
     }
 
-    private static func prepareSafeParents(base: URL, target: URL, includeTarget: Bool) throws {
-        var info = stat()
-        var currentBase = URL(fileURLWithPath: "/", isDirectory: true)
-        for component in base.path.split(separator: "/") {
-            currentBase.appendPathComponent(String(component))
-            if lstat(currentBase.path, &info) == 0 {
-                guard (info.st_mode & S_IFMT) == S_IFDIR else {
-                    throw ZipArchiveError.unsafePath(currentBase.path)
-                }
-            } else {
-                guard errno == ENOENT else {
-                    throw ZipArchiveError.io(String(cString: strerror(errno)))
-                }
-                try FileManager.default.createDirectory(at: currentBase, withIntermediateDirectories: false)
+    private static func openDirectoryPath(_ path: String) throws -> Int32 {
+        var descriptor = open("/", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            throw ZipArchiveError.io(String(cString: strerror(errno)))
+        }
+        for component in path.split(separator: "/").map(String.init) {
+            do {
+                let next = try openOrCreateDirectory(component, at: descriptor)
+                _ = close(descriptor)
+                descriptor = next
+            } catch {
+                _ = close(descriptor)
+                throw error
             }
         }
+        return descriptor
+    }
 
-        guard (info.st_mode & S_IFMT) == S_IFDIR else {
-            throw ZipArchiveError.unsafePath(base.path)
+    private static func openDirectoryPath(_ components: [String], relativeTo parent: Int32) throws -> Int32 {
+        let duplicate = dup(parent)
+        guard duplicate >= 0 else {
+            throw ZipArchiveError.io(String(cString: strerror(errno)))
         }
-        let relativeComponents = String(target.path.dropFirst(base.path.count))
-            .split(separator: "/")
-            .map(String.init)
-        let directoryCount = includeTarget ? relativeComponents.count : max(0, relativeComponents.count - 1)
-        var current = base
-        for component in relativeComponents.prefix(directoryCount) {
-            current.appendPathComponent(component)
-            if lstat(current.path, &info) == 0 {
-                guard (info.st_mode & S_IFMT) == S_IFDIR else {
-                    throw ZipArchiveError.unsafePath(current.path)
-                }
-            } else {
-                guard errno == ENOENT else {
-                    throw ZipArchiveError.io(String(cString: strerror(errno)))
-                }
-                try FileManager.default.createDirectory(at: current, withIntermediateDirectories: false)
+        var descriptor = duplicate
+        for component in components {
+            do {
+                let next = try openOrCreateDirectory(component, at: descriptor)
+                _ = close(descriptor)
+                descriptor = next
+            } catch {
+                _ = close(descriptor)
+                throw error
             }
         }
+        return descriptor
+    }
+
+    private static func openOrCreateDirectory(_ name: String, at parent: Int32) throws -> Int32 {
+        var descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        if descriptor >= 0 { return descriptor }
+        let openError = errno
+        guard openError == ENOENT else {
+            throw ZipArchiveError.unsafePath(name)
+        }
+        if mkdirat(parent, name, 0o755) != 0 && errno != EEXIST {
+            throw ZipArchiveError.io(String(cString: strerror(errno)))
+        }
+        descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard descriptor >= 0 else {
+            throw ZipArchiveError.unsafePath(name)
+        }
+        return descriptor
     }
     private func extractEntry(
         _ entry: ZipEntry,
-        to target: URL,
+        to outputDescriptor: Int32,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws {
         let archive = try FileHandle(forReadingFrom: url)
@@ -498,17 +545,7 @@ public struct ZipArchive: Sendable {
             throw ZipArchiveError.io(String(cString: strerror(errno)))
         }
 
-        let outputDescriptor = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard outputDescriptor >= 0 else {
-            throw ZipArchiveError.io(String(cString: strerror(errno)))
-        }
-        var complete = false
-        defer {
-            _ = close(outputDescriptor)
-            if !complete {
-                _ = unlink(target.path)
-            }
-        }
+
 
         let bufferSize = 64 * 1024
         let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
@@ -557,7 +594,6 @@ public struct ZipArchive: Sendable {
         guard crc ^ 0xffff_ffff == entry.crc32 else {
             throw ZipArchiveError.crcMismatch(entry.path)
         }
-        complete = true
     }
 
     private func extractDeflate(

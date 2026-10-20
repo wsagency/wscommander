@@ -197,7 +197,7 @@ public struct LocalFileOperations: FileOperations {
         totalItems: Int
     ) async -> FileOperationItemResult {
         let streamingBuffer = StreamingCopyBuffer()
-        var replacedDestination: URL?
+        var replacementDestination: URL?
         var isCaseOnlyRename = false
         if let source = item.source, let destination = item.destination {
             do {
@@ -242,19 +242,7 @@ public struct LocalFileOperations: FileOperations {
             case .cancelRemaining:
                 return FileOperationItemResult(source: item.source, destination: destination, outcome: .cancelled)
             case .replace:
-                do { try removeNode(destination) }
-                catch {
-                    let outcome: FileOperationOutcome
-                    if Task.isCancelled {
-                        outcome = .partialOutput(destination, pathExists(destination) ? "Replacement was cancelled during removal; the existing destination may be partial." : "Replacement was cancelled after removing the existing destination and before creating its replacement.")
-                    } else if pathExists(destination) {
-                        outcome = .partialOutput(destination, "The existing destination may be partial after replacement cleanup failed: \(error.localizedDescription)")
-                    } else {
-                        outcome = .partialOutput(destination, "The existing destination was removed, but replacement did not start: \(error.localizedDescription)")
-                    }
-                    return FileOperationItemResult(source: item.source, destination: destination, outcome: outcome)
-                }
-                replacedDestination = destination
+                replacementDestination = destination
             }
         }
 
@@ -264,14 +252,28 @@ public struct LocalFileOperations: FileOperations {
             case .copy:
                 guard let source = item.source, let destination = item.destination else { throw OperationFailure.invalidRequest }
                 var bytesCopied: Int64 = 0
+                let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 do {
-                    try copyNode(source, to: destination, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                    try copyNode(source, to: output, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
                         progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, bytesCopied: currentBytes))
                     }
+                    if replacementDestination != nil,
+                       let backup = try commitReplacement(output, to: destination) {
+                        return FileOperationItemResult(
+                            source: source,
+                            destination: destination,
+                            outcome: .partialOutput(backup, "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).")
+                        )
+                    }
                 } catch let failure as CopyFailure {
-                    return FileOperationItemResult(source: source, destination: failure.partialDirectory, outcome: .partialOutput(failure.partialDirectory, failure.error.localizedDescription))
+                    if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
+                    let outcome: FileOperationOutcome = replacementDestination == nil
+                        ? .partialOutput(failure.partialDirectory, failure.error.localizedDescription)
+                        : replacementFailure(destination, error: failure.error)
+                    return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 } catch {
-                    let outcome = replacedDestination.map { replacementFailure($0, error: error) } ?? partialOrFailure(error, output: destination)
+                    if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
+                    let outcome = replacementDestination.map { _ in replacementFailure(destination, error: error) } ?? partialOrFailure(error, output: destination)
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 }
             case .move, .rename:
@@ -282,22 +284,37 @@ public struct LocalFileOperations: FileOperations {
                 let sourceVolume = try capabilities.volumeIdentifier(for: source)
                 let destinationVolume = try capabilities.volumeIdentifier(for: destination.deletingLastPathComponent())
                 if sourceVolume == destinationVolume {
-                    let renamed = source.withUnsafeFileSystemRepresentation { sourcePath in
-                        destination.withUnsafeFileSystemRepresentation { destinationPath in
-                            guard let sourcePath, let destinationPath else { return Int32(-1) }
-                            return Darwin.renamex_np(sourcePath, destinationPath, UInt32(RENAME_EXCL))
+                    if replacementDestination != nil {
+                        if let backup = try moveReplacingDestination(source, to: destination) {
+                            return FileOperationItemResult(
+                                source: source,
+                                destination: destination,
+                                outcome: .partialOutput(backup, "Move replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).")
+                            )
                         }
+                        return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                     }
+                    let renamed = renameExclusive(source, to: destination)
                     if renamed == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
                     if errno != EXDEV { throw CorePOSIXError(code: errno, path: destination.path) }
                 }
                 var bytesCopied: Int64 = 0
+                let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 do {
-                    try copyNode(source, to: destination, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                    try copyNode(source, to: output, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
                         progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, bytesCopied: currentBytes))
                     }
+                    if replacementDestination != nil,
+                       let backup = try commitReplacement(output, to: destination) {
+                        return FileOperationItemResult(
+                            source: source,
+                            destination: destination,
+                            outcome: .partialOutput(backup, "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).")
+                        )
+                    }
                 } catch {
-                    let outcome = replacedDestination.map { replacementFailure($0, error: error) } ?? partialOrFailure(error, output: destination)
+                    if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
+                    let outcome = replacementDestination.map { _ in replacementFailure(destination, error: error) } ?? partialOrFailure(error, output: destination)
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 }
                 if Task.isCancelled {
@@ -316,13 +333,70 @@ public struct LocalFileOperations: FileOperations {
             }
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .completed)
         } catch is CancellationError {
-            let outcome = replacedDestination.map { replacementFailure($0, error: CancellationError()) } ?? partialOrFailure(CancellationError(), output: item.destination)
-            return FileOperationItemResult(source: item.source, destination: item.destination, outcome: outcome)
+            return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .cancelled)
         } catch {
-            let outcome = replacedDestination.map { replacementFailure($0, error: error) } ?? .failed(error.localizedDescription)
+            let outcome = replacementDestination.map { _ in replacementFailure(item.destination!, error: error) } ?? .failed(error.localizedDescription)
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: outcome)
         }
+
     }
+    private func stagingSibling(for destination: URL) -> URL {
+        destination.deletingLastPathComponent().appendingPathComponent(".wscommander-replace-\(UUID().uuidString)")
+    }
+
+    private func commitReplacement(_ staged: URL, to destination: URL) throws -> URL? {
+        try Task.checkCancellation()
+        if !pathExists(destination) {
+            guard renameExclusive(staged, to: destination) == 0 else {
+                throw CorePOSIXError(code: errno, path: destination.path)
+            }
+            return nil
+        }
+
+        let swapped = staged.withUnsafeFileSystemRepresentation { stagedPath -> Int32 in
+            guard let stagedPath else { return -1 }
+            return destination.withUnsafeFileSystemRepresentation { destinationPath in
+                guard let destinationPath else { return -1 }
+                return Darwin.renamex_np(stagedPath, destinationPath, UInt32(RENAME_SWAP))
+            }
+        }
+        if swapped == 0 {
+            do { try FileManager.default.removeItem(at: staged) }
+            catch { return staged }
+            return nil
+        }
+
+        let backup = stagingSibling(for: destination)
+        guard renameExclusive(destination, to: backup) == 0 else {
+            throw CorePOSIXError(code: errno, path: destination.path)
+        }
+        guard renameExclusive(staged, to: destination) == 0 else {
+            let commitError = errno
+            guard renameExclusive(backup, to: destination) == 0 else {
+                throw CorePOSIXError(code: errno, path: backup.path)
+            }
+            throw CorePOSIXError(code: commitError, path: destination.path)
+        }
+        do { try FileManager.default.removeItem(at: backup) }
+        catch { return backup }
+        return nil
+    }
+
+    private func moveReplacingDestination(_ source: URL, to destination: URL) throws -> URL? {
+        let staged = stagingSibling(for: destination)
+        guard renameExclusive(source, to: staged) == 0 else {
+            throw CorePOSIXError(code: errno, path: source.path)
+        }
+        do {
+            return try commitReplacement(staged, to: destination)
+        } catch {
+            if pathExists(staged), renameExclusive(staged, to: source) != 0 {
+                throw CorePOSIXError(code: errno, path: staged.path)
+            }
+            throw error
+        }
+    }
+
 
     private func partialOrFailure(_ error: Error, output: URL?) -> FileOperationOutcome {
         if Task.isCancelled {
@@ -333,10 +407,8 @@ public struct LocalFileOperations: FileOperations {
         return .failed(error.localizedDescription)
     }
     private func replacementFailure(_ destination: URL, error: Error) -> FileOperationOutcome {
-        if pathExists(destination) {
-            return .partialOutput(destination, "Replacement was interrupted; partial output may remain: \(error.localizedDescription)")
-        }
-        return .partialOutput(destination, "The previous destination was removed and no complete replacement was installed: \(error.localizedDescription)")
+        if Task.isCancelled { return .cancelled }
+        return .failed("Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)")
     }
 
     private func copyNode(_ source: URL, to destination: URL, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {

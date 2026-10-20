@@ -179,12 +179,14 @@ public struct PaneFileOperations: Sendable {
                 case .skip: return false
                 case .replace:
                     try Task.checkCancellation()
-                    try FileManager.default.removeItem(at: archiveURL)
                 case .cancelRemaining: throw CancellationError()
                 }
             }
+            let stagingURL = archiveURL.deletingLastPathComponent()
+                .appendingPathComponent(".wscommander-pack-\(UUID().uuidString).zip")
+            defer { try? FileManager.default.removeItem(at: stagingURL) }
             let writerTask = Task.detached(priority: .userInitiated) {
-                try ZipArchiveWriter.create(from: sources, at: archiveURL, method: method, progress: progress)
+                try ZipArchiveWriter.create(from: sources, at: stagingURL, method: method, progress: progress)
             }
             do {
                 _ = try await withTaskCancellationHandler {
@@ -192,7 +194,17 @@ public struct PaneFileOperations: Sendable {
                 } onCancel: {
                     writerTask.cancel()
                 }
-                return true
+                try Task.checkCancellation()
+                let flags = exists ? 0 : UInt32(RENAME_EXCL)
+                let result = stagingURL.withUnsafeFileSystemRepresentation { sourcePath in
+                    archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
+                        guard let sourcePath, let destinationPath else { return Int32(-1) }
+                        return renamex_np(sourcePath, destinationPath, flags)
+                    }
+                }
+                if result == 0 { return true }
+                if errno == EEXIST { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             } catch ZipArchiveError.conflict {
                 // A path created after the existence check is resolved on the next loop before retry.
             }

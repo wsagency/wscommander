@@ -72,8 +72,9 @@ public actor FTPClient: RemoteFileSystem {
         )
 
         var destinationInfo = stat()
-        if lstat(destination.path, &destinationInfo) == 0 {
-            guard (destinationInfo.st_mode & S_IFMT) != S_IFLNK else {
+        let destinationExists = lstat(destination.path, &destinationInfo) == 0
+        if destinationExists {
+            guard (destinationInfo.st_mode & S_IFMT) == S_IFREG else {
                 throw RemoteFileSystemError.conflict(destination.path)
             }
             switch conflict {
@@ -82,28 +83,22 @@ public actor FTPClient: RemoteFileSystem {
             case .fail:
                 throw RemoteFileSystemError.conflict(destination.path)
             case .replace:
-                guard (destinationInfo.st_mode & S_IFMT) == S_IFREG else {
-                    throw RemoteFileSystemError.conflict(destination.path)
-                }
-                try FileManager.default.removeItem(at: destination)
+                break
             }
         } else if errno != ENOENT {
             throw RemoteFileSystemError.io(String(cString: strerror(errno)))
         }
 
-        let descriptor = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".wscommander-download-\(UUID().uuidString)")
+        var descriptor = open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else {
-            if errno == EEXIST {
-                throw RemoteFileSystemError.conflict(destination.path)
-            }
             throw RemoteFileSystemError.io(String(cString: strerror(errno)))
         }
         var complete = false
         defer {
-            _ = close(descriptor)
-            if !complete {
-                _ = unlink(destination.path)
-            }
+            if descriptor >= 0 { _ = close(descriptor) }
+            if !complete { _ = unlink(staging.path) }
         }
 
         var dataTask: URLSessionStreamTask?
@@ -129,6 +124,27 @@ public actor FTPClient: RemoteFileSystem {
                 }
             }
             try await finishDataTransfer(transferTask)
+            if let expectedSize, received != expectedSize {
+                throw RemoteFileSystemError.io("FTP download size did not match the reported remote size.")
+            }
+            guard fsync(descriptor) == 0 else {
+                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+            }
+            guard close(descriptor) == 0 else {
+                descriptor = -1
+                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+            }
+            descriptor = -1
+            let renameFlags = destinationExists ? 0 : UInt32(RENAME_EXCL)
+            let result = staging.withUnsafeFileSystemRepresentation { sourcePath in
+                destination.withUnsafeFileSystemRepresentation { destinationPath in
+                    guard let sourcePath, let destinationPath else { return Int32(-1) }
+                    return renamex_np(sourcePath, destinationPath, renameFlags)
+                }
+            }
+            guard result == 0 else {
+                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+            }
             complete = true
             return .completed
         } catch {
@@ -176,6 +192,7 @@ public actor FTPClient: RemoteFileSystem {
             }
         }
 
+        let stagingPath = try Self.safeArgument(path + ".wscommander-upload-\(UUID().uuidString)")
         let bufferSize = 64 * 1024
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { buffer.deallocate() }
@@ -183,7 +200,7 @@ public actor FTPClient: RemoteFileSystem {
         var sent: UInt64 = 0
         do {
             try Task.checkCancellation()
-            let transferTask = try await beginDataTransfer(command: "STOR \(path)")
+            let transferTask = try await beginDataTransfer(command: "STOR \(stagingPath)")
             dataTask = transferTask
             while true {
                 try Task.checkCancellation()
@@ -204,11 +221,52 @@ public actor FTPClient: RemoteFileSystem {
             transferTask.closeWrite()
             transferTask.closeRead()
             try await finishDataTransfer(transferTask)
+            guard sent == size else {
+                throw RemoteFileSystemError.io("FTP upload size did not match the local file size.")
+            }
+            dataTask = nil
+
+            // FTP has no atomic overwrite; moving the old name aside creates a brief destination-name gap.
+            if exists {
+                let backupPath = try Self.safeArgument(path + ".wscommander-backup-\(UUID().uuidString)")
+                let backupFromReply = try await sendCommand("RNFR \(path)")
+                try Self.require(backupFromReply, accepted: [350], path: path)
+                let backupToReply = try await sendCommand("RNTO \(backupPath)")
+                try Self.require(backupToReply, accepted: [250], path: backupPath)
+                do {
+                    let fromReply = try await sendCommand("RNFR \(stagingPath)")
+                    try Self.require(fromReply, accepted: [350], path: stagingPath)
+                    let toReply = try await sendCommand("RNTO \(path)")
+                    try Self.require(toReply, accepted: [250], path: path)
+                } catch {
+                    if controlTask != nil {
+                        let rollbackFrom = try? await sendCommand("RNFR \(backupPath)")
+                        if let rollbackFrom, rollbackFrom.code == 350 {
+                            _ = try? await sendCommand("RNTO \(path)")
+                        }
+                    }
+                    throw error
+                }
+                let deleteBackupReply = try await sendCommand("DELE \(backupPath)")
+                try Self.require(deleteBackupReply, accepted: [250, 200], path: backupPath)
+            } else {
+                let fromReply = try await sendCommand("RNFR \(stagingPath)")
+                try Self.require(fromReply, accepted: [350], path: stagingPath)
+                let toReply = try await sendCommand("RNTO \(path)")
+                try Self.require(toReply, accepted: [250], path: path)
+            }
             return .completed
         } catch {
             if let dataTask {
                 await abortDataTransfer(dataTask)
             }
+            if Task.isCancelled {
+                await Task.detached { [self] in
+                    await removeFTPStagingFile(stagingPath)
+                }.value
+                throw CancellationError()
+            }
+            await removeFTPStagingFile(stagingPath)
             throw Self.normalized(error, path: remotePath)
         }
     }
@@ -435,6 +493,23 @@ public actor FTPClient: RemoteFileSystem {
         return value.flatMap { UInt64($0) }
     }
 
+    private func removeFTPStagingFile(_ path: String) async {
+        for _ in 0..<40 {
+            do {
+                try await ensureConnected()
+                let sizeReply = try await sendCommand("SIZE \(path)")
+                if sizeReply.code == 213 {
+                    let deleteReply = try await sendCommand("DELE \(path)")
+                    if deleteReply.code == 250 || deleteReply.code == 200 { return }
+                } else if sizeReply.code != 550 {
+                    return
+                }
+            } catch {
+                closeControlConnection()
+            }
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+    }
     private func remotePathExists(_ path: String) async throws -> Bool {
         let reply = try await sendCommand("SIZE \(path)")
         if reply.code == 213 {
@@ -804,7 +879,7 @@ public enum FTPListingParser {
             isDirectory: type == "d",
             isSymlink: type == "l",
             size: size,
-            modified: unixDate(month: match[2], day: day, timeOrYear: match[4]),
+            modified: unixDate(month: match[3], day: day, timeOrYear: match[5]),
             permissions: permissions
         )
     }

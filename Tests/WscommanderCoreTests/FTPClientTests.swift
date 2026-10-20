@@ -36,12 +36,20 @@ final class FTPClientTests: XCTestCase {
             "-rw-r--r-- 1 ftp ftp 123 Jan  2 12:34 report final.txt\n" +
             "lrwxrwxrwx 1 ftp ftp 4 Jan  2 2024 link -> file\n"
         )
-        XCTAssertEqual(unix.count, 2)
         XCTAssertEqual(unix[0].name, "report final.txt")
         XCTAssertEqual(unix[0].size, 123)
         XCTAssertEqual(unix[0].permissions, "-rw-r--r--")
+        let recentComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: try XCTUnwrap(unix[0].modified))
+        XCTAssertEqual(recentComponents.year, Calendar.current.component(.year, from: Date()))
+        XCTAssertEqual(recentComponents.month, 1)
+        XCTAssertEqual(recentComponents.day, 2)
+        XCTAssertEqual(recentComponents.hour, 12)
+        XCTAssertEqual(recentComponents.minute, 34)
         XCTAssertTrue(unix[1].isSymlink)
-
+        let olderComponents = Calendar.current.dateComponents([.year, .month, .day], from: try XCTUnwrap(unix[1].modified))
+        XCTAssertEqual(olderComponents.year, 2024)
+        XCTAssertEqual(olderComponents.month, 1)
+        XCTAssertEqual(olderComponents.day, 2)
         let dos = FTPListingParser.parseLIST(
             "01-02-24  03:04PM       <DIR>          Folder Name\r\n" +
             "12-31-23  11:59AM                 55 file name.txt\r\n"
@@ -128,11 +136,20 @@ final class FTPClientTests: XCTestCase {
         try uploadBytes.write(to: uploadSource)
         _ = try await client.upload(from: uploadSource, to: "/uploaded.bin")
         XCTAssertEqual(server.file(at: "/uploaded.bin"), uploadBytes)
+        let replacementBytes = Data("complete replacement".utf8)
+        try replacementBytes.write(to: uploadSource)
+        let uploadReplacement = try await client.upload(
+            from: uploadSource,
+            to: "/uploaded.bin",
+            conflict: .replace
+        )
+        XCTAssertEqual(uploadReplacement, .completed)
+        XCTAssertEqual(server.file(at: "/uploaded.bin"), replacementBytes)
         do {
             _ = try await client.upload(from: uploadSource, to: "/uploaded.bin")
             XCTFail("Expected the default remote no-overwrite policy to fail.")
         } catch RemoteFileSystemError.conflict {
-            XCTAssertEqual(server.file(at: "/uploaded.bin"), uploadBytes)
+            XCTAssertEqual(server.file(at: "/uploaded.bin"), replacementBytes)
         }
 
         let existing = root.appendingPathComponent("existing.bin")
@@ -144,7 +161,51 @@ final class FTPClientTests: XCTestCase {
             let existingBytes = try Data(contentsOf: existing)
             XCTAssertEqual(existingBytes, Data("keep".utf8))
         }
+        let downloadReplacement = try await client.download(
+            from: "/remote.bin",
+            to: existing,
+            conflict: .replace
+        )
+        XCTAssertEqual(downloadReplacement, .completed)
+        XCTAssertEqual(try Data(contentsOf: existing), original)
     }
+    func testCancelledUploadReplacementPreservesRemoteFileAndRemovesStage() async throws {
+        let original = Data("previous remote content".utf8)
+        let server = try ScriptedFTPServer(slowTransfers: true, files: ["/replace.bin": original])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("replacement.bin")
+        try Data(repeating: 0x44, count: 8 * 1024 * 1024).write(to: source)
+        let started = AsyncSignal()
+        let release = DispatchSemaphore(value: 0)
+        let transfer = Task {
+            try await client.upload(from: source, to: "/replace.bin", conflict: .replace) { _ in
+                Task { await started.signal() }
+                release.wait()
+            }
+        }
+
+        await started.wait()
+        transfer.cancel()
+        release.signal()
+        do {
+            _ = try await transfer.value
+            XCTFail("Expected the FTP upload to be cancelled.")
+        } catch is CancellationError {
+            XCTAssertEqual(server.file(at: "/replace.bin"), original)
+            XCTAssertEqual(server.filePaths, ["/replace.bin"], "\(server.commands)")
+            XCTAssertTrue(
+                server.commands.contains { $0.hasPrefix("DELE /replace.bin.wscommander-upload-") },
+                "Cleanup commands: \(server.commands.suffix(6))"
+            )
+        }
+        await client.disconnect()
+    }
+
 
     func testMakeDirectoryRenameAndDelete() async throws {
         let server = try ScriptedFTPServer(files: ["/old.txt": Data("old".utf8)])
@@ -173,8 +234,10 @@ final class FTPClientTests: XCTestCase {
         let started = AsyncSignal()
         let release = DispatchSemaphore(value: 0)
         let destination = root.appendingPathComponent("cancelled.bin")
+        let original = Data("previous FTP destination".utf8)
+        try original.write(to: destination)
         let transfer = Task {
-            try await client.download(from: "/huge.bin", to: destination) { _ in
+            try await client.download(from: "/huge.bin", to: destination, conflict: .replace) { _ in
                 Task {
                     await started.signal()
                 }
@@ -188,8 +251,8 @@ final class FTPClientTests: XCTestCase {
             _ = try await transfer.value
             XCTFail("Expected cancellation.")
         } catch is CancellationError {
-            XCTAssertTrue(cancelServer.commands.contains("ABOR"))
-            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            XCTAssertEqual(try Data(contentsOf: destination), original)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [destination.lastPathComponent])
         }
         await client.disconnect()
 
@@ -354,6 +417,9 @@ private final class ScriptedFTPServer: @unchecked Sendable {
 
     fileprivate func file(at path: String) -> Data? {
         lock.withLock { files[Self.normalize(path)] }
+    }
+    fileprivate var filePaths: Set<String> {
+        lock.withLock { Set(files.keys) }
     }
 
     fileprivate func storeFile(_ data: Data, at path: String) {

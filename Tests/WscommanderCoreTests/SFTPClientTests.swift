@@ -44,6 +44,15 @@ final class SFTPClientTests: XCTestCase {
         let bytes = Data((0..<(3 * 1024 * 1024)).map { UInt8($0 % 251) })
         try bytes.write(to: source)
         let upload = try await client.upload(from: source, to: "uploaded.bin")
+        let replacementDestination = root.appendingPathComponent("replace-upload.bin")
+        try Data("old remote content".utf8).write(to: replacementDestination)
+        let replacedUpload = try await client.upload(
+            from: source,
+            to: "replace-upload.bin",
+            conflict: .replace
+        )
+        XCTAssertEqual(replacedUpload, .completed)
+        XCTAssertEqual(try Data(contentsOf: replacementDestination), bytes)
         XCTAssertEqual(upload, .completed)
         let remoteMetadata = try await client.stat(path: "uploaded.bin")
         XCTAssertEqual(remoteMetadata.size, UInt64(bytes.count))
@@ -120,10 +129,12 @@ final class SFTPClientTests: XCTestCase {
         try Data(repeating: 0x53, count: 16 * 1024 * 1024).write(to: source)
         let (client, transport) = try makeClient(root: root)
         let destination = root.appendingPathComponent("partial.bin")
+        let original = Data("previous SFTP destination".utf8)
+        try original.write(to: destination)
         let started = AsyncSignal()
         let release = DispatchSemaphore(value: 0)
         let transfer = Task {
-            try await client.download(from: "large.bin", to: destination) { _ in
+            try await client.download(from: "large.bin", to: destination, conflict: .replace) { _ in
                 Task { await started.signal() }
                 release.wait()
             }
@@ -135,10 +146,46 @@ final class SFTPClientTests: XCTestCase {
             _ = try await transfer.value
             XCTFail("Expected an SFTP transfer cancellation.")
         } catch is CancellationError {
-            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+            XCTAssertEqual(try Data(contentsOf: destination), original)
+            let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
+                .filter { $0.hasPrefix(".wscommander-download-") }
+            XCTAssertTrue(leftovers.isEmpty)
             XCTAssertTrue(transport.isTerminated)
         }
     }
+    func testCancelledUploadReplacementPreservesRemoteDestinationAndRemovesStage() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let (client, _) = try makeClient(root: root)
+        let source = root.appendingPathComponent("replacement-source.bin")
+        try Data(repeating: 0x57, count: 16 * 1024 * 1024).write(to: source)
+        let destination = root.appendingPathComponent("replace.bin")
+        let original = Data("previous remote SFTP file".utf8)
+        try original.write(to: destination)
+        let started = AsyncSignal()
+        let release = DispatchSemaphore(value: 0)
+        let transfer = Task {
+            try await client.upload(from: source, to: "replace.bin", conflict: .replace) { _ in
+                Task { await started.signal() }
+                release.wait()
+            }
+        }
+
+        await started.wait()
+        transfer.cancel()
+        release.signal()
+        do {
+            _ = try await transfer.value
+            XCTFail("Expected the SFTP upload to be cancelled.")
+        } catch is CancellationError {
+            XCTAssertEqual(try Data(contentsOf: destination), original)
+            let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
+                .filter { $0.hasPrefix("replace.bin.wscommander-upload-") }
+            XCTAssertTrue(leftovers.isEmpty)
+        }
+        await client.disconnect()
+    }
+
 
     func testSFTPServerExitMapsToConnectionLost() async throws {
         let root = try temporaryRoot()

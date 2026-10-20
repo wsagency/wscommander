@@ -341,6 +341,41 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertEqual(directoryXattr, directoryAttribute)
     }
 
+    func testCancelledReplacementPreservesExistingDestinationAndRemovesStagingOutput() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source.bin")
+        let destinationDirectory = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        try Data(repeating: 0x45, count: 24 * 1024 * 1024).write(to: source)
+        let destination = destinationDirectory.appendingPathComponent(source.lastPathComponent)
+        let original = Data("original destination".utf8)
+        try original.write(to: destination)
+        let progressStream = AsyncStream<FileOperationProgress>.makeStream(bufferingPolicy: .unbounded)
+        let task = Task {
+            await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+                .copy(sources: [source], destinationDirectory: destinationDirectory),
+                resolveConflict: { _ in .replace },
+                progress: { progressStream.continuation.yield($0) }
+            )
+        }
+
+        for await progress in progressStream.stream {
+            if progress.bytesCopied >= 1024 * 1024 {
+                task.cancel()
+                break
+            }
+        }
+        let report = await task.value
+
+        XCTAssertEqual(try Data(contentsOf: destination), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destinationDirectory.path), [destination.lastPathComponent])
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertFalse(report.items.isEmpty)
+        if case .partialOutput = report.items[0].outcome {
+            XCTFail("A failed replacement must not report partial output at the destination")
+        }
+    }
+
     func testCancellationReportsPartialDirectoryOutputAndRetainsCompletedBytes() async throws {
         let fixture = try Fixture()
         let source = fixture.root.appendingPathComponent("large-source", isDirectory: true)
@@ -377,6 +412,40 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: partialDirectory.path))
         XCTAssertTrue(report.wasCancelled)
     }
+    func testCancelledCrossVolumeMoveReplacementPreservesSourceAndDestination() async throws {
+        let fixture = try Fixture()
+        let sourceVolume = fixture.root.appendingPathComponent("volume-a", isDirectory: true)
+        let destinationDirectory = fixture.root.appendingPathComponent("volume-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceVolume, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        let source = sourceVolume.appendingPathComponent("moving.bin")
+        try Data(repeating: 0x42, count: 24 * 1024 * 1024).write(to: source)
+        let destination = destinationDirectory.appendingPathComponent(source.lastPathComponent)
+        let original = Data("existing destination".utf8)
+        try original.write(to: destination)
+        let progressStream = AsyncStream<FileOperationProgress>.makeStream(bufferingPolicy: .unbounded)
+        let task = Task {
+            await LocalFileOperations(capabilities: CrossVolumeCapabilities(sourcePrefix: sourceVolume.path)).perform(
+                .move(sources: [source], destinationDirectory: destinationDirectory),
+                resolveConflict: { _ in .replace },
+                progress: { progressStream.continuation.yield($0) }
+            )
+        }
+        for await progress in progressStream.stream {
+            if progress.bytesCopied >= 1024 * 1024 {
+                task.cancel()
+                break
+            }
+        }
+        let report = await task.value
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try Data(contentsOf: destination), original)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destinationDirectory.path), [destination.lastPathComponent])
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertNotEqual(report.items.first?.outcome, .completed)
+    }
+
 
     func testSameVolumeMoveUsesAtomicRename() async throws {
         let fixture = try Fixture()
@@ -399,6 +468,42 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertEqual(report.items.map(\.outcome), [.completed])
         XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
         XCTAssertEqual(sourceStat.st_ino, movedStat.st_ino)
+    }
+    func testMoveReplacementCleanupFailureDoesNotRollBackCommittedMove() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("tree", isDirectory: true)
+        let destinationDirectory = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        let destination = destinationDirectory.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("replacement".utf8).write(to: source.appendingPathComponent("new.txt"))
+        let protectedOriginal = destination.appendingPathComponent("protected.txt")
+        try Data("previous".utf8).write(to: protectedOriginal)
+        guard chflags(protectedOriginal.path, UInt32(UF_IMMUTABLE)) == 0 else {
+            throw XCTSkip("The test filesystem does not support immutable file flags.")
+        }
+
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .move(sources: [source], destinationDirectory: destinationDirectory),
+            resolveConflict: { _ in .replace },
+            progress: { _ in }
+        )
+        guard let outcome = report.items.first?.outcome,
+              case .partialOutput(let retainedOriginal, _) = outcome,
+              let retainedOriginal else {
+            _ = chflags(protectedOriginal.path, 0)
+            return XCTFail("Expected the committed replacement to report its unremovable prior destination.")
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(
+            try Data(contentsOf: destination.appendingPathComponent("new.txt")),
+            Data("replacement".utf8)
+        )
+        XCTAssertEqual(
+            try Data(contentsOf: retainedOriginal.appendingPathComponent("protected.txt")),
+            Data("previous".utf8)
+        )
+        _ = chflags(retainedOriginal.appendingPathComponent("protected.txt").path, 0)
     }
 
     func testCrossVolumeMoveCopiesCompletelyBeforeRemovingSource() async throws {

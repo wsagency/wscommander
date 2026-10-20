@@ -178,21 +178,22 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: archiveURL.path))
     }
 
-    func testQueuedPackCancellationRemovesPartialArchive() async throws {
+    func testQueuedPackCancellationPreservesExistingArchiveAndRemovesPartialStage() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("cancel-pack.bin")
         try writePackFixture(at: source, size: 128 * 1_024 * 1_024)
         let archiveURL = root.appendingPathComponent("cancel-pack.zip")
-        let queue = makePackQueue()
+        let original = Data("previous complete archive".utf8)
+        try original.write(to: archiveURL)
+        let queue = makePackQueue { _ in .replace }
         let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .deflate))
 
         let activeSnapshot = await waitForPackProgress(id, in: queue, minimumBytes: 65_536)
         let active = try XCTUnwrap(activeSnapshot)
         XCTAssertEqual(active.state, .running)
-        let partialAttributes = try FileManager.default.attributesOfItem(atPath: archiveURL.path)
-        XCTAssertGreaterThan((partialAttributes[.size] as? NSNumber)?.int64Value ?? 0, 0)
+        XCTAssertGreaterThan(active.progress.bytesCopied, 0)
         let cancellationAccepted = await queue.cancel(id)
         XCTAssertTrue(cancellationAccepted)
         await queue.waitUntilFinished(id)
@@ -201,7 +202,8 @@ final class PaneLocationTests: XCTestCase {
         let cancelled = try XCTUnwrap(cancelledSnapshot?.operations.first { $0.id == id })
         XCTAssertEqual(cancelled.state, .cancelled)
         XCTAssertTrue(cancelled.report?.wasCancelled == true)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: archiveURL.path))
+        XCTAssertEqual(try Data(contentsOf: archiveURL), original)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: root.path).contains { $0.hasPrefix(".wscommander-pack-") })
     }
 
     func testQueuedPackConflictRequiresSkipOrReplaceChoice() async throws {

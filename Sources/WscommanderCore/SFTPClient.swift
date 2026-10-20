@@ -7,6 +7,7 @@ public actor SFTPClient: RemoteFileSystem {
     private let transport: any SFTPByteTransport
     private var initialized = false
     private var canonicalInitialPath: String?
+    private var supportsPosixRename = false
     private var nextRequestID: UInt32 = 1
     private var handles = Set<Data>()
     private var operationInProgress = false
@@ -122,23 +123,18 @@ public actor SFTPClient: RemoteFileSystem {
             at: destination.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        try prepareDownloadDestination(destination, conflict: conflict)
-        guard conflict != .skip || !FileManager.default.fileExists(atPath: destination.path) else {
-            return .skipped
-        }
-        let outputDescriptor = open(destination.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        let destinationExists = try prepareDownloadDestination(destination, conflict: conflict)
+        if conflict == .skip && destinationExists { return .skipped }
+        let staging = destination.deletingLastPathComponent()
+            .appendingPathComponent(".wscommander-download-\(UUID().uuidString)")
+        var outputDescriptor = open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard outputDescriptor >= 0 else {
-            if errno == EEXIST {
-                throw RemoteFileSystemError.conflict(destination.path)
-            }
             throw RemoteFileSystemError.io(String(cString: strerror(errno)))
         }
         var complete = false
         defer {
-            _ = close(outputDescriptor)
-            if !complete {
-                _ = unlink(destination.path)
-            }
+            if outputDescriptor >= 0 { _ = close(outputDescriptor) }
+            if !complete { _ = unlink(staging.path) }
         }
 
         let handle = try await openFile(path, flags: SFTPOpenFlags.read)
@@ -152,6 +148,29 @@ public actor SFTPClient: RemoteFileSystem {
             )
             try Task.checkCancellation()
             try await closeHandle(handle)
+            var stagedInfo = Darwin.stat()
+            guard fstat(outputDescriptor, &stagedInfo) == 0,
+                  UInt64(max(0, stagedInfo.st_size)) == totalSize else {
+                throw RemoteFileSystemError.io("SFTP download size did not match the remote file size.")
+            }
+            guard fsync(outputDescriptor) == 0 else {
+                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+            }
+            guard close(outputDescriptor) == 0 else {
+                outputDescriptor = -1
+                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+            }
+            outputDescriptor = -1
+            let renameFlags = destinationExists ? 0 : UInt32(RENAME_EXCL)
+            let result = staging.withUnsafeFileSystemRepresentation { stagedPath in
+                destination.withUnsafeFileSystemRepresentation { destinationPath in
+                    guard let stagedPath, let destinationPath else { return Int32(-1) }
+                    return renamex_np(stagedPath, destinationPath, renameFlags)
+                }
+            }
+            guard result == 0 else {
+                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+            }
             complete = true
             return .completed
         } catch {
@@ -204,10 +223,11 @@ public actor SFTPClient: RemoteFileSystem {
             }
         }
 
-        let flags: UInt32 = existingAttributes == nil
-            ? SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive
-            : SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.truncate
-        let handle = try await openFile(path, flags: flags)
+        let stagingPath = path + ".wscommander-upload-\(UUID().uuidString)"
+        let handle = try await openFile(
+            stagingPath,
+            flags: SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive
+        )
         do {
             try await writeFile(
                 handle: handle,
@@ -218,13 +238,20 @@ public actor SFTPClient: RemoteFileSystem {
             )
             try Task.checkCancellation()
             try await closeHandle(handle)
+            try await commitUploadedFile(
+                stagingPath: stagingPath,
+                destination: path,
+                replacingExisting: existingAttributes != nil
+            )
             return .completed
         } catch {
             if error is CancellationError || Task.isCancelled {
                 await terminateAfterCancellation(handlesToClose: [handle])
+                await cleanupRemoteStagingFile(stagingPath)
                 throw CancellationError()
             }
             await closeHandleAfterFailure(handle)
+            await cleanupRemoteStagingFile(stagingPath)
             throw Self.normalized(error, from: transport, path: remotePath)
         }
     }
@@ -296,6 +323,7 @@ public actor SFTPClient: RemoteFileSystem {
         await transport.close()
         initialized = false
         canonicalInitialPath = nil
+        supportsPosixRename = false
     }
 
     private func ensureInitialized() async throws {
@@ -318,6 +346,13 @@ public actor SFTPClient: RemoteFileSystem {
             let version = try versionReader.readUInt32()
             guard version == 3 else {
                 throw RemoteFileSystemError.unsupported("SFTP version \(version) is not supported.")
+            }
+            while versionReader.hasRemaining {
+                let extensionName = String(decoding: try versionReader.readString(), as: UTF8.self)
+                _ = try versionReader.readString()
+                if extensionName == "posix-rename@openssh.com" {
+                    supportsPosixRename = true
+                }
             }
             canonicalInitialPath = try await realPathRequest(profile.initialPath)
             initialized = true
@@ -419,12 +454,14 @@ public actor SFTPClient: RemoteFileSystem {
         handles.remove(handle)
     }
     private func closeHandleAfterFailure(_ handle: Data) async {
+        guard handles.contains(handle) else { return }
         do {
             try await closeHandle(handle)
         } catch {
             await transport.close()
             initialized = false
             canonicalInitialPath = nil
+            supportsPosixRename = false
         }
     }
 
@@ -739,7 +776,7 @@ public actor SFTPClient: RemoteFileSystem {
         return descriptor
     }
 
-    private func prepareDownloadDestination(_ url: URL, conflict: RemoteConflictPolicy) throws {
+    private func prepareDownloadDestination(_ url: URL, conflict: RemoteConflictPolicy) throws -> Bool {
         var info = Darwin.stat()
         if Darwin.lstat(url.path, &info) == 0 {
             guard (info.st_mode & S_IFMT) == S_IFREG else {
@@ -747,14 +784,80 @@ public actor SFTPClient: RemoteFileSystem {
             }
             switch conflict {
             case .skip:
-                return
+                return true
             case .fail:
                 throw RemoteFileSystemError.conflict(url.path)
             case .replace:
-                try FileManager.default.removeItem(at: url)
+                return true
             }
         } else if errno != ENOENT {
             throw RemoteFileSystemError.io(String(cString: strerror(errno)))
+        }
+        return false
+    }
+
+    private func commitUploadedFile(
+        stagingPath: String,
+        destination: String,
+        replacingExisting: Bool
+    ) async throws {
+        if replacingExisting && !supportsPosixRename {
+            let backupPath = destination + ".wscommander-backup-\(UUID().uuidString)"
+            try await renameRemote(destination, to: backupPath)
+            do {
+                try await renameRemote(stagingPath, to: destination)
+            } catch {
+                try? await renameRemote(backupPath, to: destination)
+                throw error
+            }
+            try await removeRemoteFile(backupPath)
+            return
+        }
+        try await renameRemote(
+            stagingPath,
+            to: destination,
+            usePosixOverwrite: replacingExisting
+        )
+    }
+
+    private func renameRemote(_ source: String, to destination: String, usePosixOverwrite: Bool = false) async throws {
+        if usePosixOverwrite && supportsPosixRename {
+            let requestID = allocateRequestID()
+            var packet = SFTPPacketBuilder(type: SFTPMessageType.extended, id: requestID)
+            packet.putString("posix-rename@openssh.com")
+            packet.putString(source)
+            packet.putString(destination)
+            try await transport.writePacket(packet.packet())
+            let response = try await transport.readPacket()
+            guard response.id == requestID else {
+                throw RemoteFileSystemError.invalidResponse("SFTP response request id did not match.")
+            }
+            try Self.requireSuccess(response, path: destination)
+            return
+        }
+        let response = try await sendRequest(type: .rename) { packet in
+            packet.putString(source)
+            packet.putString(destination)
+        }
+        try Self.requireSuccess(response, path: destination)
+    }
+
+    private func removeRemoteFile(_ path: String) async throws {
+        let response = try await sendRequest(type: .remove) { packet in
+            packet.putString(path)
+        }
+        try Self.requireSuccess(response, path: path)
+    }
+    private func cleanupRemoteStagingFile(_ path: String) async {
+        await transport.close()
+        initialized = false
+        canonicalInitialPath = nil
+        supportsPosixRename = false
+        do {
+            try await ensureInitialized()
+            try await removeRemoteFile(path)
+        } catch {
+            // The transport may be unavailable; the pre-existing destination is still untouched.
         }
     }
 
@@ -1198,6 +1301,7 @@ private enum SFTPMessageType {
     static let realPath: UInt8 = 16
     static let stat: UInt8 = 17
     static let rename: UInt8 = 18
+    static let extended: UInt8 = 200
     static let status: UInt8 = 101
     static let handle: UInt8 = 102
     static let data: UInt8 = 103
@@ -1305,6 +1409,7 @@ private struct SFTPPacketBuilder {
 private struct SFTPPacketReader {
     private let data: Data
     private var offset = 0
+    var hasRemaining: Bool { offset < data.count }
 
     init(_ data: Data) {
         self.data = data

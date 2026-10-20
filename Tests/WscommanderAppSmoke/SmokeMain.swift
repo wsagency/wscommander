@@ -255,6 +255,12 @@ private final class AppKitSmoke {
             .appendingPathComponent("pack-cancel-source.bin")
     }
     private var cancelledPackArchive: URL { smokeOutput.appendingPathComponent("cancelled-pack.zip") }
+    private var cancelledPackStagingFiles: [URL] {
+        ((try? FileManager.default.contentsOfDirectory(
+            at: smokeOutput,
+            includingPropertiesForKeys: nil
+        )) ?? []).filter { $0.lastPathComponent.hasPrefix(".wscommander-pack-") }
+    }
     private var advancedCommandDirectory: URL { targetPath.appendingPathComponent("advanced-command-fixture", isDirectory: true) }
     private var advancedCommandSubdirectory: URL { advancedCommandDirectory.appendingPathComponent("sub", isDirectory: true) }
     private let advancedMaliciousFilename = "safe; touch injected-marker; #.txt"
@@ -1662,13 +1668,16 @@ private final class AppKitSmoke {
                   let operationsTable = findView(operationsContent, identifier: "operation-queue-table", as: NSTableView.self),
                   tableContainsRow(containing: "Pack Archive", in: operationsTable),
                   let cancel = findView(operationsContent, identifier: "operation-queue-cancel-active", as: NSButton.self) else { return }
-            let attributes = try? FileManager.default.attributesOfItem(atPath: cancelledPackArchive.path)
-            let partialSize = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+            let partialSize = cancelledPackStagingFiles.compactMap { url -> Int64? in
+                let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+                return (attributes?[.size] as? NSNumber)?.int64Value
+            }.max() ?? 0
             guard partialSize > 4_096, cancel.isEnabled else { return }
             cancel.performClick(nil)
             advance(32)
         case 32:
             let fileExists = FileManager.default.fileExists(atPath: cancelledPackArchive.path)
+            let stagingFilesRemain = !cancelledPackStagingFiles.isEmpty
             let operationsContent = application.windows.first(where: { $0.title == "Operations" })?.contentView
             let operationsTable = operationsContent.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) }
             let cancelledPackRow = operationsTable.flatMap { table -> Int? in
@@ -1681,7 +1690,7 @@ private final class AppKitSmoke {
             let packState = cancelledPackRow.flatMap { row in
                 operationsContent.flatMap { findView($0, identifier: "operation-queue-cell-operation-state-\(row)", as: NSTextField.self)?.stringValue }
             } ?? "missing"
-            guard !fileExists, packState == "Cancelled" else { return }
+            guard !fileExists, !stagingFilesRemain, packState == "Cancelled" else { return }
             if window.attachedSheet != nil {
                 _ = acknowledgeOperationSummary(in: window)
                 return
