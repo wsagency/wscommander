@@ -293,6 +293,7 @@ private final class AppKitSmoke {
     private var didSubmitPath = false
     private var didOpenSearch = false
     private var didCheckUtilityMenuItems = false
+    private var isRunningPaneInteractionSmoke = false
     private var didCompleteUtilityEngineChecks = false
     private var utilityEngineFailure: String?
     private var didStartUtilityComparison = false
@@ -461,7 +462,7 @@ private final class AppKitSmoke {
                 acknowledgement.performClick(nil)
                 return
             }
-            if utilityDialogScenarioStarted,
+            if utilityDialogScenarioStarted || isRunningPaneInteractionSmoke,
                let acknowledgement = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) {
                 acknowledgement.performClick(nil)
                 return
@@ -469,6 +470,7 @@ private final class AppKitSmoke {
         }
     }
     private func advance(_ timer: Timer) {
+        guard !isRunningPaneInteractionSmoke else { return }
         guard Date() < deadline else {
             let mainWindow = application.windows.first(where: { $0.title == "Wscommander" })
             let attachedSheetTitle = mainWindow?.attachedSheet?.title ?? "none"
@@ -1985,6 +1987,231 @@ private final class AppKitSmoke {
         application.postEvent(up, atStart: true)
         header.mouseDown(with: down)
     }
+    private func waitForItem(_ url: URL, exists: Bool = true) -> Bool {
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            let found = FileManager.default.fileExists(atPath: url.path)
+            if found == exists { return true }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        return FileManager.default.fileExists(atPath: url.path) == exists
+    }
+
+    private func waitAndClickSheetButton(in window: NSWindow, title: String) -> Bool {
+        let deadline = Date().addingTimeInterval(8)
+        while Date() < deadline {
+            if let content = window.attachedSheet?.contentView, let button = findButton(content, title: title) {
+                button.performClick(nil)
+                return true
+            }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        return false
+    }
+    private func verifyPaneInteractionSmoke(leftPane: PaneViewController, rightPane: PaneViewController,
+                                            leftTable: CommanderTableView, rightTable: CommanderTableView) -> Bool {
+        let board = NSPasteboard.general
+        guard case .local(let leftDirectory) = leftPane.navigation.location,
+              case .local(let rightDirectory) = rightPane.navigation.location else {
+            fputs("SMOKE FAIL: interaction panes are not both local at the start of the check.\n", stderr)
+            return false
+        }
+        let copied = rightDirectory.appendingPathComponent("left-marker.txt")
+        let moved = rightDirectory.appendingPathComponent("notes.md")
+        let finderSource = targetPath.appendingPathComponent("finder-style-paste.txt")
+        let finderDestination = rightDirectory.appendingPathComponent(finderSource.lastPathComponent)
+        do {
+            try Data("finder paste bytes".utf8).write(to: finderSource)
+        } catch {
+            fputs("SMOKE FAIL: could not create Finder-style clipboard fixture.\n", stderr)
+            return false
+        }
+        guard leftPane.selectEntries(named: ["left-marker.txt"]).isEmpty else {
+            fputs("SMOKE FAIL: left-marker.txt was not present in the active left listing.\n", stderr)
+            return false
+        }
+        leftPane.onClipboardCopy?()
+        rightPane.onClipboardPaste?(false)
+        guard waitForItem(copied), (try? Data(contentsOf: copied)) == Data("left fixture".utf8) else {
+            fputs("SMOKE FAIL: queued clipboard copy did not preserve file bytes.\n", stderr)
+            return false
+        }
+        _ = leftPane.selectEntries(named: ["notes.md"])
+        leftPane.onClipboardCut?()
+        rightPane.onClipboardPaste?(false)
+        guard waitForItem(moved), waitForItem(leftDirectory.appendingPathComponent("notes.md"), exists: false),
+              (try? Data(contentsOf: moved)) == Data("Project notes for visual review".utf8) else {
+            fputs("SMOKE FAIL: clipboard cut/paste did not move the selected file.\n", stderr)
+            return false
+        }
+        try? Data("Project notes for visual review".utf8).write(to: leftDirectory.appendingPathComponent("notes.md"))
+        leftPane.refresh()
+        board.clearContents()
+        board.writeObjects([finderSource as NSURL])
+        rightPane.onClipboardPaste?(false)
+        guard waitForItem(finderDestination),
+              (try? Data(contentsOf: finderDestination)) == Data("finder paste bytes".utf8) else {
+            fputs("SMOKE FAIL: Finder-style file-URL paste did not copy bytes.\n", stderr)
+            return false
+        }
+        board.clearContents()
+        let dragSource = leftDirectory.appendingPathComponent("interaction-drag.txt")
+        let dragDestination = rightDirectory.appendingPathComponent(dragSource.lastPathComponent)
+        defer {
+            try? FileManager.default.removeItem(at: finderSource)
+            try? FileManager.default.removeItem(at: dragSource)
+            try? FileManager.default.removeItem(at: dragDestination)
+        }
+        do { try Data("drag drop bytes".utf8).write(to: dragSource) }
+        catch { fputs("SMOKE FAIL: could not create drag fixture.\n", stderr); return false }
+        leftPane.refresh()
+        let dragDeadline = Date().addingTimeInterval(8)
+        while Date() < dragDeadline && rowIndex(named: dragSource.lastPathComponent, in: leftTable) == nil {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard let dragRow = rowIndex(named: dragSource.lastPathComponent, in: leftTable),
+              let sourceController = leftTable.dataSource as? PaneViewController else {
+            fputs("SMOKE FAIL: drag fixture never appeared in the left pane data source.\n", stderr)
+            return false
+        }
+        let dragBoard = NSPasteboard(name: NSPasteboard.Name("WscommanderSmoke.Drag.\(UUID().uuidString)"))
+        guard sourceController.tableView(leftTable, writeRowsWith: IndexSet(integer: dragRow), to: dragBoard),
+              let referencesData = dragBoard.data(forType: NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")),
+              let dragReferences = try? JSONDecoder().decode([PaneEntryReference].self, from: referencesData),
+              let dragURLs = dragBoard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              dragURLs.contains(dragSource) else {
+            fputs("SMOKE FAIL: table drag pasteboard did not expose both typed references and file URLs.\n", stderr)
+            return false
+        }
+        rightPane.onDropEntries?(dragReferences, .local(rightDirectory), false)
+        guard waitForItem(dragDestination), FileManager.default.fileExists(atPath: dragSource.path),
+              (try? Data(contentsOf: dragDestination)) == Data("drag drop bytes".utf8) else {
+            fputs("SMOKE FAIL: queued pane drop did not copy the drag fixture.\n", stderr)
+            return false
+        }
+        let originalLeft = leftPane.tabs.navigations.map(\.location)
+        leftPane.createTab(at: .local(leftPath.appendingPathComponent("Projects", isDirectory: true)))
+        leftPane.createTab(at: .local(targetPath))
+        leftPane.reorderTab(from: 0, to: 2)
+        let workspaceURL = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support/Wscommander/workspace.json")
+        guard leftPane.tabs.navigations.map(\.location) == [
+            .local(leftPath.appendingPathComponent("Projects", isDirectory: true)), .local(targetPath), .local(leftPath)
+        ], (try? WorkspaceStore(fileURL: workspaceURL).load().leftTabLocations) == leftPane.tabs.navigations.map(\.location) else {
+            fputs("SMOKE FAIL: reordering tabs did not persist their order.\n", stderr)
+            return false
+        }
+        while leftPane.tabs.navigations.count > originalLeft.count {
+            guard let index = leftPane.tabs.navigations.firstIndex(where: { !originalLeft.contains($0.location) }) else { return false }
+            leftPane.closeTab(at: index)
+        }
+        leftPane.onActivate?()
+        let leftUnique = leftDirectory.appendingPathComponent("interaction-left-only.txt")
+        let rightUnique = rightDirectory.appendingPathComponent("interaction-right-only.txt")
+        defer {
+            try? FileManager.default.removeItem(at: finderSource)
+            try? FileManager.default.removeItem(at: leftUnique)
+            try? FileManager.default.removeItem(at: rightUnique)
+        }
+        do {
+            try Data("left only".utf8).write(to: leftUnique)
+            try Data("right only".utf8).write(to: rightUnique)
+        } catch {
+            fputs("SMOKE FAIL: could not create directory-compare fixtures.\n", stderr)
+            return false
+        }
+        leftPane.refresh()
+        rightPane.refresh()
+        let rowsDeadline = Date().addingTimeInterval(8)
+        while Date() < rowsDeadline && (rowIndex(named: leftUnique.lastPathComponent, in: leftTable) == nil ||
+                                        rowIndex(named: rightUnique.lastPathComponent, in: rightTable) == nil) {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard let leftRow = rowIndex(named: "left-marker.txt", in: leftTable),
+              let comparison = try? DirectorySync().compare(left: leftDirectory, right: rightDirectory, recursive: false),
+              comparison.comparisons.contains(where: { $0.relativePath == leftUnique.lastPathComponent && $0.difference == .leftOnly }),
+              comparison.comparisons.contains(where: { $0.relativePath == rightUnique.lastPathComponent && $0.difference == .rightOnly }),
+              let compareItem = findMenuItem(title: "Compare Directories", in: application.mainMenu),
+              let compareAction = compareItem.action, let compareTarget = compareItem.target,
+              let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }) else {
+            fputs("SMOKE FAIL: directory comparison menu or unique-file classifications were missing.\n", stderr)
+            return false
+        }
+        leftTable.deselectAll(nil)
+        rightTable.deselectAll(nil)
+        leftPane.onActivate?()
+        guard application.sendAction(compareAction, to: compareTarget, from: compareItem),
+              waitAndClickSheetButton(in: mainWindow, title: "Compare"),
+              waitAndClickSheetButton(in: mainWindow, title: "OK"),
+              leftPane.selectedEntries.contains(where: { $0.name == leftUnique.lastPathComponent }),
+              rightPane.selectedEntries.contains(where: { $0.name == rightUnique.lastPathComponent }) else {
+            fputs("SMOKE FAIL: Compare Directories did not mark unique entries in both panes.\n", stderr)
+            return false
+        }
+        leftTable.selectRowIndexes(IndexSet(integer: leftRow), byExtendingSelection: false)
+        leftPane.setShowOnlySelected(true)
+        guard let status = findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue,
+              status.contains("Showing selected only"), leftPane.selectedEntries.map(\.name) == ["left-marker.txt"] else {
+            fputs("SMOKE FAIL: Show Only Selected did not filter and annotate the pane.\n", stderr)
+            return false
+        }
+        leftPane.setShowOnlySelected(false)
+        guard leftTable.numberOfRows > 2, let projectsRow = rowIndex(named: "Projects", in: leftTable) else {
+            fputs("SMOKE FAIL: Projects row was unavailable after restoring the selected-only view.\n", stderr)
+            return false
+        }
+        let oldCount = leftPane.tabs.navigations.count
+        leftTable.selectRowIndexes(IndexSet(integer: projectsRow), byExtendingSelection: false)
+        leftTable.onOpenInNewTab?(false)
+        guard leftPane.tabs.navigations.count == oldCount + 1,
+              leftPane.navigation.location == .local(leftPath.appendingPathComponent("Projects", isDirectory: true)) else {
+            fputs("SMOKE FAIL: Ctrl+Up did not open the directory under the cursor in a tab.\n", stderr)
+            return false
+        }
+        leftPane.closeTab()
+        leftPane.onActivate?()
+        let projectsDeadline = Date().addingTimeInterval(8)
+        while Date() < projectsDeadline && rowIndex(named: "Projects", in: leftTable) == nil {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard let projectsRowAgain = rowIndex(named: "Projects", in: leftTable) else {
+            fputs("SMOKE FAIL: Projects row disappeared before the other-pane tab action.\n", stderr)
+            return false
+        }
+        leftTable.selectRowIndexes(IndexSet(integer: projectsRowAgain), byExtendingSelection: false)
+        let otherCount = rightPane.tabs.navigations.count
+        leftTable.onOpenInNewTab?(true)
+        guard rightPane.tabs.navigations.count == otherCount + 1,
+              rightPane.navigation.location == .local(leftPath.appendingPathComponent("Projects", isDirectory: true)) else {
+            fputs("SMOKE FAIL: Ctrl+Shift+Up did not open the selected directory in the other pane.\n", stderr)
+            return false
+        }
+        rightPane.closeTab()
+        for url in [finderSource, copied, moved, finderDestination, dragSource, dragDestination, leftUnique, rightUnique] {
+            try? FileManager.default.removeItem(at: url)
+        }
+        leftPane.refresh()
+        rightPane.refresh()
+        let cleanupDeadline = Date().addingTimeInterval(8)
+        while Date() < cleanupDeadline &&
+            ([finderSource.lastPathComponent, finderDestination.lastPathComponent, dragSource.lastPathComponent,
+              dragDestination.lastPathComponent, leftUnique.lastPathComponent, rightUnique.lastPathComponent]
+                .contains(where: { rowIndex(named: $0, in: leftTable) != nil || rowIndex(named: $0, in: rightTable) != nil })) {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        let temporaryNames = [finderSource.lastPathComponent, finderDestination.lastPathComponent,
+                              dragSource.lastPathComponent, dragDestination.lastPathComponent,
+                              leftUnique.lastPathComponent, rightUnique.lastPathComponent]
+        let remainingNames = temporaryNames.filter { rowIndex(named: $0, in: leftTable) != nil || rowIndex(named: $0, in: rightTable) != nil }
+        let notesVisible = rowIndex(named: "notes.md", in: leftTable) != nil
+        let transferCopiesRemoved = !FileManager.default.fileExists(atPath: copied.path) &&
+            !FileManager.default.fileExists(atPath: moved.path)
+        guard notesVisible, remainingNames.isEmpty, transferCopiesRemoved else {
+            fputs("SMOKE FAIL: interaction fixture cleanup visible=\(remainingNames) notesVisible=\(notesVisible) copiesRemoved=\(transferCopiesRemoved).\n", stderr)
+            return false
+        }
+        leftPane.onActivate?()
+        return true
+    }
     private func verifyUtilityMenusAndCopyNames(leftPane: PaneViewController, table: CommanderTableView) -> Bool {
         let expected = [
             "Split File…", "Combine Files…", "Create Checksum Files…", "Verify Checksums…", "Compare by Content…", "Change Attributes…",
@@ -2058,6 +2285,16 @@ private final class AppKitSmoke {
                   let value = board.string(forType: .string), value.hasPrefix(expectedValue()) else {
                 fputs("SMOKE FAIL: \(title) did not produce expected clipboard text.\n", stderr); return false
             }
+        }
+        isRunningPaneInteractionSmoke = true
+        defer { isRunningPaneInteractionSmoke = false }
+        guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+              let workspace = mainWindow.contentViewController as? CommanderWorkspaceViewController,
+              let rightPane = workspace.splitController.splitViewItems.compactMap({ $0.viewController as? PaneViewController }).last,
+              let rightTable = findView(mainWindow.contentView ?? NSView(), identifier: "right-pane-table", as: CommanderTableView.self),
+              verifyPaneInteractionSmoke(leftPane: leftPane, rightPane: rightPane, leftTable: table, rightTable: rightTable) else {
+            fputs("SMOKE FAIL: pane clipboard, comparison, tab, or selected-only interactions failed.\n", stderr)
+            return false
         }
         guard let noteRow = rowIndex(named: "notes.md", in: table),
               let compareItem = findMenuItem(title: "Compare by Content…", in: application.mainMenu),

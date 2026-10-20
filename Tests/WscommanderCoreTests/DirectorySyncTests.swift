@@ -60,6 +60,16 @@ final class DirectorySyncTests: XCTestCase {
         )
         XCTAssertFalse(bothPlan.actions.contains { $0.relativePath == "content-diff.txt" })
         XCTAssertFalse(bothPlan.actions.contains { $0.relativePath == "size-diff.txt" })
+        let topLevel = try sync.compare(left: left, right: right, recursive: false, compareContents: true)
+        let dateOnly = topLevel.selectionMarks(compareSizes: false, compareContents: false)
+        XCTAssertEqual(dateOnly.leftNames, ["left-only.txt", "newer-left.txt"])
+        XCTAssertEqual(dateOnly.rightNames, ["right-only.md", "newer-right.txt"])
+        let sizeComparison = topLevel.selectionMarks(compareSizes: true, compareContents: false)
+        XCTAssertTrue(sizeComparison.leftNames.contains("size-diff.txt"))
+        XCTAssertFalse(sizeComparison.leftNames.contains("content-diff.txt"))
+        let contentComparison = topLevel.selectionMarks(compareSizes: false, compareContents: true)
+        XCTAssertTrue(contentComparison.leftNames.contains("content-diff.txt"))
+        XCTAssertFalse(contentComparison.leftNames.contains("size-diff.txt"))
     }
 
     func testSyncDirectionsDirectoryNodesReviewAndNoDeletion() async throws {

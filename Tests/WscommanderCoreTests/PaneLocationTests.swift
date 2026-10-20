@@ -74,6 +74,22 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertFalse(json.contains("password"))
         XCTAssertFalse(json.contains("secret-value"))
     }
+    func testPaneTabReorderPreservesActiveTabAndPersistsOrder() throws {
+        let a = PaneLocation.local(URL(fileURLWithPath: "/tmp/a"))
+        let b = PaneLocation.local(URL(fileURLWithPath: "/tmp/b"))
+        let c = PaneLocation.local(URL(fileURLWithPath: "/tmp/c"))
+        var tabs = PaneTabs(locations: [a, b, c], activeIndex: 1, home: a)
+        XCTAssertTrue(tabs.moveTab(from: 0, to: 2))
+        XCTAssertEqual(tabs.navigations.map(\.location), [b, c, a])
+        XCTAssertEqual(tabs.activeIndex, 0)
+        let state = WorkspaceState(leftLocation: b, rightLocation: a,
+                                   leftTabLocations: tabs.navigations.map(\.location),
+                                   leftActiveTabIndex: tabs.activeIndex)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try WorkspaceStore(fileURL: file).save(state)
+        XCTAssertEqual(try WorkspaceStore(fileURL: file).load().leftTabLocations, [b, c, a])
+    }
 
     func testWorkspaceV5MigratesPathsToLocalLocations() throws {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

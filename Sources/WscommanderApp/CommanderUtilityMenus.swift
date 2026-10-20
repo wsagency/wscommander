@@ -392,10 +392,10 @@ final class CommanderUtilityMenus: NSObject, NSMenuItemValidation {
     @objc private func decodeFile(_ sender: Any?) { encode(decode: true) }
     private func encode(decode: Bool) {
         guard let source = files.first ?? chooseFile(decode ? "Choose encoded file" : "Choose file to encode") else { return }
+        guard let outputDirectory = localDirectory(for: otherPane()) else { return }
         guard let format = prompt(decode ? "Decode File" : "Encode File", message: "Format: base64 or uue.", value: "base64")?.lowercased(), format == "base64" || format == "uue" else { return }
         let fallbackName = source.lastPathComponent + (decode ? ".decoded" : (format == "uue" ? ".uue" : ".base64"))
         guard let outputName = prompt(decode ? "Decode File" : "Encode File", message: "Output filename in the other pane.", value: fallbackName) else { return }
-        guard let outputDirectory = localDirectory(for: otherPane()) else { return }
         let destination = outputDirectory.appendingPathComponent(outputName)
         run(decode ? "Decoding File" : "Encoding File") {
             if format == "uue" {

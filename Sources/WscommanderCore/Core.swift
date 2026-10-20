@@ -435,6 +435,16 @@ public struct PaneTabs: Sendable {
         guard navigations.count > 1 else { return false }
         navigations.remove(at: activeIndex); activeIndex = min(activeIndex, navigations.count - 1); return true
     }
+    @discardableResult public mutating func moveTab(from source: Int, to destination: Int) -> Bool {
+        guard navigations.indices.contains(source), navigations.indices.contains(destination), source != destination else { return false }
+        let oldActiveIndex = activeIndex
+        let moved = navigations.remove(at: source)
+        navigations.insert(moved, at: destination)
+        if source == oldActiveIndex { activeIndex = destination }
+        else if source < oldActiveIndex && destination >= oldActiveIndex { activeIndex -= 1 }
+        else if source > oldActiveIndex && destination <= oldActiveIndex { activeIndex += 1 }
+        return true
+    }
     public mutating func restoreRecentLocations(_ locations: [PaneLocation]) {
         for index in navigations.indices { var nav = navigations[index]; nav.restoreRecentLocations(locations); navigations[index] = nav }
     }

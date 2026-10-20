@@ -139,6 +139,45 @@ public struct DirectorySyncResult: Sendable {
     }
 }
 
+/// Entry names to mark after a non-recursive directory comparison.
+public struct DirectorySyncMarks: Sendable, Equatable {
+    public let leftNames: Set<String>
+    public let rightNames: Set<String>
+
+    public init(leftNames: Set<String>, rightNames: Set<String>) {
+        self.leftNames = leftNames
+        self.rightNames = rightNames
+    }
+}
+
+public extension DirectorySyncResult {
+    /// Marks unique/newer files and, optionally, same-date size or content differences.
+    func selectionMarks(compareSizes: Bool, compareContents: Bool) -> DirectorySyncMarks {
+        var leftNames = Set<String>()
+        var rightNames = Set<String>()
+        for comparison in comparisons where !comparison.isDirectory {
+            switch comparison.difference {
+            case .leftOnly, .newerLeft:
+                leftNames.insert(comparison.relativePath)
+            case .rightOnly, .newerRight:
+                rightNames.insert(comparison.relativePath)
+            case .different(reason: .size):
+                if compareSizes {
+                    leftNames.insert(comparison.relativePath)
+                    rightNames.insert(comparison.relativePath)
+                }
+            case .different(reason: .content):
+                if compareContents {
+                    leftNames.insert(comparison.relativePath)
+                    rightNames.insert(comparison.relativePath)
+                }
+            case .identical, .typeMismatch: break
+            }
+        }
+        return DirectorySyncMarks(leftNames: leftNames, rightNames: rightNames)
+    }
+}
+
 /// Result for one selected plan item.
 public struct SyncItemOutcome: Sendable, Equatable {
     /// Path associated with this execution result.

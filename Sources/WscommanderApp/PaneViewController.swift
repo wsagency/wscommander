@@ -5,7 +5,7 @@ import QuickLookUI
 import os
 
 @MainActor
-final class PaneViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+final class PaneViewController: NSViewController, @preconcurrency NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     var router: PaneLocationRouter
     private var sourceEntries: [PaneEntry] = []
     private var visibleEntries: [PaneEntry] = []
@@ -34,8 +34,15 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     private let status = NSTextField(labelWithString: "")
     private let scrollView = NSScrollView()
     private let locationMenu = NSPopUpButton()
-    private let tabStrip = NSStackView()
+    private let tabStrip = PaneTabStripView()
     private var isActive = false
+    private var showOnlySelected = false
+    private var cutEntryIDs: Set<PaneEntryID> = []
+    private var springLoadWorkItem: DispatchWorkItem?
+    private var springLoadRow: Int?
+    private var isUpdatingVisibleRows = false
+    private var isUpdatingResponsiveColumns = false
+    private var usesDateOnlyFormat = false
     private let modifiedDateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateStyle = .short
@@ -82,6 +89,13 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     var onSelectGroup: (() -> Void)?
     var onUnselectGroup: (() -> Void)?
     var onInvertSelection: (() -> Void)?
+    var onClipboardCopy: (() -> Void)?
+    var onClipboardCut: (() -> Void)?
+    var onClipboardPaste: ((Bool) -> Void)?
+    var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
+    var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
+    func setTableNextFocusView(_ view: NSView?) { table.nextKeyView = view }
+    var onCreateFilePromise: ((PaneEntryReference, String, Bool) -> NSPasteboardWriting?)?
 
     var selectedEntries: [PaneEntry] {
         visibleEntries.filter { selectedIDs.contains($0.id) && $0.name != ".." }
@@ -146,6 +160,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         tabStrip.alignment = .centerY
         tabStrip.setAccessibilityIdentifier("pane-\(paneID)-tabs")
         let tabSpacer = NSView()
+        tabSpacer.identifier = NSUserInterfaceItemIdentifier("tabSpacer")
         tabSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         tabSpacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tabStrip.addArrangedSubview(tabSpacer)
@@ -159,7 +174,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         closeTab.setAccessibilityLabel("Close active tab")
         closeTab.setAccessibilityIdentifier("pane-\(paneID)-close-tab")
         tabStrip.addArrangedSubview(closeTab)
-        for (identifier, title, width) in [("name", "Name", 180.0), ("extension", "Ext", 45.0), ("size", "Size", 70.0), ("date", "Date", 145.0), ("attributes", "Attributes", 75.0)] {
+        for (identifier, title, width) in [("name", "Name", 130.0), ("extension", "Ext", 40.0), ("size", "Size", 60.0), ("date", "Date", 130.0), ("attributes", "Attributes", 68.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
             column.title = title
             column.headerCell.textColor = NSColor(name: NSColor.Name("Wscommander.PaneHeaderText"), dynamicProvider: { appearance in
@@ -169,8 +184,8 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
             switch identifier {
             case "name": column.minWidth = 110
             case "extension": column.minWidth = 35
-            case "size": column.minWidth = 55
-            case "date": column.minWidth = 125
+            case "size": column.minWidth = 50
+            case "date": column.minWidth = 120
             default: column.minWidth = 60
             }
             table.addTableColumn(column)
@@ -179,7 +194,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         table.style = .fullWidth
         table.rowHeight = 20
         table.usesAlternatingRowBackgroundColors = true
-        table.intercellSpacing = NSSize(width: 2, height: 0)
+        table.intercellSpacing = NSSize(width: 1, height: 0)
         table.selectionHighlightStyle = .regular
         table.setAccessibilityIdentifier("\(paneID)-pane-table")
         table.dataSource = self
@@ -201,6 +216,16 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         table.onSelectGroup = { [weak self] in self?.onSelectGroup?() }
         table.onUnselectGroup = { [weak self] in self?.onUnselectGroup?() }
         table.onInvertSelection = { [weak self] in self?.onInvertSelection?() }
+        table.registerForDraggedTypes([.fileURL, NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")])
+        table.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
+        table.setDraggingSourceOperationMask(.copy, forLocal: false)
+        tabStrip.onDoubleClickEmpty = { [weak self] in self?.createTab() }
+        tabStrip.onReorder = { [weak self] from, to in self?.reorderTab(from: from, to: to) }
+        table.onClipboardCopy = { [weak self] in self?.onClipboardCopy?() }
+        table.onClipboardCut = { [weak self] in self?.onClipboardCut?() }
+        table.onClipboardPaste = { [weak self] move in self?.onClipboardPaste?(move) }
+        table.onOpenInNewTab = { [weak self] other in self?.openUnderCursorInNewTab(inOtherPane: other) }
+        table.onCloseTab = { [weak self] in self?.closeTab() }
         table.onCreateFolder = { [weak self] in self?.onCreateFolder?() }
         table.onTrash = { [weak self] in self?.onTrash?() }
         table.onInspect = { [weak self] in self?.onInspect?() }
@@ -242,6 +267,35 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         view.wantsLayer = true
         view.layer?.cornerRadius = 3
         loadDirectory()
+    }
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        updateResponsiveColumns()
+    }
+
+    private func updateResponsiveColumns() {
+        guard isViewLoaded, !isUpdatingResponsiveColumns else { return }
+        let width = scrollView.contentView.bounds.width
+        guard width > 0 else { return }
+        isUpdatingResponsiveColumns = true
+        defer { isUpdatingResponsiveColumns = false }
+        let dateOnly = (view.window?.frame.width ?? .greatestFiniteMagnitude) <= 760
+        if dateOnly != usesDateOnlyFormat {
+            modifiedDateFormatter.timeStyle = dateOnly ? .none : .short
+            usesDateOnlyFormat = dateOnly
+            table.reloadData()
+        }
+        let visibility: [(String, Bool)] = [
+            ("attributes", width < 432),
+            ("extension", width < 364),
+            ("size", width < 322),
+            ("date", width < 262)
+        ]
+        for (identifier, hidden) in visibility {
+            guard let column = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(identifier)),
+                  column.isHidden != hidden else { continue }
+            column.isHidden = hidden
+        }
     }
 
     func setActive(_ active: Bool) {
@@ -344,6 +398,81 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     func focusPathField() { view.window?.makeFirstResponder(pathField); pathField.selectText(nil) }
     func setStatus(_ message: String) { status.stringValue = message }
     func numberOfRows(in tableView: NSTableView) -> Int { visibleEntries.count }
+    func tableView(_ tableView: NSTableView, writeRowsWith rowIndexes: IndexSet, to pasteboard: NSPasteboard) -> Bool {
+        let entries = rowIndexes.compactMap { visibleEntries.indices.contains($0) ? visibleEntries[$0] : nil }
+            .filter { $0.name != ".." }
+        guard !entries.isEmpty else { return false }
+        do {
+            let customType = NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")
+            let encoded = try JSONEncoder().encode(entries.map(\.reference))
+            let writers: [NSPasteboardWriting] = entries.compactMap { entry -> NSPasteboardWriting? in
+                if case .local(let url) = entry.reference { return url as NSURL }
+                return onCreateFilePromise?(entry.reference, entry.name, entry.isDirectory)
+            }
+            guard !writers.isEmpty else { return false }
+            pasteboard.clearContents()
+            pasteboard.writeObjects(writers)
+            pasteboard.setData(encoded, forType: customType)
+            pasteboard.setString(entries.map(\.name).joined(separator: "\n"), forType: .string)
+            return true
+        } catch {
+            setStatus("Could not prepare drag: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func tableView(_ tableView: NSTableView, validateDrop info: NSDraggingInfo,
+                   proposedRow row: Int, proposedDropOperation operation: NSTableView.DropOperation) -> NSDragOperation {
+        switch navigation.location {
+        case .archive: break
+        default:
+            guard currentCapabilities.contains(.write) else { return [] }
+        }
+        tableView.setDropRow(row, dropOperation: .on)
+        if visibleEntries.indices.contains(row), visibleEntries[row].isDirectory {
+            if springLoadRow != row {
+                springLoadWorkItem?.cancel()
+                springLoadRow = row
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self, self.springLoadRow == row, self.visibleEntries.indices.contains(row),
+                          let child = self.router.childLocation(for: self.visibleEntries[row], in: self.navigation.location) else { return }
+                    self.navigate(.openLocation(child))
+                    self.springLoadRow = nil
+                }
+                springLoadWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: item)
+            }
+        } else {
+            springLoadWorkItem?.cancel()
+            springLoadRow = nil
+        }
+        return info.draggingSourceOperationMask.intersection([.copy, .move])
+    }
+
+    func tableView(_ tableView: NSTableView, acceptDrop info: NSDraggingInfo,
+                   row: Int, dropOperation: NSTableView.DropOperation) -> Bool {
+        springLoadWorkItem?.cancel()
+        springLoadRow = nil
+        let pasteboard = info.draggingPasteboard
+        let customType = NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")
+        let references: [PaneEntryReference]
+        if let data = pasteboard.data(forType: customType),
+           let decoded = try? JSONDecoder().decode([PaneEntryReference].self, from: data) {
+            references = decoded
+        } else if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            references = urls.map(PaneEntryReference.local)
+        } else { return false }
+        guard !references.isEmpty else { return false }
+        var destination = navigation.location
+        if visibleEntries.indices.contains(row) {
+            let folder = visibleEntries[row]
+            if folder.isDirectory {
+                destination = router.childLocation(for: folder, in: navigation.location) ?? destination
+            }
+        }
+        onDropEntries?(references, destination, NSEvent.modifierFlags.contains(.shift))
+        return true
+    }
     private func toggleCurrentMarkAndAdvance() {
         let row = table.selectedRow >= 0 ? table.selectedRow : 0
         guard visibleEntries.indices.contains(row) else { return }
@@ -416,7 +545,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
             cell.textField?.stringValue = entry.attributes ?? ""
             cell.textField?.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
         }
-        cell.textField?.textColor = .labelColor
+        cell.textField?.textColor = cutEntryIDs.contains(entry.id) ? .secondaryLabelColor : .labelColor
         return cell
     }
 
@@ -425,7 +554,7 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         selectedIDs = Set(table.selectedRowIndexes.compactMap { row in
             visibleEntries.indices.contains(row) && visibleEntries[row].name != ".." ? visibleEntries[row].id : nil
         })
-        updateStatus()
+        if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
     }
 
     func controlTextDidBeginEditing(_ notification: Notification) { onActivate?() }
@@ -534,11 +663,21 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         _ = tabs.createTab(at: navigation.location)
         displayActiveTab()
     }
+    func createTab(at location: PaneLocation) {
+        onActivate?()
+        _ = tabs.createTab(at: location)
+        displayActiveTab()
+    }
 
     func closeTab() {
         onActivate?()
         guard tabs.closeActiveTab() else { return }
         displayActiveTab()
+    }
+    func closeTab(at index: Int) {
+        guard tabs.navigations.indices.contains(index), tabs.navigations.count > 1 else { return }
+        _ = tabs.switchToTab(at: index)
+        closeTab()
     }
 
     func selectNextTab() {
@@ -567,6 +706,43 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         guard tabs.switchToTab(at: sender.tag) else { return }
         displayActiveTab()
     }
+    func reorderTab(from source: Int, to destination: Int) {
+        guard tabs.moveTab(from: source, to: destination) else { return }
+        updateTabStrip()
+        onNavigationChanged?()
+    }
+
+    func openUnderCursorInNewTab(inOtherPane: Bool) {
+        let location: PaneLocation
+        if visibleEntries.indices.contains(table.selectedRow),
+           let child = router.childLocation(for: visibleEntries[table.selectedRow], in: navigation.location) {
+            location = child
+        } else {
+            location = navigation.location
+        }
+        onOpenInNewTab?(location, inOtherPane)
+    }
+
+    func setShowOnlySelected(_ enabled: Bool) {
+        showOnlySelected = enabled
+        updateVisibleRows()
+    }
+
+    func setCutEntries(_ references: [PaneEntryReference]) {
+        cutEntryIDs = Set(sourceEntries.filter { entry in references.contains(entry.reference) }.map(\.id))
+        table.reloadData()
+    }
+
+    func clearCutEntries() {
+        cutEntryIDs.removeAll()
+        table.reloadData()
+    }
+    func markEntries(named names: Set<String>) {
+        let ids = Set(sourceEntries.filter { names.contains($0.name) && $0.name != ".." }.map(\.id))
+        selectedIDs.formUnion(ids)
+        updateVisibleRows()
+    }
+
 
     private func displayActiveTab() {
         listingTask?.cancel()
@@ -588,9 +764,13 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
     }
 
     func updateVisibleRows() {
+        guard !isUpdatingVisibleRows else { return }
+        isUpdatingVisibleRows = true
+        defer { isUpdatingVisibleRows = false }
         let query = filterField.stringValue
         let filtered = sourceEntries.filter { entry in
             (showHiddenFiles || !entry.name.hasPrefix(".")) &&
+            (!showOnlySelected || selectedIDs.contains(entry.id)) &&
             (query.isEmpty || entry.name.range(of: query, options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")) != nil)
         }
         let locale = Locale.current
@@ -669,7 +849,8 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         if case .archive = navigation.location { suffix = " · read-only archive" }
         if case .remote = navigation.location { suffix = " · \(connectionState.message)" }
         let message = "\(Self.displayBytes(selectedSize)) / \(Self.displayBytes(totalSize)) in \(selectedFileCount) / \(fileCount) files, \(selectedFolderCount) / \(folderCount) folders\(capacityText)\(suffix)"
-        status.stringValue = watcherWarning.map { "\(message) · Watching unavailable: \($0)" } ?? message
+        let filterText = showOnlySelected ? " · Showing selected only" : ""
+        status.stringValue = watcherWarning.map { "\(message)\(filterText) · Watching unavailable: \($0)" } ?? "\(message)\(filterText)"
     }
 
     func selectGroup(pattern: String, selecting: Bool) {
@@ -779,11 +960,13 @@ final class PaneViewController: NSViewController, NSTableViewDataSource, NSTable
         for (index, navigation) in tabs.navigations.enumerated() {
             let path = router.displayString(for: navigation.location)
             let title = navigation.location.displayTitle
-            let button = NSButton(title: title, target: self, action: #selector(selectTab(_:)))
+            let button = PaneTabButton(title: title, target: self, action: #selector(selectTab(_:)))
             button.tag = index
             button.bezelStyle = .texturedRounded
             button.setButtonType(.pushOnPushOff)
             button.state = index == tabs.activeIndex ? .on : .off
+            button.onClose = { [weak self] in self?.closeTab(at: index) }
+            button.onReorder = { [weak self] source, point in self?.tabStrip.moveTab(from: source, toward: point) }
             button.setAccessibilityIdentifier("pane-\(paneID)-tab-\(index)")
             button.setAccessibilityLabel("Tab \(index + 1): \(path)")
             button.setAccessibilityValue(index == tabs.activeIndex ? "Active" : "Inactive")
@@ -946,6 +1129,56 @@ private extension PaneConnectionState {
         case .connecting: return "Connecting to remote location…"
         case .connected: return "Connected."
         case .failed(let error): return "Remote connection failed: \(error)"
+        }
+    }
+}
+
+@MainActor
+private final class PaneTabStripView: NSStackView {
+    var onDoubleClickEmpty: (() -> Void)?
+    var onReorder: ((Int, Int) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard event.clickCount > 1 else { super.mouseDown(with: event); return }
+        let point = convert(event.locationInWindow, from: nil)
+        let hit = hitTest(point)
+        if hit === self || hit?.identifier?.rawValue == "tabSpacer" {
+            onDoubleClickEmpty?()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    func moveTab(from source: Int, toward pointInWindow: NSPoint) {
+        let point = convert(pointInWindow, from: nil)
+        let target = arrangedSubviews.compactMap { $0 as? PaneTabButton }.first { button in
+            button.frame.contains(point)
+        }
+        guard let target else { return }
+        onReorder?(source, target.tag)
+    }
+}
+
+@MainActor
+private final class PaneTabButton: NSButton {
+    var onClose: (() -> Void)?
+    var onReorder: ((Int, NSPoint) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        if event.buttonNumber == 2 || event.modifierFlags.contains(.option) {
+            onClose?()
+            return
+        }
+        var dragged = false
+        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
+                                          inMode: .eventTracking, dequeue: true) {
+            if next.type == .leftMouseDragged {
+                dragged = true
+            } else {
+                if dragged { onReorder?(tag, next.locationInWindow) }
+                else { performClick(nil) }
+                return
+            }
         }
     }
 }

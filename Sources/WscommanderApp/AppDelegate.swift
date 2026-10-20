@@ -97,6 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var folderSelectionAfterSummary: (url: URL, pane: PaneViewController, name: String)?
     private var isShowingOperationSummary = false
     private var isTerminating = false
+    private var clipboardCutReferences: [PaneEntryReference] = []
+    private var filePromiseDelegates: [UUID: PaneFilePromiseDelegate] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -278,6 +280,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         pane.onSelectGroup = { [weak self] in self?.promptForGroupSelection(selecting: true) }
         pane.onUnselectGroup = { [weak self] in self?.promptForGroupSelection(selecting: false) }
         pane.onInvertSelection = { [weak self] in self?.activePane.invertSelection() }
+        pane.onClipboardCopy = { [weak self, weak pane] in
+            guard let self, let pane else { return }
+            self.writeClipboard(from: pane, cutting: false)
+        }
+        pane.onClipboardCut = { [weak self, weak pane] in
+            guard let self, let pane else { return }
+            self.writeClipboard(from: pane, cutting: true)
+        }
+        pane.onClipboardPaste = { [weak self, weak pane] forceMove in
+            guard let self, let pane else { return }
+            self.pasteClipboard(into: pane, forceMove: forceMove)
+        }
+        pane.onDropEntries = { [weak self, weak pane] references, destination, move in
+            guard let self, let pane else { return }
+            pane.onActivate?()
+            self.enqueueDrop(references, to: destination, move: move, pane: pane)
+        }
+        pane.onOpenInNewTab = { [weak self, weak pane] location, other in
+            guard let self, let pane else { return }
+            (other ? self.otherPane : pane).createTab(at: location)
+        }
+        pane.onCreateFilePromise = { [weak self, weak pane] reference, name, isDirectory in
+            guard let self, let pane else { return nil }
+            return self.makeFilePromise(reference: reference, name: name, isDirectory: isDirectory, pane: pane)
+        }
     }
     @objc private func openRemoteConnection(_ sender: Any?) { showRemoteConnectionWindow() }
     @objc private func disconnectRemoteCommand(_ sender: Any?) { disconnectRemote() }
@@ -682,10 +709,165 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard !selected.isEmpty else { activePane.setStatus("Select one or more items to move."); return }
         run(PaneOperation.move(selected.map(\.reference), to: otherPane.navigation.location))
     }
+    private struct ClipboardPayload: Codable {
+        let references: [PaneEntryReference]
+        let cut: Bool
+    }
+
+    private func writeClipboard(from pane: PaneViewController, cutting: Bool) {
+        let entries = pane.selectedEntries
+        guard !entries.isEmpty else { pane.setStatus("Select one or more items first."); return }
+        let references = entries.map(\.reference)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let customType = NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")
+        do {
+            let data = try JSONEncoder().encode(ClipboardPayload(references: references, cut: cutting))
+            let urls = entries.compactMap { entry -> NSURL? in
+                guard case .local(let url) = entry.reference else { return nil }
+                return url as NSURL
+            }
+            if !urls.isEmpty { pasteboard.writeObjects(urls) }
+            pasteboard.setData(data, forType: customType)
+            pasteboard.setString(entries.map(\.name).joined(separator: "\n"), forType: .string)
+            clipboardCutReferences = cutting ? references : []
+            [leftPane, rightPane].forEach { $0.setCutEntries(clipboardCutReferences) }
+            pane.setStatus(cutting ? "Marked \(entries.count) item(s) for moving." : "Copied \(entries.count) item(s) to the clipboard.")
+        } catch {
+            pane.setStatus("Could not copy selection: \(error.localizedDescription)")
+        }
+    }
+
+    private func pasteClipboard(into pane: PaneViewController, forceMove: Bool) {
+        let pasteboard = NSPasteboard.general
+        let customType = NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")
+        let clipboardData = pasteboard.data(forType: customType)
+        var references: [PaneEntryReference] = []
+        var cut = false
+        if let clipboardData, let payload = try? JSONDecoder().decode(ClipboardPayload.self, from: clipboardData) {
+            references = payload.references
+            cut = payload.cut
+        } else if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
+            references = urls.map(PaneEntryReference.local)
+        }
+        guard !references.isEmpty else { pane.setStatus("The clipboard does not contain files."); return }
+        let completion: ((PaneOperationReport) -> Void)? = cut ? { [weak self] report in
+            guard let self, !report.wasCancelled, !report.items.isEmpty,
+                  report.items.allSatisfy({ $0.outcome == .completed }),
+                  pasteboard.data(forType: customType) == clipboardData else { return }
+            self.clipboardCutReferences = []
+            [self.leftPane, self.rightPane].forEach { $0.clearCutEntries() }
+            pasteboard.clearContents()
+        } : nil
+        enqueueDrop(references, to: pane.navigation.location, move: forceMove || cut, pane: pane,
+                    afterCompletion: completion)
+    }
+
+    private func enqueueDrop(_ references: [PaneEntryReference], to destination: PaneLocation, move: Bool,
+                             pane: PaneViewController, afterCompletion: ((PaneOperationReport) -> Void)? = nil) {
+        if case .archive = destination {
+            pane.setStatus("Transfers into ZIP archives are unsupported; choose a local or remote destination.")
+            let alert = NSAlert()
+            alert.messageText = "ZIP archives are read-only"
+            alert.informativeText = "Choose a local or remote destination for this transfer."
+            alert.beginSheetModal(for: window, completionHandler: nil)
+            return
+        }
+        run(move ? .move(references, to: destination) : .copy(references, to: destination)) { report in
+            afterCompletion?(report)
+        }
+    }
+    private func makeFilePromise(reference: PaneEntryReference, name: String, isDirectory: Bool,
+                                 pane: PaneViewController) -> NSPasteboardWriting {
+        let identifier = UUID()
+        let fileType = isDirectory ? UTType.folder.identifier :
+            (UTType(filenameExtension: URL(fileURLWithPath: name).pathExtension)?.identifier ?? UTType.data.identifier)
+        let delegate = PaneFilePromiseDelegate(fileName: name) { [weak self, weak pane] destinationURL, completion in
+            guard let self, let pane else {
+                completion(NSError(domain: "WscommanderFilePromise", code: 1))
+                return
+            }
+            let folder = destinationURL.deletingLastPathComponent()
+            self.operationPresenter.run(.copy([reference], to: .local(folder)), in: self.window) { report in
+                self.filePromiseDelegates.removeValue(forKey: identifier)
+                pane.refresh()
+                let completed = !report.wasCancelled && !report.items.isEmpty &&
+                    report.items.allSatisfy { $0.outcome == .completed }
+                completion(completed ? nil : NSError(domain: "WscommanderFilePromise", code: 2,
+                                                       userInfo: [NSLocalizedDescriptionKey: "The entry could not be materialized."]))
+            }
+        }
+        filePromiseDelegates[identifier] = delegate
+        return NSFilePromiseProvider(fileType: fileType, delegate: delegate)
+    }
+    @objc private func copyFilesToClipboard(_ sender: Any?) { writeClipboard(from: activePane, cutting: false) }
+    @objc private func cutFilesToClipboard(_ sender: Any?) { writeClipboard(from: activePane, cutting: true) }
+    @objc private func pasteFilesFromClipboard(_ sender: Any?) { pasteClipboard(into: activePane, forceMove: false) }
+    @objc private func pasteMoveFromClipboard(_ sender: Any?) { pasteClipboard(into: activePane, forceMove: true) }
+
+    @objc private func openDirectoryInNewTab(_ sender: Any?) {
+        activePane.openUnderCursorInNewTab(inOtherPane: false)
+    }
+    @objc private func openDirectoryInOtherPaneTab(_ sender: Any?) {
+        activePane.openUnderCursorInNewTab(inOtherPane: true)
+    }
+
+    @objc private func toggleShowOnlySelected(_ sender: NSMenuItem) {
+        let enabled = sender.state != .on
+        activePane.setShowOnlySelected(enabled)
+        sender.state = enabled ? .on : .off
+    }
+    @objc private func restoreSelectedView(_ sender: Any?) {
+        activePane.setShowOnlySelected(false)
+        NSApplication.shared.mainMenu?.items.compactMap(\.submenu)
+            .first(where: { $0.title == "Mark" })?.item(withTitle: "Show Only Selected")?.state = .off
+    }
+
+    @objc private func compareDirectories(_ sender: Any?) {
+        guard case .local(let left) = leftPane.navigation.location,
+              case .local(let right) = rightPane.navigation.location else {
+            activePane.setStatus("Compare Directories is available only for local directories.")
+            return
+        }
+        let sizes = NSButton(checkboxWithTitle: "Compare file sizes", target: nil, action: nil)
+        let contents = NSButton(checkboxWithTitle: "Compare file contents when sizes match", target: nil, action: nil)
+        let options = NSStackView(views: [sizes, contents])
+        options.orientation = .vertical
+        options.alignment = .leading
+        let alert = NSAlert()
+        alert.messageText = "Compare Directories"
+        alert.informativeText = "Mark unique and newer files in both panes. Directory contents are not traversed."
+        alert.accessoryView = options
+        alert.addButton(withTitle: "Compare")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            do {
+                let result = try DirectorySync().compare(left: left, right: right, recursive: false,
+                                                         compareContents: contents.state == .on)
+                let marks = result.selectionMarks(compareSizes: sizes.state == .on,
+                                                  compareContents: contents.state == .on)
+                self.leftPane.markEntries(named: marks.leftNames)
+                self.rightPane.markEntries(named: marks.rightNames)
+                let summary = "Left: \(marks.leftNames.count) marked; Right: \(marks.rightNames.count) marked."
+                self.leftPane.setStatus(summary)
+                let notice = NSAlert()
+                notice.messageText = "Directory comparison complete"
+                notice.informativeText = summary
+                notice.beginSheetModal(for: self.window)
+            } catch {
+                self.activePane.setStatus("Could not compare directories: \(error.localizedDescription)")
+            }
+        }
+    }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         let location = activePane.navigation.location
         let isLocal: Bool
         if case .local = location { isLocal = true } else { isLocal = false }
+        if menuItem.action == #selector(compareDirectories(_:)) {
+            if case .local = leftPane.navigation.location, case .local = rightPane.navigation.location { return true }
+            return false
+        }
         if menuItem.action == #selector(renameSelection(_:)) { return activePane.currentCapabilities.contains(.rename) }
         if menuItem.action == #selector(createFolder(_:)) { return activePane.currentCapabilities.contains(.create) }
         if menuItem.action == #selector(trashSelection(_:)) { return activePane.currentCapabilities.contains(.delete) }
@@ -1116,9 +1298,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         edit.addItem(withTitle: "Undo", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
         edit.addItem(withTitle: "Redo", action: NSSelectorFromString("redo:"), keyEquivalent: "Z")
         edit.addItem(.separator())
-        edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        let cut = edit.addItem(withTitle: "Cut Files", action: #selector(cutFilesToClipboard(_:)), keyEquivalent: "x")
+        cut.target = self
+        let copyFilesItem = edit.addItem(withTitle: "Copy Files", action: #selector(copyFilesToClipboard(_:)), keyEquivalent: "c")
+        copyFilesItem.target = self
+        let paste = edit.addItem(withTitle: "Paste Files", action: #selector(pasteFilesFromClipboard(_:)), keyEquivalent: "v")
+        paste.target = self
+        let pasteMove = edit.addItem(withTitle: "Paste-Move", action: #selector(pasteMoveFromClipboard(_:)), keyEquivalent: "v")
+        pasteMove.keyEquivalentModifierMask = [.command, .option]
+        pasteMove.target = self
         edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         let selectGroup = edit.addItem(withTitle: "Select Group…", action: #selector(selectGroupMenu(_:)), keyEquivalent: "=")
         selectGroup.keyEquivalentModifierMask = .command
@@ -1158,6 +1346,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let previousTab = navigate.addItem(withTitle: "Previous Tab", action: #selector(goToPreviousTab(_:)), keyEquivalent: "\u{F702}")
         previousTab.keyEquivalentModifierMask = [.command, .option]
         previousTab.target = self
+        let openTab = navigate.addItem(withTitle: "Open Directory in New Tab", action: #selector(openDirectoryInNewTab(_:)), keyEquivalent: "\u{F700}")
+        openTab.keyEquivalentModifierMask = .control
+        openTab.target = self
+        let openOtherTab = navigate.addItem(withTitle: "Open Directory in Other Pane Tab", action: #selector(openDirectoryInOtherPaneTab(_:)), keyEquivalent: "\u{F700}")
+        openOtherTab.keyEquivalentModifierMask = [.control, .shift]
+        openOtherTab.target = self
         navigateMenuItem.submenu = navigate
 
         let viewMenuItem = NSMenuItem()
@@ -1185,6 +1379,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         descending.target = self
         viewMenuItem.submenu = view
         CommanderUtilityMenus.install(on: main, activePane: { self.activePane }, otherPane: { self.otherPane }, leftPane: { self.leftPane }, rightPane: { self.rightPane }, trashURLs: { urls, afterRefresh in self.run(.trash(sources: urls), afterRefresh: afterRefresh) })
+        if let markMenu = main.items.compactMap(\.submenu).first(where: { $0.title == "Mark" }) {
+            markMenu.addItem(.separator())
+            let compare = markMenu.addItem(withTitle: "Compare Directories", action: #selector(compareDirectories(_:)), keyEquivalent: "\u{F705}")
+            compare.keyEquivalentModifierMask = .shift
+            compare.target = self
+            let onlySelected = markMenu.addItem(withTitle: "Show Only Selected", action: #selector(toggleShowOnlySelected(_:)), keyEquivalent: "")
+            onlySelected.target = self
+            let restore = markMenu.addItem(withTitle: "Restore View", action: #selector(restoreSelectedView(_:)), keyEquivalent: "")
+            restore.target = self
+        }
         if let commandsMenu = main.items.compactMap(\.submenu).first(where: { $0.title == "Commands" }) {
             commandsMenu.addItem(.separator())
             let hotlist = NSMenuItem(title: "Directory Hotlist", action: nil, keyEquivalent: "")
@@ -1198,5 +1402,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         operationsItem.target = self
         windowMenuItem.submenu = windowMenu
         NSApplication.shared.mainMenu = main
+    }
+}
+
+private final class PaneFilePromiseDelegate: NSObject, NSFilePromiseProviderDelegate {
+    private let fileName: String
+    private let write: (URL, @escaping (Error?) -> Void) -> Void
+
+    init(fileName: String, write: @escaping (URL, @escaping (Error?) -> Void) -> Void) {
+        self.fileName = fileName
+        self.write = write
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, fileNameForType fileType: String) -> String {
+        fileName
+    }
+
+    func filePromiseProvider(_ filePromiseProvider: NSFilePromiseProvider, writePromiseTo url: URL,
+                             completionHandler: @escaping (Error?) -> Void) {
+        write(url, completionHandler)
+    }
+
+    func operationQueue(for filePromiseProvider: NSFilePromiseProvider) -> OperationQueue {
+        .main
     }
 }
