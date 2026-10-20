@@ -16,6 +16,8 @@ public final class UserCommandBarViewController: NSViewController {
     public weak var contextProvider: (any UserCommandContextProvider)?
     public var onInternalCommand: ((String) -> Void)?
     public var onStatus: ((String) -> Void)?
+    public var onCommandsChanged: ((Bool) -> Void)?
+    public var hasCommands: Bool { !commands.entries.isEmpty }
 
     public init(storeURL: URL = UserCommandBarViewController.defaultStoreURL) {
         store = UserCommandsStore(url: storeURL); super.init(nibName: nil, bundle: nil)
@@ -27,12 +29,30 @@ public final class UserCommandBarViewController: NSViewController {
             .appendingPathComponent("Wscommander", isDirectory: true).appendingPathComponent("usercommands.json")
     }
     public override func loadView() {
-        let root = NSView(); stack.orientation = .horizontal; stack.alignment = .centerY; stack.distribution = .gravityAreas; stack.spacing = 3
-        let configure = NSButton(image: NSImage(systemSymbolName: "ellipsis", accessibilityDescription: "Configure button bar") ?? NSImage(), target: self, action: #selector(configureCommands))
-        configure.bezelStyle = .texturedRounded; configure.setAccessibilityLabel("Configure button bar"); configure.toolTip = "Configure button bar"
-        let row = NSStackView(views: [stack, configure]); row.orientation = .horizontal; row.spacing = 6; row.edgeInsets = NSEdgeInsets(top: 3, left: 5, bottom: 3, right: 5); row.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(row); NSLayoutConstraint.activate([row.leadingAnchor.constraint(equalTo: root.leadingAnchor), row.trailingAnchor.constraint(equalTo: root.trailingAnchor), row.topAnchor.constraint(equalTo: root.topAnchor), row.bottomAnchor.constraint(equalTo: root.bottomAnchor)])
-        view = root; render()
+        let root = NSView()
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.distribution = .gravityAreas
+        stack.spacing = 8
+        let configure = NSButton(title: "Edit buttons…", target: self, action: #selector(configureCommands))
+        configure.bezelStyle = .rounded
+        configure.setAccessibilityLabel("Edit user command buttons")
+        configure.setAccessibilityIdentifier("edit-user-command-buttons")
+        let row = NSStackView(views: [stack, configure])
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.edgeInsets = NSEdgeInsets(top: 2, left: 8, bottom: 2, right: 8)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            row.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            row.topAnchor.constraint(equalTo: root.topAnchor),
+            row.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+        ])
+        view = root
+        render()
     }
     public func reload() {
         generation += 1; let current = generation; let store = self.store
@@ -51,6 +71,8 @@ public final class UserCommandBarViewController: NSViewController {
             button.bezelStyle = .texturedRounded; button.toolTip = command.title; button.setAccessibilityLabel(command.title); button.setAccessibilityHelp(Self.accessibilityDescription(for: command.kind))
             stack.addArrangedSubview(button)
         }
+        onCommandsChanged?(hasCommands)
+
     }
     @objc private func configureCommands() {
         guard let parent = view.window else { return }

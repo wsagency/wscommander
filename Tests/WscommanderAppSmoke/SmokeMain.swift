@@ -2916,6 +2916,11 @@ private extension AppKitSmoke {
 
         switch advancedComponentsStage {
         case 0:
+            if let failure = verifyWindowCompositionSmoke(window: window, workspace: workspace,
+                                                          panes: panes, commandLine: commandLine) {
+                fail(failure, timer: timer)
+                return false
+            }
             guard let userBarToggle = viewMenu.item(withTitle: "Show User Command Bar"),
                   let treeToggle = viewMenu.item(withTitle: "Toggle Directory Tree"),
                   let treeChooser = viewMenu.item(withTitle: "Choose Directory from Tree…"),
@@ -2944,11 +2949,6 @@ private extension AppKitSmoke {
                 try Data("parameter smoke".utf8).write(to: advancedCommandSubdirectory.appendingPathComponent(advancedMaliciousFilename))
             } catch {
                 fail("Could not prepare advanced-component fixture: \(error.localizedDescription)", timer: timer)
-                return false
-            }
-            guard renderAdvancedAppearance(window, named: .aqua, to: "/tmp/wscommander-advanced-light.png"),
-                  renderAdvancedAppearance(window, named: .darkAqua, to: "/tmp/wscommander-advanced-dark.png") else {
-                fail("Could not render light/dark advanced-component previews.", timer: timer)
                 return false
             }
             hotlistMenu.update()
@@ -3030,12 +3030,53 @@ private extension AppKitSmoke {
 
         case 10:
             guard let output = findView(workspace.view, identifier: "command-output-text", as: NSTextView.self),
-                  output.string.contains("advanced-components-smoke") else {
+                  let functionBar = findView(workspace.view, identifier: "commander-function-key-bar", as: NSStackView.self),
+                  output.string.contains("advanced-components-smoke"),
+                  commandLine.isOutputDrawerVisible,
+                  !commandLine.outputDrawerView.isHidden,
+                  commandLine.outputDrawerView.frame.height >= 100,
+                  workspace.splitController.view.frame.height >= 220,
+                  abs(functionBar.convert(functionBar.bounds, to: window.contentView).minY) <= 1 else {
                 if let start = advancedStageStartedAt, Date().timeIntervalSince(start) > 20 {
-                    fail("Command-line shell output was not shown.", timer: timer)
+                    fail("Command-line shell output was not shown in the resizable drawer.", timer: timer)
                 }
                 return false
             }
+            guard let outputSplit = commandLine.outputDrawerView.superview as? NSSplitView else {
+                fail("Command output is not hosted in a resizable split view.", timer: timer)
+                return false
+            }
+            let originalDrawerHeight = commandLine.outputDrawerView.frame.height
+            outputSplit.setPosition(outputSplit.bounds.height - 190, ofDividerAt: 0)
+            outputSplit.layoutSubtreeIfNeeded()
+            let resizedDrawerHeight = commandLine.outputDrawerView.frame.height
+            guard resizedDrawerHeight >= 180, resizedDrawerHeight > originalDrawerHeight + 20 else {
+                fail("The command-output divider did not resize the drawer.", timer: timer)
+                return false
+            }
+            outputSplit.setPosition(outputSplit.bounds.height - originalDrawerHeight, ofDividerAt: 0)
+            outputSplit.layoutSubtreeIfNeeded()
+            let originalFrame = window.frame
+            let originalMinimumSize = window.minSize
+            window.minSize = NSSize(width: 600, height: 480)
+            func outputDrawerFits(_ size: NSSize) -> Bool {
+                window.setFrame(NSRect(origin: originalFrame.origin, size: size), display: true)
+                window.contentView?.layoutSubtreeIfNeeded()
+                let barBottom = functionBar.convert(functionBar.bounds, to: window.contentView).minY
+                return commandLine.outputDrawerView.frame.height >= 100
+                    && workspace.splitController.view.frame.height >= 220
+                    && abs(barBottom) <= 1
+            }
+            guard outputDrawerFits(NSSize(width: 1100, height: 680)),
+                  outputDrawerFits(NSSize(width: 1440, height: 900)),
+                  outputDrawerFits(NSSize(width: 760, height: 520)) else {
+                window.setFrame(originalFrame, display: true)
+                window.minSize = originalMinimumSize
+                fail("Resizable command output drawer or window-bottom layout failed at a target size.", timer: timer)
+                return false
+            }
+            window.setFrame(originalFrame, display: true)
+            window.minSize = originalMinimumSize
             leftPane.selectEntry(named: advancedMaliciousFilename)
             advancedComponentsStage = 11
             return false
@@ -3105,11 +3146,6 @@ private extension AppKitSmoke {
                 }
                 return false
             }
-            guard renderAdvancedAppearance(window, named: .aqua, to: "/tmp/wscommander-advanced-light.png"),
-                  renderAdvancedAppearance(window, named: .darkAqua, to: "/tmp/wscommander-advanced-dark.png") else {
-                fail("Could not render the completed tree and button-bar view.", timer: timer)
-                return false
-            }
             guard let terminal = findView(workspace.view, identifier: "command-line-terminal-toggle", as: NSButton.self) else { return false }
             terminal.state = .on
             commandLine.submit("printf terminal-smoke > \(shellQuote(advancedTerminalMarker.path))")
@@ -3156,26 +3192,6 @@ private extension AppKitSmoke {
     }
     private func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
-    }
-    private func renderAdvancedAppearance(_ window: NSWindow, named name: NSAppearance.Name, to path: String) -> Bool {
-        guard let appearance = NSAppearance(named: name), let content = window.contentView else { return false }
-        let originalAppearance = window.appearance
-        let originalWantsLayer = content.wantsLayer
-        let originalBackground = content.layer?.backgroundColor
-        defer {
-            window.appearance = originalAppearance
-            content.layer?.backgroundColor = originalBackground
-            content.wantsLayer = originalWantsLayer
-        }
-        window.appearance = appearance
-        content.wantsLayer = true
-        content.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        content.layoutSubtreeIfNeeded()
-        content.displayIfNeeded()
-        guard let bitmap = content.bitmapImageRepForCachingDisplay(in: content.bounds) else { return false }
-        content.cacheDisplay(in: content.bounds, to: bitmap)
-        guard let data = bitmap.representation(using: .png, properties: [:]) else { return false }
-        return (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil
     }
 }
 private extension AppKitSmoke {
@@ -3531,5 +3547,104 @@ private final class SearchStartGate: @unchecked Sendable {
         self.continuation = nil
         lock.unlock()
         continuation?.resume()
+    }
+}
+@MainActor
+private extension AppKitSmoke {
+    func verifyWindowCompositionSmoke(window: NSWindow, workspace: CommanderWorkspaceViewController,
+                                      panes: [PaneViewController], commandLine: CommandLineBarViewController) -> String? {
+        guard let content = window.contentView,
+              let functionBar = findView(workspace.view, identifier: "commander-function-key-bar", as: NSStackView.self),
+              let viewMenu = menu(named: "View"),
+              let treeToggle = viewMenu.item(withTitle: "Toggle Directory Tree") else {
+            return "Window composition controls are missing."
+        }
+        let expectedToolbarItems = ["back", "forward", "refresh", "newTab", "find", "batchRename", "operations", "hidden", "swap"]
+        let visibleToolbarItems = window.toolbar?.items.map(\.itemIdentifier.rawValue).filter { expectedToolbarItems.contains($0) } ?? []
+        guard visibleToolbarItems == expectedToolbarItems else {
+            return "NSToolbar is missing or reordering commander actions: \(visibleToolbarItems)."
+        }
+        let expectedControl = NSEvent.ModifierFlags.control
+        guard treeToggle.keyEquivalentModifierMask == expectedControl,
+              !commandLine.isOutputDrawerVisible, commandLine.outputDrawerView.isHidden else {
+            return "Tree shortcut or idle command-output drawer state is incorrect."
+        }
+        func functionBarFillsWindowAndStaysAtBottom() -> Bool {
+            let barRect = functionBar.convert(functionBar.bounds, to: content)
+            return abs(barRect.width - content.bounds.width) <= 1
+                && abs(barRect.minY - content.bounds.minY) <= 1
+        }
+        guard functionBarFillsWindowAndStaysAtBottom() else { return "Function-key bar does not span the window bottom with the tree closed." }
+        let originalFrame = window.frame
+        let originalMinimumSize = window.minSize
+        window.minSize = NSSize(width: 600, height: 480)
+        defer {
+            window.setFrame(originalFrame, display: true)
+            window.minSize = originalMinimumSize
+        }
+        func layoutFits(_ size: NSSize) -> Bool {
+            window.setFrame(NSRect(origin: originalFrame.origin, size: size), display: true)
+            content.layoutSubtreeIfNeeded()
+            return functionBarFillsWindowAndStaysAtBottom()
+        }
+        guard layoutFits(NSSize(width: 1100, height: 680)),
+              layoutFits(NSSize(width: 1440, height: 900)),
+              layoutFits(NSSize(width: 760, height: 520)) else {
+            return "Function-key bar failed full-width bottom alignment at a target window size."
+        }
+        window.setFrame(originalFrame, display: true)
+        content.layoutSubtreeIfNeeded()
+        guard let treeAction = treeToggle.action,
+              application.sendAction(treeAction, to: treeToggle.target, from: treeToggle) else {
+            return "Control-F8 could not open the tree sidebar."
+        }
+        workspace.splitController.view.layoutSubtreeIfNeeded()
+        content.layoutSubtreeIfNeeded()
+        guard functionBarFillsWindowAndStaysAtBottom(),
+              workspace.splitController.splitViewItems.contains(where: { $0.viewController is DirectoryTreeViewController }),
+              layoutFits(NSSize(width: 1100, height: 680)),
+              layoutFits(NSSize(width: 1440, height: 900)) else {
+            return "Function-key bar or tree sidebar layout failed at a target window size."
+        }
+        guard layoutFits(NSSize(width: 760, height: 520)) else {
+            return "Function-key bar failed at the minimum window size."
+        }
+        appDelegate.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        guard !workspace.splitController.splitViewItems.contains(where: { $0.viewController is DirectoryTreeViewController }) else {
+            return "Tree sidebar did not auto-collapse below the narrow-window threshold."
+        }
+        window.setFrame(originalFrame, display: true)
+        content.layoutSubtreeIfNeeded()
+        appDelegate.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        guard workspace.splitController.splitViewItems.contains(where: { $0.viewController is DirectoryTreeViewController }) else {
+            return "Tree sidebar did not restore after widening the window."
+        }
+        let paneSplit = workspace.splitController.splitView
+        paneSplit.setPosition(230, ofDividerAt: 0)
+        paneSplit.layoutSubtreeIfNeeded()
+        appDelegate.windowDidResize(Notification(name: NSWindow.didResizeNotification, object: window))
+        let savedTreeWidth = UserDefaults.standard.double(forKey: "WscommanderTreePanelWidth")
+        guard savedTreeWidth >= 190 else { return "Tree sidebar width was not persisted." }
+        _ = application.sendAction(treeAction, to: treeToggle.target, from: treeToggle)
+        _ = application.sendAction(treeAction, to: treeToggle.target, from: treeToggle)
+        workspace.splitController.view.layoutSubtreeIfNeeded()
+        let reopenedWidth = workspace.splitController.splitViewItems.first(where: { $0.viewController is DirectoryTreeViewController })?.viewController.view.frame.width ?? -1
+        let functionBarIsAtBottom = functionBarFillsWindowAndStaysAtBottom()
+        guard reopenedWidth >= 190, abs(reopenedWidth - savedTreeWidth) < 4,
+              functionBarIsAtBottom else {
+            return "Tree width restore failed: saved=\(savedTreeWidth), restored=\(reopenedWidth), functionBarBottom=\(functionBarIsAtBottom), window=\(content.bounds)."
+        }
+        _ = application.sendAction(treeAction, to: treeToggle.target, from: treeToggle)
+        guard let activePane = panes.first,
+              activePane.view.nextKeyView === commandLine.focusField,
+              commandLine.focusField.nextKeyView === activePane.view else {
+            return "Pane and command-line Tab focus order is incorrect."
+        }
+        commandLine.focusCommandLine()
+        guard commandLine.handleTextInputCommand(NSSelectorFromString("cancelOperation:"), modifiers: []),
+              window.firstResponder is CommanderTableView else {
+            return "Escape did not return focus to the active pane."
+        }
+        return nil
     }
 }

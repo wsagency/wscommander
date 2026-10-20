@@ -26,20 +26,56 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     public override func loadView() {
-        let root = NSView()
-        filterField.placeholderString = "Filter folders"; filterField.delegate = self; filterField.setAccessibilityLabel("Filter directories"); filterField.setAccessibilityIdentifier("directory-tree-filter")
-        showHiddenButton.state = tree.showsHiddenDirectories ? .on : .off; showHiddenButton.target = self; showHiddenButton.action = #selector(toggleHidden)
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("directory")); column.title = "Directories"
-        outline.addTableColumn(column); outline.outlineTableColumn = column; outline.dataSource = self; outline.delegate = self
-        outline.headerView = nil; outline.rowHeight = 22; outline.setAccessibilityLabel("Directory tree"); outline.setAccessibilityIdentifier("directory-tree-outline")
-        outline.doubleAction = #selector(activateSelection); outline.target = self
-        scroll.documentView = outline; scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true
-        let controls = NSStackView(views: [filterField, showHiddenButton]); controls.orientation = .horizontal; controls.spacing = 8
-        let stack = NSStackView(views: [controls, scroll]); stack.orientation = .vertical; stack.spacing = 6; stack.edgeInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
-        stack.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(stack)
-        NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: root.leadingAnchor), stack.trailingAnchor.constraint(equalTo: root.trailingAnchor), stack.topAnchor.constraint(equalTo: root.topAnchor), stack.bottomAnchor.constraint(equalTo: root.bottomAnchor), filterField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120)])
+        let root = NSVisualEffectView()
+        root.material = .sidebar
+        root.blendingMode = .behindWindow
+        root.state = .followsWindowActiveState
+        filterField.placeholderString = "Filter folders"
+        filterField.delegate = self
+        filterField.setAccessibilityLabel("Filter directories")
+        filterField.setAccessibilityIdentifier("directory-tree-filter")
+        showHiddenButton.state = tree.showsHiddenDirectories ? .on : .off
+        showHiddenButton.target = self
+        showHiddenButton.action = #selector(toggleHidden)
+        showHiddenButton.setAccessibilityLabel("Show hidden folders")
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("directory"))
+        column.title = "Directories"
+        outline.addTableColumn(column)
+        outline.outlineTableColumn = column
+        outline.dataSource = self
+        outline.delegate = self
+        outline.headerView = nil
+        outline.rowHeight = 22
+        outline.setAccessibilityLabel("Directory tree")
+        outline.setAccessibilityIdentifier("directory-tree-outline")
+        outline.doubleAction = #selector(activateSelection)
+        outline.target = self
+        scroll.documentView = outline
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = false
+        scroll.drawsBackground = false
+        outline.backgroundColor = .clear
+        let controls = NSStackView(views: [filterField, showHiddenButton])
+        controls.orientation = .vertical
+        controls.alignment = .width
+        controls.spacing = 8
+        let stack = NSStackView(views: [controls, scroll])
+        stack.orientation = .vertical
+        stack.alignment = .width
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: root.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            filterField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120)
+        ])
         view = root
-        outline.reloadData(); outline.expandItem(rootURL.path)
+        outline.reloadData()
+        outline.expandItem(rootURL.path)
     }
 
     public func reveal(_ url: URL) {

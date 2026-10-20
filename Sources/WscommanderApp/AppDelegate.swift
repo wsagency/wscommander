@@ -4,13 +4,15 @@ import WscommanderCore
 import Darwin
 
 @MainActor
-final class CommanderWorkspaceViewController: NSViewController {
+final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDelegate {
     let splitController: NSSplitViewController
     private let functionBar: NSStackView
     private let commandLineBar: CommandLineBarViewController
     private let buttonBar: UserCommandBarViewController
-    private let stack = NSStackView()
-    private let splitContainer = NSView()
+    private let contentStack = NSStackView()
+    private let rootStack = NSStackView()
+    private let outputSplit = NSSplitView()
+    private let outputDrawer: NSView
 
     init(splitController: NSSplitViewController, functionBar: NSStackView,
          commandLineBar: CommandLineBarViewController, buttonBar: UserCommandBarViewController) {
@@ -18,6 +20,7 @@ final class CommanderWorkspaceViewController: NSViewController {
         self.functionBar = functionBar
         self.commandLineBar = commandLineBar
         self.buttonBar = buttonBar
+        self.outputDrawer = commandLineBar.outputDrawerView
         super.init(nibName: nil, bundle: nil)
         addChild(splitController)
         addChild(commandLineBar)
@@ -28,41 +31,92 @@ final class CommanderWorkspaceViewController: NSViewController {
 
     override func loadView() {
         let root = NSView()
-        stack.orientation = .vertical
-        stack.alignment = .width
-        stack.distribution = .fill
-        stack.spacing = 0
-        buttonBar.view.setContentHuggingPriority(.required, for: .vertical)
-        commandLineBar.view.setContentHuggingPriority(.defaultHigh, for: .vertical)
+        contentStack.orientation = .vertical
+        contentStack.alignment = .width
+        contentStack.distribution = .fill
+        contentStack.spacing = 0
+        contentStack.autoresizingMask = [.width, .height]
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        contentStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        commandLineBar.view.setContentHuggingPriority(.required, for: .vertical)
+        commandLineBar.view.setContentHuggingPriority(.defaultLow, for: .horizontal)
         splitController.view.setContentHuggingPriority(.defaultLow, for: .vertical)
-        let splitView = splitController.view
-        splitView.translatesAutoresizingMaskIntoConstraints = false
-        splitContainer.addSubview(splitView)
+        splitController.view.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        outputSplit.isVertical = false
+        outputSplit.dividerStyle = .thin
+        outputSplit.delegate = self
+        outputSplit.translatesAutoresizingMaskIntoConstraints = false
+        outputSplit.setContentHuggingPriority(.defaultLow, for: .vertical)
+        rootStack.orientation = .vertical
+        rootStack.alignment = .width
+        rootStack.distribution = .fill
+        rootStack.spacing = 0
+        rootStack.addArrangedSubview(contentStack)
+        rootStack.addArrangedSubview(functionBar)
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(rootStack)
         NSLayoutConstraint.activate([
-            splitView.leadingAnchor.constraint(equalTo: splitContainer.leadingAnchor),
-            splitView.trailingAnchor.constraint(equalTo: splitContainer.trailingAnchor),
-            splitView.topAnchor.constraint(equalTo: splitContainer.topAnchor),
-            splitView.bottomAnchor.constraint(equalTo: splitContainer.bottomAnchor)
+            rootStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            rootStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            rootStack.topAnchor.constraint(equalTo: root.topAnchor),
+            rootStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            contentStack.widthAnchor.constraint(equalTo: root.widthAnchor),
+            functionBar.heightAnchor.constraint(equalToConstant: 32),
+            functionBar.widthAnchor.constraint(equalTo: root.widthAnchor)
         ])
-        stack.addArrangedSubview(buttonBar.view)
-        stack.addArrangedSubview(splitContainer)
-        stack.addArrangedSubview(commandLineBar.view)
-        stack.addArrangedSubview(functionBar)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(stack)
-        NSLayoutConstraint.activate([
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            stack.topAnchor.constraint(equalTo: root.topAnchor),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            splitContainer.heightAnchor.constraint(greaterThanOrEqualToConstant: 240),
-            buttonBar.view.heightAnchor.constraint(equalToConstant: 32),
-            functionBar.heightAnchor.constraint(equalToConstant: 27)
-        ])
+        contentStack.addArrangedSubview(buttonBar.view)
+        contentStack.addArrangedSubview(splitController.view)
+        contentStack.addArrangedSubview(commandLineBar.view)
+        buttonBar.view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        splitController.view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        commandLineBar.view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
+        buttonBar.view.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        commandLineBar.view.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        outputDrawer.isHidden = true
+        outputDrawer.setContentHuggingPriority(.required, for: .vertical)
         view = root
+        commandLineBar.onOutputVisibilityChange = { [weak self] visible in
+            self?.setOutputDrawerVisible(visible)
+        }
+    }
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        setOutputDrawerVisible(commandLineBar.isOutputDrawerVisible)
     }
 
     func setButtonBarVisible(_ visible: Bool) { buttonBar.view.isHidden = !visible }
+    func setOutputDrawerVisible(_ visible: Bool) {
+        guard isViewLoaded else { return }
+        if visible {
+            if !rootStack.arrangedSubviews.contains(where: { $0 === outputSplit }) {
+                rootStack.removeArrangedSubview(contentStack)
+                contentStack.removeFromSuperview()
+                outputSplit.addSubview(contentStack)
+                outputSplit.addSubview(outputDrawer)
+                rootStack.insertArrangedSubview(outputSplit, at: 0)
+            }
+            outputDrawer.isHidden = false
+            view.layoutSubtreeIfNeeded()
+            let height = outputSplit.bounds.height
+            if height >= 320 {
+                let drawerHeight = min(150, max(100, height * 0.25))
+                outputSplit.setPosition(height - drawerHeight, ofDividerAt: 0)
+            }
+        } else if rootStack.arrangedSubviews.contains(where: { $0 === outputSplit }) {
+            outputDrawer.isHidden = true
+            outputDrawer.removeFromSuperview()
+            contentStack.removeFromSuperview()
+            rootStack.removeArrangedSubview(outputSplit)
+            outputSplit.removeFromSuperview()
+            rootStack.insertArrangedSubview(contentStack, at: 0)
+            view.layoutSubtreeIfNeeded()
+        }
+    }
+    func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
+        guard dividerIndex == 0 else { return proposedPosition }
+        guard outputDrawer.superview === splitView else { return splitView.bounds.height }
+        return min(max(220, proposedPosition), max(220, splitView.bounds.height - 100))
+    }
 }
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation, UserCommandContextProvider {
@@ -114,7 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                        sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentLocations, router: locationRouter())
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
-        UserDefaults.standard.register(defaults: ["WscommanderShowUserCommandBar": true])
+        UserDefaults.standard.register(defaults: ["WscommanderShowUserCommandBar": false])
         commandLineBar = CommandLineBarViewController(directory: home)
         commandLineBar.onChangeDirectory = { [weak self] url in self?.activePane.goToLocation(.local(url)) }
         commandLineBar.onOpen = { [weak self] url in self?.openCommandLineItem(url) }
@@ -124,7 +178,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         commandLineBar.currentFileNameProvider = { [weak self] in self?.activePane.selectedEntries.first?.name }
         commandLineBar.onCommand = { [weak self] command in self?.handleNonLocalCommand(command) ?? false }
+        commandLineBar.onCancel = { [weak self] in self?.activePane.focusTable() }
         userCommandBar = UserCommandBarViewController()
+        userCommandBar.onCommandsChanged = { [weak self] hasCommands in
+            guard let self else { return }
+            let enabled = UserDefaults.standard.bool(forKey: "WscommanderShowUserCommandBar")
+            self.workspaceController?.setButtonBarVisible(hasCommands || enabled)
+        }
         userCommandBar.contextProvider = self
         userCommandBar.onStatus = { [weak self] message in self?.activePane.setStatus(message) }
         userCommandBar.onInternalCommand = { [weak self] identifier in self?.runInternalUserCommand(identifier) }
@@ -137,22 +197,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         splitController = NSSplitViewController()
         splitController.splitView.isVertical = true
         splitController.splitView.dividerStyle = .thin
+        NotificationCenter.default.addObserver(self, selector: #selector(treePanelDidResizeSubviews(_:)),
+                                               name: NSSplitView.didResizeSubviewsNotification, object: splitController.splitView)
         let leftItem = NSSplitViewItem(viewController: leftPane)
         let rightItem = NSSplitViewItem(viewController: rightPane)
-        leftItem.minimumThickness = 360
-        rightItem.minimumThickness = 360
+        leftItem.minimumThickness = 280
+        rightItem.minimumThickness = 280
         splitController.addSplitViewItem(leftItem)
         splitController.addSplitViewItem(rightItem)
 
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
-        let savedFrame = NSRect(x: saved.windowX, y: saved.windowY, width: max(saved.windowWidth, 920), height: max(saved.windowHeight, 520))
+        let savedFrame = NSRect(x: saved.windowX, y: saved.windowY, width: max(saved.windowWidth, 760), height: max(saved.windowHeight, 520))
         let contentRect = NSWindow.contentRect(forFrameRect: savedFrame, styleMask: styleMask)
         window = NSWindow(contentRect: contentRect, styleMask: styleMask, backing: .buffered, defer: false)
         window.title = "Wscommander"
-        window.minSize = NSSize(width: 920, height: 520)
+        window.minSize = NSSize(width: 760, height: 520)
         window.delegate = self
         workspaceController = CommanderWorkspaceViewController(splitController: splitController, functionBar: makeFunctionBar(), commandLineBar: commandLineBar, buttonBar: userCommandBar)
-        workspaceController.setButtonBarVisible(UserDefaults.standard.bool(forKey: "WscommanderShowUserCommandBar"))
+        workspaceController.setButtonBarVisible(UserDefaults.standard.bool(forKey: "WscommanderShowUserCommandBar") || userCommandBar.hasCommands)
         window.contentViewController = workspaceController
         let toolbar = NSToolbar(identifier: "Wscommander.Toolbar")
         toolbar.delegate = self
@@ -174,10 +236,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         installMenus()
     }
     func windowDidResize(_ notification: Notification) {
-        if treePanelItem == nil, let splitView = splitController?.splitView, splitView.bounds.width > 0 {
-            splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
+        if window.frame.width < 900 {
+            if treePanelItem != nil { removeTreePanel() }
+        } else if treePanelItem == nil, treePanelController != nil,
+                  case .local = activePane.navigation.location {
+            insertTreePanel()
+            NSApplication.shared.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "View" })?
+                .item(withTitle: "Toggle Directory Tree")?.state = .on
         }
+        persistTreePanelWidth()
+        centerPaneSplit()
         schedulePersistence()
+    }
+    @objc private func treePanelDidResizeSubviews(_ notification: Notification) {
+        persistTreePanelWidth()
+        schedulePersistence()
+    }
+    private func centerPaneSplit() {
+        guard let splitView = splitController?.splitView, splitView.bounds.width > 0 else { return }
+        let divider = splitView.dividerThickness
+        if let treePanelItem {
+            let treeWidth = treePanelItem.viewController.view.frame.width
+            let paneWidth = max(0, splitView.bounds.width - treeWidth - 2 * divider)
+            splitView.setPosition(treeWidth + divider + paneWidth / 2, ofDividerAt: 1)
+        } else {
+            splitView.setPosition((splitView.bounds.width - divider) / 2, ofDividerAt: 0)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
@@ -311,13 +395,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func setActivePane(_ index: Int) {
         let tree = treePanelController
-        if let treePanelItem { splitController?.removeSplitViewItem(treePanelItem); self.treePanelItem = nil }
+        if treePanelItem != nil { removeTreePanel() }
         activePaneIndex = index
         leftPane?.setActive(index == 0)
         rightPane?.setActive(index == 1)
         refreshAdvancedBars()
-        if tree != nil, treePanelController != nil { insertTreePanel() }
-
+        if tree != nil, case .local = activePane.navigation.location {
+            insertTreePanel()
+            NSApplication.shared.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "View" })?
+                .item(withTitle: "Toggle Directory Tree")?.state = .on
+        }
+        updateKeyboardFocusCycle()
     }
     private func switchPane() {
         setActivePane(activePaneIndex == 0 ? 1 : 0)
@@ -350,19 +438,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         if treePanelItem != nil {
             removeTreePanel()
+            treePanelController = nil
             (sender as? NSMenuItem)?.state = .off
             return
         }
+        if window.frame.width < 900 {
+            treePanelController = nil
+            (sender as? NSMenuItem)?.state = .off
+            activePane.setStatus("Widen the window to at least 900 points to show the directory tree.")
+            return
+        }
         do {
-            let tree = try DirectoryTreeViewController(root: URL(fileURLWithPath: "/", isDirectory: true))
-            tree.onSelectDirectory = { [weak self] url in
-                guard let self, self.activePane.navigation.location != .local(url) else { return }
-                self.activePane.goToLocation(.local(url))
+            if treePanelController == nil {
+                let tree = try DirectoryTreeViewController(root: URL(fileURLWithPath: "/", isDirectory: true))
+                tree.onSelectDirectory = { [weak self] url in
+                    guard let self, self.activePane.navigation.location != .local(url) else { return }
+                    self.activePane.goToLocation(.local(url))
+                }
+                treePanelController = tree
             }
-            treePanelController = tree
             insertTreePanel()
             (sender as? NSMenuItem)?.state = .on
-            tree.reveal(location)
+            treePanelController?.reveal(location)
+            schedulePersistence()
         } catch {
             activePane.setStatus("Could not open directory tree: \(error.localizedDescription)")
         }
@@ -384,18 +482,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
     private func insertTreePanel() {
-        guard let treePanelController else { return }
+        guard let treePanelController, treePanelItem == nil, window.frame.width >= 900 else { return }
         let item = NSSplitViewItem(viewController: treePanelController)
         item.minimumThickness = 190
-        splitController.insertSplitViewItem(item, at: activePaneIndex)
+        let splitView = splitController.splitView
+        let maximumTreeWidth = min(260, max(190, splitView.bounds.width - 568))
+        item.maximumThickness = maximumTreeWidth
+        let savedWidth = UserDefaults.standard.double(forKey: "WscommanderTreePanelWidth")
+        splitController.insertSplitViewItem(item, at: 0)
         treePanelItem = item
+        splitController.view.layoutSubtreeIfNeeded()
+        if splitView.bounds.width > 0 {
+            let requestedWidth = CGFloat(savedWidth >= 190 ? min(savedWidth, Double(maximumTreeWidth)) : min(210, Double(maximumTreeWidth)))
+            splitView.setPosition(requestedWidth, ofDividerAt: 0)
+            splitController.view.layoutSubtreeIfNeeded()
+            let actualWidth = treePanelController.view.frame.width
+            if abs(actualWidth - requestedWidth) > 0.5 {
+                splitView.setPosition(max(190, requestedWidth - (actualWidth - requestedWidth)), ofDividerAt: 0)
+            }
+        }
+        centerPaneSplit()
     }
     private func removeTreePanel() {
+        persistTreePanelWidth()
         if let treePanelItem { splitController.removeSplitViewItem(treePanelItem) }
         treePanelItem = nil
+        splitController.view.layoutSubtreeIfNeeded()
+        centerPaneSplit()
         NSApplication.shared.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "View" })?
             .item(withTitle: "Toggle Directory Tree")?.state = .off
-        treePanelController = nil
+        schedulePersistence()
+    }
+    private func persistTreePanelWidth() {
+        guard let item = treePanelItem else { return }
+        let width = item.viewController.view.frame.width
+        if width >= 190 { UserDefaults.standard.set(width, forKey: "WscommanderTreePanelWidth") }
+    }
+    @objc private func toggleCommandOutput(_ sender: Any?) {
+        let show = !commandLineBar.isOutputDrawerVisible
+        commandLineBar.setOutputDrawerVisible(show)
+        (sender as? NSMenuItem)?.state = commandLineBar.isOutputDrawerVisible ? .on : .off
+    }
+    private func updateKeyboardFocusCycle() {
+        guard window != nil, leftPane != nil else { return }
+        leftPane.view.nextKeyView = commandLineBar.focusField
+        rightPane.view.nextKeyView = commandLineBar.focusField
+        commandLineBar.focusField.nextKeyView = activePane.view
     }
     @objc private func toggleUserCommandBar(_ sender: Any?) {
         let visible = userCommandBar.view.isHidden
@@ -488,9 +620,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
     private func makeFunctionBar() -> NSStackView {
         let bar = NSStackView()
+        bar.setAccessibilityIdentifier("commander-function-key-bar")
         bar.orientation = .horizontal
         bar.distribution = .fillEqually
-        bar.spacing = 4
+        bar.spacing = 8
         for (identifier, title, action) in [
             ("f3", "F3 View", #selector(inspectSelectedFile(_:))),
             ("f4", "F4 Edit", #selector(editSelectedFile(_:))),
@@ -503,6 +636,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let button = NSButton(title: title, target: self, action: action)
             button.bezelStyle = .rounded
             button.setAccessibilityIdentifier("commander-\(identifier)-button")
+            button.setAccessibilityLabel(title)
             bar.addArrangedSubview(button)
         }
         return bar
@@ -1364,6 +1498,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let treeToggle = view.addItem(withTitle: "Toggle Directory Tree", action: #selector(toggleTreePanel(_:)), keyEquivalent: "\u{F70B}")
         treeToggle.keyEquivalentModifierMask = .control
         treeToggle.target = self
+        let outputToggle = view.addItem(withTitle: "Show Command Output", action: #selector(toggleCommandOutput(_:)), keyEquivalent: "o")
+        outputToggle.keyEquivalentModifierMask = .control
+        outputToggle.target = self
         let treeChooser = view.addItem(withTitle: "Choose Directory from Tree…", action: #selector(chooseDirectoryFromTree(_:)), keyEquivalent: "\u{F70D}")
         treeChooser.keyEquivalentModifierMask = .option
         treeChooser.target = self

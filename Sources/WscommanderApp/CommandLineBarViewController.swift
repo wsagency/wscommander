@@ -7,9 +7,11 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     private let prompt = NSTextField(labelWithString: "")
     private let terminalButton = NSButton(checkboxWithTitle: "Run in Terminal", target: nil, action: nil)
     private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
+    private let closeOutputButton = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close command output") ?? NSImage(), target: nil, action: nil)
     private let outputView = NSTextView(frame: .zero)
     private let outputScroll = NSScrollView()
     private let outputStatus = NSTextField(labelWithString: "")
+    private let outputDrawer = NSView()
     private var history = CommandLineHistory()
     private var historyIndex: Int?
     private var directory: URL
@@ -20,25 +22,108 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     public var currentFileNameProvider: (() -> String?)?
     public var currentFilePathProvider: (() -> URL?)?
     public var onCommand: ((String) -> Bool)?
+    public var onCancel: (() -> Void)?
+    public var onOutputVisibilityChange: ((Bool) -> Void)?
     private var shellUnavailableMessage: String?
+
+    public var outputDrawerView: NSView {
+        _ = view
+        return outputDrawer
+    }
+    public var hasCommandOutput: Bool { !outputView.string.isEmpty || !outputStatus.stringValue.isEmpty }
+    public var focusField: NSView { field }
 
     public init(directory: URL) { self.directory = directory.standardizedFileURL; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     public override func loadView() {
         let root = NSView()
-        prompt.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular); prompt.setAccessibilityLabel("Current directory"); prompt.cell?.lineBreakMode = .byTruncatingHead
-        field.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular); field.placeholderString = "Enter command"; field.setAccessibilityLabel("Command line"); field.setAccessibilityIdentifier("command-line-input")
+        prompt.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        prompt.setAccessibilityLabel("Current directory")
+        prompt.cell?.lineBreakMode = .byTruncatingHead
+        field.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        field.placeholderString = "Enter command"
+        field.setAccessibilityLabel("Command line")
+        field.setAccessibilityIdentifier("command-line-input")
         field.delegate = self
-        terminalButton.setAccessibilityLabel("Run shell command in Terminal"); terminalButton.setAccessibilityIdentifier("command-line-terminal-toggle")
-        stopButton.target = self; stopButton.action = #selector(stopExecution); stopButton.isHidden = true; stopButton.setAccessibilityLabel("Stop command")
-        outputView.isEditable = false; outputView.isSelectable = true; outputView.font = .monospacedSystemFont(ofSize: 11, weight: .regular); outputView.setAccessibilityLabel("Command output"); outputView.setAccessibilityIdentifier("command-output-text")
-        outputScroll.documentView = outputView; outputScroll.hasVerticalScroller = true; outputScroll.heightAnchor.constraint(equalToConstant: 110).isActive = true
-        let row = NSStackView(views: [prompt, field, terminalButton, stopButton]); row.orientation = .horizontal; row.spacing = 8
-        prompt.setContentHuggingPriority(.defaultHigh, for: .horizontal); prompt.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true; field.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let content = NSStackView(views: [row, outputScroll, outputStatus]); content.orientation = .vertical; content.alignment = .leading; content.spacing = 5; content.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
-        content.translatesAutoresizingMaskIntoConstraints = false; root.addSubview(content)
-        NSLayoutConstraint.activate([content.leadingAnchor.constraint(equalTo: root.leadingAnchor), content.trailingAnchor.constraint(equalTo: root.trailingAnchor), content.topAnchor.constraint(equalTo: root.topAnchor), content.bottomAnchor.constraint(equalTo: root.bottomAnchor), row.widthAnchor.constraint(equalTo: content.widthAnchor), field.widthAnchor.constraint(greaterThanOrEqualToConstant: 80), outputScroll.widthAnchor.constraint(equalTo: content.widthAnchor)])
-        view = root; updatePrompt(); outputScroll.isHidden = true; outputStatus.isHidden = true
+        terminalButton.setAccessibilityLabel("Run shell command in Terminal")
+        terminalButton.setAccessibilityIdentifier("command-line-terminal-toggle")
+        stopButton.target = self
+        stopButton.action = #selector(stopExecution)
+        stopButton.isHidden = true
+        stopButton.setAccessibilityLabel("Stop command")
+        closeOutputButton.target = self
+        closeOutputButton.action = #selector(closeOutput)
+        closeOutputButton.bezelStyle = .toolbar
+        closeOutputButton.setAccessibilityLabel("Close command output")
+        outputView.isEditable = false
+        outputView.isSelectable = true
+        outputView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
+        outputView.setAccessibilityLabel("Command output")
+        outputView.setAccessibilityIdentifier("command-output-text")
+        outputScroll.documentView = outputView
+        outputScroll.hasVerticalScroller = true
+        let row = NSStackView(views: [prompt, field, terminalButton, stopButton])
+        row.orientation = .horizontal
+        row.spacing = 8
+        prompt.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        prompt.widthAnchor.constraint(lessThanOrEqualToConstant: 360).isActive = true
+        field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let rowContainer = NSView()
+        row.translatesAutoresizingMaskIntoConstraints = false
+        rowContainer.addSubview(row)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: rowContainer.leadingAnchor, constant: 8),
+            row.trailingAnchor.constraint(equalTo: rowContainer.trailingAnchor, constant: -8),
+            row.topAnchor.constraint(equalTo: rowContainer.topAnchor, constant: 4),
+            row.bottomAnchor.constraint(equalTo: rowContainer.bottomAnchor, constant: -4),
+            field.widthAnchor.constraint(greaterThanOrEqualToConstant: 80)
+        ])
+        let rootStack = NSStackView(views: [rowContainer])
+        rootStack.orientation = .vertical
+        rootStack.alignment = .width
+        rootStack.spacing = 0
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(rootStack)
+        NSLayoutConstraint.activate([
+            rootStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+            rootStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+            rootStack.topAnchor.constraint(equalTo: root.topAnchor),
+            rootStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
+            rowContainer.heightAnchor.constraint(equalToConstant: 32)
+        ])
+        let outputHeader = NSStackView(views: [outputStatus, NSView(), closeOutputButton])
+        outputHeader.orientation = .horizontal
+        outputHeader.spacing = 8
+        outputHeader.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
+        let outputContent = NSStackView(views: [outputHeader, outputScroll])
+        outputContent.orientation = .vertical
+        outputContent.alignment = .width
+        outputContent.spacing = 4
+        outputContent.edgeInsets = NSEdgeInsets(top: 4, left: 4, bottom: 4, right: 4)
+        outputContent.translatesAutoresizingMaskIntoConstraints = false
+        outputDrawer.addSubview(outputContent)
+        NSLayoutConstraint.activate([
+            outputContent.leadingAnchor.constraint(equalTo: outputDrawer.leadingAnchor),
+            outputContent.trailingAnchor.constraint(equalTo: outputDrawer.trailingAnchor),
+            outputContent.topAnchor.constraint(equalTo: outputDrawer.topAnchor),
+            outputContent.bottomAnchor.constraint(equalTo: outputDrawer.bottomAnchor)
+        ])
+        outputDrawer.setAccessibilityIdentifier("command-output-drawer")
+        view = root
+        updatePrompt()
+        outputStatus.isHidden = true
+    }
+
+    public private(set) var isOutputDrawerVisible = false
+    public func setOutputDrawerVisible(_ visible: Bool) {
+        guard visible || hasCommandOutput else { return }
+        isOutputDrawerVisible = visible
+        onOutputVisibilityChange?(visible)
+    }
+
+    @objc private func closeOutput() {
+        isOutputDrawerVisible = false
+        onOutputVisibilityChange?(false)
     }
 
     private func updatePrompt() { prompt.stringValue = "\(directory.path) ›"; prompt.toolTip = directory.path }
@@ -58,6 +143,7 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         switch NSStringFromSelector(commandSelector) {
         case "moveUp:": moveHistory(-1); return true
         case "moveDown:": moveHistory(1); return true
+        case "cancelOperation:": onCancel?(); return true
         case "insertNewline:":
             let flags = modifiers.intersection(.deviceIndependentFlagsMask)
             if flags.contains([.control, .shift]) { insertCurrent(fullPath: true) }
@@ -96,8 +182,14 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         }
     }
     private func runShell(_ command: String, at workingDirectory: URL) {
-        shellTask?.cancel(); executionGeneration += 1; let generation = executionGeneration
-        stopButton.isHidden = false; outputScroll.isHidden = false; outputStatus.isHidden = true; outputView.textStorage?.setAttributedString(NSAttributedString(string: "Running…\n", attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
+        shellTask?.cancel()
+        executionGeneration += 1
+        let generation = executionGeneration
+        stopButton.isHidden = false
+        outputStatus.stringValue = ""
+        outputStatus.isHidden = true
+        outputView.textStorage?.setAttributedString(NSAttributedString(string: "Running…\n", attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
+        setOutputDrawerVisible(true)
         shellTask = Task { [weak self] in
             do {
                 let result = try await CommandLineInterpreter.execute(command: command, workingDirectory: workingDirectory, outputLimit: 1024 * 1024)
@@ -138,14 +230,15 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
                 DispatchQueue.main.async { self?.presentUnavailableShell("Could not prepare Terminal command: \(error.localizedDescription)") }
             }
         }
-        outputScroll.isHidden = false
+
         outputStatus.stringValue = "Sent command to Terminal."
         outputStatus.isHidden = false
+        setOutputDrawerVisible(true)
     }
     private func presentUnavailableShell(_ message: String) {
-        outputScroll.isHidden = false
         outputStatus.stringValue = message
         outputStatus.isHidden = false
+        setOutputDrawerVisible(true)
     }
     private func insertCurrent(fullPath: Bool) {
         guard let url = currentFilePathProvider?() else { return }
