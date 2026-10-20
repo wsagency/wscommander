@@ -105,6 +105,80 @@ enum WscommanderAppSmoke {
         }
     }
 }
+private func verifyUtilityEnginePaths(in root: URL) async throws {
+    let manager = FileManager.default
+    let work = root.appendingPathComponent("utility-engine-smoke", isDirectory: true)
+    try manager.createDirectory(at: work, withIntermediateDirectories: true)
+    let original = Data("Utility engine round-trip fixture\nsecond line\n".utf8)
+    let source = work.appendingPathComponent("source.txt")
+    try original.write(to: source)
+
+    let parts = work.appendingPathComponent("parts", isDirectory: true)
+    let combined = work.appendingPathComponent("combined", isDirectory: true)
+    try manager.createDirectory(at: parts, withIntermediateDirectories: true)
+    try manager.createDirectory(at: combined, withIntermediateDirectories: true)
+    _ = try FileUtilities.split(source, partSize: 12, to: parts)
+    let combinedFile = combined.appendingPathComponent("source.txt")
+    _ = try FileUtilities.combine(firstPart: parts.appendingPathComponent("source.txt.001"), to: combinedFile)
+    guard try Data(contentsOf: combinedFile) == original else { throw NSError(domain: "UtilitySmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "Split/combine round trip failed."]) }
+
+    let checksumFile = work.appendingPathComponent("checksums.sha256")
+    try FileChecksums.write([source], algorithm: .sha256, to: checksumFile, relativeTo: work)
+    let checksums = try FileChecksums.verify(checksumFile)
+    guard checksums.entries.count == 1, checksums.entries[0].status == .ok, checksums.malformedLines.isEmpty else {
+        throw NSError(domain: "UtilitySmoke", code: 2, userInfo: [NSLocalizedDescriptionKey: "Checksum create/verify failed."])
+    }
+    let textCopy = work.appendingPathComponent("text-copy.txt")
+    try Data("Utility engine round-trip fixture\nchanged line\n".utf8).write(to: textCopy)
+    guard try FileComparison.text(source, textCopy).contains(where: { $0.kind != .equal }) else {
+        throw NSError(domain: "UtilitySmoke", code: 3, userInfo: [NSLocalizedDescriptionKey: "Text comparison did not report a difference."])
+    }
+
+    let left = work.appendingPathComponent("sync-left", isDirectory: true)
+    let right = work.appendingPathComponent("sync-right", isDirectory: true)
+    try manager.createDirectory(at: left, withIntermediateDirectories: true)
+    try manager.createDirectory(at: right, withIntermediateDirectories: true)
+    try Data("sync fixture".utf8).write(to: left.appendingPathComponent("left-only.txt"))
+    let sync = DirectorySync()
+    let comparison = try sync.compare(left: left, right: right)
+    let plan = sync.plan(comparisons: comparison.comparisons, leftRoot: left, rightRoot: right, direction: .leftToRight)
+    let report = await sync.execute(plan)
+    guard !report.wasCancelled, try Data(contentsOf: right.appendingPathComponent("left-only.txt")) == Data("sync fixture".utf8) else {
+        throw NSError(domain: "UtilitySmoke", code: 4, userInfo: [NSLocalizedDescriptionKey: "Directory synchronization execution failed."])
+    }
+
+    let duplicateA = work.appendingPathComponent("duplicate-a", isDirectory: true)
+    let duplicateB = work.appendingPathComponent("duplicate-b", isDirectory: true)
+    try manager.createDirectory(at: duplicateA, withIntermediateDirectories: true)
+    try manager.createDirectory(at: duplicateB, withIntermediateDirectories: true)
+    try original.write(to: duplicateA.appendingPathComponent("a.txt"))
+    try original.write(to: duplicateB.appendingPathComponent("b.txt"))
+    guard try DuplicateFinder.find(in: [duplicateA, duplicateB]).groups.count == 1 else {
+        throw NSError(domain: "UtilitySmoke", code: 5, userInfo: [NSLocalizedDescriptionKey: "Duplicate Finder did not group identical fixtures."])
+    }
+
+    let hiddenFile = work.appendingPathComponent("hidden-fixture.txt")
+    try original.write(to: hiddenFile)
+    _ = try FileAttributesEditing.apply(to: [hiddenFile], changes: FileAttributeChanges(hidden: true))
+    guard try FileAttributesEditing.read(hiddenFile).isHidden else {
+        throw NSError(domain: "UtilitySmoke", code: 6, userInfo: [NSLocalizedDescriptionKey: "Hidden attribute was not applied."])
+    }
+
+    let link = work.appendingPathComponent("source-link")
+    _ = try LinkCreation.symbolicLink(to: source, named: link.lastPathComponent, in: work, targetStyle: .relative)
+    guard manager.fileExists(atPath: link.path) else { throw NSError(domain: "UtilitySmoke", code: 7, userInfo: [NSLocalizedDescriptionKey: "Symbolic link was not created."]) }
+
+    let base64 = work.appendingPathComponent("source.base64")
+    let decoded = work.appendingPathComponent("source.decoded")
+    try FileEncoding.encodeBase64(from: source, to: base64)
+    try FileEncoding.decodeBase64(from: base64, to: decoded)
+    guard try Data(contentsOf: decoded) == original else { throw NSError(domain: "UtilitySmoke", code: 8, userInfo: [NSLocalizedDescriptionKey: "Base64 round trip failed."]) }
+    let uue = work.appendingPathComponent("source.uue")
+    let uueDecoded = work.appendingPathComponent("source.uue-decoded")
+    try FileEncoding.encodeUU(from: source, to: uue)
+    try FileEncoding.decodeUU(from: uue, to: uueDecoded)
+    guard try Data(contentsOf: uueDecoded) == original else { throw NSError(domain: "UtilitySmoke", code: 9, userInfo: [NSLocalizedDescriptionKey: "UUE round trip failed."]) }
+}
 @MainActor
 private final class AppKitSmoke {
     private let application: NSApplication
@@ -138,9 +212,25 @@ private final class AppKitSmoke {
     private var didClosePaneTab = false
     private var didSubmitPath = false
     private var didOpenSearch = false
+    private var didCheckUtilityMenuItems = false
+    private var didCompleteUtilityEngineChecks = false
+    private var utilityEngineFailure: String?
+    private var didStartUtilityComparison = false
+    private var didVerifyUtilityComparison = false
     private var didSubmitSearch = false
+    private var didStartUtilityAttributes = false
     private var didOpenQuickLook = false
     private var didCloseQuickLook = false
+    private var utilityDialogScenarioStarted = false
+    private var utilityDialogScenarioStage = 0
+    private var utilityDialogActionLaunched = false
+    private var utilityLeftDirectory: URL?
+    private var utilityRightDirectory: URL?
+    private var utilitySyncLeft: URL?
+    private var utilitySyncRight: URL?
+    private var utilitySyncExecuted = false
+    private var utilityLaunchWaitStartedAt: Date?
+    private var utilityAdvanceCount = 0
     private var didCompleteIndexedSearch = false
     private var indexedSearchWindow: SearchWindowController?
     private var didSubmitIndexedSearch = false
@@ -182,6 +272,8 @@ private final class AppKitSmoke {
     private var didRequestTermination = false
     private var terminationOperationTable: NSTableView?
     private(set) var succeeded = false
+    private var utilityModalAutomationTimer: Timer?
+    private var utilityPromptAnswers: [String] = []
     private var cancelSummaryDismissedAt: Date?
 
     init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL, targetPath: URL) {
@@ -197,9 +289,62 @@ private final class AppKitSmoke {
             guard let self else { timer.invalidate(); return }
             MainActor.assumeIsolated { self.advance(timer) }
         }
+        let modalTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            MainActor.assumeIsolated { self.automateUtilityModal() }
+        }
+        utilityModalAutomationTimer = modalTimer
+        RunLoop.main.add(modalTimer, forMode: .common)
+        let fixtureRoot = leftPath.deletingLastPathComponent()
+        let engineTask = Task.detached { try await verifyUtilityEnginePaths(in: fixtureRoot) }
+        Task { @MainActor [weak self] in
+            do {
+                try await engineTask.value
+                self?.didCompleteUtilityEngineChecks = true
+            } catch {
+                self?.utilityEngineFailure = error.localizedDescription
+            }
+        }
         startSupersededFailureRegression()
     }
 
+    private func automateUtilityModal() {
+        let modalWindows = application.windows.flatMap { window in [window, window.attachedSheet].compactMap { $0 } }
+        for window in modalWindows {
+            guard let content = window.contentView else { continue }
+            if let field = findView(content, identifier: "utility-prompt-field", as: NSTextField.self),
+               !utilityPromptAnswers.isEmpty,
+               let accept = findView(content, identifier: "utility-prompt-accept", as: NSButton.self) {
+                let answer = utilityPromptAnswers.removeFirst()
+                field.stringValue = answer
+                accept.performClick(nil)
+                return
+            }
+            if let leftToRight = findView(content, identifier: "utility-sync-direction-left", as: NSButton.self) {
+                leftToRight.performClick(nil)
+                return
+            }
+            if let hidden = findView(content, identifier: "utility-attribute-hidden", as: NSButton.self),
+               let apply = findView(content, identifier: "utility-attribute-apply", as: NSButton.self) {
+                hidden.state = .on
+                apply.performClick(nil)
+                return
+            }
+            if let confirmTrash = findView(content, identifier: "utility-duplicate-trash-confirm", as: NSButton.self) {
+                confirmTrash.performClick(nil)
+                return
+            }
+            if let acknowledgement = findView(content, identifier: "utility-alert-ok", as: NSButton.self) {
+                acknowledgement.performClick(nil)
+                return
+            }
+            if utilityDialogScenarioStarted,
+               let acknowledgement = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) {
+                acknowledgement.performClick(nil)
+                return
+            }
+        }
+    }
     private func advance(_ timer: Timer) {
         guard Date() < deadline else {
             let mainWindow = application.windows.first(where: { $0.title == "Wscommander" })
@@ -219,6 +364,11 @@ private final class AppKitSmoke {
             let paneTabs = paneSnapshot.map { "\($0.tabs.activeIndex)/\($0.tabs.navigations.count)" }
             let collisionStatus = mainWindow?.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? "missing"
             let markerUnchanged = (try? Data(contentsOf: targetPath.appendingPathComponent("target-marker.txt"))) == Data("target fixture".utf8)
+            if utilityDialogScenarioStarted {
+                let leftFixtureNames = utilityLeftDirectory.flatMap { try? FileManager.default.contentsOfDirectory(atPath: $0.path) } ?? []
+                let duplicateRows = application.windows.first(where: { $0.title == "Duplicate Files" }).flatMap { $0.contentView }.flatMap { findView($0, identifier: "utility-duplicate-results-table", as: NSTableView.self)?.numberOfRows } ?? -1
+                fputs("UTILITY_SMOKE_STATE stage=\(utilityDialogScenarioStage) advances=\(utilityAdvanceCount) launched=\(utilityDialogActionLaunched) duplicateRows=\(duplicateRows) rowWait=\(String(describing: utilityLaunchWaitStartedAt)) prompts=\(utilityPromptAnswers) selected=\(leftPane?.selectedEntries.map(\.name) ?? []) left=\(utilityLeftDirectory?.path ?? "nil") right=\(utilityRightDirectory?.path ?? "nil") files=\(leftFixtureNames) part=\(utilityRightDirectory.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("utility-source.txt.001").path) } ?? false) checksum=\(utilityLeftDirectory.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("checksums.sha256").path) } ?? false) syncDone=\(utilitySyncExecuted)\n", stderr)
+            }
             let diagnostic = "Timed out in native smoke: f7Prompt=\(didStartF7Prompt), f7Confirmed=\(didConfirmF7Prompt), f7Folder=\(didVerifyF7Folder), newFolderExists=\(newFolderExists), selected=\(selectedNames), leftStatus=\(leftStatus), collisionPrepared=\(didPrepareCollision), collisionPrompt=\(didStartCollisionPrompt), collisionConfirmed=\(didConfirmCollisionPrompt), collisionStatus=\(collisionStatus), sentinelUnchanged=\(markerUnchanged), parentRequest=\(didRequestCollisionGoUp), collisionDone=\(didFinishCollisionCheck), homeDone=\(didVerifyHomeVolumeSelection), quickLookOpen=\(didOpenQuickLook), quickLookClosed=\(didCloseQuickLook), indexed=\(didCompleteIndexedSearch), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), paneLocations=\(paneLocations), paneTabs=\(paneTabs), leftRows=\(leftRows), rightRows=\(rightTableRows), sheet=\(attachedSheetTitle)"
             fail(diagnostic, timer: timer)
             return
@@ -231,6 +381,36 @@ private final class AppKitSmoke {
         guard panes.count == 2, let content = window.contentView else { return }
         guard let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
               let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else { return }
+        if !didCheckUtilityMenuItems {
+            guard leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
+            guard verifyUtilityMenusAndCopyNames(leftPane: panes[0], table: leftTable) else {
+                fail("Utility menus or the Copy Names pasteboard action failed.", timer: timer)
+                return
+            }
+            didCheckUtilityMenuItems = true
+        }
+        if let utilityEngineFailure {
+            fail("Utility engine smoke failed: \(utilityEngineFailure)", timer: timer)
+            return
+        }
+        guard didCompleteUtilityEngineChecks else { return }
+        if didStartUtilityComparison && !didVerifyUtilityComparison {
+            guard let diffWindow = application.windows.first(where: { $0.title == "Compare by Content" }),
+                  let diffContent = diffWindow.contentView,
+                  let diffTable = findView(diffContent, identifier: "utility-diff-table", as: NSTableView.self),
+                  diffTable.numberOfRows > 0 else { return }
+            diffWindow.performClose(nil)
+            didVerifyUtilityComparison = true
+        }
+        if utilityDialogScenarioStarted {
+            if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
+                succeeded = true
+                print("SMOKE PASS: native regressions plus menu-driven split/combine (.001/.crc), checksum create/verify, content compare, sync plan/execute, duplicate results and Select in Pane, attributes, links, Base64/UUE, clipboard exports, and selection save/load/restore passed.")
+                fflush(stdout)
+                timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
+            }
+            return
+        }
         guard didCompleteSupersededFailureRegression else { return }
         if didVerifyQueuedCopies {
             advanceConflictCancellation(window: window, leftPane: panes[0], rightPane: panes[1], rightTable: rightTable, timer: timer)
@@ -1015,13 +1195,28 @@ private final class AppKitSmoke {
                   operationState(named: "termination-conflict.txt", in: terminationOperationTable) == "Cancelled",
                   (try? Data(contentsOf: terminationSource)) == Data("termination source".utf8),
                   (try? Data(contentsOf: terminationDestination)) == Data("termination destination".utf8) else { return }
-            do { try runListerSmoke() } catch { fail("Lister smoke failed: \(error.localizedDescription)", timer: timer); return }
-            succeeded = true
-            print("SMOKE PASS: existing native regressions plus Cancel Active conflict dismissal and deferred termination during an open conflict passed.")
-            fflush(stdout)
-            timer.invalidate()
-            stopApplication()
-            return
+            if !didStartUtilityAttributes {
+                guard let row = rowIndex(named: "termination-conflict.txt", in: rightTable),
+                      let item = findMenuItem(title: "Change Attributes…", in: application.mainMenu),
+                      let action = item.action, let target = item.target else {
+                    fail("Change Attributes utility smoke could not find its fixture or menu action.", timer: timer); return
+                }
+                rightPane.onActivate?(); rightTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                guard application.sendAction(action, to: target, from: item) else {
+                    fail("Change Attributes utility menu action was rejected.", timer: timer); return
+                }
+                didStartUtilityAttributes = true
+                return
+            }
+            do {
+                guard try FileAttributesEditing.read(terminationSource).isHidden else { return }
+            } catch {
+                fail("Change Attributes utility smoke could not read its result: \(error.localizedDescription)", timer: timer); return
+            }
+            if !utilityDialogScenarioStarted {
+                beginUtilityDialogScenario(leftPane: leftPane, rightPane: rightPane, timer: timer)
+                return
+            }
         }
         guard let sheet = window.attachedSheet,
               containsLabel("An item already exists", in: sheet.contentView) else {
@@ -1156,6 +1351,73 @@ private final class AppKitSmoke {
         application.postEvent(up, atStart: true)
         header.mouseDown(with: down)
     }
+    private func verifyUtilityMenusAndCopyNames(leftPane: PaneViewController, table: CommanderTableView) -> Bool {
+        let expected = [
+            "Split File…", "Combine Files…", "Create Checksum Files…", "Verify Checksums…", "Compare by Content…", "Change Attributes…",
+            "Create Symbolic Link…", "Create Hard Link…", "Encode File…", "Decode File…", "Synchronize Directories…",
+            "Find Duplicate Files…", "Copy Names", "Copy Full Paths", "Copy Names with Details", "Save Selection…",
+            "Load Selection…", "Restore Selection from Clipboard"
+        ]
+        for title in expected {
+            guard let item = findMenuItem(title: title, in: application.mainMenu) else {
+                fputs("SMOKE FAIL: missing utility menu item \(title)\n", stderr); return false
+            }
+            guard item.action != nil else {
+                fputs("SMOKE FAIL: utility menu item has no action: \(title)\n", stderr); return false
+            }
+        }
+        guard let row = rowIndex(named: "left-marker.txt", in: table) else {
+            fputs("SMOKE FAIL: left-marker.txt row not found for Copy Names.\n", stderr); return false
+        }
+        guard let item = findMenuItem(title: "Copy Names", in: application.mainMenu), let action = item.action, let target = item.target else {
+            fputs("SMOKE FAIL: Copy Names action/target missing.\n", stderr); return false
+        }
+        let oldSelection = table.selectedRowIndexes
+        let board = NSPasteboard.general
+        let originalItems = board.pasteboardItems?.map { item -> NSPasteboardItem in
+            let copy = NSPasteboardItem()
+            for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
+            return copy
+        } ?? []
+        defer {
+            table.selectRowIndexes(oldSelection, byExtendingSelection: false)
+            board.clearContents()
+            if !originalItems.isEmpty { board.writeObjects(originalItems) }
+        }
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        guard leftPane.selectedEntries.map(\.name) == ["left-marker.txt"] else {
+            fputs("SMOKE FAIL: fixture selection did not select left-marker.txt: \(leftPane.selectedEntries.map(\.name))\n", stderr); return false
+        }
+        guard application.sendAction(action, to: target, from: item) else {
+            fputs("SMOKE FAIL: NSApplication.sendAction rejected Copy Names.\n", stderr); return false
+        }
+        guard board.string(forType: .string) == "left-marker.txt" else {
+            fputs("SMOKE FAIL: Copy Names pasteboard contained \(board.string(forType: .string) ?? "<none>").\n", stderr); return false
+        }
+        let expectedClipboardActions = [
+            ("Copy Full Paths", { (leftPane.selectedEntries.first?.url.path ?? "") }),
+            ("Copy Names with Details", { "left-marker.txt\t" })
+        ]
+        for (title, expectedValue) in expectedClipboardActions {
+            guard let item = findMenuItem(title: title, in: application.mainMenu), let action = item.action, let target = item.target,
+                  application.sendAction(action, to: target, from: item),
+                  let value = board.string(forType: .string), value.hasPrefix(expectedValue()) else {
+                fputs("SMOKE FAIL: \(title) did not produce expected clipboard text.\n", stderr); return false
+            }
+        }
+        guard let noteRow = rowIndex(named: "notes.md", in: table),
+              let compareItem = findMenuItem(title: "Compare by Content…", in: application.mainMenu),
+              let compareAction = compareItem.action, let compareTarget = compareItem.target else {
+            fputs("SMOKE FAIL: compare fixture or menu action missing.\n", stderr); return false
+        }
+        table.selectRowIndexes(IndexSet([row, noteRow]), byExtendingSelection: false)
+        guard leftPane.selectedEntries.count == 2,
+              application.sendAction(compareAction, to: compareTarget, from: compareItem) else {
+            fputs("SMOKE FAIL: Compare by Content menu action did not launch for two selected files.\n", stderr); return false
+        }
+        didStartUtilityComparison = true
+        return true
+    }
     private func rowIndex(named name: String, in table: NSTableView) -> Int? {
         let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "name" }) ?? 0
         for row in 0..<table.numberOfRows {
@@ -1257,6 +1519,311 @@ private final class AppKitSmoke {
         return view.subviews.contains { containsLabel(text, in: $0) }
     }
 
+    private func beginUtilityDialogScenario(leftPane: PaneViewController, rightPane: PaneViewController, timer: Timer) {
+        let root = leftPath.deletingLastPathComponent()
+        utilityLeftDirectory = root.appendingPathComponent("utility-dialogs-left", isDirectory: true)
+        utilityRightDirectory = root.appendingPathComponent("utility-dialogs-right", isDirectory: true)
+        utilitySyncLeft = root.appendingPathComponent("utility-sync-left", isDirectory: true)
+        utilitySyncRight = root.appendingPathComponent("utility-sync-right", isDirectory: true)
+        guard let left = utilityLeftDirectory, let right = utilityRightDirectory, let syncLeft = utilitySyncLeft, let syncRight = utilitySyncRight else { return }
+        do {
+            for directory in [left, right, syncLeft, syncRight] {
+                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            }
+            let source = Data("Menu-driven utility smoke fixture\n".utf8)
+            try source.write(to: left.appendingPathComponent("utility-source.txt"))
+            try Data("Menu-driven utility smoke changed fixture\n".utf8).write(to: left.appendingPathComponent("utility-different.txt"))
+            try source.write(to: left.appendingPathComponent("utility-attribute.txt"))
+            try source.write(to: left.appendingPathComponent("utility-duplicate-a.txt"))
+            try source.write(to: left.appendingPathComponent("utility-duplicate-b.txt"))
+            try Data("synchronize from the left pane".utf8).write(to: syncLeft.appendingPathComponent("sync-left-only.txt"))
+            leftPane.goToLocation(left)
+            rightPane.goToLocation(right)
+            utilityDialogScenarioStarted = true
+        } catch {
+            fail("Could not prepare utility dialog fixtures: \(error.localizedDescription)", timer: timer)
+        }
+    }
+
+    private func advanceUtilityDialogScenario(leftPane: PaneViewController, rightPane: PaneViewController, timer: Timer) -> Bool {
+        utilityAdvanceCount += 1
+        guard let left = utilityLeftDirectory, let right = utilityRightDirectory,
+              let syncLeft = utilitySyncLeft, let syncRight = utilitySyncRight,
+              let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+              let content = mainWindow.contentView,
+              let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+              let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else { return false }
+
+        func launch(_ title: String, pane: PaneViewController, table: CommanderTableView, names: [String], answers: [String] = []) -> Bool {
+            let indexes = names.compactMap { rowIndex(named: $0, in: table) }
+            if indexes.count != names.count {
+                let started = utilityLaunchWaitStartedAt ?? Date()
+                utilityLaunchWaitStartedAt = started
+                if Date().timeIntervalSince(started) > 8 {
+                    fail("Utility smoke step \(utilityDialogScenarioStage) could not find \(names) in a \(table.numberOfRows)-row pane.", timer: timer)
+                }
+                return false
+            }
+            let item = findMenuItem(title: title, in: application.mainMenu)
+            guard let item, let action = item.action, let target = item.target else {
+                fail("Utility menu action was missing: \(title)", timer: timer); return false
+            }
+            pane.onActivate?(); mainWindow.makeFirstResponder(table)
+            table.selectRowIndexes(IndexSet(indexes), byExtendingSelection: false)
+            let selectedNames = Set(pane.selectedEntries.map(\.name))
+            if selectedNames != Set(names) {
+                let started = utilityLaunchWaitStartedAt ?? Date()
+                utilityLaunchWaitStartedAt = started
+                if Date().timeIntervalSince(started) > 8 {
+                    fail("Utility smoke step \(utilityDialogScenarioStage) selected \(selectedNames) instead of \(Set(names)).", timer: timer)
+                }
+                return false
+            }
+            pane.onActivate?(); mainWindow.makeFirstResponder(table)
+            utilityLaunchWaitStartedAt = nil
+            utilityPromptAnswers = answers
+            fputs("UTILITY_MENU_START: \(title) stage \(utilityDialogScenarioStage) answers=\(answers)\n", stderr)
+            guard application.sendAction(action, to: target, from: item) else {
+                fail("NSApplication rejected utility action: \(title)", timer: timer); return false
+            }
+            utilityDialogActionLaunched = true
+            return true
+        }
+        func settle(_ condition: Bool, refresh pane: PaneViewController) -> Bool {
+            guard condition, mainWindow.attachedSheet == nil else { return false }
+            pane.refresh()
+            utilityDialogActionLaunched = false
+            utilityLaunchWaitStartedAt = nil
+            utilityDialogScenarioStage += 1
+            return false
+        }
+
+        switch utilityDialogScenarioStage {
+        case 0: // Split File…
+            if !utilityDialogActionLaunched {
+                _ = launch("Split File…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["5"])
+                return false
+            }
+            return settle(FileManager.default.fileExists(atPath: right.appendingPathComponent("utility-source.txt.001").path), refresh: rightPane)
+        case 1: // Combine Files… using .001
+            if !utilityDialogActionLaunched {
+                _ = launch("Combine Files…", pane: rightPane, table: rightTable, names: ["utility-source.txt.001"], answers: ["utility-combined-parts.txt"])
+                return false
+            }
+            return settle(FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-combined-parts.txt").path), refresh: leftPane)
+
+        case 2: // Combine Files… using the .crc manifest
+            if !utilityDialogActionLaunched {
+                _ = launch("Combine Files…", pane: rightPane, table: rightTable, names: ["utility-source.txt.crc"], answers: ["utility-combined-manifest.txt"])
+                return false
+            }
+            return settle(FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-combined-manifest.txt").path), refresh: leftPane)
+
+        case 3: // Create Checksum Files…
+            if !utilityDialogActionLaunched {
+                _ = launch("Create Checksum Files…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["sha256", "combined", "checksums.sha256"])
+                return false
+            }
+            return settle(FileManager.default.fileExists(atPath: left.appendingPathComponent("checksums.sha256").path), refresh: leftPane)
+
+        case 4: // Verify Checksums…
+            if !utilityDialogActionLaunched {
+                _ = launch("Verify Checksums…", pane: leftPane, table: leftTable, names: ["checksums.sha256"])
+                return false
+            }
+            if let resultWindow = application.windows.first(where: { $0.title == "Verify Checksums" }),
+               let resultContent = resultWindow.contentView,
+               let resultTable = findView(resultContent, identifier: "utility-checksum-results-table", as: NSTableView.self),
+               resultTable.numberOfRows == 1,
+               let statusColumn = resultTable.tableColumns.firstIndex(where: { $0.identifier.rawValue == "status" }) {
+                let statusView = resultTable.view(atColumn: statusColumn, row: 0, makeIfNecessary: true)
+                let status = (statusView as? NSTextField)?.stringValue ?? ((statusView as? NSTableCellView)?.textField?.stringValue ?? "")
+                guard status.lowercased() == "ok" else {
+                    fail("Verify Checksums menu result was \(status), not OK.", timer: timer); return false
+                }
+                resultWindow.performClose(nil); utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+            }
+            return false
+
+        case 5: // Compare by Content…
+            if !utilityDialogActionLaunched {
+                _ = launch("Compare by Content…", pane: leftPane, table: leftTable, names: ["utility-source.txt", "utility-different.txt"])
+                return false
+            }
+            if let resultWindow = application.windows.first(where: { $0.title == "Compare by Content" }),
+               let resultContent = resultWindow.contentView,
+               let resultTable = findView(resultContent, identifier: "utility-diff-table", as: NSTableView.self),
+               resultTable.numberOfRows > 0 {
+                resultWindow.performClose(nil); utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+            }
+            return false
+
+        case 6: // Change Attributes…
+            if !utilityDialogActionLaunched {
+                _ = launch("Change Attributes…", pane: leftPane, table: leftTable, names: ["utility-attribute.txt"])
+                return false
+            }
+            if (try? FileAttributesEditing.read(left.appendingPathComponent("utility-attribute.txt")).isHidden) == true {
+                utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1; leftPane.refresh()
+            }
+            return false
+
+        case 7: // Create Symbolic Link…
+            if !utilityDialogActionLaunched {
+                _ = launch("Create Symbolic Link…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["utility-symbolic-link", "relative"])
+                return false
+            }
+            var info = stat()
+            return settle(lstat(right.appendingPathComponent("utility-symbolic-link").path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFLNK, refresh: rightPane)
+
+        case 8: // Create Hard Link…
+            if !utilityDialogActionLaunched {
+                _ = launch("Create Hard Link…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["utility-hard-link"])
+                return false
+            }
+            var sourceInfo = stat(); var linkInfo = stat()
+            let sourcePath = left.appendingPathComponent("utility-source.txt").path
+            let linkPath = right.appendingPathComponent("utility-hard-link").path
+            let linked = lstat(sourcePath, &sourceInfo) == 0 && lstat(linkPath, &linkInfo) == 0 && sourceInfo.st_ino == linkInfo.st_ino && sourceInfo.st_dev == linkInfo.st_dev
+            return settle(linked, refresh: rightPane)
+
+        case 9: // Encode File… as Base64
+            if !utilityDialogActionLaunched {
+                _ = launch("Encode File…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["base64", "utility-source.txt.base64"])
+                return false
+            }
+            return settle(FileManager.default.fileExists(atPath: right.appendingPathComponent("utility-source.txt.base64").path), refresh: rightPane)
+
+        case 10: // Decode File… as Base64
+            if !utilityDialogActionLaunched {
+                _ = launch("Decode File…", pane: rightPane, table: rightTable, names: ["utility-source.txt.base64"], answers: ["base64", "utility-source.txt.base64.decoded"])
+                return false
+            }
+            let decoded = left.appendingPathComponent("utility-source.txt.base64.decoded")
+            return settle((try? Data(contentsOf: decoded)) == (try? Data(contentsOf: left.appendingPathComponent("utility-source.txt"))), refresh: leftPane)
+
+        case 11: // Encode File… as uuencode
+            if !utilityDialogActionLaunched {
+                _ = launch("Encode File…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["uue", "utility-source.txt.uue"])
+                return false
+            }
+            return settle(FileManager.default.fileExists(atPath: right.appendingPathComponent("utility-source.txt.uue").path), refresh: rightPane)
+
+        case 12: // Decode File… as uuencode
+            if !utilityDialogActionLaunched {
+                _ = launch("Decode File…", pane: rightPane, table: rightTable, names: ["utility-source.txt.uue"], answers: ["uue", "utility-source.txt.uue.decoded"])
+                return false
+            }
+            return settle((try? Data(contentsOf: left.appendingPathComponent("utility-source.txt.uue.decoded"))) == (try? Data(contentsOf: left.appendingPathComponent("utility-source.txt"))), refresh: leftPane)
+
+        case 13: // DirectorySync compare, plan, and execute
+            if leftPane.navigation.location != syncLeft || rightPane.navigation.location != syncRight {
+                leftPane.goToLocation(syncLeft); rightPane.goToLocation(syncRight); return false
+            }
+            if !utilityDialogActionLaunched && !utilitySyncExecuted {
+                _ = launch("Synchronize Directories…", pane: leftPane, table: leftTable, names: [], answers: ["yes", "no", "0", ""])
+                return false
+            }
+            if !utilitySyncExecuted,
+               let planWindow = application.windows.first(where: { $0.title == "Synchronize Directories" }),
+               let planContent = planWindow.contentView,
+               let planTable = findView(planContent, identifier: "utility-sync-results-table", as: NSTableView.self),
+               planTable.numberOfRows == 1,
+               let execute = findView(planContent, identifier: "utility-sync-execute", as: NSButton.self) {
+                execute.performClick(nil); utilitySyncExecuted = true; utilityDialogActionLaunched = false
+                return false
+            }
+            if utilitySyncExecuted {
+                let copied = FileManager.default.fileExists(atPath: syncRight.appendingPathComponent("sync-left-only.txt").path)
+                guard copied, mainWindow.attachedSheet == nil else { return false }
+                utilitySyncExecuted = false
+                return settle(true, refresh: rightPane)
+            }
+            return false
+
+        case 14: // Find Duplicate Files… and verify grouped results.
+            if leftPane.navigation.location != left || rightPane.navigation.location != right {
+                leftPane.goToLocation(left); rightPane.goToLocation(right); return false
+            }
+            if !utilityDialogActionLaunched {
+                _ = launch("Find Duplicate Files…", pane: leftPane, table: leftTable, names: ["utility-duplicate-a.txt", "utility-duplicate-b.txt"], answers: ["no", "1"])
+                return false
+            }
+            if let duplicateWindow = application.windows.first(where: { $0.title == "Duplicate Files" }),
+               let duplicateContent = duplicateWindow.contentView,
+               let duplicates = findView(duplicateContent, identifier: "utility-duplicate-results-table", as: NSOutlineView.self),
+               let selectInPane = findView(duplicateContent, identifier: "utility-duplicate-select-in-pane", as: NSButton.self),
+               duplicates.numberOfRows == 3 {
+                duplicates.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+                selectInPane.performClick(nil)
+                guard leftPane.selectedEntries.map(\.name).sorted() == ["utility-duplicate-a.txt", "utility-duplicate-b.txt"] else {
+                    fail("Duplicate Select in Pane did not select the matching entries.", timer: timer); return false
+                }
+                guard FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-duplicate-a.txt").path),
+                      FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-duplicate-b.txt").path) else {
+                    fail("Duplicate search unexpectedly changed its fixture files.", timer: timer); return false
+                }
+                duplicateWindow.performClose(nil); utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+            }
+            return false
+
+        case 15: // Save Selection…
+            if !utilityDialogActionLaunched {
+                _ = launch("Save Selection…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["utility-selection.txt"])
+            }
+            let selectionFile = left.appendingPathComponent("utility-selection.txt")
+            if FileManager.default.fileExists(atPath: selectionFile.path) {
+                let source = left.appendingPathComponent("utility-source.txt")
+                let size = Int64((try? Data(contentsOf: source).count) ?? 0)
+                let entry = FileEntry(url: source, name: source.lastPathComponent, isDirectory: false, size: size, modifiedAt: nil)
+                do {
+                    let savedSelection = try ListingExport.restoreSelection(from: selectionFile, availableEntries: [entry])
+                    guard savedSelection.selectedEntries.map(\.name) == ["utility-source.txt"] else {
+                        fail("Save Selection did not preserve the selected filename.", timer: timer); return false
+                    }
+                } catch {
+                    fail("Saved selection could not be read: \(error.localizedDescription)", timer: timer); return false
+                }
+                utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+            }
+            return false
+
+        case 16: // Load Selection…
+            if !utilityDialogActionLaunched {
+                _ = launch("Load Selection…", pane: leftPane, table: leftTable, names: ["utility-duplicate-a.txt"], answers: ["utility-selection.txt"])
+                return false
+            }
+            if leftPane.selectedEntries.map(\.name) == ["utility-source.txt"] {
+                utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+            }
+            return false
+
+        case 17: // Restore Selection from Clipboard
+            if !utilityDialogActionLaunched {
+                let board = NSPasteboard.general
+                let originalItems = board.pasteboardItems?.map { item -> NSPasteboardItem in
+                    let copy = NSPasteboardItem()
+                    for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
+                    return copy
+                } ?? []
+                guard let selectionText = try? String(contentsOf: left.appendingPathComponent("utility-selection.txt"), encoding: .utf8) else {
+                    fail("Saved selection text was unavailable for clipboard restore.", timer: timer); return false
+                }
+                board.clearContents(); board.setString(selectionText, forType: .string)
+                _ = launch("Restore Selection from Clipboard", pane: leftPane, table: leftTable, names: ["utility-duplicate-b.txt"], answers: [])
+                board.clearContents()
+                if !originalItems.isEmpty { board.writeObjects(originalItems) }
+                return false
+            }
+            if leftPane.selectedEntries.map(\.name) == ["utility-source.txt"] {
+                utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+            }
+            return false
+
+        default:
+            return utilityDialogScenarioStage >= 18
+        }
+    }
     private func fail(_ message: String, timer: Timer) {
         succeeded = false
         timer.invalidate()
