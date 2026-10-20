@@ -1,6 +1,7 @@
 import Foundation
+import Darwin
 
-public enum PaneOperationKind: Sendable { case copy, move, rename, createDirectory, delete, extractFromArchive }
+public enum PaneOperationKind: Sendable { case copy, move, rename, createDirectory, delete, extractFromArchive, pack }
 
 public struct PaneOperation: Sendable {
     public let id: UUID
@@ -8,16 +9,28 @@ public struct PaneOperation: Sendable {
     public let sources: [PaneEntryReference]
     public let destination: PaneLocation?
     public let name: String?
-    public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil) {
-        self.id = id; self.kind = kind; self.sources = sources; self.destination = destination; self.name = name
+    public let compressionMethod: ZipCompressionMethod
+    public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil, compressionMethod: ZipCompressionMethod = .deflate) {
+        self.id = id; self.kind = kind; self.sources = sources; self.destination = destination
+        self.name = name; self.compressionMethod = compressionMethod
     }
     public static func copy(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .copy, sources: sources, destination: destination) }
     public static func move(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .move, sources: sources, destination: destination) }
     public static func extract(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .extractFromArchive, sources: sources, destination: destination) }
+    /// Creates a ZIP archive from local entries at a destination location; nonlocal destinations are unsupported.
+    public static func pack(_ sources: [PaneEntryReference], named name: String, into destination: PaneLocation,
+                            method: ZipCompressionMethod) -> Self {
+        .init(kind: .pack, sources: sources, destination: destination, name: name, compressionMethod: method)
+    }
     public static func createDirectory(named name: String, in destination: PaneLocation) -> Self { .init(kind: .createDirectory, destination: destination, name: name) }
     public static func rename(_ source: PaneEntryReference, to name: String) -> Self { .init(kind: .rename, sources: [source], name: name) }
     public static func delete(_ sources: [PaneEntryReference]) -> Self { .init(kind: .delete, sources: sources) }
-    public var itemCount: Int { max(1, sources.count) }
+    public var itemCount: Int {
+        switch kind {
+        case .pack: return 1
+        default: return max(1, sources.count)
+        }
+    }
 }
 
 public struct PaneFileConflict: Sendable, Equatable {
@@ -90,6 +103,36 @@ public struct PaneFileOperations: Sendable {
                     }
                     progress(reporter.completed(index: index + 1, path: label(source)))
                 }
+            case .pack:
+                guard let destination = operation.destination, let name = operation.name else {
+                    return unsupported(operation, "Missing archive name or destination")
+                }
+                let destinationFolder: URL
+                switch destination {
+                case .local(let url): destinationFolder = url
+                case .archive: return unsupported(operation, "Packing into an archive is unsupported")
+                case .remote: return unsupported(operation, "Packing directly to a remote pane is unsupported")
+                }
+                let sources = operation.sources.compactMap { reference -> URL? in
+                    guard case .local(let url) = reference else { return nil }
+                    return url
+                }
+                guard !sources.isEmpty, sources.count == operation.sources.count else {
+                    return unsupported(operation, "Pack requires one or more local entries")
+                }
+                let archiveURL = destinationFolder.appendingPathComponent(name)
+                let created = try await createArchive(
+                    from: sources,
+                    sourceReference: operation.sources.first,
+                    at: archiveURL,
+                    method: operation.compressionMethod,
+                    resolveConflict: resolveConflict
+                ) { path, bytes, _ in
+                    progress(reporter.transferred(bytes, index: 0, path: path))
+                }
+                results.append(.init(source: nil, destination: .local(archiveURL),
+                                     outcome: created ? .completed : .skipped))
+                progress(reporter.completed(index: 1, path: archiveURL.path))
             case .copy, .move, .extractFromArchive:
                 guard let destination = operation.destination else { return unsupported(operation, "Missing destination") }
                 if case .archive = destination { return unsupported(operation, "Copying into an archive is unsupported") }
@@ -121,6 +164,40 @@ public struct PaneFileOperations: Sendable {
         return PaneOperationReport(items: results, wasCancelled: false)
     }
 
+    private func createArchive(from sources: [URL], sourceReference: PaneEntryReference?, at archiveURL: URL,
+                               method: ZipCompressionMethod, resolveConflict: @escaping ConflictResolver,
+                               progress: @escaping @Sendable (String, UInt64, UInt64) -> Void) async throws -> Bool {
+        while true {
+            try Task.checkCancellation()
+            var metadata = stat()
+            let exists = lstat(archiveURL.path, &metadata) == 0
+            if !exists && errno != ENOENT {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if exists {
+                switch await resolveConflict(PaneFileConflict(source: sourceReference, destination: .local(archiveURL))) {
+                case .skip: return false
+                case .replace:
+                    try Task.checkCancellation()
+                    try FileManager.default.removeItem(at: archiveURL)
+                case .cancelRemaining: throw CancellationError()
+                }
+            }
+            let writerTask = Task.detached(priority: .userInitiated) {
+                try ZipArchiveWriter.create(from: sources, at: archiveURL, method: method, progress: progress)
+            }
+            do {
+                _ = try await withTaskCancellationHandler {
+                    try await writerTask.value
+                } onCancel: {
+                    writerTask.cancel()
+                }
+                return true
+            } catch ZipArchiveError.conflict {
+                // A path created after the existence check is resolved on the next loop before retry.
+            }
+        }
+    }
     private struct CopyResult { let reference: PaneEntryReference; let skipped: Bool }
     private func copy(_ source: PaneEntryReference, destination: PaneLocation, conflict: @escaping ConflictResolver,
                       progress: @escaping @Sendable (UInt64) -> Void) async throws -> CopyResult {

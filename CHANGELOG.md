@@ -5,6 +5,7 @@ All notable changes are recorded here. This file has no release or version claim
 ## Unreleased
 - Added typed local, archive, and remote pane locations with provider-based listings/navigation; workspace schema v6 persists typed tabs and recents, migrates v1–v5 local paths, and never stores remote credentials.
 - Routed archive and FTP/SFTP browsing and location-aware file operations through the panes and operation queue, and wired F3 Lister navigation to the pane's ordered local files.
+- Moved ZIP packing into the pane-operation queue with byte progress, pause/cancel cleanup, and explicit Replace/Skip conflict handling.
 
 - Added core engines for split/combine and checksum files, binary/text comparison, ZIP create/extract, directory compare/sync, directory hotlist/tree/branch listing, metadata editing, duplicate finding, links, shell commands, user commands, search criteria, listing export, Base64/uuencode, and FTP/SFTP filesystems. Typed panes now expose archive browsing/operations and FTP/SFTP profiles, browsing, and transfers; utility menus expose local file tools. TLS FTPS and live external-server behavior remain unverified.
 - Added Files, Commands, and Mark utility menus with split/combine, checksum creation/verification, text/binary comparison, directory-sync preview/execution, duplicate search results/Reveal/Select in Pane/confirmed Trash, recursive attributes, links, Base64/UUE, clipboard export, and selection save/load/restore. Load/Restore apply exact filename matches through the pane bulk-selection API and report missing names.

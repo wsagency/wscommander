@@ -763,6 +763,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         case .createDirectory: return "Create Folder \(operation.name ?? "")"
         case .delete: return "Delete \(source)"
         case .extractFromArchive: return "Extract \(source) → \(destination)"
+        case .pack: return "Pack Archive \(operation.name ?? "") → \(destination)"
         }
     }
     private static func state(for report: PaneOperationReport) -> FileOperationQueueState {

@@ -915,8 +915,10 @@ public enum ZipArchiveWriter {
             centralDirectory.append(centralEntry)
             added.append(name)
         }
+        try Task.checkCancellation()
         let centralDirectoryOffset = try handle.offset()
         for entry in centralDirectory {
+            try Task.checkCancellation()
             try handle.write(contentsOf: entry)
         }
         let centralDirectoryEnd = try handle.offset()
@@ -933,6 +935,7 @@ public enum ZipArchiveWriter {
         zip64EndRecord.put64(UInt64(centralDirectory.count))
         zip64EndRecord.put64(centralDirectorySize)
         zip64EndRecord.put64(centralDirectoryOffset)
+        try Task.checkCancellation()
         try handle.write(contentsOf: zip64EndRecord)
 
         var locator = Data()
@@ -940,6 +943,7 @@ public enum ZipArchiveWriter {
         locator.put32(0)
         locator.put64(centralDirectoryEnd)
         locator.put32(1)
+        try Task.checkCancellation()
         try handle.write(contentsOf: locator)
 
         var endRecord = Data()
@@ -951,8 +955,10 @@ public enum ZipArchiveWriter {
         endRecord.put32(0xffff_ffff)
         endRecord.put32(0xffff_ffff)
         endRecord.put16(0)
+        try Task.checkCancellation()
         try handle.write(contentsOf: endRecord)
 
+        try Task.checkCancellation()
         completed = true
         return ZipCreationResult(added: added, skippedSymlinks: skippedSymlinks)
     }

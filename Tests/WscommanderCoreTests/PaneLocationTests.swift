@@ -110,6 +110,134 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("data.bin")), payload)
     }
 
+    func testQueuedPackCreatesArchiveAndReportsByteProgress() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("queued-pack.txt")
+        let content = Data("queued pack payload".utf8)
+        try content.write(to: source)
+        let archiveURL = root.appendingPathComponent("queued-pack.zip")
+        let queue = makePackQueue()
+
+        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .deflate))
+        await queue.waitUntilFinished(id)
+
+        let snapshot = await queue.paneSnapshot()
+        let operation = try XCTUnwrap(snapshot?.operations.first { $0.id == id })
+        XCTAssertEqual(operation.state, .completed)
+        XCTAssertEqual(operation.progress.bytesCopied, Int64(content.count))
+        XCTAssertEqual(try ZipArchive(url: archiveURL).entries.map(\.path), ["queued-pack.txt"])
+    }
+
+    func testQueuedPackPauseStopsAtProgressBoundaryAndResumeCompletes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("pause-pack.bin")
+        try writePackFixture(at: source, size: 32 * 1_024 * 1_024)
+        let archiveURL = root.appendingPathComponent("pause-pack.zip")
+        let queue = makePackQueue()
+        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .store))
+
+        let activeSnapshot = await waitForPackProgress(id, in: queue, minimumBytes: 65_536)
+        let active = try XCTUnwrap(activeSnapshot)
+        XCTAssertEqual(active.state, .running)
+        await queue.pause()
+        let pausedSnapshot = await queue.paneSnapshot()
+        let paused = try XCTUnwrap(pausedSnapshot?.operations.first { $0.id == id })
+        XCTAssertEqual(paused.state, .paused)
+        let pausedBytes = paused.progress.bytesCopied
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let stillPausedSnapshot = await queue.paneSnapshot()
+        let stillPaused = try XCTUnwrap(stillPausedSnapshot?.operations.first { $0.id == id })
+        XCTAssertEqual(stillPaused.progress.bytesCopied, pausedBytes)
+
+        await queue.resume()
+        await queue.waitUntilFinished(id)
+        let finishedSnapshot = await queue.paneSnapshot()
+        let finished = try XCTUnwrap(finishedSnapshot?.operations.first { $0.id == id })
+        XCTAssertEqual(finished.state, .completed)
+        XCTAssertGreaterThan(finished.progress.bytesCopied, pausedBytes)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: archiveURL.path))
+    }
+
+    func testQueuedPackCancellationRemovesPartialArchive() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("cancel-pack.bin")
+        try writePackFixture(at: source, size: 128 * 1_024 * 1_024)
+        let archiveURL = root.appendingPathComponent("cancel-pack.zip")
+        let queue = makePackQueue()
+        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .deflate))
+
+        let activeSnapshot = await waitForPackProgress(id, in: queue, minimumBytes: 65_536)
+        let active = try XCTUnwrap(activeSnapshot)
+        XCTAssertEqual(active.state, .running)
+        let partialAttributes = try FileManager.default.attributesOfItem(atPath: archiveURL.path)
+        XCTAssertGreaterThan((partialAttributes[.size] as? NSNumber)?.int64Value ?? 0, 0)
+        let cancellationAccepted = await queue.cancel(id)
+        XCTAssertTrue(cancellationAccepted)
+        await queue.waitUntilFinished(id)
+
+        let cancelledSnapshot = await queue.paneSnapshot()
+        let cancelled = try XCTUnwrap(cancelledSnapshot?.operations.first { $0.id == id })
+        XCTAssertEqual(cancelled.state, .cancelled)
+        XCTAssertTrue(cancelled.report?.wasCancelled == true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archiveURL.path))
+    }
+
+    func testQueuedPackConflictRequiresSkipOrReplaceChoice() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("conflict-pack.txt")
+        try Data("new archive content".utf8).write(to: source)
+        let archiveURL = root.appendingPathComponent("conflict-pack.zip")
+        let original = Data("preserve until Replace is chosen".utf8)
+        try original.write(to: archiveURL)
+
+        let skipQueue = makePackQueue { _ in .skip }
+        let skipID = await skipQueue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .store))
+        await skipQueue.waitUntilFinished(skipID)
+        let skippedSnapshot = await skipQueue.paneSnapshot()
+        let skipped = try XCTUnwrap(skippedSnapshot?.operations.first { $0.id == skipID })
+        XCTAssertEqual(skipped.report?.items.first?.outcome, .skipped)
+        XCTAssertEqual(try Data(contentsOf: archiveURL), original)
+
+        let replaceQueue = makePackQueue { _ in .replace }
+        let replaceID = await replaceQueue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .store))
+        await replaceQueue.waitUntilFinished(replaceID)
+        let replacedSnapshot = await replaceQueue.paneSnapshot()
+        let replaced = try XCTUnwrap(replacedSnapshot?.operations.first { $0.id == replaceID })
+        XCTAssertEqual(replaced.state, .completed)
+        XCTAssertEqual(try ZipArchive(url: archiveURL).entries.map(\.path), ["conflict-pack.txt"])
+    }
+
+    func testQueuedPackToRemoteDestinationIsExplicitlyUnsupported() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("remote-pack.txt")
+        try Data("remote destination unsupported".utf8).write(to: source)
+        let queue = makePackQueue()
+        let id = await queue.enqueue(.pack([.local(source)], named: "remote-pack.zip",
+                                            into: .remote(profileID: "pack-test", path: "/"), method: .store))
+        await queue.waitUntilFinished(id)
+        let snapshot = await queue.paneSnapshot()
+        let outcome = snapshot?.operations.first { $0.id == id }?.report?.items.first?.outcome
+        guard let outcome else {
+            XCTFail("Pack to a remote pane must produce a report.")
+            return
+        }
+        guard case .unsupported(let message) = outcome else {
+            XCTFail("Packing to a remote pane must report an explicit unsupported outcome.")
+            return
+        }
+        XCTAssertEqual(message, "Packing directly to a remote pane is unsupported")
+    }
+
     func testNavigationPrepareDoesNotMutateAndRejectsStalePlan() throws {
         let root = URL(fileURLWithPath: "/tmp/navigation", isDirectory: true)
         var navigation = PaneNavigation(location: .local(root), home: .local(root))
@@ -168,6 +296,44 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(row?.state, .completed)
         let policies = await racingFileSystem.uploadPolicies()
         XCTAssertEqual(policies, [.fail, .replace])
+    }
+}
+
+private func makePackQueue(resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining }) -> FileOperationQueue {
+    let profile = RemoteConnectionProfile(id: "pack-test", host: "pack.test", username: "user")
+    let remote = RemotePaneLocationProvider(profiles: [profile]) { _ in StubRemoteFileSystem() }
+    return FileOperationQueue(paneOperations: PaneFileOperations(remote: remote), resolveConflict: resolveConflict)
+}
+
+private func waitForPackProgress(_ id: UUID, in queue: FileOperationQueue, minimumBytes: Int64) async -> QueuedPaneOperationSnapshot? {
+    for _ in 0..<5_000 {
+        if let row = await queue.paneSnapshot()?.operations.first(where: { $0.id == id }),
+           row.progress.bytesCopied >= minimumBytes { return row }
+        try? await Task.sleep(nanoseconds: 1_000_000)
+    }
+    return nil
+}
+
+private func writePackFixture(at url: URL, size: Int) throws {
+    guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+        throw NSError(domain: "PackTest", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create Pack fixture."])
+    }
+    let handle = try FileHandle(forWritingTo: url)
+    defer { try? handle.close() }
+    let chunkSize = 64 * 1_024
+    var bytes = [UInt8](repeating: 0, count: chunkSize)
+    var remaining = size
+    var state: UInt64 = 0x8f4d_1c2b_7a69_5031
+    while remaining > 0 {
+        let count = min(remaining, chunkSize)
+        for index in 0..<count {
+            state ^= state << 13
+            state ^= state >> 7
+            state ^= state << 17
+            bytes[index] = UInt8(truncatingIfNeeded: state >> 24)
+        }
+        try handle.write(contentsOf: Data(bytes[0..<count]))
+        remaining -= count
     }
 }
 

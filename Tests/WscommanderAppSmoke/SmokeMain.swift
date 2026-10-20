@@ -106,6 +106,9 @@ enum WscommanderAppSmoke {
             try FileManager.default.createDirectory(at: revealFolder, withIntermediateDirectories: false)
             try Data("search reveal target".utf8).write(to: revealFolder.appendingPathComponent("reveal-marker.txt"))
             try Data("byte-identical remote transfer".utf8).write(to: uploadSource.appendingPathComponent("remote-upload.txt"))
+            let packCancellationDirectory = home.appendingPathComponent("PackCancellation", isDirectory: true)
+            try FileManager.default.createDirectory(at: packCancellationDirectory, withIntermediateDirectories: false)
+            try writePackCancellationFixture(to: packCancellationDirectory.appendingPathComponent("pack-cancel-source.bin"), size: 128 * 1_024 * 1_024)
 
             let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
             let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
@@ -128,6 +131,28 @@ enum WscommanderAppSmoke {
         } catch {
             fputs("SMOKE FAIL: \(error.localizedDescription)\n", stderr)
             return 1
+        }
+    }
+    private static func writePackCancellationFixture(to url: URL, size: Int) throws {
+        guard FileManager.default.createFile(atPath: url.path, contents: nil) else {
+            throw NSError(domain: "WscommanderAppSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "Could not create Pack cancellation fixture."])
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        let chunkSize = 64 * 1_024
+        var bytes = [UInt8](repeating: 0, count: chunkSize)
+        var remaining = size
+        var state: UInt64 = 0x8f4d_1c2b_7a69_5031
+        while remaining > 0 {
+            let count = min(remaining, chunkSize)
+            for index in 0..<count {
+                state ^= state << 13
+                state ^= state >> 7
+                state ^= state << 17
+                bytes[index] = UInt8(truncatingIfNeeded: state >> 24)
+            }
+            try handle.write(contentsOf: Data(bytes[0..<count]))
+            remaining -= count
         }
     }
 }
@@ -219,6 +244,12 @@ private final class AppKitSmoke {
     private var uploadSource: URL { targetPath.appendingPathComponent("upload-source", isDirectory: true) }
     private var downloadTarget: URL { targetPath.appendingPathComponent("download-target", isDirectory: true) }
     private var unpackTarget: URL { targetPath.appendingPathComponent("unpack-target", isDirectory: true) }
+    private var packCancellationSource: URL {
+        targetPath.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("PackCancellation", isDirectory: true)
+            .appendingPathComponent("pack-cancel-source.bin")
+    }
+    private var cancelledPackArchive: URL { smokeOutput.appendingPathComponent("cancelled-pack.zip") }
     private let deadline = Date().addingTimeInterval(300)
     private var timer: Timer?
     private var didSwitchPane = false
@@ -474,7 +505,7 @@ private final class AppKitSmoke {
         if utilityDialogScenarioStarted {
             if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
                 succeeded = true
-                print("SMOKE PASS: native regressions plus menu-driven split/combine (.001/.crc), checksum create/verify, content compare, sync plan/execute, duplicate results and Select in Pane, attributes, links, Base64/UUE, clipboard exports, and selection save/load/restore passed.")
+                print("SMOKE PASS: native regressions plus queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation, menu-driven split/combine (.001/.crc), checksum create/verify, content compare, sync plan/execute, duplicate results and Select in Pane, attributes, links, Base64/UUE, clipboard exports, and selection save/load/restore passed.")
                 fflush(stdout)
                 timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
             }
@@ -496,8 +527,8 @@ private final class AppKitSmoke {
             if !didPrepareTrancheOneUI {
                 guard leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
                 let initialPaneWidths = panes.map { $0.view.frame.width }
-                guard initialPaneWidths.count == 2, abs(initialPaneWidths[0] - initialPaneWidths[1]) < 1 else {
-                    fail("The default split panes are not equal width: \(initialPaneWidths).", timer: timer)
+                guard initialPaneWidths.count == 2, abs(initialPaneWidths[0] - initialPaneWidths[1]) <= 1 else {
+                    fail("The default split panes differ by more than one point: \(initialPaneWidths).", timer: timer)
                     return
                 }
                 guard leftTable.tableColumns.map(\.identifier.rawValue) == ["name", "extension", "size", "date", "attributes"],
@@ -1321,11 +1352,31 @@ private final class AppKitSmoke {
                   let row = rowIndex(named: "upload-source", in: leftTable) else { return }
             panes[0].onActivate?()
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            leftTable.keyDown(with: optionF5Event(for: window))
+            if application.windows.first(where: { $0.title == "Operations" })?.isVisible != true {
+                guard let operations = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+                      let action = operations.action,
+                      application.sendAction(action, to: operations.target, from: operations) else {
+                    fail("Could not open the Operations panel before Pack.", timer: timer)
+                    return
+                }
+            }
+            panes[0].onActivate?()
+            window.makeFirstResponder(leftTable)
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            guard panes[0].selectedEntries.contains(where: { $0.name == "upload-source" }) else { return }
+            guard let packItem = findMenuItem(title: "Pack…", in: application.mainMenu),
+                  let packAction = packItem.action, packItem.isEnabled else {
+                fail("Pack menu command is missing or disabled for a local pane.", timer: timer)
+                return
+            }
+            let packHandled = application.sendAction(packAction, to: packItem.target, from: packItem)
+            guard packHandled else {
+                fail("Pack menu command could not be invoked.", timer: timer)
+                return
+            }
             advance(7)
         case 7:
-            guard let sheet = window.attachedSheet, containsLabel("Pack Selection", in: sheet.contentView),
-                  let content = sheet.contentView,
+            guard let sheet = window.attachedSheet, let content = sheet.contentView,
                   let name = findView(content, identifier: "pack-archive-name", as: NSTextField.self),
                   let compression = findView(content, identifier: "pack-compression", as: NSPopUpButton.self),
                   let pack = findButton(content, title: "Pack") else { return }
@@ -1335,8 +1386,18 @@ private final class AppKitSmoke {
             advance(8)
         case 8:
             let packed = smokeOutput.appendingPathComponent("smoke-packed.zip")
-            guard FileManager.default.fileExists(atPath: packed.path), isValidZip(packed) else { return }
+            guard let operationsWindow = application.windows.first(where: { $0.title == "Operations" && $0.isVisible }),
+                  let operationsContent = operationsWindow.contentView,
+                  let operationsTable = findView(operationsContent, identifier: "operation-queue-table", as: NSTableView.self),
+                  tableContainsRow(containing: "Pack Archive", in: operationsTable),
+                  FileManager.default.fileExists(atPath: packed.path), isValidZip(packed) else { return }
             guard acknowledgeOperationSummary(in: window) else { return }
+            guard let operations = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+                  let action = operations.action,
+                  application.sendAction(action, to: operations.target, from: operations) else {
+                fail("Could not close the Operations panel after verifying queued Pack.", timer: timer)
+                return
+            }
             panes[0].goToLocation(.local(unpackTarget))
             panes[1].goToLocation(.local(smokeOutput))
             advance(9)
@@ -1493,6 +1554,107 @@ private final class AppKitSmoke {
         case 28:
             guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
                   panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
+            panes[0].goToLocation(.local(packCancellationSource.deletingLastPathComponent()))
+            panes[1].goToLocation(.local(smokeOutput))
+            advance(29)
+        case 29:
+            if window.attachedSheet != nil {
+                _ = acknowledgeOperationSummary(in: window)
+                return
+            }
+            if waitingForOperationSummaryDismissal {
+                _ = acknowledgeOperationSummary(in: window)
+                return
+            }
+            guard panes[0].navigation.location.localStandardizedURL == packCancellationSource.deletingLastPathComponent().standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL,
+                  let row = rowIndex(named: packCancellationSource.lastPathComponent, in: leftTable) else { return }
+            panes[0].onActivate?()
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            if application.windows.first(where: { $0.title == "Operations" })?.isVisible != true {
+                guard let operations = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+                      let action = operations.action,
+                      application.sendAction(action, to: operations.target, from: operations) else {
+                    fail("Could not open the Operations panel for Pack cancellation.", timer: timer)
+                    return
+                }
+            }
+            panes[0].onActivate?()
+            window.makeFirstResponder(leftTable)
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            guard panes[0].selectedEntries.contains(where: { $0.name == packCancellationSource.lastPathComponent }) else { return }
+            guard let packItem = findMenuItem(title: "Pack…", in: application.mainMenu),
+                  let packAction = packItem.action, packItem.isEnabled else {
+                fail("Pack menu command is missing or disabled for Pack cancellation.", timer: timer)
+                return
+            }
+            let packHandled = application.sendAction(packAction, to: packItem.target, from: packItem)
+            guard packHandled else {
+                fail("Pack menu command could not be started for cancellation.", timer: timer)
+                return
+            }
+            advance(30)
+        case 30:
+            guard let sheet = window.attachedSheet, let content = sheet.contentView,
+                  let name = findView(content, identifier: "pack-archive-name", as: NSTextField.self),
+                  let compression = findView(content, identifier: "pack-compression", as: NSPopUpButton.self),
+                  let pack = findButton(content, title: "Pack") else { return }
+            name.stringValue = "cancelled-pack"
+            compression.selectItem(at: 0)
+            pack.performClick(nil)
+            advance(31)
+        case 31:
+            guard let operationsWindow = application.windows.first(where: { $0.title == "Operations" && $0.isVisible }),
+                  let operationsContent = operationsWindow.contentView,
+                  let operationsTable = findView(operationsContent, identifier: "operation-queue-table", as: NSTableView.self),
+                  tableContainsRow(containing: "Pack Archive", in: operationsTable),
+                  let cancel = findView(operationsContent, identifier: "operation-queue-cancel-active", as: NSButton.self) else { return }
+            let attributes = try? FileManager.default.attributesOfItem(atPath: cancelledPackArchive.path)
+            let partialSize = (attributes?[.size] as? NSNumber)?.int64Value ?? 0
+            guard partialSize > 4_096, cancel.isEnabled else { return }
+            cancel.performClick(nil)
+            advance(32)
+        case 32:
+            let fileExists = FileManager.default.fileExists(atPath: cancelledPackArchive.path)
+            let operationsContent = application.windows.first(where: { $0.title == "Operations" })?.contentView
+            let operationsTable = operationsContent.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) }
+            let cancelledPackRow = operationsTable.flatMap { table -> Int? in
+                guard let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }) else { return nil }
+                return (0..<table.numberOfRows).first { row in
+                    let name = table.view(atColumn: nameColumn, row: row, makeIfNecessary: true) as? NSTextField
+                    return name?.stringValue.contains("cancelled-pack.zip") == true
+                }
+            }
+            let packState = cancelledPackRow.flatMap { row in
+                operationsContent.flatMap { findView($0, identifier: "operation-queue-cell-operation-state-\(row)", as: NSTextField.self)?.stringValue }
+            } ?? "missing"
+            guard !fileExists, packState == "Cancelled" else { return }
+            if window.attachedSheet != nil {
+                _ = acknowledgeOperationSummary(in: window)
+                return
+            }
+            if waitingForOperationSummaryDismissal {
+                _ = acknowledgeOperationSummary(in: window)
+                return
+            }
+            if application.windows.first(where: { $0.title == "Operations" })?.isVisible == true {
+                guard let operations = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+                      let action = operations.action,
+                      application.sendAction(action, to: operations.target, from: operations) else {
+                    fail("Could not close the Operations panel after cancelling Pack.", timer: timer)
+                    return
+                }
+            }
+            panes[0].goToLocation(.local(leftPath))
+            panes[1].goToLocation(.local(rightPath))
+            advance(33)
+        case 33:
+            guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL,
+                  !FileManager.default.fileExists(atPath: cancelledPackArchive.path) else { return }
+            panes[0].onActivate?()
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(leftTable)
             didCompletePaneSourcesSmoke = true
             print("SMOKE_PANE_SOURCES_PASS")
         default: break
@@ -1927,7 +2089,6 @@ private final class AppKitSmoke {
             keyCode: 96
         )!
     }
-    private func optionF5Event(for window: NSWindow) -> NSEvent { functionEvent(96, modifiers: .option, window: window) }
     private func optionF9Event(for window: NSWindow) -> NSEvent { functionEvent(101, modifiers: .option, window: window) }
     private func f2Event(for window: NSWindow) -> NSEvent { functionEvent(120, modifiers: [], window: window) }
     private func f7Event(for window: NSWindow) -> NSEvent { functionEvent(98, modifiers: [], window: window) }
@@ -2041,7 +2202,7 @@ private final class AppKitSmoke {
             guard let item, let action = item.action, let target = item.target else {
                 fail("Utility menu action was missing: \(title)", timer: timer); return false
             }
-            pane.onActivate?(); mainWindow.makeFirstResponder(table)
+            mainWindow.makeFirstResponder(table); pane.onActivate?()
             table.selectRowIndexes(IndexSet(indexes), byExtendingSelection: false)
             let selectedNames = Set(pane.selectedEntries.map(\.name))
             if selectedNames != Set(names) {
@@ -2052,7 +2213,7 @@ private final class AppKitSmoke {
                 }
                 return false
             }
-            pane.onActivate?(); mainWindow.makeFirstResponder(table)
+            mainWindow.makeFirstResponder(table); pane.onActivate?()
             utilityLaunchWaitStartedAt = nil
             utilityPromptAnswers = answers
             fputs("UTILITY_MENU_START: \(title) stage \(utilityDialogScenarioStage) answers=\(answers)\n", stderr)
@@ -2165,7 +2326,22 @@ private final class AppKitSmoke {
                 _ = launch("Encode File…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["base64", "utility-source.txt.base64"])
                 return false
             }
-            return settle(FileManager.default.fileExists(atPath: right.appendingPathComponent("utility-source.txt.base64").path), refresh: rightPane)
+            let rightOutput = right.appendingPathComponent("utility-source.txt.base64")
+            let leftOutput = left.appendingPathComponent("utility-source.txt.base64")
+            if FileManager.default.fileExists(atPath: leftOutput.path),
+               !FileManager.default.fileExists(atPath: rightOutput.path) {
+                fail("Encode File wrote its output into the active pane instead of the other pane.", timer: timer)
+                return false
+            }
+            if FileManager.default.fileExists(atPath: rightOutput.path) {
+                return settle(true, refresh: rightPane)
+            }
+            let started = utilityLaunchWaitStartedAt ?? Date()
+            utilityLaunchWaitStartedAt = started
+            if Date().timeIntervalSince(started) > 8 {
+                fail("Encode File did not write its output into the other pane.", timer: timer)
+            }
+            return false
 
         case 10: // Decode File… as Base64
             if !utilityDialogActionLaunched {

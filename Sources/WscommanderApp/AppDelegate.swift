@@ -472,25 +472,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func packSelection() {
         let entries = activePane.selectedEntries
-        let sources = activePane.localURLs(for: entries)
-        guard !sources.isEmpty, sources.count == entries.count else {
+        guard !entries.isEmpty else {
+            activePane.setStatus("Select one or more items to pack.")
+            return
+        }
+        let sources = entries.compactMap { entry -> PaneEntryReference? in
+            guard case .local = entry.reference else { return nil }
+            return entry.reference
+        }
+        guard sources.count == entries.count else {
             activePane.setStatus("Pack is currently available for local selections.")
             return
         }
         promptForArchiveName { [weak self] name, method in
-            guard let self, let name, let valid = self.validName(name, in: self.activePane) else { return }
-            let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-pack-\(UUID().uuidString)", isDirectory: true)
-            do {
-                try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
-                let zip = staging.appendingPathComponent(valid.hasSuffix(".zip") ? valid : valid + ".zip")
-                _ = try ZipArchiveWriter.create(from: sources, at: zip, method: method)
-                self.run(PaneOperation.copy([.local(zip)], to: self.otherPane.navigation.location)) { _ in
-                    try? FileManager.default.removeItem(at: staging)
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: staging)
-                self.activePane.setStatus("Could not create archive: \(error.localizedDescription)")
-            }
+            guard let self, let name, let valid = self.validName(name, in: self.otherPane) else { return }
+            let archiveName = valid.hasSuffix(".zip") ? valid : valid + ".zip"
+            self.run(PaneOperation.pack(sources, named: archiveName, into: self.otherPane.navigation.location, method: method))
         }
     }
 
