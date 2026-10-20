@@ -35,6 +35,19 @@ final class SearchCriteriaTests: XCTestCase {
         XCTAssertTrue(result.inaccessibleDirectories.isEmpty)
     }
 
+    func testNamePatternWithoutWildcardsMatchesAsSubstring() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let match = root.appendingPathComponent("meeting-report-notes.txt")
+        let unrelated = root.appendingPathComponent("meeting-notes.txt")
+        try Data("match".utf8).write(to: match)
+        try Data("other".utf8).write(to: unrelated)
+
+        let report = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(namePatterns: "report"))
+
+        XCTAssertEqual(report.matches.map(\.url), [match])
+    }
+
     func testContentSearchFindsMatchesAcrossChunkBoundaryAndSupportsNegativeSearch() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -144,6 +157,28 @@ final class SearchCriteriaTests: XCTestCase {
             roots: [root],
             criteria: SearchCriteria(content: SearchContentCriteria(text: "[", isRegularExpression: true))
         ))
+    }
+
+    func testSearchTemplatesPersistNamedAndLastCriteriaAsVersionedJSON() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("search-templates.json")
+        let store = SearchTemplateStore(fileURL: url)
+        let criteria = SearchCriteria(
+            namePatterns: "*.swift | *Tests.swift",
+            minimumSize: SearchSizeLimit(value: 12, unit: .kibibytes),
+            content: SearchContentCriteria(text: "needle", filesNotContaining: true),
+            maximumDepth: 3
+        )
+
+        try store.save(criteria, named: "  Source files  ")
+        try store.saveLast(criteria)
+
+        XCTAssertEqual(try store.names(), ["Source files"])
+        XCTAssertEqual(try store.load(named: "Source files"), criteria)
+        XCTAssertEqual(try store.loadLast(), criteria)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(json["version"] as? Int, SearchTemplateStore.currentVersion)
     }
 
     private func makeTemporaryDirectory() throws -> URL {

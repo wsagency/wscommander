@@ -85,6 +85,7 @@ enum WscommanderAppSmoke {
             try Data("Project notes for visual review".utf8).write(to: leftLocation.appendingPathComponent("notes.md"))
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
+            try runSearchCriteriaSmoke(home: home)
 
             let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
             let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
@@ -618,8 +619,8 @@ private final class AppKitSmoke {
                   let searchWindow = controller.window,
                   let content = searchWindow.contentView,
                   let query = findView(content, identifier: "search-query-field", as: NSSearchField.self),
-                  let mode = findView(content, identifier: "search-mode-choice", as: NSSegmentedControl.self),
-                  let results = findView(content, identifier: "search-results-table", as: NSTableView.self) else { return }
+                  let results = findView(content, identifier: "search-results-table", as: NSTableView.self),
+                  let mode = findView(content, identifier: "search-mode-choice", as: NSSegmentedControl.self) else { return }
             if !didSubmitIndexedSearch {
                 mode.selectedSegment = 1
                 searchWindow.makeFirstResponder(query)
@@ -1385,5 +1386,211 @@ private extension AppKitSmoke {
         }
         press("\u{1b}")
         guard !window.isVisible else { throw NSError(domain: "Lister smoke", code: 8, userInfo: [NSLocalizedDescriptionKey: "Escape did not close Lister."]) }
+    }
+}
+@MainActor
+private func runSearchCriteriaSmoke(home: URL) throws {
+    let root = home.appendingPathComponent("Fixtures/search-criteria", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let matching = root.appendingPathComponent("match.txt")
+    let excludedByName = root.appendingPathComponent("skip_exclude.txt")
+    let excludedByContent = root.appendingPathComponent("contains.txt")
+    try Data(repeating: 0x41, count: 1_500).write(to: matching)
+    try Data(repeating: 0x42, count: 1_500).write(to: excludedByName)
+    try Data(("forbidden " + String(repeating: "C", count: 1_500)).utf8).write(to: excludedByContent)
+
+    let criteria = SearchCriteria(
+        namePatterns: "*.txt | *_exclude.txt",
+        minimumSize: SearchSizeLimit(value: 1, unit: .kibibytes),
+        content: SearchContentCriteria(text: "forbidden", filesNotContaining: true)
+    )
+    let report = try SearchCriteria.walk(roots: [root], criteria: criteria)
+    guard report.matches.map(\.url) == [matching] else {
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: "Search criteria smoke returned unexpected matches: \(report.matches.map(\.url.path))"
+        ])
+    }
+
+    let store = try SearchTemplateStore.applicationSupportStore()
+    try store.save(criteria, named: "Smoke search")
+    try store.saveLast(criteria)
+    guard try store.load(named: "Smoke search") == criteria,
+          try store.loadLast() == criteria else {
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 2, userInfo: [
+            NSLocalizedDescriptionKey: "Search template smoke could not reload saved criteria."
+        ])
+    }
+    let cancellation = SearchCancellationBox()
+    let startGate = SearchStartGate()
+    let finished = DispatchSemaphore(value: 0)
+    let worker = Task.detached {
+        defer { finished.signal() }
+        await startGate.wait()
+        do {
+            let report = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria()) { _ in
+                cancellation.cancel()
+            }
+            cancellation.finish(.success(false))
+            return report
+        } catch is CancellationError {
+            cancellation.finish(.success(true))
+            throw CancellationError()
+        } catch {
+            cancellation.finish(.failure(error))
+            throw error
+        }
+    }
+    cancellation.install(worker)
+    startGate.open()
+    finished.wait()
+    guard cancellation.cancellationObserved() == true else {
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 3, userInfo: [
+            NSLocalizedDescriptionKey: "Stop-search smoke did not cancel an in-progress walk."
+        ])
+    }
+    let controller = SearchWindowController(root: root)
+    let stopRoot = home.appendingPathComponent("Fixtures/search-stop", isDirectory: true)
+    try FileManager.default.createDirectory(at: stopRoot, withIntermediateDirectories: true)
+    let stopFileData = Data(repeating: 0x41, count: 512)
+    for index in 0..<3_000 {
+        try stopFileData.write(to: stopRoot.appendingPathComponent("stop-\(index).txt"))
+    }
+    var revealedURL: URL?
+    controller.revealHandler = { revealedURL = $0.standardizedFileURL }
+    controller.showWindow(nil)
+    guard let window = controller.window,
+          let content = window.contentView,
+          let query = findSearchSmokeView("search-query-field", in: content) as? NSSearchField,
+          let table = findSearchSmokeView("search-results-table", in: content) as? NSTableView,
+          let goToFile = findSearchSmokeView("search-go-to-file", in: content) as? NSButton,
+          let stop = findSearchSmokeView("search-stop-button", in: content) as? NSButton else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 4, userInfo: [
+            NSLocalizedDescriptionKey: "Find Files smoke could not locate search controls."
+        ])
+    }
+    query.stringValue = "match.txt"
+    guard let searchAction = query.action else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 5, userInfo: [
+            NSLocalizedDescriptionKey: "Find Files query action was unavailable."
+        ])
+    }
+    _ = NSApp.sendAction(searchAction, to: query.target, from: query)
+    let searchDeadline = Date().addingTimeInterval(10)
+    while table.numberOfRows == 0 && Date() < searchDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    guard table.numberOfRows == 1 else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 6, userInfo: [
+            NSLocalizedDescriptionKey: "Find Files smoke did not display the expected result."
+        ])
+    }
+    table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+    goToFile.performClick(nil)
+    guard revealedURL == matching.standardizedFileURL else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 7, userInfo: [
+            NSLocalizedDescriptionKey: "Go to File smoke did not route the expected URL."
+        ])
+    }
+
+    controller.setRoot(stopRoot)
+    query.stringValue = "*"
+    _ = NSApp.sendAction(searchAction, to: query.target, from: query)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    stop.performClick(nil)
+    let stopDeadline = Date().addingTimeInterval(5)
+    while !((findSearchSmokeView("search-status-label", in: content) as? NSTextField)?.stringValue.contains("stopped") ?? false),
+          Date() < stopDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    }
+    guard (findSearchSmokeView("search-status-label", in: content) as? NSTextField)?.stringValue.contains("stopped") == true else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 8, userInfo: [
+            NSLocalizedDescriptionKey: "Find Files Stop action did not cancel the search."
+        ])
+    }
+    controller.close()
+    try store.saveLast(SearchCriteria())
+}
+
+@MainActor
+private func findSearchSmokeView(_ identifier: String, in root: NSView) -> NSView? {
+    var pending = [root]
+    var visited = Set<ObjectIdentifier>()
+    while let view = pending.popLast() {
+        guard visited.insert(ObjectIdentifier(view)).inserted else { continue }
+        if view.accessibilityIdentifier() == identifier { return view }
+        if let scroll = view as? NSScrollView, let documentView = scroll.documentView {
+            pending.append(documentView)
+        }
+        pending.append(contentsOf: view.subviews)
+    }
+    return nil
+}
+
+private final class SearchCancellationBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<SearchWalkReport, Error>?
+    private var cancellationRequested = false
+    private var result: Result<Bool, Error>?
+
+    func install(_ task: Task<SearchWalkReport, Error>) {
+        lock.lock()
+        self.task = task
+        let shouldCancel = cancellationRequested
+        lock.unlock()
+        if shouldCancel { task.cancel() }
+    }
+
+    func cancel() {
+        lock.lock()
+        cancellationRequested = true
+        let task = self.task
+        lock.unlock()
+        task?.cancel()
+    }
+
+    func finish(_ result: Result<Bool, Error>) {
+        lock.lock()
+        self.result = result
+        lock.unlock()
+    }
+
+    func cancellationObserved() -> Bool? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let result else { return nil }
+        return try? result.get()
+    }
+}
+
+private final class SearchStartGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var isOpen = false
+
+    func wait() async {
+        await withCheckedContinuation { continuation in
+            lock.lock()
+            if isOpen {
+                lock.unlock()
+                continuation.resume()
+            } else {
+                self.continuation = continuation
+                lock.unlock()
+            }
+        }
+    }
+
+    func open() {
+        lock.lock()
+        isOpen = true
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume()
     }
 }

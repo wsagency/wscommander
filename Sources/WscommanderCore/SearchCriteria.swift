@@ -61,7 +61,7 @@ public struct SearchAgeLimit: Codable, Equatable, Sendable {
 }
 
 /// File kind restrictions for a search.
-public enum SearchItemKind: Sendable, Equatable {
+public enum SearchItemKind: String, Codable, Sendable {
     case any
     case filesOnly
     case directoriesOnly
@@ -87,7 +87,7 @@ public enum SearchTextEncoding: String, Codable, Sendable {
 }
 
 /// Content-search settings, including plain or regular-expression matching.
-public struct SearchContentCriteria: Sendable, Equatable {
+public struct SearchContentCriteria: Codable, Sendable, Equatable {
     public let text: String
     public let isRegularExpression: Bool
     public let caseSensitive: Bool
@@ -113,7 +113,7 @@ public struct SearchContentCriteria: Sendable, Equatable {
 }
 
 /// Attributes that can be required or excluded by a search.
-public struct SearchAttributeFilter: Sendable, Equatable {
+public struct SearchAttributeFilter: Codable, Sendable, Equatable {
     public var hidden: Bool?
     public var symbolicLink: Bool?
     public var executable: Bool?
@@ -218,7 +218,7 @@ public enum SearchCriteriaError: Error, LocalizedError, Sendable {
 }
 
 /// Total Commander-style advanced find-files criteria.
-public struct SearchCriteria: Sendable, Equatable {
+public struct SearchCriteria: Codable, Sendable, Equatable {
     public var namePatterns: String
     public var nameRegularExpression: String?
     public var nameRegexCaseSensitive: Bool
@@ -455,13 +455,25 @@ public struct SearchCriteria: Sendable, Equatable {
     }
 
     private func splitPatterns(_ patterns: String) -> (includes: String, excludes: String) {
+        func substringMatchPatterns(_ value: String) -> String {
+            value.split(separator: ";", omittingEmptySubsequences: false).map { part in
+                let pattern = part.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !pattern.isEmpty,
+                      !pattern.contains("*"),
+                      !pattern.contains("?") else { return pattern }
+                return "*\(pattern)*"
+            }.joined(separator: ";")
+        }
         guard let separator = patterns.firstIndex(of: "|") else {
             let trimmed = patterns.trimmingCharacters(in: .whitespacesAndNewlines)
-            return (trimmed.isEmpty ? "*" : trimmed, "")
+            return (substringMatchPatterns(trimmed.isEmpty ? "*" : trimmed), "")
         }
         let includes = String(patterns[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
         let excludes = String(patterns[patterns.index(after: separator)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return (includes.isEmpty ? "*" : includes, excludes)
+        return (
+            substringMatchPatterns(includes.isEmpty ? "*" : includes),
+            substringMatchPatterns(excludes)
+        )
     }
 
     private func contentMatches(
@@ -583,6 +595,90 @@ public struct SearchCriteria: Sendable, Equatable {
         let leftIsWord = start > text.startIndex && text[text.index(before: start)].isSearchWordCharacter
         let rightIsWord = end < text.endIndex && text[end].isSearchWordCharacter
         return !leftIsWord && !rightIsWord
+    }
+}
+
+/// Versioned persistence for named search criteria and the most recently used criteria.
+public struct SearchTemplateStore: Sendable {
+    public static let currentVersion = 1
+    public let fileURL: URL
+
+    public init(fileURL: URL) {
+        self.fileURL = fileURL
+    }
+
+    public static func applicationSupportStore(
+        fileManager: FileManager = .default
+    ) throws -> SearchTemplateStore {
+        guard let support = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            throw SearchTemplateError.applicationSupportUnavailable
+        }
+        return SearchTemplateStore(fileURL: support
+            .appendingPathComponent("Wscommander", isDirectory: true)
+            .appendingPathComponent("search-templates.json"))
+    }
+
+    public func save(_ criteria: SearchCriteria, named name: String) throws {
+        let key = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { throw SearchTemplateError.emptyName }
+        var document = try readDocument()
+        document.templates[key] = criteria
+        try write(document)
+    }
+
+    public func load(named name: String) throws -> SearchCriteria? {
+        try readDocument().templates[name]
+    }
+
+    public func names() throws -> [String] {
+        try readDocument().templates.keys.sorted()
+    }
+
+    public func saveLast(_ criteria: SearchCriteria) throws {
+        var document = try readDocument()
+        document.lastCriteria = criteria
+        try write(document)
+    }
+
+    public func loadLast() throws -> SearchCriteria? {
+        try readDocument().lastCriteria
+    }
+
+    private func readDocument() throws -> SearchTemplateDocument {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return SearchTemplateDocument() }
+        let document = try JSONDecoder().decode(SearchTemplateDocument.self, from: Data(contentsOf: fileURL))
+        guard document.version == Self.currentVersion else {
+            throw SearchTemplateError.unsupportedVersion(document.version)
+        }
+        return document
+    }
+
+    private func write(_ document: SearchTemplateDocument) throws {
+        let directory = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(document).write(to: fileURL, options: .atomic)
+    }
+}
+
+private struct SearchTemplateDocument: Codable {
+    var version = SearchTemplateStore.currentVersion
+    var templates: [String: SearchCriteria] = [:]
+    var lastCriteria: SearchCriteria?
+}
+
+public enum SearchTemplateError: Error, Equatable, LocalizedError {
+    case applicationSupportUnavailable
+    case emptyName
+    case unsupportedVersion(Int)
+
+    public var errorDescription: String? {
+        switch self {
+        case .applicationSupportUnavailable: "Application Support is unavailable."
+        case .emptyName: "A search template must have a name."
+        case .unsupportedVersion(let version): "Search template version \(version) is not supported."
+        }
     }
 }
 private struct SearchDirectoryIdentity: Hashable {
