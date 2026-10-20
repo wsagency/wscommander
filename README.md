@@ -87,7 +87,7 @@ build/DerivedData/Build/Products/Debug/WscommanderAppSmoke
 Tests/WscommanderAppSmoke/verify-home-safety.sh \
   build/DerivedData/Build/Products/Debug/WscommanderAppSmoke
 ```
-The smoke always creates, verifies, and cleans up its own unique temporary home; it does not require HOME overrides. `verify-home-safety.sh` launches the smoke with a separate ordinary fake HOME and verifies its marker and preexisting workspace file are unchanged, no fixtures were written there, and the printed owned home was removed. Pass either Debug or Release smoke binary to this regression script.
+The smoke creates and removes its own unique home when launched directly. `verify-home-safety.sh` pre-creates and owns a separate `/Users/Shared/wscommander-smoke.*` home, launches the smoke with an ordinary fake `HOME`, and traps exit, hangup, interrupt, and termination to stop the child and remove only that run's home. It also checks that the ordinary HOME marker and existing workspace file remain untouched and that no fixtures were written there. Pass either Debug or Release smoke binary to this regression script.
 
 The shared scheme also contains a host XCUITest configured to exercise Tab pane switching and path navigation. It was not run for the AppKit smoke integration; the unhosted smoke target avoids Accessibility permission and UI-test hosting requirements. If needed on a macOS host where Xcode UI automation is enabled, the XCTest target can be run separately:
 

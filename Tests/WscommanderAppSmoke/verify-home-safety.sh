@@ -8,25 +8,55 @@ fi
 smoke_binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 ordinary_home="$(mktemp -d "${TMPDIR:-/tmp}/wscommander-home-safety.XXXXXX")"
 output_file="$(mktemp "${TMPDIR:-/tmp}/wscommander-home-safety-output.XXXXXX")"
+smoke_home=""
+smoke_home_identity=""
+smoke_pid=""
 cleanup() {
+  local status=$?
+  trap - EXIT HUP INT TERM
+  if [[ -n "$smoke_pid" ]]; then
+    kill -TERM "$smoke_pid" 2>/dev/null || true
+    wait "$smoke_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$smoke_home" && "$(dirname "$smoke_home")" == "/Users/Shared" &&
+        -d "$smoke_home" && ! -L "$smoke_home" &&
+        "$(stat -f %u "$smoke_home" 2>/dev/null || true)" == "$(id -u)" &&
+        -n "$smoke_home_identity" &&
+        "$(stat -f '%d:%i' "$smoke_home" 2>/dev/null || true)" == "$smoke_home_identity" ]]; then
+    rm -rf -- "$smoke_home"
+  fi
   rm -rf -- "$ordinary_home"
   rm -f -- "$output_file"
+  return "$status"
 }
-trap cleanup EXIT HUP INT TERM
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+smoke_home="$(mktemp -d /Users/Shared/wscommander-smoke.XXXXXX)"
+smoke_home_identity="$(stat -f '%d:%i' "$smoke_home")"
 
 mkdir -p "$ordinary_home/Library/Application Support/Wscommander"
 printf '%s\n' 'ordinary-home-marker' > "$ordinary_home/marker.txt"
 printf '%s\n' 'preexisting-workspace-sentinel' > "$ordinary_home/Library/Application Support/Wscommander/workspace.json"
 
-if ! HOME="$ordinary_home" CFFIXED_USER_HOME="$ordinary_home" "$smoke_binary" >"$output_file" 2>&1; then
+HOME="$ordinary_home" CFFIXED_USER_HOME="$ordinary_home" WSCOMMANDER_SMOKE_HOME="$smoke_home" "$smoke_binary" >"$output_file" 2>&1 &
+smoke_pid=$!
+if wait "$smoke_pid"; then
+  smoke_status=0
+else
+  smoke_status=$?
+fi
+smoke_pid=""
+if (( smoke_status != 0 )); then
   cat "$output_file"
-  exit 1
+  exit "$smoke_status"
 fi
 cat "$output_file"
 grep -Fq 'SMOKE PASS:' "$output_file" || { echo 'SMOKE FAIL: expected normal smoke pass' >&2; exit 1; }
 
 owned_home="$(awk -F= '$1 == "SMOKE_OWNED_HOME" { print substr($0, index($0, "=") + 1); exit }' "$output_file")"
-[[ -n "$owned_home" ]] || { echo 'SMOKE FAIL: missing owned-home machine-readable line' >&2; exit 1; }
+[[ "$owned_home" == "$smoke_home" ]] || { echo 'SMOKE FAIL: smoke did not report the runner-owned home.' >&2; exit 1; }
 [[ "$owned_home" != "$ordinary_home" ]] || { echo 'SMOKE FAIL: smoke accepted ordinary HOME' >&2; exit 1; }
 [[ ! -e "$owned_home" ]] || { echo "SMOKE FAIL: owned smoke home remains: $owned_home" >&2; exit 1; }
 [[ "$(cat "$ordinary_home/marker.txt")" == 'ordinary-home-marker' ]] || { echo 'SMOKE FAIL: ordinary-home marker changed' >&2; exit 1; }

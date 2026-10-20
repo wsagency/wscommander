@@ -13,11 +13,21 @@ private struct OwnedSmokeHome {
     static func create() -> OwnedSmokeHome? {
         let inheritedHome = getenv("HOME").map { String(cString: $0) }
         let inheritedFixedHome = getenv("CFFIXED_USER_HOME").map { String(cString: $0) }
-        var template = Array("/Users/Shared/wscommander-smoke.XXXXXX".utf8CString)
-        guard let created = mkdtemp(&template) else { return nil }
-        let path = String(cString: created)
+        let suppliedPath = getenv("WSCOMMANDER_SMOKE_HOME").map { String(cString: $0) }
+        let path: String
+        let createdHere: Bool
+        if let suppliedPath {
+            path = suppliedPath
+            createdHere = false
+        } else {
+            var template = Array("/Users/Shared/wscommander-smoke.XXXXXX".utf8CString)
+            guard let created = mkdtemp(&template) else { return nil }
+            path = String(cString: created)
+            createdHere = true
+        }
         var directory = stat()
         guard path.hasPrefix("/Users/Shared/wscommander-smoke."),
+              URL(fileURLWithPath: path).deletingLastPathComponent().path == "/Users/Shared",
               path != "/",
               path != inheritedHome,
               path != inheritedFixedHome,
@@ -31,10 +41,11 @@ private struct OwnedSmokeHome {
               getenv("HOME").map({ String(cString: $0) }) == path,
               getenv("CFFIXED_USER_HOME").map({ String(cString: $0) }) == path
         else {
-            _ = rmdir(path)
+            if createdHere { _ = rmdir(path) }
             return nil
         }
         print("SMOKE_OWNED_HOME=\(path)")
+        fflush(stdout)
         return OwnedSmokeHome(path: path, device: directory.st_dev, inode: directory.st_ino)
     }
     var canonicalURL: URL {

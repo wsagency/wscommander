@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Fixed the home-safety runner to terminate its smoke child and remove its owned temporary home on exit, interrupt, and timeout signals.
 - Fixed replace transfers to stage local copies, downloads, uploads, ZIP extraction, and ZIP packing before committing, preserving existing destinations on transfer failure; hardened ZIP extraction with descriptor-relative, no-follow parent traversal.
 - Fixed FTP Unix LIST date parsing for recent-time and older-year entries.
 - Defaulted new FTP profiles to explicit TLS and require a persisted, per-profile confirmation before plaintext FTP; malformed remote-profile data now surfaces errors without being overwritten. Search result metadata and selection save/load/restore work off the main thread, and text-diff option changes cancel stale comparisons.
