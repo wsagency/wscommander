@@ -3,6 +3,7 @@ import AppKit
 import QuickLookUI
 import Foundation
 import WscommanderCore
+import PDFKit
 
 private struct OwnedSmokeHome {
     let path: String
@@ -1013,6 +1014,7 @@ private final class AppKitSmoke {
                   operationState(named: "termination-conflict.txt", in: terminationOperationTable) == "Cancelled",
                   (try? Data(contentsOf: terminationSource)) == Data("termination source".utf8),
                   (try? Data(contentsOf: terminationDestination)) == Data("termination destination".utf8) else { return }
+            do { try runListerSmoke() } catch { fail("Lister smoke failed: \(error.localizedDescription)", timer: timer); return }
             succeeded = true
             print("SMOKE PASS: existing native regressions plus Cancel Active conflict dismissal and deferred termination during an open conflict passed.")
             fflush(stdout)
@@ -1319,5 +1321,69 @@ private actor SupersededFailureListing: DirectoryListing {
             size: 1,
             modifiedAt: nil
         )
+    }
+}
+@MainActor
+private extension AppKitSmoke {
+    func runListerSmoke() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-lister-smoke-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let textURL = directory.appendingPathComponent("text.txt")
+        var bytes = Data(repeating: 0x61, count: 64 * 1024 - 5)
+        bytes.append(Data("needleXYZ".utf8))
+        try bytes.write(to: textURL)
+        let reader = try PagedFileReader(url: textURL)
+        guard try reader.find("needleXYZ", from: 64 * 1024 - 10, chunkSize: 16) == UInt64(64 * 1024 - 5) else {
+            throw NSError(domain: "Lister smoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "Text search failed across a page boundary."])
+        }
+
+        let pngURL = directory.appendingPathComponent("image.png")
+        let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 16, pixelsHigh: 12, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+        _ = bitmap.colorAt(x: 1, y: 1)
+        try bitmap.representation(using: .png, properties: [:])!.write(to: pngURL)
+
+        let pdfURL = directory.appendingPathComponent("preview.pdf")
+        let pdfCanvas = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
+        try pdfCanvas.dataWithPDF(inside: pdfCanvas.bounds).write(to: pdfURL)
+
+        let controller = FileInspectorWindowController(url: textURL, orderedFileURLs: [textURL, pngURL, pdfURL])
+        controller.showWindow(self)
+        guard let window = controller.window else { throw NSError(domain: "Lister smoke", code: 2) }
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        guard let mode = findView(window.contentView!, identifier: "inspector-mode", as: NSSegmentedControl.self) else {
+            throw NSError(domain: "Lister smoke", code: 3, userInfo: [NSLocalizedDescriptionKey: "Lister mode control is missing."])
+        }
+
+        func press(_ key: String) {
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0) else { return }
+            window.sendEvent(event)
+        }
+        press("w")
+        guard findView(window.contentView!, identifier: "inspector-text-view", as: NSTextView.self)?.textContainer?.widthTracksTextView == false else {
+            throw NSError(domain: "Lister smoke", code: 9, userInfo: [NSLocalizedDescriptionKey: "Word-wrap did not toggle."])
+        }
+        press("2")
+        guard mode.selectedSegment == 1 else { throw NSError(domain: "Lister smoke", code: 4, userInfo: [NSLocalizedDescriptionKey: "Lister did not switch to Hex."]) }
+        press("n")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        guard window.title.contains("image.png") else { throw NSError(domain: "Lister smoke", code: 5, userInfo: [NSLocalizedDescriptionKey: "Next-file navigation failed."]) }
+        press("3")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        guard let scroll = findView(window.contentView!, identifier: "inspector-content-scroll", as: NSScrollView.self),
+              scroll.documentView is NSImageView else {
+            throw NSError(domain: "Lister smoke", code: 6, userInfo: [NSLocalizedDescriptionKey: "Image mode did not display an image view."])
+        }
+        press("n")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+        press("4")
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        guard window.title.contains("preview.pdf"),
+              findView(window.contentView!, identifier: "inspector-content-scroll", as: NSScrollView.self)?.documentView is QLPreviewView else {
+            throw NSError(domain: "Lister smoke", code: 7, userInfo: [NSLocalizedDescriptionKey: "Preview mode did not display Quick Look for the PDF."])
+        }
+        press("\u{1b}")
+        guard !window.isVisible else { throw NSError(domain: "Lister smoke", code: 8, userInfo: [NSLocalizedDescriptionKey: "Escape did not close Lister."]) }
     }
 }

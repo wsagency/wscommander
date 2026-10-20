@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Upgraded F3 Inspector to a Lister with text, hex, image, and Quick Look preview modes; added bounded page reads, encoding selection, search/navigation, go-to-line/offset, pane-file navigation, zoom/wrap controls, and retained explicit SHA-256 compute/verify.
 
 - Added core engines for split/combine and checksum files, binary/text comparison, ZIP create/extract, directory compare/sync, directory hotlist/tree/branch listing, metadata editing, duplicate finding, hard/symbolic links, shell command parsing/execution, user commands, search criteria, listing export, Base64/uuencode, and FTP/SFTP remote filesystems. These are core engines not yet exposed in the UI; TLS FTPS behavior and live SSH/SFTP paths remain unobserved.
 - Expanded pane listings with sortable Name, Ext, Size, Date, and Attributes columns, per-pane sort persistence (workspace schema v5), parent navigation, volume selection, selection statistics, and a native function-key bar.

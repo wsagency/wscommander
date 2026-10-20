@@ -7,6 +7,8 @@ public enum InspectorTextEncoding: String, CaseIterable, Sendable {
     case isoLatin1
     case utf16LittleEndian
     case utf16BigEndian
+    case windowsCP1250
+    case macRoman
 
     public var displayName: String {
         switch self {
@@ -15,6 +17,8 @@ public enum InspectorTextEncoding: String, CaseIterable, Sendable {
         case .isoLatin1: return "ISO Latin-1"
         case .utf16LittleEndian: return "UTF-16 LE"
         case .utf16BigEndian: return "UTF-16 BE"
+        case .windowsCP1250: return "Windows-1250"
+        case .macRoman: return "MacRoman"
         }
     }
 
@@ -25,6 +29,8 @@ public enum InspectorTextEncoding: String, CaseIterable, Sendable {
         case .isoLatin1: return .isoLatin1
         case .utf16LittleEndian: return .utf16LittleEndian
         case .utf16BigEndian: return .utf16BigEndian
+        case .windowsCP1250: return .windowsCP1250
+        case .macRoman: return .macOSRoman
         }
     }
 }
@@ -154,9 +160,23 @@ public struct LocalFileInspector: Sendable {
 
     private static func decodeText(_ data: Data, fallback: InspectorTextEncoding?) -> (text: String?, encoding: InspectorTextEncoding?) {
         if let text = String(data: data, encoding: .utf8) { return (text, .utf8) }
-        guard let fallback, fallback != .utf8,
-              let text = String(data: data, encoding: fallback.foundationEncoding) else { return (nil, nil) }
-        return (text, fallback)
+        let detected: InspectorTextEncoding?
+        if data.starts(with: [0xff, 0xfe]) { detected = .utf16LittleEndian }
+        else if data.starts(with: [0xfe, 0xff]) { detected = .utf16BigEndian }
+        else {
+            let sample = data.prefix(128)
+            let zeroEven = sample.enumerated().filter { $0.offset.isMultiple(of: 2) && $0.element == 0 }.count
+            let zeroOdd = sample.enumerated().filter { !$0.offset.isMultiple(of: 2) && $0.element == 0 }.count
+            if fallback == nil && zeroOdd > sample.count / 4 { detected = .utf16LittleEndian }
+            else if fallback == nil && zeroEven > sample.count / 4 { detected = .utf16BigEndian }
+            else if fallback == nil {
+                let controls = sample.filter { $0 < 0x20 && ![0x09, 0x0a, 0x0d].contains($0) }.count
+                detected = sample.isEmpty || controls * 10 > sample.count ? nil : .windowsCP1252
+            } else { detected = fallback }
+        }
+        guard let encoding = detected, encoding != .utf8,
+              let text = String(data: data.dropFirst((encoding == .utf16LittleEndian && data.starts(with: [0xff, 0xfe])) || (encoding == .utf16BigEndian && data.starts(with: [0xfe, 0xff])) ? 2 : 0), encoding: encoding.foundationEncoding) else { return (nil, nil) }
+        return (text, encoding)
     }
 
     private static func makeHexDump(_ data: Data) -> String {
