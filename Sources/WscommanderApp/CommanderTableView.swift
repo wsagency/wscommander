@@ -26,6 +26,7 @@ final class CommanderTableView: NSTableView {
     var onClipboardCut: (() -> Void)?
     var onClipboardPaste: ((Bool) -> Void)?
     var onOpenInNewTab: ((Bool) -> Void)?
+    var onCancelBranch: (() -> Bool)?
     var onCloseTab: (() -> Void)?
     override func mouseDown(with event: NSEvent) {
         onActivate?()
@@ -36,6 +37,7 @@ final class CommanderTableView: NSTableView {
         onActivate?()
         let command = event.modifierFlags.contains(.command)
         let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
+        if event.keyCode == 53, onCancelBranch?() == true { return }
         if event.keyCode == 48 { onSwitchPane?(); return }
         if event.keyCode == 49 { onQuickLook?(); return }
         if event.keyCode == 36 || event.keyCode == 76 { onOpen?(); return }

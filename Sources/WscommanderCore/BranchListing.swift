@@ -60,6 +60,24 @@ public struct BranchListingResult: Equatable, Sendable {
     }
 }
 
+/// Summary returned by a streaming traversal that does not retain all discovered entries.
+public struct BranchListingSummary: Equatable, Sendable {
+    public let entryCount: Int
+    public let truncated: Bool
+    public let inaccessibleDirectories: [URL]
+
+    public init(entryCount: Int, truncated: Bool, inaccessibleDirectories: [URL]) {
+        self.entryCount = entryCount
+        self.truncated = truncated
+        self.inaccessibleDirectories = inaccessibleDirectories
+    }
+}
+
+private struct BranchListingTraversalResult {
+    let entries: [BranchFileEntry]
+    let summary: BranchListingSummary
+}
+
 /// Builds a flat, cancellable recursive listing without following symbolic links.
 public struct BranchListing {
     /// Progress receives newly discovered batches while the returned result accumulates all entries.

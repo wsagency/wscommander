@@ -409,22 +409,40 @@ public struct PaneNavigation: Sendable {
 
 }
 
+public enum PaneViewMode: String, Codable, CaseIterable, Sendable {
+    case full
+    case brief
+    case thumbnails
+}
+
 public struct PaneTabs: Sendable {
     public private(set) var navigations: [PaneNavigation]
     public private(set) var activeIndex: Int
+    public private(set) var viewModes: [PaneViewMode]
     private let home: PaneLocation
-    public init(locations: [PaneLocation], activeIndex: Int, home: PaneLocation) {
+
+    public init(locations: [PaneLocation], activeIndex: Int, home: PaneLocation,
+                viewModes: [PaneViewMode]? = nil) {
         let values = locations.isEmpty ? [home] : locations
         navigations = values.map { PaneNavigation(location: $0, home: home) }
         self.activeIndex = min(max(activeIndex, 0), navigations.count - 1)
         self.home = home
+        self.viewModes = viewModes?.count == values.count ? viewModes! : Array(repeating: .full, count: values.count)
     }
     public var activeNavigation: PaneNavigation {
         get { navigations[activeIndex] }
         set { navigations[activeIndex] = newValue }
     }
+    public var activeViewMode: PaneViewMode {
+        get { viewModes[activeIndex] }
+        set { viewModes[activeIndex] = newValue }
+    }
     @discardableResult public mutating func createTab(at location: PaneLocation) -> Int {
-        navigations.append(PaneNavigation(location: location, home: home)); activeIndex = navigations.count - 1; return activeIndex
+        let inheritedViewMode = activeViewMode
+        navigations.append(PaneNavigation(location: location, home: home))
+        viewModes.append(inheritedViewMode)
+        activeIndex = navigations.count - 1
+        return activeIndex
     }
     @discardableResult public mutating func switchToTab(at index: Int) -> Bool {
         guard navigations.indices.contains(index) else { return false }
@@ -433,13 +451,18 @@ public struct PaneTabs: Sendable {
     }
     @discardableResult public mutating func closeActiveTab() -> Bool {
         guard navigations.count > 1 else { return false }
-        navigations.remove(at: activeIndex); activeIndex = min(activeIndex, navigations.count - 1); return true
+        navigations.remove(at: activeIndex)
+        viewModes.remove(at: activeIndex)
+        activeIndex = min(activeIndex, navigations.count - 1)
+        return true
     }
     @discardableResult public mutating func moveTab(from source: Int, to destination: Int) -> Bool {
         guard navigations.indices.contains(source), navigations.indices.contains(destination), source != destination else { return false }
         let oldActiveIndex = activeIndex
-        let moved = navigations.remove(at: source)
-        navigations.insert(moved, at: destination)
+        let movedNavigation = navigations.remove(at: source)
+        let movedViewMode = viewModes.remove(at: source)
+        navigations.insert(movedNavigation, at: destination)
+        viewModes.insert(movedViewMode, at: destination)
         if source == oldActiveIndex { activeIndex = destination }
         else if source < oldActiveIndex && destination >= oldActiveIndex { activeIndex -= 1 }
         else if source > oldActiveIndex && destination <= oldActiveIndex { activeIndex += 1 }
@@ -453,6 +476,8 @@ public struct PaneTabs: Sendable {
 public struct WorkspaceState: Codable, Equatable, Sendable {
     public var leftTabLocations: [PaneLocation]
     public var rightTabLocations: [PaneLocation]
+    public var leftTabViewModes: [PaneViewMode]
+    public var rightTabViewModes: [PaneViewMode]
     public var leftActiveTabIndex: Int
     public var rightActiveTabIndex: Int
     public var leftLocation: PaneLocation {
@@ -473,12 +498,23 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
     public var recentLocations: [PaneLocation]
 
     public init(leftLocation: PaneLocation, rightLocation: PaneLocation, leftTabLocations: [PaneLocation]? = nil,
-                rightTabLocations: [PaneLocation]? = nil, leftSort: DirectorySort = .nameAscending,
+                rightTabLocations: [PaneLocation]? = nil, leftTabViewModes: [PaneViewMode]? = nil,
+                rightTabViewModes: [PaneViewMode]? = nil, leftSort: DirectorySort = .nameAscending,
                 rightSort: DirectorySort = .nameAscending, windowX: Double = 0, windowY: Double = 0,
                 windowWidth: Double = 1100, windowHeight: Double = 680, showHiddenFiles: Bool = false,
                 recentLocations: [PaneLocation] = [], leftActiveTabIndex: Int = 0, rightActiveTabIndex: Int = 0) {
         self.leftTabLocations = leftTabLocations.flatMap { $0.isEmpty ? nil : $0 } ?? [leftLocation]
         self.rightTabLocations = rightTabLocations.flatMap { $0.isEmpty ? nil : $0 } ?? [rightLocation]
+        if let leftTabViewModes, leftTabViewModes.count == self.leftTabLocations.count {
+            self.leftTabViewModes = leftTabViewModes
+        } else {
+            self.leftTabViewModes = Array(repeating: .full, count: self.leftTabLocations.count)
+        }
+        if let rightTabViewModes, rightTabViewModes.count == self.rightTabLocations.count {
+            self.rightTabViewModes = rightTabViewModes
+        } else {
+            self.rightTabViewModes = Array(repeating: .full, count: self.rightTabLocations.count)
+        }
         self.leftActiveTabIndex = min(max(leftActiveTabIndex, 0), self.leftTabLocations.count - 1)
         self.rightActiveTabIndex = min(max(rightActiveTabIndex, 0), self.rightTabLocations.count - 1)
         self.leftSort = leftSort
@@ -494,7 +530,7 @@ public struct WorkspaceState: Codable, Equatable, Sendable {
 
 public struct WorkspaceStore: Sendable {
     private let fileURL: URL
-    private let currentVersion = 6
+    private let currentVersion = 7
     public init(fileURL: URL) { self.fileURL = fileURL }
     public func load() throws -> WorkspaceState {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
@@ -511,7 +547,9 @@ public struct WorkspaceStore: Sendable {
         let leftIndex: Int
         let rightIndex: Int
         let recents: [PaneLocation]
-        if version == 6 {
+        let leftTabViewModes: [PaneViewMode]
+        let rightTabViewModes: [PaneViewMode]
+        if version >= 6 {
             guard let leftData = try? JSONSerialization.data(withJSONObject: dictionary["leftTabLocations"] ?? NSNull()),
                   let rightData = try? JSONSerialization.data(withJSONObject: dictionary["rightTabLocations"] ?? NSNull()),
                   let recentData = try? JSONSerialization.data(withJSONObject: dictionary["recentLocations"] ?? NSNull()),
@@ -527,6 +565,20 @@ public struct WorkspaceStore: Sendable {
             leftIndex = li
             rightIndex = ri
             recents = recent
+            if version == 7 {
+                guard let leftModesData = try? JSONSerialization.data(withJSONObject: dictionary["leftTabViewModes"] ?? NSNull()),
+                      let rightModesData = try? JSONSerialization.data(withJSONObject: dictionary["rightTabViewModes"] ?? NSNull()),
+                      let leftModes = try? JSONDecoder().decode([PaneViewMode].self, from: leftModesData),
+                      let rightModes = try? JSONDecoder().decode([PaneViewMode].self, from: rightModesData),
+                      leftModes.count == left.count, rightModes.count == right.count else {
+                    throw WorkspaceStoreError.invalidDocument
+                }
+                leftTabViewModes = leftModes
+                rightTabViewModes = rightModes
+            } else {
+                leftTabViewModes = Array(repeating: .full, count: left.count)
+                rightTabViewModes = Array(repeating: .full, count: right.count)
+            }
         } else {
             guard let left = dictionary["leftPath"] as? String,
                   let right = dictionary["rightPath"] as? String else { throw WorkspaceStoreError.invalidDocument }
@@ -552,6 +604,8 @@ public struct WorkspaceStore: Sendable {
             leftLocations = leftTabs.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) }
             rightLocations = rightTabs.map { .local(URL(fileURLWithPath: $0, isDirectory: true)) }
             recents = (dictionary["recentPaths"] as? [String] ?? []).map { .local(URL(fileURLWithPath: $0, isDirectory: true)) }
+            leftTabViewModes = Array(repeating: .full, count: leftLocations.count)
+            rightTabViewModes = Array(repeating: .full, count: rightLocations.count)
         }
 
         let leftSort: DirectorySort
@@ -571,6 +625,7 @@ public struct WorkspaceStore: Sendable {
         return WorkspaceState(
             leftLocation: leftLocations[leftIndex], rightLocation: rightLocations[rightIndex],
             leftTabLocations: leftLocations, rightTabLocations: rightLocations,
+            leftTabViewModes: leftTabViewModes, rightTabViewModes: rightTabViewModes,
             leftSort: leftSort, rightSort: rightSort,
             windowX: (dictionary["windowX"] as? NSNumber)?.doubleValue ?? 0,
             windowY: (dictionary["windowY"] as? NSNumber)?.doubleValue ?? 0,
@@ -586,10 +641,14 @@ public struct WorkspaceStore: Sendable {
         let left = try JSONSerialization.jsonObject(with: encoder.encode(state.leftTabLocations))
         let right = try JSONSerialization.jsonObject(with: encoder.encode(state.rightTabLocations))
         let recents = try JSONSerialization.jsonObject(with: encoder.encode(state.recentLocations))
+        let leftModes = try JSONSerialization.jsonObject(with: encoder.encode(state.leftTabViewModes))
+        let rightModes = try JSONSerialization.jsonObject(with: encoder.encode(state.rightTabViewModes))
         let document: [String: Any] = [
             "version": currentVersion,
             "leftTabLocations": left,
             "rightTabLocations": right,
+            "leftTabViewModes": leftModes,
+            "rightTabViewModes": rightModes,
             "leftActiveTabIndex": state.leftActiveTabIndex,
             "rightActiveTabIndex": state.rightActiveTabIndex,
             "leftSort": state.leftSort.rawValue,

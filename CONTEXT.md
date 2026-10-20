@@ -13,6 +13,9 @@
 - **Location provider** — A component that gives a supported location its listing and parent/child navigation behavior while reporting the operations that location permits.
 - **Pane location** — A pane address represented as a local directory, an archive and its inner path, or a remote profile identifier and remote path.
 - **Pane** — One independently navigable file-list area in the two-panel workspace.
+- **Pane view mode** — A pane’s per-tab presentation of its current entries: Full, Brief, or Thumbnails.
+- **Branch view** — A flat recursive listing rooted at the current local location, with each entry retaining its relative path; selected-only branch view uses selected directories as roots.
+- **Quick View** — A temporary preview of the active pane’s cursor entry shown in place of the inactive pane without changing the hidden pane’s location or selection.
 - **Preview** — A non-destructive presentation of an entry's contents or metadata.
 - **Reconciliation** — Updating a directory listing so it reflects the authoritative current filesystem state after a change notification or operation.
 - **Search result** — A reference to an entry matching a search request; it is not itself a filesystem location or a copy of the entry.

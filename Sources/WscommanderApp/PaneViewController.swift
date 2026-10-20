@@ -2,13 +2,26 @@ import Darwin
 import AppKit
 import WscommanderCore
 import QuickLookUI
+import QuickLookThumbnailing
+import ImageIO
+import UniformTypeIdentifiers
 import os
 
 @MainActor
-final class PaneViewController: NSViewController, @preconcurrency NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+final class PaneViewController: NSViewController, @preconcurrency NSTableViewDataSource, NSTableViewDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     var router: PaneLocationRouter
     private var sourceEntries: [PaneEntry] = []
     private var visibleEntries: [PaneEntry] = []
+    private var visibleStatistics = PaneEntryStatistics()
+    private var selectedStatistics = PaneEntryStatistics()
+    private var trackedSelectedRows = IndexSet()
+    private var visibleRowsRequestID = UUID()
+    private var visibleRowsTask: Task<PreparedVisibleRows, Never>?
+    private var volumeCapacityText = ""
+    private var volumeCapacityURL: URL?
+    private var volumeCapacityUpdatedAt: Date?
+    private var volumeCapacityRequestID = UUID()
+    private var volumeCapacityRefreshWork: DispatchWorkItem?
     private var listingTask: Task<Void, Never>?
     private var recursiveSizeTask: Task<Void, Never>?
     private var recursiveSizes: [PaneEntryID: Int64] = [:]
@@ -31,6 +44,23 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private let pathField = NSTextField()
     private let filterField = NSSearchField()
     private let table = CommanderTableView()
+    private let collectionView = CommanderPaneCollectionView()
+    private let collectionLayout = NSCollectionViewFlowLayout()
+    private let collectionScrollView = NSScrollView()
+    private let contentHost = NSView()
+    private let thumbnailControls = NSStackView()
+    private let thumbnailSizeSlider = NSSlider(value: 96, minValue: 64, maxValue: 192, target: nil, action: nil)
+    private let thumbnailSizeLabel = NSTextField(labelWithString: "96 px")
+    private var thumbnailCache = ThumbnailLRUCache(maximumEntries: 256)
+    private var thumbnailRequests: [PaneEntryID: ThumbnailRequest] = [:]
+    private var branchState: BranchViewState?
+    private var branchTask: Task<BranchViewCompletion, Error>?
+    private var branchPaths: [PaneEntryID: String] = [:]
+    private var branchPendingEntries: [PaneEntry] = []
+    private var branchPendingPaths: [PaneEntryID: String] = [:]
+    private let branchCancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    private var branchLastFlush = Date.distantPast
+    private var isUpdatingCollectionSelection = false
     private let status = NSTextField(labelWithString: "")
     private let scrollView = NSScrollView()
     private let locationMenu = NSPopUpButton()
@@ -70,6 +100,16 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     var sort: DirectorySort {
         didSet { if isViewLoaded { updateVisibleRows(); onSortChanged?() } }
     }
+    var viewMode: PaneViewMode { tabs.activeViewMode }
+    var isBranchViewActive: Bool { branchState != nil }
+    var canShowBranchView: Bool { if case .local = navigation.location { true } else { false } }
+    var canShowSelectedBranchView: Bool {
+        canShowBranchView && selectedEntries.contains { $0.isDirectory && $0.name != ".." }
+    }
+    var cursorEntry: PaneEntry? {
+        let index = currentCursorIndex
+        return visibleEntries.indices.contains(index) ? visibleEntries[index] : nil
+    }
     var showHiddenFiles: Bool
     var onActivate: (() -> Void)?
     var onSwitchPane: (() -> Void)?
@@ -94,7 +134,13 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     var onClipboardPaste: ((Bool) -> Void)?
     var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
-    func setTableNextFocusView(_ view: NSView?) { table.nextKeyView = view }
+    var onViewModeChanged: (() -> Void)?
+    var onCursorChanged: (() -> Void)?
+    func setTableNextFocusView(_ view: NSView?) {
+        table.nextKeyView = view
+        collectionView.nextKeyView = view
+    }
+    var focusView: NSView { usesCollectionPresentation ? collectionView : table }
     var onCreateFilePromise: ((PaneEntryReference, String, Bool) -> NSPasteboardWriting?)?
 
     var selectedEntries: [PaneEntry] {
@@ -108,10 +154,11 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     init(paneID: String, tabLocations: [PaneLocation], activeTabIndex: Int, sort: DirectorySort,
-         showHidden: Bool, recents: [PaneLocation], router: PaneLocationRouter) {
+         showHidden: Bool, recents: [PaneLocation], tabViewModes: [PaneViewMode]? = nil, router: PaneLocationRouter) {
         self.paneID = paneID
         self.tabs = PaneTabs(locations: tabLocations, activeIndex: activeTabIndex,
-                             home: .local(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)))
+                             home: .local(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)),
+                             viewModes: tabViewModes)
         self.sort = sort
         self.showHiddenFiles = showHidden
         self.router = router
@@ -155,9 +202,16 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged(_:))
+        branchCancelButton.bezelStyle = .rounded
+        branchCancelButton.setAccessibilityIdentifier("pane-\(paneID)-branch-cancel")
+        branchCancelButton.setAccessibilityLabel("Cancel branch listing")
+        branchCancelButton.target = self
+        branchCancelButton.action = #selector(cancelBranchFromButton(_:))
+        branchCancelButton.isHidden = true
         header.addArrangedSubview(locationMenu)
         header.addArrangedSubview(pathField)
         header.addArrangedSubview(filterField)
+        header.addArrangedSubview(branchCancelButton)
         tabStrip.orientation = .horizontal
         tabStrip.distribution = .fill
         tabStrip.spacing = 4
@@ -191,6 +245,12 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             }
             table.addTableColumn(column)
         }
+        let branchPathColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("path"))
+        branchPathColumn.title = "Path"
+        branchPathColumn.width = 180
+        branchPathColumn.minWidth = 100
+        branchPathColumn.isHidden = true
+        table.addTableColumn(branchPathColumn)
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.style = .fullWidth
         table.rowHeight = 20
@@ -200,11 +260,22 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         table.setAccessibilityIdentifier("\(paneID)-pane-table")
         table.dataSource = self
         table.delegate = self
+        collectionView.setAccessibilityIdentifier("pane-\(paneID)-collection-view")
+        collectionView.collectionViewLayout = collectionLayout
+        collectionView.dataSource = self
+        collectionView.delegate = self
+        collectionView.isSelectable = true
+        collectionView.allowsMultipleSelection = true
+        collectionView.register(PaneCollectionViewItem.self, forItemWithIdentifier: PaneCollectionViewItem.reuseIdentifier)
+        collectionView.onActivate = { [weak self] in self?.onActivate?() }
+        collectionView.onForwardKey = { [weak self] event in self?.table.keyDown(with: event) }
+        collectionView.onBriefNavigation = { [weak self] event in self?.moveBriefCursor(with: event) ?? false }
         status.setAccessibilityIdentifier("pane-\(paneID)-status")
         table.allowsMultipleSelection = true
         table.onActivate = { [weak self] in self?.onActivate?() }
         table.onSwitchPane = { [weak self] in self?.onSwitchPane?() }
         table.onOpen = { [weak self] in self?.openSelected(nil) }
+        table.onCancelBranch = { [weak self] in self?.cancelBranchListing() ?? false }
         table.onGoUp = { [weak self] in self?.goUp() }
         table.onQuickLook = { [weak self] in self?.toggleQuickLook() }
         table.onRefresh = { [weak self] in self?.refresh() }
@@ -236,12 +307,47 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         table.target = self
         scrollView.documentView = table
         scrollView.hasVerticalScroller = true
+        collectionScrollView.documentView = collectionView
+        collectionScrollView.hasVerticalScroller = true
+        collectionScrollView.hasHorizontalScroller = true
+        collectionLayout.scrollDirection = .vertical
+        collectionLayout.minimumLineSpacing = 8
+        collectionLayout.minimumInteritemSpacing = 8
+        collectionLayout.itemSize = NSSize(width: 180, height: 20)
+        thumbnailControls.orientation = .horizontal
+        thumbnailControls.alignment = .centerY
+        thumbnailControls.spacing = 8
+        thumbnailControls.setAccessibilityIdentifier("pane-\(paneID)-thumbnail-controls")
+        thumbnailSizeSlider.controlSize = .small
+        thumbnailSizeSlider.isContinuous = true
+        thumbnailSizeSlider.target = self
+        thumbnailSizeSlider.action = #selector(thumbnailSizeChanged(_:))
+        thumbnailSizeSlider.setAccessibilityIdentifier("pane-\(paneID)-thumbnail-size")
+        thumbnailControls.addArrangedSubview(NSTextField(labelWithString: "Thumbnail size"))
+        thumbnailControls.addArrangedSubview(thumbnailSizeSlider)
+        thumbnailControls.addArrangedSubview(thumbnailSizeLabel)
+        thumbnailControls.isHidden = true
+        contentHost.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        collectionScrollView.translatesAutoresizingMaskIntoConstraints = false
+        contentHost.addSubview(scrollView)
+        contentHost.addSubview(collectionScrollView)
+        NSLayoutConstraint.activate([
+            scrollView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            scrollView.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor),
+            collectionScrollView.leadingAnchor.constraint(equalTo: contentHost.leadingAnchor),
+            collectionScrollView.trailingAnchor.constraint(equalTo: contentHost.trailingAnchor),
+            collectionScrollView.topAnchor.constraint(equalTo: contentHost.topAnchor),
+            collectionScrollView.bottomAnchor.constraint(equalTo: contentHost.bottomAnchor)
+        ])
         status.alignment = .left
         status.font = .systemFont(ofSize: 10)
         status.lineBreakMode = .byTruncatingTail
         status.textColor = .secondaryLabelColor
 
-        let stack = NSStackView(views: [tabStrip, header, scrollView, status])
+        let stack = NSStackView(views: [tabStrip, header, thumbnailControls, contentHost, status])
         stack.orientation = .vertical
         stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -255,10 +361,12 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             tabStrip.heightAnchor.constraint(equalToConstant: 26),
             header.heightAnchor.constraint(equalToConstant: 28),
             status.heightAnchor.constraint(equalToConstant: 18),
+            thumbnailControls.heightAnchor.constraint(equalToConstant: 26),
             locationMenu.widthAnchor.constraint(equalToConstant: 160),
             filterField.widthAnchor.constraint(equalToConstant: 120)
         ])
         view = root
+        updatePresentation()
         updateTabStrip()
         updatePathDisplay()
     }
@@ -270,6 +378,357 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     override func viewDidLayout() {
         super.viewDidLayout()
         updateResponsiveColumns()
+    }
+
+    private var usesCollectionPresentation: Bool { branchState == nil && tabs.activeViewMode != .full }
+    private var currentSelectedIndexes: IndexSet {
+        if usesCollectionPresentation {
+            return IndexSet(collectionView.selectionIndexPaths.compactMap { $0.section == 0 ? $0.item : nil })
+        }
+        return table.selectedRowIndexes
+    }
+    private var currentCursorIndex: Int {
+        if usesCollectionPresentation { return collectionView.selectionIndexPaths.map(\.item).min() ?? -1 }
+        return table.selectedRow
+    }
+    private func recomputeSelectedStatistics(for indexes: IndexSet) {
+        trackedSelectedRows = indexes
+        let selectedRegularCount = indexes.count - (visibleEntries.first?.name == ".." && indexes.contains(0) ? 1 : 0)
+        if selectedRegularCount == visibleStatistics.entryCount {
+            selectedStatistics = visibleStatistics
+            return
+        }
+        selectedStatistics = PaneEntryStatistics()
+        for row in indexes where visibleEntries.indices.contains(row) {
+            let entry = visibleEntries[row]
+            if entry.name != ".." { selectedStatistics.add(entry, recursiveSize: recursiveSizes[entry.id] ?? 0) }
+        }
+    }
+    private func updateSelectedStatistics(for indexes: IndexSet) {
+        let selectedRegularCount = indexes.count - (visibleEntries.first?.name == ".." && indexes.contains(0) ? 1 : 0)
+        if selectedRegularCount == visibleStatistics.entryCount {
+            selectedIDs = Set(visibleEntries.lazy.filter { $0.name != ".." }.map(\.id))
+            selectedStatistics = visibleStatistics
+            trackedSelectedRows = indexes
+            return
+        }
+        let removed = trackedSelectedRows.subtracting(indexes)
+        let added = indexes.subtracting(trackedSelectedRows)
+        for row in removed where visibleEntries.indices.contains(row) {
+            let entry = visibleEntries[row]
+            guard entry.name != ".." else { continue }
+            selectedIDs.remove(entry.id)
+            selectedStatistics.remove(entry, recursiveSize: recursiveSizes[entry.id] ?? 0)
+        }
+        for row in added where visibleEntries.indices.contains(row) {
+            let entry = visibleEntries[row]
+            guard entry.name != ".." else { continue }
+            selectedIDs.insert(entry.id)
+            selectedStatistics.add(entry, recursiveSize: recursiveSizes[entry.id] ?? 0)
+        }
+        trackedSelectedRows = indexes
+    }
+    func setViewMode(_ mode: PaneViewMode) {
+        let wasBranchView = branchState != nil
+        if wasBranchView { cancelBranchView() }
+        guard tabs.activeViewMode != mode || wasBranchView else { return }
+        tabs.activeViewMode = mode
+        updatePresentation()
+        if wasBranchView { loadDirectory() } else { updateVisibleRows() }
+        onNavigationChanged?()
+        onViewModeChanged?()
+    }
+    private func updatePresentation() {
+        guard isViewLoaded else { return }
+        cancelThumbnailRequests()
+        let useCollection = usesCollectionPresentation
+        scrollView.isHidden = useCollection
+        collectionScrollView.isHidden = !useCollection
+        thumbnailControls.isHidden = !useCollection || tabs.activeViewMode != .thumbnails
+        if let pathColumn = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path")),
+           pathColumn.isHidden != (branchState == nil) {
+            table.reloadData()
+            pathColumn.isHidden = branchState == nil
+        }
+        collectionView.mode = tabs.activeViewMode
+        let brief = useCollection && tabs.activeViewMode == .brief
+        collectionLayout.scrollDirection = brief ? .horizontal : .vertical
+        if brief {
+            collectionLayout.itemSize = NSSize(width: 180, height: 20)
+        } else {
+            let size = CGFloat(thumbnailSizeSlider.doubleValue)
+            collectionLayout.itemSize = NSSize(width: size + 16, height: size + 48)
+        }
+        collectionScrollView.hasVerticalScroller = !brief
+        collectionScrollView.hasHorizontalScroller = brief
+        if case .local = navigation.location {
+            thumbnailSizeSlider.isEnabled = true
+            thumbnailSizeLabel.stringValue = "\(Int(thumbnailSizeSlider.doubleValue)) px"
+        } else {
+            thumbnailSizeSlider.isEnabled = false
+            thumbnailSizeLabel.stringValue = "Icons only"
+        }
+        collectionLayout.invalidateLayout()
+        collectionView.reloadData()
+        applySelectionFromIDs()
+    }
+    private func cancelThumbnailRequests() {
+        for request in thumbnailRequests.values { QLThumbnailGenerator.shared.cancel(request.request) }
+        thumbnailRequests.removeAll()
+    }
+    private func cancelBranchView() {
+        branchTask?.cancel()
+        branchTask = nil
+        branchState = nil
+        branchPaths.removeAll()
+        branchPendingEntries.removeAll()
+        branchPendingPaths.removeAll()
+        branchCancelButton.isHidden = true
+    }
+    func toggleBranchView(selectedOnly: Bool) {
+        if branchState != nil {
+            cancelBranchView()
+            sourceEntries = []
+            visibleEntries = []
+            selectedIDs = []
+            updatePresentation()
+            loadDirectory()
+            return
+        }
+        guard case .local(let rootURL) = navigation.location else {
+            setStatus("Branch view is available only for local locations.")
+            return
+        }
+        let roots: [BranchViewRoot]
+        if selectedOnly {
+            let selectedDirectories = selectedEntries.filter { $0.isDirectory && $0.name != ".." }
+            roots = selectedDirectories.compactMap { branchRoot(for: $0, under: rootURL) }
+            guard !roots.isEmpty else {
+                setStatus("Select one or more local directories for selected-only branch view.")
+                return
+            }
+        } else {
+            roots = [BranchViewRoot(url: rootURL.standardizedFileURL, relativePrefix: "")]
+        }
+        startBranchView(selectedOnly: selectedOnly, roots: roots)
+    }
+    private func branchRoot(for entry: PaneEntry, under rootURL: URL) -> BranchViewRoot? {
+        guard entry.isDirectory, case .local(let url) = entry.reference else { return nil }
+        let rootPath = rootURL.standardizedFileURL.path
+        let selectedPath = url.standardizedFileURL.path
+        let rootPrefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
+        guard selectedPath == rootPath || selectedPath.hasPrefix(rootPrefix) else { return nil }
+        let prefix = selectedPath == rootPath ? "" : String(selectedPath.dropFirst(rootPrefix.count))
+        return BranchViewRoot(url: url.standardizedFileURL, relativePrefix: prefix)
+    }
+    private func restartBranchView() {
+        guard let state = branchState else { return }
+        let selectedOnly = state.selectedOnly
+        let roots = state.roots
+        cancelBranchView()
+        startBranchView(selectedOnly: selectedOnly, roots: roots)
+    }
+    private func startBranchView(selectedOnly: Bool, roots: [BranchViewRoot]) {
+        let requestID = UUID()
+        branchState = BranchViewState(selectedOnly: selectedOnly, roots: roots, requestID: requestID)
+        branchPaths.removeAll()
+        branchPendingEntries.removeAll()
+        branchPendingPaths.removeAll()
+        branchLastFlush = .distantPast
+        sourceEntries = []
+        visibleEntries = []
+        visibleStatistics = PaneEntryStatistics()
+        selectedStatistics = PaneEntryStatistics()
+        trackedSelectedRows = []
+        selectedIDs = []
+        branchCancelButton.isHidden = false
+        updatePresentation()
+        updateVisibleRows()
+        let receiveBatch: @MainActor @Sendable ([PaneEntry], [PaneEntryID: String], Int) -> Void = { [weak self] entries, paths, total in
+            guard let self, var state = self.branchState, state.requestID == requestID, state.isLoading else { return }
+            self.branchPendingEntries.append(contentsOf: entries)
+            self.branchPendingPaths.merge(paths, uniquingKeysWith: { _, new in new })
+            state.entryCount = total
+            self.branchState = state
+            if self.branchPendingEntries.count >= 512 || Date().timeIntervalSince(self.branchLastFlush) >= 0.2 {
+                self.flushBranchPendingEntries()
+            } else {
+                self.updateStatus()
+            }
+        }
+        let task = Task.detached(priority: .userInitiated) { () throws -> BranchViewCompletion in
+            var seen = Set<String>()
+            var entryCount = 0
+            var truncated = false
+            var inaccessibleDirectories: [URL] = []
+            for root in roots {
+                try Task.checkCancellation()
+                let remaining = 100_000 - entryCount
+                guard remaining > 0 else { truncated = true; break }
+                let result = try BranchListing.list(root: root.url, includeDirectories: true,
+                                                    maxEntries: remaining, batchSize: 128) { batch in
+                    var paneEntries: [PaneEntry] = []
+                    var paths: [PaneEntryID: String] = [:]
+                    for branchEntry in batch {
+                        let url = branchEntry.url.standardizedFileURL
+                        guard seen.insert(url.path).inserted else { continue }
+                        entryCount += 1
+                        let relativePath = root.relativePrefix.isEmpty
+                            ? branchEntry.relativePath
+                            : root.relativePrefix + "/" + branchEntry.relativePath
+                        let parentPath = (relativePath as NSString).deletingLastPathComponent
+                        let path = parentPath == "." ? "" : parentPath
+                        let id = PaneEntryID.local(url.path)
+                        paneEntries.append(PaneEntry(
+                            id: id,
+                            reference: .local(url),
+                            name: branchEntry.name,
+                            kind: branchEntry.isDirectory ? .directory : .file,
+                            size: UInt64(max(0, branchEntry.size)),
+                            modifiedAt: branchEntry.modifiedAt
+                        ))
+                        paths[id] = path
+                    }
+                    guard !paneEntries.isEmpty else { return }
+                    DispatchQueue.main.sync {
+                        MainActor.assumeIsolated {
+                            receiveBatch(paneEntries, paths, entryCount)
+                        }
+                    }
+                }
+                truncated = truncated || result.truncated
+                inaccessibleDirectories.append(contentsOf: result.inaccessibleDirectories)
+            }
+            return BranchViewCompletion(entryCount: entryCount, truncated: truncated,
+                                        inaccessibleDirectories: inaccessibleDirectories)
+        }
+        branchTask = task
+        Task { @MainActor [weak self] in
+            do {
+                let completion = try await task.value
+                guard let self, var state = self.branchState, state.requestID == requestID else { return }
+                self.flushBranchPendingEntries()
+                state.entryCount = completion.entryCount
+                state.truncated = completion.truncated
+                state.inaccessibleDirectories = completion.inaccessibleDirectories
+                state.isLoading = false
+                self.branchState = state
+                self.branchTask = nil
+                self.branchCancelButton.isHidden = true
+                self.updateStatus()
+            } catch is CancellationError {
+                guard let self, var state = self.branchState, state.requestID == requestID, state.isLoading else { return }
+                self.flushBranchPendingEntries()
+                state.entryCount = self.sourceEntries.count
+                state.isLoading = false
+                state.cancelled = true
+                self.branchState = state
+                self.branchTask = nil
+                self.branchCancelButton.isHidden = true
+                self.updateStatus()
+            } catch {
+                guard let self, var state = self.branchState, state.requestID == requestID else { return }
+                self.flushBranchPendingEntries()
+                state.isLoading = false
+                self.branchState = state
+                self.branchTask = nil
+                self.branchCancelButton.isHidden = true
+                self.setStatus("Branch view failed: \(error.localizedDescription)")
+            }
+        }
+    }
+    @discardableResult
+    private func cancelBranchListing() -> Bool {
+        guard var state = branchState, state.isLoading else { return false }
+        branchTask?.cancel()
+        branchTask = nil
+        flushBranchPendingEntries()
+        state.entryCount = sourceEntries.count
+        state.isLoading = false
+        state.cancelled = true
+        branchState = state
+        branchCancelButton.isHidden = true
+        updateStatus()
+        return true
+    }
+    @objc private func cancelBranchFromButton(_ sender: Any?) { _ = cancelBranchListing() }
+    private func flushBranchPendingEntries() {
+        guard !branchPendingEntries.isEmpty else { return }
+        let pending = branchPendingEntries
+        branchPendingEntries.removeAll(keepingCapacity: true)
+        branchPaths.merge(branchPendingPaths, uniquingKeysWith: { _, new in new })
+        branchPendingPaths.removeAll(keepingCapacity: true)
+        sourceEntries.append(contentsOf: pending)
+        let query = filterField.stringValue
+        visibleEntries.append(contentsOf: pending.filter {
+            (showHiddenFiles || !$0.name.hasPrefix(".")) &&
+            (query.isEmpty || $0.name.range(of: query, options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")) != nil)
+        })
+        branchLastFlush = Date()
+        table.reloadData()
+        updateStatus()
+    }
+    
+    private func applySelectionFromIDs() {
+        let indexes = selectedIDs.isEmpty ? IndexSet() : IndexSet(visibleEntries.indices.filter { selectedIDs.contains(visibleEntries[$0].id) })
+        isUpdatingCollectionSelection = true
+        if usesCollectionPresentation {
+            collectionView.selectionIndexPaths = Set(indexes.map { IndexPath(item: $0, section: 0) })
+        } else {
+            table.selectRowIndexes(indexes, byExtendingSelection: false)
+        }
+        isUpdatingCollectionSelection = false
+        recomputeSelectedStatistics(for: indexes)
+    }
+    private func setSelectedRows(_ indexes: IndexSet, extending: Bool = false) {
+        var desired = extending ? currentSelectedIndexes : IndexSet()
+        if extending { desired.formUnion(indexes) } else { desired = indexes }
+        isUpdatingCollectionSelection = true
+        if usesCollectionPresentation {
+            collectionView.selectionIndexPaths = Set(desired.map { IndexPath(item: $0, section: 0) })
+            if let last = indexes.last {
+                let position: NSCollectionView.ScrollPosition = tabs.activeViewMode == .brief ? .centeredHorizontally : .nearestVerticalEdge
+                collectionView.scrollToItems(at: [IndexPath(item: last, section: 0)], scrollPosition: position)
+            }
+        } else {
+            table.selectRowIndexes(desired, byExtendingSelection: false)
+            if let last = indexes.last { table.scrollRowToVisible(last) }
+        }
+        isUpdatingCollectionSelection = false
+        selectedIDs = Set(desired.compactMap { row in
+            guard visibleEntries.indices.contains(row), visibleEntries[row].name != ".." else { return nil }
+            return visibleEntries[row].id
+        })
+        recomputeSelectedStatistics(for: desired)
+        updateStatus()
+        onCursorChanged?()
+    }
+    private func moveBriefCursor(with event: NSEvent) -> Bool {
+        guard tabs.activeViewMode == .brief, branchState == nil else { return false }
+        let current = currentCursorIndex >= 0 ? currentCursorIndex : 0
+        let rowsPerColumn = max(1, Int(collectionView.bounds.height / max(collectionLayout.itemSize.height, 1)))
+        let next: Int
+        switch event.keyCode {
+        case 123: next = current - rowsPerColumn
+        case 124: next = current + rowsPerColumn
+        case 125: next = current + 1
+        case 126: next = current - 1
+        default: return false
+        }
+        guard visibleEntries.indices.contains(next) else { return true }
+        let shift = event.modifierFlags.contains(.shift)
+        if event.modifierFlags.contains(.command) {
+            var indexes = currentSelectedIndexes
+            if indexes.contains(next) { indexes.remove(next) } else { indexes.insert(next) }
+            setSelectedRows(indexes)
+        } else {
+            setSelectedRows(IndexSet(integer: next), extending: shift)
+        }
+        return true
+    }
+    @objc private func thumbnailSizeChanged(_ sender: NSSlider) {
+        cancelThumbnailRequests()
+        updatePresentation()
     }
 
     private func updateResponsiveColumns() {
@@ -303,7 +762,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         view.setAccessibilityLabel(active ? "Active pane" : "Inactive pane")
     }
 
-    func focusTable() { view.window?.makeFirstResponder(table) }
+    func focusTable() { view.window?.makeFirstResponder(focusView) }
     var terminalLocation: PaneLocation {
         guard let selected = selectedEntries.first, selected.isDirectory,
               let child = router.childLocation(for: selected, in: navigation.location) else { return navigation.location }
@@ -471,14 +930,13 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         return true
     }
     private func toggleCurrentMarkAndAdvance() {
-        let row = table.selectedRow >= 0 ? table.selectedRow : 0
+        let row = currentCursorIndex >= 0 ? currentCursorIndex : 0
         guard visibleEntries.indices.contains(row) else { return }
-        var selected = table.selectedRowIndexes
+        var selected = currentSelectedIndexes
         if selected.contains(row) { selected.remove(row) } else { selected.insert(row) }
-        table.selectRowIndexes(selected, byExtendingSelection: false)
+        setSelectedRows(selected)
         if row + 1 < visibleEntries.count {
-            table.selectRowIndexes(IndexSet(integer: row + 1), byExtendingSelection: true)
-            table.scrollRowToVisible(row + 1)
+            setSelectedRows(IndexSet(integer: row + 1), extending: true)
         }
     }
 
@@ -538,6 +996,9 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         case "date":
             cell.textField?.stringValue = entry.modifiedAt.map(modifiedDateFormatter.string(from:)) ?? ""
             cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        case "path":
+            cell.textField?.stringValue = branchPaths[entry.id] ?? ""
+            cell.textField?.font = .systemFont(ofSize: 11)
         default:
             cell.textField?.stringValue = entry.attributes ?? ""
             cell.textField?.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
@@ -546,11 +1007,88 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         return cell
     }
 
+    func numberOfSections(in collectionView: NSCollectionView) -> Int { 1 }
+    func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
+        visibleEntries.count
+    }
+    func collectionView(_ collectionView: NSCollectionView,
+                        itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
+        let item = collectionView.makeItem(withIdentifier: PaneCollectionViewItem.reuseIdentifier,
+                                           for: indexPath) as! PaneCollectionViewItem
+        let entry = visibleEntries[indexPath.item]
+        item.configure(entry: entry, mode: tabs.activeViewMode,
+                       thumbnailSize: CGFloat(thumbnailSizeSlider.doubleValue),
+                       paneID: paneID)
+        return item
+    }
+    func collectionView(_ collectionView: NSCollectionView, willDisplay item: NSCollectionViewItem,
+                        forRepresentedObjectAt indexPath: IndexPath) {
+        guard tabs.activeViewMode == .thumbnails, branchState == nil,
+              visibleEntries.indices.contains(indexPath.item),
+              let item = item as? PaneCollectionViewItem else { return }
+        requestThumbnail(for: visibleEntries[indexPath.item], row: indexPath.item, in: item)
+    }
+    func collectionView(_ collectionView: NSCollectionView, didEndDisplaying item: NSCollectionViewItem,
+                        forRepresentedObjectAt indexPath: IndexPath) {
+        guard let item = item as? PaneCollectionViewItem, let id = item.entryID else { return }
+        cancelThumbnail(for: id)
+    }
+    private func requestThumbnail(for entry: PaneEntry, row: Int, in item: PaneCollectionViewItem) {
+        guard case .local(let url) = entry.reference else { return }
+        let key = ThumbnailCacheKey(url: url, modifiedAt: entry.modifiedAt, size: entry.size)
+        if let cached = thumbnailCache.value(for: key), let image = NSImage(data: cached) {
+            item.showThumbnail(image, paneID: paneID)
+            return
+        }
+        guard thumbnailRequests[entry.id] == nil else { return }
+        let size = CGFloat(thumbnailSizeSlider.doubleValue)
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: size, height: size),
+            scale: view.window?.backingScaleFactor ?? 1,
+            representationTypes: [.thumbnail]
+        )
+        let requestID = UUID()
+        thumbnailRequests[entry.id] = ThumbnailRequest(id: requestID, request: request)
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] thumbnail, _ in
+            guard let imageData = thumbnail.flatMap({ pngData(from: $0.cgImage) }) else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.thumbnailRequests[entry.id]?.id == requestID else { return }
+                    self.thumbnailRequests.removeValue(forKey: entry.id)
+                }
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.thumbnailRequests[entry.id]?.id == requestID else { return }
+                self.thumbnailRequests.removeValue(forKey: entry.id)
+                self.thumbnailCache.insert(imageData, for: key)
+                guard self.tabs.activeViewMode == .thumbnails, self.branchState == nil,
+                      self.visibleEntries.indices.contains(row),
+                      self.visibleEntries[row].id == entry.id,
+                      let visibleItem = self.collectionView.item(at: IndexPath(item: row, section: 0)) as? PaneCollectionViewItem,
+                      let image = NSImage(data: imageData) else { return }
+                visibleItem.showThumbnail(image, paneID: self.paneID)
+            }
+        }
+    }
+    private func cancelThumbnail(for id: PaneEntryID) {
+        guard let pending = thumbnailRequests.removeValue(forKey: id) else { return }
+        QLThumbnailGenerator.shared.cancel(pending.request)
+    }
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !usesCollectionPresentation, !isUpdatingVisibleRows else { return }
         onActivate?()
-        selectedIDs = Set(table.selectedRowIndexes.compactMap { row in
-            visibleEntries.indices.contains(row) && visibleEntries[row].name != ".." ? visibleEntries[row].id : nil
-        })
+        let indexes = table.selectedRowIndexes
+        updateSelectedStatistics(for: indexes)
+        onCursorChanged?()
+        if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
+    }
+    func collectionViewSelectionDidChange(_ notification: Notification) {
+        guard usesCollectionPresentation, !isUpdatingCollectionSelection else { return }
+        onActivate?()
+        let indexes = currentSelectedIndexes
+        updateSelectedStatistics(for: indexes)
+        onCursorChanged?()
         if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
     }
 
@@ -581,7 +1119,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     @objc private func openSelected(_ sender: Any?) {
-        guard let entry = selectedEntries.first ?? (table.selectedRow >= 0 && visibleEntries.indices.contains(table.selectedRow) ? visibleEntries[table.selectedRow] : nil) else { return }
+        guard let entry = selectedEntries.first ?? cursorEntry else { return }
         if entry.name == ".." { goUp(); return }
         if entry.isDirectory {
             if let child = router.childLocation(for: entry, in: navigation.location) { navigate(.openLocation(child)) }
@@ -635,13 +1173,13 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     func goForward() { navigate(.forward) }
     func refresh(selecting name: String? = nil) {
         pendingSelectionName = name
+        refreshVolumeCapacity(force: true)
         loadDirectory(selecting: name)
     }
 
     private func selectPendingEntryIfAvailable(named name: String) {
         guard let row = visibleEntries.firstIndex(where: { $0.name == name }) else { return }
-        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        table.scrollRowToVisible(row)
+        setSelectedRows(IndexSet(integer: row))
     }
     func selectEntry(named name: String) {
         pendingSelectionName = name
@@ -711,8 +1249,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
     func openUnderCursorInNewTab(inOtherPane: Bool) {
         let location: PaneLocation
-        if visibleEntries.indices.contains(table.selectedRow),
-           let child = router.childLocation(for: visibleEntries[table.selectedRow], in: navigation.location) {
+        if let entry = cursorEntry,
+           let child = router.childLocation(for: entry, in: navigation.location) {
             location = child
         } else {
             location = navigation.location
@@ -728,11 +1266,13 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     func setCutEntries(_ references: [PaneEntryReference]) {
         cutEntryIDs = Set(sourceEntries.filter { entry in references.contains(entry.reference) }.map(\.id))
         table.reloadData()
+        collectionView.reloadData()
     }
 
     func clearCutEntries() {
         cutEntryIDs.removeAll()
         table.reloadData()
+        collectionView.reloadData()
     }
     func markEntries(named names: Set<String>) {
         let ids = Set(sourceEntries.filter { names.contains($0.name) && $0.name != ".." }.map(\.id))
@@ -742,6 +1282,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
 
     private func displayActiveTab() {
+        cancelBranchView()
+        cancelThumbnailRequests()
         listingTask?.cancel()
         stopWatching()
         generation = UUID()
@@ -751,8 +1293,13 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         currentCapabilities = []
         sourceEntries = []
         visibleEntries = []
+        visibleStatistics = PaneEntryStatistics()
+        selectedStatistics = PaneEntryStatistics()
+        trackedSelectedRows = []
         table.deselectAll(nil)
         table.reloadData()
+        collectionView.selectionIndexPaths = []
+        updatePresentation()
         updatePathDisplay()
         updateTabStrip()
         onNavigationChanged?()
@@ -762,42 +1309,51 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
     func updateVisibleRows() {
         guard !isUpdatingVisibleRows else { return }
+        visibleRowsTask?.cancel()
+        visibleRowsTask = nil
+        let requestID = UUID()
+        visibleRowsRequestID = requestID
+        let query = filterField.stringValue
+        let input = VisibleRowsInput(
+            sourceEntries: sourceEntries,
+            showHiddenFiles: showHiddenFiles,
+            showOnlySelected: showOnlySelected && branchState == nil,
+            selectedIDs: selectedIDs,
+            query: query,
+            sort: sort,
+            locale: Locale.current,
+            recursiveSizes: recursiveSizes,
+            preserveInputOrder: branchState != nil
+        )
+        if sourceEntries.count >= 1_000 && branchState == nil {
+            let task = Task.detached(priority: .userInitiated) { prepareVisibleRows(input) }
+            visibleRowsTask = task
+            status.stringValue = "Preparing view…"
+            Task { @MainActor [weak self] in
+                let prepared = await task.value
+                guard let self, self.visibleRowsRequestID == requestID else { return }
+                self.visibleRowsTask = nil
+                self.installVisibleRows(prepared, requestID: requestID)
+            }
+            return
+        }
+        installVisibleRows(prepareVisibleRows(input), requestID: requestID)
+    }
+
+    private func installVisibleRows(_ prepared: PreparedVisibleRows, requestID: UUID) {
+        guard visibleRowsRequestID == requestID, !isUpdatingVisibleRows else { return }
         isUpdatingVisibleRows = true
         defer { isUpdatingVisibleRows = false }
-        let query = filterField.stringValue
-        let filtered = sourceEntries.filter { entry in
-            (showHiddenFiles || !entry.name.hasPrefix(".")) &&
-            (!showOnlySelected || selectedIDs.contains(entry.id)) &&
-            (query.isEmpty || entry.name.range(of: query, options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")) != nil)
-        }
-        let locale = Locale.current
-        let ordered = filtered.sorted { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-            let comparison: ComparisonResult
-            switch sort.column {
-            case .name:
-                comparison = lhs.name.compare(rhs.name, options: [.caseInsensitive, .numeric], locale: locale)
-            case .extension:
-                comparison = URL(fileURLWithPath: lhs.name).pathExtension.compare(URL(fileURLWithPath: rhs.name).pathExtension, options: [.caseInsensitive, .numeric], locale: locale)
-            case .size:
-                let left = lhs.size ?? 0, right = rhs.size ?? 0
-                comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
-            case .date:
-                let left = lhs.modifiedAt ?? .distantPast, right = rhs.modifiedAt ?? .distantPast
-                comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
-            case .attributes:
-                comparison = (lhs.attributes ?? "").compare(rhs.attributes ?? "", options: [.caseInsensitive], locale: locale)
-            }
-            if comparison == .orderedSame { return lhs.name < rhs.name }
-            return sort.ascending ? comparison == .orderedAscending : comparison == .orderedDescending
-        }
-        visibleEntries = ordered
-        if let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
-        let visibleSelection = IndexSet(visibleEntries.indices.filter { selectedIDs.contains(visibleEntries[$0].id) })
+        visibleEntries = prepared.entries
+        visibleStatistics = prepared.statistics
+        if branchState == nil, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
+        if branchState != nil { visibleStatistics = PaneEntryStatistics(entries: visibleEntries) }
+        if usesCollectionPresentation { cancelThumbnailRequests() }
         table.reloadData()
-        table.selectRowIndexes(visibleSelection, byExtendingSelection: false)
+        collectionView.reloadData()
+        applySelectionFromIDs()
         updateStatus()
-        let labels = ["name": "Name", "extension": "Ext", "size": "Size", "date": "Date", "attributes": "Attributes"]
+        let labels = ["name": "Name", "extension": "Ext", "size": "Size", "date": "Date", "attributes": "Attributes", "path": "Path"]
         table.tableColumns.forEach { column in
             let identifier = column.identifier.rawValue
             column.title = (labels[identifier] ?? identifier) + (identifier == sort.column.rawValue ? (sort.ascending ? " ▲" : " ▼") : "")
@@ -822,26 +1378,67 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         }
     }
 
-    private func updateStatus() {
-        let files = visibleEntries.filter { $0.name != ".." }
-        let selected = selectedEntries
-        let fileCount = files.filter { !$0.isDirectory }.count
-        let folderCount = files.count - fileCount
-        let selectedFileCount = selected.filter { !$0.isDirectory }.count
-        let selectedFolderCount = selected.count - selectedFileCount
-        let sizeOf: (PaneEntry) -> Int64 = { entry in
-            if entry.isDirectory { return self.recursiveSizes[entry.id] ?? 0 }
-            return Int64(clamping: entry.size ?? 0)
+    private func refreshVolumeCapacity(for location: PaneLocation? = nil, force: Bool = false) {
+        let location = location ?? navigation.location
+        guard case .local(let url) = location else {
+            if location == navigation.location {
+                volumeCapacityRequestID = UUID()
+                volumeCapacityRefreshWork?.cancel()
+                volumeCapacityRefreshWork = nil
+                volumeCapacityURL = nil
+                volumeCapacityUpdatedAt = nil
+                volumeCapacityText = ""
+            }
+            return
         }
-        let selectedSize = selected.reduce(Int64(0)) { $0 + sizeOf($1) }
-        let totalSize = files.reduce(Int64(0)) { $0 + sizeOf($1) }
-        var capacityText = ""
-        if case .local(let url) = navigation.location {
-            let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
-            let free = values?.volumeAvailableCapacity.map { Self.displayBytes(Int64($0)) } ?? "?"
-            let total = values?.volumeTotalCapacity.map { Self.displayBytes(Int64($0)) } ?? "?"
-            capacityText = " · \(free) free of \(total)"
+        let standardizedURL = url.standardizedFileURL
+        if !force, volumeCapacityURL == standardizedURL,
+           let volumeCapacityUpdatedAt,
+           Date().timeIntervalSince(volumeCapacityUpdatedAt) < 60 {
+            return
         }
+        let requestID = UUID()
+        volumeCapacityRequestID = requestID
+        let task = Task.detached(priority: .utility) {
+            let values = try? standardizedURL.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
+            return (values?.volumeAvailableCapacity.map { Int64($0) },
+                    values?.volumeTotalCapacity.map { Int64($0) })
+        }
+        Task { @MainActor [weak self] in
+            let (available, total) = await task.value
+            let freeText = available.map(Self.displayBytes) ?? "?"
+            let totalText = total.map(Self.displayBytes) ?? "?"
+            let text = "\(freeText) free of \(totalText)"
+            guard let self, self.volumeCapacityRequestID == requestID,
+                  self.navigation.location == location else { return }
+            self.volumeCapacityURL = standardizedURL
+            self.volumeCapacityUpdatedAt = Date()
+            self.volumeCapacityText = text
+            self.updateStatus()
+            let work = DispatchWorkItem { [weak self] in self?.refreshVolumeCapacity(force: true) }
+            self.volumeCapacityRefreshWork?.cancel()
+            self.volumeCapacityRefreshWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: work)
+        }
+    }
+    func updateStatus() {
+        if let branchState {
+            let label = branchState.selectedOnly ? "Selected branch view" : "Branch view"
+            let loading = branchState.isLoading ? " scanned…" : (branchState.cancelled ? " cancelled" : "")
+            let truncated = branchState.truncated ? " · Truncated at 100,000 entries" : ""
+            let inaccessible = branchState.inaccessibleDirectories.isEmpty ? "" :
+                " · \(branchState.inaccessibleDirectories.count) inaccessible directories"
+            status.stringValue = "\(label): \(branchState.entryCount) entries\(loading)\(truncated)\(inaccessible)"
+            status.toolTip = branchState.inaccessibleDirectories.map(\.path).joined(separator: "\n")
+            return
+        }
+        let selectedSize = selectedStatistics.totalSize
+        let totalSize = visibleStatistics.totalSize
+        let selectedFileCount = selectedStatistics.fileCount
+        let selectedFolderCount = selectedStatistics.folderCount
+        let fileCount = visibleStatistics.fileCount
+        let folderCount = visibleStatistics.folderCount
+        let capacityText = volumeCapacityText.isEmpty ? "" : " · \(volumeCapacityText)"
         var suffix = ""
         if case .archive = navigation.location { suffix = " · read-only archive" }
         if case .remote = navigation.location { suffix = " · \(connectionState.message)" }
@@ -852,16 +1449,16 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
     func selectGroup(pattern: String, selecting: Bool) {
         let matcher = FileNamePattern.Matcher(patterns: pattern)
-        var indexes = table.selectedRowIndexes
+        var indexes = currentSelectedIndexes
         for (row, entry) in visibleEntries.enumerated() where entry.name != ".." && matcher.matches(entry.name) {
             if selecting { indexes.insert(row) } else { indexes.remove(row) }
         }
-        table.selectRowIndexes(indexes, byExtendingSelection: false)
+        setSelectedRows(indexes)
         updateStatus()
     }
     @discardableResult
     func selectEntries(named names: Set<String>, extendSelection: Bool = false) -> [String] {
-        var indexes = extendSelection ? table.selectedRowIndexes : IndexSet()
+        var indexes = extendSelection ? currentSelectedIndexes : IndexSet()
         var foundNames = Set<String>()
         var firstRow: Int?
         for (row, entry) in visibleEntries.enumerated()
@@ -870,21 +1467,19 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             foundNames.insert(entry.name)
             firstRow = firstRow ?? row
         }
-        table.selectRowIndexes(indexes, byExtendingSelection: false)
-        selectedIDs = Set(indexes.compactMap { row in
-            guard visibleEntries.indices.contains(row), visibleEntries[row].name != ".." else { return nil }
-            return visibleEntries[row].id
-        })
-        if let firstRow { table.scrollRowToVisible(firstRow) }
-        updateStatus()
+        setSelectedRows(indexes)
+        if let firstRow, usesCollectionPresentation {
+            let position: NSCollectionView.ScrollPosition = tabs.activeViewMode == .brief ? .centeredHorizontally : .nearestVerticalEdge
+            collectionView.scrollToItems(at: [IndexPath(item: firstRow, section: 0)], scrollPosition: position)
+        }
         return names.subtracting(foundNames).sorted()
     }
 
     func invertSelection() {
-        let selected = table.selectedRowIndexes
+        let selected = currentSelectedIndexes
         var indexes = IndexSet()
         for row in visibleEntries.indices where visibleEntries[row].name != ".." && !selected.contains(row) { indexes.insert(row) }
-        table.selectRowIndexes(indexes, byExtendingSelection: false)
+        setSelectedRows(indexes)
         updateStatus()
     }
     private func navigate(_ action: NavigationAction) {
@@ -1035,6 +1630,16 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     private func loadDirectory(using plan: NavigationPlan? = nil, statusMessage: String? = nil, selecting selectionName: String? = nil) {
+        if branchState != nil {
+            if plan == nil {
+                restartBranchView()
+                return
+            }
+            cancelBranchView()
+        }
+        visibleRowsTask?.cancel()
+        visibleRowsTask = nil
+        visibleRowsRequestID = UUID()
         listingTask?.cancel()
         recursiveSizeRequest = UUID()
         recursiveSizeTask?.cancel()
@@ -1043,6 +1648,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         let request = UUID()
         generation = request
         let destination = plan?.destination ?? navigation.location
+        refreshVolumeCapacity(for: destination)
         status.stringValue = statusMessage ?? (plan == nil ? "Loading…" : "Loading \(router.displayString(for: destination))…")
         listingTask = Task { [weak self] in
             guard let self else { return }
@@ -1071,6 +1677,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
                         var navigation = self.navigation
                         try navigation.commit(plan)
                         self.navigation = navigation
+                        refreshVolumeCapacity(for: navigation.location)
                     } catch {
                         setStatus("\(router.displayString(for: destination)): \(error.localizedDescription)")
                         startWatching(navigation.location)
@@ -1210,4 +1817,248 @@ private final class AppearanceAwareTableHeaderCell: NSTableHeaderCell {
         textColor = isDark ? .white : .black
         super.draw(withFrame: cellFrame, in: controlView)
     }
+}
+
+@MainActor
+private final class CommanderPaneCollectionView: NSCollectionView {
+    var mode: PaneViewMode = .full
+    var onActivate: (() -> Void)?
+    var onForwardKey: ((NSEvent) -> Void)?
+    var onBriefNavigation: ((NSEvent) -> Bool)?
+
+    override func mouseDown(with event: NSEvent) {
+        onActivate?()
+        super.mouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        onActivate?()
+        if mode == .brief, onBriefNavigation?(event) == true { return }
+        if mode == .thumbnails, [123, 124, 125, 126].contains(event.keyCode) {
+            super.keyDown(with: event)
+        } else if let onForwardKey {
+            onForwardKey(event)
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+}
+
+@MainActor
+private final class PaneCollectionViewItem: NSCollectionViewItem {
+    static let reuseIdentifier = NSUserInterfaceItemIdentifier("pane-entry-collection-item")
+    private let stack = NSStackView()
+    private let thumbnailImageView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var paneID = ""
+    private var entryName = ""
+    var entryID: PaneEntryID?
+    private var thumbnailWidthConstraint: NSLayoutConstraint?
+    private var thumbnailHeightConstraint: NSLayoutConstraint?
+
+    override func loadView() {
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        thumbnailImageView.imageScaling = .scaleProportionallyDown
+        titleLabel.lineBreakMode = .byTruncatingTail
+        let width = thumbnailImageView.widthAnchor.constraint(equalToConstant: 96)
+        let height = thumbnailImageView.heightAnchor.constraint(equalToConstant: 96)
+        NSLayoutConstraint.activate([width, height])
+        thumbnailWidthConstraint = width
+        thumbnailHeightConstraint = height
+        titleLabel.maximumNumberOfLines = 2
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        stack.addArrangedSubview(thumbnailImageView)
+        stack.addArrangedSubview(titleLabel)
+        view = stack
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        entryID = nil
+        thumbnailImageView.image = nil
+        thumbnailImageView.isHidden = false
+    }
+
+    func configure(entry: PaneEntry, mode: PaneViewMode, thumbnailSize: CGFloat, paneID: String) {
+        self.entryID = entry.id
+        self.paneID = paneID
+        entryName = entry.name
+        titleLabel.stringValue = entry.name
+        stack.orientation = mode == .thumbnails ? .vertical : .horizontal
+        stack.alignment = mode == .thumbnails ? .centerX : .centerY
+        stack.spacing = mode == .thumbnails ? 6 : 4
+        thumbnailImageView.isHidden = mode == .brief
+        titleLabel.maximumNumberOfLines = mode == .brief ? 1 : 2
+        titleLabel.alignment = mode == .thumbnails ? .center : .left
+        titleLabel.setAccessibilityLabel(entry.name)
+        thumbnailImageView.setAccessibilityLabel("Icon for \(entry.name)")
+        thumbnailImageView.setAccessibilityIdentifier("thumbnail-icon-\(paneID)-\(entry.name)")
+        let icon: String
+        switch entry.reference {
+        case .local:
+            icon = entry.isDirectory ? "folder" : "doc"
+        case .archive:
+            icon = "archivebox"
+        case .remote:
+            icon = "network"
+        }
+        thumbnailImageView.image = NSImage(systemSymbolName: icon, accessibilityDescription: "Icon for \(entry.name)")
+        thumbnailWidthConstraint?.constant = thumbnailSize
+        thumbnailHeightConstraint?.constant = thumbnailSize
+
+        view.setAccessibilityIdentifier("pane-\(paneID)-item-\(entry.name)")
+    }
+
+    func showThumbnail(_ image: NSImage, paneID: String) {
+        thumbnailImageView.image = image
+        thumbnailImageView.setAccessibilityIdentifier("thumbnail-real-\(paneID)-\(entryName)")
+    }
+}
+
+private struct ThumbnailRequest {
+    let id: UUID
+    let request: QLThumbnailGenerator.Request
+}
+
+private struct BranchViewRoot: Sendable {
+    let url: URL
+    let relativePrefix: String
+}
+
+private struct BranchViewState {
+    let selectedOnly: Bool
+    let roots: [BranchViewRoot]
+    let requestID: UUID
+    var entryCount = 0
+    var isLoading = true
+    var cancelled = false
+    var truncated = false
+    var inaccessibleDirectories: [URL] = []
+}
+
+private struct BranchViewCompletion: Sendable {
+    let entryCount: Int
+    let truncated: Bool
+    let inaccessibleDirectories: [URL]
+}
+
+private struct PaneEntryStatistics: Sendable {
+    var entryCount = 0
+    var fileCount = 0
+    var folderCount = 0
+    var totalSize: Int64 = 0
+
+    init(entries: [PaneEntry] = [], recursiveSizes: [PaneEntryID: Int64] = [:]) {
+        for entry in entries { add(entry, recursiveSize: recursiveSizes[entry.id] ?? 0) }
+    }
+
+    mutating func add(_ entry: PaneEntry, recursiveSize: Int64) {
+        guard entry.name != ".." else { return }
+        entryCount += 1
+        if entry.isDirectory {
+            folderCount += 1
+            totalSize = saturatedAdd(totalSize, recursiveSize)
+        } else {
+            fileCount += 1
+            totalSize = saturatedAdd(totalSize, Int64(clamping: entry.size ?? 0))
+        }
+    }
+
+    mutating func remove(_ entry: PaneEntry, recursiveSize: Int64) {
+        guard entry.name != ".." else { return }
+        entryCount = max(0, entryCount - 1)
+        if entry.isDirectory {
+            folderCount = max(0, folderCount - 1)
+            totalSize = max(0, totalSize - recursiveSize)
+        } else {
+            fileCount = max(0, fileCount - 1)
+            totalSize = max(0, totalSize - Int64(clamping: entry.size ?? 0))
+        }
+    }
+
+    private func saturatedAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (result, overflow) = lhs.addingReportingOverflow(rhs)
+        return overflow ? Int64.max : result
+    }
+}
+
+private struct VisibleRowsInput: Sendable {
+    let sourceEntries: [PaneEntry]
+    let showHiddenFiles: Bool
+    let showOnlySelected: Bool
+    let selectedIDs: Set<PaneEntryID>
+    let query: String
+    let sort: DirectorySort
+    let locale: Locale
+    let recursiveSizes: [PaneEntryID: Int64]
+    let preserveInputOrder: Bool
+}
+
+private struct PreparedVisibleRows: Sendable {
+    let entries: [PaneEntry]
+    let statistics: PaneEntryStatistics
+}
+
+private func prepareVisibleRows(_ input: VisibleRowsInput) -> PreparedVisibleRows {
+    var entries: [PaneEntry] = []
+    entries.reserveCapacity(input.sourceEntries.count)
+    for entry in input.sourceEntries {
+        if Task.isCancelled { return PreparedVisibleRows(entries: [], statistics: PaneEntryStatistics()) }
+        guard (input.showHiddenFiles || !entry.name.hasPrefix(".")),
+              (!input.showOnlySelected || input.selectedIDs.contains(entry.id)),
+              (input.query.isEmpty || entry.name.range(of: input.query, options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")) != nil) else { continue }
+        entries.append(entry)
+    }
+    if !input.preserveInputOrder {
+        if input.sort.column == .extension {
+            var decorated = entries.map { ($0, ($0.name as NSString).pathExtension) }
+            decorated.sort {
+                comparePaneEntries($0.0, $1.0, sort: input.sort, locale: input.locale,
+                                   leftExtension: $0.1, rightExtension: $1.1)
+            }
+            entries = decorated.map(\.0)
+        } else {
+            entries.sort { comparePaneEntries($0, $1, sort: input.sort, locale: input.locale) }
+        }
+    }
+    return PreparedVisibleRows(entries: entries,
+                              statistics: PaneEntryStatistics(entries: entries, recursiveSizes: input.recursiveSizes))
+}
+
+private func comparePaneEntries(_ lhs: PaneEntry, _ rhs: PaneEntry, sort: DirectorySort,
+                                locale: Locale, leftExtension: String? = nil,
+                                rightExtension: String? = nil) -> Bool {
+    if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+    let comparison: ComparisonResult
+    switch sort.column {
+    case .name:
+        comparison = lhs.name.compare(rhs.name, options: [.caseInsensitive, .numeric], locale: locale)
+    case .extension:
+        comparison = (leftExtension ?? "").compare(rightExtension ?? "", options: [.caseInsensitive, .numeric], locale: locale)
+    case .size:
+        let left = lhs.size ?? 0, right = rhs.size ?? 0
+        comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
+    case .date:
+        let left = lhs.modifiedAt ?? .distantPast, right = rhs.modifiedAt ?? .distantPast
+        comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
+    case .attributes:
+        comparison = (lhs.attributes ?? "").compare(rhs.attributes ?? "", options: [.caseInsensitive], locale: locale)
+    }
+    if comparison == .orderedSame { return lhs.name < rhs.name }
+    return sort.ascending ? comparison == .orderedAscending : comparison == .orderedDescending
+}
+
+private func pngData(from image: CGImage) -> Data? {
+    let mutableData = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(
+        mutableData,
+        UTType.png.identifier as CFString,
+        1,
+        nil
+    ) else { return nil }
+    CGImageDestinationAddImage(destination, image, nil)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return mutableData as Data
 }

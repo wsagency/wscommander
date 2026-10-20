@@ -1,4 +1,5 @@
 import AppKit
+import QuickLookUI
 import UniformTypeIdentifiers
 import WscommanderCore
 import Darwin
@@ -168,6 +169,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var isTerminating = false
     private var clipboardCutReferences: [PaneEntryReference] = []
     private var filePromiseDelegates: [UUID: PaneFilePromiseDelegate] = [:]
+    private var quickViewController: QuickViewPaneViewController?
+    private var quickViewItem: NSSplitViewItem?
+    private var quickViewReplacedItem: NSSplitViewItem?
+    private var quickViewItemIndex: Int?
+    private var quickViewActivePaneIndex: Int?
+    private var quickViewUpdateWork: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -178,9 +185,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let saved = (try? store.load()) ?? WorkspaceState(leftLocation: .local(home), rightLocation: .local(home))
         showHiddenFiles = saved.showHiddenFiles
         leftPane = PaneViewController(paneID: "left", tabLocations: saved.leftTabLocations, activeTabIndex: saved.leftActiveTabIndex,
-                                      sort: saved.leftSort, showHidden: showHiddenFiles, recents: saved.recentLocations, router: locationRouter())
+                                      sort: saved.leftSort, showHidden: showHiddenFiles, recents: saved.recentLocations,
+                                      tabViewModes: saved.leftTabViewModes, router: locationRouter())
         rightPane = PaneViewController(paneID: "right", tabLocations: saved.rightTabLocations, activeTabIndex: saved.rightActiveTabIndex,
-                                       sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentLocations, router: locationRouter())
+                                       sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentLocations,
+                                       tabViewModes: saved.rightTabViewModes, router: locationRouter())
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
         UserDefaults.standard.register(defaults: ["WscommanderShowUserCommandBar": false])
@@ -389,10 +398,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func wire(_ pane: PaneViewController, index: Int) {
         pane.onActivate = { [weak self] in self?.setActivePane(index) }
         pane.onSwitchPane = { [weak self] in self?.switchPane() }
+        pane.onViewModeChanged = { [weak self] in self?.syncPaneViewModeToolbar() }
+        pane.onCursorChanged = { [weak self] in self?.scheduleQuickViewUpdate() }
         pane.onNavigationChanged = { [weak self] in
             guard let self else { return }
             self.persistWorkspace()
             self.refreshAdvancedBars()
+            self.syncPaneViewModeToolbar()
+            self.scheduleQuickViewUpdate()
         }
         pane.onReconnectRemote = { [weak self] profileID in self?.reconnectRemote(profileID) }
         pane.onCopy = { [weak self] in self?.copySelection() }
@@ -439,9 +452,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func disconnectRemoteCommand(_ sender: Any?) { disconnectRemote() }
 
     private func setActivePane(_ index: Int) {
+        if quickViewController != nil, quickViewActivePaneIndex != index { restoreQuickViewPane() }
         let tree = treePanelController
         if treePanelItem != nil { removeTreePanel() }
         activePaneIndex = index
+        syncPaneViewModeToolbar()
         leftPane?.setActive(index == 0)
         rightPane?.setActive(index == 1)
         refreshAdvancedBars()
@@ -838,6 +853,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     @objc private func quickLook(_ sender: Any?) { activePane.toggleQuickLook() }
+    @objc private func setPaneViewModeFromMenu(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? PaneViewMode else { return }
+        activePane.setViewMode(mode)
+    }
+    @objc private func toggleBranchView(_ sender: Any?) { activePane.toggleBranchView(selectedOnly: false) }
+    @objc private func toggleSelectedBranchView(_ sender: Any?) { activePane.toggleBranchView(selectedOnly: true) }
+    @objc private func toggleQuickViewPane(_ sender: Any?) {
+        if quickViewController != nil {
+            restoreQuickViewPane()
+            return
+        }
+        let inactivePane = activePaneIndex == 0 ? rightPane! : leftPane!
+        guard let index = splitController.splitViewItems.firstIndex(where: { $0.viewController === inactivePane }) else { return }
+        let originalItem = splitController.splitViewItems[index]
+        let previewController = QuickViewPaneViewController()
+        let previewItem = NSSplitViewItem(viewController: previewController)
+        previewItem.minimumThickness = 280
+        quickViewItemIndex = index
+        quickViewReplacedItem = originalItem
+        quickViewController = previewController
+        quickViewItem = previewItem
+        quickViewActivePaneIndex = activePaneIndex
+        splitController.removeSplitViewItem(originalItem)
+        splitController.insertSplitViewItem(previewItem, at: min(index, splitController.splitViewItems.count))
+        splitController.view.layoutSubtreeIfNeeded()
+        scheduleQuickViewUpdate()
+    }
+    private func restoreQuickViewPane() {
+        quickViewUpdateWork?.cancel()
+        quickViewUpdateWork = nil
+        guard let previewItem = quickViewItem,
+              let originalItem = quickViewReplacedItem,
+              let index = quickViewItemIndex else { return }
+        if splitController.splitViewItems.contains(previewItem) {
+            splitController.removeSplitViewItem(previewItem)
+        }
+        splitController.insertSplitViewItem(originalItem, at: min(index, splitController.splitViewItems.count))
+        quickViewController?.clear()
+        quickViewController = nil
+        quickViewItem = nil
+        quickViewReplacedItem = nil
+        quickViewItemIndex = nil
+        quickViewActivePaneIndex = nil
+        splitController.view.layoutSubtreeIfNeeded()
+    }
+    private func scheduleQuickViewUpdate() {
+        guard quickViewController != nil else { return }
+        quickViewUpdateWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let quickView = self.quickViewController else { return }
+            quickView.show(self.activePane.cursorEntry)
+        }
+        quickViewUpdateWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
+    }
 
     @objc private func revealInFinder(_ sender: Any?) {
         let selected = activePane.localURLs(for: activePane.selectedEntries)
@@ -1045,6 +1115,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let location = activePane.navigation.location
         let isLocal: Bool
         if case .local = location { isLocal = true } else { isLocal = false }
+        if menuItem.action == #selector(setPaneViewModeFromMenu(_:)) {
+            menuItem.state = (menuItem.representedObject as? PaneViewMode) == activePane.viewMode ? .on : .off
+            return true
+        }
+        if menuItem.action == #selector(toggleBranchView(_:)) {
+            menuItem.state = activePane.isBranchViewActive ? .on : .off
+            return activePane.canShowBranchView
+        }
+        if menuItem.action == #selector(toggleSelectedBranchView(_:)) {
+            menuItem.state = activePane.isBranchViewActive && activePane.canShowSelectedBranchView ? .on : .off
+            return activePane.canShowSelectedBranchView || activePane.isBranchViewActive
+        }
+        if menuItem.action == #selector(toggleQuickViewPane(_:)) {
+            menuItem.state = quickViewController == nil ? .off : .on
+            return true
+        }
         if menuItem.action == #selector(compareDirectories(_:)) {
             if case .local = leftPane.navigation.location, case .local = rightPane.navigation.location { return true }
             return false
@@ -1341,6 +1427,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             rightLocation: rightPane.navigation.location,
             leftTabLocations: leftPane.tabs.navigations.map(\.location),
             rightTabLocations: rightPane.tabs.navigations.map(\.location),
+            leftTabViewModes: leftPane.tabs.viewModes,
+            rightTabViewModes: rightPane.tabs.viewModes,
             leftSort: leftPane.sort,
             rightSort: rightPane.sort,
             windowX: window.frame.minX,
@@ -1363,7 +1451,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        let actions = ["back", "forward", "refresh", "newTab", "find", "batchRename", "operations", "hidden", "swap"].map { NSToolbarItem.Identifier(rawValue: $0) }
+        let actions = ["back", "forward", "refresh", "paneViewMode", "newTab", "find", "batchRename", "operations", "hidden", "swap"].map { NSToolbarItem.Identifier(rawValue: $0) }
         return Array(actions.prefix(3)) + [.flexibleSpace] + Array(actions.dropFirst(3))
     }
 
@@ -1372,6 +1460,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if itemIdentifier.rawValue == "paneViewMode" {
+            let item = NSToolbarItem(itemIdentifier: itemIdentifier)
+            let control = NSSegmentedControl(labels: ["Full", "Brief", "Thumb"],
+                                             trackingMode: .selectOne,
+                                             target: self,
+                                             action: #selector(paneViewModeToolbarAction(_:)))
+            control.controlSize = .small
+            control.setWidth(48, forSegment: 0)
+            control.setWidth(52, forSegment: 1)
+            control.setWidth(58, forSegment: 2)
+            control.selectedSegment = PaneViewMode.allCases.firstIndex(of: activePane.viewMode) ?? 0
+            control.setAccessibilityLabel("Active pane view mode")
+            item.label = "Pane View"
+            item.paletteLabel = "Pane View"
+            item.toolTip = "Change the active pane's view mode"
+            item.view = control
+            return item
+        }
         let definitions: [String: (String, String, Selector)] = [
             "back": ("Back", "chevron.left", #selector(goBack(_:))),
             "forward": ("Forward", "chevron.right", #selector(goForward(_:))),
@@ -1392,6 +1498,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         item.target = self
         item.action = action
         return item
+    }
+
+    @objc private func paneViewModeToolbarAction(_ sender: Any?) {
+        let index = (sender as? NSToolbarItemGroup)?.selectedIndex
+            ?? (sender as? NSSegmentedControl)?.selectedSegment
+            ?? -1
+        guard PaneViewMode.allCases.indices.contains(index) else { return }
+        activePane.setViewMode(PaneViewMode.allCases[index])
+    }
+    private func syncPaneViewModeToolbar() {
+        guard let control = window?.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "paneViewMode" })?.view as? NSSegmentedControl else { return }
+        control.selectedSegment = PaneViewMode.allCases.firstIndex(of: activePane.viewMode) ?? 0
     }
 
     @objc private func toggleHiddenToolbar(_ sender: Any?) {
@@ -1555,8 +1673,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         userBar.state = userCommandBar.view.isHidden ? .off : .on
         userBar.target = self
         view.addItem(.separator())
+        let fullView = view.addItem(withTitle: "Full View", action: #selector(setPaneViewModeFromMenu(_:)), keyEquivalent: "1")
+        fullView.keyEquivalentModifierMask = [.command, .option]
+        fullView.representedObject = PaneViewMode.full
+        fullView.target = self
+        let briefView = view.addItem(withTitle: "Brief View", action: #selector(setPaneViewModeFromMenu(_:)), keyEquivalent: "2")
+        briefView.keyEquivalentModifierMask = [.command, .option]
+        briefView.representedObject = PaneViewMode.brief
+        briefView.target = self
+        let thumbnailsView = view.addItem(withTitle: "Thumbnails", action: #selector(setPaneViewModeFromMenu(_:)), keyEquivalent: "3")
+        thumbnailsView.keyEquivalentModifierMask = [.command, .option]
+        thumbnailsView.representedObject = PaneViewMode.thumbnails
+        thumbnailsView.target = self
+        let branch = view.addItem(withTitle: "Branch View", action: #selector(toggleBranchView(_:)), keyEquivalent: "b")
+        branch.keyEquivalentModifierMask = [.command, .option]
+        branch.target = self
+        let selectedBranch = view.addItem(withTitle: "Branch View (Selected Directories)", action: #selector(toggleSelectedBranchView(_:)), keyEquivalent: "b")
+        selectedBranch.keyEquivalentModifierMask = [.command, .option, .shift]
+        selectedBranch.target = self
+        view.addItem(.separator())
         let preview = view.addItem(withTitle: "Quick Look", action: #selector(quickLook(_:)), keyEquivalent: " ")
         preview.target = self
+        let quickView = view.addItem(withTitle: "Quick View Pane", action: #selector(toggleQuickViewPane(_:)), keyEquivalent: "q")
+        quickView.keyEquivalentModifierMask = [.command, .option]
+        quickView.target = self
         let ascending = view.addItem(withTitle: "Sort by Name (A–Z)", action: #selector(sortAscending(_:)), keyEquivalent: "")
         ascending.target = self
         let descending = view.addItem(withTitle: "Sort by Name (Z–A)", action: #selector(sortDescending(_:)), keyEquivalent: "")
@@ -1586,6 +1726,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         operationsItem.target = self
         windowMenuItem.submenu = windowMenu
         NSApplication.shared.mainMenu = main
+    }
+}
+
+@MainActor
+private final class QuickViewPaneViewController: NSViewController {
+    private let previewView = QLPreviewView(frame: .zero, style: .normal)
+    private let message = NSTextField(wrappingLabelWithString: "Select a local file to preview.")
+
+    override func loadView() {
+        let root = AppearanceAwareBackgroundView()
+        message.setAccessibilityIdentifier("quick-view-message")
+        message.translatesAutoresizingMaskIntoConstraints = false
+        message.alignment = .center
+        root.addSubview(message)
+        var constraints = [
+            message.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 16),
+            message.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -16),
+            message.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            message.centerYAnchor.constraint(equalTo: root.centerYAnchor)
+        ]
+        if let previewView {
+            previewView.translatesAutoresizingMaskIntoConstraints = false
+            previewView.setAccessibilityIdentifier("quick-view-preview")
+            previewView.isHidden = true
+            root.addSubview(previewView)
+            constraints.append(contentsOf: [
+                previewView.leadingAnchor.constraint(equalTo: root.leadingAnchor),
+                previewView.trailingAnchor.constraint(equalTo: root.trailingAnchor),
+                previewView.topAnchor.constraint(equalTo: root.topAnchor),
+                previewView.bottomAnchor.constraint(equalTo: root.bottomAnchor)
+            ])
+        } else {
+            message.stringValue = "Quick Look preview is unavailable."
+        }
+        NSLayoutConstraint.activate(constraints)
+        view = root
+    }
+
+    func show(_ entry: PaneEntry?) {
+        if !isViewLoaded { _ = view }
+        guard let previewView else {
+            message.stringValue = "Quick Look preview is unavailable."
+            message.isHidden = false
+            return
+        }
+        guard let entry else {
+            previewView.previewItem = nil
+            previewView.isHidden = true
+            message.stringValue = "Select a local file to preview."
+            message.isHidden = false
+            return
+        }
+        guard case .local(let url) = entry.reference, !entry.isDirectory else {
+            previewView.previewItem = nil
+            previewView.isHidden = true
+            message.stringValue = "Preview requires a local file."
+            message.isHidden = false
+            return
+        }
+        message.isHidden = true
+        previewView.isHidden = false
+        previewView.previewItem = url as NSURL
+        previewView.refreshPreviewItem()
+    }
+
+    func clear() {
+        guard isViewLoaded else { return }
+        previewView?.previewItem = nil
     }
 }
 

@@ -74,6 +74,25 @@ final class PaneTabsTests: XCTestCase {
         XCTAssertEqual(tabs.navigations.map(\.location), [local("/tmp/one")])
         XCTAssertFalse(tabs.switchToTab(at: 4))
     }
+    func testViewModesStayWithTheirTabsWhenTabsChange() {
+        var tabs = PaneTabs(
+            locations: [local("/tmp/one"), local("/tmp/two"), local("/tmp/three")],
+            activeIndex: 1,
+            home: local("/Users/test"),
+            viewModes: [.full, .brief, .thumbnails]
+        )
+        XCTAssertEqual(tabs.activeViewMode, .brief)
+        XCTAssertTrue(tabs.moveTab(from: 0, to: 2))
+        XCTAssertEqual(tabs.viewModes, [.brief, .thumbnails, .full])
+        XCTAssertEqual(tabs.activeIndex, 0)
+        tabs.activeViewMode = .thumbnails
+        XCTAssertEqual(tabs.viewModes[0], .thumbnails)
+        XCTAssertEqual(tabs.createTab(at: local("/tmp/four")), 3)
+        XCTAssertEqual(tabs.activeViewMode, .thumbnails)
+        XCTAssertTrue(tabs.closeActiveTab())
+        XCTAssertEqual(tabs.viewModes, [.thumbnails, .thumbnails, .full])
+    }
+
 }
 
 final class DirectoryViewTests: XCTestCase {
@@ -235,6 +254,7 @@ final class WorkspacePersistenceTests: XCTestCase {
         let original = WorkspaceState(
             leftLocation: archive, rightLocation: remote,
             leftTabLocations: [local("/tmp/left"), archive], rightTabLocations: [remote],
+            leftTabViewModes: [.brief, .thumbnails], rightTabViewModes: [.full],
             leftSort: .extensionAscending, rightSort: .sizeDescending,
             windowX: 320, windowY: 120, windowWidth: 1180, windowHeight: 720,
             showHiddenFiles: true, recentLocations: [archive, remote], leftActiveTabIndex: 1
@@ -242,10 +262,56 @@ final class WorkspacePersistenceTests: XCTestCase {
         try store.save(original)
         XCTAssertEqual(try store.load(), original)
         let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: fileURL)) as? [String: Any])
-        XCTAssertEqual(document["version"] as? Int, 6)
+        XCTAssertEqual(document["version"] as? Int, 7)
         XCTAssertNil(document["leftPath"])
         XCTAssertNil(document["rightPath"])
         XCTAssertNil(document["recentPaths"])
+    }
+    func testVersionSixWorkspaceMigratesEveryTabToFullView() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        let leftTabs = [local("/tmp/left"), local("/tmp/left2")]
+        let rightTabs = [local("/tmp/right")]
+        let document: [String: Any] = [
+            "version": 6,
+            "leftTabLocations": try JSONSerialization.jsonObject(with: JSONEncoder().encode(leftTabs)),
+            "rightTabLocations": try JSONSerialization.jsonObject(with: JSONEncoder().encode(rightTabs)),
+            "leftActiveTabIndex": 1,
+            "rightActiveTabIndex": 0,
+            "leftSort": "nameAscending",
+            "rightSort": "dateDescending",
+            "recentLocations": []
+        ]
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: document).write(to: fileURL)
+        let state = try WorkspaceStore(fileURL: fileURL).load()
+        XCTAssertEqual(state.leftTabViewModes, [.full, .full])
+        XCTAssertEqual(state.rightTabViewModes, [.full])
+        XCTAssertEqual(state.leftActiveTabIndex, 1)
+    }
+
+    func testVersionSevenRejectsViewModeCountThatDoesNotMatchTabs() throws {
+        let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
+        defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }
+        let leftTabs = [local("/tmp/left"), local("/tmp/left2")]
+        let rightTabs = [local("/tmp/right")]
+        let document: [String: Any] = [
+            "version": 7,
+            "leftTabLocations": try JSONSerialization.jsonObject(with: JSONEncoder().encode(leftTabs)),
+            "rightTabLocations": try JSONSerialization.jsonObject(with: JSONEncoder().encode(rightTabs)),
+            "leftTabViewModes": ["brief"],
+            "rightTabViewModes": ["full"],
+            "leftActiveTabIndex": 0,
+            "rightActiveTabIndex": 0,
+            "leftSort": "nameAscending",
+            "rightSort": "nameAscending",
+            "recentLocations": []
+        ]
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: document).write(to: fileURL)
+        XCTAssertThrowsError(try WorkspaceStore(fileURL: fileURL).load()) { error in
+            XCTAssertEqual(error as? WorkspaceStoreError, .invalidDocument)
+        }
     }
 
     func testVersionOneWorkspaceMigratesMissingPreferencesToDefaults() throws {
@@ -305,5 +371,34 @@ final class WorkspacePersistenceTests: XCTestCase {
                 XCTAssertEqual(migrated.rightSort, .sizeDescending)
             }
         }
+    }
+}
+
+final class ThumbnailCacheTests: XCTestCase {
+    func testCacheKeyUsesStandardizedURLModificationTimeAndSize() {
+        let modifiedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let key = ThumbnailCacheKey(url: URL(fileURLWithPath: "/tmp/a/../photo.png"), modifiedAt: modifiedAt, size: 42)
+        let sameFile = ThumbnailCacheKey(url: URL(fileURLWithPath: "/tmp/photo.png"), modifiedAt: modifiedAt, size: 42)
+
+        XCTAssertEqual(key, sameFile)
+        XCTAssertNotEqual(key, ThumbnailCacheKey(url: sameFile.url, modifiedAt: modifiedAt.addingTimeInterval(1), size: 42))
+        XCTAssertNotEqual(key, ThumbnailCacheKey(url: sameFile.url, modifiedAt: modifiedAt, size: 43))
+    }
+
+    func testThumbnailCacheEvictsLeastRecentlyUsedEntry() {
+        var cache = ThumbnailLRUCache(maximumEntries: 2)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let first = ThumbnailCacheKey(url: URL(fileURLWithPath: "/tmp/first.png"), modifiedAt: date, size: 1)
+        let second = ThumbnailCacheKey(url: URL(fileURLWithPath: "/tmp/second.png"), modifiedAt: date, size: 2)
+        let third = ThumbnailCacheKey(url: URL(fileURLWithPath: "/tmp/third.png"), modifiedAt: date, size: 3)
+        cache.insert(Data([1]), for: first)
+        cache.insert(Data([2]), for: second)
+        XCTAssertEqual(cache.value(for: first), Data([1]))
+        cache.insert(Data([3]), for: third)
+
+        XCTAssertNil(cache.value(for: second))
+        XCTAssertEqual(cache.value(for: first), Data([1]))
+        XCTAssertEqual(cache.value(for: third), Data([3]))
+        XCTAssertEqual(cache.count, 2)
     }
 }
