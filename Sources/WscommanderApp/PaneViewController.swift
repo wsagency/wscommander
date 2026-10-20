@@ -129,7 +129,11 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     override func loadView() {
-        let root = NSView()
+        let root = PaneRootView()
+        root.onEffectiveAppearanceChanged = { [weak self] in
+            self?.table.headerView?.needsDisplay = true
+            self?.table.headerView?.displayIfNeeded()
+        }
         let header = NSStackView()
         header.orientation = .horizontal
         header.spacing = 6
@@ -176,10 +180,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         tabStrip.addArrangedSubview(closeTab)
         for (identifier, title, width) in [("name", "Name", 130.0), ("extension", "Ext", 40.0), ("size", "Size", 60.0), ("date", "Date", 130.0), ("attributes", "Attributes", 68.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
-            column.title = title
-            column.headerCell.textColor = NSColor(name: NSColor.Name("Wscommander.PaneHeaderText"), dynamicProvider: { appearance in
-                appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? .white : .black
-            })
+            column.headerCell = AppearanceAwareTableHeaderCell(textCell: title)
             column.width = width
             switch identifier {
             case "name": column.minWidth = 110
@@ -264,8 +265,6 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 3
         loadDirectory()
     }
     override func viewDidLayout() {
@@ -300,9 +299,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
     func setActive(_ active: Bool) {
         isActive = active
-        view.wantsLayer = true
-        view.layer?.borderWidth = active ? 2 : 1
-        view.layer?.borderColor = (active ? NSColor.controlAccentColor : NSColor.separatorColor).cgColor
+        (view as? PaneRootView)?.isActivePane = active
         view.setAccessibilityLabel(active ? "Active pane" : "Inactive pane")
     }
 
@@ -1180,5 +1177,37 @@ private final class PaneTabButton: NSButton {
                 return
             }
         }
+    }
+}
+
+@MainActor
+private final class PaneRootView: AppearanceAwareBackgroundView {
+    var onEffectiveAppearanceChanged: (() -> Void)?
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+        onEffectiveAppearanceChanged?()
+    }
+    var isActivePane = false {
+        didSet { needsDisplay = true }
+    }
+
+    override func updateLayer() {
+        super.updateLayer()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.cornerRadius = 3
+            layer?.borderWidth = isActivePane ? 2 : 1
+            layer?.borderColor = (isActivePane ? NSColor.controlAccentColor : NSColor.separatorColor).cgColor
+        }
+    }
+}
+
+@MainActor
+private final class AppearanceAwareTableHeaderCell: NSTableHeaderCell {
+    override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
+        let appearance = NSApplication.shared.appearance ?? controlView.effectiveAppearance
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        textColor = isDark ? .white : .black
+        super.draw(withFrame: cellFrame, in: controlView)
     }
 }

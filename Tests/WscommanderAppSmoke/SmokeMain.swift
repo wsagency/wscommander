@@ -3564,6 +3564,10 @@ private extension AppKitSmoke {
         guard visibleToolbarItems == expectedToolbarItems else {
             return "NSToolbar is missing or reordering commander actions: \(visibleToolbarItems)."
         }
+        guard let appearanceProbePane = panes.first,
+              verifyRuntimeAppearanceSwitch(window: window, pane: appearanceProbePane) else {
+            return "Pane background layer did not update when NSApp appearance switched between light and dark."
+        }
         let expectedControl = NSEvent.ModifierFlags.control
         guard treeToggle.keyEquivalentModifierMask == expectedControl,
               !commandLine.isOutputDrawerVisible, commandLine.outputDrawerView.isHidden else {
@@ -3648,5 +3652,29 @@ private extension AppKitSmoke {
             return "Escape did not return focus to the active pane."
         }
         return nil
+    }
+    func verifyRuntimeAppearanceSwitch(window: NSWindow, pane: PaneViewController) -> Bool {
+        let application = NSApplication.shared
+        let originalApplicationAppearance = application.appearance
+        let originalWindowAppearance = window.appearance
+        defer {
+            window.appearance = originalWindowAppearance
+            application.appearance = originalApplicationAppearance
+            window.displayIfNeeded()
+        }
+        window.appearance = nil
+        func backgroundColor(for name: NSAppearance.Name) -> CGColor? {
+            guard let appearance = NSAppearance(named: name) else { return nil }
+            application.appearance = appearance
+            window.contentView?.layoutSubtreeIfNeeded()
+            pane.view.needsDisplay = true
+            pane.view.layoutSubtreeIfNeeded()
+            pane.view.displayIfNeeded()
+            return pane.view.layer?.backgroundColor
+        }
+        guard let lightColor = backgroundColor(for: .aqua),
+              let darkColor = backgroundColor(for: .darkAqua),
+              let lightAgainColor = backgroundColor(for: .aqua) else { return false }
+        return lightColor != darkColor && lightColor == lightAgainColor
     }
 }

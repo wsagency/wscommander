@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Fixed pane and workspace chrome backgrounds, active-pane borders, and table-header text across runtime light/dark appearance changes.
 - Added typed local, archive, and remote pane locations with provider-based listings/navigation; workspace schema v6 persists typed tabs and recents, migrates v1–v5 local paths, and never stores remote credentials.
 - Routed archive and FTP/SFTP browsing and location-aware file operations through the panes and operation queue, and wired F3 Lister navigation to the pane's ordered local files.
 - Moved ZIP packing into the pane-operation queue with byte progress, pause/cancel cleanup, and explicit Replace/Skip conflict handling.

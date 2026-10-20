@@ -4,6 +4,19 @@ import WscommanderCore
 import Darwin
 
 @MainActor
+class AppearanceAwareBackgroundView: NSView {
+    override var wantsUpdateLayer: Bool { true }
+    override var isOpaque: Bool { true }
+
+    override func updateLayer() {
+        super.updateLayer()
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        }
+    }
+}
+
+@MainActor
 final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDelegate {
     let splitController: NSSplitViewController
     private let functionBar: NSStackView
@@ -30,7 +43,7 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     override func loadView() {
-        let root = NSView()
+        let root = AppearanceAwareBackgroundView()
         contentStack.orientation = .vertical
         contentStack.alignment = .width
         contentStack.distribution = .fill
