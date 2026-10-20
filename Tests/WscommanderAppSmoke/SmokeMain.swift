@@ -3636,9 +3636,11 @@ private extension AppKitSmoke {
         }
         _ = application.sendAction(treeAction, to: treeToggle.target, from: treeToggle)
         guard let activePane = panes.first,
+              let activeTable = findView(activePane.view, identifier: "left-pane-table", as: CommanderTableView.self),
               activePane.view.nextKeyView === commandLine.focusField,
+              activeTable.nextKeyView === commandLine.focusField,
               commandLine.focusField.nextKeyView === activePane.view else {
-            return "Pane and command-line Tab focus order is incorrect."
+            return "Pane table and command-line Tab focus cycle is incorrect."
         }
         commandLine.focusCommandLine()
         guard commandLine.handleTextInputCommand(NSSelectorFromString("cancelOperation:"), modifiers: []),

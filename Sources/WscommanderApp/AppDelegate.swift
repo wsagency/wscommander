@@ -526,6 +526,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func updateKeyboardFocusCycle() {
         guard window != nil, leftPane != nil else { return }
         leftPane.view.nextKeyView = commandLineBar.focusField
+        leftPane.setTableNextFocusView(commandLineBar.focusField)
+        rightPane.setTableNextFocusView(commandLineBar.focusField)
         rightPane.view.nextKeyView = commandLineBar.focusField
         commandLineBar.focusField.nextKeyView = activePane.view
     }
