@@ -578,6 +578,11 @@ public struct LocalFileOperations: FileOperations {
                 var field = cursor.advanced(by: MemoryLayout<UInt32>.size)
                 let returned = field.loadUnaligned(as: attribute_set_t.self)
                 field = field.advanced(by: MemoryLayout<attribute_set_t>.size)
+                var entryError: UInt32 = 0
+                if returned.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0 {
+                    entryError = field.loadUnaligned(as: UInt32.self)
+                    field = field.advanced(by: MemoryLayout<UInt32>.size)
+                }
 
                 guard returned.commonattr & attrgroup_t(ATTR_CMN_NAME) != 0 else {
                     throw CorePOSIXError(code: EIO, path: path)
@@ -631,14 +636,19 @@ public struct LocalFileOperations: FileOperations {
                     info.st_flags = field.loadUnaligned(as: UInt32.self)
                     field = field.advanced(by: MemoryLayout<UInt32>.size)
                 }
-                if returned.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0 {
-                    let error = field.loadUnaligned(as: Int32.self)
-                    field = field.advanced(by: MemoryLayout<Int32>.size)
-                    if error != 0 { throw CorePOSIXError(code: error, path: path + "/" + name) }
-                }
                 if returned.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH) != 0 {
                     info.st_size = field.loadUnaligned(as: off_t.self)
                     field = field.advanced(by: MemoryLayout<off_t>.size)
+                }
+                guard entryError == 0 else { throw CorePOSIXError(code: Int32(entryError), path: path + "/" + name) }
+                let requiredCommon = UInt32(ATTR_CMN_OBJTYPE) | UInt32(ATTR_CMN_MODTIME) |
+                    UInt32(ATTR_CMN_ACCTIME) | UInt32(ATTR_CMN_OWNERID) | UInt32(ATTR_CMN_GRPID) |
+                    UInt32(ATTR_CMN_ACCESSMASK) | UInt32(ATTR_CMN_FLAGS) | UInt32(ATTR_CMN_ERROR)
+                let hasAllCommon = returned.commonattr & requiredCommon == requiredCommon
+                let hasSize = returned.fileattr & UInt32(ATTR_FILE_DATALENGTH) != 0
+                if !hasAllCommon || !hasSize {
+                    let statResult = name.withCString { Darwin.fstatat(descriptor, $0, &info, AT_SYMLINK_NOFOLLOW) }
+                    guard statResult == 0 else { throw CorePOSIXError(code: errno, path: path + "/" + name) }
                 }
                 guard field <= recordEnd else { throw CorePOSIXError(code: EIO, path: path + "/" + name) }
                 items.append(CopyDirectoryItem(name: name, info: info))
