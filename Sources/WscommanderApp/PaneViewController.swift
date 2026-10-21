@@ -10,6 +10,7 @@ import os
 @MainActor
 final class PaneViewController: NSViewController, @preconcurrency NSTableViewDataSource, NSTableViewDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     var router: PaneLocationRouter
+    var applicationLauncher: any ExternalApplicationLaunching
     private var sourceEntries: [PaneEntry] = []
     private var visibleEntries: [PaneEntry] = []
     private var visibleStatistics = PaneEntryStatistics()
@@ -141,7 +142,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     init(paneID: String, tabLocations: [PaneLocation], activeTabIndex: Int, sort: DirectorySort,
-         showHidden: Bool, recents: [PaneLocation], tabViewModes: [PaneViewMode]? = nil, router: PaneLocationRouter) {
+         showHidden: Bool, recents: [PaneLocation], tabViewModes: [PaneViewMode]? = nil, router: PaneLocationRouter,
+         applicationLauncher: (any ExternalApplicationLaunching)? = nil) {
         self.paneID = paneID
         self.tabs = PaneTabs(locations: tabLocations, activeIndex: activeTabIndex,
                              home: .local(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)),
@@ -149,6 +151,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         self.sort = sort
         self.showHiddenFiles = showHidden
         self.router = router
+        self.applicationLauncher = applicationLauncher ?? WorkspaceApplicationLauncher()
         super.init(nibName: nil, bundle: nil)
         tabs.restoreRecentLocations(recents)
     }
@@ -1117,7 +1120,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         }
         if ArchiveFormat.isArchiveFilename(url) {
             navigate(.openLocation(.archive(archiveURL: url, innerPath: "")))
-        } else if NSWorkspace.shared.open(url) {
+        } else if applicationLauncher.open(url) {
             setStatus("Opened \(entry.name)")
         } else {
             setStatus("Could not open \(entry.name)")

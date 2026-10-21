@@ -15,6 +15,7 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     private var history = CommandLineHistory()
     private var historyIndex: Int?
     private var directory: URL
+    private let applicationLauncher: any ExternalApplicationLaunching
     private var shellTask: Task<Void, Never>?
     private var executionGeneration = 0
     public var onChangeDirectory: ((URL) -> Void)?
@@ -35,7 +36,11 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     public var hasCommandOutput: Bool { !outputView.string.isEmpty || !outputStatus.stringValue.isEmpty }
     public var focusField: NSView { field }
 
-    public init(directory: URL) { self.directory = directory.standardizedFileURL; super.init(nibName: nil, bundle: nil) }
+    public init(directory: URL, applicationLauncher: any ExternalApplicationLaunching) {
+        self.directory = directory.standardizedFileURL
+        self.applicationLauncher = applicationLauncher
+        super.init(nibName: nil, bundle: nil)
+    }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     public override func loadView() {
         let root = NSView()
@@ -227,23 +232,9 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     }
     @objc private func stopExecution() { shellTask?.cancel(); outputStatus.stringValue = "Stopping…"; outputStatus.isHidden = false }
     private func openInTerminal(_ directory: URL, command: String) {
-        let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
-        let commandFile = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-command-\(UUID().uuidString).command")
-        let script = "#!/bin/zsh\ntrap 'rm -f -- \"$0\"' EXIT\ncd -- \(Self.shellQuote(directory.path)) || exit $?\n\(command)\nstatus=$?\nexit \"$status\"\n"
-        let data = Data(script.utf8)
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                try data.write(to: commandFile, options: .atomic)
-                try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: commandFile.path)
-                NSWorkspace.shared.open([commandFile], withApplicationAt: terminal, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-                    guard let error else { return }
-                    try? FileManager.default.removeItem(at: commandFile)
-                    DispatchQueue.main.async { self?.presentUnavailableShell("Could not open Terminal: \(error.localizedDescription)") }
-                }
-            } catch {
-                try? FileManager.default.removeItem(at: commandFile)
-                DispatchQueue.main.async { self?.presentUnavailableShell("Could not prepare Terminal command: \(error.localizedDescription)") }
-            }
+        applicationLauncher.openTerminalCommand(directory: directory, command: command) { [weak self] error in
+            guard let error else { return }
+            DispatchQueue.main.async { self?.presentUnavailableShell("Could not open Terminal: \(error.localizedDescription)") }
         }
 
         outputStatus.stringValue = "Sent command to Terminal."

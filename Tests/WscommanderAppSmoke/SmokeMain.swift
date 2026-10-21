@@ -82,6 +82,16 @@ enum WscommanderAppSmoke {
     }
 
     private static func run() -> Int32 {
+        let temporaryDirectory = FileManager.default.temporaryDirectory
+        let initialCommandFiles = Set(((try? FileManager.default.contentsOfDirectory(at: temporaryDirectory,
+                                                                                     includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.lastPathComponent.hasPrefix("wscommander-command-") && $0.pathExtension == "command" })
+        func hasNoNewCommandFiles() -> Bool {
+            let currentCommandFiles = Set(((try? FileManager.default.contentsOfDirectory(at: temporaryDirectory,
+                                                                                          includingPropertiesForKeys: nil)) ?? [])
+                .filter { $0.lastPathComponent.hasPrefix("wscommander-command-") && $0.pathExtension == "command" })
+            return currentCommandFiles.isSubset(of: initialCommandFiles)
+        }
         guard let ownedHome = OwnedSmokeHome.create() else {
             fputs("SMOKE FAIL: unable to create and verify an owned temporary home.\n", stderr)
             return 2
@@ -143,6 +153,7 @@ enum WscommanderAppSmoke {
 
 
             let appDelegate = AppDelegate()
+            appDelegate.applicationLauncher = RecordingApplicationLauncher()
             appDelegate.remoteFileSystemFactory = { profile in
                 SFTPClient(profile: profile, transport: SmokeSFTPTransport(root: remoteRoot))
             }
@@ -155,6 +166,10 @@ enum WscommanderAppSmoke {
                                     cpioArchiveURL: cpioArchiveURL, remoteRoot: remoteRoot, remoteProfile: remoteProfile)
             smoke.start()
             application.run()
+            guard hasNoNewCommandFiles() else {
+                fputs("SMOKE FAIL: a wscommander-command-*.command file was created in the temporary directory.\n", stderr)
+                return 1
+            }
             return smoke.succeeded ? 0 : 1
         } catch {
             fputs("SMOKE FAIL: \(error.localizedDescription)\n", stderr)
@@ -3941,13 +3956,62 @@ private extension AppKitSmoke {
             }
             guard let terminal = findView(workspace.view, identifier: "command-line-terminal-toggle", as: NSButton.self) else { return false }
             terminal.state = .on
-            commandLine.submit("printf terminal-smoke > \(shellQuote(advancedTerminalMarker.path))")
+            let terminalCommand = "printf terminal-smoke > \(shellQuote(advancedTerminalMarker.path))"
+            commandLine.submit(terminalCommand)
             advancedComponentsStage = 14
             advancedStageStartedAt = Date()
             return false
 
         case 14:
-            if (try? String(contentsOf: advancedTerminalMarker, encoding: .utf8)) == "terminal-smoke" {
+            let expectedTerminalCommand = "printf terminal-smoke > \(shellQuote(advancedTerminalMarker.path))"
+            let request = (appDelegate.applicationLauncher as? RecordingApplicationLauncher)?
+                .terminalRequest(for: expectedTerminalCommand)
+            if let request,
+               request.directory.standardizedFileURL == advancedCommandSubdirectory.standardizedFileURL,
+               request.command == expectedTerminalCommand,
+               request.appURL == URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true),
+               request.commandURL.lastPathComponent.hasPrefix("wscommander-command-"),
+               request.commandURL.pathExtension == "command",
+               request.script.contains("cd -- '\(advancedCommandSubdirectory.path)' || exit $?"),
+               request.script.contains(expectedTerminalCommand) {
+                guard let recording = appDelegate.applicationLauncher as? RecordingApplicationLauncher,
+                      let selectedURL = leftPane.localURLs(for: leftPane.selectedEntries).first else {
+                    fail("Smoke could not identify the selected file for launch routing.", timer: timer)
+                    return false
+                }
+                _ = appDelegate.commandDispatcher.invoke("file.edit")
+                guard recording.requests.contains(where: {
+                    if case let .openDefault(url) = $0 { return url.standardizedFileURL == selectedURL.standardizedFileURL }
+                    return false
+                }) else {
+                    fail("F4 did not record the selected file's default-app request.", timer: timer)
+                    return false
+                }
+                _ = appDelegate.commandDispatcher.invoke("file.revealFinder")
+                guard recording.requests.contains(where: {
+                    if case let .reveal(urls) = $0 {
+                        return urls.contains(where: { $0.standardizedFileURL == selectedURL.standardizedFileURL })
+                    }
+                    return false
+                }) else {
+                    fail("Reveal in Finder did not record the selected file URL.", timer: timer)
+                    return false
+                }
+                guard case .local(let terminalDirectory) = appDelegate.activePane.terminalLocation else {
+                    fail("Open in Terminal smoke did not have a local directory.", timer: timer)
+                    return false
+                }
+                _ = appDelegate.commandDispatcher.invoke("file.openTerminal")
+                guard recording.requests.contains(where: {
+                    if case let .openWithApplication(urls, appURL) = $0 {
+                        return urls == [terminalDirectory] &&
+                            appURL == URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
+                    }
+                    return false
+                }) else {
+                    fail("Open in Terminal did not record the active pane directory and Terminal app.", timer: timer)
+                    return false
+                }
                 if let terminal = findView(workspace.view, identifier: "command-line-terminal-toggle", as: NSButton.self) { terminal.state = .off }
                 if let toggle = viewMenu.item(withTitle: "Toggle Directory Tree"), let action = toggle.action {
                     _ = application.sendAction(action, to: toggle.target, from: toggle)
@@ -3969,7 +4033,9 @@ private extension AppKitSmoke {
                 return false
             }
             if let start = advancedStageStartedAt, Date().timeIntervalSince(start) > 35 {
-                fail("Run in Terminal did not execute the entered command.", timer: timer)
+                let recorded = (appDelegate.applicationLauncher as? RecordingApplicationLauncher)?
+                    .terminalRequest(for: expectedTerminalCommand)
+                fail("Run in Terminal request assertion failed: \(recorded.map { "\($0.directory.path)|\($0.command)|\($0.appURL.path)|\($0.commandURL.path)|\($0.script)" } ?? "missing request").", timer: timer)
             }
             return false
 

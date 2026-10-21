@@ -134,6 +134,7 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
 }
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, UserCommandContextProvider {
+    var applicationLauncher: any ExternalApplicationLaunching = WorkspaceApplicationLauncher()
     private var window: NSWindow!
     private var splitController: NSSplitViewController!
     private var workspaceController: CommanderWorkspaceViewController!
@@ -225,10 +226,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let rightViewModes = settingsCoordinator.settings.general.startupRight == nil ? saved.rightTabViewModes : [.full]
         leftPane = PaneViewController(paneID: "left", tabLocations: leftLocations, activeTabIndex: leftActiveIndex,
                                       sort: saved.leftSort, showHidden: showHiddenFiles, recents: saved.recentLocations,
-                                      tabViewModes: leftViewModes, router: locationRouter())
+                                      tabViewModes: leftViewModes, router: locationRouter(),
+                                      applicationLauncher: applicationLauncher)
         rightPane = PaneViewController(paneID: "right", tabLocations: rightLocations, activeTabIndex: rightActiveIndex,
                                        sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentLocations,
-                                       tabViewModes: rightViewModes, router: locationRouter())
+                                       tabViewModes: rightViewModes, router: locationRouter(),
+                                       applicationLauncher: applicationLauncher)
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
         commandDispatcher = CommandDispatcher(registry: commandRegistry, settings: settingsCoordinator) { [weak self] in
@@ -240,7 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         NotificationCenter.default.addObserver(self, selector: #selector(settingsDidChange(_:)),
                                                name: SettingsCoordinator.didChangeNotification, object: settingsCoordinator)
         UserDefaults.standard.register(defaults: ["WscommanderShowUserCommandBar": false])
-        commandLineBar = CommandLineBarViewController(directory: home)
+        commandLineBar = CommandLineBarViewController(directory: home, applicationLauncher: applicationLauncher)
         commandLineBar.onRouteCommand = { [weak self] event, scope in
             self?.commandDispatcher.route(event, scope: scope) ?? false
         }
@@ -254,7 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         commandLineBar.currentFileNameProvider = { [weak self] in self?.activePane.selectedEntries.first?.name }
         commandLineBar.onCommand = { [weak self] command in self?.handleNonLocalCommand(command) ?? false }
         commandLineBar.onCancel = { [weak self] in self?.activePane.focusTable() }
-        userCommandBar = UserCommandBarViewController(commandDispatcher: commandDispatcher)
+        userCommandBar = UserCommandBarViewController(commandDispatcher: commandDispatcher, applicationLauncher: applicationLauncher)
         userCommandBar.onCommandsChanged = { [weak self] hasCommands in
             guard let self else { return }
             let enabled = UserDefaults.standard.bool(forKey: "WscommanderShowUserCommandBar")
@@ -708,7 +711,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             rightPane: { [unowned self] in self.rightPane },
             trashURLs: { [unowned self] urls, afterRefresh in
                 self.run(.trash(sources: urls), afterRefresh: afterRefresh)
-            }
+            },
+            applicationLauncher: applicationLauncher
         )
     }
     private func showKeyboardSettings() {
@@ -927,7 +931,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         if isDirectory.boolValue { activePane.goToLocation(.local(url)) }
         else if url.pathExtension.lowercased() == "zip" { activePane.goToLocation(.archive(archiveURL: url, innerPath: "")) }
-        else { NSWorkspace.shared.open(url) }
+        else { _ = applicationLauncher.open(url) }
     }
 
     private func handleNonLocalCommand(_ command: String) -> Bool {
@@ -1157,7 +1161,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("The selected file is not recognized as plain text.")
             return
         }
-        NSWorkspace.shared.open(url)
+        _ = applicationLauncher.open(url)
     }
 
     @objc private func createTextFile(_ sender: Any?) {
@@ -1178,7 +1182,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 return
             }
             self.activePane.refresh()
-            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true { NSWorkspace.shared.open(url) }
+            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true { _ = self.applicationLauncher.open(url) }
             else { self.activePane.setStatus("Created \(name); choose a text-file extension to edit it.") }
         }
     }
@@ -1241,7 +1245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if selected.count == activePane.selectedEntries.count && !selected.isEmpty { urls = selected }
         else if case .local(let url) = activePane.navigation.location { urls = [url] }
         else { activePane.setStatus("Finder reveal is available only for local locations."); return }
-        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        applicationLauncher.revealInFinder(urls)
     }
 
     @objc private func openInTerminal(_ sender: Any?) {
@@ -1249,9 +1253,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Terminal is available only for local locations.")
             return
         }
-        let configuration = NSWorkspace.OpenConfiguration()
         let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
-        NSWorkspace.shared.open([location], withApplicationAt: terminal, configuration: configuration) { [weak self] _, error in
+        applicationLauncher.open([location], withApplicationAt: terminal) { [weak self] error in
             guard let error else { return }
             Task { @MainActor [weak self] in self?.activePane.setStatus("Could not open Terminal: \(error.localizedDescription)") }
         }

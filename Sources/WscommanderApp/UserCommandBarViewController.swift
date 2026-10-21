@@ -9,6 +9,7 @@ public protocol UserCommandContextProvider: AnyObject {
 @MainActor
 public final class UserCommandBarViewController: NSViewController {
     private let commandDispatcher: CommandDispatcher
+    private let applicationLauncher: any ExternalApplicationLaunching
     private let store: UserCommandsStore
     private var commands = try! UserCommands()
     private let stack = NSStackView()
@@ -21,8 +22,9 @@ public final class UserCommandBarViewController: NSViewController {
     public var hasCommands: Bool { !commands.entries.isEmpty }
 
     init(storeURL: URL = UserCommandBarViewController.defaultStoreURL,
-         commandDispatcher: CommandDispatcher) {
+         commandDispatcher: CommandDispatcher, applicationLauncher: any ExternalApplicationLaunching) {
         self.commandDispatcher = commandDispatcher
+        self.applicationLauncher = applicationLauncher
         store = UserCommandsStore(url: storeURL)
         super.init(nibName: nil, bundle: nil)
         reload()
@@ -128,7 +130,7 @@ public final class UserCommandBarViewController: NSViewController {
         case .openApplication(let bundlePath):
             let appURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
             let urls = context.selectedPaths.map { URL(fileURLWithPath: $0) }
-            NSWorkspace.shared.open(urls, withApplicationAt: appURL, configuration: NSWorkspace.OpenConfiguration()) { [weak self] _, error in
+            applicationLauncher.open(urls, withApplicationAt: appURL) { [weak self] error in
                 if let error { DispatchQueue.main.async { self?.onStatus?("Could not open application: \(error.localizedDescription)") } }
             }
         case .internalCommand(let identifier): onInternalCommand?(identifier)

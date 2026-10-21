@@ -9,15 +9,17 @@ final class CommanderUtilityMenus: NSObject {
     private let leftPane: () -> PaneViewController
     private let rightPane: () -> PaneViewController
     private let trashURLs: ([URL], @escaping () -> Void) -> Void
-
+    private let applicationLauncher: any ExternalApplicationLaunching
     private init(activePane: @escaping () -> PaneViewController, otherPane: @escaping () -> PaneViewController,
                  leftPane: @escaping () -> PaneViewController, rightPane: @escaping () -> PaneViewController,
-                 trashURLs: @escaping ([URL], @escaping () -> Void) -> Void) {
+                 trashURLs: @escaping ([URL], @escaping () -> Void) -> Void,
+                 applicationLauncher: any ExternalApplicationLaunching) {
         self.activePane = activePane
         self.otherPane = otherPane
         self.leftPane = leftPane
         self.rightPane = rightPane
         self.trashURLs = trashURLs
+        self.applicationLauncher = applicationLauncher
     }
 
     static func registerCommands(on dispatcher: CommandDispatcher,
@@ -25,9 +27,11 @@ final class CommanderUtilityMenus: NSObject {
                                  otherPane: @escaping () -> PaneViewController,
                                  leftPane: @escaping () -> PaneViewController,
                                  rightPane: @escaping () -> PaneViewController,
-                                 trashURLs: @escaping ([URL], @escaping () -> Void) -> Void) -> CommanderUtilityMenus {
+                                 trashURLs: @escaping ([URL], @escaping () -> Void) -> Void,
+                                 applicationLauncher: any ExternalApplicationLaunching) -> CommanderUtilityMenus {
         let controller = CommanderUtilityMenus(activePane: activePane, otherPane: otherPane,
-                                               leftPane: leftPane, rightPane: rightPane, trashURLs: trashURLs)
+                                               leftPane: leftPane, rightPane: rightPane, trashURLs: trashURLs,
+                                               applicationLauncher: applicationLauncher)
         controller.registerHandlers(on: dispatcher)
         return controller
     }
@@ -297,7 +301,8 @@ final class CommanderUtilityMenus: NSObject {
             switch response {
             case .failure(let error): self.showError(error)
             case .success(let result):
-                UtilityDuplicateResultsWindowController.open(result, trashURLs: self.trashURLs, selectURLsInPane: { [weak self] urls in
+                UtilityDuplicateResultsWindowController.open(result, trashURLs: self.trashURLs,
+                    applicationLauncher: self.applicationLauncher, selectURLsInPane: { [weak self] urls in
                     guard let self, let directory = self.localDirectory else { return (0, urls.map(\.lastPathComponent)) }
                     let inPaneURLs = urls.filter { $0.deletingLastPathComponent().standardizedFileURL == directory.standardizedFileURL }
                     let names = Set(inPaneURLs.map(\.lastPathComponent))
@@ -747,16 +752,26 @@ private final class UtilityDuplicateResultsWindowController: NSWindowController,
     private let table = NSOutlineView()
     private let trashURLs: ([URL], @escaping () -> Void) -> Void
     private let selectURLsInPane: ([URL]) -> (selectedCount: Int, missingNames: [String])
+    private let applicationLauncher: any ExternalApplicationLaunching
     private let summary = NSTextField(labelWithString: "")
 
-    static func open(_ result: UtilityDuplicateResult, trashURLs: @escaping ([URL], @escaping () -> Void) -> Void, selectURLsInPane: @escaping ([URL]) -> (selectedCount: Int, missingNames: [String])) {
-        let controller = UtilityDuplicateResultsWindowController(result: result, trashURLs: trashURLs, selectURLsInPane: selectURLsInPane)
+    static func open(_ result: UtilityDuplicateResult, trashURLs: @escaping ([URL], @escaping () -> Void) -> Void,
+                     applicationLauncher: any ExternalApplicationLaunching,
+                     selectURLsInPane: @escaping ([URL]) -> (selectedCount: Int, missingNames: [String])) {
+        let controller = UtilityDuplicateResultsWindowController(result: result, trashURLs: trashURLs,
+                                                                  applicationLauncher: applicationLauncher,
+                                                                  selectURLsInPane: selectURLsInPane)
         retainedControllers.append(controller)
         controller.showWindow(nil)
     }
     func windowWillClose(_ notification: Notification) { Self.retainedControllers.removeAll { $0 === self } }
-    init(result: UtilityDuplicateResult, trashURLs: @escaping ([URL], @escaping () -> Void) -> Void, selectURLsInPane: @escaping ([URL]) -> (selectedCount: Int, missingNames: [String])) {
-        self.result = result; self.trashURLs = trashURLs; self.selectURLsInPane = selectURLsInPane
+    init(result: UtilityDuplicateResult, trashURLs: @escaping ([URL], @escaping () -> Void) -> Void,
+         applicationLauncher: any ExternalApplicationLaunching,
+         selectURLsInPane: @escaping ([URL]) -> (selectedCount: Int, missingNames: [String])) {
+        self.result = result
+        self.trashURLs = trashURLs
+        self.applicationLauncher = applicationLauncher
+        self.selectURLsInPane = selectURLsInPane
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 560), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Duplicate Files"
         super.init(window: window)
@@ -870,7 +885,7 @@ private final class UtilityDuplicateResultsWindowController: NSWindowController,
     @objc private func revealSelected(_ sender: Any?) {
         let urls = selectedURLs()
         guard !urls.isEmpty else { return }
-        NSWorkspace.shared.activateFileViewerSelecting(urls)
+        applicationLauncher.revealInFinder(urls)
     }
 }
 @MainActor
