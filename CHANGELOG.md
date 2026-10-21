@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Optimized forced-streaming copies of small regular files with exclusive descriptor-based `fcopyfile` data-and-metadata transfer, retaining the chunked path for large files.
 - Added independently persisted custom columns for each pane, with lazy cached local metadata, Finder tag colors, sortable headers, and provider-aware visibility.
 - Added iCloud Drive status, Download Now/Remove Download actions, and source coordination for ubiquitous copy/move operations; real iCloud behavior remains unverified.
 - Kept pane tables and collection views eligible as first responders so registry-routed pane switches retain keyboard focus.

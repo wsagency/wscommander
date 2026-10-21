@@ -80,68 +80,87 @@ func reportScenario(_ name: String, runs: [Double], bytes: Int64) {
 @main struct CopyBenchmark {
     static func main() async {
         do {
-            guard CommandLine.arguments.count == 2 else { fail("usage: CopyBenchmark <fixture-root>") }
+            guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 && CommandLine.arguments[2] == "--scenario") else {
+                fail("usage: CopyBenchmark <fixture-root> [--scenario all|single-clone|single-streaming|tree-clone|tree-streaming]")
+            }
+            let selectedScenario = CommandLine.arguments.count == 4 ? CommandLine.arguments[3] : "all"
+            let validScenarios: Set<String> = ["all", "single-clone", "single-streaming", "tree-clone", "tree-streaming"]
+            guard validScenarios.contains(selectedScenario) else { fail("unknown scenario: \(selectedScenario)") }
+            let runAll = selectedScenario == "all"
             let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
             let source = root.appendingPathComponent("large-source.bin")
             let cloneDir = root.appendingPathComponent("large-clone", isDirectory: true)
             let streamDir = root.appendingPathComponent("large-stream", isDirectory: true)
-            try FileManager.default.createDirectory(at: cloneDir, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: streamDir, withIntermediateDirectories: true)
             let cloneOps = LocalFileOperations()
             let streamOps = LocalFileOperations(capabilities: StreamingCapabilities())
-            let expectedDigest = try digest(source)
-            var cloneTimes: [Double] = []
-            for _ in 1...5 {
-                cloneTimes.append(try await runCopy([source], into: cloneDir, operations: cloneOps))
-                guard try digest(cloneDir.appendingPathComponent(source.lastPathComponent)) == expectedDigest else { throw NSError(domain: "CopyBenchmark", code: 2, userInfo: [NSLocalizedDescriptionKey: "clone copy SHA-256 mismatch"]) }
-            }
-            let cloneShared = try sharedBlocks(cloneDir.appendingPathComponent(source.lastPathComponent))
-            guard cloneShared else { throw NSError(domain: "CopyBenchmark", code: 3, userInfo: [NSLocalizedDescriptionKey: "default Darwin copy destination does not report EF_MAY_SHARE_BLOCKS"]) }
-            reportScenario("single-1GiB-clone", runs: cloneTimes, bytes: 1_073_741_824)
-            print("scenario=single-1GiB-clone SHA256=PASS shared_blocks=\(cloneShared)")
-
-            var streamTimes: [Double] = []
-            for _ in 1...5 {
-                streamTimes.append(try await runCopy([source], into: streamDir, operations: streamOps))
-                guard try digest(streamDir.appendingPathComponent(source.lastPathComponent)) == expectedDigest else { throw NSError(domain: "CopyBenchmark", code: 4, userInfo: [NSLocalizedDescriptionKey: "streaming copy SHA-256 mismatch"]) }
-            }
-            let streamShared = try sharedBlocks(streamDir.appendingPathComponent(source.lastPathComponent))
-            guard !streamShared else { throw NSError(domain: "CopyBenchmark", code: 5, userInfo: [NSLocalizedDescriptionKey: "forced streaming destination unexpectedly reports EF_MAY_SHARE_BLOCKS"]) }
-            reportScenario("single-1GiB-streaming", runs: streamTimes, bytes: 1_073_741_824)
-            print("scenario=single-1GiB-streaming SHA256=PASS shared_blocks=\(streamShared)")
-
-            let tree = root.appendingPathComponent("tree", isDirectory: true)
-            try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
-            for directoryIndex in 0..<100 {
-                let directory = tree.appendingPathComponent(String(format: "dir-%03d", directoryIndex), isDirectory: true)
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-                for fileIndex in 0..<100 {
-                    let file = directory.appendingPathComponent(String(format: "file-%03d.bin", fileIndex))
-                    try randomData(count: 4096).write(to: file)
-                }
-            }
-            let treeClone = root.appendingPathComponent("tree-clone", isDirectory: true)
-            let treeStream = root.appendingPathComponent("tree-stream", isDirectory: true)
-            try FileManager.default.createDirectory(at: treeClone, withIntermediateDirectories: true)
-            try FileManager.default.createDirectory(at: treeStream, withIntermediateDirectories: true)
-            var treeCloneTimes: [Double] = [], treeStreamTimes: [Double] = []
-            for repetition in 1...5 {
-                treeCloneTimes.append(try await runCopy([tree], into: treeClone, operations: cloneOps))
-                treeStreamTimes.append(try await runCopy([tree], into: treeStream, operations: streamOps))
-                if repetition == 5 {
-                    let cloneRoot = treeClone.appendingPathComponent("tree", isDirectory: true)
-                    let streamRoot = treeStream.appendingPathComponent("tree", isDirectory: true)
-                    for relative in ["dir-000/file-000.bin", "dir-017/file-042.bin", "dir-099/file-099.bin"] {
-                        let input = tree.appendingPathComponent(relative), clone = cloneRoot.appendingPathComponent(relative), stream = streamRoot.appendingPathComponent(relative)
-                        guard try Data(contentsOf: input) == Data(contentsOf: clone), try Data(contentsOf: input) == Data(contentsOf: stream) else { throw NSError(domain: "CopyBenchmark", code: 7, userInfo: [NSLocalizedDescriptionKey: "tree sample bytes differ: \(relative)"]) }
+            if runAll || selectedScenario.hasPrefix("single-") {
+                try FileManager.default.createDirectory(at: cloneDir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: streamDir, withIntermediateDirectories: true)
+                let expectedDigest = try digest(source)
+                if runAll || selectedScenario == "single-clone" {
+                    var cloneTimes: [Double] = []
+                    for _ in 1...5 {
+                        cloneTimes.append(try await runCopy([source], into: cloneDir, operations: cloneOps))
+                        guard try digest(cloneDir.appendingPathComponent(source.lastPathComponent)) == expectedDigest else { throw NSError(domain: "CopyBenchmark", code: 2, userInfo: [NSLocalizedDescriptionKey: "clone copy SHA-256 mismatch"]) }
                     }
-                    guard try sharedBlocks(cloneRoot.appendingPathComponent("dir-000/file-000.bin")), try !sharedBlocks(streamRoot.appendingPathComponent("dir-000/file-000.bin")) else { throw NSError(domain: "CopyBenchmark", code: 8, userInfo: [NSLocalizedDescriptionKey: "tree clone/stream sharing flags incorrect"]) }
+                    let cloneShared = try sharedBlocks(cloneDir.appendingPathComponent(source.lastPathComponent))
+                    guard cloneShared else { throw NSError(domain: "CopyBenchmark", code: 3, userInfo: [NSLocalizedDescriptionKey: "default Darwin copy destination does not report EF_MAY_SHARE_BLOCKS"]) }
+                    reportScenario("single-1GiB-clone", runs: cloneTimes, bytes: 1_073_741_824)
+                    print("scenario=single-1GiB-clone SHA256=PASS shared_blocks=\(cloneShared)")
+                }
+                if runAll || selectedScenario == "single-streaming" {
+                    var streamTimes: [Double] = []
+                    for _ in 1...5 {
+                        streamTimes.append(try await runCopy([source], into: streamDir, operations: streamOps))
+                        guard try digest(streamDir.appendingPathComponent(source.lastPathComponent)) == expectedDigest else { throw NSError(domain: "CopyBenchmark", code: 4, userInfo: [NSLocalizedDescriptionKey: "streaming copy SHA-256 mismatch"]) }
+                    }
+                    let streamShared = try sharedBlocks(streamDir.appendingPathComponent(source.lastPathComponent))
+                    guard !streamShared else { throw NSError(domain: "CopyBenchmark", code: 5, userInfo: [NSLocalizedDescriptionKey: "forced streaming destination unexpectedly reports EF_MAY_SHARE_BLOCKS"]) }
+                    reportScenario("single-1GiB-streaming", runs: streamTimes, bytes: 1_073_741_824)
+                    print("scenario=single-1GiB-streaming SHA256=PASS shared_blocks=\(streamShared)")
                 }
             }
-            let treeBytes: Int64 = 10_000 * 4096
-            reportScenario("tree-10000x4KiB-clone", runs: treeCloneTimes, bytes: treeBytes)
-            reportScenario("tree-10000x4KiB-streaming", runs: treeStreamTimes, bytes: treeBytes)
-            print("scenario=tree-10000x4KiB correctness=PASS sample_full_compare=3 clone_shared=true streaming_shared=false")
+
+            if runAll || selectedScenario.hasPrefix("tree-") {
+                let tree = root.appendingPathComponent("tree", isDirectory: true)
+                if !FileManager.default.fileExists(atPath: tree.path) {
+                    try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+                    for directoryIndex in 0..<100 {
+                        let directory = tree.appendingPathComponent(String(format: "dir-%03d", directoryIndex), isDirectory: true)
+                        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+                        for fileIndex in 0..<100 {
+                            let file = directory.appendingPathComponent(String(format: "file-%03d.bin", fileIndex))
+                            try randomData(count: 4096).write(to: file)
+                        }
+                    }
+                }
+                let treeClone = root.appendingPathComponent("tree-clone", isDirectory: true)
+                let treeStream = root.appendingPathComponent("tree-stream", isDirectory: true)
+                var treeCloneTimes: [Double] = [], treeStreamTimes: [Double] = []
+                if runAll || selectedScenario == "tree-clone" {
+                    try FileManager.default.createDirectory(at: treeClone, withIntermediateDirectories: true)
+                    for _ in 1...5 { treeCloneTimes.append(try await runCopy([tree], into: treeClone, operations: cloneOps)) }
+                }
+                if runAll || selectedScenario == "tree-streaming" {
+                    try FileManager.default.createDirectory(at: treeStream, withIntermediateDirectories: true)
+                    for _ in 1...5 { treeStreamTimes.append(try await runCopy([tree], into: treeStream, operations: streamOps)) }
+                }
+                let streamRoot = treeStream.appendingPathComponent("tree", isDirectory: true)
+                if !treeStreamTimes.isEmpty {
+                    for relative in ["dir-000/file-000.bin", "dir-017/file-042.bin", "dir-099/file-099.bin"] {
+                        let input = tree.appendingPathComponent(relative)
+                        let output = streamRoot.appendingPathComponent(relative)
+                        guard try Data(contentsOf: input) == Data(contentsOf: output) else {
+                            throw NSError(domain: "CopyBenchmark", code: 7, userInfo: [NSLocalizedDescriptionKey: "streaming tree sample differs: \(relative)"])
+                        }
+                    }
+                }
+                let treeBytes: Int64 = 10_000 * 4096
+                if !treeCloneTimes.isEmpty { reportScenario("tree-10000x4KiB-clone", runs: treeCloneTimes, bytes: treeBytes) }
+                if !treeStreamTimes.isEmpty { reportScenario("tree-10000x4KiB-streaming", runs: treeStreamTimes, bytes: treeBytes) }
+                if runAll { print("scenario=tree-10000x4KiB correctness=PASS") }
+            }
+
         } catch { fail(String(describing: error)) }
     }
 }

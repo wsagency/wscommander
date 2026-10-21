@@ -667,6 +667,52 @@ public struct LocalFileOperations: FileOperations {
         guard result == 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
     }
     private func copyRegularFile(_ source: URL, to destination: URL, sourceInfo: stat, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
+        // Small files benefit from Darwin's descriptor-based transfer; one file is
+        // the cancellation unit, matching the traversal's per-file boundary.
+        if sourceInfo.st_size <= 64 * 1024 {
+            try Task.checkCancellation()
+            let sourceDescriptor = try openFile(source, flags: O_RDONLY | O_NOFOLLOW)
+            defer { _ = Darwin.close(sourceDescriptor) }
+            let destinationDescriptor = try openFile(destination, flags: O_WRONLY | O_CREAT | O_EXCL, mode: sourceInfo.st_mode & 0o7777)
+            var keepOutput = false
+            defer {
+                _ = Darwin.close(destinationDescriptor)
+                if !keepOutput { _ = destination.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 } }
+            }
+            let xattrSize = Darwin.flistxattr(sourceDescriptor, nil, 0, 0)
+            guard xattrSize >= 0 else { throw CorePOSIXError(code: errno, path: source.path) }
+            let acl = Darwin.acl_get_fd_np(sourceDescriptor, ACL_TYPE_EXTENDED)
+            if let acl {
+                Darwin.acl_free(UnsafeMutableRawPointer(acl))
+            }
+            if xattrSize > 0 || acl != nil {
+                guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil,
+                                       UInt32(COPYFILE_DATA | COPYFILE_METADATA)) == 0 else {
+                    throw CorePOSIXError(code: errno, path: destination.path)
+                }
+            } else {
+                guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil, UInt32(COPYFILE_DATA)) == 0 else {
+                    throw CorePOSIXError(code: errno, path: destination.path)
+                }
+                guard Darwin.fchmod(destinationDescriptor, sourceInfo.st_mode & 0o7777) == 0 else {
+                    throw CorePOSIXError(code: errno, path: destination.path)
+                }
+                var times = [
+                    timeval(tv_sec: sourceInfo.st_atimespec.tv_sec, tv_usec: Int32(sourceInfo.st_atimespec.tv_nsec / 1_000)),
+                    timeval(tv_sec: sourceInfo.st_mtimespec.tv_sec, tv_usec: Int32(sourceInfo.st_mtimespec.tv_nsec / 1_000))
+                ]
+                guard Darwin.futimes(destinationDescriptor, &times) == 0 else {
+                    throw CorePOSIXError(code: errno, path: destination.path)
+                }
+                guard Darwin.fchflags(destinationDescriptor, sourceInfo.st_flags) == 0 else {
+                    throw CorePOSIXError(code: errno, path: destination.path)
+                }
+            }
+            keepOutput = true
+            bytesCopied += Int64(sourceInfo.st_size)
+            progress(bytesCopied)
+            return
+        }
         let sourceDescriptor = try openFile(source, flags: O_RDONLY | O_NOFOLLOW)
         defer { _ = Darwin.close(sourceDescriptor) }
         let destinationDescriptor = try openFile(destination, flags: O_WRONLY | O_CREAT | O_EXCL, mode: sourceInfo.st_mode & 0o7777)

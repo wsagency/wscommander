@@ -371,9 +371,14 @@ final class FileOperationsTests: XCTestCase {
         let source = fixture.root.appendingPathComponent("with-metadata", isDirectory: true)
         let destination = fixture.root.appendingPathComponent("metadata-destination", isDirectory: true)
         let sourceFile = source.appendingPathComponent("contents.bin")
+        let emptyFile = source.appendingPathComponent("empty.bin")
+        let link = source.appendingPathComponent("contents-link")
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         try Data("metadata payload".utf8).write(to: sourceFile)
+        try Data().write(to: emptyFile)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "contents.bin")
+        try FileManager.default.setAttributes([.posixPermissions: 0o640, .modificationDate: Date(timeIntervalSince1970: 1_650_000_123)], ofItemAtPath: sourceFile.path)
         let fileAttributeName = "com.wscommander.file-metadata"
         let directoryAttributeName = "com.wscommander.directory-metadata"
         let fileAttribute = Data("file-xattr".utf8)
@@ -390,6 +395,15 @@ final class FileOperationsTests: XCTestCase {
                 return Darwin.setxattr(path, directoryAttributeName, value.baseAddress, value.count, 0, 0)
             }
         }
+        let emptyAttributeName = "com.wscommander.empty-metadata"
+        let emptyAttributeSet = emptyFile.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return emptyAttributeName.withCString { Darwin.setxattr(path, $0, nil, 0, 0, 0) }
+        }
+        XCTAssertEqual(emptyAttributeSet, 0)
+        let sourceAttributes = try FileManager.default.attributesOfItem(atPath: sourceFile.path)
+        XCTAssertEqual((sourceAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o640)
+        XCTAssertEqual((sourceAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0, 1_650_000_123, accuracy: 0.002)
         XCTAssertEqual(fileSet, 0)
         XCTAssertEqual(directorySet, 0)
 
@@ -414,6 +428,19 @@ final class FileOperationsTests: XCTestCase {
                 return directoryAttributeName.withCString { name in Darwin.getxattr(path, name, buffer.baseAddress, buffer.count, 0, 0) }
             }
         }
+        let copiedEmpty = copiedDirectory.appendingPathComponent("empty.bin")
+        let copiedLink = copiedDirectory.appendingPathComponent("contents-link")
+        let emptyXattrSize = copiedEmpty.withUnsafeFileSystemRepresentation { path -> Int in
+            guard let path else { return -1 }
+            return emptyAttributeName.withCString { Darwin.getxattr(path, $0, nil, 0, 0, 0) }
+        }
+        let copiedAttributes = try FileManager.default.attributesOfItem(atPath: copiedFile.path)
+        let copiedEmptySize = try FileManager.default.attributesOfItem(atPath: copiedEmpty.path)[.size] as? NSNumber
+        XCTAssertEqual(emptyXattrSize, 0)
+        XCTAssertEqual(copiedEmptySize?.intValue, 0)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: copiedLink.path), "contents.bin")
+        XCTAssertEqual((copiedAttributes[.posixPermissions] as? NSNumber)?.intValue, 0o640)
+        XCTAssertEqual((copiedAttributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0, 1_650_000_123, accuracy: 0.002)
 
         XCTAssertEqual(report.items.map(\.outcome), [.completed])
         XCTAssertEqual(fileXattrSize, fileAttribute.count)
