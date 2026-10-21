@@ -428,6 +428,10 @@ private final class AppKitSmoke {
     private(set) var succeeded = false
     private var utilityModalAutomationTimer: Timer?
     private var utilityPromptAnswers: [String] = []
+    private var externalOpenStage = 0
+    private var externalOpenStartedAt: Date?
+    private var didCompleteExternalOpenSmoke = false
+    private var externalURLBeforePaths: [String?]?
     private var cancelSummaryDismissedAt: Date?
 
     init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL,
@@ -608,6 +612,10 @@ private final class AppKitSmoke {
             searchRestoreRequestedAt = Date()
             return
         }
+        if !didCompleteExternalOpenSmoke {
+            advanceExternalOpenSmoke(panes: panes, leftTable: leftTable, rightTable: rightTable, timer: timer)
+            return
+        }
         if !didCheckUtilityMenuItems {
             guard leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
             guard verifyUtilityMenusAndCopyNames(leftPane: panes[0], table: leftTable) else {
@@ -632,7 +640,7 @@ private final class AppKitSmoke {
         if utilityDialogScenarioStarted {
             if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
                 succeeded = true
-                print("SMOKE PASS: hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO archive workflows; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
+                print("SMOKE PASS: external open/reveal routing and bundle declarations (callback-level; Finder Services menu and Dock drops unobserved); hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO archive workflows; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
                 fflush(stdout)
                 timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
             }
@@ -4648,4 +4656,149 @@ private struct SmokePerformanceDirectoryListing: DirectoryListing {
     let entries: [FileEntry]
 
     func list(_ directory: URL) async throws -> [FileEntry] { entries }
+}
+
+@MainActor
+private extension AppKitSmoke {
+    func advanceExternalOpenSmoke(panes: [PaneViewController], leftTable: NSTableView,
+                                  rightTable: NSTableView, timer: Timer) {
+        if externalOpenStartedAt == nil {
+            externalOpenStartedAt = Date()
+        }
+        if let externalOpenStartedAt, Date().timeIntervalSince(externalOpenStartedAt) > 60 {
+            fail("External-open smoke timed out at stage \(externalOpenStage): locations=\(panes.map { $0.navigation.location.localStandardizedURL?.path ?? "remote" }), rows=\(leftTable.numberOfRows)/\(rightTable.numberOfRows), selected=\(panes.map { $0.selectedEntries.map(\.name) }).", timer: timer)
+            return
+        }
+        let fixtureRoot = targetPath.appendingPathComponent("external-open-smoke", isDirectory: true)
+        let firstFolder = fixtureRoot.appendingPathComponent("first", isDirectory: true)
+        let secondFolder = fixtureRoot.appendingPathComponent("second", isDirectory: true)
+        let file = secondFolder.appendingPathComponent("selected.txt")
+        if externalOpenStage == 0 {
+            do {
+                try FileManager.default.createDirectory(at: firstFolder, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: secondFolder, withIntermediateDirectories: true)
+                try Data("first fixture".utf8).write(to: firstFolder.appendingPathComponent("first-marker.txt"))
+                try Data("external open".utf8).write(to: file)
+            } catch {
+                fail("Could not create external-open fixtures: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            appDelegate.application(application, open: [firstFolder])
+            externalOpenStage = 1
+            return
+        }
+        guard panes.count == 2 else { return }
+        switch externalOpenStage {
+        case 1:
+            guard appDelegate.activePane.navigation.location.localStandardizedURL == firstFolder.standardizedFileURL,
+                  panes[0].navigation.location.localStandardizedURL == firstFolder.standardizedFileURL,
+                  leftTable.numberOfRows > 0 else { return }
+            appDelegate.application(application, open: [firstFolder, secondFolder])
+            externalOpenStage = 2
+        case 2:
+            guard panes[0].navigation.location.localStandardizedURL == firstFolder.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == secondFolder.standardizedFileURL,
+                  leftTable.numberOfRows > 0, rightTable.numberOfRows > 0 else { return }
+            appDelegate.application(application, open: [file])
+            externalOpenStage = 3
+        case 3:
+            guard panes[0].navigation.location.localStandardizedURL == secondFolder.standardizedFileURL,
+                  panes[0].selectedEntries.contains(where: { $0.name == "selected.txt" }) else { return }
+            var components = URLComponents()
+            components.scheme = "wscommander"
+            components.host = "open"
+            components.queryItems = [
+                URLQueryItem(name: "path", value: firstFolder.path),
+                URLQueryItem(name: "pane", value: "left")
+            ]
+            guard let url = components.url else {
+                fail("Could not construct the documented Wscommander URL.", timer: timer)
+                return
+            }
+            guard ExternalOpenRequest(url: url)?.action == .open(path: firstFolder.path, pane: .left) else {
+                fail("The generated URL was not accepted by the documented URL parser: \(url.absoluteString).", timer: timer)
+                return
+            }
+            externalURLBeforePaths = panes.map { $0.navigation.location.localStandardizedURL?.path }
+            appDelegate.application(application, open: [url])
+            externalOpenStage = 4
+        case 4:
+            guard let urlPaneIndex = panes.firstIndex(where: { $0.navigation.location.localStandardizedURL?.path == firstFolder.path }),
+                  externalURLBeforePaths?.enumerated().contains(where: { index, before in
+                      before != firstFolder.path && panes[index].navigation.location.localStandardizedURL?.path == firstFolder.path
+                  }) == true,
+                  (urlPaneIndex == 0 ? leftTable : rightTable).numberOfRows > 0 else { return }
+            let before = panes.map { $0.navigation.location.localStandardizedURL?.path }
+            let activeStatusIdentifier = appDelegate.activePane === panes[0] ? "pane-left-status" : "pane-right-status"
+            let activeTable = appDelegate.activePane === panes[0] ? leftTable : rightTable
+            appDelegate.application(application, open: [URL(string: "wscommander://open?path=relative")!])
+            guard panes.map({ $0.navigation.location.localStandardizedURL?.path }) == before,
+                  activeTable.window?.contentView.flatMap({ findView($0, identifier: activeStatusIdentifier, as: NSTextField.self) })?.stringValue == "Rejected invalid Wscommander URL." else {
+                fail("An invalid Wscommander URL navigated or was not rejected.", timer: timer)
+                return
+            }
+            let openPasteboard = NSPasteboard(name: NSPasteboard.Name("WscommanderExternalOpenSmoke"))
+            openPasteboard.clearContents()
+            guard openPasteboard.writeObjects([secondFolder as NSURL]) else {
+                fail("Could not populate the private Open Services pasteboard.", timer: timer)
+                return
+            }
+            var serviceError: NSString?
+            WscommanderServicesProvider(appDelegate: appDelegate).openInWscommander(
+                openPasteboard, userData: nil, error: &serviceError
+            )
+            externalOpenStage = 5
+        case 5:
+            guard appDelegate.activePane.navigation.location.localStandardizedURL?.path == secondFolder.path,
+                  appDelegate.activePane.view.window?.isVisible == true else { return }
+            let revealPasteboard = NSPasteboard(name: NSPasteboard.Name("WscommanderExternalRevealSmoke"))
+            revealPasteboard.clearContents()
+            guard revealPasteboard.writeObjects([firstFolder as NSURL]) else {
+                fail("Could not populate the private Reveal Services pasteboard.", timer: timer)
+                return
+            }
+            var serviceError: NSString?
+            WscommanderServicesProvider(appDelegate: appDelegate).revealInWscommander(
+                revealPasteboard, userData: nil, error: &serviceError
+            )
+            externalOpenStage = 6
+        case 6:
+            let revealPane = appDelegate.activePane
+            guard revealPane.navigation.location.localStandardizedURL?.path == fixtureRoot.path,
+                  revealPane.selectedEntries.contains(where: { $0.name == "first" }) else { return }
+            let productDirectory = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.deletingLastPathComponent()
+            let appURL = productDirectory.appendingPathComponent("Wscommander.app", isDirectory: true)
+            guard let plistData = try? Data(contentsOf: appURL.appendingPathComponent("Contents/Info.plist")),
+                  let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                  plist["CFBundleIdentifier"] as? String == "io.wsagency.Wscommander",
+                  plist["CFBundleShortVersionString"] as? String == "1.0",
+                  plist["CFBundleVersion"] as? String == "1",
+                  plist["LSMinimumSystemVersion"] as? String == "13.0",
+                  plist["NSPrincipalClass"] as? String == "NSApplication",
+                  let services = plist["NSServices"] as? [[String: Any]], services.count >= 2,
+                  let urlTypes = plist["CFBundleURLTypes"] as? [[String: Any]],
+                  urlTypes.contains(where: { ($0["CFBundleURLSchemes"] as? [String])?.contains("wscommander") == true }),
+                  let documentTypes = plist["CFBundleDocumentTypes"] as? [[String: Any]],
+                  documentTypes.contains(where: { ($0["LSItemContentTypes"] as? [String])?.contains("public.folder") == true }) else {
+                fail("The built app Info.plist lacks Services, URL scheme, or folder document declarations.", timer: timer)
+                return
+            }
+            do {
+                try FileManager.default.removeItem(at: fixtureRoot)
+            } catch {
+                fail("Could not remove external-open fixtures: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            let restoreURLs = appDelegate.activePane === panes[0] ? [leftPath, rightPath] : [rightPath, leftPath]
+            appDelegate.application(application, open: restoreURLs)
+            externalOpenStage = 7
+        case 7:
+            guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL,
+                  leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
+            didCompleteExternalOpenSmoke = true
+        default:
+            fail("External-open smoke reached an unexpected stage.", timer: timer)
+        }
+    }
 }

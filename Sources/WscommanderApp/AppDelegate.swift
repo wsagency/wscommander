@@ -137,8 +137,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var window: NSWindow!
     private var splitController: NSSplitViewController!
     private var workspaceController: CommanderWorkspaceViewController!
-    private var leftPane: PaneViewController!
-    private var rightPane: PaneViewController!
+    var leftPane: PaneViewController!
+    var rightPane: PaneViewController!
+    private var servicesProvider: WscommanderServicesProvider?
     private var commandLineBar: CommandLineBarViewController!
     private var userCommandBar: UserCommandBarViewController!
     private var hotlistMenuController: HotlistMenuController!
@@ -256,7 +257,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
         }
         setActivePane(0)
-        leftPane.focusTable()
+        servicesProvider = WscommanderServicesProvider(appDelegate: self)
+        NSApp.servicesProvider = servicesProvider
+        NSUpdateDynamicServices()
         installMenus()
         presentPendingRemoteProfileStoreError()
     }
@@ -311,8 +314,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func windowDidMove(_ notification: Notification) { schedulePersistence() }
 
-    private var activePane: PaneViewController { activePaneIndex == 0 ? leftPane : rightPane }
-    private var otherPane: PaneViewController { activePaneIndex == 0 ? rightPane : leftPane }
+    var activePane: PaneViewController { activePaneIndex == 0 ? leftPane : rightPane }
+    var otherPane: PaneViewController { activePaneIndex == 0 ? rightPane : leftPane }
     private func locationRouter() -> PaneLocationRouter {
         let remote = RemotePaneLocationProvider(profiles: loadRemoteProfiles(),
                                                 sessions: remoteSessions,

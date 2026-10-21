@@ -106,3 +106,11 @@ Workspace settings are stored at `~/Library/Application Support/Wscommander/work
 The hotlist and user-command JSON stores are `~/Library/Application Support/Wscommander/hotlist.json` and `~/Library/Application Support/Wscommander/usercommands.json`; the app injects their locations so tests can isolate persistence.
 Successful batch renames persist the last undo log at `~/Library/Application Support/Wscommander/rename-undo/last.json`; the undo store accepts an injected directory URL for isolated use.
 Rename presets and remembered rules use versioned JSON at `~/Library/Application Support/Wscommander/rename-presets.json` and `rename-settings.json`; both Core stores accept injected file URLs.
+
+## Finder, Dock, command-line, and URL integration
+
+Wscommander accepts folders and files opened from Finder or dropped onto the Dock icon. Use `open -a Wscommander /path/to/folder` from Terminal to open a folder in the active pane; a file is revealed and selected. Multiple selected locations are routed to the active pane and then the other pane.
+
+The registered `wscommander` URL scheme accepts `wscommander://open?path=<percent-encoded-absolute-path>&pane=active|left|right` and `wscommander://reveal?path=<percent-encoded-absolute-path>`. The `pane` parameter is optional for `open` and defaults to `active`. Only absolute local file paths and these two actions are accepted.
+
+Finder Services are declared for **Open in Wscommander** and **Reveal in Wscommander** for files and folders. The smoke exercises the services-provider callbacks and bundle declarations, but Finder's actual Services-menu appearance and Dock drops are not observed.

@@ -9,6 +9,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Upgraded Batch Rename with mask ranges, counters, dates and case markers; regex/multi-pair search and replace; ordered previews, folder-reset counters, editable names, presets, remembered settings and identity-checked undo.
 - Corrected negative range endpoints and case conversion so end-relative ranges are inclusive and capitalization lowercases each word remainder.
 - Added magic-byte archive detection, bounded ZIP/TAR directory caching, in-process plain TAR indexing/creation, TAR.GZ and gzip stream extraction, and a cancellable bsdtar reader exercised with CPIO fixtures. Broader format coverage, additional pack formats, and in-archive modification remain incomplete.
+- Added Finder/Dock/command-line file opening, `wscommander://open` and `wscommander://reveal` URL handling, and Finder Services declarations.
 - Fixed the home-safety runner to terminate its smoke child and remove its owned temporary home on exit, interrupt, and timeout signals.
 - Fixed replace transfers to stage local copies, downloads, uploads, ZIP extraction, and ZIP packing before committing, preserving existing destinations on transfer failure; hardened ZIP extraction with descriptor-relative, no-follow parent traversal.
 - Fixed FTP Unix LIST date parsing for recent-time and older-year entries.
