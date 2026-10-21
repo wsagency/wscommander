@@ -1,4 +1,9 @@
+import Darwin
 import AppKit
+import WscommanderCore
+if SSHAskpassChannel.runHelperIfRequested() {
+    exit(EXIT_SUCCESS)
+}
 
 MainActor.assumeIsolated {
     let application = NSApplication.shared

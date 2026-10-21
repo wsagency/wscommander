@@ -159,7 +159,8 @@ enum ProcessGroupRunner {
         stdoutDescriptor: Int32,
         stderrDescriptor: Int32,
         closeInChild: [Int32],
-        workingDirectory: URL? = nil
+        workingDirectory: URL? = nil,
+        environment: [String: String]? = nil
     ) throws -> pid_t {
         var actions: posix_spawn_file_actions_t? = nil
         let actionsStatus = posix_spawn_file_actions_init(&actions)
@@ -195,7 +196,11 @@ enum ProcessGroupRunner {
         }
 
         let argumentPointers = ([executable] + arguments).map { strdup($0)! }
-        let environmentPointers = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)")! }
+        var environmentValues = ProcessInfo.processInfo.environment
+        if let environment {
+            for (key, value) in environment { environmentValues[key] = value }
+        }
+        let environmentPointers = environmentValues.map { strdup("\($0.key)=\($0.value)")! }
         defer {
             for pointer in argumentPointers { free(pointer) }
             for pointer in environmentPointers { free(pointer) }

@@ -3,13 +3,15 @@ import WscommanderCore
 
 @MainActor
 final class RemoteConnectionWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
-    var onConnect: ((RemoteConnectionProfile, String?) -> Void)?
+    var onConnect: ((RemoteConnectionProfile, String?, Bool) -> Void)?
     var onDisconnect: (() -> Void)?
     private let credentialStore: any RemoteCredentialStore
     private let savedProfiles: [RemoteConnectionProfile]
     private let remoteSettings: RemoteSettings
     private let saved = NSPopUpButton()
     private let protocolPicker = NSPopUpButton()
+    private var tlsRow: NSStackView?
+    private var sftpAuthenticationRow: NSStackView?
     private let host = NSTextField()
     private let port = NSTextField()
     private let username = NSTextField()
@@ -21,10 +23,12 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         target: nil,
         action: nil
     )
+    private let sftpAuthentication = NSPopUpButton()
     private let password = NSSecureTextField()
     private let passwordRow = NSStackView()
+    private let rememberPassword = NSButton(checkboxWithTitle: "Remember password in Keychain", target: nil, action: nil)
     private var plaintextFTPConfirmed = false
-    private let sftpNote = NSTextField(wrappingLabelWithString: "SFTP uses SSH keys, ssh-agent, and known_hosts. Password authentication is not enabled.")
+    private let sftpNote = NSTextField(wrappingLabelWithString: "SFTP host keys are verified against ~/.ssh/known_hosts.")
     private let validation = NSTextField(labelWithString: "")
     private let saveButton = NSButton(title: "Save Profile", target: nil, action: nil)
 
@@ -33,7 +37,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         self.savedProfiles = profiles
         self.credentialStore = credentialStore
         self.remoteSettings = remoteSettings
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 420), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 480), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Connect to Remote Server"
         super.init(window: window)
         window.delegate = self
@@ -65,11 +69,17 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         username.delegate = self
         protocolPicker.target = self; protocolPicker.action = #selector(protocolChanged(_:))
         tls.target = self; tls.action = #selector(tlsChanged(_:))
+        sftpAuthentication.addItems(withTitles: ["Key / Agent", "Password"])
+        sftpAuthentication.target = self; sftpAuthentication.action = #selector(authenticationChanged(_:))
         port.stringValue = "21"
         path.stringValue = "/"
         tls.addItems(withTitles: ["No TLS (insecure)", "Explicit TLS", "Implicit TLS"])
         tls.setAccessibilityIdentifier("remote-tls-mode")
         tls.selectItem(at: remoteSettings.tlsDefault == .tls ? 1 : 0)
+        sftpAuthentication.setAccessibilityIdentifier("remote-sftp-authentication")
+        sftpAuthentication.selectItem(at: 0)
+        rememberPassword.setAccessibilityIdentifier("remote-remember-password")
+        rememberPassword.state = .off
         insecureFTPConfirmation.setAccessibilityIdentifier("remote-plaintext-ftp-confirmation")
         insecureFTPConfirmation.target = self
         insecureFTPConfirmation.action = #selector(plaintextFTPConfirmationChanged(_:))
@@ -93,10 +103,12 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         addRow("Port", port, to: form)
         addRow("Username", username, to: form)
         addRow("Initial path", path, to: form)
-        addRow("FTP TLS", tls, to: form)
+        tlsRow = addRow("FTP TLS", tls, to: form)
+        sftpAuthenticationRow = addRow("SFTP authentication", sftpAuthentication, to: form)
         form.addArrangedSubview(insecureFTPConfirmation)
         form.addArrangedSubview(passive)
         form.addArrangedSubview(passwordRow)
+        form.addArrangedSubview(rememberPassword)
         form.addArrangedSubview(sftpNote)
         form.addArrangedSubview(validation)
         let buttons = NSStackView()
@@ -122,23 +134,40 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         protocolChanged(nil)
     }
 
-    private func addRow(_ title: String, _ control: NSView, to stack: NSStackView) {
+    @discardableResult
+    private func addRow(_ title: String, _ control: NSView, to stack: NSStackView) -> NSStackView {
         let row = NSStackView(views: [NSTextField(labelWithString: title), control])
         row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 12
         row.subviews.first?.widthAnchor.constraint(equalToConstant: 100).isActive = true
         control.widthAnchor.constraint(greaterThanOrEqualToConstant: 280).isActive = true
         stack.addArrangedSubview(row)
+        return row
     }
 
     @objc private func protocolChanged(_ sender: Any?) {
         let isFTP = protocolPicker.indexOfSelectedItem == 0
-        passwordRow.isHidden = !isFTP
         tls.isHidden = !isFTP
         passive.isHidden = !isFTP
+        tlsRow?.isHidden = !isFTP
+        sftpAuthenticationRow?.isHidden = isFTP
+        sftpAuthentication.isHidden = isFTP
         sftpNote.isHidden = isFTP
         if isFTP && port.stringValue == "22" { port.stringValue = "21" }
         if !isFTP && port.stringValue == "21" { port.stringValue = "22" }
+        updatePasswordVisibility()
         updatePlaintextConfirmationVisibility()
+    }
+
+    @objc private func authenticationChanged(_ sender: Any?) {
+        updatePasswordVisibility()
+    }
+
+    private func updatePasswordVisibility() {
+        let isFTP = protocolPicker.indexOfSelectedItem == 0
+        let passwordSelected = sftpAuthentication.indexOfSelectedItem == 1
+        passwordRow.isHidden = !isFTP && !passwordSelected
+        rememberPassword.isHidden = !isFTP && !passwordSelected
+        password.isEnabled = isFTP || passwordSelected
     }
 
     @objc private func tlsChanged(_ sender: Any?) {
@@ -169,8 +198,10 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         username.stringValue = profile.username; path.stringValue = profile.initialPath
         passive.state = profile.passive ? .on : .off
         tls.selectItem(at: profile.tlsMode == .none ? 0 : (profile.tlsMode == .explicit ? 1 : 2))
+        sftpAuthentication.selectItem(at: profile.sftpAuthentication == .password ? 1 : 0)
         insecureFTPConfirmation.state = profile.allowsInsecureFTP ? .on : .off
         plaintextFTPConfirmed = profile.allowsInsecureFTP
+        rememberPassword.state = .off
         protocolChanged(nil)
         Task {
             password.stringValue = (try? await credentialStore.password(for: profile.id)) ?? ""
@@ -183,39 +214,54 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
             validation.stringValue = "Plain FTP sends your password and file contents without encryption. Confirm the warning before connecting."
             return
         }
-        onConnect?(profile, profile.protocolKind == .ftp ? password.stringValue : nil)
+        onConnect?(profile, password.stringValue.isEmpty ? nil : password.stringValue,
+                   rememberPassword.state == .on)
     }
 
     @objc private func saveClicked(_ sender: Any?) {
-        guard let profile = makeProfile() else { return }
-        guard profile.protocolKind != .ftp || profile.tlsMode != .none || profile.allowsInsecureFTP else {
-            validation.stringValue = "Plain FTP sends your password and file contents without encryption. Confirm the warning before connecting."
-            return
-        }
-        Task {
-            if profile.protocolKind == .ftp, !password.stringValue.isEmpty {
-                try? await credentialStore.setPassword(password.stringValue, for: profile.id)
-            }
-            onConnect?(profile, profile.protocolKind == .ftp ? password.stringValue : nil)
-        }
+        connectClicked(sender)
     }
 
     @objc private func disconnectClicked(_ sender: Any?) { onDisconnect?() }
+
+    func showValidation(_ message: String) {
+        validation.stringValue = message
+    }
+    func confirmHostKey(_ key: SSHScannedHostKey) async -> Bool {
+        guard let window else { return false }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Trust and connect to this SSH host?"
+        alert.informativeText = "Host: \(key.host):\(key.port)\nSHA256 fingerprint: \(key.fingerprint)\n\nOnly trust this key if you have verified the fingerprint with the server administrator."
+        alert.addButton(withTitle: "Trust and Connect")
+        alert.addButton(withTitle: "Cancel")
+        return await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: window) { response in
+                continuation.resume(returning: response == .alertFirstButtonReturn)
+            }
+        }
+    }
 
     private func makeProfile() -> RemoteConnectionProfile? {
         validation.stringValue = ""
         let server = host.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let user = username.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !server.isEmpty, !user.isEmpty, let portNumber = UInt16(port.stringValue), portNumber > 0 else {
+        guard !server.isEmpty, !server.hasPrefix("-"), !server.contains(where: \.isWhitespace),
+              !user.isEmpty, let portNumber = UInt16(port.stringValue), portNumber > 0 else {
             validation.stringValue = "Enter a host, username, and valid port."; return nil
         }
         let kind: RemoteProtocol = protocolPicker.indexOfSelectedItem == 0 ? .ftp : .sftp
+        let sftpMethod: SFTPAuthenticationMethod = sftpAuthentication.indexOfSelectedItem == 1 ? .password : .keyOrAgent
+        if kind == .sftp, sftpMethod == .password, password.stringValue.isEmpty {
+            validation.stringValue = "Enter a password for SFTP password authentication."; return nil
+        }
         let mode: RemoteTLSMode = switch tls.indexOfSelectedItem { case 1: .explicit; case 2: .implicit; default: .none }
         let existing = savedProfiles.first { $0.host == server && $0.username == user && $0.port == portNumber && $0.protocolKind == kind }
         let confirmedForCurrentConnection = insecureFTPConfirmation.state == .on && plaintextFTPConfirmed
         return RemoteConnectionProfile(id: existing?.id ?? UUID().uuidString, host: server, port: portNumber,
-                                       username: user, protocolKind: kind, initialPath: path.stringValue,
-                                       passive: passive.state == .on, tlsMode: kind == .ftp ? mode : .none,
+                                       username: user, protocolKind: kind, sftpAuthentication: sftpMethod,
+                                       initialPath: path.stringValue, passive: passive.state == .on,
+                                       tlsMode: kind == .ftp ? mode : .none,
                                        allowsInsecureFTP: kind == .ftp && mode == .none && confirmedForCurrentConnection)
     }
 }

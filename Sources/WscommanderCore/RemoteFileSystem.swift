@@ -9,6 +9,12 @@ public enum RemoteProtocol: String, Codable, Sendable {
     case sftp
 
 }
+/// Authentication method for an SFTP connection.
+public enum SFTPAuthenticationMethod: String, Codable, Sendable {
+    case keyOrAgent
+    case password
+}
+
 /// TLS mode for a remote control and data connection.
 public enum RemoteTLSMode: String, Codable, Sendable {
     /// Plain FTP without TLS.
@@ -31,6 +37,8 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
     public var username: String
     /// Remote protocol.
     public var protocolKind: RemoteProtocol
+    /// SFTP authentication mechanism. Ignored by FTP profiles.
+    public var sftpAuthentication: SFTPAuthenticationMethod
     /// Initial remote working directory.
     public var initialPath: String
     /// Whether the client uses passive data connections.
@@ -46,6 +54,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
         port: UInt16? = nil,
         username: String,
         protocolKind: RemoteProtocol = .ftp,
+        sftpAuthentication: SFTPAuthenticationMethod = .keyOrAgent,
         initialPath: String = "/",
         passive: Bool = true,
         allowsInsecureFTP: Bool = false
@@ -56,6 +65,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
             port: port,
             username: username,
             protocolKind: protocolKind,
+            sftpAuthentication: sftpAuthentication,
             initialPath: initialPath,
             passive: passive,
             tlsMode: protocolKind == .ftp ? .explicit : .none,
@@ -69,6 +79,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
         port: UInt16? = nil,
         username: String,
         protocolKind: RemoteProtocol = .ftp,
+        sftpAuthentication: SFTPAuthenticationMethod = .keyOrAgent,
         initialPath: String = "/",
         passive: Bool = true,
         tlsMode: RemoteTLSMode,
@@ -79,6 +90,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
         self.port = port ?? (protocolKind == .sftp ? 22 : 21)
         self.username = username
         self.protocolKind = protocolKind
+        self.sftpAuthentication = sftpAuthentication
         self.initialPath = initialPath
         self.passive = passive
         self.tlsMode = tlsMode
@@ -86,7 +98,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, host, port, username, protocolKind, initialPath, passive, tlsMode, allowsInsecureFTP
+        case id, host, port, username, protocolKind, sftpAuthentication, initialPath, passive, tlsMode, allowsInsecureFTP
     }
 
     public init(from decoder: Decoder) throws {
@@ -96,6 +108,7 @@ public struct RemoteConnectionProfile: Codable, Sendable, Equatable, Identifiabl
         port = try values.decode(UInt16.self, forKey: .port)
         username = try values.decode(String.self, forKey: .username)
         protocolKind = try values.decode(RemoteProtocol.self, forKey: .protocolKind)
+        sftpAuthentication = try values.decodeIfPresent(SFTPAuthenticationMethod.self, forKey: .sftpAuthentication) ?? .keyOrAgent
         initialPath = try values.decode(String.self, forKey: .initialPath)
         passive = try values.decode(Bool.self, forKey: .passive)
         tlsMode = try values.decodeIfPresent(RemoteTLSMode.self, forKey: .tlsMode) ?? .explicit
@@ -180,6 +193,8 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
     case connectionLost(String)
     case certificateRejected(String)
     case hostKeyRejected(String)
+    case hostKeyChanged(String)
+    case hostKeyConfirmationRequired(host: String, port: UInt16)
     case conflict(String)
     case invalidResponse(String)
     case unsupported(String)
@@ -199,6 +214,10 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
             return "Remote TLS certificate rejected: \(reason)"
         case .hostKeyRejected(let reason):
             return "SSH host key rejected: \(reason)"
+        case .hostKeyChanged(let reason):
+            return "SSH HOST KEY CHANGED. Connection refused and saved key was not replaced.\n\(reason)"
+        case .hostKeyConfirmationRequired(let host, let port):
+            return "The SSH host key for \(host):\(port) is not trusted yet."
         case .conflict(let path):
             return "Remote or local destination already exists: \(path)"
         case .invalidResponse(let reason):

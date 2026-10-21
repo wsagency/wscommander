@@ -2458,6 +2458,12 @@ private final class AppKitSmoke {
             panes[0].onActivate?()
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(leftTable)
+            do {
+                try runSFTPPasswordConnectionSmoke()
+            } catch {
+                fputs("SMOKE FAIL: \(error.localizedDescription)\n", stderr)
+                Darwin.exit(1)
+            }
             didCompletePaneSourcesSmoke = true
             print("SMOKE_PANE_SOURCES_PASS")
         default: break
@@ -6022,7 +6028,7 @@ private func runRemoteProfileStoreSmoke(home: URL) throws {
 private func runRemoteConnectionSecuritySmoke() throws {
     var connectedProfile: RemoteConnectionProfile?
     let controller = RemoteConnectionWindowController(profiles: [])
-    controller.onConnect = { profile, _ in connectedProfile = profile }
+    controller.onConnect = { profile, _, _ in connectedProfile = profile }
     controller.showWindow(nil)
     guard let window = controller.window,
           let content = window.contentView,
@@ -6368,4 +6374,99 @@ private extension AppKitSmoke {
             fflush(stdout)
         }
     }
+}
+@MainActor
+private func runSFTPPasswordConnectionSmoke() throws {
+    let profile = RemoteConnectionProfile(id: "sftp-password-smoke", host: "example.test", port: 2222,
+                                          username: "smoke-user", protocolKind: .sftp,
+                                          sftpAuthentication: .password)
+    let credentials = SmokeInjectedCredentialStore(password: "injected-smoke-password")
+    let controller = RemoteConnectionWindowController(profiles: [profile], credentialStore: credentials,
+                                                      selectedProfileID: profile.id)
+    var connected: (RemoteConnectionProfile, String?, Bool)?
+    controller.onConnect = { connected = ($0, $1, $2) }
+    controller.showWindow(nil)
+    guard let window = controller.window, let content = controller.window?.contentView else {
+        throw smokeError("SFTP connection window was not created.")
+    }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+    func findView(_ identifier: String, in root: NSView) -> NSView? {
+        if root.accessibilityIdentifier() == identifier { return root }
+        for child in root.subviews {
+            if let found = findView(identifier, in: child) { return found }
+        }
+        return nil
+    }
+    func findButton(_ title: String, in root: NSView) -> NSButton? {
+        if let button = root as? NSButton, button.title == title { return button }
+        for child in root.subviews {
+            if let found = findButton(title, in: child) { return found }
+        }
+        return nil
+    }
+    guard let protocolPicker = findView("remote-protocol-picker", in: content) as? NSPopUpButton,
+          let authPicker = findView("remote-sftp-authentication", in: content) as? NSPopUpButton else {
+        throw smokeError("SFTP protocol or authentication selectors are unavailable.")
+    }
+    protocolPicker.selectItem(at: 1)
+    _ = protocolPicker.sendAction(protocolPicker.action, to: protocolPicker.target)
+    authPicker.selectItem(at: 1)
+    _ = authPicker.sendAction(authPicker.action, to: authPicker.target)
+    func containsText(_ text: String, in root: NSView) -> Bool {
+        if let field = root as? NSTextField, field.stringValue.contains(text) { return true }
+        return root.subviews.contains { containsText(text, in: $0) }
+    }
+    guard let password = findView("remote-password", in: content) as? NSSecureTextField,
+          let validation = findView("remote-validation", in: content) as? NSTextField,
+          let connect = findButton("Connect", in: content) else {
+        throw smokeError("SFTP connection controls are unavailable.")
+    }
+    guard password.stringValue == "injected-smoke-password", password.isEnabled else {
+        throw smokeError("SFTP password was not loaded from the injected credential store.")
+    }
+    password.stringValue = ""
+    connect.performClick(nil)
+    guard validation.stringValue.contains("password") else {
+        throw smokeError("SFTP password validation was not presented inline.")
+    }
+    password.stringValue = "one-time-smoke-password"
+    guard let remember = findView("remote-remember-password", in: content) as? NSButton else {
+        throw smokeError("The optional Keychain remember control is unavailable.")
+    }
+    remember.state = .on
+    connect.performClick(nil)
+    guard let connected, connected.0.sftpAuthentication == .password,
+          connected.1 == "one-time-smoke-password", connected.2 else {
+        throw smokeError("SFTP password settings did not reach the injected callback.")
+    }
+    let scanned = SSHScannedHostKey(host: profile.host, port: profile.port,
+                                    line: "[example.test]:2222 ssh-ed25519 AAAA",
+                                    fingerprint: "SHA256:smoke-fingerprint")
+    var trusted: Bool?
+    Task { trusted = await controller.confirmHostKey(scanned) }
+    RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+    guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
+          let trustButton = findButton("Trust and Connect", in: sheetContent) else {
+        throw smokeError("The host-key confirmation sheet was not shown.")
+    }
+    guard containsText("SHA256:smoke-fingerprint", in: sheetContent) else {
+        throw smokeError("The host-key confirmation did not display the injected fingerprint.")
+    }
+    trustButton.performClick(nil)
+    let deadline = Date().addingTimeInterval(2)
+    while trusted == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
+    guard trusted == true else { throw smokeError("Trust and Connect did not accept the sheet response.") }
+    controller.close()
+}
+
+private func smokeError(_ message: String) -> NSError {
+    NSError(domain: "WscommanderAppSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+private actor SmokeInjectedCredentialStore: RemoteCredentialStore {
+    private var storedPassword: String?
+    init(password: String?) { storedPassword = password }
+    func password(for profileID: String) async throws -> String? { storedPassword }
+    func setPassword(_ password: String, for profileID: String) async throws { storedPassword = password }
+    func removePassword(for profileID: String) async throws { storedPassword = nil }
 }

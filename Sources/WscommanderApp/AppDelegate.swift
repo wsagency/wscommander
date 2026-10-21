@@ -346,7 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alert.addButton(withTitle: "OK")
         alert.beginSheetModal(for: window)
     }
-    private func locationRouter() -> PaneLocationRouter {
+    private func locationRouter(sftpPassword: String? = nil) -> PaneLocationRouter {
         let remoteSettings = settingsCoordinator.settings.remote
         let factory: RemotePaneLocationProvider.FileSystemFactory
         if let remoteFileSystemFactory {
@@ -356,7 +356,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             factory = { profile in
                 switch profile.protocolKind {
                 case .ftp: return FTPClient(profile: profile, credentials: credentials, remoteSettings: remoteSettings)
-                case .sftp: return SFTPClient(profile: profile, remoteSettings: remoteSettings)
+                case .sftp:
+                    return SFTPClient(profile: profile, remoteSettings: remoteSettings,
+                                      credentials: credentials, password: sftpPassword)
                 }
             }
         }
@@ -396,7 +398,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let controller = RemoteConnectionWindowController(profiles: profiles, credentialStore: remoteCredentials,
                                                           selectedProfileID: profileID,
                                                           remoteSettings: settingsCoordinator.settings.remote)
-        controller.onConnect = { [weak self] profile, password in self?.connectRemote(profile, password: password) }
+        controller.onConnect = { [weak self] profile, password, remember in
+            self?.connectRemote(profile, password: password, rememberPassword: remember, controller: controller)
+        }
         controller.onDisconnect = { [weak self] in self?.disconnectRemote() }
         remoteConnectionWindowController = controller
         controller.showWindow(self)
@@ -412,25 +416,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         showRemoteConnectionWindow(profileID: profileID)
     }
 
-    private func connectRemote(_ profile: RemoteConnectionProfile, password: String?) {
+    private func connectRemote(_ profile: RemoteConnectionProfile, password: String?,
+                               rememberPassword: Bool = false,
+                               controller: RemoteConnectionWindowController? = nil) {
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                if profile.protocolKind == .ftp, let password, !password.isEmpty {
+                if let password, !password.isEmpty,
+                   profile.protocolKind == .ftp || rememberPassword {
                     try await remoteCredentials.setPassword(password, for: profile.id)
                 }
                 try remoteProfileStore.upsert(profile)
-                let router = locationRouter()
+                let router = locationRouter(sftpPassword: profile.protocolKind == .sftp ? password : nil)
                 leftPane.router = router
                 rightPane.router = router
                 operationPresenter.configurePaneOperations(PaneFileOperations(remote: router.remote))
-                try await router.remote.connect(profileID: profile.id)
+                do {
+                    try await router.remote.connect(profileID: profile.id)
+                } catch let error as RemoteFileSystemError {
+                    guard case .hostKeyConfirmationRequired(let host, let port) = error else { throw error }
+                    do {
+                        let scanned = try SSHHostKeySupport.scan(host: host, port: port)
+                        guard await controller?.confirmHostKey(scanned) == true else {
+                            controller?.showValidation("The SSH host key was not trusted; connection cancelled.")
+                            return
+                        }
+                        try SSHHostKeySupport.trust(scanned)
+                        try await router.remote.connect(profileID: profile.id)
+                    } catch {
+                        controller?.showValidation(error.localizedDescription)
+                        throw error
+                    }
+                }
                 let location = PaneLocation.remote(profileID: profile.id, path: profile.initialPath)
                 activePane.goToLocation(location)
                 activePane.setStatus("Connected to \(router.displayString(for: location))")
                 persistWorkspace()
             } catch {
                 ApplicationLog.record("Remote connection failed.", level: .errors)
+                controller?.showValidation(error.localizedDescription)
                 activePane.setStatus(error.localizedDescription)
             }
         }

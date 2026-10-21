@@ -326,7 +326,7 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
         self.factory = factory ?? { profile in
             switch profile.protocolKind {
             case .ftp: return FTPClient(profile: profile, credentials: credentials)
-            case .sftp: return SFTPClient(profile: profile)
+            case .sftp: return SFTPClient(profile: profile, remoteSettings: .init(), credentials: credentials)
             }
         }
     }

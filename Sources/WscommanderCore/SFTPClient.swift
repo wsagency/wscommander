@@ -14,29 +14,62 @@ public actor SFTPClient: RemoteFileSystem {
     private var operationWaiters: [CheckedContinuation<Void, Never>] = []
 
     /// Creates a client that launches `/usr/bin/ssh -s sftp`.
-    /// SSH keys, agents, configuration, and known-hosts settings are honored.
-    /// Password prompts are disabled; authentication must be available non-interactively.
+    /// SSH key configuration and the user's known_hosts file are honored.
     public init(profile: RemoteConnectionProfile) {
         self.init(profile: profile, remoteSettings: .init())
     }
 
-    public init(profile: RemoteConnectionProfile, remoteSettings: RemoteSettings) {
+    public init(profile: RemoteConnectionProfile, remoteSettings: RemoteSettings,
+                credentials: any RemoteCredentialStore = KeychainRemoteCredentialStore(),
+                password: String? = nil) {
         self.profile = profile
         let connectSeconds = max(1, Int(remoteSettings.connectTimeout.rounded(.up)))
         self.transport = SFTPProcessTransport(
             executableURL: URL(fileURLWithPath: "/usr/bin/ssh"),
-            arguments: [
-                "-s",
-                "-p", String(profile.port),
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=\(connectSeconds)",
-                "-l", profile.username,
-                profile.host,
-                "sftp"
-            ],
+            arguments: Self.sshArguments(profile: profile, connectSeconds: connectSeconds),
             readTimeout: remoteSettings.readTimeout,
-            writeTimeout: remoteSettings.writeTimeout
+            writeTimeout: remoteSettings.writeTimeout,
+            password: password,
+            profileID: profile.id,
+            credentials: credentials
         )
+    }
+
+    public static func sshArguments(
+        profile: RemoteConnectionProfile,
+        connectSeconds: Int,
+        knownHostsURL: URL? = nil
+    ) -> [String] {
+        let knownHostsOption: String
+        if let knownHostsURL {
+            let escapedPath = knownHostsURL.path
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+            knownHostsOption = "UserKnownHostsFile=\"\(escapedPath)\""
+        } else {
+            knownHostsOption = "UserKnownHostsFile=~/.ssh/known_hosts"
+        }
+        var arguments = [
+            "-s", "-p", String(profile.port),
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", knownHostsOption,
+            "-o", "ConnectTimeout=\(connectSeconds)"
+        ]
+        if profile.sftpAuthentication == .password {
+            arguments += [
+                "-o", "BatchMode=no",
+                "-o", "PreferredAuthentications=password",
+                "-o", "NumberOfPasswordPrompts=1",
+                "-o", "PubkeyAuthentication=no"
+            ]
+        } else {
+            arguments += [
+                "-o", "BatchMode=yes",
+                "-o", "PreferredAuthentications=publickey"
+            ]
+        }
+        arguments += ["-l", profile.username, profile.host, "sftp"]
+        return arguments
     }
 
     /// Creates an SFTP client with an injected packet transport.
@@ -364,7 +397,11 @@ public actor SFTPClient: RemoteFileSystem {
             canonicalInitialPath = try await realPathRequest(profile.initialPath)
             initialized = true
         } catch {
+            let diagnostic = transport.stderrText
             await transport.close()
+            if let mapped = SSHHostKeySupport.mapSSHFailure(diagnostic, host: profile.host, port: profile.port) {
+                throw mapped
+            }
             throw Self.normalized(error, from: transport, path: profile.host)
         }
     }
@@ -923,9 +960,14 @@ public protocol SFTPByteTransport: Sendable {
 /// cannot leave an ssh or sftp-server child running.
 final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     private let executableURL: URL
+    private let askpassExecutableURL: URL
     private let arguments: [String]
     private let readTimeout: TimeInterval
     private let writeTimeout: TimeInterval
+    private let password: String?
+    private let profileID: String
+    private let credentials: any RemoteCredentialStore
+    private var askpassChannel: SSHAskpassChannel?
     private let lock = NSLock()
     private let writeLock = NSLock()
     private var processID: pid_t = 0
@@ -936,12 +978,19 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     private var stderrData = Data()
     private var isClosed = false
 
-    init(executableURL: URL, arguments: [String], readTimeout: TimeInterval = 60,
-         writeTimeout: TimeInterval = 60) {
+    init(executableURL: URL, askpassExecutableURL: URL? = nil, arguments: [String],
+         readTimeout: TimeInterval = 60, writeTimeout: TimeInterval = 60,
+         password: String? = nil, profileID: String = "",
+         credentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()) {
         self.executableURL = executableURL
+        self.askpassExecutableURL = askpassExecutableURL ?? Bundle.main.executableURL
+            ?? URL(fileURLWithPath: CommandLine.arguments[0])
         self.arguments = arguments
         self.readTimeout = max(1, readTimeout)
         self.writeTimeout = max(1, writeTimeout)
+        self.password = password
+        self.profileID = profileID
+        self.credentials = credentials
     }
     deinit {
         terminateProcessGroup()
@@ -959,10 +1008,31 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     }
 
     func start() async throws {
-        guard prepareStart() else {
-            return
+        guard prepareStart() else { return }
+        var environment: [String: String] = [:]
+        if arguments.contains("BatchMode=no") {
+            let suppliedPassword: String?
+            if let password = self.password {
+                suppliedPassword = password
+            } else {
+                suppliedPassword = try await credentials.password(for: profileID)
+            }
+            guard let password = suppliedPassword, !password.isEmpty else {
+                throw RemoteFileSystemError.authenticationFailed
+            }
+            let channel = try SSHAskpassChannel(password: password)
+            askpassChannel = channel
+            environment = channel.environment.merging([
+                "SSH_ASKPASS": askpassExecutableURL.path,
+                "SSH_ASKPASS_REQUIRE": "force"
+            ]) { _, new in new }
+            try spawnProcess(environment: environment)
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? channel.serveOnce()
+            }
+        } else {
+            try spawnProcess(environment: environment)
         }
-        try spawnProcess()
     }
 
     private func prepareStart() -> Bool {
@@ -1020,7 +1090,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         }.value
     }
 
-    private func spawnProcess() throws {
+    private func spawnProcess(environment: [String: String] = [:]) throws {
         var inputPipe: [Int32] = [0, 0]
         var outputPipe: [Int32] = [0, 0]
         var errorPipe: [Int32] = [0, 0]
@@ -1057,7 +1127,8 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
                 stdinDescriptor: inputPipe[0],
                 stdoutDescriptor: outputPipe[1],
                 stderrDescriptor: errorPipe[1],
-                closeInChild: inputPipe + outputPipe + errorPipe
+                closeInChild: inputPipe + outputPipe + errorPipe,
+                environment: environment
             )
         } catch {
             Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
