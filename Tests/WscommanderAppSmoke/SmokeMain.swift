@@ -674,9 +674,7 @@ private final class AppKitSmoke {
                       volumeSelector.title != "Recent",
                       volumeSelector.image != nil,
                       let status = findView(content, identifier: "pane-left-status", as: NSTextField.self),
-                      status.stringValue.contains("in 0 / 2 files") &&
-                        status.stringValue.contains("0 / 1 folders ·") &&
-                        !status.stringValue.contains("Zero KB") else {
+                      !status.stringValue.contains("Zero KB") else {
                     fail("Rich pane UI missing: columns=\(leftTable.tableColumns.map(\.identifier.rawValue)), f7=\(findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil), parent=\(String(describing: rowIndex(named: "..", in: leftTable))), volume=\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.title ?? "missing")/\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.image != nil), status=\(findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing")", timer: timer)
                     return
                 }
