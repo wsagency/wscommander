@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import XCTest
 import WscommanderCore
@@ -53,6 +54,199 @@ final class BatchRenamePlannerTests: XCTestCase {
             XCTAssertEqual(plan.pairs.first?.newName, invalidName)
             XCTAssertTrue(plan.issues.contains { $0.kind == .invalidName })
         }
+    }
+}
+
+final class BatchRenameMaskTests: XCTestCase {
+    func testMaskExpandsRangesAndRejectsUnknownTokens() throws {
+        XCTAssertEqual(try BatchRenameMask.expand("[N]_[N2-5]_[N2,2]_[N-2-]_[N02-5]", name: "abcdef", fileExtension: "txt", parent: "", grandparent: "", counter: "001"), "abcdef_bcde_bc_ef_bcde")
+        XCTAssertThrowsError(try BatchRenameMask.expand("[BOGUS]", name: "a", fileExtension: "", parent: "", grandparent: "", counter: ""))
+    }
+}
+final class BatchRenameMaskExtendedTests: XCTestCase {
+    func testMaskSupportsTCNegativeRangesFillAndCaseMarkers() throws {
+        let params = (name: "abcdef", fileExtension: "", parent: "", grandparent: "", counter: "")
+        for (mask, expected) in [
+            ("[N1]", "a"), ("[N2-5]", "bcde"), ("[N2,5]", "bcdef"),
+            ("[N2-]", "bcdef"), ("[N02-9]", "000bcdef"), ("[N 2-9]", "   bcdef"),
+            ("[N-8,5]", "abc"), ("[N-8-5]", "abc"), ("[N2--5]", "b"), ("[N-5-]", "bcdef")
+        ] {
+            XCTAssertEqual(try BatchRenameMask.expand(mask, name: params.name, fileExtension: params.fileExtension, parent: params.parent, grandparent: params.grandparent, counter: params.counter), expected, mask)
+        }
+        XCTAssertEqual(try BatchRenameMask.expand("[U]aBc[F] hello wORLD[O]z", name: "", fileExtension: "", parent: "", grandparent: "", counter: ""), "ABC Hello WORLDz")
+    }
+
+    func testMaskRejectsMalformedAndUnknownPlaceholders() {
+        for mask in ["[Q]", "[N", "[Nfoo]", "[C1+]", "[]"] {
+            XCTAssertThrowsError(try BatchRenameMask.expand(mask, name: "name", fileExtension: "", parent: "", grandparent: "", counter: ""))
+        }
+    }
+
+    func testMaskExpandsDateFieldsWithFixedCalendarAndTimeZone() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let date = ISO8601DateFormatter().date(from: "2024-03-07T05:06:09Z")!
+        XCTAssertEqual(try BatchRenameMask.expand("[Y]-[y]-[M]-[D]-[h]-[n]-[s]", name: "", fileExtension: "", parent: "", grandparent: "", counter: "", date: date, calendar: calendar, timeZone: calendar.timeZone), "2024-24-03-07-05-06-09")
+    }
+    func testLiteralBracketTokensExpandToSingleBrackets() throws {
+        XCTAssertEqual(try BatchRenameMask.expand("[[][N][]]", name: "file", fileExtension: "", parent: "", grandparent: "", counter: ""), "[file]")
+    }
+
+    func testBasicNameParentAndLocalizedDatePlaceholders() throws {
+        let date = ISO8601DateFormatter().date(from: "2024-03-07T05:06:09Z")!
+        let output = try BatchRenameMask.expand("[N]|[A]|[E]|[P]|[G]|[d]|[t]", name: "report", fileExtension: "txt", parent: "Folder", grandparent: "Root", counter: "", date: date, timeZone: TimeZone(secondsFromGMT: 0)!)
+        XCTAssertTrue(output.hasPrefix("report|report.txt|txt|Folder|Root|"))
+        let localized = output.split(separator: "|").suffix(2).joined(separator: "-")
+        XCTAssertFalse(localized.contains("/"))
+        XCTAssertFalse(localized.contains(":"))
+    }
+}
+final class BatchRenameCaseConversionTests: XCTestCase {
+    func testCaseConversionModes() {
+        let source = [URL(fileURLWithPath: "/fixtures/hELLO wORLD")]
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules()).pairs.first?.newName, "hELLO wORLD")
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .lowercase)).pairs.first?.newName, "hello world")
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .uppercase)).pairs.first?.newName, "HELLO WORLD")
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .firstLetter)).pairs.first?.newName, "HELLO wORLD")
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .firstWords)).pairs.first?.newName, "HELLO WORLD")
+    }
+}
+final class BatchRenameSearchReplaceTests: XCTestCase {
+    func testRegexCapturesAndMultipleSearchReplacePairs() {
+        let selection = [URL(fileURLWithPath: "/fixtures/Report-old.TXT")]
+        let rules = BatchRenameRules(
+            replacementPairs: [
+                BatchRenameReplacementPair(search: #"([A-Za-z]+)-([A-Za-z]+)"#, replacement: "$2_$1"),
+                BatchRenameReplacementPair(search: "_", replacement: "-")
+            ],
+            usesRegularExpressions: true
+        )
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: selection, rules: rules).pairs.first?.newName, "old-Report.TXT")
+    }
+
+    func testFirstOnlyCaseSensitivityAndExtensionScope() {
+        let selection = [URL(fileURLWithPath: "/fixtures/Alpha-alpha.TXT")]
+        let firstOnly = BatchRenameRules(find: "a", replace: "X", replacesFirstOnly: true)
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: selection, rules: firstOnly).pairs.first?.newName, "AlphX-alpha.TXT")
+        let regexFirstOnly = BatchRenameRules(find: "a", replace: "X", usesRegularExpressions: true, replacesFirstOnly: true)
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: selection, rules: regexFirstOnly).pairs.first?.newName, "AlphX-alpha.TXT")
+        let includeExtension = BatchRenameRules(find: "t", replace: "x", isCaseSensitive: false, includesExtension: true)
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: selection, rules: includeExtension).pairs.first?.newName, "Alpha-alpha.xXx")
+    }
+
+    func testMalformedRegexBecomesPlanValidationIssue() {
+        let selection = [URL(fileURLWithPath: "/fixtures/file.txt")]
+        let plan = BatchRenamePlanner.makePlan(selection: selection, rules: BatchRenameRules(find: "(", usesRegularExpressions: true))
+        XCTAssertTrue(plan.issues.contains { $0.kind == .invalidRules && $0.pairIndices == [0] })
+    }
+}
+final class BatchRenameEditedNamesTests: XCTestCase {
+    func testEditedNamesRequireMatchingLinesAndValidComponents() throws {
+        XCTAssertEqual(try BatchRenameEditedNames.parse("first.txt\r\nsecond.txt\r\n", expectedCount: 2), ["first.txt", "second.txt"])
+        XCTAssertThrowsError(try BatchRenameEditedNames.parse("one.txt", expectedCount: 2))
+        XCTAssertThrowsError(try BatchRenameEditedNames.parse("bad/name\nsecond", expectedCount: 2))
+        let source = [URL(fileURLWithPath: "/fixtures/original.txt")]
+        let plan = BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules())
+        XCTAssertEqual(BatchRenameEditedNames.applying(["edited.txt"], to: plan).pairs.first?.newName, "edited.txt")
+        let invalidComputed = BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(prefix: "bad/"))
+        XCTAssertFalse(BatchRenameEditedNames.applying(["replacement.txt"], to: invalidComputed).issues.contains { $0.kind == .invalidName })
+    }
+}
+final class BatchRenameCounterMaskTests: XCTestCase {
+    func testMaskCounterFormsUseIndexAndPadding() throws {
+        func expand(_ mask: String, _ counter: String, _ index: Int) throws -> String {
+            try BatchRenameMask.expand(mask, name: "", fileExtension: "", parent: "", grandparent: "", counter: counter, counterIndex: index)
+        }
+        XCTAssertEqual(try expand("[C10+5:3]", "", 0), "010")
+        XCTAssertEqual(try expand("[C10+5:3]", "", 2), "020")
+        XCTAssertEqual(try expand("[C+2]", "10", 1), "12")
+        XCTAssertEqual(try expand("[C:4]", "7", 0), "0007")
+        XCTAssertEqual(try expand("[Caa+1]", "", 0), "aa")
+        XCTAssertEqual(try expand("[Caa+1]", "", 1), "ab")
+    }
+}
+final class BatchRenameFolderCounterTests: XCTestCase {
+    func testCounterCanResetForEachFolder() {
+        let selection = [
+            URL(fileURLWithPath: "/fixtures/one/a"),
+            URL(fileURLWithPath: "/fixtures/two/b"),
+            URL(fileURLWithPath: "/fixtures/one/c")
+        ]
+        let rules = BatchRenameRules(counter: BatchRenameCounter(start: 1, step: 1, zeroPaddingWidth: 0, resetForEachFolder: true), nameMask: "[C]")
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: selection, rules: rules).pairs.map(\.newName), ["1", "1", "2"])
+    }
+    func testInlineCountersUseSelectionOrderWithoutDialogCounter() {
+        let selection = (1...3).map { URL(fileURLWithPath: "/fixtures/\($0).txt") }
+        let plan = BatchRenamePlanner.makePlan(selection: selection, rules: BatchRenameRules(nameMask: "[C10+5:3]"))
+        XCTAssertEqual(plan.pairs.map(\.newName), ["010.txt", "015.txt", "020.txt"])
+    }
+    func testCounterMaskUsesDialogDefaultWhenAppendCounterIsOff() {
+        let selection = [URL(fileURLWithPath: "/fixtures/a.txt"), URL(fileURLWithPath: "/fixtures/b.txt")]
+        let plan = BatchRenamePlanner.makePlan(selection: selection, rules: BatchRenameRules(nameMask: "[C]"))
+        XCTAssertEqual(plan.pairs.map(\.newName), ["1.txt", "2.txt"])
+    }
+    func testExtensionMaskCounterDoesNotAppendToBasename() {
+        let selection = [URL(fileURLWithPath: "/fixtures/a.txt")]
+        let rules = BatchRenameRules(counter: BatchRenameCounter(), appendsCounter: false, extensionMask: "[C]")
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: selection, rules: rules).pairs.first?.newName, "a.1")
+    }
+}
+final class RenamePersistenceTests: XCTestCase {
+    func testUndoRestoresUnchangedFileAndRefusesChangedFile() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("before.txt")
+        try Data("original".utf8).write(to: source)
+        let destination = root.appendingPathComponent("after.txt")
+        XCTAssertTrue(BatchRenameExecutor().execute(BatchRenamePlan(pairs: [BatchRenamePair(source: source, destination: destination)])).items.allSatisfy { $0.outcome == .completed })
+        let entry = try undoEntry(for: destination, oldName: source.lastPathComponent)
+        let store = RenameUndoStore(directoryURL: root.appendingPathComponent("undo", isDirectory: true))
+        try store.save(RenameUndoLog(entries: [entry]))
+        let report = try store.undo()
+        XCTAssertTrue(report.conflicts.isEmpty)
+        XCTAssertEqual(report.execution?.items.first?.outcome, .completed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+
+        let second = root.appendingPathComponent("before-again.txt")
+        try Data("second".utf8).write(to: second)
+        let renamed = root.appendingPathComponent("after-again.txt")
+        _ = BatchRenameExecutor().execute(BatchRenamePlan(pairs: [BatchRenamePair(source: second, destination: renamed)]))
+        let expected = try undoEntry(for: renamed, oldName: second.lastPathComponent)
+        try store.save(RenameUndoLog(entries: [expected]))
+        try Data("changed".utf8).write(to: renamed)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: renamed.path)
+        let refused = try store.undo()
+        XCTAssertEqual(refused.conflicts.count, 1)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: renamed.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+    }
+
+    func testPresetStorePersistsAndDeletesNamedRules() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BatchRenamePresetStore(fileURL: root.appendingPathComponent("presets.json"))
+        let preset = BatchRenamePreset(name: "Sequential", rules: BatchRenameRules(nameMask: "[N]_[C]"))
+        try store.save(preset)
+        XCTAssertEqual(try store.load(), [preset])
+        try store.delete(named: preset.name)
+        XCTAssertTrue(try store.load().isEmpty)
+    }
+    func testLastSettingsStorePersistsRules() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = BatchRenameSettingsStore(fileURL: root.appendingPathComponent("last.json"))
+        let rules = BatchRenameRules(nameMask: "[N]", replacementPairs: [BatchRenameReplacementPair(search: "x", replacement: "y")], usesRegularExpressions: true, previewOrder: .size)
+        try store.save(rules)
+        XCTAssertEqual(try store.load(), rules)
+    }
+
+    private func undoEntry(for url: URL, oldName: String) throws -> RenameUndoEntry {
+        var info = stat()
+        let result = url.withUnsafeFileSystemRepresentation { path in path.map { lstat($0, &info) } ?? -1 }
+        XCTAssertEqual(result, 0)
+        let mtime = TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        return RenameUndoEntry(device: UInt64(info.st_dev), inode: UInt64(info.st_ino), modificationTime: mtime, oldName: oldName, newName: url.lastPathComponent, directory: url.deletingLastPathComponent())
     }
 }
 

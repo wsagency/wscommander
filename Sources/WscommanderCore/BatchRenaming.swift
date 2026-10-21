@@ -1,33 +1,65 @@
 import Darwin
 import Foundation
 
-public enum BatchRenameTextTransform: String, CaseIterable, Equatable, Sendable {
+public enum BatchRenameTextTransform: String, CaseIterable, Equatable, Codable, Sendable {
     case keep
     case uppercase
     case lowercase
+    case firstLetter
+    case firstWords
 
     fileprivate func apply(to value: String) -> String {
         switch self {
         case .keep: return value
         case .uppercase: return value.uppercased()
         case .lowercase: return value.lowercased()
+        case .firstLetter:
+            guard let first = value.first else { return value }
+            return String(first).uppercased() + value.dropFirst()
+        case .firstWords:
+            var startsWord = true
+            return String(value.map { character in
+                if character.isLetter {
+                    defer { startsWord = false }
+                    return startsWord ? (String(character).uppercased().first ?? character) : character
+                }
+                if !character.isNumber { startsWord = true }
+                return character
+            })
         }
     }
-}
+    }
 
-public struct BatchRenameCounter: Equatable, Sendable {
+public struct BatchRenameCounter: Equatable, Codable, Sendable {
     public let start: Int64
     public let step: Int64
     public let zeroPaddingWidth: Int
+    public let resetForEachFolder: Bool
 
-    public init(start: Int64 = 1, step: Int64 = 1, zeroPaddingWidth: Int = 0) {
+    public init(start: Int64 = 1, step: Int64 = 1, zeroPaddingWidth: Int = 0, resetForEachFolder: Bool = false) {
         self.start = start
         self.step = step
         self.zeroPaddingWidth = zeroPaddingWidth
+        self.resetForEachFolder = resetForEachFolder
     }
 }
 
-public struct BatchRenameRules: Equatable, Sendable {
+public enum BatchRenamePreviewOrder: String, Codable, CaseIterable, Sendable {
+    case paneOrder
+    case name
+    case modificationDate
+    case size
+}
+
+public struct BatchRenameReplacementPair: Codable, Equatable, Sendable {
+    public let search: String
+    public let replacement: String
+    public init(search: String, replacement: String) {
+        self.search = search
+        self.replacement = replacement
+    }
+}
+public struct BatchRenameRules: Equatable, Codable, Sendable {
     public let find: String
     public let replace: String
     public let prefix: String
@@ -35,7 +67,15 @@ public struct BatchRenameRules: Equatable, Sendable {
     public let basenameTransform: BatchRenameTextTransform
     public let extensionTransform: BatchRenameTextTransform
     public let counter: BatchRenameCounter?
-
+    public let appendsCounter: Bool
+    public let nameMask: String?
+    public let extensionMask: String?
+    public let replacementPairs: [BatchRenameReplacementPair]
+    public let usesRegularExpressions: Bool
+    public let isCaseSensitive: Bool
+    public let replacesFirstOnly: Bool
+    public let includesExtension: Bool
+    public let previewOrder: BatchRenamePreviewOrder
     public init(
         find: String = "",
         replace: String = "",
@@ -43,7 +83,16 @@ public struct BatchRenameRules: Equatable, Sendable {
         suffix: String = "",
         basenameTransform: BatchRenameTextTransform = .keep,
         extensionTransform: BatchRenameTextTransform = .keep,
-        counter: BatchRenameCounter? = nil
+        counter: BatchRenameCounter? = nil,
+        appendsCounter: Bool? = nil,
+        nameMask: String? = nil,
+        extensionMask: String? = nil,
+        replacementPairs: [BatchRenameReplacementPair] = [],
+        usesRegularExpressions: Bool = false,
+        isCaseSensitive: Bool = true,
+        replacesFirstOnly: Bool = false,
+        includesExtension: Bool = false,
+        previewOrder: BatchRenamePreviewOrder = .paneOrder
     ) {
         self.find = find
         self.replace = replace
@@ -51,9 +100,179 @@ public struct BatchRenameRules: Equatable, Sendable {
         self.suffix = suffix
         self.basenameTransform = basenameTransform
         self.extensionTransform = extensionTransform
+        self.appendsCounter = appendsCounter ?? (counter != nil)
         self.counter = counter
+        self.nameMask = nameMask
+        self.extensionMask = extensionMask
+        self.replacementPairs = replacementPairs
+        self.usesRegularExpressions = usesRegularExpressions
+        self.isCaseSensitive = isCaseSensitive
+        self.replacesFirstOnly = replacesFirstOnly
+        self.includesExtension = includesExtension
+        self.previewOrder = previewOrder
     }
 }
+
+public enum BatchRenameMask {
+    public static func expand(_ mask: String, name: String, fileExtension: String, parent: String, grandparent: String, counter: String, counterIndex: Int = 0, date: Date = Date(), calendar: Calendar = .current, timeZone: TimeZone = .current) throws -> String {
+        let chars = Array(mask)
+        var result = ""
+        var index = 0
+        var transform: BatchRenameTextTransform = .keep
+        let components = calendar.dateComponents(in: timeZone, from: date)
+        while index < chars.count {
+            if chars[index] == "[", index + 2 < chars.count, chars[index + 1] == "[", chars[index + 2] == "]" {
+                result.append("[")
+                index += 3
+                continue
+            }
+            if chars[index] == "[", index + 2 < chars.count, chars[index + 1] == "]", chars[index + 2] == "]" {
+                result.append("]")
+                index += 3
+                continue
+            }
+            if chars[index] != "[" {
+                var end = index + 1
+                while end < chars.count, chars[end] != "[" { end += 1 }
+                result += transform.apply(to: String(chars[index..<end]))
+                index = end
+                continue
+            }
+            guard let close = chars[(index + 1)...].firstIndex(of: "]") else { throw BatchRenameMaskError("Unclosed placeholder at character \(index + 1).") }
+            let token = String(chars[(index + 1)..<close])
+            let value: String
+            switch token {
+            case "U": transform = .uppercase; index = close + 1; continue
+            case "L": transform = .lowercase; index = close + 1; continue
+            case "F": transform = .firstWords; index = close + 1; continue
+            case "O": transform = .keep; index = close + 1; continue
+            case "N", "E": value = token == "N" ? name : fileExtension
+            case "A": value = name + (fileExtension.isEmpty ? "" : "." + fileExtension)
+            case "P": value = parent
+            case "G": value = grandparent
+            case "C": value = counter
+            case let token where token.first == "C": value = try counterValue(String(token.dropFirst()), fallback: counter, index: counterIndex)
+            case "Y": value = String(format: "%04d", components.year ?? 0)
+            case "y": value = String(format: "%02d", (components.year ?? 0) % 100)
+            case "M": value = String(format: "%02d", components.month ?? 0)
+            case "D": value = String(format: "%02d", components.day ?? 0)
+            case "h": value = String(format: "%02d", components.hour ?? 0)
+            case "n": value = String(format: "%02d", components.minute ?? 0)
+            case "s": value = String(format: "%02d", components.second ?? 0)
+            case "d", "t":
+                let formatter = DateFormatter()
+                formatter.locale = .current
+                formatter.calendar = calendar
+                formatter.timeZone = timeZone
+                formatter.dateStyle = token == "d" ? .short : .none
+                formatter.timeStyle = token == "t" ? .short : .none
+                value = formatter.string(from: date).replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+            default:
+                if token.first == "N" || token.first == "E" {
+                    let source = token.first == "N" ? name : fileExtension
+                    value = try rangedValue(token.dropFirst(), source: source)
+                } else { throw BatchRenameMaskError("Unknown or malformed placeholder [\(token)].") }
+            }
+            result += transform.apply(to: value)
+            index = close + 1
+        }
+        return result
+    }
+
+    private static func counterValue(_ spec: String, fallback: String, index: Int) throws -> String {
+        let parts = spec.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { throw BatchRenameMaskError("Malformed counter placeholder [C\(spec)].") }
+        let width = parts.count == 2 ? Int(parts[1]) : 0
+        guard let width, width >= 0, width <= 64 else { throw BatchRenameMaskError("Malformed counter width in [C\(spec)].") }
+        let expression = String(parts[0])
+        if expression.isEmpty {
+            guard let value = Int64(fallback) else { return fallback }
+            let raw = String(value)
+            let sign = raw.first == "-"
+            let digits = sign ? String(raw.dropFirst()) : raw
+            return (sign ? "-" : "") + String(repeating: "0", count: max(0, width - digits.count)) + digits
+        }
+        if let match = expression.range(of: #"^([A-Za-z]+)([+-]\d+)$"#, options: .regularExpression),
+           let split = expression[match].firstIndex(where: { $0 == "+" || $0 == "-" }) {
+            let letters = String(expression[..<split])
+            let step = Int(expression[split...]) ?? 0
+            return incrementLetters(letters, by: step * index)
+        }
+        let pattern = #"^(-?\d+)?([+-]\d+)?$"#
+        guard expression.range(of: pattern, options: .regularExpression) != nil else {
+            throw BatchRenameMaskError("Malformed counter placeholder [C\(spec)].")
+        }
+        let relativeOffset = expression.first == "+" || expression.first == "-"
+        let splitAt = relativeOffset ? expression.startIndex : expression.dropFirst().firstIndex(where: { $0 == "+" || $0 == "-" })
+        let baseText = relativeOffset ? "" : (splitAt.map { String(expression[..<$0]) } ?? expression)
+        let stepText = relativeOffset ? expression : (splitAt.map { String(expression[$0...]) } ?? "")
+        let base: Int64
+        if baseText.isEmpty { base = Int64(fallback) ?? 0 }
+        else if let parsed = Int64(baseText) { base = parsed }
+        else { throw BatchRenameMaskError("Counter value is outside the supported range.") }
+        let step = stepText.isEmpty ? 0 : (Int64(stepText) ?? 0)
+        let (delta, multiplyOverflow) = step.multipliedReportingOverflow(by: Int64(relativeOffset ? 1 : index))
+        let (value, addOverflow) = base.addingReportingOverflow(delta)
+        guard !multiplyOverflow, !addOverflow else { throw BatchRenameMaskError("Counter value is outside the supported range.") }
+        let raw = String(value)
+        let negative = raw.first == "-"
+        let digits = negative ? String(raw.dropFirst()) : raw
+        return (negative ? "-" : "") + String(repeating: "0", count: max(0, width - digits.count)) + digits
+    }
+
+    private static func incrementLetters(_ letters: String, by amount: Int) -> String {
+        guard amount > 0 else { return letters }
+        var digits = letters.lowercased().unicodeScalars.map { Int($0.value) - 97 }
+        var carry = amount
+        for position in digits.indices.reversed() {
+            let value = digits[position] + carry
+            digits[position] = value % 26
+            carry = value / 26
+            if carry == 0 { break }
+        }
+        while carry > 0 {
+            digits.insert((carry - 1) % 26, at: 0)
+            carry = (carry - 1) / 26
+        }
+        return digits.map { String(UnicodeScalar($0 + 97)!) }.joined()
+    }
+
+    private static func rangedValue(_ spec: Substring, source: String) throws -> String {
+        let fill: Character? = spec.first == "0" ? "0" : spec.first == " " ? " " : nil
+        let text = fill == nil ? String(spec) : String(spec.dropFirst())
+        let regex = try! NSRegularExpression(pattern: #"^(-?\d+)(?:-(-?\d*)|,(-?\d+))?$"#)
+        let ns = text as NSString
+        guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
+              let firstRange = Range(match.range(at: 1), in: text), let start = Int(text[firstRange]) else {
+            throw BatchRenameMaskError("Malformed character range [\(spec)].")
+        }
+        let chars = Array(source)
+        func position(_ value: Int) -> Int { value < 0 ? chars.count + value : max(0, value - 1) }
+        let startIndex = position(start)
+        let endIndex: Int
+        if match.range(at: 2).location != NSNotFound {
+            let part = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
+            endIndex = part.isEmpty ? chars.count : (start < 0 ? startIndex + (Int(part) ?? 0) : position(Int(part) ?? 0) + 1)
+        } else if match.range(at: 3).location != NSNotFound {
+            let count = Range(match.range(at: 3), in: text).flatMap { Int(text[$0]) } ?? 0
+            endIndex = startIndex + count
+        } else { endIndex = startIndex + 1 }
+        let lower = min(max(0, startIndex), chars.count)
+        let upper = min(max(lower, endIndex), chars.count)
+        var result = String(chars[lower..<upper])
+        if let fill, result.count < max(0, endIndex - startIndex) {
+            result = String(repeating: fill, count: max(0, endIndex - startIndex - result.count)) + result
+        }
+        return result
+    }
+}
+
+public struct BatchRenameMaskError: LocalizedError, Equatable {
+    public let message: String
+    public init(_ message: String) { self.message = message }
+    public var errorDescription: String? { message }
+}
+
 
 public struct BatchRenamePair: Equatable, Sendable {
     public let source: URL
@@ -109,6 +328,38 @@ public struct BatchRenamePlan: Equatable, Sendable {
     }
 }
 
+public enum BatchRenameEditedNames {
+    public static func parse(_ text: String, expectedCount: Int) throws -> [String] {
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var names = normalized.components(separatedBy: "\n")
+        if normalized.hasSuffix("\n") { names.removeLast() }
+        guard names.count == expectedCount else {
+            throw BatchRenameMaskError("Edited names contain \(names.count) line(s); exactly \(expectedCount) are required.")
+        }
+        if let invalid = names.first(where: { !BatchRenamePlanner.isValidName($0) }) {
+            throw BatchRenameMaskError("‘\(invalid)’ is not a valid single filename component.")
+        }
+        return names
+    }
+
+    public static func applying(_ names: [String], to plan: BatchRenamePlan) -> BatchRenamePlan {
+        guard names.count == plan.pairs.count else {
+            return BatchRenamePlan(pairs: plan.pairs, issues: plan.issues + [
+                BatchRenameIssue(kind: .invalidRules, pairIndices: Array(plan.pairs.indices), message: "Edited name count must match the selected item count.")
+            ])
+        }
+        var issues = plan.issues.filter { $0.kind != .invalidName }
+        var pairs = plan.pairs
+        for index in names.indices {
+            guard BatchRenamePlanner.isValidName(names[index]) else {
+                issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: "‘\(names[index])’ is not a valid single filename component."))
+                continue
+            }
+            pairs[index] = BatchRenamePair(source: pairs[index].source, newName: names[index])
+        }
+        return BatchRenamePlan(pairs: pairs, issues: issues)
+    }
+}
 public enum BatchRenamePlanner {
     private static let maximumCounterWidth = 64
 
@@ -121,14 +372,26 @@ public enum BatchRenamePlanner {
         }
 
         var issues: [BatchRenameIssue] = []
-        if let counter = rules.counter, !(0...maximumCounterWidth).contains(counter.zeroPaddingWidth) {
+        let maskUsesCounter = rules.nameMask?.contains("[C") == true || rules.extensionMask?.contains("[C") == true
+        let counter = rules.counter ?? (maskUsesCounter ? BatchRenameCounter() : nil)
+        if let counter, !(0...maximumCounterWidth).contains(counter.zeroPaddingWidth) {
             issues.append(BatchRenameIssue(kind: .invalidRules, pairIndices: Array(selection.indices), message: "Counter padding width must be between 0 and \(maximumCounterWidth)."))
         }
-        let paddingWidth = rules.counter.map { (0...maximumCounterWidth).contains($0.zeroPaddingWidth) ? $0.zeroPaddingWidth : 0 } ?? 0
+        let paddingWidth = counter.map { (0...maximumCounterWidth).contains($0.zeroPaddingWidth) ? $0.zeroPaddingWidth : 0 } ?? 0
         var counterValues: [String?] = Array(repeating: nil, count: selection.count)
-        if let counter = rules.counter {
+        var counterOffsets = Array(selection.indices)
+        if let counter {
+            var folderOffsets: [String: Int64] = [:]
             for index in selection.indices {
-                let offset = Int64(index)
+                let folder = selection[index].deletingLastPathComponent().standardizedFileURL.path
+                let offset: Int64
+                if counter.resetForEachFolder {
+                    offset = folderOffsets[folder, default: 0]
+                    folderOffsets[folder] = offset + 1
+                } else {
+                    offset = Int64(index)
+                }
+                counterOffsets[index] = Int(offset)
                 let (increment, multiplyOverflow) = counter.step.multipliedReportingOverflow(by: offset)
                 let (value, addOverflow) = counter.start.addingReportingOverflow(increment)
                 if multiplyOverflow || addOverflow {
@@ -144,13 +407,40 @@ public enum BatchRenamePlanner {
         for (index, source) in selection.enumerated() {
             let name = source.lastPathComponent
             let (base, fileExtension, hasExtension) = split(name)
-            var transformedBase = base
-            if !rules.find.isEmpty {
-                transformedBase = transformedBase.replacingOccurrences(of: rules.find, with: rules.replace, options: [], range: nil)
+            let folder = source.deletingLastPathComponent()
+            let maskCounter = counterValues[index] ?? ""
+            var transformedBase = rules.prefix + base + rules.suffix
+            if let mask = rules.nameMask {
+                do {
+                    transformedBase = try BatchRenameMask.expand(mask, name: base, fileExtension: fileExtension, parent: folder.lastPathComponent, grandparent: folder.deletingLastPathComponent().lastPathComponent, counter: maskCounter, counterIndex: counterOffsets[index])
+                } catch {
+                    issues.append(BatchRenameIssue(kind: .invalidRules, pairIndices: [index], message: error.localizedDescription))
+                }
+            } else {
+                if rules.appendsCounter, let counterValue = counterValues[index] { transformedBase += counterValue }
             }
-            transformedBase = rules.basenameTransform.apply(to: rules.prefix + transformedBase + rules.suffix)
-            if let counterValue = counterValues[index] { transformedBase += counterValue }
-            let transformedExtension = rules.extensionTransform.apply(to: fileExtension)
+            var transformedExtension = fileExtension
+            if let mask = rules.extensionMask {
+                do {
+                    transformedExtension = try BatchRenameMask.expand(mask, name: base, fileExtension: fileExtension, parent: folder.lastPathComponent, grandparent: folder.deletingLastPathComponent().lastPathComponent, counter: maskCounter, counterIndex: counterOffsets[index])
+                }
+                catch { issues.append(BatchRenameIssue(kind: .invalidRules, pairIndices: [index], message: error.localizedDescription)) }
+            }
+            let replacements = rules.replacementPairs.isEmpty
+                ? (rules.find.isEmpty ? [] : [BatchRenameReplacementPair(search: rules.find, replacement: rules.replace)])
+                : rules.replacementPairs
+            for replacement in replacements {
+                do {
+                    transformedBase = try apply(replacement, to: transformedBase, rules: rules)
+                    if rules.includesExtension {
+                        transformedExtension = try apply(replacement, to: transformedExtension, rules: rules)
+                    }
+                } catch {
+                    issues.append(BatchRenameIssue(kind: .invalidRules, pairIndices: [index], message: error.localizedDescription))
+                }
+            }
+            transformedBase = rules.basenameTransform.apply(to: transformedBase)
+            transformedExtension = rules.extensionTransform.apply(to: transformedExtension)
             let newName = hasExtension ? transformedBase + "." + transformedExtension : transformedBase
             if !isValidName(newName) {
                 issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: "‘\(newName)’ is not a valid single filename component."))
@@ -160,6 +450,31 @@ public enum BatchRenamePlanner {
         return BatchRenamePlan(pairs: pairs, issues: issues)
     }
 
+    private static func apply(_ pair: BatchRenameReplacementPair, to value: String, rules: BatchRenameRules) throws -> String {
+        guard !pair.search.isEmpty else { return value }
+        if rules.usesRegularExpressions {
+            let options: NSRegularExpression.Options = rules.isCaseSensitive ? [] : [.caseInsensitive]
+            let expression = try NSRegularExpression(pattern: pair.search, options: options)
+            let fullRange = NSRange(value.startIndex..<value.endIndex, in: value)
+            let matches = expression.matches(in: value, range: fullRange)
+            guard !matches.isEmpty else { return value }
+            let selected = rules.replacesFirstOnly ? [matches[0]] : matches
+            let result = NSMutableString(string: value)
+            for match in selected.reversed() {
+                let replacement = expression.replacementString(for: match, in: value, offset: 0, template: pair.replacement)
+                result.replaceCharacters(in: match.range, with: replacement)
+            }
+            return String(result)
+        }
+        let options: String.CompareOptions = rules.isCaseSensitive ? [] : [.caseInsensitive]
+        guard rules.replacesFirstOnly else {
+            return value.replacingOccurrences(of: pair.search, with: pair.replacement, options: options)
+        }
+        guard let range = value.range(of: pair.search, options: options) else { return value }
+        var result = value
+        result.replaceSubrange(range, with: pair.replacement)
+        return result
+    }
     private static func split(_ name: String) -> (basename: String, fileExtension: String, hasExtension: Bool) {
         guard let dot = name.lastIndex(of: "."), dot != name.startIndex else { return (name, "", false) }
         let extensionStart = name.index(after: dot)
@@ -474,4 +789,47 @@ private struct BatchRenameSourceChanged: LocalizedError {
 
 private enum BatchRenameInternalError: Error {
     case missingStagingURL
+}
+public struct BatchRenamePreset: Codable, Equatable, Sendable {
+    public let name: String
+    public let rules: BatchRenameRules
+    public init(name: String, rules: BatchRenameRules) { self.name = name; self.rules = rules }
+}
+
+public struct BatchRenamePresetStore: Sendable {
+    public let fileURL: URL
+    public init(fileURL: URL) { self.fileURL = fileURL }
+    public func load() throws -> [BatchRenamePreset] {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [] }
+        let document = try JSONDecoder().decode(Document.self, from: Data(contentsOf: fileURL))
+        guard document.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
+        return document.presets
+    }
+    public func save(_ preset: BatchRenamePreset) throws {
+        var presets = try load()
+        if let index = presets.firstIndex(where: { $0.name == preset.name }) { presets[index] = preset }
+        else { presets.append(preset) }
+        try persist(presets)
+    }
+    public func delete(named name: String) throws { try persist(load().filter { $0.name != name }) }
+    private func persist(_ presets: [BatchRenamePreset]) throws {
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(Document(version: 1, presets: presets)).write(to: fileURL, options: .atomic)
+    }
+    private struct Document: Codable { let version: Int; let presets: [BatchRenamePreset] }
+}
+public struct BatchRenameSettingsStore: Sendable {
+    public let fileURL: URL
+    public init(fileURL: URL) { self.fileURL = fileURL }
+    public func load() throws -> BatchRenameRules? {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return nil }
+        let document = try JSONDecoder().decode(Document.self, from: Data(contentsOf: fileURL))
+        guard document.version == 1 else { throw CocoaError(.fileReadCorruptFile) }
+        return document.rules
+    }
+    public func save(_ rules: BatchRenameRules) throws {
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(Document(version: 1, rules: rules)).write(to: fileURL, options: .atomic)
+    }
+    private struct Document: Codable { let version: Int; let rules: BatchRenameRules }
 }

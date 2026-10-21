@@ -3,6 +3,8 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Extended batch-rename mask parsing with negative ranges, fill ranges, case markers (`[F]` and `[O]`), and fixed-calendar date-field coverage.
+- Upgraded Batch Rename with mask ranges, counters, dates and case markers; regex/multi-pair search and replace; ordered previews, folder-reset counters, editable names, presets, remembered settings and identity-checked undo.
 - Fixed the home-safety runner to terminate its smoke child and remove its owned temporary home on exit, interrupt, and timeout signals.
 - Fixed replace transfers to stage local copies, downloads, uploads, ZIP extraction, and ZIP packing before committing, preserving existing destinations on transfer failure; hardened ZIP extraction with descriptor-relative, no-follow parent traversal.
 - Fixed FTP Unix LIST date parsing for recent-time and older-year entries.

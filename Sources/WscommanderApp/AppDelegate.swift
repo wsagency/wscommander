@@ -771,6 +771,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         batchRenameWindowController = controller
         controller.showWindow(self)
     }
+    @objc private func undoLastMultiRename(_ sender: Any?) {
+        do {
+            let report = try BatchRenameWindowController.undoLast()
+            let restored = report.execution?.items.filter { $0.outcome == .completed }.count ?? 0
+            let itemIssues = report.execution?.validationIssues.map(\.message) ?? []
+            let conflicts = report.conflicts.map { "\($0.entry.newName): \($0.reason)" } + itemIssues
+            activePane.setStatus("Undo restored \(restored) item(s)." + (conflicts.isEmpty ? "" : " Conflicts: " + conflicts.joined(separator: "  ")))
+            if restored > 0 {
+                leftPane.refresh()
+                rightPane.refresh()
+            }
+        } catch {
+            activePane.setStatus("Could not undo the last multi-rename: \(error.localizedDescription)")
+        }
+    }
     @objc private func inspectSelectedFile(_ sender: Any?) {
         let selected = activePane.selectedEntries
         guard selected.count == 1, let entry = selected.first, !entry.isDirectory else {
@@ -1563,6 +1578,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let batchRename = file.addItem(withTitle: "Batch Rename…", action: #selector(batchRenameSelection(_:)), keyEquivalent: "m")
         batchRename.keyEquivalentModifierMask = [.command, .shift]
         batchRename.target = self
+        let undoRename = file.addItem(withTitle: "Undo Last Multi-Rename", action: #selector(undoLastMultiRename(_:)), keyEquivalent: "")
+        undoRename.target = self
         let inspect = file.addItem(withTitle: "Inspect Selected File…", action: #selector(inspectSelectedFile(_:)), keyEquivalent: "")
         inspect.target = self
         let folder = file.addItem(withTitle: "New Folder…", action: #selector(createFolder(_:)), keyEquivalent: "")

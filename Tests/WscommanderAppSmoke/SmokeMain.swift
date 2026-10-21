@@ -141,6 +141,7 @@ enum WscommanderAppSmoke {
             }
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
+            try runBatchRenameEndToEndSmoke(home: home)
             let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation,
                                     rightPath: rightLocation, targetPath: targetLocation,
                                     archiveURL: archiveURL, remoteRoot: remoteRoot, remoteProfile: remoteProfile)
@@ -158,17 +159,13 @@ enum WscommanderAppSmoke {
         }
         let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
-        let chunkSize = 64 * 1_024
+        let chunkSize = 1 * 1_024 * 1_024
         var bytes = [UInt8](repeating: 0, count: chunkSize)
         var remaining = size
-        var state: UInt64 = 0x8f4d_1c2b_7a69_5031
         while remaining > 0 {
             let count = min(remaining, chunkSize)
-            for index in 0..<count {
-                state ^= state << 13
-                state ^= state >> 7
-                state ^= state << 17
-                bytes[index] = UInt8(truncatingIfNeeded: state >> 24)
+            bytes.withUnsafeMutableBytes { buffer in
+                arc4random_buf(buffer.baseAddress!, count)
             }
             try handle.write(contentsOf: Data(bytes[0..<count]))
             remaining -= count
@@ -3925,6 +3922,133 @@ private final class SmokeSFTPTransport: SFTPByteTransport, @unchecked Sendable {
         return result
     }
 }
+@MainActor
+private func runBatchRenameEndToEndSmoke(home: URL) throws {
+    let root = home.appendingPathComponent("Fixtures/multi-rename", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let originals = ["file-one.txt", "file-two.txt", "file-three.txt"]
+    for name in originals { try Data(name.utf8).write(to: root.appendingPathComponent(name)) }
+    let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
+    let controller = BatchRenameWindowController(
+        selection: originals.map { root.appendingPathComponent($0) },
+        undoDirectoryURL: appSupport.appendingPathComponent("rename-undo", isDirectory: true),
+        presetFileURL: appSupport.appendingPathComponent("rename-presets.json"),
+        lastSettingsFileURL: appSupport.appendingPathComponent("rename-settings.json")
+    )
+    controller.showWindow(nil)
+    guard let content = controller.window?.contentView else {
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 1, userInfo: [NSLocalizedDescriptionKey: "Multi-Rename window has no content view."])
+    }
+    func find(_ identifier: String) -> NSView? {
+        if content.accessibilityIdentifier() == identifier { return content }
+        var pending = [content]
+        while let view = pending.popLast() {
+            if view.accessibilityIdentifier() == identifier { return view }
+            if let scroll = view as? NSScrollView, let documentView = scroll.documentView { pending.append(documentView) }
+            pending.append(contentsOf: view.subviews)
+        }
+        return nil
+    }
+    guard let nameMask = find("batch-rename-name-mask") as? NSTextField,
+          let extensionMask = find("batch-rename-extension-mask") as? NSTextField,
+          let search = find("batch-rename-find") as? NSTextField,
+          let replacement = find("batch-rename-replace") as? NSTextField,
+          let regex = find("batch-rename-regex") as? NSButton,
+          let preview = find("batch-rename-preview-table") as? NSTableView,
+          let apply = find("batch-rename-apply") as? NSButton,
+          let presetName = find("batch-rename-preset-name") as? NSTextField,
+          let savePreset = find("batch-rename-save-preset") as? NSButton,
+          let presetChoice = find("batch-rename-presets") as? NSPopUpButton,
+          let deletePreset = find("batch-rename-delete-preset") as? NSButton else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 2, userInfo: [NSLocalizedDescriptionKey: "Multi-Rename controls are missing."])
+    }
+    nameMask.stringValue = "[N]_[C10+5:3]"
+    extensionMask.stringValue = "[E]"
+    search.stringValue = "file"
+    replacement.stringValue = "item"
+    regex.state = .on
+    controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
+    controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: nameMask))
+    let deadline = Date().addingTimeInterval(10)
+    while !apply.isEnabled && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    let expected = ["item-one_010.txt", "item-two_015.txt", "item-three_020.txt"]
+    guard preview.numberOfRows == expected.count else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 3, userInfo: [NSLocalizedDescriptionKey: "Multi-Rename preview row count was \(preview.numberOfRows), expected \(expected.count)."])
+    }
+    for index in expected.indices {
+        let cell = preview.view(atColumn: 1, row: index, makeIfNecessary: true) as? NSTableCellView
+        guard cell?.textField?.stringValue == expected[index] else {
+            controller.close()
+            throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 4, userInfo: [NSLocalizedDescriptionKey: "Multi-Rename preview row \(index) was \(cell?.textField?.stringValue ?? "<missing>"), expected \(expected[index])."])
+        }
+    }
+    guard apply.isEnabled else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 5, userInfo: [NSLocalizedDescriptionKey: "Valid Multi-Rename preview did not enable Apply."])
+    }
+    apply.performClick(nil)
+    let applyDeadline = Date().addingTimeInterval(15)
+    while !expected.allSatisfy({ FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path) }) && Date() < applyDeadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    guard expected.allSatisfy({ FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path) }) else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 6, userInfo: [NSLocalizedDescriptionKey: "Apply did not create all previewed names."])
+    }
+    let completionDeadline = Date().addingTimeInterval(10)
+    while controller.isRunning && Date() < completionDeadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    guard !controller.isRunning else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 12, userInfo: [NSLocalizedDescriptionKey: "Batch Rename did not finish its UI completion phase."])
+    }
+    let presetStore = BatchRenamePresetStore(fileURL: appSupport.appendingPathComponent("rename-presets.json"))
+    presetName.stringValue = "Smoke Rules"
+    savePreset.performClick(nil)
+    let presetDeadline = Date().addingTimeInterval(5)
+    while !(try presetStore.load()).contains(where: { $0.name == "Smoke Rules" }) && Date() < presetDeadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+    }
+    guard try presetStore.load().contains(where: { $0.name == "Smoke Rules" }),
+          presetChoice.indexOfItem(withTitle: "Smoke Rules") >= 0 else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 7, userInfo: [NSLocalizedDescriptionKey: "Rename preset UI did not save a preset."])
+    }
+    nameMask.stringValue = "changed"
+    controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: nameMask))
+    presetChoice.selectItem(withTitle: "Smoke Rules")
+    if let action = presetChoice.action { NSApp.sendAction(action, to: presetChoice.target, from: presetChoice) }
+    guard nameMask.stringValue == "[N]_[C10+5:3]", search.stringValue == "file", replacement.stringValue == "item" else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 10, userInfo: [NSLocalizedDescriptionKey: "Selecting a saved preset did not restore its rules."])
+    }
+    deletePreset.performClick(nil)
+    guard try presetStore.load().isEmpty else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 11, userInfo: [NSLocalizedDescriptionKey: "Rename preset UI did not delete the selected preset."])
+    }
+    let undo = try BatchRenameWindowController.undoLast(directoryURL: appSupport.appendingPathComponent("rename-undo", isDirectory: true))
+    guard undo.conflicts.isEmpty,
+          undo.execution?.items.count == originals.count,
+          originals.allSatisfy({ FileManager.default.fileExists(atPath: root.appendingPathComponent($0).path) }) else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 8, userInfo: [NSLocalizedDescriptionKey: "Undo did not restore all original names."])
+    }
+    nameMask.stringValue = "["
+    controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: nameMask))
+    guard !apply.isEnabled, let errorStatus = find("batch-rename-status") as? NSTextField, errorStatus.stringValue.contains("Unclosed placeholder") else {
+        controller.close()
+        throw NSError(domain: "WscommanderAppSmoke.MultiRename", code: 9, userInfo: [NSLocalizedDescriptionKey: "Malformed mask did not disable Apply with a validation error."])
+    }
+    try BatchRenameSettingsStore(fileURL: appSupport.appendingPathComponent("rename-settings.json")).save(BatchRenameRules())
+    controller.close()
+}
+
 @MainActor
 private func runSearchCriteriaSmoke(home: URL) throws {
     let root = home.appendingPathComponent("Fixtures/search-criteria", isDirectory: true)
