@@ -15,17 +15,21 @@ public enum BatchRenameTextTransform: String, CaseIterable, Equatable, Codable, 
         case .lowercase: return value.lowercased()
         case .firstLetter:
             guard let first = value.first else { return value }
-            return String(first).uppercased() + value.dropFirst()
+            return String(first).uppercased() + value.dropFirst().lowercased()
         case .firstWords:
             var startsWord = true
-            return String(value.map { character in
+            var result = ""
+            result.reserveCapacity(value.utf8.count)
+            for character in value {
                 if character.isLetter {
-                    defer { startsWord = false }
-                    return startsWord ? (String(character).uppercased().first ?? character) : character
+                    result.append(contentsOf: startsWord ? String(character).uppercased() : String(character).lowercased())
+                    startsWord = false
+                } else {
+                    result.append(character)
+                    if !character.isNumber { startsWord = true }
                 }
-                if !character.isNumber { startsWord = true }
-                return character
-            })
+            }
+            return result
         }
     }
     }
@@ -248,16 +252,25 @@ public enum BatchRenameMask {
         }
         let chars = Array(source)
         func position(_ value: Int) -> Int { value < 0 ? chars.count + value : max(0, value - 1) }
-        let startIndex = position(start)
+        let startIndex = min(max(0, position(start)), chars.count)
         let endIndex: Int
         if match.range(at: 2).location != NSNotFound {
             let part = Range(match.range(at: 2), in: text).map { String(text[$0]) } ?? ""
-            endIndex = part.isEmpty ? chars.count : (start < 0 ? startIndex + (Int(part) ?? 0) : position(Int(part) ?? 0) + 1)
+            if part.isEmpty {
+                endIndex = chars.count
+            } else if let endpoint = Int(part) {
+                let endPosition = start < 0 && endpoint > 0 ? -endpoint : endpoint
+                endIndex = position(endPosition) + 1
+            } else {
+                throw BatchRenameMaskError("Malformed character range [\(spec)].")
+            }
         } else if match.range(at: 3).location != NSNotFound {
             let count = Range(match.range(at: 3), in: text).flatMap { Int(text[$0]) } ?? 0
             endIndex = startIndex + count
-        } else { endIndex = startIndex + 1 }
-        let lower = min(max(0, startIndex), chars.count)
+        } else {
+            endIndex = startIndex + 1
+        }
+        let lower = startIndex
         let upper = min(max(lower, endIndex), chars.count)
         var result = String(chars[lower..<upper])
         if let fill, result.count < max(0, endIndex - startIndex) {

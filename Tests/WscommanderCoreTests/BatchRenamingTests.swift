@@ -69,11 +69,17 @@ final class BatchRenameMaskExtendedTests: XCTestCase {
         for (mask, expected) in [
             ("[N1]", "a"), ("[N2-5]", "bcde"), ("[N2,5]", "bcdef"),
             ("[N2-]", "bcdef"), ("[N02-9]", "000bcdef"), ("[N 2-9]", "   bcdef"),
-            ("[N-8,5]", "abc"), ("[N-8-5]", "abc"), ("[N2--5]", "b"), ("[N-5-]", "bcdef")
+            ("[N-8,5]", "abcde"), ("[N-8-5]", "ab"), ("[N2--5]", "b"), ("[N-5-]", "bcdef")
         ] {
             XCTAssertEqual(try BatchRenameMask.expand(mask, name: params.name, fileExtension: params.fileExtension, parent: params.parent, grandparent: params.grandparent, counter: params.counter), expected, mask)
         }
-        XCTAssertEqual(try BatchRenameMask.expand("[U]aBc[F] hello wORLD[O]z", name: "", fileExtension: "", parent: "", grandparent: "", counter: ""), "ABC Hello WORLDz")
+        let longName = "abcdefghij"
+        for (mask, expected) in [
+            ("[N-8,5]", "cdefg"), ("[N-8-5]", "cdef"), ("[N2--5]", "bcdef"), ("[N-5-]", "fghij")
+        ] {
+            XCTAssertEqual(try BatchRenameMask.expand(mask, name: longName, fileExtension: "", parent: "", grandparent: "", counter: ""), expected, mask)
+        }
+        XCTAssertEqual(try BatchRenameMask.expand("[U]aBc[F] hello wORLD[O]z", name: "", fileExtension: "", parent: "", grandparent: "", counter: ""), "ABC Hello Worldz")
     }
 
     func testMaskRejectsMalformedAndUnknownPlaceholders() {
@@ -107,8 +113,8 @@ final class BatchRenameCaseConversionTests: XCTestCase {
         XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules()).pairs.first?.newName, "hELLO wORLD")
         XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .lowercase)).pairs.first?.newName, "hello world")
         XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .uppercase)).pairs.first?.newName, "HELLO WORLD")
-        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .firstLetter)).pairs.first?.newName, "HELLO wORLD")
-        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .firstWords)).pairs.first?.newName, "HELLO WORLD")
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .firstLetter)).pairs.first?.newName, "Hello world")
+        XCTAssertEqual(BatchRenamePlanner.makePlan(selection: source, rules: BatchRenameRules(basenameTransform: .firstWords)).pairs.first?.newName, "Hello World")
     }
 }
 final class BatchRenameSearchReplaceTests: XCTestCase {
