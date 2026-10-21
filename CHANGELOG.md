@@ -5,6 +5,7 @@ All notable changes are recorded here. This file has no release or version claim
 ## Unreleased
 - Added CRC-32 SFV and SHA-384 checksum creation and verification, including space-containing SFV filenames and ignored SFV comments.
 - Optimized forced-streaming copies of small files with descriptor-relative traversal, bulk child metadata, and a metadata-aware transfer path; large-file streaming remains above 1 GB/s.
+- Split pane listing/selection state and app command registration into focused modules; make AppKit smoke wait for committed navigation, operation refreshes, and completed comparisons.
 - Added independently persisted custom columns for each pane, with lazy cached local metadata, Finder tag colors, sortable headers, and provider-aware visibility.
 - Added iCloud Drive status, Download Now/Remove Download actions, and source coordination for ubiquitous copy/move operations; real iCloud behavior remains unverified.
 - Kept pane tables and collection views eligible as first responders so registry-routed pane switches retain keyboard focus.

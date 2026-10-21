@@ -9,6 +9,8 @@
 - **Command ID** — The stable identity of a built-in command, independent of its localized title and assigned shortcut.
 - **Command palette** — A searchable surface for currently available commands, with recently used commands surfaced first.
 - **Directory listing** — The set of filesystem entries presented for one location.
+- **Pane listing generation** — A monotonically increasing pane-local revision that advances only when the current listing request commits successfully; it lets observers distinguish committed results from pending or stale work.
+- **Pane selection model** — The ID-based state for marked entries and cursor identity, independent of row position and view mode; the synthetic `..` parent entry is never a marked entry.
 - **Entry** — A file, directory, package, or other filesystem object represented in a listing.
 - **File operation** — An action that changes, transfers, inspects, or derives information from one or more filesystem entries.
 - **Location** — A filesystem or supported provider address at which a pane or operation is positioned.

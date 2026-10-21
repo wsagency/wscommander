@@ -1,0 +1,7 @@
+# Pane and Smoke Decomposition
+
+Move pane navigation/listing and selection state into pure Core models, leaving async provider I/O and AppKit projection in the pane façade. Publish a committed listing generation so observers can distinguish a real current listing from an in-flight, failed, or superseded request. Keep selection identity in `PaneEntryID`; the parent `..` row is a cursor/navigation affordance, never a marked item. A table or collection selection change must not activate another pane—activation is driven by explicit input events.
+
+Keep application composition, command registration, workspace persistence, and operation presentation as separate AppKit responsibilities rather than expanding `AppDelegate` further. The smoke uses observable product state—a committed pane listing generation, operation terminal snapshot, Search result snapshot, and actual sheet lifecycle—rather than elapsed time. Its `--phase` entry points (`pane-sources`, `pane-status`, `pane-interactions`, `search`, `utility-dialogs`) recreate an owned fixture home and isolate a failed UI lane without running unrelated smoke flows. Structural commits preserve existing behavior and verify the relevant UI path plus Core contracts before old code is removed.
+
+Revisit the module split if Core models must take on AppKit types or duplicate active-tab/navigation state. Do not merge settings and workspace persistence: they have separate stores and compatibility contracts. Do not change provider, file-operation, or smoke-home safety behavior as part of these extractions.
