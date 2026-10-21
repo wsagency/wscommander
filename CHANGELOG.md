@@ -5,6 +5,7 @@ All notable changes are recorded here. This file has no release or version claim
 ## Unreleased
 - Added CRC-32 SFV and SHA-384 checksum creation and verification, including space-containing SFV filenames and ignored SFV comments.
 - Added SFTP password authentication through a one-shot same-user askpass socket and explicit SHA256 host-key confirmation, retaining strict known_hosts checking and refusing changed keys.
+- Added Find Files archive search: supported magic-detected archives are traversed as directories, archive entries honor name/size/date and content criteria, one nested level is searched, oversized content entries and archive issues are summarized, and Go to File navigates to the archive parent and selects the entry.
 - Optimized forced-streaming copies of small files with descriptor-relative traversal, bulk child metadata, and a metadata-aware transfer path; large-file streaming remains above 1 GB/s.
 - Split pane listing/selection state and app command registration into focused modules; make AppKit smoke wait for committed navigation, operation refreshes, and completed comparisons.
 - Added independently persisted custom columns for each pane, with lazy cached local metadata, Finder tag colors, sortable headers, and provider-aware visibility.

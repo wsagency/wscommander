@@ -168,7 +168,8 @@ final class SearchCriteriaTests: XCTestCase {
             namePatterns: "*.swift | *Tests.swift",
             minimumSize: SearchSizeLimit(value: 12, unit: .kibibytes),
             content: SearchContentCriteria(text: "needle", filesNotContaining: true),
-            maximumDepth: 3
+            maximumDepth: 3,
+            searchArchives: true
         )
 
         try store.save(criteria, named: "  Source files  ")
@@ -179,6 +180,183 @@ final class SearchCriteriaTests: XCTestCase {
         XCTAssertEqual(try store.loadLast(), criteria)
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         XCTAssertEqual(json["version"] as? Int, SearchTemplateStore.currentVersion)
+    }
+
+    func testArchiveSearchMatchesMetadataAndContentAcrossReaders() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        let needle = source.appendingPathComponent("needle.txt")
+        let other = source.appendingPathComponent("other.txt")
+        try Data("needle".utf8).write(to: needle)
+        try Data("plain".utf8).write(to: other)
+        let modified = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: needle.path)
+
+        let zip = root.appendingPathComponent("fixture.zip")
+        let tarGzip = root.appendingPathComponent("fixture.tar.gz")
+        let sevenZip = root.appendingPathComponent("fixture.7z")
+        _ = try ZipArchiveWriter.create(from: [source], at: zip)
+        _ = try BsdtarArchiveWriter.create(from: [source], at: tarGzip, options: ArchivePackOptions(format: .tarGzip))
+        guard BsdtarCapabilityProbe.writableFormats.contains(.sevenZip) else {
+            throw XCTSkip("The host bsdtar does not support writing 7z fixtures.")
+        }
+        _ = try BsdtarArchiveWriter.create(from: [source], at: sevenZip, options: ArchivePackOptions(format: .sevenZip))
+
+        let criteria = SearchCriteria(
+            namePatterns: "needle.txt",
+            minimumSize: SearchSizeLimit(value: 6, unit: .bytes),
+            maximumSize: SearchSizeLimit(value: 6, unit: .bytes),
+            modifiedAfter: modified.addingTimeInterval(-3),
+            modifiedBefore: modified.addingTimeInterval(3),
+            content: SearchContentCriteria(text: "needle"),
+            searchArchives: true
+        )
+        for archive in [zip, tarGzip, sevenZip] {
+            let report = try SearchCriteria.walk(roots: [root], criteria: criteria)
+            XCTAssertTrue(
+                report.matches.contains { $0.url.path == archive.path + "!/source/needle.txt" },
+                "\(archive.lastPathComponent): results=\(report.matches.map(\.url.path)), issues=\(report.issues.map(\.message))"
+            )
+        }
+        let containing = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(
+            namePatterns: "*.txt",
+            content: SearchContentCriteria(text: "needle"),
+            searchArchives: true
+        ))
+        XCTAssertTrue(containing.matches.contains { $0.url.path == zip.path + "!/source/needle.txt" })
+        XCTAssertFalse(containing.matches.contains { $0.url.path == zip.path + "!/source/other.txt" })
+
+        let negative = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(
+            namePatterns: "*.txt",
+            content: SearchContentCriteria(text: "absent", filesNotContaining: true),
+            searchArchives: true
+        ))
+        XCTAssertTrue(negative.matches.contains { $0.url.path == zip.path + "!/source/needle.txt" })
+        XCTAssertTrue(negative.matches.contains { $0.url.path == zip.path + "!/source/other.txt" })
+    }
+
+    func testArchiveSearchReportsLargeEntriesAndNonfatalArchiveIssues() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data(repeating: 0x41, count: 16 * 1024 * 1024 + 1).write(to: source.appendingPathComponent("large.txt"))
+        let largeArchive = root.appendingPathComponent("large.zip")
+        _ = try ZipArchiveWriter.create(from: [source], at: largeArchive)
+        let unsupported = root.appendingPathComponent("broken.zip")
+        try Data("not a valid archive".utf8).write(to: unsupported)
+
+        let report = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(
+            namePatterns: "large.txt",
+            content: SearchContentCriteria(text: "needle"),
+            searchArchives: true
+        ))
+        XCTAssertEqual(report.skippedLargeArchiveEntries, 1)
+        XCTAssertTrue(report.issues.contains { $0.url == unsupported })
+    }
+
+    func testArchiveSearchSupportsOneNestedLevelAndCancellation() async throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data("nested".utf8).write(to: source.appendingPathComponent("nested-hit.txt"))
+        let inner = root.appendingPathComponent("inner.zip")
+        _ = try ZipArchiveWriter.create(from: [source], at: inner)
+        let outerSource = root.appendingPathComponent("outer-source", isDirectory: true)
+        try FileManager.default.createDirectory(at: outerSource, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: inner, to: outerSource.appendingPathComponent("inner.zip"))
+        let outer = root.appendingPathComponent("outer.zip")
+        _ = try ZipArchiveWriter.create(from: [outerSource], at: outer)
+        let nested = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(
+            namePatterns: "nested-hit.txt", searchArchives: true
+        ))
+        XCTAssertTrue(nested.matches.contains {
+            $0.url.path == outer.path + "!/outer-source/inner.zip!/source/nested-hit.txt"
+        })
+
+        let many = root.appendingPathComponent("many", isDirectory: true)
+        try FileManager.default.createDirectory(at: many, withIntermediateDirectories: true)
+        for index in 0..<500 { try Data("cancel".utf8).write(to: many.appendingPathComponent("entry-\(index).txt")) }
+        let cancellableArchive = root.appendingPathComponent("many.zip")
+        _ = try ZipArchiveWriter.create(from: [many], at: cancellableArchive)
+        let started = expectation(description: "archive traversal began")
+        let cancellationSignal = SearchArchiveCancellationSignal(expectation: started)
+        let worker = Task.detached {
+            try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(searchArchives: true)) { progress in
+                if progress.currentURL.path.hasSuffix("many.zip!/many/entry-0.txt") {
+                    cancellationSignal.signal()
+                }
+            }
+        }
+        await fulfillment(of: [started], timeout: 5)
+        worker.cancel()
+        do {
+            _ = try await worker.value
+            XCTFail("Archive search ignored cancellation.")
+        } catch is CancellationError {
+        }
+    }
+
+    func testSearchArchivesOffPreservesRegularTreeResultsAndOldTemplatesDecode() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("ordinary".utf8).write(to: root.appendingPathComponent("ordinary.txt"))
+        let archiveSource = root.appendingPathComponent("archive-source.txt")
+        try Data("archive bytes".utf8).write(to: archiveSource)
+        _ = try ZipArchiveWriter.create(from: [archiveSource], at: root.appendingPathComponent("fixture.zip"))
+        let largePlain = root.appendingPathComponent("large-ordinary.txt")
+        try Data(repeating: 0x41, count: 40_000).write(to: largePlain)
+        let largeCriteria = SearchCriteria(namePatterns: "large-ordinary.txt")
+        let largeWithoutArchiveSearch = try SearchCriteria.walk(roots: [root], criteria: largeCriteria)
+        let largeWithArchiveSearch = try SearchCriteria.walk(
+            roots: [root],
+            criteria: SearchCriteria(namePatterns: "large-ordinary.txt", searchArchives: true)
+        )
+        XCTAssertEqual(largeWithoutArchiveSearch.matches.map(\.url), [largePlain])
+        XCTAssertEqual(largeWithArchiveSearch.matches, largeWithoutArchiveSearch.matches)
+        let disabled = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria())
+        let explicitDisabled = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(searchArchives: false))
+        XCTAssertEqual(disabled.matches, explicitDisabled.matches)
+
+        let oldJSON = Data(#"{"namePatterns":"*","nameRegexCaseSensitive":false,"attributes":{"kind":"any"},"followSymlinks":false}"#.utf8)
+        XCTAssertFalse(try JSONDecoder().decode(SearchCriteria.self, from: oldJSON).searchArchives)
+    }
+    func testEncryptedArchiveEntryIsReportedWithoutFailingTheWalk() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data("needle".utf8).write(to: source.appendingPathComponent("encrypted.txt"))
+        let archive = root.appendingPathComponent("encrypted.zip")
+        _ = try ZipArchiveWriter.create(from: [source], at: archive)
+        let reader = try ZipArchive(url: archive)
+        let entry = try XCTUnwrap(reader.entries.first { $0.path == "source/encrypted.txt" })
+        var bytes = [UInt8](try Data(contentsOf: archive))
+        let local = Int(entry.localOffset)
+        bytes[local + 6] |= 1
+        let signature: [UInt8] = [0x50, 0x4b, 0x01, 0x02]
+        if let directoryOffset = bytes.indices.dropLast(46).first(where: { offset in
+            offset + 46 + entry.path.utf8.count <= bytes.count
+                && bytes[offset..<(offset + 4)].elementsEqual(signature)
+                && Int(bytes[offset + 28]) + (Int(bytes[offset + 29]) << 8) == entry.path.utf8.count
+                && String(bytes: bytes[(offset + 46)..<(offset + 46 + entry.path.utf8.count)], encoding: .utf8) == entry.path
+        }) {
+            bytes[directoryOffset + 8] |= 1
+        } else {
+            XCTFail("Could not find ZIP central-directory entry.")
+            return
+        }
+        try Data(bytes).write(to: archive)
+        let report = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(
+            namePatterns: "encrypted.txt",
+            content: SearchContentCriteria(text: "needle"),
+            searchArchives: true
+        ))
+        XCTAssertTrue(report.issues.contains { $0.url.path == archive.path + "!/source/encrypted.txt" })
+        XCTAssertFalse(report.matches.contains { $0.url.path == archive.path + "!/source/encrypted.txt" })
     }
 
     private func makeTemporaryDirectory() throws -> URL {
@@ -202,5 +380,22 @@ private final class SearchProgressRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         stored.append(value)
+    }
+}
+private final class SearchArchiveCancellationSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private let expectation: XCTestExpectation
+    private var didSignal = false
+
+    init(expectation: XCTestExpectation) {
+        self.expectation = expectation
+    }
+
+    func signal() {
+        lock.lock()
+        let shouldFulfill = !didSignal
+        didSignal = true
+        lock.unlock()
+        if shouldFulfill { expectation.fulfill() }
     }
 }

@@ -475,6 +475,9 @@ private final class AppKitSmoke {
     private var advancedComponentsStage = 0
     private var advancedStageStartedAt: Date?
     private var didCompleteAdvancedComponentsSmoke = false
+    private var archiveSearchStage = 0
+    private var archiveSearchRequestedAt: Date?
+    private var didCompleteArchiveSearchSmoke = false
     private var advancedCommandID = ""
     private var advancedInternalCommandID = ""
     private var advancedUserCommandStatus = ""
@@ -827,6 +830,10 @@ private final class AppKitSmoke {
             panes[1].goToLocation(.local(targetPath))
             didRestoreSearchPane = true
             searchRestoreRequestedAt = Date()
+            return
+        }
+        if !didCompleteArchiveSearchSmoke {
+            advanceArchiveSearchSmoke(panes: panes, timer: timer)
             return
         }
         if !didCompleteExternalOpenSmoke {
@@ -6469,4 +6476,95 @@ private actor SmokeInjectedCredentialStore: RemoteCredentialStore {
     func password(for profileID: String) async throws -> String? { storedPassword }
     func setPassword(_ password: String, for profileID: String) async throws { storedPassword = password }
     func removePassword(for profileID: String) async throws { storedPassword = nil }
+private extension AppKitSmoke {
+    func advanceArchiveSearchSmoke(panes: [PaneViewController], timer: Timer) {
+        let fixtureBase = targetPath.appendingPathComponent("archive-search-smoke", isDirectory: true)
+        let fixtureRoot = fixtureBase.appendingPathComponent("search", isDirectory: true)
+        let source = fixtureBase.appendingPathComponent("source", isDirectory: true)
+        let entry = source.appendingPathComponent("archive-smoke-marker.txt")
+        let archive = fixtureRoot.appendingPathComponent("archive-search-smoke.zip")
+        switch archiveSearchStage {
+        case 0:
+            do {
+                try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: fixtureRoot, withIntermediateDirectories: true)
+                try Data("archive search smoke".utf8).write(to: entry)
+                _ = try ZipArchiveWriter.create(from: [source], at: archive)
+            } catch {
+                fail("Could not create archive-search smoke fixture: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            panes[1].goToLocation(.local(fixtureRoot))
+            archiveSearchStage = 1
+        case 1:
+            guard panes[1].navigation.location.localStandardizedURL == fixtureRoot.standardizedFileURL else { return }
+            panes[1].onActivate?()
+            guard let findItem = findMenuItem(title: "Find…", in: application.mainMenu),
+                  let action = findItem.action,
+                  application.sendAction(action, to: findItem.target, from: findItem) else {
+                fail("Could not open Find Files for archive-search smoke.", timer: timer)
+                return
+            }
+            archiveSearchStage = 2
+        case 2:
+            guard let searchWindow = application.windows.first(where: { $0.title == "Search" && $0.isVisible }),
+                  let content = searchWindow.contentView,
+                  let query = findView(content, identifier: "search-query-field", as: NSSearchField.self),
+                  let archives = findView(content, identifier: "search-archives-checkbox", as: NSButton.self) else { return }
+            archives.state = .on
+            query.stringValue = "archive-smoke-marker.txt"
+            searchWindow.makeFirstResponder(query)
+            guard let action = query.action,
+                  application.sendAction(action, to: query.target, from: query) else {
+                fail("Could not start archive-search smoke.", timer: timer)
+                return
+            }
+            archiveSearchRequestedAt = Date()
+            archiveSearchStage = 3
+        case 3:
+            guard let searchWindow = application.windows.first(where: { $0.title == "Search" && $0.isVisible }),
+                  let content = searchWindow.contentView,
+                  let results = findView(content, identifier: "search-results-table", as: NSTableView.self),
+                  let status = findView(content, identifier: "search-status-label", as: NSTextField.self),
+                  let goToFile = findView(content, identifier: "search-go-to-file", as: NSButton.self) else { return }
+            guard results.numberOfRows == 1, status.stringValue.contains("Complete results") else {
+                if let archiveSearchRequestedAt, Date().timeIntervalSince(archiveSearchRequestedAt) > 10 {
+                    fail("Archive search did not return one result; rows=\(results.numberOfRows), status=\(status.stringValue).", timer: timer)
+                }
+                return
+            }
+            guard let cell = results.view(atColumn: 0, row: 0, makeIfNecessary: true) as? NSTableCellView,
+                  cell.textField?.stringValue == "archive-search-smoke.zip!/source/archive-smoke-marker.txt" else {
+                fail("Archive search result did not show the archive!/entry path.", timer: timer)
+                return
+            }
+            results.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+            goToFile.performClick(nil)
+            archiveSearchStage = 4
+        case 4:
+            guard case let .archive(currentArchive, innerPath) = panes[1].navigation.location,
+                  currentArchive.standardizedFileURL == archive.standardizedFileURL,
+                  innerPath == "source",
+                  panes[1].selectedEntries.contains(where: { $0.name == "archive-smoke-marker.txt" }) else {
+                if let archiveSearchRequestedAt, Date().timeIntervalSince(archiveSearchRequestedAt) > 15 {
+                    fail("Go to File did not open the archive parent and select its entry.", timer: timer)
+                }
+                return
+            }
+            panes[1].goToLocation(.local(targetPath))
+            archiveSearchStage = 5
+        case 5:
+            guard panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL else { return }
+            do { try FileManager.default.removeItem(at: fixtureBase) }
+            catch {
+                fail("Could not remove archive-search smoke fixture: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            panes[0].onActivate?()
+            didCompleteArchiveSearchSmoke = true
+            print("SMOKE_ARCHIVE_SEARCH_PASS")
+        default:
+            fail("Archive-search smoke reached an unexpected stage.", timer: timer)
+        }
+    }
 }

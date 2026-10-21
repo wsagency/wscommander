@@ -1,5 +1,18 @@
 import Darwin
 import Foundation
+private struct SearchArchiveEntry {
+    let path: String
+    let size: UInt64
+    let modifiedAt: Date?
+    let isDirectory: Bool
+    let isSymbolicLink: Bool
+    let isEncrypted: Bool
+}
+
+private struct SearchArchiveView {
+    let entries: [SearchArchiveEntry]
+    let extract: (String, URL) throws -> Void
+}
 
 /// Size units used by search minimum and maximum filters.
 public enum SearchSizeUnit: String, Codable, Sendable {
@@ -185,12 +198,20 @@ public struct SearchWalkReport: Sendable, Equatable {
     public let inaccessibleDirectories: [URL]
     public let issues: [SearchWalkIssue]
     public let visitedCount: Int
+    public let skippedLargeArchiveEntries: Int
 
-    public init(matches: [SearchMatch], inaccessibleDirectories: [URL], issues: [SearchWalkIssue], visitedCount: Int) {
+    public init(
+        matches: [SearchMatch],
+        inaccessibleDirectories: [URL],
+        issues: [SearchWalkIssue],
+        visitedCount: Int,
+        skippedLargeArchiveEntries: Int = 0
+    ) {
         self.matches = matches
         self.inaccessibleDirectories = inaccessibleDirectories
         self.issues = issues
         self.visitedCount = visitedCount
+        self.skippedLargeArchiveEntries = skippedLargeArchiveEntries
     }
 }
 
@@ -231,7 +252,13 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
     public var content: SearchContentCriteria?
     public var maximumDepth: Int?
     public var followSymlinks: Bool
+    public var searchArchives: Bool
 
+    private enum CodingKeys: String, CodingKey {
+        case namePatterns, nameRegularExpression, nameRegexCaseSensitive, minimumSize, maximumSize
+        case modifiedAfter, modifiedBefore, notOlderThan, attributes, content, maximumDepth, followSymlinks
+        case searchArchives
+    }
     public init(
         namePatterns: String = "*",
         nameRegularExpression: String? = nil,
@@ -244,7 +271,8 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         attributes: SearchAttributeFilter = SearchAttributeFilter(),
         content: SearchContentCriteria? = nil,
         maximumDepth: Int? = nil,
-        followSymlinks: Bool = false
+        followSymlinks: Bool = false,
+        searchArchives: Bool = false
     ) {
         self.namePatterns = namePatterns
         self.nameRegularExpression = nameRegularExpression
@@ -258,6 +286,25 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         self.content = content
         self.maximumDepth = maximumDepth
         self.followSymlinks = followSymlinks
+        self.searchArchives = searchArchives
+    }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            namePatterns: try values.decode(String.self, forKey: .namePatterns),
+            nameRegularExpression: try values.decodeIfPresent(String.self, forKey: .nameRegularExpression),
+            nameRegexCaseSensitive: try values.decode(Bool.self, forKey: .nameRegexCaseSensitive),
+            minimumSize: try values.decodeIfPresent(SearchSizeLimit.self, forKey: .minimumSize),
+            maximumSize: try values.decodeIfPresent(SearchSizeLimit.self, forKey: .maximumSize),
+            modifiedAfter: try values.decodeIfPresent(Date.self, forKey: .modifiedAfter),
+            modifiedBefore: try values.decodeIfPresent(Date.self, forKey: .modifiedBefore),
+            notOlderThan: try values.decodeIfPresent(SearchAgeLimit.self, forKey: .notOlderThan),
+            attributes: try values.decode(SearchAttributeFilter.self, forKey: .attributes),
+            content: try values.decodeIfPresent(SearchContentCriteria.self, forKey: .content),
+            maximumDepth: try values.decodeIfPresent(Int.self, forKey: .maximumDepth),
+            followSymlinks: try values.decode(Bool.self, forKey: .followSymlinks),
+            searchArchives: try values.decodeIfPresent(Bool.self, forKey: .searchArchives) ?? false
+        )
     }
 
     /// Walks roots recursively, streaming each newly discovered match through `progress`.
@@ -275,11 +322,13 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         var visited = 0
         var seen: Set<String> = []
         var visitedDirectories: Set<SearchDirectoryIdentity> = []
+        var skippedLargeArchiveEntries = 0
         let (includePatterns, excludePatterns) = criteria.splitPatterns(criteria.namePatterns)
         let includeMatcher = FileNamePattern.Matcher(patterns: includePatterns)
         let excludeMatcher = FileNamePattern.Matcher(patterns: excludePatterns)
         let nameRegex = try criteria.makeNameRegex()
         let contentRegex = try criteria.makeContentRegex()
+
         func visit(_ url: URL, depth: Int) throws {
             try Task.checkCancellation()
             let path = url.standardizedFileURL.path
@@ -288,36 +337,142 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
             guard lstat(url.path, &linkInfo) == 0 else { return }
             let isLink = (linkInfo.st_mode & S_IFMT) == S_IFLNK
             if isLink && !criteria.followSymlinks {
-                let info = linkInfo
-                try process(url, info: info, isLink: true, depth: depth)
+                try process(url, info: linkInfo, isLink: true, depth: depth)
                 return
             }
-
             var info = stat()
             if stat(url.path, &info) != 0 {
                 issues.append(SearchWalkIssue(url: url, message: String(cString: strerror(errno))))
                 return
             }
-            try process(url, info: info, isLink: isLink, depth: depth)
-            guard (info.st_mode & S_IFMT) == S_IFDIR,
-                  criteria.maximumDepth.map({ depth <= $0 }) ?? true else { return }
-            if (info.st_mode & S_IFMT) == S_IFDIR {
+            let mode = info.st_mode & S_IFMT
+            let archiveCandidate = mode == S_IFREG && criteria.searchArchives && !isLink
+                && (ArchiveFormat.isArchiveFilename(url) || info.st_size >= 32_774)
+            let detectedArchiveFormat: ArchiveFormat?
+            if archiveCandidate {
+                do { detectedArchiveFormat = try ArchiveFormat.detect(at: url) }
+                catch {
+                    issues.append(SearchWalkIssue(url: url, message: error.localizedDescription))
+                    detectedArchiveFormat = nil
+                }
+            } else {
+                detectedArchiveFormat = nil
+            }
+            if detectedArchiveFormat != nil {
+                visited += 1
+                progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: url))
+            } else {
+                try process(url, info: info, isLink: isLink, depth: depth)
+            }
+            if mode == S_IFDIR {
+                guard criteria.maximumDepth.map({ depth <= $0 }) ?? true else { return }
                 let identity = SearchDirectoryIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
                 guard visitedDirectories.insert(identity).inserted else { return }
-            }
-            let children: [String]
-            do {
-                children = try FileManager.default.contentsOfDirectory(atPath: url.path).sorted()
-            } catch {
-                inaccessible.append(url)
-                issues.append(SearchWalkIssue(url: url, message: error.localizedDescription))
-                return
-            }
-            for name in children {
-                try visit(url.appendingPathComponent(name), depth: depth + 1)
+                let children: [String]
+                do { children = try FileManager.default.contentsOfDirectory(atPath: url.path).sorted() }
+                catch {
+                    inaccessible.append(url)
+                    issues.append(SearchWalkIssue(url: url, message: error.localizedDescription))
+                    return
+                }
+                for name in children { try visit(url.appendingPathComponent(name), depth: depth + 1) }
+            } else if let detectedArchiveFormat {
+                try visitArchive(url, format: detectedArchiveFormat)
             }
         }
 
+        func visitArchive(
+            _ archiveURL: URL,
+            format: ArchiveFormat,
+            nestedDepth: Int = 0,
+            resultPrefix: String? = nil
+        ) throws {
+            try Task.checkCancellation()
+            do {
+                guard let archive = try makeSearchArchiveView(url: archiveURL, format: format) else { return }
+                for entry in archive.entries {
+                    try Task.checkCancellation()
+                    let entryPath = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                    guard !entryPath.isEmpty else { continue }
+                    let name = (entryPath as NSString).lastPathComponent
+                    let resultURL = URL(fileURLWithPath: (resultPrefix ?? archiveURL.path) + "!/" + entryPath)
+                    let size = entry.size
+                    let modified = entry.modifiedAt ?? ((try? archiveURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
+                    visited += 1
+                    if entry.isEncrypted {
+                        issues.append(SearchWalkIssue(url: resultURL, message: "Encrypted archive entry was skipped."))
+                    }
+                    var found = criteria.metadataMatches(
+                        name: name, size: size, modifiedAt: modified,
+                        isHidden: name.hasPrefix("."), isSymbolicLink: entry.isSymbolicLink,
+                        isDirectory: entry.isDirectory, isExecutable: false,
+                        now: now, calendar: calendar, nameRegex: nameRegex,
+                        includeMatcher: includeMatcher, excludeMatcher: excludeMatcher
+                    )
+                    if criteria.content != nil && (entry.isDirectory || entry.isSymbolicLink) { found = false }
+                    let tooLargeForContent = criteria.content != nil && !entry.isDirectory && !entry.isSymbolicLink
+                        && entry.size > 16 * 1024 * 1024 && !entry.isEncrypted
+                    if tooLargeForContent { skippedLargeArchiveEntries += 1 }
+                    if found, let content = criteria.content, !entry.isDirectory {
+                        if entry.isEncrypted {
+                            found = false
+                        } else if tooLargeForContent {
+                            found = false
+                        } else {
+                            let temporary = FileManager.default.temporaryDirectory
+                                .appendingPathComponent("wscommander-search-\(UUID().uuidString)", isDirectory: true)
+                            do {
+                                try ArchiveStagingDirectory.prepare(temporary)
+                                defer { try? FileManager.default.removeItem(at: temporary) }
+                                try archive.extract(entry.path, temporary)
+                                let extracted = temporary.appendingPathComponent(entryPath)
+                                found = try criteria.contentMatches(extracted, criteria: content, regex: contentRegex)
+                            } catch is CancellationError {
+                                throw CancellationError()
+                            } catch {
+                                issues.append(SearchWalkIssue(url: resultURL, message: error.localizedDescription))
+                                found = false
+                            }
+                        }
+                    }
+                    if nestedDepth == 0 && !tooLargeForContent && !entry.isDirectory && !entry.isSymbolicLink
+                        && (ArchiveFormat.isArchiveFilename(URL(fileURLWithPath: entryPath)) || entry.size >= 32_774) {
+                        let temporary = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("wscommander-nested-search-\(UUID().uuidString)", isDirectory: true)
+                        do {
+                            try ArchiveStagingDirectory.prepare(temporary)
+                            defer { try? FileManager.default.removeItem(at: temporary) }
+                            try archive.extract(entry.path, temporary)
+                            let nestedURL = temporary.appendingPathComponent(entryPath)
+                            if let nestedFormat = try ArchiveFormat.detect(at: nestedURL) {
+                                try visitArchive(
+                                    nestedURL,
+                                    format: nestedFormat,
+                                    nestedDepth: nestedDepth + 1,
+                                    resultPrefix: resultURL.path
+                                )
+                            }
+                        } catch is CancellationError {
+                            throw CancellationError()
+                        } catch {
+                            issues.append(SearchWalkIssue(url: resultURL, message: error.localizedDescription))
+                        }
+                    }
+                    if found {
+                        let match = SearchMatch(url: resultURL, name: name, isDirectory: entry.isDirectory,
+                                                isSymbolicLink: entry.isSymbolicLink, size: size, modifiedAt: modified)
+                        matches.append(match)
+                        progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: resultURL, match: match))
+                    } else {
+                        progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: resultURL))
+                    }
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                issues.append(SearchWalkIssue(url: archiveURL, message: error.localizedDescription))
+            }
+        }
         func process(_ url: URL, info: stat, isLink: Bool, depth: Int) throws {
             try Task.checkCancellation()
             visited += 1
@@ -381,7 +536,8 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         }
 
         for root in roots { try visit(root, depth: 0) }
-        return SearchWalkReport(matches: matches, inaccessibleDirectories: inaccessible, issues: issues, visitedCount: visited)
+        return SearchWalkReport(matches: matches, inaccessibleDirectories: inaccessible, issues: issues,
+                                visitedCount: visited, skippedLargeArchiveEntries: skippedLargeArchiveEntries)
     }
 
     private func validate() throws {
@@ -684,6 +840,48 @@ public enum SearchTemplateError: Error, Equatable, LocalizedError {
 private struct SearchDirectoryIdentity: Hashable {
     let device: UInt64
     let inode: UInt64
+}
+
+private func makeSearchArchiveView(url: URL, format: ArchiveFormat) throws -> SearchArchiveView? {
+    switch format {
+    case .zip:
+        let reader = try ZipArchive(url: url)
+        return SearchArchiveView(entries: reader.entries.map {
+            SearchArchiveEntry(path: $0.path, size: $0.uncompressedSize, modifiedAt: $0.modificationDate,
+                               isDirectory: $0.isDirectory, isSymbolicLink: $0.isSymlink, isEncrypted: $0.isEncrypted)
+        }, extract: { path, destination in
+            guard let entry = reader.entries.first(where: { $0.path == path }) else { return }
+            _ = try reader.extract([entry], to: destination, conflict: .fail, progress: nil)
+        })
+    case .tar:
+        let reader = try TarArchive(url: url)
+        return SearchArchiveView(entries: reader.entries.map {
+            SearchArchiveEntry(path: $0.path, size: $0.size, modifiedAt: $0.modificationDate,
+                               isDirectory: $0.isDirectory, isSymbolicLink: $0.isSymlink, isEncrypted: false)
+        }, extract: { path, destination in
+            guard let entry = reader.entries.first(where: { $0.path == path }) else { return }
+            _ = try reader.extract([entry], to: destination, conflict: .fail, progress: nil)
+        })
+    case .gzip, .xz, .bzip2:
+        let reader = try CompressedStreamArchiveReader(url: url, format: format)
+        return SearchArchiveView(entries: reader.entries.map {
+            SearchArchiveEntry(path: $0.path, size: $0.size, modifiedAt: $0.modificationDate,
+                               isDirectory: false, isSymbolicLink: false, isEncrypted: false)
+        }, extract: { path, destination in
+            guard let entry = reader.entries.first(where: { $0.path == path }) else { return }
+            _ = try reader.extract([entry], to: destination, conflict: .fail, progress: nil)
+        })
+    default:
+        guard BsdtarArchiveReader.isProcessBacked(format) else { return nil }
+        let reader = try BsdtarArchiveReader(url: url, format: format)
+        return SearchArchiveView(entries: reader.entries.map {
+            SearchArchiveEntry(path: $0.path, size: $0.size, modifiedAt: $0.modificationDate,
+                               isDirectory: $0.isDirectory, isSymbolicLink: $0.isSymlink, isEncrypted: $0.isEncrypted)
+        }, extract: { path, destination in
+            guard let entry = reader.entries.first(where: { $0.path == path }) else { return }
+            _ = try reader.extract([entry], to: destination, conflict: .fail, progress: nil)
+        })
+    }
 }
 private extension Character {
     var isSearchWordCharacter: Bool {

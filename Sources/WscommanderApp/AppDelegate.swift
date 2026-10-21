@@ -898,6 +898,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             controller.revealHandler = { [weak self] fileURL in
                 self?.activePane.reveal(fileURL)
             }
+            controller.revealArchiveHandler = { [weak self] archiveURL, parentPath, entryName in
+                self?.activePane.reveal(
+                    entryNamed: entryName,
+                    in: .archive(archiveURL: archiveURL, innerPath: parentPath)
+                )
+            }
             controller.setSelectedRoots(selectedRoots)
             searchWindowController = controller
             controller.showWindow(self)

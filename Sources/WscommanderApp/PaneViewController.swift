@@ -1436,6 +1436,20 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             setStatus(error.localizedDescription)
         }
     }
+    func reveal(entryNamed name: String, in location: PaneLocation) {
+        guard !name.isEmpty else { return }
+        pendingSelectionName = nil
+        filterField.stringValue = ""
+        do {
+            if let plan = try navigation.prepare(.openLocation(location)) {
+                loadDirectory(using: plan, selecting: name)
+            } else {
+                loadDirectory(selecting: name)
+            }
+        } catch {
+            setStatus(error.localizedDescription)
+        }
+    }
     func goBack() { navigate(.back) }
     func goForward() { navigate(.forward) }
     func refresh(selecting name: String? = nil) {

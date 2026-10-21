@@ -44,6 +44,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     private let contentRegexButton = NSButton(checkboxWithTitle: "Regular expression", target: nil, action: nil)
     private let caseSensitiveButton = NSButton(checkboxWithTitle: "Case sensitive", target: nil, action: nil)
     private let wholeWordsButton = NSButton(checkboxWithTitle: "Whole words", target: nil, action: nil)
+    private let searchArchivesButton = NSButton(checkboxWithTitle: "Search in archives", target: nil, action: nil)
     private let encodingChoice = NSPopUpButton()
     private let depthField = NSTextField(string: "")
     private let minimumSizeField = NSTextField(string: "")
@@ -63,6 +64,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     var revealHandler: ((URL) -> Void)? {
         didSet { revealButton.title = revealHandler == nil ? "Reveal in Finder" : "Reveal in Pane" }
     }
+    var revealArchiveHandler: ((URL, String, String) -> Void)?
     private let status = NSTextField(labelWithString: "Enter a query to search this folder and its descendants.")
     private let progress = NSProgressIndicator()
     private let searchButton = NSButton(title: "Search", target: nil, action: nil)
@@ -160,7 +162,12 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         }()
         switch identifier.rawValue {
         case "name":
-            cell.textField?.stringValue = result.url.lastPathComponent
+            if let marker = result.url.path.range(of: "!/", options: .backwards) {
+                let archiveName = (String(result.url.path[..<marker.lowerBound]) as NSString).lastPathComponent
+                cell.textField?.stringValue = archiveName + "!/" + String(result.url.path[marker.upperBound...])
+            } else {
+                cell.textField?.stringValue = result.url.lastPathComponent
+            }
         case "location":
             cell.textField?.stringValue = result.url.deletingLastPathComponent().path
         case "size":
@@ -189,6 +196,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         rootChoice.addItems(withTitles: ["Active pane", "Selected directories", "All local volumes"])
         rootChoice.item(at: 1)?.isEnabled = false
         contentField.setAccessibilityIdentifier("search-content-field")
+        searchArchivesButton.setAccessibilityIdentifier("search-archives-checkbox")
         encodingChoice.addItems(withTitles: ["UTF-8", "UTF-16 LE", "UTF-16 BE", "Latin-1", "Windows-1252"])
         sizeUnitChoice.addItems(withTitles: ["Bytes", "KiB", "MiB", "GiB"])
         ageUnitChoice.addItems(withTitles: ["Minutes", "Hours", "Days", "Weeks", "Months", "Years"])
@@ -250,7 +258,8 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         ])
         let attributesRow = row([hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton])
         let optionsRow = row([modeChoice, progress, cancelButton, revealButton, templateButton, loadTemplateButton])
-        let generalStack = NSStackView(views: [queryRow, textRow, contentOptions])
+        let archivesRow = row([searchArchivesButton])
+        let generalStack = NSStackView(views: [queryRow, textRow, contentOptions, archivesRow])
         generalStack.orientation = .vertical
         generalStack.spacing = 10
         let advancedStack = NSStackView(views: [advancedRow, attributesRow])
@@ -310,6 +319,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         } else {
             status.stringValue = "Complete filesystem search. Root: \(root.path)"
         }
+        searchArchivesButton.isEnabled = modeChoice.selectedSegment == 0
     }
     private func setSearching(_ searching: Bool) {
         isSearchInProgress = searching
@@ -320,11 +330,12 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             depthField, minimumSizeField, maximumSizeField, sizeUnitChoice,
             modifiedAfterField, modifiedBeforeField, notOlderField, ageUnitChoice,
             hiddenButton, symlinkButton, executableButton, filesOnlyButton,
-            directoriesOnlyButton, templateButton, loadTemplateButton
+            directoriesOnlyButton, templateButton, loadTemplateButton, searchArchivesButton
         ]
         for control in controls {
             control.isEnabled = !searching
         }
+        searchArchivesButton.isEnabled = !searching && modeChoice.selectedSegment == 0
         searchButton.isEnabled = !searching
         cancelButton.isEnabled = searching
         if searching { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
@@ -367,6 +378,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             do {
                 let report: DirectorySearchReport
                 var metadata: [URL: SearchResultMetadata]
+                var skippedArchiveEntries = 0
                 if indexed {
                     let indexedResults = try await SpotlightDirectorySearcher().search(request) { update in
                         relay.submit(update) { [weak self] progress in
@@ -403,6 +415,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                     (report, metadata) = try await withTaskCancellationHandler {
                         let walk = try await worker.value
                         var metadata: [URL: SearchResultMetadata] = [:]
+                        skippedArchiveEntries = walk.skippedLargeArchiveEntries
                         for match in walk.matches {
                             metadata[match.url] = SearchResultMetadata(
                                 size: Int64(clamping: match.size),
@@ -435,7 +448,11 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 table.reloadData()
                 setSearching(false)
                 let method = indexed ? "Indexed results (eventually consistent)" : "Complete results"
-                status.stringValue = "\(results.count) results · \(method)"
+                let issueSummary = report.issues.isEmpty ? "" : " · \(report.issues.count) search issues"
+                status.stringValue = "\(results.count) results · \(method)" +
+                    (skippedArchiveEntries > 0 ? " · \(skippedArchiveEntries) large archive entries skipped (>16 MiB)" : "") +
+                    issueSummary
+                status.toolTip = report.issues.map { "\($0.url.path): \($0.message)" }.joined(separator: "\n")
                 searchTask = nil
                 completedSearchGeneration &+= 1
                 publishReadiness()
@@ -522,7 +539,8 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 kind: kind
             ),
             content: content,
-            maximumDepth: depth
+            maximumDepth: depth,
+            searchArchives: searchArchivesButton.state == .on
         )
     }
 
@@ -612,6 +630,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         executableButton.state = criteria.attributes.executable == true ? .on : .off
         filesOnlyButton.state = criteria.attributes.kind == .filesOnly ? .on : .off
         directoriesOnlyButton.state = criteria.attributes.kind == .directoriesOnly ? .on : .off
+        searchArchivesButton.state = criteria.searchArchives ? .on : .off
     }
 
     private func persistCurrentCriteria() {
@@ -620,8 +639,20 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     }
 
     @objc private func goToFile(_ sender: Any?) {
-        guard results.indices.contains(table.selectedRow) else { return }
-        revealHandler?(results[table.selectedRow].url)
+        reveal(results[table.selectedRow].url)
+    }
+    private func reveal(_ resultURL: URL) {
+        let path = resultURL.path
+        guard let marker = path.range(of: "!/", options: .backwards) else {
+            revealHandler?(resultURL)
+            return
+        }
+        let archiveURL = URL(fileURLWithPath: String(path[..<marker.lowerBound]))
+        let entryPath = String(path[marker.upperBound...])
+        let separator = entryPath.lastIndex(of: "/")
+        let parentPath = separator.map { String(entryPath[..<$0]) } ?? ""
+        let entryName = separator.map { String(entryPath[entryPath.index(after: $0)...]) } ?? entryPath
+        revealArchiveHandler?(archiveURL, parentPath, entryName)
     }
 
     @objc private func cancelSearchAction(_ sender: Any?) { cancelSearch() }
@@ -635,7 +666,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     func openSelectedResult(_ row: Int? = nil) {
         let selectedRow = row ?? table.selectedRow
         guard results.indices.contains(selectedRow) else { return }
-        revealHandler?(results[selectedRow].url)
+        reveal(results[selectedRow].url)
     }
     @objc private func openSelected(_ sender: Any?) {
         let clickedRow = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
