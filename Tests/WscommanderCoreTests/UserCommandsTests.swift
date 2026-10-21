@@ -21,6 +21,34 @@ final class UserCommandsTests: XCTestCase {
         let document = try JSONSerialization.jsonObject(with: Data(contentsOf: store.url)) as? [String: Any]
         XCTAssertEqual(document?["schemaVersion"] as? Int, UserCommandsStore.currentSchemaVersion)
     }
+    func testVersionOneInternalCommandsMigrateToStableRegistryIdentifiers() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("commands.json")
+        let old = try UserCommands(entries: [
+            UserCommandEntry(title: "Refresh", symbolName: "arrow.clockwise", kind: .internalCommand(identifier: "refresh")),
+            UserCommandEntry(title: "Parent", symbolName: "arrow.up", kind: .internalCommand(identifier: "up")),
+            UserCommandEntry(title: "Home", symbolName: "house", kind: .internalCommand(identifier: "home")),
+            UserCommandEntry(title: "Tree", symbolName: "tree", kind: .internalCommand(identifier: "tree")),
+            UserCommandEntry(title: "Custom", symbolName: "play", kind: .internalCommand(identifier: "plugin.custom"))
+        ])
+        let legacy = LegacyUserCommandsDocument(schemaVersion: 1, entries: old.entries)
+        try JSONEncoder().encode(legacy).write(to: file)
+
+        let loaded = try UserCommandsStore(url: file).load()
+        let identifiers = loaded.entries.compactMap { entry -> String? in
+            guard case .internalCommand(let identifier) = entry.kind else { return nil }
+            return identifier
+        }
+        XCTAssertEqual(identifiers, ["navigation.refresh", "navigation.goParent", "navigation.goHome", "view.toggleDirectoryTree", "plugin.custom"])
+        let migrated = try JSONDecoder().decode(LegacyUserCommandsDocument.self, from: Data(contentsOf: file))
+        XCTAssertEqual(migrated.schemaVersion, UserCommandsStore.currentSchemaVersion)
+        let persistedIdentifiers = migrated.entries.compactMap { entry -> String? in
+            guard case .internalCommand(let identifier) = entry.kind else { return nil }
+            return identifier
+        }
+        XCTAssertEqual(persistedIdentifiers, identifiers)
+    }
 
     func testStoreRejectsInvalidDocumentsAndUnknownVersions() throws {
         let root = try makeTemporaryDirectory()
@@ -68,4 +96,8 @@ final class UserCommandsTests: XCTestCase {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }
+}
+private struct LegacyUserCommandsDocument: Codable {
+    let schemaVersion: Int
+    let entries: [UserCommandEntry]
 }

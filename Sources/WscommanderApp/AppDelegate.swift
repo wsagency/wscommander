@@ -146,6 +146,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var treePanelController: DirectoryTreeViewController?
     private var treePanelItem: NSSplitViewItem?
     private var treeChooserSource: DirectoryTreeViewController?
+    private var settingsCoordinator: SettingsCoordinator!
+    private var commandRegistry: CommandRegistry!
+    private var commandDispatcher: CommandDispatcher!
+    private var commandMenuBuilder: CommandMenuBuilder!
+    private var pendingSettingsDiagnostic: String?
+    private var didPresentSettingsDiagnostic = false
     private var store: WorkspaceStore!
     private var remoteProfileStore: RemoteProfileStore!
     private var pendingRemoteProfileStoreError: String?
@@ -180,19 +186,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wscommander", isDirectory: true)
+        settingsCoordinator = SettingsCoordinator(url: support.appendingPathComponent("settings.json"))
+        commandRegistry = try! CommandRegistry(definitions: BuiltInCommands.definitions)
+        let settingsLoad: SettingsLoadResult
+        do {
+            settingsLoad = try settingsCoordinator.load()
+        } catch {
+            settingsLoad = SettingsLoadResult(settings: .default, diagnostic: error.localizedDescription)
+        }
+        pendingSettingsDiagnostic = settingsLoad.diagnostic
+        settingsCoordinator.onPersistenceError = { [weak self] error in
+            self?.pendingSettingsDiagnostic = "Could not save settings: \(error.localizedDescription)"
+            self?.presentPendingSettingsDiagnostic()
+        }
         store = WorkspaceStore(fileURL: support.appendingPathComponent("workspace.json"))
         remoteProfileStore = RemoteProfileStore(fileURL: support.appendingPathComponent("remote-profiles.json"))
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         let saved = (try? store.load()) ?? WorkspaceState(leftLocation: .local(home), rightLocation: .local(home))
-        showHiddenFiles = saved.showHiddenFiles
-        leftPane = PaneViewController(paneID: "left", tabLocations: saved.leftTabLocations, activeTabIndex: saved.leftActiveTabIndex,
+        if settingsLoad.wasMissing, saved.showHiddenFiles {
+            var importedSettings = settingsCoordinator.settings
+            importedSettings.general.showHiddenFiles = true
+            if let result = try? settingsCoordinator.replace(with: importedSettings, changedKeys: [.showHiddenFiles]) {
+                _ = result
+            } else {
+                pendingSettingsDiagnostic = "The existing hidden-file preference could not be imported into settings."
+            }
+        }
+        showHiddenFiles = settingsCoordinator.settings.general.showHiddenFiles
+        let leftLocations = settingsCoordinator.settings.general.startupLeft.map { [$0] } ?? saved.leftTabLocations
+        let rightLocations = settingsCoordinator.settings.general.startupRight.map { [$0] } ?? saved.rightTabLocations
+        let leftActiveIndex = settingsCoordinator.settings.general.startupLeft == nil ? saved.leftActiveTabIndex : 0
+        let rightActiveIndex = settingsCoordinator.settings.general.startupRight == nil ? saved.rightActiveTabIndex : 0
+        let leftViewModes = settingsCoordinator.settings.general.startupLeft == nil ? saved.leftTabViewModes : [.full]
+        let rightViewModes = settingsCoordinator.settings.general.startupRight == nil ? saved.rightTabViewModes : [.full]
+        leftPane = PaneViewController(paneID: "left", tabLocations: leftLocations, activeTabIndex: leftActiveIndex,
                                       sort: saved.leftSort, showHidden: showHiddenFiles, recents: saved.recentLocations,
-                                      tabViewModes: saved.leftTabViewModes, router: locationRouter())
-        rightPane = PaneViewController(paneID: "right", tabLocations: saved.rightTabLocations, activeTabIndex: saved.rightActiveTabIndex,
+                                      tabViewModes: leftViewModes, router: locationRouter())
+        rightPane = PaneViewController(paneID: "right", tabLocations: rightLocations, activeTabIndex: rightActiveIndex,
                                        sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentLocations,
-                                       tabViewModes: saved.rightTabViewModes, router: locationRouter())
+                                       tabViewModes: rightViewModes, router: locationRouter())
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
+        commandDispatcher = CommandDispatcher(registry: commandRegistry, settings: settingsCoordinator) { [weak self] in
+            self?.commandAvailabilityContext() ?? CommandAvailabilityContext()
+        }
+        commandDispatcher.register("navigation.refresh") { [weak self] _ in self?.activePane.refresh() }
+        commandDispatcher.register("navigation.goParent") { [weak self] _ in self?.activePane.goUp() }
+        commandDispatcher.register("navigation.goHome") { [weak self] _ in self?.activePane.goHome() }
+        commandDispatcher.register("view.toggleDirectoryTree") { [weak self] _ in self?.toggleTreePanel(nil) }
+        commandMenuBuilder = CommandMenuBuilder(registry: commandRegistry, dispatcher: commandDispatcher, settings: settingsCoordinator)
+        NotificationCenter.default.addObserver(self, selector: #selector(settingsDidChange(_:)),
+                                               name: SettingsCoordinator.didChangeNotification, object: settingsCoordinator)
         UserDefaults.standard.register(defaults: ["WscommanderShowUserCommandBar": false])
         commandLineBar = CommandLineBarViewController(directory: home)
         commandLineBar.onChangeDirectory = { [weak self] url in self?.activePane.goToLocation(.local(url)) }
@@ -261,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         NSApp.servicesProvider = servicesProvider
         NSUpdateDynamicServices()
         installMenus()
+        presentPendingSettingsDiagnostic()
         presentPendingRemoteProfileStoreError()
     }
     func windowDidResize(_ notification: Notification) {
@@ -316,6 +361,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     var activePane: PaneViewController { activePaneIndex == 0 ? leftPane : rightPane }
     var otherPane: PaneViewController { activePaneIndex == 0 ? rightPane : leftPane }
+    private func commandAvailabilityContext() -> CommandAvailabilityContext {
+        func kind(_ location: PaneLocation) -> PaneLocationKind {
+            switch location {
+            case .local: .local
+            case .archive: .archive
+            case .remote: .remote
+            }
+        }
+        return CommandAvailabilityContext(locationKind: kind(activePane.navigation.location),
+                                          capabilities: activePane.currentCapabilities,
+                                          selectionCount: activePane.selectedEntries.count,
+                                          otherPaneLocationKind: kind(otherPane.navigation.location))
+    }
+
+    @objc private func settingsDidChange(_ notification: Notification) {
+        guard let changed = notification.userInfo?["changedKeys"] as? Set<SettingsChangedKey> else { return }
+        if changed.contains(.showHiddenFiles) {
+            showHiddenFiles = settingsCoordinator.settings.general.showHiddenFiles
+            leftPane.showHiddenFiles = showHiddenFiles
+            rightPane.showHiddenFiles = showHiddenFiles
+            leftPane.refresh()
+            rightPane.refresh()
+            persistWorkspace()
+        }
+        if changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
+            commandMenuBuilder.refreshBindings()
+        }
+    }
+
+    private func presentPendingSettingsDiagnostic() {
+        guard !didPresentSettingsDiagnostic, let message = pendingSettingsDiagnostic,
+              let window, window.isVisible else { return }
+        didPresentSettingsDiagnostic = true
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = settingsCoordinator.persistenceBlocked ? "Settings could not be safely loaded" : "Settings were recovered"
+        let backup = settingsCoordinator.backupURL.map { "\nBackup: \($0.path)" } ?? ""
+        alert.informativeText = message + backup
+        alert.addButton(withTitle: "OK")
+        alert.beginSheetModal(for: window)
+    }
     private func locationRouter() -> PaneLocationRouter {
         let remote = RemotePaneLocationProvider(profiles: loadRemoteProfiles(),
                                                 sessions: remoteSessions,
@@ -679,12 +765,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func runInternalUserCommand(_ identifier: String) {
-        switch identifier {
-        case "refresh": activePane.refresh()
-        case "up": activePane.goUp()
-        case "home": activePane.goHome()
-        case "tree": toggleTreePanel(nil)
-        default: activePane.setStatus("Unknown internal command: \(identifier)")
+        guard commandDispatcher.invoke(identifier) else {
+            activePane.setStatus("Unknown or unavailable internal command: \(identifier)")
+            return
         }
     }
     private func makeFunctionBar() -> NSStackView {

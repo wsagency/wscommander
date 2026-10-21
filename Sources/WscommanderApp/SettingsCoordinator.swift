@@ -1,0 +1,100 @@
+import AppKit
+import WscommanderCore
+
+enum SettingsCoordinatorError: Error, LocalizedError {
+    case persistenceBlocked
+
+    var errorDescription: String? {
+        "Settings could not be loaded safely; the existing file has been left untouched."
+    }
+}
+
+@MainActor
+final class SettingsCoordinator {
+    static let didChangeNotification = Notification.Name("WscommanderSettingsDidChange")
+
+    private let store: SettingsStore
+    private(set) var settings: ApplicationSettings = .default
+    private(set) var revision = SettingsRevision(0)
+    private(set) var loadDiagnostic: String?
+    var onPersistenceError: ((Error) -> Void)?
+    private(set) var persistenceBlocked = false
+    private(set) var backupURL: URL?
+
+    nonisolated static var defaultSettingsURL: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Wscommander", isDirectory: true)
+            .appendingPathComponent("settings.json")
+    }
+
+    init(url: URL = SettingsCoordinator.defaultSettingsURL) {
+        store = SettingsStore(url: url)
+    }
+
+    var settingsURL: URL { store.url }
+
+    @discardableResult
+    func load() throws -> SettingsLoadResult {
+        do {
+            let loaded = try store.loadOrBackup()
+            settings = loaded.settings
+            loadDiagnostic = loaded.diagnostic
+            backupURL = loaded.backupURL
+            persistenceBlocked = false
+            return loaded
+        } catch {
+            persistenceBlocked = true
+            loadDiagnostic = error.localizedDescription
+            throw error
+        }
+    }
+
+    @discardableResult
+    func update(_ mutation: SettingsMutation) throws -> SettingsChange {
+        let change = try settings.applying(mutation, revision: revision)
+        return try commit(change)
+    }
+    func recordRecentCommand(_ id: CommandID) {
+        var updated = settings
+        let recent = ([id] + updated.keyboard.recentCommands.filter { $0 != id }).prefix(20)
+        updated.keyboard.recentCommands = Array(recent)
+        do {
+            _ = try replace(with: updated, changedKeys: [.recentCommands])
+        } catch {
+            onPersistenceError?(error)
+        }
+    }
+
+    @discardableResult
+    func replace(with newSettings: ApplicationSettings,
+                 changedKeys: Set<SettingsChangedKey>) throws -> SettingsChange {
+        guard newSettings != settings else {
+            return SettingsChange(settings: settings, revision: revision, changedKeys: [])
+        }
+        return try commit(SettingsChange(settings: newSettings,
+                                         revision: SettingsRevision(revision.rawValue + 1),
+                                         changedKeys: changedKeys))
+    }
+
+    @discardableResult
+    func resetToDefaults() throws -> SettingsChange {
+        try replace(with: .default,
+                    changedKeys: [.showHiddenFiles, .keyboardPreset, .keyBindings, .recentCommands, .startupLocations,
+                                  .confirmations, .quickSearchMode, .panels, .operations, .viewerEditorTerminal,
+                                  .remote, .logging])
+    }
+
+    private func commit(_ change: SettingsChange) throws -> SettingsChange {
+        guard !persistenceBlocked else { throw SettingsCoordinatorError.persistenceBlocked }
+        guard !change.changedKeys.isEmpty else { return change }
+        try store.save(change.settings)
+        settings = change.settings
+        revision = change.revision
+        NotificationCenter.default.post(
+            name: Self.didChangeNotification,
+            object: self,
+            userInfo: ["settings": settings, "revision": revision, "changedKeys": change.changedKeys]
+        )
+        return change
+    }
+}

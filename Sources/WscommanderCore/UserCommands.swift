@@ -159,7 +159,7 @@ public struct UserCommands: Codable, Equatable, Sendable {
 /// Versioned JSON persistence for the user-command list.
 public struct UserCommandsStore: Sendable {
     /// Current schema version written to disk.
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
     /// URL of the JSON document.
     public let url: URL
 
@@ -174,10 +174,18 @@ public struct UserCommandsStore: Sendable {
         do {
             let data = try Data(contentsOf: url)
             let document = try JSONDecoder().decode(Document.self, from: data)
-            guard document.schemaVersion == Self.currentSchemaVersion else {
+            let entries: [UserCommandEntry]
+            switch document.schemaVersion {
+            case Self.currentSchemaVersion:
+                entries = document.entries
+            case 1:
+                entries = Self.migrateVersionOne(document.entries)
+            default:
                 throw UserCommandsError.unsupportedSchemaVersion(document.schemaVersion)
             }
-            return try UserCommands(entries: document.entries)
+            let commands = try UserCommands(entries: entries)
+            if document.schemaVersion == 1 { try save(commands) }
+            return commands
         } catch UserCommandsError.unsupportedSchemaVersion(let version) {
             throw UserCommandsError.unsupportedSchemaVersion(version)
         } catch {
@@ -196,6 +204,23 @@ public struct UserCommandsStore: Sendable {
             withIntermediateDirectories: true
         )
         try data.write(to: url, options: .atomic)
+    }
+
+    private static func migrateVersionOne(_ entries: [UserCommandEntry]) -> [UserCommandEntry] {
+        let identifiers = [
+            "refresh": "navigation.refresh",
+            "up": "navigation.goParent",
+            "home": "navigation.goHome",
+            "tree": "view.toggleDirectoryTree"
+        ]
+        return entries.map { entry in
+            var migrated = entry
+            if case .internalCommand(let identifier) = entry.kind,
+               let stableID = identifiers[identifier] {
+                migrated.kind = .internalCommand(identifier: stableID)
+            }
+            return migrated
+        }
     }
 
     private struct Document: Codable {

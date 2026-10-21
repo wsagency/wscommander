@@ -1,0 +1,179 @@
+import AppKit
+import WscommanderCore
+
+@MainActor
+final class CommandDispatcher: NSObject, NSMenuItemValidation {
+    typealias Handler = @MainActor (Any?) -> Void
+    typealias AvailabilityProvider = @MainActor () -> CommandAvailabilityContext
+    typealias AdditionalValidator = @MainActor () -> Bool
+
+    private let registry: CommandRegistry
+    private let settings: SettingsCoordinator
+    private let availabilityProvider: AvailabilityProvider
+    private var handlers: [CommandID: Handler] = [:]
+    private var additionalValidators: [CommandID: AdditionalValidator] = [:]
+
+    init(registry: CommandRegistry, settings: SettingsCoordinator,
+         availabilityProvider: @escaping AvailabilityProvider) {
+        self.registry = registry
+        self.settings = settings
+        self.availabilityProvider = availabilityProvider
+        super.init()
+    }
+
+    var commandRegistry: CommandRegistry { registry }
+
+    func register(_ id: CommandID, handler: @escaping Handler,
+                  validator: AdditionalValidator? = nil) {
+        precondition(registry.contains(id), "Handlers must target a registered command ID: \(id.rawValue)")
+        handlers[id] = handler
+        additionalValidators[id] = validator
+    }
+
+    func register(_ id: String, handler: @escaping Handler,
+                  validator: AdditionalValidator? = nil) {
+        register(CommandID(id), handler: handler, validator: validator)
+    }
+
+    func invoke(_ id: CommandID, sender: Any? = nil) -> Bool {
+        guard let definition = registry.command(id: id), let handler = handlers[id],
+              definition.availability.evaluate(availabilityProvider()).isAvailable,
+              additionalValidators[id]?() != false else { return false }
+        handler(sender)
+        settings.recordRecentCommand(id)
+        return true
+    }
+
+    func invoke(_ id: String, sender: Any? = nil) -> Bool { invoke(CommandID(id), sender: sender) }
+
+    @objc func dispatchMenuItem(_ sender: NSMenuItem) {
+        guard let rawID = sender.representedObject as? String else { return }
+        _ = invoke(rawID, sender: sender)
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard let rawID = menuItem.representedObject as? String,
+              let definition = registry.command(id: rawID), handlers[definition.id] != nil,
+              definition.availability.evaluate(availabilityProvider()).isAvailable,
+              additionalValidators[definition.id]?() != false else { return false }
+        return true
+    }
+
+    func effectiveBindings(for id: CommandID) -> [KeyBinding] {
+        settings.settings.keyboard.bindings[id]
+            ?? registry.command(id: id)?.bindings(for: settings.settings.keyboard.preset)
+            ?? []
+    }
+
+    @discardableResult
+    func route(_ event: NSEvent, scope: BindingScope) -> Bool {
+        guard let binding = AppKitKeyBindingAdapter.binding(for: event, scope: scope) else { return false }
+        for definition in registry.commands where effectiveBindings(for: definition.id).contains(binding) {
+            if invoke(definition.id, sender: event) { return true }
+        }
+        return false
+    }
+}
+
+@MainActor
+enum AppKitKeyBindingAdapter {
+    static func binding(for event: NSEvent, scope: BindingScope) -> KeyBinding? {
+        guard let key = keyCode(for: event) else { return nil }
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift, .function])
+        var normalized: KeyModifiers = []
+        if modifiers.contains(.command) { normalized.insert(.command) }
+        if modifiers.contains(.option) { normalized.insert(.option) }
+        if modifiers.contains(.control) { normalized.insert(.control) }
+        if modifiers.contains(.shift) { normalized.insert(.shift) }
+        if modifiers.contains(.function) { normalized.insert(.function) }
+        return KeyBinding(key: key, modifiers: normalized, scope: scope)
+    }
+
+    static func menuEquivalent(for binding: KeyBinding) -> (key: String, modifiers: NSEvent.ModifierFlags)? {
+        let key: String
+        switch binding.key {
+        case .character(let value): key = value
+        case .function(let number) where (1...20).contains(number): key = String(UnicodeScalar(0xF703 + number)!)
+        case .space: key = " "
+        case .tab: key = "\t"
+        case .escape: key = "\u{1b}"
+        case .returnKey: key = "\r"
+        case .keypadEnter: key = "\u{3}"
+        case .deleteBackward: key = "\u{7f}"
+        case .forwardDelete: key = "\u{f728}"
+        case .arrow(.up): key = "\u{f700}"
+        case .arrow(.down): key = "\u{f701}"
+        case .arrow(.left): key = "\u{f702}"
+        case .arrow(.right): key = "\u{f703}"
+        case .pageUp: key = "\u{f72c}"
+        case .pageDown: key = "\u{f72d}"
+        case .insert: key = "\u{f727}"
+        case .help: key = "\u{f746}"
+        case .keypadDigit, .keypadPlus, .keypadMinus, .keypadMultiply, .function:
+            return nil
+        }
+
+        var modifiers: NSEvent.ModifierFlags = []
+        if binding.modifiers.contains(.command) { modifiers.insert(.command) }
+        if binding.modifiers.contains(.option) { modifiers.insert(.option) }
+        if binding.modifiers.contains(.control) { modifiers.insert(.control) }
+        if binding.modifiers.contains(.shift) { modifiers.insert(.shift) }
+        if binding.modifiers.contains(.function) { modifiers.insert(.function) }
+        return (key, modifiers)
+    }
+
+    private static func keyCode(for event: NSEvent) -> KeyCode? {
+        switch event.keyCode {
+        case 122: return .function(1)
+        case 120: return .function(2)
+        case 99: return .function(3)
+        case 118: return .function(4)
+        case 96: return .function(5)
+        case 97: return .function(6)
+        case 98: return .function(7)
+        case 100: return .function(8)
+        case 101: return .function(9)
+        case 109: return .function(10)
+        case 103: return .function(11)
+        case 111: return .function(12)
+        case 105: return .function(13)
+        case 107: return .function(14)
+        case 113: return .function(15)
+        case 106: return .function(16)
+        case 64: return .function(17)
+        case 79: return .function(18)
+        case 80: return .function(19)
+        case 90: return .function(20)
+        case 53: return .escape
+        case 48: return .tab
+        case 49: return .space
+        case 36: return .returnKey
+        case 76: return .keypadEnter
+        case 114: return event.charactersIgnoringModifiers == "\u{f727}" ? .insert : .help
+        case 51: return .deleteBackward
+        case 117: return .forwardDelete
+        case 123: return .arrow(.left)
+        case 124: return .arrow(.right)
+        case 125: return .arrow(.down)
+        case 126: return .arrow(.up)
+        case 116: return .pageUp
+        case 121: return .pageDown
+        case 69: return .keypadPlus
+        case 78: return .keypadMinus
+        case 67: return .keypadMultiply
+        case 82: return .keypadDigit(0)
+        case 83: return .keypadDigit(1)
+        case 84: return .keypadDigit(2)
+        case 85: return .keypadDigit(3)
+        case 86: return .keypadDigit(4)
+        case 87: return .keypadDigit(5)
+        case 88: return .keypadDigit(6)
+        case 89: return .keypadDigit(7)
+        case 91: return .keypadDigit(8)
+        case 92: return .keypadDigit(9)
+        default:
+            guard let characters = event.charactersIgnoringModifiers, !characters.isEmpty else { return nil }
+            return .character(characters.lowercased())
+        }
+    }
+}

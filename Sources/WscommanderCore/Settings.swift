@@ -216,6 +216,15 @@ public enum SettingsChangedKey: String, Hashable, Sendable {
     case showHiddenFiles
     case keyboardPreset
     case keyBindings
+    case recentCommands
+    case startupLocations
+    case confirmations
+    case quickSearchMode
+    case panels
+    case operations
+    case viewerEditorTerminal
+    case remote
+    case logging
 }
 
 public struct SettingsRevision: RawRepresentable, Codable, Equatable, Sendable {
@@ -238,13 +247,11 @@ public struct SettingsChange: Equatable, Sendable {
 
 public enum SettingsStoreError: Error, LocalizedError, Equatable, Sendable {
     case unsupportedSchemaVersion(Int)
-    case corruptDocument
     case backupFailed
 
     public var errorDescription: String? {
         switch self {
         case .unsupportedSchemaVersion(let version): "Unsupported settings schema version: \(version)."
-        case .corruptDocument: "The settings document is invalid."
         case .backupFailed: "The invalid settings file could not be backed up; it was left untouched."
         }
     }
@@ -254,11 +261,14 @@ public struct SettingsLoadResult: Equatable, Sendable {
     public let settings: ApplicationSettings
     public let diagnostic: String?
     public let backupURL: URL?
+    public let wasMissing: Bool
 
-    public init(settings: ApplicationSettings, diagnostic: String? = nil, backupURL: URL? = nil) {
+    public init(settings: ApplicationSettings, diagnostic: String? = nil, backupURL: URL? = nil,
+                wasMissing: Bool = false) {
         self.settings = settings
         self.diagnostic = diagnostic
         self.backupURL = backupURL
+        self.wasMissing = wasMissing
     }
 }
 
@@ -271,7 +281,7 @@ public struct SettingsStore: Sendable {
 
     public func loadOrBackup() throws -> SettingsLoadResult {
         guard FileManager.default.fileExists(atPath: url.path) else {
-            return SettingsLoadResult(settings: .default)
+            return SettingsLoadResult(settings: .default, wasMissing: true)
         }
         do {
             let data = try Data(contentsOf: url)
