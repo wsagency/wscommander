@@ -7,6 +7,21 @@ final class SFTPClientTests: XCTestCase {
         let profile = RemoteConnectionProfile(host: "example.test", username: "user", protocolKind: .sftp)
         XCTAssertEqual(profile.port, 22)
     }
+    func testSFTPProcessTransportAppliesReadTimeout() async throws {
+        let executable = URL(fileURLWithPath: "/bin/sleep")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw XCTSkip("/bin/sleep is unavailable")
+        }
+        let transport = SFTPProcessTransport(executableURL: executable, arguments: ["5"], readTimeout: 1)
+        try await transport.start()
+        do {
+            _ = try await transport.readPacket()
+            XCTFail("A silent SFTP transport exceeded its configured read timeout.")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("timed out"))
+        }
+        await transport.close()
+    }
 
     func testListStatLstatAndRealPath() async throws {
         let root = try temporaryRoot()
@@ -217,7 +232,9 @@ final class SFTPClientTests: XCTestCase {
         let bytes = Data((0..<600_000).map { UInt8($0 % 251) })
         try bytes.write(to: localSource)
         let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider))
-        let uploadID = await queue.enqueue(.copy([.local(localSource)], to: .remote(profileID: profile.id, path: profile.initialPath)))
+        let upload = PaneOperation.copy([.local(localSource)], to: .remote(profileID: profile.id, path: profile.initialPath))
+            .withSettings(OperationSettings(verifyCopiesWithChecksum: true))
+        let uploadID = await queue.enqueue(upload)
         await queue.waitUntilFinished(uploadID)
         let uploadState = await queue.paneSnapshot()?.operations.first { $0.id == uploadID }?.state
         XCTAssertEqual(uploadState, .completed)
@@ -225,7 +242,9 @@ final class SFTPClientTests: XCTestCase {
 
         let output = root.appendingPathComponent("download", isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        let downloadID = await queue.enqueue(.copy([.remote(profileID: profile.id, path: profile.initialPath + "/upload.bin")], to: .local(output)))
+        let download = PaneOperation.copy([.remote(profileID: profile.id, path: profile.initialPath + "/upload.bin")], to: .local(output))
+            .withSettings(OperationSettings(verifyCopiesWithChecksum: true))
+        let downloadID = await queue.enqueue(download)
         await queue.waitUntilFinished(downloadID)
         let downloadState = await queue.paneSnapshot()?.operations.first { $0.id == downloadID }?.state
         XCTAssertEqual(downloadState, .completed)

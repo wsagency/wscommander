@@ -1,3 +1,5 @@
 # Registry-Backed Commands and Keyboard Profiles
 
 Built-in actions use stable Core command IDs and one AppKit dispatcher across menus, toolbar/function-bar controls, scoped keyboard events, internal button-bar actions, and the command palette, rather than maintaining separate action maps per surface. Total Commander and macOS Standard presets provide defaults while user overrides remain in versioned application settings; this keeps menu presentation and event dispatch aligned under rebinding. Revisit the boundary if a command needs distinct identities for separate effects or a new execution surface cannot use the in-process dispatcher.
+
+The versioned application settings document also drives a single searchable Settings window (`⌘,`) rather than separate preference stores. Presentation preferences update both panes live; operation preferences are captured when pane operations enter the queue so mid-flight edits cannot change clone, checksum-verification, or deletion semantics. Remote TLS defaults apply only to new profiles/connections, and credentials remain in Keychain rather than settings JSON.

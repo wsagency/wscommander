@@ -149,7 +149,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var treePanelController: DirectoryTreeViewController?
     private var treePanelItem: NSSplitViewItem?
     private var treeChooserSource: DirectoryTreeViewController?
-    private var settingsCoordinator: SettingsCoordinator!
+    var settingsCoordinator: SettingsCoordinator!
     private var commandRegistry: CommandRegistry!
     var commandDispatcher: CommandDispatcher!
     private var commandMenuBuilder: CommandMenuBuilder!
@@ -167,7 +167,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var persistenceWorkItem: DispatchWorkItem?
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
-    private var keyboardSettingsWindowController: KeyboardSettingsWindowController?
+    private var settingsWindowController: SettingsWindowController?
     private var commandPaletteWindowController: CommandPaletteWindowController?
     private var batchRenameWindowController: BatchRenameWindowController?
     private var remoteConnectionWindowController: RemoteConnectionWindowController?
@@ -198,6 +198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             settingsLoad = try settingsCoordinator.load()
         } catch {
             settingsLoad = SettingsLoadResult(settings: .default, diagnostic: error.localizedDescription)
+        }
+        ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
+        if settingsLoad.diagnostic != nil {
+            ApplicationLog.record("Settings were recovered from an invalid or unsupported document.", level: .warnings)
         }
         pendingSettingsDiagnostic = settingsLoad.diagnostic
         settingsCoordinator.onPersistenceError = { [weak self] error in
@@ -232,6 +236,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                        sort: saved.rightSort, showHidden: showHiddenFiles, recents: saved.recentLocations,
                                        tabViewModes: rightViewModes, router: locationRouter(),
                                        applicationLauncher: applicationLauncher)
+        let currentSettings = settingsCoordinator.settings
+        leftPane.applySettings(panels: currentSettings.panels, quickSearchMode: currentSettings.general.quickSearchMode)
+        rightPane.applySettings(panels: currentSettings.panels, quickSearchMode: currentSettings.general.quickSearchMode)
         wire(leftPane, index: 0)
         wire(rightPane, index: 1)
         commandDispatcher = CommandDispatcher(registry: commandRegistry, settings: settingsCoordinator) { [weak self] in
@@ -244,6 +251,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                                name: SettingsCoordinator.didChangeNotification, object: settingsCoordinator)
         UserDefaults.standard.register(defaults: ["WscommanderShowUserCommandBar": false])
         commandLineBar = CommandLineBarViewController(directory: home, applicationLauncher: applicationLauncher)
+        commandLineBar.terminalBundleIdentifierProvider = { [weak self] in
+            self?.settingsCoordinator.settings.viewerEditorTerminal.terminalBundleIdentifier
+        }
         commandLineBar.onRouteCommand = { [weak self] event, scope in
             self?.commandDispatcher.route(event, scope: scope) ?? false
         }
@@ -414,8 +424,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             rightPane.refresh()
             persistWorkspace()
         }
+        if changed.contains(.panels) || changed.contains(.quickSearchMode) {
+            let current = settingsCoordinator.settings
+            leftPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
+            rightPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
+        }
         if changed.contains(.showHiddenFiles) || changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
             refreshCommandSurfaces()
+        }
+        if changed.contains(.logging) {
+            ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
         }
     }
 
@@ -432,10 +450,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alert.beginSheetModal(for: window)
     }
     private func locationRouter() -> PaneLocationRouter {
-        let remote = RemotePaneLocationProvider(profiles: loadRemoteProfiles(),
-                                                sessions: remoteSessions,
-                                                credentials: remoteCredentials,
-                                                factory: remoteFileSystemFactory)
+        let remoteSettings = settingsCoordinator.settings.remote
+        let factory: RemotePaneLocationProvider.FileSystemFactory
+        if let remoteFileSystemFactory {
+            factory = remoteFileSystemFactory
+        } else {
+            let credentials = remoteCredentials
+            factory = { profile in
+                switch profile.protocolKind {
+                case .ftp: return FTPClient(profile: profile, credentials: credentials, remoteSettings: remoteSettings)
+                case .sftp: return SFTPClient(profile: profile, remoteSettings: remoteSettings)
+                }
+            }
+        }
+        let remote = RemotePaneLocationProvider(profiles: loadRemoteProfiles(), sessions: remoteSessions,
+                                                credentials: remoteCredentials, factory: factory)
         return PaneLocationRouter(remote: remote)
     }
 
@@ -467,7 +496,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func showRemoteConnectionWindow(profileID: String? = nil) {
         let profiles = loadRemoteProfiles()
-        let controller = RemoteConnectionWindowController(profiles: profiles, credentialStore: remoteCredentials, selectedProfileID: profileID)
+        let controller = RemoteConnectionWindowController(profiles: profiles, credentialStore: remoteCredentials,
+                                                          selectedProfileID: profileID,
+                                                          remoteSettings: settingsCoordinator.settings.remote)
         controller.onConnect = { [weak self] profile, password in self?.connectRemote(profile, password: password) }
         controller.onDisconnect = { [weak self] in self?.disconnectRemote() }
         remoteConnectionWindowController = controller
@@ -502,6 +533,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 activePane.setStatus("Connected to \(router.displayString(for: location))")
                 persistWorkspace()
             } catch {
+                ApplicationLog.record("Remote connection failed.", level: .errors)
                 activePane.setStatus(error.localizedDescription)
             }
         }
@@ -521,7 +553,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let dispatcher = commandDispatcher!
         dispatcher.register("application.about") { _ in NSApplication.shared.orderFrontStandardAboutPanel(nil) }
         dispatcher.register("application.quit") { _ in NSApplication.shared.terminate(nil) }
-        dispatcher.register("settings.open") { [weak self] _ in self?.showKeyboardSettings() }
+        dispatcher.register("settings.open") { [weak self] _ in self?.showSettings() }
         dispatcher.register("commandPalette.show") { [weak self] _ in self?.showCommandPalette() }
         dispatcher.register("commandPalette.execute") { [weak self] _ in self?.commandPaletteWindowController?.runSelectedCommand() }
         dispatcher.register("commandPalette.cancel") { [weak self] _ in self?.commandPaletteWindowController?.closePalette() }
@@ -715,13 +747,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             applicationLauncher: applicationLauncher
         )
     }
-    private func showKeyboardSettings() {
-        if keyboardSettingsWindowController == nil {
-            keyboardSettingsWindowController = KeyboardSettingsWindowController(settings: settingsCoordinator,
-                                                                                registry: commandRegistry)
+    private func showSettings() {
+        if settingsWindowController == nil {
+            settingsWindowController = SettingsWindowController(settings: settingsCoordinator,
+                                                                registry: commandRegistry)
         }
-        keyboardSettingsWindowController?.showWindow(self)
-        keyboardSettingsWindowController?.window?.makeKeyAndOrderFront(self)
+        settingsWindowController?.showWindow(self)
+        settingsWindowController?.window?.makeKeyAndOrderFront(self)
     }
     private func showCommandPalette() {
         if commandPaletteWindowController == nil {
@@ -1111,6 +1143,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Select one file to inspect.")
             return
         }
+        let viewerSettings = settingsCoordinator.settings.viewerEditorTerminal
+        if viewerSettings.inspectorBehavior == .externalApplication {
+            guard let url = activePane.localURLs(for: [entry]).first else {
+                activePane.setStatus("External viewers are available only for local files. Select Internal Lister to inspect archive or remote entries.")
+                return
+            }
+            guard let bundleID = viewerSettings.externalViewerBundleIdentifier,
+                  let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+                activePane.setStatus("Choose an installed external viewer bundle ID in Settings.")
+                return
+            }
+            applicationLauncher.open([url], withApplicationAt: applicationURL) { [weak self] error in
+                guard let error else { return }
+                Task { @MainActor [weak self] in self?.activePane.setStatus("Could not open external viewer: \(error.localizedDescription)") }
+            }
+            return
+        }
         if let local = activePane.localURLs(for: [entry]).first {
             presentInspector(for: local, orderedFileURLs: activePane.orderedFileURLs)
             return
@@ -1161,7 +1210,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("The selected file is not recognized as plain text.")
             return
         }
-        _ = applicationLauncher.open(url)
+        if let bundleID = settingsCoordinator.settings.viewerEditorTerminal.editorBundleIdentifier {
+            guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+                activePane.setStatus("The configured editor application is not installed.")
+                return
+            }
+            applicationLauncher.open([url], withApplicationAt: applicationURL) { [weak self] error in
+                guard let error else { return }
+                Task { @MainActor [weak self] in self?.activePane.setStatus("Could not open editor: \(error.localizedDescription)") }
+            }
+        } else {
+            _ = applicationLauncher.open(url)
+        }
     }
 
     @objc private func createTextFile(_ sender: Any?) {
@@ -1253,10 +1313,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Terminal is available only for local locations.")
             return
         }
-        let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
+        let bundleID = settingsCoordinator.settings.viewerEditorTerminal.terminalBundleIdentifier
+        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            activePane.setStatus("The configured terminal application is not installed.")
+            return
+        }
         applicationLauncher.open([location], withApplicationAt: terminal) { [weak self] error in
             guard let error else { return }
-            Task { @MainActor [weak self] in self?.activePane.setStatus("Could not open Terminal: \(error.localizedDescription)") }
+            Task { @MainActor [weak self] in self?.activePane.setStatus("Could not open terminal: \(error.localizedDescription)") }
         }
     }
 
@@ -1372,11 +1436,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 return
             }
             let folder = destinationURL.deletingLastPathComponent()
-            self.operationPresenter.run(.copy([reference], to: .local(folder)), in: self.window) { report in
+            let operation = PaneOperation.copy([reference], to: .local(folder))
+                .withSettings(self.settingsCoordinator.settings.operations)
+            self.operationPresenter.run(operation, in: self.window) { report in
                 self.filePromiseDelegates.removeValue(forKey: identifier)
                 pane.refresh()
-                let completed = !report.wasCancelled && !report.items.isEmpty &&
-                    report.items.allSatisfy { $0.outcome == .completed }
+                let completed = !report.wasCancelled && !report.items.isEmpty
+                    && report.items.allSatisfy { $0.outcome == .completed }
                 completion(completed ? nil : NSError(domain: "WscommanderFilePromise", code: 2,
                                                        userInfo: [NSLocalizedDescriptionKey: "The entry could not be materialized."]))
             }
@@ -1565,24 +1631,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Archives are read-only.")
             return
         }
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "Delete \(selected.count) item(s)?"
-        alert.informativeText = "Deleted items cannot be restored."
-        alert.addButton(withTitle: "Delete")
-        alert.addButton(withTitle: "Cancel")
-        alert.beginSheetModal(for: window) { [weak self] response in
-            guard response == .alertFirstButtonReturn, let self else { return }
-            if case .local = self.activePane.navigation.location {
-                let urls = self.activePane.localURLs(for: selected)
+        let pane = activePane
+        let location = pane.navigation.location
+        let settings = settingsCoordinator.settings
+        let isLocalLocation: Bool
+        if case .local = location { isLocalLocation = true } else { isLocalLocation = false }
+        let usesTrash = settings.operations.deleteBehavior == .trash && isLocalLocation
+        let requiresConfirmation = settings.general.confirmDestructiveOperations
+            || (!usesTrash && settings.operations.confirmPermanentDelete)
+        let performDelete = { [weak self] in
+            guard let self else { return }
+            if usesTrash {
+                let urls = pane.localURLs(for: selected)
                 guard urls.count == selected.count else { return }
                 self.run(.trash(sources: urls))
             } else {
                 self.run(PaneOperation.delete(selected.map(\.reference)))
             }
         }
+        guard requiresConfirmation else { performDelete(); return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = usesTrash ? "Move \(selected.count) item(s) to Trash?" : "Permanently delete \(selected.count) item(s)?"
+        alert.informativeText = usesTrash
+            ? "Items can be restored from Trash."
+            : "This cannot be undone."
+        alert.addButton(withTitle: usesTrash ? "Move to Trash" : "Permanently Delete")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn { performDelete() }
+        }
     }
     private func run(_ operation: PaneOperation, afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
+        let operation = operation.withSettings(settingsCoordinator.settings.operations)
         operationPresenter.run(operation, in: window) { [weak self] report in
             guard let self else { return }
             leftPane.refresh()
@@ -1593,6 +1674,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 if case .unsupported = $0.outcome { return true }
                 return false
             }.count
+            if failures > 0 { ApplicationLog.record("A pane operation failed or was unsupported.", level: .errors) }
             let cancelled = report.wasCancelled || report.items.contains { $0.outcome == .cancelled }
             let firstIssue = report.items.compactMap { item -> String? in
                 switch item.outcome {

@@ -7,6 +7,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     var onDisconnect: (() -> Void)?
     private let credentialStore: any RemoteCredentialStore
     private let savedProfiles: [RemoteConnectionProfile]
+    private let remoteSettings: RemoteSettings
     private let saved = NSPopUpButton()
     private let protocolPicker = NSPopUpButton()
     private let host = NSTextField()
@@ -28,9 +29,10 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     private let saveButton = NSButton(title: "Save Profile", target: nil, action: nil)
 
     init(profiles: [RemoteConnectionProfile], credentialStore: any RemoteCredentialStore = KeychainRemoteCredentialStore(),
-         selectedProfileID: String? = nil) {
+         selectedProfileID: String? = nil, remoteSettings: RemoteSettings = .init()) {
         self.savedProfiles = profiles
         self.credentialStore = credentialStore
+        self.remoteSettings = remoteSettings
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 420), styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Connect to Remote Server"
         super.init(window: window)
@@ -67,7 +69,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         path.stringValue = "/"
         tls.addItems(withTitles: ["No TLS (insecure)", "Explicit TLS", "Implicit TLS"])
         tls.setAccessibilityIdentifier("remote-tls-mode")
-        tls.selectItem(at: 1)
+        tls.selectItem(at: remoteSettings.tlsDefault == .tls ? 1 : 0)
         insecureFTPConfirmation.setAccessibilityIdentifier("remote-plaintext-ftp-confirmation")
         insecureFTPConfirmation.target = self
         insecureFTPConfirmation.action = #selector(plaintextFTPConfirmationChanged(_:))

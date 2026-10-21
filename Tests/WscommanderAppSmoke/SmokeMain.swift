@@ -150,6 +150,12 @@ enum WscommanderAppSmoke {
             let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
             try workspace.save(WorkspaceState(leftLocation: .local(leftLocation), rightLocation: .local(rightLocation), windowWidth: 1100, windowHeight: 680))
             try JSONEncoder().encode([remoteProfile]).write(to: appSupport.appendingPathComponent("remote-profiles.json"))
+            var smokeSettings = ApplicationSettings.default
+            smokeSettings.viewerEditorTerminal.inspectorBehavior = .internalLister
+            smokeSettings.viewerEditorTerminal.externalViewerBundleIdentifier = "com.apple.TextEdit"
+            smokeSettings.viewerEditorTerminal.editorBundleIdentifier = "com.apple.TextEdit"
+            smokeSettings.viewerEditorTerminal.terminalBundleIdentifier = "com.apple.TextEdit"
+            try SettingsStore(url: appSupport.appendingPathComponent("settings.json")).save(smokeSettings)
 
 
             let appDelegate = AppDelegate()
@@ -3746,10 +3752,10 @@ private extension AppKitSmoke {
             let markerContents = try? Data(contentsOf: marker)
             let treeWasVisible = workspace.splitController.splitViewItems.contains { $0.viewController is DirectoryTreeViewController }
             guard let treeToggle = menu(named: "View")?.item(withTitle: "Toggle Directory Tree"),
-                  let trashItem = menu(named: "File")?.item(withTitle: "Move to Trash"),
+                  let trashItem = menu(named: "File")?.item(withTitle: "Delete Selection"),
                   treeToggle.keyEquivalent == "\u{F70B}", treeToggle.keyEquivalentModifierMask == .control,
                   trashItem.keyEquivalent == "\u{F70B}", trashItem.keyEquivalentModifierMask.isEmpty else {
-                fail("Ctrl-F8 and F8 did not map to the distinct directory-tree and Move-to-Trash commands.", timer: timer)
+                fail("Ctrl-F8 and F8 did not map to the distinct directory-tree and Delete Selection commands.", timer: timer)
                 return false
             }
             let controlF8 = functionMenuEvent("\u{F70B}", keyCode: 100, modifiers: .control, window: window)
@@ -3964,12 +3970,16 @@ private extension AppKitSmoke {
 
         case 14:
             let expectedTerminalCommand = "printf terminal-smoke > \(shellQuote(advancedTerminalMarker.path))"
+            guard let configuredAppURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+                fail("Smoke could not resolve its configured application bundle.", timer: timer)
+                return false
+            }
             let request = (appDelegate.applicationLauncher as? RecordingApplicationLauncher)?
                 .terminalRequest(for: expectedTerminalCommand)
-            if let request,
+            if let request, request.bundleIdentifier == "com.apple.TextEdit",
                request.directory.standardizedFileURL == advancedCommandSubdirectory.standardizedFileURL,
                request.command == expectedTerminalCommand,
-               request.appURL == URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true),
+               request.appURL == configuredAppURL,
                request.commandURL.lastPathComponent.hasPrefix("wscommander-command-"),
                request.commandURL.pathExtension == "command",
                request.script.contains("cd -- '\(advancedCommandSubdirectory.path)' || exit $?"),
@@ -3979,12 +3989,35 @@ private extension AppKitSmoke {
                     fail("Smoke could not identify the selected file for launch routing.", timer: timer)
                     return false
                 }
+                let requestCountBeforeEditor = recording.requests.count
                 _ = appDelegate.commandDispatcher.invoke("file.edit")
-                guard recording.requests.contains(where: {
-                    if case let .openDefault(url) = $0 { return url.standardizedFileURL == selectedURL.standardizedFileURL }
+                guard recording.requests.dropFirst(requestCountBeforeEditor).contains(where: {
+                    if case let .openWithApplication(urls, appURL) = $0 {
+                        return urls == [selectedURL] && appURL == configuredAppURL
+                    }
                     return false
                 }) else {
-                    fail("F4 did not record the selected file's default-app request.", timer: timer)
+                    fail("F4 did not record the configured editor request.", timer: timer)
+                    return false
+                }
+                var externalViewerSettings = appDelegate.settingsCoordinator.settings
+                externalViewerSettings.viewerEditorTerminal.inspectorBehavior = .externalApplication
+                do {
+                    _ = try appDelegate.settingsCoordinator.replace(with: externalViewerSettings,
+                                                                    changedKeys: [.viewerEditorTerminal])
+                } catch {
+                    fail("Smoke could not configure the external viewer: \(error.localizedDescription)", timer: timer)
+                    return false
+                }
+                let requestCountBeforeViewer = recording.requests.count
+                _ = appDelegate.commandDispatcher.invoke("file.inspect")
+                guard recording.requests.dropFirst(requestCountBeforeViewer).contains(where: {
+                    if case let .openWithApplication(urls, appURL) = $0 {
+                        return urls == [selectedURL] && appURL == configuredAppURL
+                    }
+                    return false
+                }) else {
+                    fail("F3 did not record the configured external viewer request.", timer: timer)
                     return false
                 }
                 _ = appDelegate.commandDispatcher.invoke("file.revealFinder")
@@ -4001,15 +4034,15 @@ private extension AppKitSmoke {
                     fail("Open in Terminal smoke did not have a local directory.", timer: timer)
                     return false
                 }
+                let requestCountBeforeOpenTerminal = recording.requests.count
                 _ = appDelegate.commandDispatcher.invoke("file.openTerminal")
-                guard recording.requests.contains(where: {
+                guard recording.requests.dropFirst(requestCountBeforeOpenTerminal).contains(where: {
                     if case let .openWithApplication(urls, appURL) = $0 {
-                        return urls == [terminalDirectory] &&
-                            appURL == URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
+                        return urls == [terminalDirectory] && appURL == configuredAppURL
                     }
                     return false
                 }) else {
-                    fail("Open in Terminal did not record the active pane directory and Terminal app.", timer: timer)
+                    fail("Open in Terminal did not record the active directory and configured terminal app.", timer: timer)
                     return false
                 }
                 if let terminal = findView(workspace.view, identifier: "command-line-terminal-toggle", as: NSButton.self) { terminal.state = .off }
@@ -4689,7 +4722,7 @@ private extension AppKitSmoke {
               let viewMenu = menu(named: "View"),
               let treeToggle = viewMenu.item(withTitle: "Toggle Directory Tree"),
               let fileMenu = menu(named: "File"),
-              let trashItem = fileMenu.item(withTitle: "Move to Trash") else {
+              let trashItem = fileMenu.item(withTitle: "Delete Selection") else {
             return "Window composition controls are missing."
         }
         if let coverageFailure = verifyCommandSurfaceRegistryCoverage(window: window, workspace: workspace,
@@ -4802,6 +4835,117 @@ private extension AppKitSmoke {
               window.firstResponder is CommanderTableView else {
             return "Escape did not return focus to the active pane."
         }
+        if let settingsFailure = verifySettingsWindowSmoke(window: window, panes: panes) {
+            return settingsFailure
+        }
+        return nil
+    }
+    func verifySettingsWindowSmoke(window: NSWindow, panes: [PaneViewController]) -> String? {
+        guard appDelegate.commandDispatcher.invoke("settings.open"),
+              let settingsWindow = application.windows.first(where: { $0.title == "Settings" }),
+              let content = settingsWindow.contentView,
+              let tabs = findView(content, identifier: "settings-tabs", as: NSTabView.self) else {
+            return "Settings command did not open the full Settings window."
+        }
+        let expectedPanes = ["General", "Panels", "Operations", "Viewer, Editor & Terminal", "Keyboard", "Remote", "Advanced"]
+        guard tabs.tabViewItems.map(\.label) == expectedPanes else {
+            return "Settings window is missing one or more approved panes."
+        }
+        guard let pane = panes.first,
+              let table = findView(pane.view, identifier: "left-pane-table", as: NSTableView.self),
+              let density = findView(content, identifier: "settings-panels-rowDensity", as: NSPopUpButton.self) else {
+            settingsWindow.close()
+            return "Panel settings controls or the active pane table are unavailable."
+        }
+        tabs.selectTabViewItem(withIdentifier: "panels")
+        density.selectItem(at: 0)
+        guard let densityAction = density.action,
+              application.sendAction(densityAction, to: density.target, from: density),
+              table.rowHeight == 18 else {
+            settingsWindow.close()
+            return "Compact row density was not applied to the live pane."
+        }
+        density.selectItem(at: 1)
+        _ = application.sendAction(densityAction, to: density.target, from: density)
+        guard table.rowHeight == 20 else {
+            settingsWindow.close()
+            return "Restoring regular row density did not update the live pane."
+        }
+        guard let directoriesFirst = findView(content, identifier: "settings-panels-directoriesFirst", as: NSButton.self),
+              let caseSensitive = findView(content, identifier: "settings-panels-sortCaseSensitive", as: NSButton.self) else {
+            settingsWindow.close()
+            return "Panel sorting settings controls are missing."
+        }
+        let originalSort = pane.sort
+        defer {
+            pane.sort = originalSort
+            directoriesFirst.state = .on
+            caseSensitive.state = .off
+            if let action = directoriesFirst.action { _ = application.sendAction(action, to: directoriesFirst.target, from: directoriesFirst) }
+            if let action = caseSensitive.action { _ = application.sendAction(action, to: caseSensitive.target, from: caseSensitive) }
+        }
+        pane.sort = .nameAscending
+        directoriesFirst.state = .off
+        guard let directoriesAction = directoriesFirst.action,
+              application.sendAction(directoriesAction, to: directoriesFirst.target, from: directoriesFirst),
+              let directoryRow = rowIndex(named: "Projects", in: table),
+              let fileRow = rowIndex(named: "left-marker.txt", in: table),
+              fileRow < directoryRow else {
+            settingsWindow.close()
+            return "Disabling directories-first did not reorder pane entries by name."
+        }
+        caseSensitive.state = .on
+        guard let caseAction = caseSensitive.action,
+              application.sendAction(caseAction, to: caseSensitive.target, from: caseSensitive),
+              let uppercaseDirectoryRow = rowIndex(named: "Projects", in: table),
+              let lowercaseFileRow = rowIndex(named: "left-marker.txt", in: table),
+              uppercaseDirectoryRow < lowercaseFileRow else {
+            settingsWindow.close()
+            return "Case-sensitive sorting did not change the live pane order."
+        }
+        tabs.selectTabViewItem(withIdentifier: "Remote")
+        guard let tls = findView(content, identifier: "settings-remote-tlsDefault", as: NSPopUpButton.self),
+              tls.indexOfSelectedItem == 0 else {
+            settingsWindow.close()
+            return "New FTP connections did not default to explicit TLS."
+        }
+        tabs.selectTabViewItem(withIdentifier: "Operations")
+        guard findView(content, identifier: "settings-operations-verifyCopiesWithChecksum", as: NSButton.self) != nil,
+              findView(content, identifier: "settings-operations-cloneEnabled", as: NSButton.self) != nil else {
+            settingsWindow.close()
+            return "Operation settings controls are missing."
+        }
+        guard let deleteChoice = findView(content, identifier: "settings-operations-deleteBehavior", as: NSPopUpButton.self),
+              let markerRow = rowIndex(named: "left-marker.txt", in: table),
+              let originalMarker = try? Data(contentsOf: leftPath.appendingPathComponent("left-marker.txt")) else {
+            settingsWindow.close()
+            return "Permanent-delete settings smoke could not find its fixture."
+        }
+        deleteChoice.selectItem(at: 1)
+        guard let deleteAction = deleteChoice.action,
+              application.sendAction(deleteAction, to: deleteChoice.target, from: deleteChoice) else {
+            settingsWindow.close()
+            return "Permanent-delete behavior could not be selected."
+        }
+        pane.onActivate?()
+        table.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
+        window.makeKeyAndOrderFront(nil)
+        guard appDelegate.commandDispatcher.invoke("file.trash"),
+              let sheet = window.attachedSheet,
+              findButton(sheet.contentView ?? NSView(), title: "Permanently Delete") != nil,
+              let cancel = findButton(sheet.contentView ?? NSView(), title: "Cancel") else {
+            settingsWindow.close()
+            return "Permanent deletion did not require explicit confirmation."
+        }
+        cancel.performClick(nil)
+        guard (try? Data(contentsOf: leftPath.appendingPathComponent("left-marker.txt"))) == originalMarker else {
+            settingsWindow.close()
+            return "Cancelling permanent deletion changed the file."
+        }
+        deleteChoice.selectItem(at: 0)
+        _ = application.sendAction(deleteAction, to: deleteChoice.target, from: deleteChoice)
+        settingsWindow.close()
+        window.makeKeyAndOrderFront(nil)
         return nil
     }
     func verifyRuntimeAppearanceSwitch(window: NSWindow, pane: PaneViewController) -> Bool {

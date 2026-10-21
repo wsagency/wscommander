@@ -17,6 +17,10 @@
 - **Location provider** — A component that gives a supported location its listing and parent/child navigation behavior while reporting the operations that location permits.
 - **Pane location** — A pane address represented as a local directory, an archive and its inner path, or a remote profile identifier and remote path.
 - **Application settings** — Preferences that describe how the application behaves; distinct from workspace state such as pane locations and window geometry.
+- **Quick-search mode** — The pane's choice between filtering entries as characters are typed and using native type-to-select behavior.
+- **Row density** — A pane presentation preference that controls the height and spacing of file-list rows.
+- **Operation settings snapshot** — The immutable copy/clone/delete preferences captured when a pane operation is enqueued; later preference changes affect only future operations.
+- **Remote defaults** — Application-level TLS and timeout preferences for newly created remote profiles or connections; saved profile security settings remain authoritative.
 - **Key binding** — A key plus an exact modifier set and the focus context in which the key invokes a command.
 - **Keyboard preset** — A named default key-binding profile that can be supplemented by user-assigned bindings.
 - **Pane** — One independently navigable file-list area in the two-panel workspace.

@@ -117,9 +117,20 @@ public protocol FileOperations: Sendable {
 
 public struct LocalFileOperations: FileOperations {
     private let capabilities: any FileSystemCapabilities
+    private let operationSettings: OperationSettings
 
     public init(capabilities: any FileSystemCapabilities = DarwinFileSystemCapabilities()) {
         self.capabilities = capabilities
+        operationSettings = .init()
+    }
+
+    private init(capabilities: any FileSystemCapabilities, settings: OperationSettings) {
+        self.capabilities = capabilities
+        operationSettings = settings
+    }
+
+    func withSettings(_ settings: OperationSettings) -> LocalFileOperations {
+        LocalFileOperations(capabilities: capabilities, settings: settings)
     }
 
     public func perform(
@@ -286,13 +297,28 @@ public struct LocalFileOperations: FileOperations {
                         let destinationVolume = try capabilities.volumeIdentifier(for: output.deletingLastPathComponent())
                         if sourceVolume == destinationVolume {
                             try Task.checkCancellation()
-                            usedDirectoryClone = try capabilities.cloneFile(from: source, to: output)
-                        }
+                            usedDirectoryClone = operationSettings.cloneEnabled
+                                ? try capabilities.cloneFile(from: source, to: output)
+                                : false
+                    }
                     }
                     if !usedDirectoryClone {
                         let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
                         try copyNode(source, to: output, sourceInfo: rootInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
                             throttle.report(bytesCopied: currentBytes)
+                        }
+                    }
+                    if operationSettings.verifyCopiesWithChecksum {
+                        do {
+                            guard try copiedContentMatches(source, output) else {
+                                try? FileManager.default.removeItem(at: output)
+                                return FileOperationItemResult(source: source, destination: destination,
+                                                              outcome: .failed("SHA-256 verification failed; the destination was not accepted."))
+                            }
+                        } catch {
+                            try? FileManager.default.removeItem(at: output)
+                            return FileOperationItemResult(source: source, destination: destination,
+                                                          outcome: .failed("SHA-256 verification could not complete: \(error.localizedDescription)"))
                         }
                     }
                     if replacementDestination != nil,
@@ -342,6 +368,19 @@ public struct LocalFileOperations: FileOperations {
                     let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
                     try copyNode(source, to: output, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
                         throttle.report(bytesCopied: currentBytes)
+                    }
+                    if operationSettings.verifyCopiesWithChecksum {
+                        do {
+                            guard try copiedContentMatches(source, output) else {
+                                try? FileManager.default.removeItem(at: output)
+                                return FileOperationItemResult(source: source, destination: destination,
+                                                              outcome: .failed("SHA-256 verification failed; the source was kept."))
+                            }
+                        } catch {
+                            try? FileManager.default.removeItem(at: output)
+                            return FileOperationItemResult(source: source, destination: destination,
+                                                          outcome: .failed("SHA-256 verification could not complete: \(error.localizedDescription)"))
+                        }
                     }
                     if replacementDestination != nil,
                        let backup = try commitReplacement(output, to: destination) {
@@ -473,13 +512,37 @@ public struct LocalFileOperations: FileOperations {
         }
         guard type == mode_t(S_IFREG) else { throw OperationFailure.unsupportedFileType(source.path) }
 
-        if try capabilities.cloneFile(from: source, to: destination) {
+        if operationSettings.cloneEnabled, try capabilities.cloneFile(from: source, to: destination) {
             bytesCopied += Int64(sourceInfo.st_size)
             progress(bytesCopied)
             return
         }
 
         try copyRegularFile(source, to: destination, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
+    }
+    private func copiedContentMatches(_ source: URL, _ destination: URL) throws -> Bool {
+        try Task.checkCancellation()
+        let sourceType = try fileStat(source).st_mode & mode_t(S_IFMT)
+        let destinationType = try fileStat(destination).st_mode & mode_t(S_IFMT)
+        guard sourceType == destinationType else { return false }
+        switch sourceType {
+        case mode_t(S_IFREG):
+            return try Checksums.sha256(of: source).sha256 == Checksums.sha256(of: destination).sha256
+        case mode_t(S_IFLNK):
+            return try FileManager.default.destinationOfSymbolicLink(atPath: source.path)
+                == FileManager.default.destinationOfSymbolicLink(atPath: destination.path)
+        case mode_t(S_IFDIR):
+            let sourceNames = try FileManager.default.contentsOfDirectory(atPath: source.path).sorted()
+            let destinationNames = try FileManager.default.contentsOfDirectory(atPath: destination.path).sorted()
+            guard sourceNames == destinationNames else { return false }
+            for name in sourceNames {
+                guard try copiedContentMatches(source.appendingPathComponent(name),
+                                               destination.appendingPathComponent(name)) else { return false }
+            }
+            return true
+        default:
+            return false
+        }
     }
     private func directoryEntryAlias(_ source: URL, _ destination: URL, sourceInfo: stat) throws -> DirectoryEntryAlias? {
         let destinationInfo = try fileStat(destination)

@@ -92,8 +92,31 @@ final class SettingsStoreTests: XCTestCase {
         var settings = ApplicationSettings.default
         settings.keyboard.preset = .macOSStandard
         settings.keyboard.bindings[CommandID("file.copy")] = [KeyBinding(key: .character("c"), modifiers: [.command], scope: .pane)]
+        settings.general.startupLeft = .local(URL(fileURLWithPath: "/tmp/start-left", isDirectory: true))
+        settings.general.showHiddenFiles = true
+        settings.general.confirmDestructiveOperations = false
+        settings.general.quickSearchMode = .typeSelect
+        settings.panels.fontName = "Menlo"
+        settings.panels.fontSize = 13
+        settings.panels.rowDensity = .comfortable
+        settings.panels.dateFormat = .iso8601
+        settings.panels.sizeFormat = .megabytes
         settings.panels.iconsEnabled = false
-
+        settings.panels.directoriesFirst = false
+        settings.panels.sortCaseSensitive = true
+        settings.operations.verifyCopiesWithChecksum = true
+        settings.operations.cloneEnabled = false
+        settings.operations.deleteBehavior = .permanent
+        settings.operations.confirmPermanentDelete = true
+        settings.viewerEditorTerminal.inspectorBehavior = .externalApplication
+        settings.viewerEditorTerminal.externalViewerBundleIdentifier = "org.example.viewer"
+        settings.viewerEditorTerminal.editorBundleIdentifier = "org.example.editor"
+        settings.viewerEditorTerminal.terminalBundleIdentifier = "org.example.terminal"
+        settings.remote.tlsDefault = .plainFTP
+        settings.remote.connectTimeout = 15
+        settings.remote.readTimeout = 45
+        settings.remote.writeTimeout = 90
+        settings.advanced.logLevel = .debug
         try store.save(settings)
         let loaded = try store.loadOrBackup()
         XCTAssertEqual(loaded.settings, settings)

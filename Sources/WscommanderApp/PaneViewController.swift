@@ -74,21 +74,28 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var isUpdatingVisibleRows = false
     private var isUpdatingResponsiveColumns = false
     private var usesDateOnlyFormat = false
-    private let modifiedDateFormatter: DateFormatter = {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .short
-        formatter.timeStyle = .short
-        return formatter
-    }()
+    private var panelSettings = PanelSettings()
+    private var quickSearchMode = QuickSearchMode.typeToFilter
+    private var regularRowFont = NSFont.systemFont(ofSize: 12)
+    private var monospacedRowFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+    private var monospacedDigitRowFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private let modifiedDateFormatter = DateFormatter()
     private static let fileByteFormatter: ByteCountFormatter = {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .file
         formatter.allowsNonnumericFormatting = false
         return formatter
     }()
-    private static func displayBytes(_ value: Int64) -> String {
-        guard value >= 1_024 else { return "\(max(value, 0)) B" }
-        return fileByteFormatter.string(fromByteCount: value)
+    private func displayBytes(_ value: Int64) -> String {
+        let bytes = max(value, 0)
+        switch panelSettings.sizeFormat {
+        case .bytes: return "\(bytes) B"
+        case .kilobytes: return String(format: "%.1f KB", Double(bytes) / 1_000)
+        case .megabytes: return String(format: "%.1f MB", Double(bytes) / 1_000_000)
+        case .dynamic:
+            guard bytes >= 1_024 else { return "\(bytes) B" }
+            return Self.fileByteFormatter.string(fromByteCount: bytes)
+        }
     }
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
     private var previewURLs: [URL] = []
@@ -157,6 +164,45 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+    func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
+        panelSettings = panels
+        self.quickSearchMode = quickSearchMode
+        let size = CGFloat(panels.fontSize)
+        regularRowFont = panels.fontName == "system"
+            ? .systemFont(ofSize: size)
+            : (NSFont(name: panels.fontName, size: size) ?? .systemFont(ofSize: size))
+        monospacedRowFont = .monospacedSystemFont(ofSize: size, weight: .regular)
+        monospacedDigitRowFont = .monospacedDigitSystemFont(ofSize: size, weight: .regular)
+        updateDateFormatter(dateOnly: usesDateOnlyFormat)
+        guard isViewLoaded else { return }
+        table.rowHeight = rowHeight(for: panels.rowDensity)
+        updatePresentation()
+        updateVisibleRows()
+        table.reloadData()
+    }
+
+    private func rowHeight(for density: RowDensity) -> CGFloat {
+        switch density {
+        case .compact: 18
+        case .regular: 20
+        case .comfortable: 24
+        }
+    }
+
+    private func updateDateFormatter(dateOnly: Bool) {
+        if panelSettings.dateFormat == .iso8601 {
+            modifiedDateFormatter.locale = Locale(identifier: "en_US_POSIX")
+            modifiedDateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
+            modifiedDateFormatter.dateFormat = dateOnly ? "yyyy-MM-dd" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+        } else {
+            modifiedDateFormatter.locale = .current
+            modifiedDateFormatter.timeZone = .current
+            modifiedDateFormatter.dateFormat = nil
+            modifiedDateFormatter.dateStyle = .short
+            modifiedDateFormatter.timeStyle = dateOnly ? .none : .short
+        }
+    }
+
     deinit {
         listingTask?.cancel()
         recursiveSizeTask?.cancel()
@@ -245,7 +291,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         table.addTableColumn(branchPathColumn)
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.style = .fullWidth
-        table.rowHeight = 20
+        table.rowHeight = rowHeight(for: panelSettings.rowDensity)
         table.usesAlternatingRowBackgroundColors = true
         table.intercellSpacing = NSSize(width: 1, height: 0)
         table.selectionHighlightStyle = .regular
@@ -265,6 +311,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         table.allowsMultipleSelection = true
         table.onActivate = { [weak self] in self?.onActivate?() }
         table.onRouteCommand = { [weak self] event in self?.onRouteCommand?(event) ?? false }
+        table.onQuickSearch = { [weak self] event in self?.handleQuickSearch(event) ?? false }
         table.registerForDraggedTypes([.fileURL, NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")])
         table.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
@@ -424,7 +471,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         let brief = useCollection && tabs.activeViewMode == .brief
         collectionLayout.scrollDirection = brief ? .horizontal : .vertical
         if brief {
-            collectionLayout.itemSize = NSSize(width: 180, height: 20)
+            collectionLayout.itemSize = NSSize(width: 180, height: rowHeight(for: panelSettings.rowDensity))
         } else {
             let size = CGFloat(thumbnailSizeSlider.doubleValue)
             collectionLayout.itemSize = NSSize(width: size + 16, height: size + 48)
@@ -709,7 +756,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         defer { isUpdatingResponsiveColumns = false }
         let dateOnly = (view.window?.frame.width ?? .greatestFiniteMagnitude) <= 760
         if dateOnly != usesDateOnlyFormat {
-            modifiedDateFormatter.timeStyle = dateOnly ? .none : .short
+            updateDateFormatter(dateOnly: dateOnly)
             usesDateOnlyFormat = dateOnly
             table.reloadData()
         }
@@ -949,29 +996,35 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         switch columnID.rawValue {
         case "name":
             cell.textField?.stringValue = entry.name
-            cell.textField?.font = .systemFont(ofSize: 12.5)
-            if entry.name == ".." { cell.imageView?.image = NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: "Parent folder") }
-            else if case .local(let url) = entry.reference { cell.imageView?.image = NSWorkspace.shared.icon(forFile: url.path) }
-            else if case .archive = entry.reference { cell.imageView?.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: "Archive entry") }
-            else { cell.imageView?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "Remote entry") }
+            cell.textField?.font = regularRowFont
+            if panelSettings.iconsEnabled {
+                if entry.name == ".." { cell.imageView?.image = NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: "Parent folder") }
+                else if case .local(let url) = entry.reference { cell.imageView?.image = NSWorkspace.shared.icon(forFile: url.path) }
+                else if case .archive = entry.reference { cell.imageView?.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: "Archive entry") }
+                else { cell.imageView?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "Remote entry") }
+            } else {
+                cell.imageView?.image = nil
+            }
+            cell.imageView?.isHidden = !panelSettings.iconsEnabled
         case "extension":
             cell.textField?.stringValue = entry.isDirectory ? "" : URL(fileURLWithPath: entry.name).pathExtension
+            cell.textField?.font = regularRowFont
         case "size":
-            if let size = recursiveSizes[entry.id] { cell.textField?.stringValue = Self.displayBytes(size) }
+            if let size = recursiveSizes[entry.id] { cell.textField?.stringValue = displayBytes(size) }
             else if entry.isDirectory { cell.textField?.stringValue = "<DIR>" }
-            else if let size = entry.size { cell.textField?.stringValue = Self.displayBytes(Int64(clamping: size)) }
+            else if let size = entry.size { cell.textField?.stringValue = displayBytes(Int64(clamping: size)) }
             else { cell.textField?.stringValue = "?" }
             cell.textField?.alignment = .right
-            cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            cell.textField?.font = monospacedDigitRowFont
         case "date":
             cell.textField?.stringValue = entry.modifiedAt.map(modifiedDateFormatter.string(from:)) ?? ""
-            cell.textField?.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            cell.textField?.font = monospacedDigitRowFont
         case "path":
             cell.textField?.stringValue = branchPaths[entry.id] ?? ""
-            cell.textField?.font = .systemFont(ofSize: 11)
+            cell.textField?.font = regularRowFont
         default:
             cell.textField?.stringValue = entry.attributes ?? ""
-            cell.textField?.font = .monospacedSystemFont(ofSize: 10, weight: .regular)
+            cell.textField?.font = monospacedRowFont
         }
         cell.textField?.textColor = cutEntryIDs.contains(entry.id) ? .secondaryLabelColor : .labelColor
         return cell
@@ -1073,6 +1126,21 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     @objc private func filterChanged(_ sender: Any?) { updateVisibleRows() }
+    private func handleQuickSearch(_ event: NSEvent) -> Bool {
+        guard quickSearchMode == .typeToFilter,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        if event.keyCode == 51 {
+            guard !filterField.stringValue.isEmpty else { return false }
+            filterField.stringValue = String(filterField.stringValue.dropLast())
+            filterChanged(nil)
+            return true
+        }
+        guard let characters = event.characters, !characters.isEmpty,
+              characters.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return false }
+        filterField.stringValue.append(contentsOf: characters)
+        filterChanged(nil)
+        return true
+    }
 
     @objc private func commitPath(_ sender: Any?) {
         let path = pathField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1311,6 +1379,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             sort: sort,
             locale: Locale.current,
             recursiveSizes: recursiveSizes,
+            directoriesFirst: panelSettings.directoriesFirst,
+            sortCaseSensitive: panelSettings.sortCaseSensitive,
             preserveInputOrder: branchState != nil
         )
         if sourceEntries.count >= 1_000 && branchState == nil {
@@ -1394,8 +1464,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         }
         Task { @MainActor [weak self] in
             let (available, total) = await task.value
-            let freeText = available.map(Self.displayBytes) ?? "?"
-            let totalText = total.map(Self.displayBytes) ?? "?"
+            let freeText = available.map { displayBytes($0) } ?? "?"
+            let totalText = total.map { displayBytes($0) } ?? "?"
             let text = "\(freeText) free of \(totalText)"
             guard let self, self.volumeCapacityRequestID == requestID,
                   self.navigation.location == location else { return }
@@ -1430,7 +1500,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         var suffix = ""
         if case .archive = navigation.location { suffix = " · read-only archive" }
         if case .remote = navigation.location { suffix = " · \(connectionState.message)" }
-        let message = "\(Self.displayBytes(selectedSize)) / \(Self.displayBytes(totalSize)) in \(selectedFileCount) / \(fileCount) files, \(selectedFolderCount) / \(folderCount) folders\(capacityText)\(suffix)"
+        let message = "\(displayBytes(selectedSize)) / \(displayBytes(totalSize)) in \(selectedFileCount) / \(fileCount) files, \(selectedFolderCount) / \(folderCount) folders\(capacityText)\(suffix)"
         let filterText = showOnlySelected ? " · Showing selected only" : ""
         status.stringValue = watcherWarning.map { "\(message)\(filterText) · Watching unavailable: \($0)" } ?? "\(message)\(filterText)"
     }
@@ -1522,7 +1592,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
             for volume in volumes {
                 let capacity = try? volume.resourceValues(forKeys: [.volumeNameKey, .volumeAvailableCapacityKey])
-                let available = capacity?.volumeAvailableCapacity.map { Self.displayBytes(Int64($0)) } ?? "?"
+                let available = capacity?.volumeAvailableCapacity.map { displayBytes(Int64($0)) } ?? "?"
                 let name = capacity?.volumeName ?? volume.lastPathComponent
                 addLocationMenuItem(title: "\(name) · \(available) free", location: .local(volume))
             }
@@ -1989,6 +2059,8 @@ private struct VisibleRowsInput: Sendable {
     let sort: DirectorySort
     let locale: Locale
     let recursiveSizes: [PaneEntryID: Int64]
+    let directoriesFirst: Bool
+    let sortCaseSensitive: Bool
     let preserveInputOrder: Bool
 }
 
@@ -2012,11 +2084,15 @@ private func prepareVisibleRows(_ input: VisibleRowsInput) -> PreparedVisibleRow
             var decorated = entries.map { ($0, ($0.name as NSString).pathExtension) }
             decorated.sort {
                 comparePaneEntries($0.0, $1.0, sort: input.sort, locale: input.locale,
+                                   directoriesFirst: input.directoriesFirst, caseSensitive: input.sortCaseSensitive,
                                    leftExtension: $0.1, rightExtension: $1.1)
             }
             entries = decorated.map(\.0)
         } else {
-            entries.sort { comparePaneEntries($0, $1, sort: input.sort, locale: input.locale) }
+            entries.sort {
+                comparePaneEntries($0, $1, sort: input.sort, locale: input.locale,
+                                   directoriesFirst: input.directoriesFirst, caseSensitive: input.sortCaseSensitive)
+            }
         }
     }
     return PreparedVisibleRows(entries: entries,
@@ -2024,15 +2100,16 @@ private func prepareVisibleRows(_ input: VisibleRowsInput) -> PreparedVisibleRow
 }
 
 private func comparePaneEntries(_ lhs: PaneEntry, _ rhs: PaneEntry, sort: DirectorySort,
-                                locale: Locale, leftExtension: String? = nil,
-                                rightExtension: String? = nil) -> Bool {
-    if lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+                                locale: Locale, directoriesFirst: Bool, caseSensitive: Bool,
+                                leftExtension: String? = nil, rightExtension: String? = nil) -> Bool {
+    if directoriesFirst && lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
+    let options: String.CompareOptions = caseSensitive ? [.numeric] : [.caseInsensitive, .numeric]
     let comparison: ComparisonResult
     switch sort.column {
     case .name:
-        comparison = lhs.name.compare(rhs.name, options: [.caseInsensitive, .numeric], locale: locale)
+        comparison = lhs.name.compare(rhs.name, options: options, locale: locale)
     case .extension:
-        comparison = (leftExtension ?? "").compare(rightExtension ?? "", options: [.caseInsensitive, .numeric], locale: locale)
+        comparison = (leftExtension ?? "").compare(rightExtension ?? "", options: options, locale: locale)
     case .size:
         let left = lhs.size ?? 0, right = rhs.size ?? 0
         comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
@@ -2040,9 +2117,11 @@ private func comparePaneEntries(_ lhs: PaneEntry, _ rhs: PaneEntry, sort: Direct
         let left = lhs.modifiedAt ?? .distantPast, right = rhs.modifiedAt ?? .distantPast
         comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
     case .attributes:
-        comparison = (lhs.attributes ?? "").compare(rhs.attributes ?? "", options: [.caseInsensitive], locale: locale)
+        comparison = (lhs.attributes ?? "").compare(rhs.attributes ?? "", options: caseSensitive ? [] : [.caseInsensitive], locale: locale)
     }
-    if comparison == .orderedSame { return lhs.name < rhs.name }
+    if comparison == .orderedSame {
+        return lhs.name < rhs.name
+    }
     return sort.ascending ? comparison == .orderedAscending : comparison == .orderedDescending
 }
 

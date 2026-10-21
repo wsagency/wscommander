@@ -17,18 +17,25 @@ public actor SFTPClient: RemoteFileSystem {
     /// SSH keys, agents, configuration, and known-hosts settings are honored.
     /// Password prompts are disabled; authentication must be available non-interactively.
     public init(profile: RemoteConnectionProfile) {
+        self.init(profile: profile, remoteSettings: .init())
+    }
+
+    public init(profile: RemoteConnectionProfile, remoteSettings: RemoteSettings) {
         self.profile = profile
+        let connectSeconds = max(1, Int(remoteSettings.connectTimeout.rounded(.up)))
         self.transport = SFTPProcessTransport(
             executableURL: URL(fileURLWithPath: "/usr/bin/ssh"),
             arguments: [
                 "-s",
                 "-p", String(profile.port),
                 "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=15",
+                "-o", "ConnectTimeout=\(connectSeconds)",
                 "-l", profile.username,
                 profile.host,
                 "sftp"
-            ]
+            ],
+            readTimeout: remoteSettings.readTimeout,
+            writeTimeout: remoteSettings.writeTimeout
         )
     }
 
@@ -917,6 +924,8 @@ public protocol SFTPByteTransport: Sendable {
 final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     private let executableURL: URL
     private let arguments: [String]
+    private let readTimeout: TimeInterval
+    private let writeTimeout: TimeInterval
     private let lock = NSLock()
     private let writeLock = NSLock()
     private var processID: pid_t = 0
@@ -927,9 +936,12 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     private var stderrData = Data()
     private var isClosed = false
 
-    init(executableURL: URL, arguments: [String]) {
+    init(executableURL: URL, arguments: [String], readTimeout: TimeInterval = 60,
+         writeTimeout: TimeInterval = 60) {
         self.executableURL = executableURL
         self.arguments = arguments
+        self.readTimeout = max(1, readTimeout)
+        self.writeTimeout = max(1, writeTimeout)
     }
     deinit {
         terminateProcessGroup()
@@ -970,7 +982,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
             throw connectionError("SFTP process stdin is closed.")
         }
         try await Task.detached(priority: .userInitiated) {
-            try self.writeSynchronously(descriptor, bytes: packet)
+            try self.writeSynchronously(descriptor, bytes: packet, timeout: self.writeTimeout)
         }.value
     }
 
@@ -980,14 +992,14 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
             throw connectionError("SFTP process stdout is closed.")
         }
         let header = try await Task.detached(priority: .userInitiated) {
-            try self.readExactlySynchronously(descriptor, count: 4)
+            try self.readExactlySynchronously(descriptor, count: 4, timeout: self.readTimeout)
         }.value
         let packetLength = header.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
         guard packetLength >= 1, packetLength <= 16 * 1024 * 1024 else {
             throw RemoteFileSystemError.invalidResponse("SFTP packet length is invalid.")
         }
         let body = try await Task.detached(priority: .userInitiated) {
-            try self.readExactlySynchronously(descriptor, count: Int(packetLength))
+            try self.readExactlySynchronously(descriptor, count: Int(packetLength), timeout: self.readTimeout)
         }.value
         guard let type = body.first else {
             throw RemoteFileSystemError.invalidResponse("SFTP packet has no type.")
@@ -1101,7 +1113,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         return isClosed ? -1 : outputDescriptor
     }
 
-    private func readExactlySynchronously(_ descriptor: Int32, count: Int) throws -> Data {
+    private func readExactlySynchronously(_ descriptor: Int32, count: Int, timeout: TimeInterval) throws -> Data {
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { buffer in
             guard let baseAddress = buffer.baseAddress else {
@@ -1109,6 +1121,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
             }
             var offset = 0
             while offset < count {
+                try waitForDescriptor(descriptor, events: Int16(POLLIN), timeout: timeout)
                 let received = Darwin.read(descriptor, baseAddress.advanced(by: offset), count - offset)
                 if received > 0 {
                     offset += received
@@ -1124,15 +1137,14 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         return data
     }
 
-    private func writeSynchronously(_ descriptor: Int32, bytes: Data) throws {
+    private func writeSynchronously(_ descriptor: Int32, bytes: Data, timeout: TimeInterval) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
         try bytes.withUnsafeBytes { buffer in
-            guard let baseAddress = buffer.baseAddress else {
-                return
-            }
+            guard let baseAddress = buffer.baseAddress else { return }
             var offset = 0
             while offset < buffer.count {
+                try waitForDescriptor(descriptor, events: Int16(POLLOUT), timeout: timeout)
                 let sent = Darwin.write(descriptor, baseAddress.advanced(by: offset), buffer.count - offset)
                 if sent > 0 {
                     offset += sent
@@ -1142,6 +1154,19 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
                     throw connectionError(String(cString: strerror(errno)))
                 }
             }
+        }
+    }
+
+    private func waitForDescriptor(_ descriptor: Int32, events: Int16, timeout: TimeInterval) throws {
+        let milliseconds = Int32(min(Double(Int32.max), max(1, timeout * 1_000)))
+        while true {
+            var item = pollfd(fd: descriptor, events: events, revents: 0)
+            let ready = Darwin.poll(&item, 1, milliseconds)
+            if ready > 0 { return }
+            if ready == 0 {
+                throw RemoteFileSystemError.connectionLost("SFTP network operation timed out after \(timeout) seconds.")
+            }
+            if errno != EINTR { throw connectionError(String(cString: strerror(errno))) }
         }
     }
     private func drainPendingStderr() {

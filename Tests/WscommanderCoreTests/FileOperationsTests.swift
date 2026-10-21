@@ -21,6 +21,83 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertEqual(report.items.map(\.outcome), [.completed])
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source.bin")), contents)
     }
+    func testPaneCopySnapshotsCloneAndChecksumSettingsWhenEnqueued() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source.bin")
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let contents = Data("checksum verified copy".utf8)
+        try contents.write(to: source)
+        let cloneCapabilities = CloneRecordingCapabilities()
+        let remote = RemotePaneLocationProvider(profiles: [])
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(
+            local: LocalFileOperations(capabilities: cloneCapabilities), remote: remote
+        ))
+        var settings = OperationSettings(verifyCopiesWithChecksum: true, cloneEnabled: false)
+        let operation = PaneOperation.copy([.local(source)], to: .local(destination)).withSettings(settings)
+        settings.cloneEnabled = true
+
+        let id = await queue.enqueue(operation)
+        await queue.waitUntilFinished(id)
+        let snapshot = await queue.paneSnapshot()
+        let queued = try XCTUnwrap(snapshot?.operations.first { $0.id == id })
+        XCTAssertEqual(queued.report?.items.first?.outcome, .completed)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(source.lastPathComponent)), contents)
+        XCTAssertEqual(cloneCapabilities.cloneAttempts, 0)
+    }
+
+    func testChecksumVerificationRejectsCorruptCloneOutputAndKeepsSource() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source.bin")
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("original bytes".utf8).write(to: source)
+        let remote = RemotePaneLocationProvider(profiles: [])
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(
+            local: LocalFileOperations(capabilities: CorruptCloneCapabilities()), remote: remote
+        ))
+        let operation = PaneOperation.copy([.local(source)], to: .local(destination))
+            .withSettings(OperationSettings(verifyCopiesWithChecksum: true))
+
+        let id = await queue.enqueue(operation)
+        await queue.waitUntilFinished(id)
+        let snapshot = await queue.paneSnapshot()
+        let queued = try XCTUnwrap(snapshot?.operations.first { $0.id == id })
+        guard case .failed(let message) = try XCTUnwrap(queued.report?.items.first).outcome else {
+            return XCTFail("A corrupted clone output was not rejected.")
+        }
+        XCTAssertTrue(message.contains("SHA-256 verification failed"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(source.lastPathComponent).path))
+    }
+    func testChecksumVerificationCoversDirectoryTreesAndSymlinks() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("source-tree", isDirectory: true)
+        let nested = source.appendingPathComponent("nested", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let payload = Data("nested checksum payload".utf8)
+        try payload.write(to: nested.appendingPathComponent("payload.txt"))
+        try FileManager.default.createSymbolicLink(atPath: source.appendingPathComponent("alias").path,
+                                                   withDestinationPath: "nested/payload.txt")
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(
+            local: LocalFileOperations(capabilities: NoCloneCapabilities()),
+            remote: RemotePaneLocationProvider(profiles: [])
+        ))
+        let operation = PaneOperation.copy([.local(source)], to: .local(destination))
+            .withSettings(OperationSettings(verifyCopiesWithChecksum: true, cloneEnabled: false))
+
+        let id = await queue.enqueue(operation)
+        await queue.waitUntilFinished(id)
+        let snapshot = await queue.paneSnapshot()
+        let queued = try XCTUnwrap(snapshot?.operations.first { $0.id == id })
+        XCTAssertEqual(queued.report?.items.first?.outcome, .completed)
+        let copied = destination.appendingPathComponent("source-tree", isDirectory: true)
+        XCTAssertEqual(try Data(contentsOf: copied.appendingPathComponent("nested/payload.txt")), payload)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: copied.appendingPathComponent("alias").path),
+                       "nested/payload.txt")
+    }
 
     func testCopyTransfersEverySelectedItemIndependently() async throws {
         let fixture = try Fixture()
@@ -640,6 +717,14 @@ private final class CloneRecordingCapabilities: FileSystemCapabilities, @uncheck
         return cloned
     }
 }
+private struct CorruptCloneCapabilities: FileSystemCapabilities {
+    func volumeIdentifier(for url: URL) throws -> UInt64 { 1 }
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool {
+        try Data("corrupt clone output".utf8).write(to: destination)
+        return true
+    }
+}
+
 
 private final class ResolutionRecorder: @unchecked Sendable {
     private let lock = NSLock()

@@ -6,6 +6,7 @@ public actor FTPClient: RemoteFileSystem {
     private let profile: RemoteConnectionProfile
     private let credentials: any RemoteCredentialStore
     private let session: URLSession
+    private let remoteSettings: RemoteSettings
     private var controlTask: URLSessionStreamTask?
     private var controlBuffer = Data()
     private var supportsUTF8 = false
@@ -16,11 +17,16 @@ public actor FTPClient: RemoteFileSystem {
 
     public init(
         profile: RemoteConnectionProfile,
-        credentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
+        credentials: any RemoteCredentialStore = KeychainRemoteCredentialStore(),
+        remoteSettings: RemoteSettings = .init()
     ) {
         self.profile = profile
         self.credentials = credentials
-        self.session = URLSession(configuration: .ephemeral)
+        self.remoteSettings = remoteSettings
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = remoteSettings.connectTimeout
+        configuration.timeoutIntervalForResource = max(remoteSettings.readTimeout, remoteSettings.writeTimeout)
+        self.session = URLSession(configuration: configuration)
     }
 
     /// Lists immediate remote directory entries using MLSD or a LIST fallback.
@@ -609,7 +615,7 @@ public actor FTPClient: RemoteFileSystem {
     private func readStream(_ task: URLSessionStreamTask) async throws -> FTPStreamChunk {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                task.readData(ofMinLength: 1, maxLength: 64 * 1024, timeout: 30) { data, atEOF, error in
+                task.readData(ofMinLength: 1, maxLength: 64 * 1024, timeout: remoteSettings.readTimeout) { data, atEOF, error in
                     if let error {
                         continuation.resume(throwing: error)
                     } else {
@@ -626,7 +632,7 @@ public actor FTPClient: RemoteFileSystem {
     private func writeStream(_ task: URLSessionStreamTask, data: Data) async throws {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                task.write(data, timeout: 30) { error in
+                task.write(data, timeout: remoteSettings.writeTimeout) { error in
                     if let error {
                         continuation.resume(throwing: error)
                     } else {

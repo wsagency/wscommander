@@ -1,5 +1,34 @@
 import AppKit
 import WscommanderCore
+import os
+
+@MainActor
+enum ApplicationLog {
+    private static var configuredLevel = ApplicationLogLevel.warnings
+    private static let logger = Logger(subsystem: "io.wsagency.Wscommander", category: "Application")
+
+    static func setLevel(_ level: ApplicationLogLevel) { configuredLevel = level }
+
+    static func record(_ message: String, level: ApplicationLogLevel) {
+        let threshold = priority(configuredLevel)
+        guard priority(level) <= threshold else { return }
+        switch level {
+        case .errors: logger.error("\(message, privacy: .public)")
+        case .warnings: logger.warning("\(message, privacy: .public)")
+        case .information: logger.info("\(message, privacy: .public)")
+        case .debug: logger.debug("\(message, privacy: .public)")
+        }
+    }
+
+    private static func priority(_ level: ApplicationLogLevel) -> Int {
+        switch level {
+        case .errors: 0
+        case .warnings: 1
+        case .information: 2
+        case .debug: 3
+        }
+    }
+}
 
 enum SettingsCoordinatorError: Error, LocalizedError {
     case persistenceBlocked

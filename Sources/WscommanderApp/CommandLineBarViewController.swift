@@ -27,6 +27,7 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     public var onInvokeCommand: ((CommandID) -> Bool)?
     public var onCancel: (() -> Void)?
     public var onOutputVisibilityChange: ((Bool) -> Void)?
+    var terminalBundleIdentifierProvider: (() -> String?)?
     private var shellUnavailableMessage: String?
 
     public var outputDrawerView: NSView {
@@ -232,9 +233,14 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     }
     @objc private func stopExecution() { shellTask?.cancel(); outputStatus.stringValue = "Stopping…"; outputStatus.isHidden = false }
     private func openInTerminal(_ directory: URL, command: String) {
-        applicationLauncher.openTerminalCommand(directory: directory, command: command) { [weak self] error in
+        guard let bundleIdentifier = terminalBundleIdentifierProvider?(), !bundleIdentifier.isEmpty else {
+            presentUnavailableShell("Choose a terminal application in Settings.")
+            return
+        }
+        applicationLauncher.openTerminalCommand(directory: directory, command: command,
+                                                bundleIdentifier: bundleIdentifier) { [weak self] error in
             guard let error else { return }
-            DispatchQueue.main.async { self?.presentUnavailableShell("Could not open Terminal: \(error.localizedDescription)") }
+            DispatchQueue.main.async { self?.presentUnavailableShell("Could not open terminal: \(error.localizedDescription)") }
         }
 
         outputStatus.stringValue = "Sent command to Terminal."

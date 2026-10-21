@@ -4,6 +4,7 @@ import AppKit
 final class CommanderTableView: NSTableView {
     var onActivate: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
+    var onQuickSearch: ((NSEvent) -> Bool)?
     override func mouseDown(with event: NSEvent) {
         onActivate?()
         super.mouseDown(with: event)
@@ -12,6 +13,7 @@ final class CommanderTableView: NSTableView {
     override func keyDown(with event: NSEvent) {
         onActivate?()
         if onRouteCommand?(event) == true { return }
+        if onQuickSearch?(event) == true { return }
         super.keyDown(with: event)
     }
 }

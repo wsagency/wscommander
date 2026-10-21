@@ -2,7 +2,7 @@ import AppKit
 import WscommanderCore
 
 @MainActor
-final class KeyboardSettingsWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     private let settings: SettingsCoordinator
     private let registry: CommandRegistry
     private let presetChoice = NSPopUpButton()
@@ -14,19 +14,17 @@ final class KeyboardSettingsWindowController: NSWindowController, NSTableViewDat
     init(settings: SettingsCoordinator, registry: CommandRegistry) {
         self.settings = settings
         self.registry = registry
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 560),
-                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
-                              backing: .buffered, defer: false)
-        window.title = "Keyboard Settings"
-        window.minSize = NSSize(width: 620, height: 420)
-        super.init(window: window)
+        super.init(nibName: nil, bundle: nil)
         buildInterface()
         refresh()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-    func windowDidBecomeKey(_ notification: Notification) { refresh() }
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        refresh()
+    }
 
     private func buildInterface() {
         presetChoice.addItems(withTitles: ["Total Commander", "macOS Standard"])
@@ -87,8 +85,7 @@ final class KeyboardSettingsWindowController: NSWindowController, NSTableViewDat
             status.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 8),
             status.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
         ])
-        window?.contentView = root
-        window?.delegate = self
+        view = root
     }
 
     private var filteredCommands: [CommandDefinition] {
@@ -101,7 +98,7 @@ final class KeyboardSettingsWindowController: NSWindowController, NSTableViewDat
         }
     }
 
-    private func refresh() {
+    func refresh() {
         presetChoice.selectItem(at: settings.settings.keyboard.preset == .totalCommander ? 0 : 1)
         commands = registry.commands.filter { !$0.surfaces.isEmpty && !$0.isMenuGroup && !$0.isDynamicMenuEntry }
         table.reloadData()
@@ -279,7 +276,8 @@ final class KeyboardSettingsWindowController: NSWindowController, NSTableViewDat
         alert.messageText = "Keyboard settings could not be saved"
         alert.informativeText = error.localizedDescription
         alert.addButton(withTitle: "OK")
-        alert.beginSheetModal(for: window!)
+        guard let window = view.window else { return }
+        alert.beginSheetModal(for: window)
     }
 }
 

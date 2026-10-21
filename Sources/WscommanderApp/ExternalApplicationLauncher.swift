@@ -5,7 +5,8 @@ public protocol ExternalApplicationLaunching {
     func open(_ urls: [URL], withApplicationAt appURL: URL, completion: @escaping (Error?) -> Void)
     func open(_ url: URL) -> Bool
     func revealInFinder(_ urls: [URL])
-    func openTerminalCommand(directory: URL, command: String, completion: @escaping (Error?) -> Void)
+    func openTerminalCommand(directory: URL, command: String, bundleIdentifier: String,
+                             completion: @escaping (Error?) -> Void)
 }
 
 @MainActor
@@ -16,7 +17,13 @@ final class WorkspaceApplicationLauncher: ExternalApplicationLaunching {
 
     func open(_ url: URL) -> Bool { NSWorkspace.shared.open(url) }
 
-    func openTerminalCommand(directory: URL, command: String, completion: @escaping (Error?) -> Void) {
+    func openTerminalCommand(directory: URL, command: String, bundleIdentifier: String,
+                             completion: @escaping (Error?) -> Void) {
+        guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
+            completion(NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError,
+                               userInfo: [NSLocalizedDescriptionKey: "The configured terminal application is not installed."]))
+            return
+        }
         let commandFile = FileManager.default.temporaryDirectory
             .appendingPathComponent("wscommander-command-\(UUID().uuidString).command")
         let quotedDirectory = "'" + directory.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -24,7 +31,6 @@ final class WorkspaceApplicationLauncher: ExternalApplicationLaunching {
         do {
             try Data(script.utf8).write(to: commandFile, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: commandFile.path)
-            let terminal = URL(fileURLWithPath: "/System/Applications/Utilities/Terminal.app", isDirectory: true)
             open([commandFile], withApplicationAt: terminal) { error in
                 if error != nil { try? FileManager.default.removeItem(at: commandFile) }
                 completion(error)

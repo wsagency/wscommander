@@ -10,9 +10,15 @@ public struct PaneOperation: Sendable {
     public let destination: PaneLocation?
     public let name: String?
     public let compressionMethod: ArchiveCompressionMethod
-    public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil, compressionMethod: ArchiveCompressionMethod = .deflate) {
+    public let settings: OperationSettings
+    public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil,
+                compressionMethod: ArchiveCompressionMethod = .deflate, settings: OperationSettings = .init()) {
         self.id = id; self.kind = kind; self.sources = sources; self.destination = destination
-        self.name = name; self.compressionMethod = compressionMethod
+        self.name = name; self.compressionMethod = compressionMethod; self.settings = settings
+    }
+    public func withSettings(_ settings: OperationSettings) -> Self {
+        Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
+             compressionMethod: compressionMethod, settings: settings)
     }
     public static func copy(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .copy, sources: sources, destination: destination) }
     public static func move(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .move, sources: sources, destination: destination) }
@@ -138,7 +144,8 @@ public struct PaneFileOperations: Sendable {
                 if case .archive = destination { return unsupported(operation, "Copying into an archive is unsupported") }
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
-                    let target = try await copy(source, destination: destination, conflict: resolveConflict) { transferred in
+                    let target = try await copy(source, destination: destination, settings: operation.settings,
+                                                conflict: resolveConflict) { transferred in
                         progress(reporter.transferred(transferred, index: index, path: label(source)))
                     }
                     if target.skipped {
@@ -211,13 +218,18 @@ public struct PaneFileOperations: Sendable {
         }
     }
     private struct CopyResult { let reference: PaneEntryReference; let skipped: Bool }
-    private func copy(_ source: PaneEntryReference, destination: PaneLocation, conflict: @escaping ConflictResolver,
+    private func configuredLocalOperations(_ settings: OperationSettings) -> any FileOperations {
+        (local as? LocalFileOperations)?.withSettings(settings) ?? local
+    }
+    private func copy(_ source: PaneEntryReference, destination: PaneLocation, settings: OperationSettings,
+                      conflict: @escaping ConflictResolver,
                       progress: @escaping @Sendable (UInt64) -> Void) async throws -> CopyResult {
+        let localOperations = configuredLocalOperations(settings)
         switch (source, destination) {
         case (.local(let sourceURL), .local(let folder)):
             let target = folder.appendingPathComponent(sourceURL.lastPathComponent)
             let op = FileOperation.copy(sources: [sourceURL], destinationDirectory: folder)
-            let report = await local.perform(op, resolveConflict: { fileConflict in
+            let report = await localOperations.perform(op, resolveConflict: { fileConflict in
                 let sourceReference = fileConflict.source.map(PaneEntryReference.local)
                 return await conflict(PaneFileConflict(source: sourceReference, destination: .local(fileConflict.destination)))
             }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
@@ -231,6 +243,10 @@ public struct PaneFileOperations: Sendable {
             let out = try await performRemoteTransfer(source: source, destination: destination, policy: policy, callback: conflict) { policy in
                 try await fs.upload(from: sourceURL, to: target, conflict: policy) { progress($0.bytesTransferred) }
             }
+            if out == .completed && settings.verifyCopiesWithChecksum,
+               !(try await localFileMatchesRemote(sourceURL, path: target, fileSystem: fs)) {
+                throw PaneOperationFailure.failed("SHA-256 verification failed for the remote copy.")
+            }
             return CopyResult(reference: destination, skipped: out == .skipped)
         case (.remote(let id, let path), .local(let folder)):
             let target = folder.appendingPathComponent((path as NSString).lastPathComponent)
@@ -239,6 +255,10 @@ public struct PaneFileOperations: Sendable {
             let fs = try await remoteFileSystem(id)
             let out = try await performRemoteTransfer(source: source, destination: destination, policy: policy, callback: conflict) { policy in
                 try await fs.download(from: path, to: target, conflict: policy) { progress($0.bytesTransferred) }
+            }
+            if out == .completed && settings.verifyCopiesWithChecksum,
+               !(try await remoteFileMatchesLocal(path: path, localURL: target, fileSystem: fs)) {
+                throw PaneOperationFailure.failed("SHA-256 verification failed for the downloaded copy.")
             }
             return CopyResult(reference: destination, skipped: out == .skipped)
         case (.archive(let archiveURL, let path), .local(let folder)):
@@ -259,7 +279,7 @@ public struct PaneFileOperations: Sendable {
             }
             let archiveRoot = path.split(separator: "/").first.map(String.init)
             let target = archiveRoot.map { folder.appendingPathComponent($0) } ?? folder
-            let report = await local.perform(.copy(sources: stagedSources, destinationDirectory: folder),
+            let report = await localOperations.perform(.copy(sources: stagedSources, destinationDirectory: folder),
                                              resolveConflict: { fileConflict in
                 let sourceReference = fileConflict.source.map(PaneEntryReference.local)
                 return await conflict(PaneFileConflict(source: sourceReference,
@@ -280,7 +300,7 @@ public struct PaneFileOperations: Sendable {
             let policy: RemoteConflictPolicy = path.isEmpty ? .fail
                 : try await remotePolicy(source, target: .remote(profileID: id, path: targetPath), callback: conflict)
             let uploaded = try await uploadTree(root, to: targetPath, profileID: id, policy: policy,
-                                                createRoot: !path.isEmpty, progress: progress)
+                                                settings: settings, createRoot: !path.isEmpty, progress: progress)
             return CopyResult(reference: .remote(profileID: id, path: targetPath), skipped: !uploaded)
         case (.remote, .remote): throw PaneOperationFailure.unsupported("Remote-to-remote copy is unsupported")
         case (_, .archive): throw PaneOperationFailure.unsupported("Copying into an archive is unsupported")
@@ -402,9 +422,32 @@ private extension PaneFileOperations {
             throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
         }
     }
+    private func remoteFileDigest(_ path: String, fileSystem: any RemoteFileSystem) async throws -> String {
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-verify-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let outcome = try await fileSystem.download(from: path, to: temporary, conflict: .fail, progress: { _ in })
+        guard outcome == .completed else {
+            throw PaneOperationFailure.failed("Remote checksum verification could not read the copied file.")
+        }
+        return try Checksums.sha256(of: temporary).sha256
+    }
+
+    private func localFileMatchesRemote(_ localURL: URL, path: String,
+                                       fileSystem: any RemoteFileSystem) async throws -> Bool {
+        let localDigest = try Checksums.sha256(of: localURL).sha256
+        return localDigest == (try await remoteFileDigest(path, fileSystem: fileSystem))
+    }
+
+    private func remoteFileMatchesLocal(path: String, localURL: URL,
+                                        fileSystem: any RemoteFileSystem) async throws -> Bool {
+        let localDigest = try Checksums.sha256(of: localURL).sha256
+        return localDigest == (try await remoteFileDigest(path, fileSystem: fileSystem))
+    }
+
 
     func uploadTree(_ root: URL, to destination: String, profileID: String, policy: RemoteConflictPolicy,
-                    createRoot: Bool = true,
+                    settings: OperationSettings, createRoot: Bool = true,
                     progress: @escaping @Sendable (UInt64) -> Void) async throws -> Bool {
         let fs = try await remoteFileSystem(profileID)
         var isDirectory = ObjCBool(false)
@@ -421,11 +464,22 @@ private extension PaneFileOperations {
                 let relative = String(item.path.dropFirst(root.path.count + 1))
                 let remotePath = Self.join(destination, relative)
                 let values = try item.resourceValues(forKeys: [.isDirectoryKey])
-                if values.isDirectory == true { try await fs.makeDirectory(path: remotePath) }
-                else { _ = try await fs.upload(from: item, to: remotePath, conflict: policy) { progress($0.bytesTransferred) } }
+                if values.isDirectory == true {
+                    try await fs.makeDirectory(path: remotePath)
+                } else {
+                    let outcome = try await fs.upload(from: item, to: remotePath, conflict: policy) { progress($0.bytesTransferred) }
+                    if settings.verifyCopiesWithChecksum, outcome == .completed,
+                       !(try await localFileMatchesRemote(item, path: remotePath, fileSystem: fs)) {
+                        throw PaneOperationFailure.failed("SHA-256 verification failed for the remote extraction.")
+                    }
+                }
             }
         } else {
             let outcome = try await fs.upload(from: root, to: destination, conflict: policy) { progress($0.bytesTransferred) }
+            if settings.verifyCopiesWithChecksum, outcome == .completed,
+               !(try await localFileMatchesRemote(root, path: destination, fileSystem: fs)) {
+                throw PaneOperationFailure.failed("SHA-256 verification failed for the remote extraction.")
+            }
             return outcome != .skipped
         }
         return true
