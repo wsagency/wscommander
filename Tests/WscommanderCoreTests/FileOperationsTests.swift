@@ -226,7 +226,7 @@ final class FileOperationsTests: XCTestCase {
         try Data("outside content".utf8).write(to: outside.appendingPathComponent("secret.txt"))
         try FileManager.default.createSymbolicLink(atPath: source.appendingPathComponent("shortcut").path, withDestinationPath: "../outside")
 
-        let report = await LocalFileOperations().perform(
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
             .copy(sources: [source], destinationDirectory: destination),
             resolveConflict: { _ in .cancelRemaining },
             progress: { _ in }

@@ -68,3 +68,20 @@ Host: macOS 26.1, Mac17,2, arm64. The fixture volume was `/dev/disk3s5`, mounted
 Correctness checks passed: each large-file destination matched its source SHA-256 after each run; `getattrlist` with `ATTR_CMNEXT_EXT_FLAGS` reported `EF_MAY_SHARE_BLOCKS` for the default clone destination and not for forced streaming. For the tree, full byte comparisons passed on three sample files, with matching shared-block flags on clone and streaming samples. The added Core XCTest also checks byte equality and both flags on APFS, skipping on non-APFS volumes; the Core suite passed 226 tests with no failures.
 
 These measurements are specific to this Mac and current filesystem/cache state, not a general storage guarantee. Repeated Replace copies may see warmed source data and filesystem metadata; APFS shared-block flags establish potential block sharing, not measured physical I/O or guaranteed future sharing. Tree throughput is dominated by 10,000 per-file operations; its clone case still requires traversal and metadata handling. No cold-cache eviction was attempted.
+
+## After directory clone fast path
+
+Re-ran `Benchmarks/run-copy-benchmark.sh` on the same macOS 26.1 / Mac17,2 / arm64 host and local APFS volume. The implementation now attempts `clonefile(2)` once for an eligible same-volume directory, using a staging sibling for Replace; the test capability recorder confirms that a tree copy makes one directory-level clone call. The recursive fallback remains available when the capability reports cloning unsupported or the source and destination volumes differ. Before timings below are from the prior five-run measurement above; after timings are five runs from this revision. p50/p95 remain nearest-rank, and MB/s is decimal logical bytes per p50 second.
+
+| Scenario | Before p50 / p95 | After p50 / p95 | Before → after MB/s |
+|---|---:|---:|---:|
+| Single 1 GiB, clone | 0.027893 / 0.035325 s | 0.038407 / 0.093622 s | 38,495.49 → 27,956.87 |
+| Single 1 GiB, forced streaming | 0.924673 / 1.199086 s | 1.047967 / 1.199254 s | 1,161.21 → 1,024.60 |
+| Tree, 10,000 × 4 KiB, clone | 4.088935 / 4.722835 s | 0.734026 / 0.772841 s | 10.02 → 55.80 |
+| Tree, 10,000 × 4 KiB, forced streaming | 6.618008 / 8.107754 s | 4.566953 / 4.716590 s | 6.19 → 8.97 |
+
+The clone-tree p50 fell 82.0% (5.57× throughput); the forced-streaming tree p50 also measured 31.0% lower, but the benchmark does not isolate the contributions of progress coalescing and reduced metadata lookups. Single-file paths are unchanged, and their higher after-run times and broad tail—especially clone p95—are run-to-run variability, not evidence of a change in those code paths. The benchmark still copies into a destination that exists for repetitions 2–5: timings include staging/commit and removing the previous tree, not only the APFS clone call. Cache state and other host work were not controlled.
+
+Before the change, a short `/usr/bin/sample` capture showed the per-file clone path (`copyNode` → `DarwinFileSystemCapabilities.cloneFile` → `clonefileat`) and Replace cleanup (`commitReplacement` → `FileManager.removeItem` → `removefile` tree walk). That sample overlapped the benchmark's large-file SHA-256 verification and is diagnostic rather than a quantitative breakdown of the tree scenario. On directory clones, progress reports completion by top-level item; `bytesCopied` is zero because obtaining the tree's logical-byte total would require an additional traversal.
+
+The listing benchmark also passed after the Core changes: warm p50/p95 were 0.002527/0.002828 s (1,000 entries), 0.028649/0.029798 s (10,000), and 0.284648/0.306053 s (100,000), with expected counts and unique names for every fixture.

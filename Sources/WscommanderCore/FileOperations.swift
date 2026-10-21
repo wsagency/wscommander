@@ -169,6 +169,29 @@ public struct LocalFileOperations: FileOperations {
     private final class StreamingCopyBuffer {
         var bytes: [UInt8]?
     }
+    private final class CopyProgressThrottle {
+        private let completedItems: Int
+        private let totalItems: Int
+        private let currentPath: String
+        private let progress: @Sendable (FileOperationProgress) -> Void
+        private var lastReportTime = DispatchTime.now().uptimeNanoseconds
+        private var lastReportBytes: Int64 = 0
+
+        init(completedItems: Int, totalItems: Int, currentPath: String, progress: @escaping @Sendable (FileOperationProgress) -> Void) {
+            self.completedItems = completedItems
+            self.totalItems = totalItems
+            self.currentPath = currentPath
+            self.progress = progress
+        }
+
+        func report(bytesCopied: Int64) {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard bytesCopied - lastReportBytes >= 1024 * 1024 || now - lastReportTime >= 50_000_000 else { return }
+            lastReportTime = now
+            lastReportBytes = bytesCopied
+            progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems, currentPath: currentPath, bytesCopied: bytesCopied))
+        }
+    }
     private enum DirectoryEntryAlias {
         case sameName
         case caseOnly
@@ -192,16 +215,17 @@ public struct LocalFileOperations: FileOperations {
     private func perform(
         _ item: WorkItem,
         resolveConflict: @Sendable (FileConflict) async -> ConflictResolution,
-        progress: @Sendable (FileOperationProgress) -> Void,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void,
         completedItems: Int,
         totalItems: Int
     ) async -> FileOperationItemResult {
         let streamingBuffer = StreamingCopyBuffer()
+        var sourceInfo: stat?
         var replacementDestination: URL?
         var isCaseOnlyRename = false
         if let source = item.source, let destination = item.destination {
             do {
-                _ = try fileStat(source)
+                sourceInfo = try fileStat(source)
                 if source.standardizedFileURL == destination.standardizedFileURL {
                     let outcome: FileOperationOutcome
                     switch item.kind {
@@ -210,7 +234,7 @@ public struct LocalFileOperations: FileOperations {
                     }
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 }
-                if pathExists(destination), let alias = try directoryEntryAlias(source, destination) {
+                if pathExists(destination), let sourceInfo, let alias = try directoryEntryAlias(source, destination, sourceInfo: sourceInfo) {
                     switch (alias, item.kind) {
                     case (.sameName, .copy), (.caseOnly, .copy):
                         return FileOperationItemResult(source: source, destination: destination, outcome: .failed("Source and destination are the same item."))
@@ -220,7 +244,7 @@ public struct LocalFileOperations: FileOperations {
                         isCaseOnlyRename = true
                     }
                 }
-                if !isCaseOnlyRename, try destinationIsInsideDirectory(source, destination) {
+                if !isCaseOnlyRename, let sourceInfo, try destinationIsInsideDirectory(source, destination, sourceInfo: sourceInfo) {
                     return FileOperationItemResult(source: source, destination: destination, outcome: .failed(OperationFailure.destinationInsideSource.localizedDescription))
                 }
                 if isCaseOnlyRename {
@@ -254,8 +278,22 @@ public struct LocalFileOperations: FileOperations {
                 var bytesCopied: Int64 = 0
                 let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 do {
-                    try copyNode(source, to: output, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
-                        progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, bytesCopied: currentBytes))
+                    let rootInfo = try sourceInfo ?? fileStat(source)
+                    let isDirectory = rootInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
+                    var usedDirectoryClone = false
+                    if isDirectory {
+                        let sourceVolume = try capabilities.volumeIdentifier(for: source)
+                        let destinationVolume = try capabilities.volumeIdentifier(for: output.deletingLastPathComponent())
+                        if sourceVolume == destinationVolume {
+                            try Task.checkCancellation()
+                            usedDirectoryClone = try capabilities.cloneFile(from: source, to: output)
+                        }
+                    }
+                    if !usedDirectoryClone {
+                        let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
+                        try copyNode(source, to: output, sourceInfo: rootInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                            throttle.report(bytesCopied: currentBytes)
+                        }
                     }
                     if replacementDestination != nil,
                        let backup = try commitReplacement(output, to: destination) {
@@ -301,8 +339,9 @@ public struct LocalFileOperations: FileOperations {
                 var bytesCopied: Int64 = 0
                 let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 do {
-                    try copyNode(source, to: output, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
-                        progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, bytesCopied: currentBytes))
+                    let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
+                    try copyNode(source, to: output, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                        throttle.report(bytesCopied: currentBytes)
                     }
                     if replacementDestination != nil,
                        let backup = try commitReplacement(output, to: destination) {
@@ -411,13 +450,12 @@ public struct LocalFileOperations: FileOperations {
         return .failed("Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)")
     }
 
-    private func copyNode(_ source: URL, to destination: URL, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
+    private func copyNode(_ source: URL, to destination: URL, sourceInfo: stat? = nil, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
         try Task.checkCancellation()
-        let sourceInfo = try fileStat(source)
+        let sourceInfo = try sourceInfo ?? fileStat(source)
         let type = sourceInfo.st_mode & mode_t(S_IFMT)
         if type == mode_t(S_IFLNK) {
-            let target = try FileManager.default.destinationOfSymbolicLink(atPath: source.path)
-            try FileManager.default.createSymbolicLink(atPath: destination.path, withDestinationPath: target)
+            try copySymbolicLink(source, to: destination)
             return
         }
         if type == mode_t(S_IFDIR) {
@@ -425,7 +463,6 @@ public struct LocalFileOperations: FileOperations {
             do {
                 let children = try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: []).sorted { $0.lastPathComponent < $1.lastPathComponent }
                 for child in children {
-                    try Task.checkCancellation()
                     try copyNode(child, to: destination.appendingPathComponent(child.lastPathComponent), streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
                 }
                 try copyMetadata(from: source, to: destination)
@@ -444,8 +481,7 @@ public struct LocalFileOperations: FileOperations {
 
         try copyRegularFile(source, to: destination, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
     }
-    private func directoryEntryAlias(_ source: URL, _ destination: URL) throws -> DirectoryEntryAlias? {
-        let sourceInfo = try fileStat(source)
+    private func directoryEntryAlias(_ source: URL, _ destination: URL, sourceInfo: stat) throws -> DirectoryEntryAlias? {
         let destinationInfo = try fileStat(destination)
         guard sourceInfo.st_dev == destinationInfo.st_dev, sourceInfo.st_ino == destinationInfo.st_ino else { return nil }
         let sourceParent = source.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL
@@ -464,9 +500,9 @@ public struct LocalFileOperations: FileOperations {
         return comparison == .orderedSame ? .caseOnly : nil
     }
 
-    private func destinationIsInsideDirectory(_ source: URL, _ destination: URL) throws -> Bool {
-        let sourceInfo = try fileStat(source)
-        guard (sourceInfo.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) else { return false }
+    private func destinationIsInsideDirectory(_ source: URL, _ destination: URL, sourceInfo: stat) throws -> Bool {
+        let type = sourceInfo.st_mode & mode_t(S_IFMT)
+        guard type == mode_t(S_IFDIR) else { return false }
         let sourceRoot = source.resolvingSymlinksInPath().standardizedFileURL.path
         let destinationParent = destination.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().standardizedFileURL
         let destinationPath = destinationParent.appendingPathComponent(destination.lastPathComponent).standardizedFileURL.path
@@ -565,6 +601,36 @@ public struct LocalFileOperations: FileOperations {
         keepOutput = true
     }
 
+    private func copySymbolicLink(_ source: URL, to destination: URL) throws {
+        var capacity = Int(MAXPATHLEN)
+        while capacity <= 1_048_576 {
+            var target = [CChar](repeating: 0, count: capacity)
+            let readCount = source.withUnsafeFileSystemRepresentation { sourcePath -> Int in
+                guard let sourcePath else { return -1 }
+                return target.withUnsafeMutableBufferPointer { buffer in
+                    Darwin.readlink(sourcePath, buffer.baseAddress!, buffer.count)
+                }
+            }
+            guard readCount >= 0 else {
+                if errno == EINTR { continue }
+                throw CorePOSIXError(code: errno, path: source.path)
+            }
+            if readCount == capacity {
+                capacity *= 2
+                continue
+            }
+            target[readCount] = 0
+            let result = destination.withUnsafeFileSystemRepresentation { destinationPath -> Int32 in
+                guard let destinationPath else { return -1 }
+                return target.withUnsafeBufferPointer { buffer in
+                    Darwin.symlink(buffer.baseAddress!, destinationPath)
+                }
+            }
+            guard result == 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
+            return
+        }
+        throw CorePOSIXError(code: ENAMETOOLONG, path: source.path)
+    }
     private func makeDirectory(_ url: URL, mode: mode_t) throws {
         let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.mkdir($0, mode) } ?? -1 }
         guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
