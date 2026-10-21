@@ -51,3 +51,20 @@ Ran `Benchmarks/run-listing-benchmark.sh` on the same Mac17,2 arm64 host (macOS 
 | 100,000 | 0.332872 s | 0.328689 s | 0.335638 s | PASS |
 
 The 100k warm p50 remains below the 0.36 s sanity threshold. First-call timings are cold-start attempts only; filesystem cache eviction was not attempted.
+
+## Copy benchmark
+
+`Benchmarks/run-copy-benchmark.sh` compiles all `Sources/WscommanderCore/*.swift` with `swiftc -O`, generates temporary random fixtures, runs `LocalFileOperations(capabilities:)` copy operations with automatic Replace conflict resolution, and removes the entire temporary directory on exit or error. Each scenario has five repetitions. The reported interval is wall time for the Core copy operation (including recursive directory enumeration and metadata work, but excluding fixture generation, compilation, and correctness checks); p50/p95 use nearest-rank order statistics, so p95 is the maximum of these five samples. Throughput is decimal MB/s based on logical source bytes divided by p50.
+
+Host: macOS 26.1, Mac17,2, arm64. The fixture volume was `/dev/disk3s5`, mounted as local APFS (`/System/Volumes/Data`); `diskutil info` reported APFS. The 1 GiB fixture was generated from `/dev/urandom`; the tree contained 10,000 independent random 4 KiB files in 100 directories. Default `DarwinFileSystemCapabilities` exercised the clone path; injected capabilities returning `false` from `cloneFile` forced streaming while forwarding Darwin volume identity and case sensitivity.
+
+| Scenario | p50 | p95 | Logical MB/s | Runs |
+|---|---:|---:|---:|---:|
+| Single 1 GiB, clone | 0.027893 s | 0.035325 s | 38,495.49 | 5 |
+| Single 1 GiB, forced streaming | 0.924673 s | 1.199086 s | 1,161.21 | 5 |
+| Tree, 10,000 × 4 KiB, clone | 4.088935 s | 4.722835 s | 10.02 | 5 |
+| Tree, 10,000 × 4 KiB, forced streaming | 6.618008 s | 8.107754 s | 6.19 | 5 |
+
+Correctness checks passed: each large-file destination matched its source SHA-256 after each run; `getattrlist` with `ATTR_CMNEXT_EXT_FLAGS` reported `EF_MAY_SHARE_BLOCKS` for the default clone destination and not for forced streaming. For the tree, full byte comparisons passed on three sample files, with matching shared-block flags on clone and streaming samples. The added Core XCTest also checks byte equality and both flags on APFS, skipping on non-APFS volumes; the Core suite passed 226 tests with no failures.
+
+These measurements are specific to this Mac and current filesystem/cache state, not a general storage guarantee. Repeated Replace copies may see warmed source data and filesystem metadata; APFS shared-block flags establish potential block sharing, not measured physical I/O or guaranteed future sharing. Tree throughput is dominated by 10,000 per-file operations; its clone case still requires traversal and metadata handling. No cold-cache eviction was attempted.
