@@ -323,6 +323,7 @@ private final class AppKitSmoke {
     private var didSwitchPane = false
     private var didCheckTrancheOneUI = false
     private var didPrepareTrancheOneUI = false
+    private var richPaneStatusDeadline: Date?
     private var didRequestSelectGroupPrompt = false
     private var selectGroupPromptRequestedAt: Date?
     private var didCompleteSelectGroupPrompt = false
@@ -414,6 +415,7 @@ private final class AppKitSmoke {
     private var advancedInternalCommandID = ""
     private var advancedUserCommandStatus = ""
     private var paneSourcesPhaseStartedAt: Date?
+    private var paneSourcesRestoreNotBefore: Date?
     private var didCompleteSupersededFailureRegression = false
     private var didCreateCancelConflict = false
     private var didStartCancelConflict = false
@@ -677,9 +679,26 @@ private final class AppKitSmoke {
                       let volumeSelector = findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self),
                       volumeSelector.title != "Recent",
                       volumeSelector.image != nil,
-                      let status = findView(content, identifier: "pane-left-status", as: NSTextField.self),
-                      !status.stringValue.contains("Zero KB") else {
+                      let status = findView(content, identifier: "pane-left-status", as: NSTextField.self) else {
                     fail("Rich pane UI missing: columns=\(leftTable.tableColumns.map(\.identifier.rawValue)), f7=\(findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil), parent=\(String(describing: rowIndex(named: "..", in: leftTable))), volume=\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.title ?? "missing")/\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.image != nil), status=\(findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing")", timer: timer)
+                    return
+                }
+                if richPaneStatusDeadline == nil { richPaneStatusDeadline = Date().addingTimeInterval(10) }
+                panes[0].updateStatus()
+                let expectedSummary = "0 B / 43 B in 0 / 2 files, 0 / 1 folders"
+                guard status.stringValue.contains(expectedSummary),
+                      !status.stringValue.contains("Zero KB") else {
+                    if let richPaneStatusDeadline, Date() >= richPaneStatusDeadline {
+                        fail("Pane listing summary did not settle to \(expectedSummary): \(status.stringValue)", timer: timer)
+                    }
+                    return
+                }
+                guard let summaryRange = status.stringValue.range(of: expectedSummary),
+                      status.stringValue[summaryRange.upperBound...].contains(" · "),
+                      status.stringValue[summaryRange.upperBound...].contains(" free of ") else {
+                    if let richPaneStatusDeadline, Date() >= richPaneStatusDeadline {
+                        fail("Pane volume-capacity status suffix did not arrive after \(expectedSummary): \(status.stringValue)", timer: timer)
+                    }
                     return
                 }
                 guard let nameColumn = leftTable.tableColumns.first(where: { $0.identifier.rawValue == "name" }) else { return }
@@ -1880,7 +1899,15 @@ private final class AppKitSmoke {
             guard operationState(named: "download-target", in: operationsTable) == "Completed" else { return }
             if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
                 guard acknowledgeOperationSummary(in: window) else { return }
+                paneSourcesRestoreNotBefore = Date().addingTimeInterval(0.25)
+                return
             }
+            if paneSourcesRestoreNotBefore == nil {
+                paneSourcesRestoreNotBefore = Date().addingTimeInterval(0.25)
+                return
+            }
+            guard let paneSourcesRestoreNotBefore, Date() >= paneSourcesRestoreNotBefore else { return }
+            self.paneSourcesRestoreNotBefore = nil
             panes[0].goToLocation(.local(leftPath))
             panes[1].goToLocation(.local(rightPath))
             advance(42)
