@@ -638,9 +638,12 @@ public struct WorkspaceStore: Sendable {
     }
     public func save(_ state: WorkspaceState) throws {
         let encoder = JSONEncoder()
-        let left = try JSONSerialization.jsonObject(with: encoder.encode(state.leftTabLocations))
-        let right = try JSONSerialization.jsonObject(with: encoder.encode(state.rightTabLocations))
-        let recents = try JSONSerialization.jsonObject(with: encoder.encode(state.recentLocations))
+        let leftLocations = state.leftTabLocations.map(NestedArchiveCache.persistedLocation)
+        let rightLocations = state.rightTabLocations.map(NestedArchiveCache.persistedLocation)
+        let recentLocations = state.recentLocations.map(NestedArchiveCache.persistedLocation)
+        let left = try JSONSerialization.jsonObject(with: encoder.encode(leftLocations))
+        let right = try JSONSerialization.jsonObject(with: encoder.encode(rightLocations))
+        let recents = try JSONSerialization.jsonObject(with: encoder.encode(recentLocations))
         let leftModes = try JSONSerialization.jsonObject(with: encoder.encode(state.leftTabViewModes))
         let rightModes = try JSONSerialization.jsonObject(with: encoder.encode(state.rightTabViewModes))
         let document: [String: Any] = [

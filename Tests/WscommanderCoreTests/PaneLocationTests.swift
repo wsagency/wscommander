@@ -47,6 +47,113 @@ final class PaneLocationTests: XCTestCase {
         let changed = try await provider.list(.archive(archiveURL: zip, innerPath: "src"))
         XCTAssertNotEqual(old.entries.first?.size, changed.entries.first?.size)
     }
+    func testTarArchiveProviderListsAndNavigatesUstarEntries() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let nested = source.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data("tar pane bytes".utf8).write(to: nested.appendingPathComponent("item.txt"))
+        let tarURL = root.appendingPathComponent("fixture.tar")
+        _ = try TarArchiveWriter.create(from: [source], at: tarURL, options: .plain)
+
+        let provider = ArchivePaneLocationProvider()
+        let rows = try await provider.list(.archive(archiveURL: tarURL, innerPath: "source"))
+        XCTAssertEqual(rows.entries.map(\.name), ["nested"])
+        let child = try XCTUnwrap(provider.childLocation(for: rows.entries[0],
+                                                         in: .archive(archiveURL: tarURL, innerPath: "source")))
+        XCTAssertEqual(child, .archive(archiveURL: tarURL, innerPath: "source/nested"))
+        let nestedRows = try await provider.list(child)
+        XCTAssertEqual(nestedRows.entries.map(\.name), ["item.txt"])
+        XCTAssertEqual(nestedRows.entries.first?.size, UInt64("tar pane bytes".utf8.count))
+    }
+    func testTarGzipArchiveProviderAndQueuedExtraction() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let payload = Data("compressed archive bytes".utf8)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try payload.write(to: source.appendingPathComponent("item.txt"))
+        let archiveURL = root.appendingPathComponent("bundle.tar.gz")
+        do {
+            _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar",
+                                       arguments: ["-czf", archiveURL.path, "--disable-copyfile",
+                                                   "-C", root.path, "source"])
+        } catch {
+            throw XCTSkip("The host /usr/bin/tar cannot generate a gzip TAR fixture: \(error.localizedDescription)")
+        }
+        XCTAssertEqual(try ArchiveFormat.detect(at: archiveURL), .tarGzip)
+        let provider = ArchivePaneLocationProvider()
+        let rootListing = try await provider.list(.archive(archiveURL: archiveURL, innerPath: ""))
+        XCTAssertEqual(rootListing.entries.map(\.name), ["source"])
+
+        let destination = root.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let remote = RemotePaneLocationProvider(profiles: []) { _ in StubRemoteFileSystem() }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: remote))
+        let operationID = await queue.enqueue(.extract(
+            [.archive(archiveURL: archiveURL, path: "source")],
+            to: .local(destination)
+        ))
+        await queue.waitUntilFinished(operationID)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source/item.txt")), payload)
+    }
+    func testQueuedCopyOfSelectedTarGzipFileExtractsBytesToDestination() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let payload = Data("selected compressed archive bytes".utf8)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try payload.write(to: source.appendingPathComponent("item.txt"))
+        let archiveURL = root.appendingPathComponent("bundle.tar.gz")
+        _ = try ProcessGroupRunner.run(
+            executable: "/usr/bin/tar",
+            arguments: ["-czf", archiveURL.path, "--disable-copyfile", "-C", root.path, "source"]
+        )
+        let destination = root.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let remote = RemotePaneLocationProvider(profiles: []) { _ in StubRemoteFileSystem() }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: remote))
+        let operationID = await queue.enqueue(.copy(
+            [.archive(archiveURL: archiveURL, path: "source/item.txt")],
+            to: .local(destination)
+        ))
+        await queue.waitUntilFinished(operationID)
+        let snapshot = await queue.paneSnapshot()
+        XCTAssertEqual(snapshot?.operations.first(where: { $0.id == operationID })?.state, .completed)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source/item.txt")), payload)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["source"])
+    }
+
+    func testSingleFileGzipStreamIsPresentedAndExtractedAsVirtualFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data(String(repeating: "stream payload ", count: 800).utf8)
+        let source = root.appendingPathComponent("notes.txt")
+        try payload.write(to: source)
+        let gzipURL = root.appendingPathComponent("notes.txt.gz")
+        try ProcessGroupRunner.runToFile(executable: "/usr/bin/gzip", arguments: ["-c", source.path], outputURL: gzipURL)
+
+        let provider = ArchivePaneLocationProvider()
+        let location = PaneLocation.archive(archiveURL: gzipURL, innerPath: "")
+        let listing = try await provider.list(location)
+        XCTAssertEqual(listing.entries.map(\.name), ["notes.txt"])
+        let destination = root.appendingPathComponent("unpacked", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let remote = RemotePaneLocationProvider(profiles: []) { _ in StubRemoteFileSystem() }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: remote))
+        let id = await queue.enqueue(.extract(
+            [.archive(archiveURL: gzipURL, path: "notes.txt")],
+            to: .local(destination)
+        ))
+        await queue.waitUntilFinished(id)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("notes.txt")), payload)
+    }
+
 
     func testRemoteParentNormalizationAndTypedWorkspaceV6HasNoSecrets() throws {
         let profile = RemoteConnectionProfile(id: "profile-1", host: "example.test", username: "user", protocolKind: .sftp)
@@ -73,6 +180,37 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertTrue(json.contains("profile-1"))
         XCTAssertFalse(json.contains("password"))
         XCTAssertFalse(json.contains("secret-value"))
+    }
+    func testNestedArchiveMaterializationReturnsToContainingArchiveAndPersistsOuterLocation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let innerSource = root.appendingPathComponent("inner-source", isDirectory: true)
+        try FileManager.default.createDirectory(at: innerSource, withIntermediateDirectories: true)
+        try Data("nested archive bytes".utf8).write(to: innerSource.appendingPathComponent("inside.txt"))
+        let outerContents = root.appendingPathComponent("outer-contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: outerContents, withIntermediateDirectories: true)
+        let nestedURL = outerContents.appendingPathComponent("inner.zip")
+        _ = try ZipArchiveWriter.create(from: [innerSource], at: nestedURL)
+        let outerURL = root.appendingPathComponent("outer.zip")
+        _ = try ZipArchiveWriter.create(from: [outerContents], at: outerURL)
+
+        let extractedNestedURL = try await NestedArchiveCache.shared.openNestedArchive(
+            outerURL: outerURL, entryPath: "outer-contents/inner.zip"
+        )
+        defer { Task { await NestedArchiveCache.shared.cleanup() } }
+        let provider = ArchivePaneLocationProvider()
+        let listing = try await provider.list(.archive(archiveURL: extractedNestedURL, innerPath: ""))
+        XCTAssertEqual(listing.entries.map(\.name), ["inner-source"])
+        XCTAssertEqual(provider.parent(of: .archive(archiveURL: extractedNestedURL, innerPath: "")),
+                       .archive(archiveURL: outerURL, innerPath: "outer-contents"))
+
+        let nestedLocation = PaneLocation.archive(archiveURL: extractedNestedURL, innerPath: "inner-source")
+        let workspaceURL = root.appendingPathComponent("workspace.json")
+        let store = WorkspaceStore(fileURL: workspaceURL)
+        try store.save(WorkspaceState(leftLocation: nestedLocation, rightLocation: .local(root),
+                                      leftTabLocations: [nestedLocation], rightTabLocations: [.local(root)]))
+        XCTAssertEqual(try store.load().leftLocation, .archive(archiveURL: outerURL, innerPath: "outer-contents"))
     }
     func testPaneTabReorderPreservesActiveTabAndPersistsOrder() throws {
         let a = PaneLocation.local(URL(fileURLWithPath: "/tmp/a"))
@@ -286,6 +424,13 @@ final class PaneLocationTests: XCTestCase {
         let archivedRef = PaneEntryReference.archive(archiveURL: archiveURL, path: "tree")
         let extractID = await queue.enqueue(.extract([archivedRef], to: .local(destination)))
         await queue.waitUntilFinished(extractID)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("tree/payload.txt")), Data("archive extraction".utf8))
+        try FileManager.default.removeItem(at: destination.appendingPathComponent("tree"))
+        let tarURL = root.appendingPathComponent("tree.tar")
+        _ = try TarArchiveWriter.create(from: [archiveSource], at: tarURL, options: .plain)
+        let tarRef = PaneEntryReference.archive(archiveURL: tarURL, path: "tree")
+        let tarExtractID = await queue.enqueue(.extract([tarRef], to: .local(destination)))
+        await queue.waitUntilFinished(tarExtractID)
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("tree/payload.txt")), Data("archive extraction".utf8))
 
         let delete = await queue.enqueue(.delete([archivedRef]))

@@ -110,6 +110,12 @@ enum WscommanderAppSmoke {
             try Data("archive smoke payload".utf8).write(to: archiveSource.appendingPathComponent("archive-payload.txt"))
             let archiveURL = targetLocation.appendingPathComponent("typed-smoke.zip")
             _ = try ZipArchiveWriter.create(from: [archiveSource], at: archiveURL, method: .deflate)
+            let tarGzipArchiveURL = targetLocation.appendingPathComponent("typed-smoke.tar.gz")
+            let cpioArchiveURL = targetLocation.appendingPathComponent("typed-smoke.cpio")
+            try runArchiveTool("/usr/bin/tar", ["-czf", tarGzipArchiveURL.path, "--disable-copyfile",
+                                                "-C", home.path, "archive-source"])
+            try runArchiveTool("/usr/bin/tar", ["-cf", cpioArchiveURL.path, "--format=cpio",
+                                                "--disable-copyfile", "-C", home.path, "archive-source"])
             let remoteRoot = home.appendingPathComponent("sftp-server", isDirectory: true)
             try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: false)
             let remoteProfile = RemoteConnectionProfile(id: "smoke-sftp", host: "127.0.0.1", username: "smoke",
@@ -117,8 +123,9 @@ enum WscommanderAppSmoke {
             let uploadSource = targetLocation.appendingPathComponent("upload-source", isDirectory: true)
             let downloadTarget = targetLocation.appendingPathComponent("download-target", isDirectory: true)
             let smokeOutput = targetLocation.appendingPathComponent("smoke-output", isDirectory: true)
+            let tarGzipOutput = targetLocation.appendingPathComponent("tar-gzip-output", isDirectory: true)
             let unpackTarget = targetLocation.appendingPathComponent("unpack-target", isDirectory: true)
-            for folder in [uploadSource, downloadTarget, smokeOutput, unpackTarget] {
+            for folder in [uploadSource, downloadTarget, smokeOutput, tarGzipOutput, unpackTarget] {
                 try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
             }
             let revealFolder = uploadSource.appendingPathComponent("search-nested", isDirectory: true)
@@ -144,7 +151,8 @@ enum WscommanderAppSmoke {
             try runBatchRenameEndToEndSmoke(home: home)
             let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation,
                                     rightPath: rightLocation, targetPath: targetLocation,
-                                    archiveURL: archiveURL, remoteRoot: remoteRoot, remoteProfile: remoteProfile)
+                                    archiveURL: archiveURL, tarGzipArchiveURL: tarGzipArchiveURL,
+                                    cpioArchiveURL: cpioArchiveURL, remoteRoot: remoteRoot, remoteProfile: remoteProfile)
             smoke.start()
             application.run()
             return smoke.succeeded ? 0 : 1
@@ -169,6 +177,21 @@ enum WscommanderAppSmoke {
             }
             try handle.write(contentsOf: Data(bytes[0..<count]))
             remaining -= count
+        }
+    }
+    private static func runArchiveTool(_ executable: String, _ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        let errors = Pipe()
+        process.standardError = errors
+        try process.run()
+        let errorData = errors.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let message = String(decoding: errorData, as: UTF8.self)
+            throw NSError(domain: "WscommanderAppSmoke", code: Int(process.terminationStatus),
+                          userInfo: [NSLocalizedDescriptionKey: message])
         }
     }
 }
@@ -254,9 +277,12 @@ private final class AppKitSmoke {
     private let rightPath: URL
     private let targetPath: URL
     private let archiveURL: URL
+    private let tarGzipArchiveURL: URL
+    private let cpioArchiveURL: URL
     private let remoteRoot: URL
     private let remoteProfile: RemoteConnectionProfile
     private var smokeOutput: URL { targetPath.appendingPathComponent("smoke-output", isDirectory: true) }
+    private var tarGzipOutput: URL { targetPath.appendingPathComponent("tar-gzip-output", isDirectory: true) }
     private var uploadSource: URL { targetPath.appendingPathComponent("upload-source", isDirectory: true) }
     private var downloadTarget: URL { targetPath.appendingPathComponent("download-target", isDirectory: true) }
     private var unpackTarget: URL { targetPath.appendingPathComponent("unpack-target", isDirectory: true) }
@@ -405,16 +431,18 @@ private final class AppKitSmoke {
     private var cancelSummaryDismissedAt: Date?
 
     init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL,
-         targetPath: URL, archiveURL: URL, remoteRoot: URL, remoteProfile: RemoteConnectionProfile) {
+         targetPath: URL, archiveURL: URL, tarGzipArchiveURL: URL, cpioArchiveURL: URL,
+         remoteRoot: URL, remoteProfile: RemoteConnectionProfile) {
         self.application = application
         self.appDelegate = appDelegate
         self.leftPath = leftPath
         self.rightPath = rightPath
         self.targetPath = targetPath
         self.archiveURL = archiveURL
+        self.tarGzipArchiveURL = tarGzipArchiveURL
+        self.cpioArchiveURL = cpioArchiveURL
         self.remoteRoot = remoteRoot
         self.remoteProfile = remoteProfile
-
     }
     func start() {
         let mainTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
@@ -604,7 +632,7 @@ private final class AppKitSmoke {
         if utilityDialogScenarioStarted {
             if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
                 succeeded = true
-                print("SMOKE PASS: hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; native regressions and queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
+                print("SMOKE PASS: hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO archive workflows; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
                 fflush(stdout)
                 timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
             }
@@ -1008,7 +1036,7 @@ private final class AppKitSmoke {
         }
         guard panes[1].tabs.navigations.count == 1, panes[1].tabs.activeIndex == 0,
               panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
-              leftTable.numberOfRows == 5, rightTable.numberOfRows == 7 else { return }
+              leftTable.numberOfRows == 5, rightTable.numberOfRows == 10 else { return }
         if !didCloseQuickLook {
             window.makeFirstResponder(rightTable)
             guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
@@ -1392,11 +1420,26 @@ private final class AppKitSmoke {
             let remoteNames = (try? FileManager.default.contentsOfDirectory(atPath: remoteRoot.path)) ?? []
             let remoteStatus = window.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? "missing"
             let remoteLocation = panes[0].router.displayString(for: panes[0].navigation.location)
+            let destinationLocation = panes[1].router.displayString(for: panes[1].navigation.location)
             let visibleNames = (0..<leftTable.numberOfRows).compactMap { row in
                 (leftTable.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue
             }
             let sheetTitle = window.attachedSheet?.title ?? "none"
-            fail("Typed pane/archive/remote smoke timed out in phase \(paneSourcesPhase); remoteNames=\(remoteNames), remoteLocation=\(remoteLocation), selected=\(panes[0].selectedEntries.map(\.name)), status=\(remoteStatus), leftRows=\(leftTable.numberOfRows), visibleNames=\(visibleNames), sheet=\(sheetTitle).", timer: timer)
+            let outputNames = (try? FileManager.default.contentsOfDirectory(atPath: tarGzipOutput.path)) ?? []
+            let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
+            let operationsTable = operationsWindow?.contentView.flatMap {
+                findView($0, identifier: "operation-queue-table", as: NSTableView.self)
+            }
+            let operationNames = operationsTable.flatMap { table -> [String]? in
+                guard let column = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }) else { return nil }
+                return (0..<table.numberOfRows).compactMap { row in
+                    let cell = table.view(atColumn: column, row: row, makeIfNecessary: true)
+                    return (cell as? NSTableCellView)?.textField?.stringValue ?? (cell as? NSTextField)?.stringValue
+                }
+            } ?? []
+            let copyState = operationState(named: "tar-gzip-output", in: operationsTable)
+            let cpioCopyState = operationState(named: "download-target", in: operationsTable)
+            fail("Typed pane/archive/remote smoke timed out in phase \(paneSourcesPhase); remoteNames=\(remoteNames), remoteLocation=\(remoteLocation), destinationLocation=\(destinationLocation), selected=\(panes[0].selectedEntries.map(\.name)), status=\(remoteStatus), leftRows=\(leftTable.numberOfRows), visibleNames=\(visibleNames), sheet=\(sheetTitle), outputNames=\(outputNames), operationNames=\(operationNames), tarGzipCopyState=\(copyState), cpioCopyState=\(cpioCopyState).", timer: timer)
             return
         }
         func advance(_ phase: Int) {
@@ -1755,6 +1798,84 @@ private final class AppKitSmoke {
             guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
                   panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL,
                   !FileManager.default.fileExists(atPath: cancelledPackArchive.path) else { return }
+            panes[0].goToLocation(.local(targetPath))
+            panes[1].goToLocation(.local(tarGzipOutput))
+            advance(34)
+        case 34:
+            guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == tarGzipOutput.standardizedFileURL,
+                  let row = rowIndex(named: tarGzipArchiveURL.lastPathComponent, in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(35)
+        case 35:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == tarGzipArchiveURL.standardizedFileURL, inner.isEmpty,
+                  let row = rowIndex(named: "archive-source", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(36)
+        case 36:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == tarGzipArchiveURL.standardizedFileURL, inner == "archive-source",
+                  let row = rowIndex(named: "archive-payload.txt", in: leftTable) else { return }
+            panes[0].onActivate?()
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: f5Event(for: window))
+            advance(37)
+        case 37:
+            let extracted = tarGzipOutput.appendingPathComponent("archive-source/archive-payload.txt")
+            guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8) else { return }
+            let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
+            let operationsTable = operationsWindow?.contentView.flatMap {
+                findView($0, identifier: "operation-queue-table", as: NSTableView.self)
+            }
+            guard operationState(named: "tar-gzip-output", in: operationsTable) == "Completed" else { return }
+            if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
+                guard acknowledgeOperationSummary(in: window) else { return }
+            }
+            panes[0].goToLocation(.local(targetPath))
+            panes[1].goToLocation(.local(downloadTarget))
+            advance(38)
+        case 38:
+            guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == downloadTarget.standardizedFileURL,
+                  let row = rowIndex(named: cpioArchiveURL.lastPathComponent, in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(39)
+        case 39:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == cpioArchiveURL.standardizedFileURL, inner.isEmpty,
+                  let row = rowIndex(named: "archive-source", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(40)
+        case 40:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == cpioArchiveURL.standardizedFileURL, inner == "archive-source",
+                  let row = rowIndex(named: "archive-payload.txt", in: leftTable) else { return }
+            panes[0].onActivate?()
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: f5Event(for: window))
+            advance(41)
+        case 41:
+            let extracted = downloadTarget.appendingPathComponent("archive-source/archive-payload.txt")
+            guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8) else { return }
+            let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
+            let operationsTable = operationsWindow?.contentView.flatMap {
+                findView($0, identifier: "operation-queue-table", as: NSTableView.self)
+            }
+            guard operationState(named: "download-target", in: operationsTable) == "Completed" else { return }
+            if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
+                guard acknowledgeOperationSummary(in: window) else { return }
+            }
+            panes[0].goToLocation(.local(leftPath))
+            panes[1].goToLocation(.local(rightPath))
+            advance(42)
+        case 42:
+            guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
             panes[0].onActivate?()
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(leftTable)

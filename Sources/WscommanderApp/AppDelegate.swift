@@ -291,9 +291,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard operationPresenter.hasPendingOperations else { return .terminateNow }
+        guard operationPresenter.hasPendingOperations else {
+            NestedArchiveCache.cleanupSession()
+            return .terminateNow
+        }
         isTerminating = true
         operationPresenter.cancelOperationsForTermination {
+            NestedArchiveCache.cleanupSession()
             NSApplication.shared.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -1201,7 +1205,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc private func packSelectionMenu(_ sender: Any?) { packSelection() }
     @objc private func unpackSelectionMenu(_ sender: Any?) { unpackSelection() }
-    private func promptForArchiveName(completion: @escaping (String?, ZipCompressionMethod) -> Void) {
+    private func promptForArchiveName(completion: @escaping (String?, ArchiveCompressionMethod) -> Void) {
         let alert = NSAlert()
         alert.messageText = "Pack Selection"
         alert.informativeText = "Enter an archive name and compression method."

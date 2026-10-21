@@ -2,6 +2,7 @@
 
 - **Active pane** — The file-list pane that currently receives navigation and command focus.
 - **Archive location** — A path inside an archive, treated as a navigable location when the archive format and operation support it.
+- **Archive format** — A container or compression-stream type classified from its content signature, with its filename extension used only to resolve ambiguous signatures.
 - **Authorization** — Permission to access a filesystem location; distinct from knowing or displaying its path.
 - **Compare** — A presentation of differences between two files or directory trees, without implying that either side has been changed.
 - **Directory listing** — The set of filesystem entries presented for one location.

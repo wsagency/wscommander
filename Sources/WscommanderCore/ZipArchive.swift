@@ -40,7 +40,7 @@ public enum ZipArchiveError: Error, LocalizedError, Sendable {
 }
 
 /// Conflict behavior used when an extracted entry already exists.
-public enum ZipConflictPolicy: Sendable {
+public enum ArchiveConflictPolicy: Sendable {
     /// Leaves an existing destination unchanged.
     case skip
     /// Replaces an existing destination.
@@ -49,13 +49,6 @@ public enum ZipConflictPolicy: Sendable {
     case fail
 }
 
-/// Compression method used when creating an archive.
-public enum ZipCompressionMethod: Sendable {
-    /// Stores source bytes without compression.
-    case store
-    /// Compresses source bytes with DEFLATE.
-    case deflate
-}
 /// Metadata for one central-directory entry.
 public struct ZipEntry: Sendable, Equatable {
     /// Entry path as stored in the archive.
@@ -110,7 +103,7 @@ public struct ZipEntry: Sendable, Equatable {
 }
 
 /// Files extracted and skipped by one archive operation.
-public struct ZipExtractionResult: Sendable {
+public struct ArchiveExtractionResult: Sendable {
     /// Paths successfully extracted.
     public let extracted: [String]
     /// Paths skipped under the selected conflict policy.
@@ -118,7 +111,7 @@ public struct ZipExtractionResult: Sendable {
 }
 
 /// Files added and symbolic links skipped while creating an archive.
-public struct ZipCreationResult: Sendable {
+public struct ArchiveCreationResult: Sendable {
     /// Archive entry paths written successfully.
     public let added: [String]
     /// Source symbolic links skipped rather than stored.
@@ -344,9 +337,9 @@ public struct ZipArchive: Sendable {
     public func extract(
         _ selected: [ZipEntry]? = nil,
         to destination: URL,
-        conflict: ZipConflictPolicy = .fail,
+        conflict: ArchiveConflictPolicy = .fail,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)? = nil
-    ) throws -> ZipExtractionResult {
+    ) throws -> ArchiveExtractionResult {
         let chosenEntries = selected ?? entries
         var extracted: [String] = []
         var skipped: [String] = []
@@ -432,7 +425,7 @@ public struct ZipArchive: Sendable {
             stageExists = false
             extracted.append(entry.path)
         }
-        return ZipExtractionResult(extracted: extracted, skipped: skipped)
+        return ArchiveExtractionResult(extracted: extracted, skipped: skipped)
     }
     private static func canonicalDestination(_ requested: URL) throws -> URL {
         var cursor = requested
@@ -717,14 +710,16 @@ public struct ZipArchive: Sendable {
     }
 }
 
+extension ZipArchive: ArchiveReader {}
+
 public enum ZipArchiveWriter {
     /// Creates a Zip64 archive. Symbolic links are skipped and included in the result.
     public static func create(
         from sources: [URL],
         at output: URL,
-        method: ZipCompressionMethod = .deflate,
+        method: ArchiveCompressionMethod = .deflate,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)? = nil
-    ) throws -> ZipCreationResult {
+    ) throws -> ArchiveCreationResult {
         var files: [(url: URL, path: String, isDirectory: Bool)] = []
         var skippedSymlinks: [String] = []
 
@@ -778,7 +773,7 @@ public enum ZipArchiveWriter {
         let outputDescriptor = open(output.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard outputDescriptor >= 0 else {
             if errno == EEXIST {
-                throw ZipArchiveError.conflict(output)
+                throw ArchiveError.conflict(output.path)
             }
             throw ZipArchiveError.io(String(cString: strerror(errno)))
         }
@@ -996,7 +991,7 @@ public enum ZipArchiveWriter {
 
         try Task.checkCancellation()
         completed = true
-        return ZipCreationResult(added: added, skippedSymlinks: skippedSymlinks)
+        return ArchiveCreationResult(added: added, skippedSymlinks: skippedSymlinks)
     }
 
     private static func dataDescriptor(
@@ -1061,6 +1056,17 @@ public enum ZipArchiveWriter {
         let time = UInt16((hour << 11) | (minute << 5) | (second / 2))
         let dosDate = UInt16(((year - 1980) << 9) | (month << 5) | day)
         return (time, dosDate)
+    }
+}
+
+extension ZipArchiveWriter: ArchiveWriter {
+    public static func create(
+        from sources: [URL],
+        at stagedURL: URL,
+        options: ArchiveCompressionMethod,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)?
+    ) throws -> ArchiveCreationResult {
+        try create(from: sources, at: stagedURL, method: options, progress: progress)
     }
 }
 

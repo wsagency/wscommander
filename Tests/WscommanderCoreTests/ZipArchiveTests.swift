@@ -2,6 +2,151 @@ import XCTest
 @testable import WscommanderCore
 
 final class ZipArchiveTests: XCTestCase {
+    func testArchiveFormatDetectionUsesMagicBeforeExtension() {
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0x50, 0x4b, 0x03, 0x04]), fileExtension: "7z"), .zip)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0x1f, 0x8b]), fileExtension: "zip"), .gzip)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]), fileExtension: ""), .xz)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0x42, 0x5a, 0x68, 0x39]), fileExtension: ""), .bzip2)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c]), fileExtension: ""), .sevenZip)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data(), fileExtension: "tbz2"), .tarBzip2)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0x1f, 0x8b]), fileExtension: "tgz"), .tarGzip)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]), fileExtension: "txz"), .tarXZ)
+        XCTAssertNil(ArchiveFormat.detect(data: Data(), fileExtension: "unknown"))
+    }
+
+    func testNativeTarReaderIndexesAndExtractsPlainArchive() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nested = source.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let payload = Data(repeating: 0x5a, count: 310_000)
+        try payload.write(to: nested.appendingPathComponent("data.bin"))
+        let archiveURL = root.appendingPathComponent("fixture.tar")
+        try run("/usr/bin/tar", ["--disable-copyfile", "-cf", archiveURL.path, "-C", root.path, "source"])
+
+        let archive = try TarArchive(url: archiveURL)
+        XCTAssertTrue(archive.entries.contains { $0.path == "source/nested/data.bin" && $0.size == UInt64(payload.count) })
+        XCTAssertEqual(archive.children(of: "source").map(\.path), ["source/nested/"])
+        let destination = root.appendingPathComponent("unpacked", isDirectory: true)
+        _ = try archive.extract(nil, to: destination, conflict: .fail, progress: nil)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source/nested/data.bin")), payload)
+    }
+    func testTarListingIndexesLargeSparseEntryWithoutReadingItsPayload() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archiveURL = root.appendingPathComponent("sparse.tar")
+        let payloadSize: UInt64 = 1 << 30
+        var header = Data(repeating: 0, count: 512)
+        header.replaceSubrange(0..<16, with: Data("large-sparse.bin".utf8))
+        func putOctal(_ value: UInt64, offset: Int, length: Int) {
+            let text = String(format: "%0*llo", length - 1, value)
+            header.replaceSubrange(offset..<(offset + length - 1), with: Data(text.utf8.suffix(length - 1)))
+            header[offset + length - 1] = 0
+        }
+        putOctal(0o644, offset: 100, length: 8)
+        putOctal(0, offset: 108, length: 8)
+        putOctal(0, offset: 116, length: 8)
+        putOctal(payloadSize, offset: 124, length: 12)
+        putOctal(0, offset: 136, length: 12)
+        for index in 148..<156 { header[index] = 32 }
+        header[156] = 48
+        header.replaceSubrange(257..<263, with: Data([117, 115, 116, 97, 114, 0]))
+        header.replaceSubrange(263..<265, with: Data("00".utf8))
+        let checksum = header.reduce(UInt64(0)) { $0 + UInt64($1) }
+        header.replaceSubrange(148..<154, with: Data(String(format: "%06o", checksum).utf8))
+        header[154] = 0
+        header[155] = 32
+        FileManager.default.createFile(atPath: archiveURL.path, contents: nil)
+        let handle = try FileHandle(forWritingTo: archiveURL)
+        try handle.write(contentsOf: header)
+        try handle.truncate(atOffset: 512 + payloadSize + 1024)
+        try handle.close()
+
+        let listing = try TarArchive(url: archiveURL)
+        XCTAssertEqual(listing.entries.count, 1)
+        XCTAssertEqual(listing.entries[0].path, "large-sparse.bin")
+        XCTAssertEqual(listing.entries[0].size, payloadSize)
+    }
+
+    func testNativeTarWriterInteroperatesWithSystemTar() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nested = source.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        let payload = Data(String(repeating: "tar writer ", count: 10_000).utf8)
+        try payload.write(to: nested.appendingPathComponent("payload.txt"))
+        let archiveURL = root.appendingPathComponent("created.tar")
+        _ = try TarArchiveWriter.create(from: [source], at: archiveURL, options: .plain)
+
+        try run("/usr/bin/tar", ["-tf", archiveURL.path])
+        let archive = try TarArchive(url: archiveURL)
+        XCTAssertTrue(archive.entries.contains { $0.path == "source/nested/payload.txt" })
+        let extracted = root.appendingPathComponent("system-extracted", isDirectory: true)
+        try FileManager.default.createDirectory(at: extracted, withIntermediateDirectories: false)
+        try run("/usr/bin/tar", ["-xf", archiveURL.path, "-C", extracted.path])
+        XCTAssertEqual(try Data(contentsOf: extracted.appendingPathComponent("source/nested/payload.txt")), payload)
+    }
+
+    func testBsdtarMtreeReaderListsAndExtractsCPIOWithEncodedNames() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let names = ["with space café.txt", "literal*.txt", "question?.txt", "bracket[one].txt", "-leading.txt"]
+        for (index, name) in names.enumerated() {
+            try Data("payload-\(index)".utf8).write(to: source.appendingPathComponent(name))
+        }
+        let archiveURL = root.appendingPathComponent("fixture.cpio")
+        do {
+            _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar",
+                                       arguments: ["-cf", archiveURL.path, "--format=cpio",
+                                                   "--disable-copyfile", "-C", root.path, "source"])
+        } catch {
+            throw XCTSkip("The host /usr/bin/tar cannot generate a CPIO fixture: \(error.localizedDescription)")
+        }
+
+        let format = try XCTUnwrap(ArchiveFormat.detect(at: archiveURL))
+        XCTAssertEqual(format, .cpio)
+        let archive = try BsdtarArchiveReader(url: archiveURL, format: format)
+        XCTAssertTrue(names.allSatisfy { name in archive.entries.contains { $0.path == "source/\(name)" } })
+        let destination = root.appendingPathComponent("staged", isDirectory: true)
+        _ = try archive.extract(nil, to: destination, conflict: .fail, progress: nil)
+        for (index, name) in names.enumerated() {
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source").appendingPathComponent(name)),
+                           Data("payload-\(index)".utf8))
+        }
+        let existingStage = root.appendingPathComponent("existing-stage", isDirectory: true)
+        try FileManager.default.createDirectory(at: existingStage, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        let marker = existingStage.appendingPathComponent("marker.txt")
+        try Data("keep".utf8).write(to: marker)
+        XCTAssertThrowsError(try archive.extract(nil, to: existingStage, conflict: .replace, progress: nil))
+        XCTAssertEqual(try Data(contentsOf: marker), Data("keep".utf8))
+    }
+    func testBsdtarCreatesEscapingSymlinkWithoutWritingOutsideStage() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data("preserved".utf8).write(to: outside.appendingPathComponent("marker.txt"))
+        try FileManager.default.createSymbolicLink(at: source.appendingPathComponent("escape"),
+                                                   withDestinationURL: outside)
+        let archiveURL = root.appendingPathComponent("links.cpio")
+        try run("/usr/bin/tar", ["--disable-copyfile", "-cf", archiveURL.path, "--format=cpio",
+                                 "-C", root.path, "source"])
+        let reader = try BsdtarArchiveReader(url: archiveURL, format: .cpio)
+        let destination = root.appendingPathComponent("staged-links", isDirectory: true)
+        _ = try reader.extract(nil, to: destination, conflict: .fail, progress: nil)
+
+        let link = destination.appendingPathComponent("source/escape")
+        let values = try link.resourceValues(forKeys: [.isSymbolicLinkKey])
+        XCTAssertEqual(values.isSymbolicLink, true)
+        XCTAssertEqual(try Data(contentsOf: outside.appendingPathComponent("marker.txt")), Data("preserved".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: outside.appendingPathComponent("pwned").path))
+    }
+
+
+
+
     func testDeflateRoundTripAndExternalToolInteroperability() throws {
         let (root, source) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }

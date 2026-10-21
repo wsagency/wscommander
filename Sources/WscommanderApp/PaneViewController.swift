@@ -1126,11 +1126,27 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             else { setStatus("Cannot open this entry in its current location.") }
             return
         }
+        if case .archive(let archiveURL, let path) = entry.reference,
+           ArchiveFormat.isArchiveFilename(URL(fileURLWithPath: entry.name)) {
+            setStatus("Opening nested archive \(entry.name)…")
+            Task { [weak self] in
+                do {
+                    let nestedURL = try await NestedArchiveCache.shared.openNestedArchive(
+                        outerURL: archiveURL,
+                        entryPath: path
+                    )
+                    self?.navigate(.openLocation(.archive(archiveURL: nestedURL, innerPath: "")))
+                } catch {
+                    self?.setStatus(error.localizedDescription)
+                }
+            }
+            return
+        }
         guard case .local(let url) = entry.reference else {
             setStatus("Use F3 to inspect or materialize remote/archive files.")
             return
         }
-        if url.pathExtension.lowercased() == "zip" {
+        if ArchiveFormat.isArchiveFilename(url) {
             navigate(.openLocation(.archive(archiveURL: url, innerPath: "")))
         } else if NSWorkspace.shared.open(url) {
             setStatus("Opened \(entry.name)")

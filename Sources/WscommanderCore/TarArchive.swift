@@ -1,0 +1,287 @@
+import Darwin
+import Foundation
+
+public enum TarArchiveError: Error, LocalizedError, Sendable {
+    case invalidArchive(String)
+    case unsafePath(String)
+    case unsupportedEntry(String)
+    case conflict(String)
+    case io(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidArchive(let reason): "Invalid TAR archive: \(reason)"
+        case .unsafePath(let path): "Unsafe TAR entry path: \(path)"
+        case .unsupportedEntry(let path): "Unsupported TAR entry: \(path)"
+        case .conflict(let path): "Duplicate TAR entry: \(path)"
+        case .io(let message): message
+        }
+    }
+}
+
+public struct TarEntry: Sendable, Equatable {
+    public let path: String
+    public let size: UInt64
+    public let modificationDate: Date?
+    public let isDirectory: Bool
+    public let isSymlink: Bool
+    public let dataOffset: UInt64
+
+    public init(path: String, size: UInt64, modificationDate: Date?, isDirectory: Bool, isSymlink: Bool, dataOffset: UInt64) {
+        self.path = path
+        self.size = size
+        self.modificationDate = modificationDate
+        self.isDirectory = isDirectory
+        self.isSymlink = isSymlink
+        self.dataOffset = dataOffset
+    }
+}
+
+/// A random-access index over an uncompressed POSIX TAR archive.
+public struct TarArchive: Sendable {
+    public let url: URL
+    public let entries: [TarEntry]
+    private let archiveSize: UInt64
+
+    public init(url: URL) throws {
+        self.url = url
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        archiveSize = try handle.seekToEnd()
+        entries = try Self.readEntries(from: handle, size: archiveSize)
+    }
+
+    public func children(of path: String) -> [TarEntry] {
+        let prefix = path.isEmpty ? "" : path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/"
+        var immediate: [String: TarEntry] = [:]
+        for entry in entries where entry.path.hasPrefix(prefix) {
+            let remainder = String(entry.path.dropFirst(prefix.count))
+            guard !remainder.isEmpty else { continue }
+            let component = remainder.split(separator: "/").first.map(String.init) ?? remainder
+            let childPath = prefix + component
+            if remainder == component || remainder == component + "/" {
+                immediate[component] = entry
+            } else if immediate[component] == nil {
+                immediate[component] = TarEntry(path: childPath + "/", size: 0, modificationDate: nil,
+                                                isDirectory: true, isSymlink: false, dataOffset: 0)
+            }
+        }
+        return immediate.values.sorted { $0.path.localizedStandardCompare($1.path) == .orderedAscending }
+    }
+
+    public func extract(
+        _ selected: [TarEntry]?,
+        to destination: URL,
+        conflict: ArchiveConflictPolicy,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)?
+    ) throws -> ArchiveExtractionResult {
+        let chosen = selected ?? entries
+        try ArchiveStagingDirectory.prepare(destination)
+        let root = destination.standardizedFileURL
+        var extracted: [String] = []
+        var skipped: [String] = []
+        var seen = Set<String>()
+        let sourceDescriptor = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard sourceDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        defer { _ = close(sourceDescriptor) }
+
+        for entry in chosen {
+            try Task.checkCancellation()
+            let path = try Self.safeRelative(entry.path)
+            guard !path.isEmpty else { continue }
+            guard seen.insert(path).inserted else { throw TarArchiveError.conflict(path) }
+            guard !entry.isSymlink else { throw TarArchiveError.unsupportedEntry(entry.path) }
+            let target = root.appendingPathComponent(path)
+            guard target.standardizedFileURL.path == root.path || target.standardizedFileURL.path.hasPrefix(root.path + "/") else {
+                throw TarArchiveError.unsafePath(entry.path)
+            }
+            if entry.isDirectory {
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+                extracted.append(entry.path)
+                progress?(entry.path, entry.size, entry.size)
+                continue
+            }
+            let parent = target.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            var existing = stat()
+            if lstat(target.path, &existing) == 0 {
+                switch conflict {
+                case .skip:
+                    skipped.append(entry.path)
+                    continue
+                case .replace:
+                    try FileManager.default.removeItem(at: target)
+                case .fail:
+                    throw TarArchiveError.conflict(entry.path)
+                }
+            } else if errno != ENOENT {
+                throw CorePOSIXError(code: errno, path: target.path)
+            }
+            let outputDescriptor = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard outputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: target.path) }
+            defer { _ = close(outputDescriptor) }
+            do {
+                try Self.copyData(from: sourceDescriptor, offset: entry.dataOffset, size: entry.size,
+                                  to: outputDescriptor, path: entry.path, progress: progress)
+            } catch {
+                _ = unlink(target.path)
+                throw error
+            }
+            if let date = entry.modificationDate {
+                try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: target.path)
+            }
+            extracted.append(entry.path)
+        }
+        return ArchiveExtractionResult(extracted: extracted, skipped: skipped)
+    }
+
+    private static func readEntries(from handle: FileHandle, size: UInt64) throws -> [TarEntry] {
+        var result: [TarEntry] = []
+        var offset: UInt64 = 0
+        var pendingLongName: String?
+        var globalPAX: [String: String] = [:]
+        var localPAX: [String: String] = [:]
+        while offset + 512 <= size {
+            try Task.checkCancellation()
+            try handle.seek(toOffset: offset)
+            guard let block = try handle.read(upToCount: 512), block.count == 512 else { break }
+            if block.allSatisfy({ $0 == 0 }) { break }
+            try validateChecksum(block)
+            let headerName = field(block, 0, 100)
+            let prefix = field(block, 345, 155)
+            let headerPath = prefix.isEmpty ? headerName : prefix + "/" + headerName
+            let rawSize = try number(block, 124, 12)
+            let dataOffset = offset + 512
+            guard rawSize <= size - min(size, dataOffset) else { throw TarArchiveError.invalidArchive("entry extends past end of file") }
+            let type = block[156]
+            var effectivePAX = globalPAX
+            effectivePAX.merge(localPAX, uniquingKeysWith: { _, local in local })
+            let dataSize = effectivePAX["size"].flatMap(UInt64.init) ?? rawSize
+            let paddedSize = ((rawSize + 511) / 512) * 512
+            guard dataOffset <= size, paddedSize <= size - dataOffset else {
+                throw TarArchiveError.invalidArchive("truncated entry data")
+            }
+            let metadata = [UInt8(76), UInt8(75), UInt8(120), UInt8(103)].contains(type)
+                ? try readData(from: handle, offset: dataOffset, size: rawSize)
+                : Data()
+            switch type {
+            case 0, 48, 53, 50, 49, 55:
+                var path = effectivePAX["path"] ?? pendingLongName ?? headerPath
+                if path.hasPrefix("./") { path.removeFirst(2) }
+                let safePath = try safeRelative(path)
+                let directory = type == 53 || path.hasSuffix("/")
+                let symlink = type == 50 || type == 49
+                let mtime = effectivePAX["mtime"].flatMap { Double($0) } ?? (try? number(block, 136, 12)).map(Double.init)
+                let date = mtime.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+                result.append(TarEntry(path: safePath + (directory && !safePath.isEmpty ? "/" : ""),
+                                       size: directory || symlink ? 0 : dataSize,
+                                       modificationDate: date,
+                                       isDirectory: directory,
+                                       isSymlink: symlink,
+                                       dataOffset: dataOffset))
+                pendingLongName = nil
+                localPAX.removeAll(keepingCapacity: true)
+            case 76:
+                pendingLongName = String(data: metadata.prefix { $0 != 0 && $0 != 10 }, encoding: .utf8)
+            case 120:
+                localPAX = try parsePAX(metadata)
+            case 103:
+                globalPAX.merge(try parsePAX(metadata), uniquingKeysWith: { _, new in new })
+            default:
+                if type != 75 { throw TarArchiveError.unsupportedEntry(headerPath) }
+            }
+
+            offset = dataOffset + paddedSize
+        }
+        return result
+    }
+
+    private static func field(_ data: Data, _ offset: Int, _ length: Int) -> String {
+        guard offset + length <= data.count else { return "" }
+        let bytes = data[offset..<(offset + length)].prefix { $0 != 0 }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    private static func number(_ data: Data, _ offset: Int, _ length: Int) throws -> UInt64 {
+        guard offset + length <= data.count else { throw TarArchiveError.invalidArchive("truncated numeric field") }
+        let bytes = Array(data[offset..<(offset + length)])
+        if bytes[0] & 0x80 != 0 { throw TarArchiveError.invalidArchive("base-256 numeric fields are unsupported") }
+        let text = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return 0 }
+        guard text.utf8.allSatisfy({ $0 >= 48 && $0 <= 55 }),
+              let value = UInt64(text, radix: 8) else {
+            throw TarArchiveError.invalidArchive("invalid octal field")
+        }
+        return value
+    }
+
+    private static func validateChecksum(_ block: Data) throws {
+        let stored = try number(block, 148, 8)
+        let sum = block.enumerated().reduce(UInt64(0)) { partial, element in
+            partial + (element.offset >= 148 && element.offset < 156 ? 32 : UInt64(element.element))
+        }
+        guard stored == sum else { throw TarArchiveError.invalidArchive("header checksum mismatch") }
+    }
+
+    private static func readData(from handle: FileHandle, offset: UInt64, size: UInt64) throws -> Data {
+        guard size <= UInt64(Int.max) else { throw TarArchiveError.invalidArchive("metadata record is too large") }
+        try handle.seek(toOffset: offset)
+        return try handle.read(upToCount: Int(size)) ?? Data()
+    }
+
+    private static func parsePAX(_ data: Data) throws -> [String: String] {
+        var attributes: [String: String] = [:]
+        var offset = 0
+        while offset < data.count {
+            guard let space = data[offset...].firstIndex(of: 32),
+                  let length = Int(String(decoding: data[offset..<space], as: UTF8.self)),
+                  length > 0, offset + length <= data.count else {
+                throw TarArchiveError.invalidArchive("malformed pax record")
+            }
+            let payloadStart = space + 1
+            let payloadEnd = offset + length - 1
+            guard payloadStart < payloadEnd, let equals = data[payloadStart..<payloadEnd].firstIndex(of: 61) else {
+                throw TarArchiveError.invalidArchive("malformed pax attribute")
+            }
+            let key = String(decoding: data[payloadStart..<equals], as: UTF8.self)
+            let value = String(decoding: data[(equals + 1)..<payloadEnd], as: UTF8.self)
+            attributes[key] = value
+            offset += length
+        }
+        return attributes
+    }
+
+    private static func safeRelative(_ path: String) throws -> String {
+        let parts = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !path.hasPrefix("/"), !path.contains("\\"), !path.contains("\0"), !parts.contains("..") else {
+            throw TarArchiveError.unsafePath(path)
+        }
+        return parts.filter { !$0.isEmpty && $0 != "." }.joined(separator: "/")
+    }
+
+    private static func copyData(from source: Int32, offset: UInt64, size: UInt64, to destination: Int32,
+                                 path: String, progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws {
+        var copied: UInt64 = 0
+        var buffer = [UInt8](repeating: 0, count: 256 * 1024)
+        while copied < size {
+            try Task.checkCancellation()
+            let requested = min(UInt64(buffer.count), size - copied)
+            let count = pread(source, &buffer, Int(requested), off_t(offset + copied))
+            guard count > 0 else { throw TarArchiveError.io("Unexpected end of TAR entry: \(path)") }
+            var written = 0
+            while written < count {
+                let amount = buffer.withUnsafeBytes { bytes in
+                    write(destination, bytes.baseAddress!.advanced(by: written), count - written)
+                }
+                guard amount > 0 else { throw CorePOSIXError(code: errno, path: path) }
+                written += amount
+            }
+            copied += UInt64(count)
+            progress?(path, copied, size)
+        }
+    }
+}
+
+extension TarArchive: ArchiveReader {}
+

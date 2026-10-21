@@ -9,8 +9,8 @@ public struct PaneOperation: Sendable {
     public let sources: [PaneEntryReference]
     public let destination: PaneLocation?
     public let name: String?
-    public let compressionMethod: ZipCompressionMethod
-    public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil, compressionMethod: ZipCompressionMethod = .deflate) {
+    public let compressionMethod: ArchiveCompressionMethod
+    public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil, compressionMethod: ArchiveCompressionMethod = .deflate) {
         self.id = id; self.kind = kind; self.sources = sources; self.destination = destination
         self.name = name; self.compressionMethod = compressionMethod
     }
@@ -19,7 +19,7 @@ public struct PaneOperation: Sendable {
     public static func extract(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .extractFromArchive, sources: sources, destination: destination) }
     /// Creates a ZIP archive from local entries at a destination location; nonlocal destinations are unsupported.
     public static func pack(_ sources: [PaneEntryReference], named name: String, into destination: PaneLocation,
-                            method: ZipCompressionMethod) -> Self {
+                            method: ArchiveCompressionMethod) -> Self {
         .init(kind: .pack, sources: sources, destination: destination, name: name, compressionMethod: method)
     }
     public static func createDirectory(named name: String, in destination: PaneLocation) -> Self { .init(kind: .createDirectory, destination: destination, name: name) }
@@ -165,7 +165,7 @@ public struct PaneFileOperations: Sendable {
     }
 
     private func createArchive(from sources: [URL], sourceReference: PaneEntryReference?, at archiveURL: URL,
-                               method: ZipCompressionMethod, resolveConflict: @escaping ConflictResolver,
+                               method: ArchiveCompressionMethod, resolveConflict: @escaping ConflictResolver,
                                progress: @escaping @Sendable (String, UInt64, UInt64) -> Void) async throws -> Bool {
         while true {
             try Task.checkCancellation()
@@ -186,7 +186,7 @@ public struct PaneFileOperations: Sendable {
                 .appendingPathComponent(".wscommander-pack-\(UUID().uuidString).zip")
             defer { try? FileManager.default.removeItem(at: stagingURL) }
             let writerTask = Task.detached(priority: .userInitiated) {
-                try ZipArchiveWriter.create(from: sources, at: stagingURL, method: method, progress: progress)
+                try ZipArchiveWriter.create(from: sources, at: stagingURL, options: method, progress: progress)
             }
             do {
                 _ = try await withTaskCancellationHandler {
@@ -205,7 +205,7 @@ public struct PaneFileOperations: Sendable {
                 if result == 0 { return true }
                 if errno == EEXIST { continue }
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            } catch ZipArchiveError.conflict {
+            } catch ArchiveError.conflict {
                 // A path created after the existence check is resolved on the next loop before retry.
             }
         }
@@ -242,26 +242,45 @@ public struct PaneFileOperations: Sendable {
             }
             return CopyResult(reference: destination, skipped: out == .skipped)
         case (.archive(let archiveURL, let path), .local(let folder)):
-            let archive = try await ArchiveDirectoryCache().archive(at: archiveURL)
-            let selected = path.isEmpty ? archive.entries : archive.entries.filter { $0.path == path || $0.path.hasPrefix(path.hasSuffix("/") ? path : path + "/") }
-            guard !selected.isEmpty else { throw ZipArchiveError.invalidArchive("archive entry not found: \(path)") }
-            let target = path.isEmpty ? folder : folder.appendingPathComponent((path as NSString).lastPathComponent)
-            let policy: RemoteConflictPolicy = path.isEmpty ? .fail : try await remotePolicy(source, target: .local(target), callback: conflict)
-            let zipPolicy: ZipConflictPolicy = policy == .replace ? .replace : (policy == .skip ? .skip : .fail)
-            let extracted = try archive.extract(selected, to: folder, conflict: zipPolicy) { _, amount, _ in progress(amount) }
-            return CopyResult(reference: .local(target), skipped: extracted.extracted.isEmpty && !extracted.skipped.isEmpty)
-        case (.archive(let archiveURL, let path), .remote(let id, let remotePath)):
-            let archive = try await ArchiveDirectoryCache().archive(at: archiveURL)
-            let selected = path.isEmpty ? archive.entries : archive.entries.filter { $0.path == path || $0.path.hasPrefix(path.hasSuffix("/") ? path : path + "/") }
-            guard !selected.isEmpty else { throw ZipArchiveError.invalidArchive("archive entry not found: \(path)") }
-            let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
+            let staging = folder.appendingPathComponent(".wscommander-extract-\(UUID().uuidString)",
+                                                        isDirectory: true)
             defer { try? FileManager.default.removeItem(at: staging) }
-            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
-            _ = try archive.extract(selected, to: staging, conflict: .fail) { _, amount, _ in progress(amount) }
+            try await extractArchive(archiveURL, path: path, to: staging) { _, amount, _ in
+                progress(amount)
+            }
+            let stagedSources: [URL]
+            if path.isEmpty {
+                stagedSources = try FileManager.default.contentsOfDirectory(
+                    at: staging, includingPropertiesForKeys: nil
+                )
+            } else {
+                let archiveRoot = path.split(separator: "/").first.map(String.init) ?? path
+                stagedSources = [staging.appendingPathComponent(archiveRoot)]
+            }
+            let archiveRoot = path.split(separator: "/").first.map(String.init)
+            let target = archiveRoot.map { folder.appendingPathComponent($0) } ?? folder
+            let report = await local.perform(.copy(sources: stagedSources, destinationDirectory: folder),
+                                             resolveConflict: { fileConflict in
+                let sourceReference = fileConflict.source.map(PaneEntryReference.local)
+                return await conflict(PaneFileConflict(source: sourceReference,
+                                                       destination: .local(fileConflict.destination)))
+            }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
+            try check(report)
+            let skipped = report.items.allSatisfy { $0.outcome == .skipped }
+            return CopyResult(reference: .local(target), skipped: skipped)
+        case (.archive(let archiveURL, let path), .remote(let id, let remotePath)):
+            let staging = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: staging) }
+            try await extractArchive(archiveURL, path: path, to: staging) { _, amount, _ in
+                progress(amount)
+            }
             let targetPath = path.isEmpty ? remotePath : Self.join(remotePath, (path as NSString).lastPathComponent)
             let root = path.isEmpty ? staging : staging.appendingPathComponent(path)
-            let policy: RemoteConflictPolicy = path.isEmpty ? .fail : try await remotePolicy(source, target: .remote(profileID: id, path: targetPath), callback: conflict)
-            let uploaded = try await uploadTree(root, to: targetPath, profileID: id, policy: policy, createRoot: !path.isEmpty, progress: progress)
+            let policy: RemoteConflictPolicy = path.isEmpty ? .fail
+                : try await remotePolicy(source, target: .remote(profileID: id, path: targetPath), callback: conflict)
+            let uploaded = try await uploadTree(root, to: targetPath, profileID: id, policy: policy,
+                                                createRoot: !path.isEmpty, progress: progress)
             return CopyResult(reference: .remote(profileID: id, path: targetPath), skipped: !uploaded)
         case (.remote, .remote): throw PaneOperationFailure.unsupported("Remote-to-remote copy is unsupported")
         case (_, .archive): throw PaneOperationFailure.unsupported("Copying into an archive is unsupported")
@@ -334,6 +353,56 @@ public struct PaneFileOperations: Sendable {
 }
 
 private extension PaneFileOperations {
+    func extractArchive(
+        _ archiveURL: URL,
+        path: String,
+        to staging: URL,
+        progress: @escaping @Sendable (String, UInt64, UInt64) -> Void
+    ) async throws {
+        try ArchiveStagingDirectory.prepare(staging)
+        let cache = ArchiveDirectoryCache()
+        let format = try await cache.format(at: archiveURL)
+        let prefix = path.isEmpty ? "" : path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/"
+        switch format {
+        case .zip:
+            let archive = try await cache.archive(at: archiveURL)
+            let selected = path.isEmpty ? archive.entries : archive.entries.filter {
+                $0.path == path || $0.path.hasPrefix(prefix)
+            }
+            guard !selected.isEmpty else {
+                throw ArchiveError.invalidArchive("archive entry not found: \(path)")
+            }
+            _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
+        case .tar:
+            let archive = try await cache.tarArchive(at: archiveURL)
+            let selected = path.isEmpty ? archive.entries : archive.entries.filter {
+                $0.path == path || $0.path.hasPrefix(prefix)
+            }
+            guard !selected.isEmpty else {
+                throw TarArchiveError.invalidArchive("archive entry not found: \(path)")
+            }
+            _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
+        case let format? where format == .gzip || format == .xz || format == .bzip2:
+            let archive = try await cache.streamArchive(at: archiveURL, format: format)
+            let selected = path.isEmpty ? archive.entries : archive.entries.filter { $0.path == path }
+            guard !selected.isEmpty else {
+                throw ProcessGroupRunnerError.failed("Compressed stream entry not found: \(path)")
+            }
+            _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
+        case let format? where BsdtarArchiveReader.isProcessBacked(format):
+            let archive = try await cache.bsdtarArchive(at: archiveURL, format: format)
+            let selected = path.isEmpty ? archive.entries : archive.entries.filter {
+                $0.path == path || $0.path.hasPrefix(prefix)
+            }
+            guard !selected.isEmpty else {
+                throw ProcessGroupRunnerError.failed("Archive entry not found: \(path)")
+            }
+            _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
+        default:
+            throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
+        }
+    }
+
     func uploadTree(_ root: URL, to destination: String, profileID: String, policy: RemoteConflictPolicy,
                     createRoot: Bool = true,
                     progress: @escaping @Sendable (UInt64) -> Void) async throws -> Bool {

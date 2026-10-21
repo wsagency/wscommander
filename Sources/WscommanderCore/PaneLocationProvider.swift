@@ -97,33 +97,100 @@ public struct LocalPaneLocationProvider: PaneLocationProvider {
     public func childLocation(for entry: PaneEntry, in location: PaneLocation) -> PaneLocation? {
         guard case .local(let url) = entry.reference else { return nil }
         if entry.kind == .directory { return .local(url) }
-        if entry.kind == .file, url.pathExtension.lowercased() == "zip" { return .archive(archiveURL: url, innerPath: "") }
+        if entry.kind == .file, ArchiveFormat.isArchiveFilename(url) {
+            return .archive(archiveURL: url, innerPath: "")
+        }
         return nil
+    }
+}
+
+public enum ArchiveProviderError: Error, LocalizedError, Sendable {
+    case unsupportedFormat(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedFormat(let format):
+            "Archive format \(format) is unsupported on this macOS version."
+        }
     }
 }
 
 public struct ArchivePaneLocationProvider: PaneLocationProvider {
     private let cache: ArchiveDirectoryCache
-    public init(cache: ArchiveDirectoryCache = ArchiveDirectoryCache()) { self.cache = cache }
-    public func supports(_ location: PaneLocation) -> Bool { if case .archive = location { true } else { false } }
+
+    public init(cache: ArchiveDirectoryCache = ArchiveDirectoryCache()) {
+        self.cache = cache
+    }
+
+    public func supports(_ location: PaneLocation) -> Bool {
+        if case .archive = location { true } else { false }
+    }
+
     public func list(_ location: PaneLocation) async throws -> PaneListing {
-        guard case .archive(let url, let inner) = location else { throw NavigationError.notAFileURL }
-        let archive = try await cache.archive(at: url)
-        let entries = archive.children(of: inner).map { item -> PaneEntry in
-            let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
-            let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
-            return PaneEntry(id: .archive(url.standardizedFileURL.path, path), reference: .archive(archiveURL: url, path: path),
-                             name: path.split(separator: "/").last.map(String.init) ?? path, kind: kind,
-                             size: item.uncompressedSize, modifiedAt: item.modificationDate, attributes: nil)
+        guard case .archive(let url, let inner) = location else {
+            throw NavigationError.notAFileURL
+        }
+        let format = try await cache.format(at: url)
+        let entries: [PaneEntry]
+        switch format {
+        case .zip:
+            let archive = try await cache.archive(at: url)
+            entries = archive.children(of: inner).map { item in
+                let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
+                let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
+                return PaneEntry(id: .archive(url.standardizedFileURL.path, path),
+                                 reference: .archive(archiveURL: url, path: path),
+                                 name: path.split(separator: "/").last.map(String.init) ?? path,
+                                 kind: kind, size: item.uncompressedSize, modifiedAt: item.modificationDate,
+                                 attributes: nil)
+            }
+        case .tar:
+            let archive = try await cache.tarArchive(at: url)
+            entries = archive.children(of: inner).map { item in
+                let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
+                let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
+                return PaneEntry(id: .archive(url.standardizedFileURL.path, path),
+                                 reference: .archive(archiveURL: url, path: path),
+                                 name: path.split(separator: "/").last.map(String.init) ?? path,
+                                 kind: kind, size: item.size, modifiedAt: item.modificationDate,
+                                 attributes: nil)
+            }
+        case let format? where format == .gzip || format == .xz || format == .bzip2:
+            let archive = try await cache.streamArchive(at: url, format: format)
+            entries = archive.children(of: inner).map { item in
+                let path = item.path
+                return PaneEntry(id: .archive(url.standardizedFileURL.path, path),
+                                 reference: .archive(archiveURL: url, path: path),
+                                 name: path.split(separator: "/").last.map(String.init) ?? path,
+                                 kind: .file, size: item.size, modifiedAt: item.modificationDate,
+                                 attributes: nil)
+            }
+        case let format? where BsdtarArchiveReader.isProcessBacked(format):
+            let archive = try await cache.bsdtarArchive(at: url, format: format)
+            entries = archive.children(of: inner).map { item in
+                let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
+                let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
+                return PaneEntry(id: .archive(url.standardizedFileURL.path, path),
+                                 reference: .archive(archiveURL: url, path: path),
+                                 name: path.split(separator: "/").last.map(String.init) ?? path,
+                                 kind: kind, size: item.size, modifiedAt: item.modificationDate,
+                                 attributes: nil)
+            }
+        default:
+            throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
         }
         return PaneListing(entries: entries, capabilities: [])
     }
+
     public func parent(of location: PaneLocation) -> PaneLocation? {
         guard case .archive(let url, let inner) = location else { return nil }
         let components = inner.split(separator: "/")
-        guard !components.isEmpty else { return .local(url.deletingLastPathComponent()) }
+        guard !components.isEmpty else {
+            return NestedArchiveCache.containingLocation(for: url) ?? .local(url.deletingLastPathComponent())
+        }
         return .archive(archiveURL: url, innerPath: components.dropLast().joined(separator: "/"))
     }
+
     public func childLocation(for entry: PaneEntry, in location: PaneLocation) -> PaneLocation? {
         guard entry.kind == .directory, case .archive(let url, let path) = entry.reference else { return nil }
         return .archive(archiveURL: url, innerPath: path)
@@ -131,18 +198,101 @@ public struct ArchivePaneLocationProvider: PaneLocationProvider {
 }
 
 public actor ArchiveDirectoryCache {
-    private struct Key: Equatable { let path: String; let modified: Date; let size: UInt64 }
-    private var values: [String: (Key, ZipArchive)] = [:]
-    public init() {}
+    private struct Key: Equatable {
+        let path: String
+        let inode: UInt64
+        let modified: Date
+        let size: UInt64
+    }
+
+    private enum CachedArchive {
+        case zip(ZipArchive)
+        case tar(TarArchive)
+        case bsdtar(BsdtarArchiveReader)
+        case stream(CompressedStreamArchiveReader)
+    }
+
+    private struct CachedValue {
+        let key: Key
+        let archive: CachedArchive
+    }
+
+    private let maximumEntries: Int
+    private var values: [String: CachedValue] = [:]
+    private var leastRecentlyUsed: [String] = []
+
+    public init(maximumEntries: Int = 64) {
+        self.maximumEntries = max(1, maximumEntries)
+    }
+
+    public func format(at url: URL) throws -> ArchiveFormat? {
+        try ArchiveFormat.detect(at: url)
+    }
+
     public func archive(at url: URL) throws -> ZipArchive {
-        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
-        let modified = attrs[.modificationDate] as? Date ?? .distantPast
-        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let key = Key(path: url.standardizedFileURL.path, modified: modified, size: size)
-        if let cached = values[key.path], cached.0 == key { return cached.1 }
-        let parsed = try ZipArchive(url: url)
-        values[key.path] = (key, parsed)
-        return parsed
+        let key = try cacheKey(for: url)
+        if let cached = values[key.path], cached.key == key, case .zip(let archive) = cached.archive {
+            touch(key.path)
+            return archive
+        }
+        let archive = try ZipArchive(url: url)
+        store(archive: .zip(archive), for: key)
+        return archive
+    }
+
+    public func tarArchive(at url: URL) throws -> TarArchive {
+        let key = try cacheKey(for: url)
+        if let cached = values[key.path], cached.key == key, case .tar(let archive) = cached.archive {
+            touch(key.path)
+            return archive
+        }
+        let archive = try TarArchive(url: url)
+        store(archive: .tar(archive), for: key)
+        return archive
+    }
+    public func bsdtarArchive(at url: URL, format: ArchiveFormat) throws -> BsdtarArchiveReader {
+        let key = try cacheKey(for: url)
+        if let cached = values[key.path], cached.key == key,
+           case .bsdtar(let archive) = cached.archive, archive.format == format {
+            touch(key.path)
+            return archive
+        }
+        let archive = try BsdtarArchiveReader(url: url, format: format)
+        store(archive: .bsdtar(archive), for: key)
+        return archive
+    }
+    public func streamArchive(at url: URL, format: ArchiveFormat) throws -> CompressedStreamArchiveReader {
+        let key = try cacheKey(for: url)
+        if let cached = values[key.path], cached.key == key,
+           case .stream(let archive) = cached.archive, archive.format == format {
+            touch(key.path)
+            return archive
+        }
+        let archive = try CompressedStreamArchiveReader(url: url, format: format)
+        store(archive: .stream(archive), for: key)
+        return archive
+    }
+
+    private func cacheKey(for url: URL) throws -> Key {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        return Key(path: url.standardizedFileURL.path,
+                   inode: (attributes[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0,
+                   modified: attributes[.modificationDate] as? Date ?? .distantPast,
+                   size: (attributes[.size] as? NSNumber)?.uint64Value ?? 0)
+    }
+
+    private func store(archive: CachedArchive, for key: Key) {
+        values[key.path] = CachedValue(key: key, archive: archive)
+        touch(key.path)
+        while values.count > maximumEntries, let oldest = leastRecentlyUsed.first {
+            leastRecentlyUsed.removeFirst()
+            values.removeValue(forKey: oldest)
+        }
+    }
+
+    private func touch(_ path: String) {
+        leastRecentlyUsed.removeAll { $0 == path }
+        leastRecentlyUsed.append(path)
     }
 }
 
