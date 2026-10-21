@@ -1,25 +1,27 @@
 import Foundation
 import Darwin
 
-public enum SortColumn: String, Codable, Equatable, Sendable {
-    case name
-    case `extension`
-    case size
-    case date
-    case attributes
-
+public enum SortColumn: String, Codable, Equatable, Sendable, CaseIterable {
+    case name, `extension`, size, date, attributes, created, accessed, dateAdded, kind, permissions
+    case owner, group, finderTags, dimensions, duration, version, itemCount, iCloudStatus
 }
+
 public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
-    case nameAscending, nameDescending
-    case extensionAscending, extensionDescending
-    case sizeAscending, sizeDescending
-    case dateAscending, dateDescending
-    case attributesAscending, attributesDescending
+    case nameAscending, nameDescending, extensionAscending, extensionDescending, sizeAscending, sizeDescending
+    case dateAscending, dateDescending, attributesAscending, attributesDescending
+    case createdAscending, createdDescending, accessedAscending, accessedDescending, dateAddedAscending, dateAddedDescending
+    case kindAscending, kindDescending, permissionsAscending, permissionsDescending, ownerAscending, ownerDescending
+    case groupAscending, groupDescending, finderTagsAscending, finderTagsDescending, dimensionsAscending, dimensionsDescending
+    case durationAscending, durationDescending, versionAscending, versionDescending, itemCountAscending, itemCountDescending
+    case iCloudStatusAscending, iCloudStatusDescending
 
     public var ascending: Bool {
         switch self {
-        case .nameAscending, .extensionAscending, .sizeAscending, .dateAscending, .attributesAscending: true
-        case .nameDescending, .extensionDescending, .sizeDescending, .dateDescending, .attributesDescending: false
+        case .nameAscending, .extensionAscending, .sizeAscending, .dateAscending, .attributesAscending,
+             .createdAscending, .accessedAscending, .dateAddedAscending, .kindAscending, .permissionsAscending,
+             .ownerAscending, .groupAscending, .finderTagsAscending, .dimensionsAscending, .durationAscending,
+             .versionAscending, .itemCountAscending, .iCloudStatusAscending: true
+        default: false
         }
     }
 
@@ -30,12 +32,25 @@ public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
         case .sizeAscending, .sizeDescending: .size
         case .dateAscending, .dateDescending: .date
         case .attributesAscending, .attributesDescending: .attributes
+        case .createdAscending, .createdDescending: .created
+        case .accessedAscending, .accessedDescending: .accessed
+        case .dateAddedAscending, .dateAddedDescending: .dateAdded
+        case .kindAscending, .kindDescending: .kind
+        case .permissionsAscending, .permissionsDescending: .permissions
+        case .ownerAscending, .ownerDescending: .owner
+        case .groupAscending, .groupDescending: .group
+        case .finderTagsAscending, .finderTagsDescending: .finderTags
+        case .dimensionsAscending, .dimensionsDescending: .dimensions
+        case .durationAscending, .durationDescending: .duration
+        case .versionAscending, .versionDescending: .version
+        case .itemCountAscending, .itemCountDescending: .itemCount
+        case .iCloudStatusAscending, .iCloudStatusDescending: .iCloudStatus
         }
     }
 
     public func toggled(for column: SortColumn) -> DirectorySort {
-        let ascending = self.column == column ? !self.ascending : true
-        return switch (column, ascending) {
+        let isAscending = self.column == column ? !ascending : true
+        return switch (column, isAscending) {
         case (.extension, true): .extensionAscending
         case (.extension, false): .extensionDescending
         case (.size, true): .sizeAscending
@@ -44,6 +59,32 @@ public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
         case (.date, false): .dateDescending
         case (.attributes, true): .attributesAscending
         case (.attributes, false): .attributesDescending
+        case (.created, true): .createdAscending
+        case (.created, false): .createdDescending
+        case (.accessed, true): .accessedAscending
+        case (.accessed, false): .accessedDescending
+        case (.dateAdded, true): .dateAddedAscending
+        case (.dateAdded, false): .dateAddedDescending
+        case (.kind, true): .kindAscending
+        case (.kind, false): .kindDescending
+        case (.permissions, true): .permissionsAscending
+        case (.permissions, false): .permissionsDescending
+        case (.owner, true): .ownerAscending
+        case (.owner, false): .ownerDescending
+        case (.group, true): .groupAscending
+        case (.group, false): .groupDescending
+        case (.finderTags, true): .finderTagsAscending
+        case (.finderTags, false): .finderTagsDescending
+        case (.dimensions, true): .dimensionsAscending
+        case (.dimensions, false): .dimensionsDescending
+        case (.duration, true): .durationAscending
+        case (.duration, false): .durationDescending
+        case (.version, true): .versionAscending
+        case (.version, false): .versionDescending
+        case (.itemCount, true): .itemCountAscending
+        case (.itemCount, false): .itemCountDescending
+        case (.iCloudStatus, true): .iCloudStatusAscending
+        case (.iCloudStatus, false): .iCloudStatusDescending
         case (_, true): .nameAscending
         case (_, false): .nameDescending
         }
@@ -102,7 +143,7 @@ public struct DirectoryView: Sendable {
                 comparison = lhs.attributes.compare(rhs.attributes, options: [.caseInsensitive], locale: locale)
             case .date:
                 comparison = lhs.modifiedAt == rhs.modifiedAt ? .orderedSame : ((lhs.modifiedAt ?? .distantPast) < (rhs.modifiedAt ?? .distantPast) ? .orderedAscending : .orderedDescending)
-            case .name:
+            default:
                 comparison = lhs.name.compare(rhs.name, options: [.caseInsensitive, .numeric], locale: locale)
             }
             if comparison == .orderedSame { return lhs.url.path < rhs.url.path }

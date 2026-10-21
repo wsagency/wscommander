@@ -95,6 +95,30 @@ final class CommandRegistryTests: XCTestCase {
         XCTAssertTrue(command.availability.evaluate(local).isAvailable)
         XCTAssertFalse(command.availability.evaluate(archive).isAvailable)
     }
+    func testICloudCommandsRequireOnlyUbiquitousSelections() throws {
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        let download = try XCTUnwrap(registry.command(id: "file.downloadNow"))
+        let remove = try XCTUnwrap(registry.command(id: "file.removeDownload"))
+        let local = CommandAvailabilityContext(locationKind: .local, selectionCount: 1)
+        let ubiquitous = CommandAvailabilityContext(locationKind: .local, selectionCount: 2, ubiquitousSelectionCount: 2)
+        let mixed = CommandAvailabilityContext(locationKind: .local, selectionCount: 2, ubiquitousSelectionCount: 1)
+        XCTAssertFalse(download.availability.evaluate(local).isAvailable)
+        XCTAssertFalse(remove.availability.evaluate(local).isAvailable)
+        XCTAssertTrue(download.availability.evaluate(ubiquitous).isAvailable)
+        XCTAssertTrue(remove.availability.evaluate(ubiquitous).isAvailable)
+        XCTAssertFalse(download.availability.evaluate(mixed).isAvailable)
+    }
+    func testDirectorySortCanToggleEveryMetadataColumn() {
+        for column in SortColumn.allCases {
+            let base = column == .name ? DirectorySort.extensionAscending : .nameAscending
+            let ascending = base.toggled(for: column)
+            XCTAssertEqual(ascending.column, column)
+            XCTAssertTrue(ascending.ascending)
+            let descending = ascending.toggled(for: column)
+            XCTAssertEqual(descending.column, column)
+            XCTAssertFalse(descending.ascending)
+        }
+    }
 }
 
 final class SettingsStoreTests: XCTestCase {
@@ -117,7 +141,8 @@ final class SettingsStoreTests: XCTestCase {
         settings.panels.sizeFormat = .megabytes
         settings.panels.iconsEnabled = false
         settings.panels.directoriesFirst = false
-        settings.panels.sortCaseSensitive = true
+        settings.panels.leftColumns = [.name, .kind, .created, .permissions, .finderTags, .dimensions]
+        settings.panels.rightColumns = [.name, .size, .modified]
         settings.operations.verifyCopiesWithChecksum = true
         settings.operations.cloneEnabled = false
         settings.operations.deleteBehavior = .permanent
@@ -136,6 +161,56 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(loaded.settings, settings)
         let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
         XCTAssertEqual(document["schemaVersion"] as? Int, SettingsStore.currentSchemaVersion)
+    }
+    func testPanelColumnsMigrateDefaultsAndPersistPerPane() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("settings.json")
+        var settings = ApplicationSettings.default
+        settings.panels.leftColumns = [.name, .kind, .finderTags]
+        settings.panels.rightColumns = [.name, .dimensions, .permissions]
+        let store = SettingsStore(url: url)
+        try store.save(settings)
+        XCTAssertEqual(try store.loadOrBackup().settings.panels.leftColumns, [.name, .kind, .finderTags])
+        XCTAssertEqual(try store.loadOrBackup().settings.panels.rightColumns, [.name, .dimensions, .permissions])
+
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        var storedSettings = try XCTUnwrap(document["settings"] as? [String: Any])
+        var panels = try XCTUnwrap(storedSettings["panels"] as? [String: Any])
+        panels.removeValue(forKey: "leftColumns")
+        panels.removeValue(forKey: "rightColumns")
+        storedSettings["panels"] = panels
+        document["settings"] = storedSettings
+        try JSONSerialization.data(withJSONObject: document).write(to: url)
+        let migrated = try store.loadOrBackup().settings.panels
+        XCTAssertEqual(migrated.leftColumns, [.name, .extension, .size, .modified, .attributes])
+        XCTAssertEqual(migrated.rightColumns, [.name, .extension, .size, .modified, .attributes])
+    }
+
+    func testPanelColumnNormalizationKeepsNameAndRemovesDuplicates() {
+        XCTAssertEqual(PanelSettings.normalized([.kind, .kind, .size]), [.name, .kind, .size])
+    }
+    func testColumnAvailabilityDependsOnLocationKind() {
+        let local = PaneColumn.available(in: .local(URL(fileURLWithPath: "/tmp")))
+        let archive = PaneColumn.available(in: .archive(archiveURL: URL(fileURLWithPath: "/tmp/a.zip"), innerPath: ""))
+        let remote = PaneColumn.available(in: .remote(profileID: "remote", path: "/"))
+        XCTAssertEqual(local, Set(PaneColumn.allCases))
+        XCTAssertEqual(archive, [.name, .extension, .size, .modified, .attributes])
+        XCTAssertEqual(remote, archive)
+    }
+    func testUbiquitousStatusMappingUsesResourceValuesWithoutICloudAccess() {
+        XCTAssertEqual(UbiquitousItemStatus.map(isUbiquitous: false, downloadingStatus: nil, isDownloading: false,
+                                                isUploaded: false, hasUnresolvedConflicts: false), .notUbiquitous)
+        XCTAssertEqual(UbiquitousItemStatus.map(isUbiquitous: true, downloadingStatus: "notDownloaded", isDownloading: false,
+                                                isUploaded: true, hasUnresolvedConflicts: false), .notDownloaded)
+        XCTAssertEqual(UbiquitousItemStatus.map(isUbiquitous: true, downloadingStatus: "current", isDownloading: true,
+                                                isUploaded: true, hasUnresolvedConflicts: false), .downloading)
+        XCTAssertEqual(UbiquitousItemStatus.map(isUbiquitous: true, downloadingStatus: "downloaded", isDownloading: false,
+                                                isUploaded: true, hasUnresolvedConflicts: false), .downloaded)
+        XCTAssertEqual(UbiquitousItemStatus.map(isUbiquitous: true, downloadingStatus: "current", isDownloading: false,
+                                                isUploaded: false, hasUnresolvedConflicts: false), .uploading)
+        XCTAssertEqual(UbiquitousItemStatus.map(isUbiquitous: true, downloadingStatus: "current", isDownloading: false,
+                                                isUploaded: true, hasUnresolvedConflicts: true), .conflict)
     }
 
     func testCorruptAndUnknownSettingsAreBackedUpBeforeDefaultsAreReturned() throws {
@@ -169,4 +244,42 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertTrue(unchanged.changedKeys.isEmpty)
         XCTAssertEqual(unchanged.revision, revision)
     }
+    func testPaneMetadataCacheKeysByPathInodeAndModificationAndInvalidatesPath() {
+        var cache = PaneMetadataCache<[PaneColumn: String]>(maximumEntries: 2)
+        let original = LocalMetadataCacheKey(path: "/fixture/item", inode: 7, modificationTime: 10)
+        let replaced = LocalMetadataCacheKey(path: "/fixture/item", inode: 8, modificationTime: 10)
+        let changed = LocalMetadataCacheKey(path: "/fixture/other", inode: 9, modificationTime: 11)
+        cache.insert([.kind: "Text"], for: original)
+        cache.insert([.kind: "Image"], for: replaced)
+        XCTAssertEqual(cache.value(for: original)?[.kind], "Text")
+        XCTAssertNil(cache.value(for: LocalMetadataCacheKey(path: original.path, inode: original.inode, modificationTime: 12)))
+        cache.insert([.kind: "Other"], for: changed)
+        XCTAssertNil(cache.value(for: replaced))
+        XCTAssertEqual(cache.count, 2)
+        cache.invalidate(path: original.path)
+        XCTAssertNil(cache.value(for: original))
+        XCTAssertNil(cache.value(for: replaced))
+        XCTAssertEqual(cache.count, 1)
+    }
+    func testPaneMetadataPublicationRejectsCancelledAndOffscreenRequests() {
+        let entry = PaneEntryID.local("/fixture/entry")
+        let current = UUID()
+        XCTAssertTrue(PaneMetadataRequestGate.shouldPublish(entryID: entry, requestGeneration: current,
+                                                             currentGeneration: current, visibleEntryIDs: [entry]))
+        XCTAssertFalse(PaneMetadataRequestGate.shouldPublish(entryID: entry, requestGeneration: UUID(),
+                                                              currentGeneration: current, visibleEntryIDs: [entry]))
+        XCTAssertFalse(PaneMetadataRequestGate.shouldPublish(entryID: entry, requestGeneration: current,
+                                                              currentGeneration: current, visibleEntryIDs: []))
+    }
+    func testUbiquitousKeysAreScopedToKnownProviderContainers() {
+        let home = "/Users/test"
+        XCTAssertTrue(UbiquitousContainerPath.isInside(
+            path: home + "/Library/Mobile Documents/com~apple~CloudDocs/Folder/file.txt",
+            homeDirectory: home))
+        XCTAssertTrue(UbiquitousContainerPath.isInside(
+            path: home + "/Library/CloudStorage/provider.domain/Folder/file.txt",
+            homeDirectory: home))
+        XCTAssertFalse(UbiquitousContainerPath.isInside(path: home + "/Documents/file.txt", homeDirectory: home))
+    }
+
 }

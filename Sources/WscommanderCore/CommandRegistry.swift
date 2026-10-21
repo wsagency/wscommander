@@ -25,13 +25,16 @@ public struct CommandAvailabilityContext: Sendable {
     public let locationKind: PaneLocationKind?
     public let capabilities: PaneCapabilities
     public let selectionCount: Int
+    public let ubiquitousSelectionCount: Int
     public let otherPaneLocationKind: PaneLocationKind?
 
     public init(locationKind: PaneLocationKind? = nil, capabilities: PaneCapabilities = [],
-                selectionCount: Int = 0, otherPaneLocationKind: PaneLocationKind? = nil) {
+                selectionCount: Int = 0, ubiquitousSelectionCount: Int = 0,
+                otherPaneLocationKind: PaneLocationKind? = nil) {
         self.locationKind = locationKind
         self.capabilities = capabilities
         self.selectionCount = selectionCount
+        self.ubiquitousSelectionCount = ubiquitousSelectionCount
         self.otherPaneLocationKind = otherPaneLocationKind
     }
 }
@@ -51,6 +54,7 @@ public enum CommandAvailability: Equatable, Sendable {
     case requiresPaneCapabilities(PaneCapabilities)
     case localPane
     case localSelection(minimumCount: Int)
+    case ubiquitousSelection(minimumCount: Int)
     case selection(minimumCount: Int)
     case localOtherPane
     case localBothPanes
@@ -73,6 +77,10 @@ public enum CommandAvailability: Equatable, Sendable {
         case .selection(let minimumCount):
             let available = context.selectionCount >= minimumCount
             return CommandAvailabilityResult(isAvailable: available, reasonCode: available ? nil : "selection.required")
+        case .ubiquitousSelection(let minimumCount):
+            let available = context.selectionCount >= minimumCount
+                && context.ubiquitousSelectionCount == context.selectionCount
+            return CommandAvailabilityResult(isAvailable: available, reasonCode: available ? nil : "selection.ubiquitousRequired")
         case .localOtherPane:
             let available = context.otherPaneLocationKind == .local
             return CommandAvailabilityResult(isAvailable: available, reasonCode: available ? nil : "pane.otherLocalRequired")
@@ -214,6 +222,10 @@ public enum BuiltInCommands {
         command("remote.disconnect", "Disconnect Remote", .remote, app, menu: ["File"]),
         command("file.copy", "Copy to Other Pane", .file, fbar, menu: ["File"], tc: [key(.function(5))], availability: .selection(minimumCount: 1), functionBarIdentifier: "f5"),
         command("file.move", "Move to Other Pane", .file, fbar, menu: ["File"], tc: [key(.function(6))], availability: .selection(minimumCount: 1), functionBarIdentifier: "f6"),
+        command("file.downloadNow", "Download Now", .file, app, menu: ["File"],
+                availability: .ubiquitousSelection(minimumCount: 1)),
+        command("file.removeDownload", "Remove Download…", .file, app, menu: ["File"],
+                availability: .ubiquitousSelection(minimumCount: 1)),
         command("archive.pack", "Pack…", .file, fbar, menu: ["File"], tc: [key(.function(5), [.option])], availability: .localSelection(minimumCount: 1)),
         command("archive.unpack", "Unpack…", .file, app, menu: ["File"], tc: [key(.function(9), [.option])], availability: .localSelection(minimumCount: 1)),
         command("file.rename", "Rename…", .file, app, menu: ["File"], tc: [key(.function(2))], availability: .requiresPaneCapabilities([.rename])),

@@ -4,6 +4,10 @@ import XCTest
 import WscommanderCore
 
 final class FileOperationsTests: XCTestCase {
+    func testUbiquitousTransferPolicyCoordinatesOnlyUbiquitousSources() {
+        XCTAssertFalse(UbiquitousTransferPolicy.requiresCoordination(isUbiquitous: false))
+        XCTAssertTrue(UbiquitousTransferPolicy.requiresCoordination(isUbiquitous: true))
+    }
     func testCopyReportsCompletedAndProducesByteIdenticalFile() async throws {
         let fixture = try Fixture()
         let source = fixture.root.appendingPathComponent("source.bin")

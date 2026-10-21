@@ -1,6 +1,10 @@
 import Darwin
 import Foundation
 
+public enum UbiquitousTransferPolicy {
+    public static func requiresCoordination(isUbiquitous: Bool) -> Bool { isUbiquitous }
+}
+
 public protocol FileSystemCapabilities: Sendable {
     func volumeIdentifier(for url: URL) throws -> UInt64
     func cloneFile(from source: URL, to destination: URL) throws -> Bool
@@ -291,20 +295,22 @@ public struct LocalFileOperations: FileOperations {
                 do {
                     let rootInfo = try sourceInfo ?? fileStat(source)
                     let isDirectory = rootInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
+                    let sourceIsUbiquitous = isUbiquitousSource(source)
                     var usedDirectoryClone = false
                     if isDirectory {
                         let sourceVolume = try capabilities.volumeIdentifier(for: source)
                         let destinationVolume = try capabilities.volumeIdentifier(for: output.deletingLastPathComponent())
-                        if sourceVolume == destinationVolume {
+                        if sourceVolume == destinationVolume && !sourceIsUbiquitous {
                             try Task.checkCancellation()
                             usedDirectoryClone = operationSettings.cloneEnabled
                                 ? try capabilities.cloneFile(from: source, to: output)
                                 : false
-                    }
+                        }
                     }
                     if !usedDirectoryClone {
                         let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
-                        try copyNode(source, to: output, sourceInfo: rootInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                        try copyNodeCoordinated(source, to: output, sourceInfo: rootInfo, isUbiquitous: sourceIsUbiquitous,
+                                                streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
                             throttle.report(bytesCopied: currentBytes)
                         }
                     }
@@ -347,6 +353,10 @@ public struct LocalFileOperations: FileOperations {
                 }
                 let sourceVolume = try capabilities.volumeIdentifier(for: source)
                 let destinationVolume = try capabilities.volumeIdentifier(for: destination.deletingLastPathComponent())
+                let sourceIsUbiquitous = isUbiquitousSource(source)
+                if sourceVolume == destinationVolume {
+                    try coordinateUbiquitousRead(at: source, isUbiquitous: sourceIsUbiquitous)
+                }
                 if sourceVolume == destinationVolume {
                     if replacementDestination != nil {
                         if let backup = try moveReplacingDestination(source, to: destination) {
@@ -366,7 +376,9 @@ public struct LocalFileOperations: FileOperations {
                 let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 do {
                     let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
-                    try copyNode(source, to: output, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                    let moveSourceInfo = try sourceInfo ?? fileStat(source)
+                    try copyNodeCoordinated(source, to: output, sourceInfo: moveSourceInfo, isUbiquitous: sourceIsUbiquitous,
+                                            streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
                         throttle.report(bytesCopied: currentBytes)
                     }
                     if operationSettings.verifyCopiesWithChecksum {
@@ -487,6 +499,42 @@ public struct LocalFileOperations: FileOperations {
     private func replacementFailure(_ destination: URL, error: Error) -> FileOperationOutcome {
         if Task.isCancelled { return .cancelled }
         return .failed("Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)")
+    }
+
+    private func isUbiquitousSource(_ source: URL) -> Bool {
+        (try? source.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true
+    }
+    private func copyNodeCoordinated(_ source: URL, to destination: URL, sourceInfo: stat, isUbiquitous: Bool,
+                                    streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64,
+                                    progress: (Int64) -> Void) throws {
+        try Task.checkCancellation()
+        guard UbiquitousTransferPolicy.requiresCoordination(isUbiquitous: isUbiquitous) else {
+            try copyNode(source, to: destination, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer,
+                         bytesCopied: &bytesCopied, progress: progress)
+            return
+        }
+        try FileManager.default.startDownloadingUbiquitousItem(at: source)
+        var coordinationError: NSError?
+        var copyError: Error?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: source, options: [], error: &coordinationError) { coordinatedURL in
+            do {
+                let coordinatedInfo = try fileStat(coordinatedURL)
+                try copyNode(coordinatedURL, to: destination, sourceInfo: coordinatedInfo, streamingBuffer: streamingBuffer,
+                             bytesCopied: &bytesCopied, progress: progress)
+            } catch {
+                copyError = error
+            }
+        }
+        if let coordinationError { throw coordinationError }
+        if let copyError { throw copyError }
+    }
+    private func coordinateUbiquitousRead(at source: URL, isUbiquitous: Bool) throws {
+        try Task.checkCancellation()
+        guard UbiquitousTransferPolicy.requiresCoordination(isUbiquitous: isUbiquitous) else { return }
+        try FileManager.default.startDownloadingUbiquitousItem(at: source)
+        var coordinationError: NSError?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: source, options: [], error: &coordinationError) { _ in }
+        if let coordinationError { throw coordinationError }
     }
 
     private func copyNode(_ source: URL, to destination: URL, sourceInfo: stat? = nil, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {

@@ -85,3 +85,15 @@ The clone-tree p50 fell 82.0% (5.57× throughput); the forced-streaming tree p50
 Before the change, a short `/usr/bin/sample` capture showed the per-file clone path (`copyNode` → `DarwinFileSystemCapabilities.cloneFile` → `clonefileat`) and Replace cleanup (`commitReplacement` → `FileManager.removeItem` → `removefile` tree walk). That sample overlapped the benchmark's large-file SHA-256 verification and is diagnostic rather than a quantitative breakdown of the tree scenario. On directory clones, progress reports completion by top-level item; `bytesCopied` is zero because obtaining the tree's logical-byte total would require an additional traversal.
 
 The listing benchmark also passed after the Core changes: warm p50/p95 were 0.002527/0.002828 s (1,000 entries), 0.028649/0.029798 s (10,000), and 0.284648/0.306053 s (100,000), with expected counts and unique names for every fixture.
+
+## After configurable metadata columns
+
+Re-ran `Benchmarks/run-listing-benchmark.sh` on macOS 26.1 / Mac17,2 / arm64 and the local APFS volume after adding configurable columns. The benchmark compiles the full Core source set, measures one first-call attempt plus 10 warm runs per fixture, and validates entry count and unique names. Column metadata is not fetched by `LocalDirectoryListing`; default pane settings remain on Name/Ext/Size/Modified/Attributes.
+
+| Entries | First-call attempt | Warm p50 | Warm p95 | Correctness |
+|---:|---:|---:|---:|---|
+| 1,000 | 0.011246 s | 0.002689 s | 0.009298 s | PASS |
+| 10,000 | 0.036242 s | 0.030945 s | 0.033374 s | PASS |
+| 100,000 | 0.340153 s | 0.332337 s | 0.341561 s | PASS |
+
+Warm p50/p95 use nearest-rank order statistics. The 100k warm p50 is below the 0.36 s target; the first-call attempt is not a verified cold-cache result.

@@ -48,7 +48,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             choiceRow("File-size format", id: "panels.sizeFormat", titles: ["Bytes", "Kilobytes", "Megabytes", "Dynamic"], selected: sizeIndex(settings.settings.panels.sizeFormat)),
             checkbox("Show file icons", id: "panels.iconsEnabled", value: settings.settings.panels.iconsEnabled),
             checkbox("Directories first", id: "panels.directoriesFirst", value: settings.settings.panels.directoriesFirst),
-            checkbox("Case-sensitive sorting", id: "panels.sortCaseSensitive", value: settings.settings.panels.sortCaseSensitive)
+            checkbox("Case-sensitive sorting", id: "panels.sortCaseSensitive", value: settings.settings.panels.sortCaseSensitive),
+            buttonRow("Choose left-pane columns…", action: #selector(chooseLeftColumns(_:)), identifier: "settings-left-columns"),
+            buttonRow("Choose right-pane columns…", action: #selector(chooseRightColumns(_:)), identifier: "settings-right-columns")
         ])
         addTab("Operations", id: "operations", controls: [
             checkbox("Verify copied files with SHA-256", id: "operations.verifyCopiesWithChecksum", value: settings.settings.operations.verifyCopiesWithChecksum),
@@ -135,7 +137,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         }
         let terms: [String: String] = [
             "general": "startup locations hidden files confirmations destructive quick search filter select",
-            "panels": "font size density date icons directories sorting case sensitivity",
+            "panels": "font size density date icons directories sorting case sensitivity custom columns metadata Finder tags iCloud permissions",
             "operations": "verify checksum clone trash permanent delete confirmation",
             "viewer-editor-terminal": "viewer editor terminal bundle application F3 F4",
             "keyboard": "shortcut key binding preset command conflict",
@@ -204,6 +206,38 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         let button = NSButton(title: title, target: self, action: action)
         button.setAccessibilityIdentifier(identifier)
         return button
+    }
+    @objc private func chooseLeftColumns(_ sender: NSButton) { chooseColumns(forPaneID: "left") }
+
+    @objc private func chooseRightColumns(_ sender: NSButton) { chooseColumns(forPaneID: "right") }
+
+    private func chooseColumns(forPaneID paneID: String) {
+        let current = settings.settings.panels.columns(forPaneID: paneID)
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 4
+        var choices: [(PaneColumn, NSButton)] = []
+        for column in PaneColumn.allCases {
+            let button = NSButton(checkboxWithTitle: column.title, target: nil, action: nil)
+            button.state = current.contains(column) ? .on : .off
+            stack.addArrangedSubview(button)
+            choices.append((column, button))
+        }
+        let alert = NSAlert()
+        alert.messageText = "Choose \(paneID)-pane columns"
+        alert.informativeText = "Name is always shown. Column order can be changed by dragging headers."
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let columns = PanelSettings.normalized(choices.filter { $0.1.state == .on }.map(\.0))
+        var updated = settings.settings
+        if paneID == "left" { updated.panels.leftColumns = columns } else { updated.panels.rightColumns = columns }
+        do {
+            _ = try settings.replace(with: updated, changedKeys: [.panels])
+            status.stringValue = "Changes are saved immediately."
+        } catch { showError(error.localizedDescription) }
     }
 
     private func row(_ title: String, control: NSControl) -> NSView {

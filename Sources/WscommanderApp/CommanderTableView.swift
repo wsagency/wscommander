@@ -5,6 +5,7 @@ final class CommanderTableView: NSTableView {
     var onActivate: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onQuickSearch: ((NSEvent) -> Bool)?
+    override var acceptsFirstResponder: Bool { true }
     override func mouseDown(with event: NSEvent) {
         onActivate?()
         super.mouseDown(with: event)

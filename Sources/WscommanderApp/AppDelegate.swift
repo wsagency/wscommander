@@ -399,9 +399,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             case .remote: .remote
             }
         }
+        let ubiquitousCount: Int
+        if case .local(let directory) = activePane.navigation.location,
+           UbiquitousContainerPath.isInside(path: directory.path, homeDirectory: NSHomeDirectory()) {
+            ubiquitousCount = activePane.selectedEntries.reduce(into: 0) { count, entry in
+                guard case .local(let url) = entry.reference,
+                      (try? url.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true else { return }
+                count += 1
+            }
+        } else {
+            ubiquitousCount = 0
+        }
         return CommandAvailabilityContext(locationKind: kind(activePane.navigation.location),
                                           capabilities: activePane.currentCapabilities,
                                           selectionCount: activePane.selectedEntries.count,
+                                          ubiquitousSelectionCount: ubiquitousCount,
                                           otherPaneLocationKind: kind(otherPane.navigation.location))
     }
     private func menuState(for id: CommandID) -> NSControl.StateValue? {
@@ -649,6 +661,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         dispatcher.register("file.batchRename") { [weak self] sender in self?.batchRenameSelection(sender) }
         dispatcher.register("file.undoLastBatchRename") { [weak self] _ in self?.undoLastMultiRename(nil) }
         dispatcher.register("file.inspect") { [weak self] _ in self?.inspectSelectedFile(nil) }
+        dispatcher.register("file.downloadNow") { [weak self] _ in self?.downloadSelectedUbiquitousItems() }
+        dispatcher.register("file.removeDownload") { [weak self] _ in self?.removeSelectedUbiquitousDownloads() }
         dispatcher.register("file.createFolder") { [weak self] _ in self?.createFolder() }
         dispatcher.register("file.trash") { [weak self] _ in self?.trashSelection() }
         dispatcher.register("file.edit") { [weak self] _ in self?.editSelectedFile(nil) }
@@ -847,6 +861,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         _ = activePane.moveBriefCursor(direction, modifiers: binding.modifiers)
     }
     private func wire(_ pane: PaneViewController, index: Int) {
+        pane.onColumnsChanged = { [weak self, weak pane] columns in
+            guard let self, let pane else { return }
+            var updated = self.settingsCoordinator.settings
+            if index == 0 { updated.panels.leftColumns = columns }
+            else { updated.panels.rightColumns = columns }
+            do {
+                _ = try self.settingsCoordinator.replace(with: updated, changedKeys: [.panels])
+            } catch {
+                pane.setStatus("Could not save columns: \(error.localizedDescription)")
+            }
+        }
         pane.onActivate = { [weak self] in
             guard let self, self.activePaneIndex != index else { return }
             self.setActivePane(index)
@@ -1700,6 +1725,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         window.makeFirstResponder(field)
         field.selectText(nil)
+    }
+
+    private func selectedUbiquitousURLs() -> [URL] {
+        guard case .local(let directory) = activePane.navigation.location,
+              UbiquitousContainerPath.isInside(path: directory.path, homeDirectory: NSHomeDirectory()) else { return [] }
+        return activePane.localURLs(for: activePane.selectedEntries).filter {
+            (try? $0.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true
+        }
+    }
+
+    private func downloadSelectedUbiquitousItems() {
+        let urls = selectedUbiquitousURLs()
+        guard !urls.isEmpty else { activePane.setStatus("Select an iCloud Drive item to download."); return }
+        for url in urls {
+            do { try FileManager.default.startDownloadingUbiquitousItem(at: url) }
+            catch { activePane.setStatus("Could not download \(url.lastPathComponent): \(error.localizedDescription)"); return }
+        }
+        activePane.setStatus("Download requested for \(urls.count) item(s).")
+        activePane.refresh()
+    }
+
+    private func removeSelectedUbiquitousDownloads() {
+        let urls = selectedUbiquitousURLs()
+        guard !urls.isEmpty else { activePane.setStatus("Select an iCloud Drive item to remove its download."); return }
+        let alert = NSAlert()
+        alert.messageText = "Remove local downloads?"
+        alert.informativeText = "The selected items remain in iCloud Drive and may need to download again before opening."
+        alert.addButton(withTitle: "Remove Download")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        for url in urls {
+            do { try FileManager.default.evictUbiquitousItem(at: url) }
+            catch { activePane.setStatus("Could not remove download for \(url.lastPathComponent): \(error.localizedDescription)"); return }
+        }
+        activePane.setStatus("Removed local downloads for \(urls.count) item(s).")
+        activePane.refresh()
     }
 
     private func trashSelection() {

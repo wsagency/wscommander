@@ -3,6 +3,9 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Added independently persisted custom columns for each pane, with lazy cached local metadata, Finder tag colors, sortable headers, and provider-aware visibility.
+- Added iCloud Drive status, Download Now/Remove Download actions, and source coordination for ubiquitous copy/move operations; real iCloud behavior remains unverified.
+- Kept pane tables and collection views eligible as first responders so registry-routed pane switches retain keyboard focus.
 - Routed external application launches through an injectable launcher and replaced real app launches in the AppKit smoke with recorded request assertions.
 - Added the network-volume address parser, NetFS mount/unmount engine, mounted-volume inspection, and versioned credential-free recent-server persistence.
 - Added the full Settings window (`⌘,`) with General, Panels, Operations, Viewer/Editor/Terminal, Keyboard, Remote, and Advanced panes. Pane formatting and sorting update live; copy verification and clone choices are captured per queued operation; Trash/permanent-delete confirmations, external app bundle IDs, remote TLS/timeouts, and logging preferences now reach their consumers. F8 is labeled neutrally as Delete Selection because its configured local behavior may be permanent deletion.

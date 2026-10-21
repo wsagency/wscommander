@@ -63,6 +63,124 @@ public struct GeneralSettings: Codable, Equatable, Sendable {
     }
 }
 
+public enum UbiquitousItemStatus: String, Codable, Sendable {
+    case notUbiquitous, notDownloaded, downloading, downloaded, uploading, conflict
+
+    public static func map(isUbiquitous: Bool, downloadingStatus: String?, isDownloading: Bool,
+                           isUploaded: Bool, hasUnresolvedConflicts: Bool) -> Self {
+        guard isUbiquitous else { return .notUbiquitous }
+        if hasUnresolvedConflicts { return .conflict }
+        if isDownloading { return .downloading }
+        if !isUploaded { return .uploading }
+        return switch downloadingStatus {
+        case "notDownloaded": .notDownloaded
+        case "current", "downloaded": .downloaded
+        default: .downloaded
+        }
+    }
+}
+public struct LocalMetadataCacheKey: Hashable, Sendable {
+    public let path: String
+    public let inode: UInt64
+    public let modificationTime: TimeInterval
+
+    public init(path: String, inode: UInt64, modificationTime: TimeInterval) {
+        self.path = path
+        self.inode = inode
+        self.modificationTime = modificationTime
+    }
+}
+
+public struct PaneMetadataCache<Value: Sendable>: Sendable {
+    private var values: [LocalMetadataCacheKey: Value] = [:]
+    private var order: [LocalMetadataCacheKey] = []
+    public let maximumEntries: Int
+
+    public init(maximumEntries: Int = 512) {
+        self.maximumEntries = max(1, maximumEntries)
+    }
+
+    public var count: Int { values.count }
+
+    public mutating func value(for key: LocalMetadataCacheKey) -> Value? {
+        guard let value = values[key] else { return nil }
+        order.removeAll { $0 == key }
+        order.append(key)
+        return value
+    }
+
+    public mutating func insert(_ value: Value, for key: LocalMetadataCacheKey) {
+        values[key] = value
+        order.removeAll { $0 == key }
+        order.append(key)
+        if order.count > maximumEntries, let expired = order.first {
+            order.removeFirst()
+            values.removeValue(forKey: expired)
+        }
+    }
+
+    public mutating func invalidate(path: String) {
+        let invalidated = order.filter { $0.path == path }
+        order.removeAll { $0.path == path }
+        for key in invalidated { values.removeValue(forKey: key) }
+    }
+
+    public mutating func removeAll() {
+        values.removeAll()
+        order.removeAll()
+    }
+}
+public enum PaneMetadataRequestGate {
+    public static func shouldPublish(entryID: PaneEntryID, requestGeneration: UUID,
+                                     currentGeneration: UUID, visibleEntryIDs: Set<PaneEntryID>) -> Bool {
+        requestGeneration == currentGeneration && visibleEntryIDs.contains(entryID)
+    }
+}
+public enum UbiquitousContainerPath {
+    public static func isInside(path: String, homeDirectory: String) -> Bool {
+        let ubiquitousRoot = homeDirectory + "/Library/Mobile Documents/com~apple~CloudDocs"
+        let cloudStorageRoot = homeDirectory + "/Library/CloudStorage"
+        return path == ubiquitousRoot || path.hasPrefix(ubiquitousRoot + "/")
+            || path == cloudStorageRoot || path.hasPrefix(cloudStorageRoot + "/")
+    }
+}
+public enum PaneColumn: String, Codable, Sendable, CaseIterable, Hashable {
+
+    case name, `extension`, size, modified, created, accessed, dateAdded, kind, attributes, permissions
+    case owner, group, finderTags, dimensions, duration, version, itemCount, iCloudStatus
+
+    public var title: String {
+        switch self {
+        case .name: "Name"
+        case .extension: "Ext"
+        case .size: "Size"
+        case .modified: "Modified"
+        case .created: "Created"
+        case .accessed: "Accessed"
+        case .dateAdded: "Date Added"
+        case .kind: "Kind"
+        case .attributes: "Attributes"
+        case .permissions: "Permissions"
+        case .owner: "Owner"
+        case .group: "Group"
+        case .finderTags: "Finder Tags"
+        case .dimensions: "Dimensions"
+        case .duration: "Duration"
+        case .version: "Version"
+        case .itemCount: "Item count"
+        case .iCloudStatus: "iCloud"
+        }
+    }
+
+
+    public static func available(in location: PaneLocation) -> Set<Self> {
+        switch location {
+        case .local: Set(allCases)
+        case .archive, .remote: [.name, .extension, .size, .modified, .attributes]
+        }
+    }
+}
+
 public struct PanelSettings: Codable, Equatable, Sendable {
     public var fontName: String
     public var fontSize: Double
@@ -72,11 +190,15 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     public var iconsEnabled: Bool
     public var directoriesFirst: Bool
     public var sortCaseSensitive: Bool
+    public var leftColumns: [PaneColumn]
+    public var rightColumns: [PaneColumn]
 
     public init(fontName: String = "system", fontSize: Double = 12,
                 rowDensity: RowDensity = .regular, dateFormat: PanelDateFormat = .locale,
                 sizeFormat: FileSizeFormat = .dynamic, iconsEnabled: Bool = true,
-                directoriesFirst: Bool = true, sortCaseSensitive: Bool = false) {
+                directoriesFirst: Bool = true, sortCaseSensitive: Bool = false,
+                leftColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes],
+                rightColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes]) {
         self.fontName = fontName
         self.fontSize = fontSize
         self.rowDensity = rowDensity
@@ -85,6 +207,37 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         self.iconsEnabled = iconsEnabled
         self.directoriesFirst = directoriesFirst
         self.sortCaseSensitive = sortCaseSensitive
+        self.leftColumns = Self.normalized(leftColumns)
+        self.rightColumns = Self.normalized(rightColumns)
+    }
+
+    public func columns(forPaneID paneID: String) -> [PaneColumn] {
+        paneID == "left" ? leftColumns : rightColumns
+    }
+
+    public static func normalized(_ columns: [PaneColumn]) -> [PaneColumn] {
+        var seen = Set<PaneColumn>()
+        let unique = columns.filter { seen.insert($0).inserted }
+        return unique.contains(.name) ? unique : [.name] + unique
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case fontName, fontSize, rowDensity, dateFormat, sizeFormat, iconsEnabled
+        case directoriesFirst, sortCaseSensitive, leftColumns, rightColumns
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(fontName: try values.decodeIfPresent(String.self, forKey: .fontName) ?? "system",
+                  fontSize: try values.decodeIfPresent(Double.self, forKey: .fontSize) ?? 12,
+                  rowDensity: try values.decodeIfPresent(RowDensity.self, forKey: .rowDensity) ?? .regular,
+                  dateFormat: try values.decodeIfPresent(PanelDateFormat.self, forKey: .dateFormat) ?? .locale,
+                  sizeFormat: try values.decodeIfPresent(FileSizeFormat.self, forKey: .sizeFormat) ?? .dynamic,
+                  iconsEnabled: try values.decodeIfPresent(Bool.self, forKey: .iconsEnabled) ?? true,
+                  directoriesFirst: try values.decodeIfPresent(Bool.self, forKey: .directoriesFirst) ?? true,
+                  sortCaseSensitive: try values.decodeIfPresent(Bool.self, forKey: .sortCaseSensitive) ?? false,
+                  leftColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .leftColumns) ?? [.name, .extension, .size, .modified, .attributes],
+                  rightColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .rightColumns) ?? [.name, .extension, .size, .modified, .attributes])
     }
 }
 

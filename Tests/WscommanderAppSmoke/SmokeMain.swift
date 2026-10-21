@@ -700,15 +700,18 @@ private final class AppKitSmoke {
                     fail("The default split panes differ by more than one point: \(initialPaneWidths), split=\(paneSplit.bounds), divider=\(paneSplit.dividerThickness), items=\(itemFrames), subviews=\(splitSubviews).", timer: timer)
                     return
                 }
-                guard leftTable.tableColumns.map(\.identifier.rawValue) == ["name", "extension", "size", "date", "attributes", "path"],
-                      leftTable.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden == true,
+                let defaultColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes]
+                let defaultColumnSet = Set(defaultColumns)
+                let expectedColumnIDs = defaultColumns.map(\.rawValue)
+                    + PaneColumn.allCases.filter { !defaultColumnSet.contains($0) }.map(\.rawValue) + ["path"]
+                guard leftTable.tableColumns.map(\.identifier.rawValue) == expectedColumnIDs,
                       findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil,
                       rowIndex(named: "..", in: leftTable) == 0,
                       let volumeSelector = findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self),
                       volumeSelector.title != "Recent",
                       volumeSelector.image != nil,
                       let status = findView(content, identifier: "pane-left-status", as: NSTextField.self) else {
-                    fail("Rich pane UI missing: columns=\(leftTable.tableColumns.map(\.identifier.rawValue)), f7=\(findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil), parent=\(String(describing: rowIndex(named: "..", in: leftTable))), volume=\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.title ?? "missing")/\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.image != nil), status=\(findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing")", timer: timer)
+                    fail("Rich pane UI missing: visibleColumns=\(leftTable.tableColumns.filter({ !$0.isHidden }).map(\.identifier.rawValue)), columns=\(leftTable.tableColumns.map(\.identifier.rawValue)), tableWidth=\(leftTable.enclosingScrollView?.contentView.bounds.width ?? -1), f7=\(findView(content, identifier: "commander-f7-button", as: NSButton.self)?.action != nil), parent=\(String(describing: rowIndex(named: "..", in: leftTable))), volume=\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.title ?? "missing")/\(findView(content, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.image != nil), status=\(findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing")", timer: timer)
                     return
                 }
                 if richPaneStatusDeadline == nil { richPaneStatusDeadline = Date().addingTimeInterval(10) }
@@ -2529,6 +2532,7 @@ private final class AppKitSmoke {
         guard let utilityDispatcher = utilityItems.first?.target as? CommandDispatcher else {
             fputs("SMOKE FAIL: utility menu items do not target the command dispatcher.\n", stderr); return false
         }
+        guard verifyMetadataColumnsSmoke(leftPane: leftPane, table: table) else { return false }
         let originalNavigation = leftPane.navigation
         leftPane.onActivate?()
         guard utilityItems.allSatisfy({ utilityDispatcher.validateMenuItem($0) }) else {
@@ -2604,6 +2608,211 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: Compare by Content menu action did not launch for two selected files.\n", stderr); return false
         }
         didStartUtilityComparison = true
+        return true
+    }
+    private func verifyMetadataColumnsSmoke(leftPane: PaneViewController, table: CommanderTableView) -> Bool {
+        guard case .local(let originalLocation) = leftPane.navigation.location else {
+            fputs("SMOKE FAIL: metadata-column smoke did not start in a local pane.\n", stderr)
+            return false
+        }
+        let originalNavigation = leftPane.navigation
+        let originalSort = leftPane.sort
+        let originalColumns = PaneColumn.allCases.filter { column in
+            table.headerView?.menu?.items.first(where: { $0.title == column.title })?.state == .on
+        }
+        let originalSelection = leftPane.selectedEntries.map(\.name)
+        let fixture = leftPath.appendingPathComponent("metadata-smoke", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
+            try Data("metadata kind fixture".utf8).write(to: fixture.appendingPathComponent("z-kind.txt"))
+            try Data("metadata tag fixture".utf8).write(to: fixture.appendingPathComponent("a-tagged.txt"))
+            for (name, width, height) in [("b-small.png", 20, 10), ("c-large.png", 100, 50)] {
+                guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                                    isPlanar: false, colorSpaceName: .deviceRGB,
+                                                    bytesPerRow: 0, bitsPerPixel: 0),
+                      let png = bitmap.representation(using: .png, properties: [:]) else {
+                    throw NSError(domain: "WscommanderAppSmoke", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "Could not generate a PNG metadata fixture."])
+                }
+                try png.write(to: fixture.appendingPathComponent(name))
+            }
+            let taggedURL = fixture.appendingPathComponent("a-tagged.txt")
+            let tagReport = try FileAttributesEditing.apply(
+                to: [taggedURL],
+                changes: FileAttributeChanges(tags: .add(["MetadataSmokeTag"])))
+            guard tagReport.outcomes.first?.succeeded == true else {
+                throw NSError(domain: "WscommanderAppSmoke", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "Could not assign a Finder tag to the metadata fixture."])
+            }
+        } catch {
+            fputs("SMOKE FAIL: could not create metadata column fixtures: \(error.localizedDescription)\n", stderr)
+            try? FileManager.default.removeItem(at: fixture)
+            return false
+        }
+
+        var restored = false
+        func restore() {
+            guard !restored else { return }
+            restored = true
+            leftPane.onColumnsChanged?(originalColumns)
+            leftPane.sort = originalSort
+            leftPane.navigation = originalNavigation
+            leftPane.refresh()
+            let deadline = Date().addingTimeInterval(8)
+            while Date() < deadline {
+                if leftPane.navigation.location.localStandardizedURL == originalLocation.standardizedFileURL,
+                   rowIndex(named: "left-marker.txt", in: table) != nil { break }
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            leftPane.selectEntries(named: Set(originalSelection))
+            try? FileManager.default.removeItem(at: fixture)
+            leftPane.refresh()
+            let rowsDeadline = Date().addingTimeInterval(5)
+            while Date() < rowsDeadline && table.numberOfRows != 4 {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+        }
+        defer { restore() }
+
+        leftPane.onActivate?()
+        leftPane.goToLocation(.local(fixture))
+        let navigationDeadline = Date().addingTimeInterval(8)
+        while Date() < navigationDeadline
+            && (leftPane.navigation.location.localStandardizedURL != fixture.standardizedFileURL || table.numberOfRows < 5) {
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard leftPane.navigation.location.localStandardizedURL == fixture.standardizedFileURL else {
+            fputs("SMOKE FAIL: metadata fixture directory did not load.\n", stderr)
+            return false
+        }
+        let requiredColumns: [PaneColumn] = [.created, .kind, .permissions, .finderTags, .dimensions]
+        for column in requiredColumns {
+            guard let item = table.headerView?.menu?.items.first(where: { $0.title == column.title }),
+                  let action = item.action, let target = item.target else {
+                fputs("SMOKE FAIL: column chooser is missing \(column.title).\n", stderr)
+                return false
+            }
+            if item.state != .on { _ = application.sendAction(action, to: target, from: item) }
+        }
+        func cellText(_ name: String, _ columnID: String) -> String? {
+            guard let row = rowIndex(named: name, in: table),
+                  let column = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == columnID }),
+                  let cell = table.view(atColumn: column, row: row, makeIfNecessary: true) as? NSTableCellView else { return nil }
+            return cell.textField?.stringValue
+        }
+        func pumpUntil(_ condition: () -> Bool) -> Bool {
+            let deadline = Date().addingTimeInterval(8)
+            while Date() < deadline {
+                if condition() { return true }
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            return condition()
+        }
+        guard pumpUntil({
+            let created = cellText("a-tagged.txt", "created")
+            let kind = cellText("a-tagged.txt", "kind")
+            let permissions = cellText("a-tagged.txt", "permissions")
+            let tags = cellText("a-tagged.txt", "finderTags")
+            let dimensions = cellText("b-small.png", "dimensions")
+            return created.map { $0 != "—" && !$0.isEmpty } == true
+                && kind.map { $0 != "—" && !$0.isEmpty } == true
+                && permissions?.range(of: #"^[0-7]{4} \([rwx-]{9}\)$"#, options: .regularExpression) != nil
+                && tags?.contains("MetadataSmokeTag") == true
+                && dimensions == "20 × 10"
+        }) else {
+            fputs("SMOKE FAIL: Created/Kind/Permissions/Finder Tags/Dimensions cells did not resolve: \(cellText("a-tagged.txt", "created") ?? "missing")/\(cellText("a-tagged.txt", "kind") ?? "missing")/\(cellText("a-tagged.txt", "permissions") ?? "missing")/\(cellText("a-tagged.txt", "finderTags") ?? "missing")/\(cellText("b-small.png", "dimensions") ?? "missing").\n", stderr)
+            return false
+        }
+
+        guard let dimensionsHeader = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("dimensions")),
+              let kindHeader = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("kind")) else {
+            fputs("SMOKE FAIL: metadata sort headers were unavailable after enabling columns.\n", stderr)
+            return false
+        }
+        leftPane.tableView(table, didClick: dimensionsHeader)
+        guard pumpUntil({
+            guard let small = rowIndex(named: "b-small.png", in: table),
+                  let large = rowIndex(named: "c-large.png", in: table) else { return false }
+            return small < large && leftPane.sort.column == .dimensions
+        }) else {
+            fputs("SMOKE FAIL: Dimensions sort did not order small PNG before large PNG.\n", stderr)
+            return false
+        }
+        leftPane.tableView(table, didClick: kindHeader)
+        guard pumpUntil({
+            guard let textRow = rowIndex(named: "z-kind.txt", in: table),
+                  let imageRow = rowIndex(named: "c-large.png", in: table),
+                  let textKind = cellText("z-kind.txt", "kind"),
+                  let imageKind = cellText("c-large.png", "kind") else { return false }
+            let expectedTextFirst = textKind.compare(imageKind, options: [.caseInsensitive, .numeric],
+                                                     locale: Locale.current) == .orderedAscending
+            return leftPane.sort.column == .kind && ((expectedTextFirst && textRow < imageRow)
+                || (!expectedTextFirst && imageRow < textRow))
+        }) else {
+            fputs("SMOKE FAIL: Kind sort did not follow localized Kind values.\n", stderr)
+            return false
+        }
+
+        guard let dimensionsIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "dimensions" }),
+              let kindIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "kind" }) else {
+            fputs("SMOKE FAIL: metadata columns could not be found for reordering.\n", stderr)
+            return false
+        }
+        table.moveColumn(dimensionsIndex, toColumn: kindIndex)
+        let reordered = table.tableColumns.compactMap { column -> PaneColumn? in
+            guard !column.isHidden, column.identifier.rawValue != "path" else { return nil }
+            return PaneColumn(rawValue: column.identifier.rawValue)
+        }
+        leftPane.goToLocation(.local(originalLocation))
+        guard let movedDimensions = reordered.firstIndex(of: .dimensions),
+              let movedKind = reordered.firstIndex(of: .kind), movedDimensions < movedKind else {
+            fputs("SMOKE FAIL: dragging Dimensions did not change the visible column order.\n", stderr)
+            return false
+        }
+        guard pumpUntil({ leftPane.navigation.location.localStandardizedURL == originalLocation.standardizedFileURL }) else {
+            fputs("SMOKE FAIL: metadata-column smoke could not return to the original pane location.\n", stderr)
+            return false
+        }
+        leftPane.goToLocation(.local(fixture))
+        guard pumpUntil({
+            guard leftPane.navigation.location.localStandardizedURL == fixture.standardizedFileURL,
+                  rowIndex(named: "z-kind.txt", in: table) != nil else { return false }
+            let current = table.tableColumns.compactMap { column -> PaneColumn? in
+                guard !column.isHidden, column.identifier.rawValue != "path" else { return nil }
+                return PaneColumn(rawValue: column.identifier.rawValue)
+            }
+            return current == reordered
+        }) else {
+            fputs("SMOKE FAIL: reordered columns did not persist across pane reload.\n", stderr)
+            return false
+        }
+
+        let archiveURL = targetPath.appendingPathComponent("typed-smoke.zip")
+        leftPane.goToLocation(.archive(archiveURL: archiveURL, innerPath: ""))
+        guard pumpUntil({ if case .archive = leftPane.navigation.location { return true }; return false }),
+              table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("kind"))?.isHidden == true else {
+            fputs("SMOKE FAIL: archive pane did not hide unsupported metadata columns.\n", stderr)
+            return false
+        }
+        leftPane.goToLocation(.local(fixture))
+        guard pumpUntil({
+            leftPane.navigation.location.localStandardizedURL == fixture.standardizedFileURL
+                && rowIndex(named: "z-kind.txt", in: table) != nil
+        }), let localRow = rowIndex(named: "z-kind.txt", in: table) else {
+            fputs("SMOKE FAIL: metadata-column smoke could not reload/select the local command fixture (location=\(leftPane.router.displayString(for: leftPane.navigation.location)), rows=\(table.numberOfRows)).\n", stderr)
+            return false
+        }
+        leftPane.selectEntries(named: ["z-kind.txt"])
+        guard let downloadItem = findMenuItem(title: "Download Now", in: application.mainMenu),
+              let removeItem = findMenuItem(title: "Remove Download…", in: application.mainMenu),
+              let dispatcher = downloadItem.target as? CommandDispatcher,
+              !dispatcher.validateMenuItem(downloadItem), !dispatcher.validateMenuItem(removeItem) else {
+            fputs("SMOKE FAIL: iCloud download commands were enabled for an ordinary local file.\n", stderr)
+            return false
+        }
+        _ = localRow
+        restore()
         return true
     }
     private func rowIndex(named name: String, in table: NSTableView) -> Int? {
@@ -3389,7 +3598,8 @@ private extension AppKitSmoke {
                 }
                 return false
             }
-            guard leftPane.viewMode == .full, pathColumn.isHidden, table.tableColumns.count == 6,
+            guard leftPane.viewMode == .full, pathColumn.isHidden,
+                  table.tableColumns.filter({ !$0.isHidden && $0.identifier.rawValue != "path" }).count == 5,
                   fullItem.keyEquivalent == "1", fullItem.keyEquivalentModifierMask == [.command, .option],
                   briefItem.keyEquivalent == "2", briefItem.keyEquivalentModifierMask == [.command, .option],
                   thumbnailItem.keyEquivalent == "3", thumbnailItem.keyEquivalentModifierMask == [.command, .option],
@@ -4106,15 +4316,31 @@ private extension AppKitSmoke {
                 return false
             }
             leftPane.onActivate?()
-            window.makeFirstResponder(leftPane.focusView)
-            guard let action = button.action, application.sendAction(action, to: button.target, from: button),
-                  window.firstResponder === panes[1].focusView else {
-                fail("The internal button-bar command did not route through the registry to Switch Panes.", timer: timer)
+            let leftFocusAccepted = window.makeFirstResponder(leftPane.focusView)
+            guard let action = button.action,
+                  application.sendAction(action, to: button.target, from: button) else {
+                fail("The internal button-bar Switch Panes command was not accepted by the registry.", timer: timer)
                 return false
             }
-            guard application.sendAction(action, to: button.target, from: button),
-                  window.firstResponder === leftPane.focusView else {
-                fail("The registry-backed internal button command could not restore the active pane.", timer: timer)
+            let switchDeadline = Date().addingTimeInterval(2)
+            while Date() < switchDeadline && window.firstResponder !== panes[1].focusView {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            guard window.firstResponder === panes[1].focusView else {
+                let target = panes[1].focusView
+                fail("The internal button-bar command did not switch focus (activeLabel=\(panes.map { $0.view.accessibilityLabel() }), firstResponder=\(String(describing: window.firstResponder)), leftFocusAccepted=\(leftFocusAccepted), target=\(type(of: target)), targetWindow=\(target.window === window), targetHidden=\(target.isHidden), targetAccepts=\(target.acceptsFirstResponder), modes=\(panes.map(\.viewMode))).", timer: timer)
+                return false
+            }
+            guard application.sendAction(action, to: button.target, from: button) else {
+                fail("The registry-backed internal button command was not accepted on its return transition.", timer: timer)
+                return false
+            }
+            let restoreDeadline = Date().addingTimeInterval(2)
+            while Date() < restoreDeadline && window.firstResponder !== leftPane.focusView {
+                _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            }
+            guard window.firstResponder === leftPane.focusView else {
+                fail("The registry-backed internal button command did not restore the left pane focus.", timer: timer)
                 return false
             }
             guard let functionBar = findView(workspace.view, identifier: "commander-function-key-bar", as: NSStackView.self) else {
