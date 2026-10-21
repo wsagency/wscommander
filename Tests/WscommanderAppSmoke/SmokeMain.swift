@@ -3287,6 +3287,18 @@ private final class AppKitSmoke {
                 return false
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [self] in
+                mainWindow.makeFirstResponder(table)
+                pane.onActivate?()
+                let currentIndexes = names.compactMap { rowIndex(named: $0, in: table) }
+                guard currentIndexes.count == names.count else {
+                    self.fail("Utility selection disappeared before dispatching \(title).", timer: timer)
+                    return
+                }
+                table.selectRowIndexes(IndexSet(currentIndexes), byExtendingSelection: false)
+                guard Set(pane.selectedEntries.map(\.name)) == Set(names) else {
+                    self.fail("Utility selection changed before dispatching \(title).", timer: timer)
+                    return
+                }
                 guard self.application.sendAction(action, to: target, from: item) else {
                     self.fail("Utility menu action was not handled: \(title).", timer: timer)
                     return
