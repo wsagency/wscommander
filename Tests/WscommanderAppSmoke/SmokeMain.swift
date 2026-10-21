@@ -565,12 +565,9 @@ private final class AppKitSmoke {
                 acknowledgement.performClick(nil)
                 return
             }
-            if utilityDialogScenarioStarted || isRunningPaneInteractionSmoke || paneSourcesPhase == 12,
+            if utilityDialogScenarioStarted || isRunningPaneInteractionSmoke,
                let acknowledgement = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) {
                 acknowledgement.performClick(nil)
-                if let parent = window.sheetParent {
-                    parent.endSheet(window, returnCode: .alertFirstButtonReturn)
-                }
                 return
             }
         }
@@ -1682,6 +1679,7 @@ private final class AppKitSmoke {
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: f5Event(for: window))
             advance(12)
+        case 12:
             let archiveContainsMarker = (try? ZipArchive(url: archiveURL).entries.contains {
                 $0.path == "target-marker.txt"
             }) ?? true
@@ -1691,8 +1689,9 @@ private final class AppKitSmoke {
                 delete.performClick(nil)
                 return
             }
-            if window.attachedSheet != nil { return }
-            waitingForOperationSummaryDismissal = false
+            if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
+                guard acknowledgeOperationSummary(in: window) else { return }
+            }
             if !didRequestArchiveEntryDelete {
                 guard archiveContainsMarker else { return }
                 if !didRefreshArchiveBeforeDelete {
