@@ -4,8 +4,6 @@ import WscommanderCore
 import QuickLookUI
 import QuickLookThumbnailing
 import ImageIO
-import AVFoundation
-import CoreServices
 import UniformTypeIdentifiers
 import os
 
@@ -19,7 +17,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var selectedStatistics = PaneEntryStatistics()
     private var trackedSelectedRows = IndexSet()
     private var visibleRowsRequestID = UUID()
-    private var visibleRowsTask: Task<PreparedVisibleRows, Never>?
+    private var visibleRowsTask: Task<PaneVisibleRowsResult, Never>?
     private var volumeCapacityText = ""
     private var volumeCapacityURL: URL?
     private var volumeCapacityUpdatedAt: Date?
@@ -33,15 +31,12 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var listingTask: Task<Void, Never>?
     private var recursiveSizeTask: Task<Void, Never>?
     private var recursiveSizes: [PaneEntryID: Int64] = [:]
-    private var metadataTasks: [PaneEntryID: Task<Void, Never>] = [:]
+    private var metadataLoader: PaneMetadataLoader!
     private var selectionModel = PaneSelectionModel()
     private var selectedIDs: Set<PaneEntryID> {
         get { selectionModel.selectedIDs }
         set { selectionModel.replaceSelection(with: newValue) }
     }
-    private var metadataCache = PaneMetadataCache<[PaneColumn: String]>(maximumEntries: 512)
-    private var metadataKeyByEntry: [PaneEntryID: LocalMetadataCacheKey] = [:]
-    private var metadataKeyByEntryOrder: [PaneEntryID] = []
     private var pendingSelectionName: String?
     private let directoryWatcher: any DirectoryWatching = FSEventsDirectoryWatcher()
     private var recursiveSizeRequest = UUID()
@@ -197,6 +192,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         super.init(nibName: nil, bundle: nil)
         tabs.restoreRecentLocations(recents)
         listingModel = PaneListingModel(navigation: tabs.activeNavigation)
+        metadataLoader = PaneMetadataLoader()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -1176,69 +1172,39 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         return result
     }
     private func metadataValue(for entry: PaneEntry, column: PaneColumn) -> String {
-        guard case .local(let url) = entry.reference, column != .name else { return "—" }
-        if let key = metadataKeyByEntry[entry.id], let value = metadataCache.value(for: key)?[column] { return value }
-        guard metadataTasks[entry.id] == nil else { return "…" }
         let columns = Set(panelSettings.columns(forPaneID: paneID)).subtracting([.name, .extension, .size, .modified])
-        guard !columns.isEmpty else { return "—" }
-        let requestedGeneration = generation
-        let task = Task.detached(priority: .utility) {
-            loadPaneMetadata(url: url, columns: columns)
-        }
-        metadataTasks[entry.id] = Task { @MainActor [weak self] in
-            let result = await withTaskCancellationHandler {
-                await task.value
-            } onCancel: {
-                task.cancel()
-            }
-            guard let self, !Task.isCancelled, self.generation == requestedGeneration,
-                  let row = self.visibleEntries.firstIndex(where: { $0.id == entry.id }),
-                  case .local(let currentURL) = entry.reference, currentURL == url else { return }
-            let visibleRows = self.table.rows(in: self.table.visibleRect)
-            guard visibleRows.location >= 0, visibleRows.length > 0 else {
-                self.metadataTasks.removeValue(forKey: entry.id)
-                return
-            }
-            let lower = min(visibleRows.location, self.visibleEntries.count)
-            let upper = min(visibleRows.location + visibleRows.length, self.visibleEntries.count)
-            let visibleIDs = Set(self.visibleEntries[lower..<max(lower, upper)].map(\.id))
-            guard PaneMetadataRequestGate.shouldPublish(entryID: entry.id, requestGeneration: requestedGeneration,
-                                                        currentGeneration: self.generation, visibleEntryIDs: visibleIDs) else {
-                self.metadataTasks.removeValue(forKey: entry.id)
-                return
-            }
-            self.metadataTasks.removeValue(forKey: entry.id)
-            if self.metadataKeyByEntry[entry.id] == nil {
-                self.metadataKeyByEntryOrder.append(entry.id)
-                if self.metadataKeyByEntryOrder.count > 512 {
-                    let expired = self.metadataKeyByEntryOrder.removeFirst()
-                    self.metadataKeyByEntry.removeValue(forKey: expired)
+        return metadataLoader.value(
+            for: entry,
+            column: column,
+            columns: columns,
+            generation: generation,
+            currentGeneration: { [weak self] in self?.generation ?? UUID() },
+            visibleEntryIDs: { [weak self] in self?.visibleTableEntryIDs() ?? [] },
+            didLoad: { [weak self] id, values in
+                guard let self, let row = self.visibleEntries.firstIndex(where: { $0.id == id }) else { return }
+                if let sortColumn = PaneVisibleRows.metadataSortColumn(for: self.sort),
+                   values[sortColumn] != nil {
+                    self.updateVisibleRows()
+                } else {
+                    self.table.reloadData(forRowIndexes: IndexSet(integer: row),
+                                          columnIndexes: IndexSet(integersIn: 0..<self.table.numberOfColumns))
                 }
             }
-            self.metadataKeyByEntry[entry.id] = result.key
-            self.metadataCache.insert(result.values, for: result.key)
-            if let sortColumn = metadataSortColumn(self.sort), result.values[sortColumn] != nil {
-                self.updateVisibleRows()
-            } else {
-                self.table.reloadData(forRowIndexes: IndexSet(integer: row),
-                                      columnIndexes: IndexSet(integersIn: 0..<self.table.numberOfColumns))
-            }
-        }
-        return "…"
+        )
+    }
+
+    private func visibleTableEntryIDs() -> Set<PaneEntryID>? {
+        guard !table.isHidden, table.numberOfRows > 0 else { return nil }
+        let visibleRows = table.rows(in: table.visibleRect)
+        guard visibleRows.location >= 0, visibleRows.length > 0 else { return nil }
+        let lower = min(visibleRows.location, visibleEntries.count)
+        let upper = min(visibleRows.location + visibleRows.length, visibleEntries.count)
+        return Set(visibleEntries[lower..<max(lower, upper)].map(\.id))
     }
 
     @objc private func visibleTableRowsDidChange(_ notification: Notification) {
-        guard !table.isHidden, table.numberOfRows > 0 else { return }
-        let visible = table.rows(in: table.visibleRect)
-        guard visible.location >= 0, visible.length > 0 else { return }
-        let lower = min(visible.location, visibleEntries.count)
-        let upper = min(visible.location + visible.length, visibleEntries.count)
-        let visibleIDs = Set(visibleEntries[lower..<max(lower, upper)].map(\.id))
-        let offscreen = metadataTasks.keys.filter { !visibleIDs.contains($0) }
-        for id in offscreen {
-            metadataTasks[id]?.cancel()
-            metadataTasks.removeValue(forKey: id)
-        }
+        guard let visibleEntryIDs = visibleTableEntryIDs() else { return }
+        metadataLoader.cancelOffscreenEntries(visibleEntryIDs)
     }
 
     func numberOfSections(in collectionView: NSCollectionView) -> Int { 1 }
@@ -1566,10 +1532,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private func displayActiveTab() {
         cancelBranchView()
         cancelThumbnailRequests()
-        for task in metadataTasks.values { task.cancel() }
-        metadataTasks.removeAll()
-        metadataKeyByEntry.removeAll()
-        metadataKeyByEntryOrder.removeAll()
+        metadataLoader.invalidateRequests()
         configureTableColumns()
         listingTask?.cancel()
         stopWatching()
@@ -1603,15 +1566,12 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         visibleRowsRequestID = requestID
         let query = filterField.stringValue
         let sortValues: [PaneEntryID: String]
-        if let column = metadataSortColumn(sort) {
-            sortValues = Dictionary(uniqueKeysWithValues: metadataKeyByEntry.compactMap { id, key in
-                if let values = metadataCache.value(for: key), let value = values[column] { return (id, value) }
-                return nil
-            })
+        if let column = PaneVisibleRows.metadataSortColumn(for: sort) {
+            sortValues = metadataLoader.sortValues(for: column)
         } else {
             sortValues = [:]
         }
-        let input = VisibleRowsInput(
+        let input = PaneVisibleRowsInput(
             sourceEntries: sourceEntries,
             showHiddenFiles: showHiddenFiles,
             showOnlySelected: showOnlySelected && branchState == nil,
@@ -1625,8 +1585,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             sortCaseSensitive: panelSettings.sortCaseSensitive,
             preserveInputOrder: branchState != nil
         )
-        if branchState == nil && (sourceEntries.count >= 1_000 || metadataSortColumn(sort) != nil) {
-            let task = Task.detached(priority: .userInitiated) { prepareVisibleRows(input) }
+        if branchState == nil && (sourceEntries.count >= 1_000 || PaneVisibleRows.metadataSortColumn(for: sort) != nil) {
+            let task = Task.detached(priority: .userInitiated) { PaneVisibleRows.prepare(input) }
             visibleRowsTask = task
             status.stringValue = "Preparing view…"
             Task { @MainActor [weak self] in
@@ -1637,10 +1597,10 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             }
             return
         }
-        installVisibleRows(prepareVisibleRows(input), requestID: requestID)
+        installVisibleRows(PaneVisibleRows.prepare(input), requestID: requestID)
     }
 
-    private func installVisibleRows(_ prepared: PreparedVisibleRows, requestID: UUID) {
+    private func installVisibleRows(_ prepared: PaneVisibleRowsResult, requestID: UUID) {
         guard visibleRowsRequestID == requestID, !isUpdatingVisibleRows else { return }
         isUpdatingVisibleRows = true
         defer { isUpdatingVisibleRows = false }
@@ -2045,10 +2005,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         pendingListingPublication = false
         let request = UUID()
         generation = request
-        for task in metadataTasks.values { task.cancel() }
-        metadataTasks.removeAll()
-        metadataKeyByEntry.removeAll()
-        metadataKeyByEntryOrder.removeAll()
+        metadataLoader.invalidateRequests()
         let destination = listingRequest.destination
         refreshVolumeCapacity(for: destination)
         status.stringValue = statusMessage ?? (isNavigation ? "Loading \(router.displayString(for: destination))…" : "Loading…")
@@ -2364,139 +2321,6 @@ private struct BranchViewCompletion: Sendable {
     let inaccessibleDirectories: [URL]
 }
 
-private struct PaneEntryStatistics: Sendable {
-    var entryCount = 0
-    var fileCount = 0
-    var folderCount = 0
-    var totalSize: Int64 = 0
-
-    init(entries: [PaneEntry] = [], recursiveSizes: [PaneEntryID: Int64] = [:]) {
-        for entry in entries { add(entry, recursiveSize: recursiveSizes[entry.id] ?? 0) }
-    }
-
-    mutating func add(_ entry: PaneEntry, recursiveSize: Int64) {
-        guard entry.name != ".." else { return }
-        entryCount += 1
-        if entry.isDirectory {
-            folderCount += 1
-            totalSize = saturatedAdd(totalSize, recursiveSize)
-        } else {
-            fileCount += 1
-            totalSize = saturatedAdd(totalSize, Int64(clamping: entry.size ?? 0))
-        }
-    }
-
-    mutating func remove(_ entry: PaneEntry, recursiveSize: Int64) {
-        guard entry.name != ".." else { return }
-        entryCount = max(0, entryCount - 1)
-        if entry.isDirectory {
-            folderCount = max(0, folderCount - 1)
-            totalSize = max(0, totalSize - recursiveSize)
-        } else {
-            fileCount = max(0, fileCount - 1)
-            totalSize = max(0, totalSize - Int64(clamping: entry.size ?? 0))
-        }
-    }
-
-    private func saturatedAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
-        let (result, overflow) = lhs.addingReportingOverflow(rhs)
-        return overflow ? Int64.max : result
-    }
-}
-
-private struct VisibleRowsInput: Sendable {
-    let sourceEntries: [PaneEntry]
-    let showHiddenFiles: Bool
-    let showOnlySelected: Bool
-    let selectedIDs: Set<PaneEntryID>
-    let query: String
-    let sort: DirectorySort
-    let locale: Locale
-    let recursiveSizes: [PaneEntryID: Int64]
-    let metadataSortValues: [PaneEntryID: String]
-    let directoriesFirst: Bool
-    let sortCaseSensitive: Bool
-    let preserveInputOrder: Bool
-}
-
-private struct PreparedVisibleRows: Sendable {
-    let entries: [PaneEntry]
-    let statistics: PaneEntryStatistics
-}
-
-private func metadataSortColumn(_ sort: DirectorySort) -> PaneColumn? {
-    switch sort.column {
-    case .name, .extension, .size, .date, .attributes: nil
-    default: PaneColumn(rawValue: sort.column.rawValue)
-    }
-}
-private func prepareVisibleRows(_ input: VisibleRowsInput) -> PreparedVisibleRows {
-    var entries: [PaneEntry] = []
-    entries.reserveCapacity(input.sourceEntries.count)
-    for entry in input.sourceEntries {
-        if Task.isCancelled { return PreparedVisibleRows(entries: [], statistics: PaneEntryStatistics()) }
-        guard (input.showHiddenFiles || !entry.name.hasPrefix(".")),
-              (!input.showOnlySelected || input.selectedIDs.contains(entry.id)),
-              (input.query.isEmpty || entry.name.range(of: input.query, options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")) != nil) else { continue }
-        entries.append(entry)
-    }
-    if !input.preserveInputOrder {
-        if input.sort.column == .extension {
-            var decorated = entries.map { ($0, ($0.name as NSString).pathExtension) }
-            decorated.sort {
-                comparePaneEntries($0.0, $1.0, sort: input.sort, locale: input.locale,
-                                   directoriesFirst: input.directoriesFirst, caseSensitive: input.sortCaseSensitive,
-                                   leftExtension: $0.1, rightExtension: $1.1)
-            }
-            entries = decorated.map(\.0)
-        } else {
-            entries.sort {
-                comparePaneEntries($0, $1, sort: input.sort, locale: input.locale,
-                                   directoriesFirst: input.directoriesFirst, caseSensitive: input.sortCaseSensitive,
-                                   leftSortValue: input.metadataSortValues[$0.id], rightSortValue: input.metadataSortValues[$1.id])
-            }
-        }
-    }
-    return PreparedVisibleRows(entries: entries,
-                              statistics: PaneEntryStatistics(entries: entries, recursiveSizes: input.recursiveSizes))
-}
-
-private func comparePaneEntries(_ lhs: PaneEntry, _ rhs: PaneEntry, sort: DirectorySort,
-                                locale: Locale, directoriesFirst: Bool, caseSensitive: Bool,
-                                leftExtension: String? = nil, rightExtension: String? = nil,
-                                leftSortValue: String? = nil, rightSortValue: String? = nil) -> Bool {
-    if directoriesFirst && lhs.isDirectory != rhs.isDirectory { return lhs.isDirectory }
-    if metadataSortColumn(sort) != nil {
-        switch (leftSortValue, rightSortValue) {
-        case (nil, nil): return lhs.name < rhs.name
-        case (nil, _?): return false
-        case (_?, nil): return true
-        default: break
-        }
-    }
-    let options: String.CompareOptions = caseSensitive ? [.numeric] : [.caseInsensitive, .numeric]
-    let comparison: ComparisonResult
-    switch sort.column {
-    case .name:
-        comparison = lhs.name.compare(rhs.name, options: options, locale: locale)
-    case .extension:
-        comparison = (leftExtension ?? "").compare(rightExtension ?? "", options: options, locale: locale)
-    case .size:
-        let left = lhs.size ?? 0, right = rhs.size ?? 0
-        comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
-    case .date:
-        let left = lhs.modifiedAt ?? .distantPast, right = rhs.modifiedAt ?? .distantPast
-        comparison = left == right ? .orderedSame : (left < right ? .orderedAscending : .orderedDescending)
-    case .attributes:
-        comparison = (lhs.attributes ?? "").compare(rhs.attributes ?? "", options: caseSensitive ? [] : [.caseInsensitive], locale: locale)
-    default:
-        comparison = (leftSortValue ?? "").compare(rightSortValue ?? "", options: options, locale: locale)
-    }
-    if comparison == .orderedSame {
-        return lhs.name < rhs.name
-    }
-    return sort.ascending ? comparison == .orderedAscending : comparison == .orderedDescending
-}
 
 private func pngData(from image: CGImage) -> Data? {
     let mutableData = NSMutableData()
@@ -2511,128 +2335,3 @@ private func pngData(from image: CGImage) -> Data? {
     return mutableData as Data
 }
 
-private struct PaneMetadataResult: Sendable {
-    let key: LocalMetadataCacheKey
-    let values: [PaneColumn: String]
-}
-
-private func loadPaneMetadata(url: URL, columns: Set<PaneColumn>) -> PaneMetadataResult {
-    let path = url.standardizedFileURL.path
-    let attributes = try? FileManager.default.attributesOfItem(atPath: path)
-    var fileStat = stat()
-    _ = lstat(path, &fileStat)
-    let modificationTime = (attributes?[.modificationDate] as? Date)?.timeIntervalSince1970
-        ?? TimeInterval(fileStat.st_mtimespec.tv_sec) + TimeInterval(fileStat.st_mtimespec.tv_nsec) / 1_000_000_000
-    let key = LocalMetadataCacheKey(path: path, inode: UInt64(fileStat.st_ino), modificationTime: modificationTime)
-    if Task.isCancelled { return PaneMetadataResult(key: key, values: [:]) }
-    let inICloudDrive = UbiquitousContainerPath.isInside(path: path, homeDirectory: NSHomeDirectory())
-    var resourceKeys: Set<URLResourceKey> = []
-    if columns.contains(.created) { resourceKeys.insert(.creationDateKey) }
-    if columns.contains(.accessed) { resourceKeys.insert(.contentAccessDateKey) }
-    if columns.contains(.dateAdded) { resourceKeys.insert(.addedToDirectoryDateKey) }
-    if columns.contains(.kind) { resourceKeys.insert(.localizedTypeDescriptionKey) }
-    if columns.contains(.finderTags) { resourceKeys.insert(.tagNamesKey) }
-    if inICloudDrive && columns.contains(.iCloudStatus) {
-        resourceKeys.formUnion([.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey,
-                                .ubiquitousItemIsDownloadingKey, .ubiquitousItemIsUploadedKey,
-                                .ubiquitousItemHasUnresolvedConflictsKey])
-    }
-    let resources = resourceKeys.isEmpty ? nil : try? url.resourceValues(forKeys: resourceKeys)
-    if Task.isCancelled { return PaneMetadataResult(key: key, values: [:]) }
-    var values: [PaneColumn: String] = [:]
-    if columns.contains(.modified) { values[.modified] = (attributes?[.modificationDate] as? Date).map(metadataDate) ?? "—" }
-    if columns.contains(.created) { values[.created] = resources?.creationDate.map(metadataDate) ?? "—" }
-    if columns.contains(.accessed) { values[.accessed] = resources?.contentAccessDate.map(metadataDate) ?? "—" }
-    if columns.contains(.dateAdded) { values[.dateAdded] = resources?.addedToDirectoryDate.map(metadataDate) ?? "—" }
-    if columns.contains(.kind) {
-        let kindType: UTType? = fileStat.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
-            ? .folder : UTType(filenameExtension: url.pathExtension)
-        values[.kind] = kindType?.localizedDescription ?? resources?.localizedTypeDescription ?? "—"
-    }
-    if columns.contains(.attributes) { values[.attributes] = "" }
-    if columns.contains(.permissions) {
-        let mode = UInt32(fileStat.st_mode) & 0o7777
-        values[.permissions] = String(format: "%04o (%@%@%@%@%@%@%@%@%@)", mode,
-                                      mode & 0o400 != 0 ? "r" : "-", mode & 0o200 != 0 ? "w" : "-", mode & 0o100 != 0 ? "x" : "-",
-                                      mode & 0o040 != 0 ? "r" : "-", mode & 0o020 != 0 ? "w" : "-", mode & 0o010 != 0 ? "x" : "-",
-                                      mode & 0o004 != 0 ? "r" : "-", mode & 0o002 != 0 ? "w" : "-", mode & 0o001 != 0 ? "x" : "-")
-    }
-    if columns.contains(.owner) { values[.owner] = attributes?[.ownerAccountName] as? String ?? "—" }
-    if columns.contains(.group) { values[.group] = attributes?[.groupOwnerAccountName] as? String ?? "—" }
-    if columns.contains(.finderTags) {
-        let tagNames = resources?.tagNames ?? []
-        values[.finderTags] = tagNames.isEmpty ? "—" : tagNames.map { "● \($0)" }.joined(separator: " ")
-    }
-        if Task.isCancelled { return PaneMetadataResult(key: key, values: [:]) }
-    if columns.contains(.dimensions) {
-        if let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-           let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
-           let width = properties[kCGImagePropertyPixelWidth] as? Int,
-           let height = properties[kCGImagePropertyPixelHeight] as? Int {
-            values[.dimensions] = "\(width) × \(height)"
-        } else { values[.dimensions] = "—" }
-    }
-        if Task.isCancelled { return PaneMetadataResult(key: key, values: [:]) }
-    if columns.contains(.duration) {
-        let duration = metadataDuration(url: url)
-        values[.duration] = duration.map { String(format: "%d:%02d", Int($0) / 60, Int($0) % 60) } ?? "—"
-    }
-        if Task.isCancelled { return PaneMetadataResult(key: key, values: [:]) }
-    if columns.contains(.version) {
-        let bundle = Bundle(url: url)
-        values[.version] = bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-            ?? bundle?.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
-    }
-    if columns.contains(.itemCount) {
-        if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-           let children = try? FileManager.default.contentsOfDirectory(atPath: path) {
-            values[.itemCount] = String(children.count)
-        } else { values[.itemCount] = "—" }
-    }
-    if columns.contains(.iCloudStatus) {
-        values[.iCloudStatus] = ubiquitousStatus(resources)
-    }
-    return PaneMetadataResult(key: key, values: values)
-}
-
-private func metadataDate(_ date: Date) -> String {
-    let formatter = DateFormatter()
-    formatter.dateStyle = .short
-    formatter.timeStyle = .short
-    return formatter.string(from: date)
-}
-
-private func metadataDuration(url: URL) -> Double? {
-    if let item = MDItemCreate(kCFAllocatorDefault, url.path as CFString),
-       let value = MDItemCopyAttribute(item, kMDItemDurationSeconds) as? NSNumber,
-       value.doubleValue.isFinite {
-        return value.doubleValue
-    }
-    let asset = AVURLAsset(url: url)
-    let seconds = asset.duration.seconds
-    return seconds.isFinite && seconds > 0 ? seconds : nil
-}
-
-private func ubiquitousStatus(_ resources: URLResourceValues?) -> String {
-    let downloadingStatus: String?
-    switch resources?.ubiquitousItemDownloadingStatus {
-    case .current: downloadingStatus = "current"
-    case .notDownloaded: downloadingStatus = "notDownloaded"
-    case .downloaded: downloadingStatus = "downloaded"
-    default: downloadingStatus = nil
-    }
-    let status = UbiquitousItemStatus.map(
-        isUbiquitous: resources?.isUbiquitousItem == true,
-        downloadingStatus: downloadingStatus,
-        isDownloading: resources?.ubiquitousItemIsDownloading == true,
-        isUploaded: resources?.ubiquitousItemIsUploaded ?? true,
-        hasUnresolvedConflicts: resources?.ubiquitousItemHasUnresolvedConflicts == true)
-    return switch status {
-    case .notUbiquitous: "—"
-    case .notDownloaded: "Not downloaded"
-    case .downloading: "Downloading"
-    case .downloaded: "Downloaded"
-    case .uploading: "Uploading"
-    case .conflict: "Conflict"
-    }
-}

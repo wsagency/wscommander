@@ -174,6 +174,111 @@ final class PaneSelectionModelTests: XCTestCase {
     }
 }
 
+final class PaneVisibleRowsTests: XCTestCase {
+    private func entry(_ name: String, kind: PaneEntryKind = .file, size: UInt64? = 1) -> PaneEntry {
+        let path = "/tmp/\(name)"
+        let url = URL(fileURLWithPath: path, isDirectory: kind == .directory)
+        return PaneEntry(id: .local(path), reference: .local(url), name: name, kind: kind,
+                         size: size, modifiedAt: nil)
+    }
+
+    func testFiltersHiddenSelectionAndNameQueryBeforeSorting() {
+        let hidden = entry(".hidden")
+        let first = entry("alpha.txt")
+        let second = entry("beta.txt")
+        let input = PaneVisibleRowsInput(
+            sourceEntries: [hidden, second, first],
+            showHiddenFiles: false,
+            showOnlySelected: true,
+            selectedIDs: [hidden.id, first.id],
+            query: "ALP",
+            sort: .nameDescending,
+            locale: Locale(identifier: "en_US_POSIX"),
+            recursiveSizes: [:],
+            metadataSortValues: [:],
+            directoriesFirst: false,
+            sortCaseSensitive: false,
+            preserveInputOrder: false
+        )
+
+        XCTAssertEqual(PaneVisibleRows.prepare(input).entries.map(\.name), ["alpha.txt"])
+    }
+
+    func testSortsDirectoriesFirstAndNaturalNames() {
+        let entries = [
+            entry("file10.txt"),
+            entry("file2.txt"),
+            entry("folder", kind: .directory, size: 0),
+            entry("Alpha.txt")
+        ]
+        let input = PaneVisibleRowsInput(
+            sourceEntries: entries,
+            showHiddenFiles: true,
+            showOnlySelected: false,
+            selectedIDs: [],
+            query: "",
+            sort: .nameAscending,
+            locale: Locale(identifier: "en_US_POSIX"),
+            recursiveSizes: [:],
+            metadataSortValues: [:],
+            directoriesFirst: true,
+            sortCaseSensitive: false,
+            preserveInputOrder: false
+        )
+
+        XCTAssertEqual(PaneVisibleRows.prepare(input).entries.map(\.name),
+                       ["folder", "Alpha.txt", "file2.txt", "file10.txt"])
+    }
+
+    func testMetadataSortUsesValuesAndPlacesUnavailableValuesLast() {
+        let alpha = entry("alpha.txt")
+        let beta = entry("beta.txt")
+        let gamma = entry("gamma.txt")
+        let input = PaneVisibleRowsInput(
+            sourceEntries: [alpha, beta, gamma],
+            showHiddenFiles: true,
+            showOnlySelected: false,
+            selectedIDs: [],
+            query: "",
+            sort: .kindAscending,
+            locale: Locale(identifier: "en_US_POSIX"),
+            recursiveSizes: [:],
+            metadataSortValues: [alpha.id: "zeta", beta.id: "alpha"],
+            directoriesFirst: false,
+            sortCaseSensitive: false,
+            preserveInputOrder: false
+        )
+
+        XCTAssertEqual(PaneVisibleRows.prepare(input).entries.map(\.name), ["beta.txt", "alpha.txt", "gamma.txt"])
+    }
+
+    func testStatisticsExcludeParentRowAndUseRecursiveDirectorySizes() {
+        let parent = entry("..", kind: .directory, size: 0)
+        let folder = entry("folder", kind: .directory, size: 0)
+        let file = entry("file.txt", size: 5)
+        let input = PaneVisibleRowsInput(
+            sourceEntries: [parent, folder, file],
+            showHiddenFiles: true,
+            showOnlySelected: false,
+            selectedIDs: [],
+            query: "",
+            sort: .nameAscending,
+            locale: Locale(identifier: "en_US_POSIX"),
+            recursiveSizes: [folder.id: 7],
+            metadataSortValues: [:],
+            directoriesFirst: false,
+            sortCaseSensitive: false,
+            preserveInputOrder: true
+        )
+        let result = PaneVisibleRows.prepare(input)
+
+        XCTAssertEqual(result.statistics.entryCount, 2)
+        XCTAssertEqual(result.statistics.folderCount, 1)
+        XCTAssertEqual(result.statistics.fileCount, 1)
+        XCTAssertEqual(result.statistics.totalSize, 12)
+    }
+}
+
 final class DirectoryViewTests: XCTestCase {
     func testSortingIsDeterministicAndDirectoriesPrecedeFiles() {
         let entries = [
