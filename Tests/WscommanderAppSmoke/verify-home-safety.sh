@@ -1,9 +1,24 @@
 #!/bin/bash
 set -euo pipefail
 
-if [[ $# -ne 1 || ! -x "$1" ]]; then
-  echo "usage: $0 /path/to/WscommanderAppSmoke" >&2
+if [[ ( $# -ne 1 && $# -ne 3 ) || ! -x "$1" ]]; then
+  echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs]" >&2
   exit 2
+fi
+phase_args=()
+phase_requested=0
+if [[ $# -eq 3 ]]; then
+  if [[ "$2" != "--phase" ]]; then
+    echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs]" >&2
+    exit 2
+  fi
+  case "$3" in
+    pane-sources|pane-status|pane-interactions|search|utility-dialogs)
+      phase_args=(--phase "$3")
+      phase_requested=1
+      ;;
+    *) echo "unknown smoke phase: $3" >&2; exit 2 ;;
+  esac
 fi
 smoke_binary="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 ordinary_home="$(mktemp -d "${TMPDIR:-/tmp}/wscommander-home-safety.XXXXXX")"
@@ -44,7 +59,11 @@ mkdir -p "$ordinary_home/Library/Application Support/Wscommander"
 printf '%s\n' 'ordinary-home-marker' > "$ordinary_home/marker.txt"
 printf '%s\n' 'preexisting-workspace-sentinel' > "$ordinary_home/Library/Application Support/Wscommander/workspace.json"
 
-HOME="$ordinary_home" CFFIXED_USER_HOME="$ordinary_home" WSCOMMANDER_SMOKE_HOME="$smoke_home" "$smoke_binary" >"$output_file" 2>&1 &
+if (( phase_requested )); then
+  HOME="$ordinary_home" CFFIXED_USER_HOME="$ordinary_home" WSCOMMANDER_SMOKE_HOME="$smoke_home" "$smoke_binary" "${phase_args[@]}" >"$output_file" 2>&1 &
+else
+  HOME="$ordinary_home" CFFIXED_USER_HOME="$ordinary_home" WSCOMMANDER_SMOKE_HOME="$smoke_home" "$smoke_binary" >"$output_file" 2>&1 &
+fi
 smoke_pid=$!
 if wait "$smoke_pid"; then
   smoke_status=0
@@ -57,7 +76,9 @@ if (( smoke_status != 0 )); then
 fi
 cat "$output_file"
 output_printed=1
-grep -Fq 'SMOKE PASS:' "$output_file" || { echo 'SMOKE FAIL: expected normal smoke pass' >&2; exit 1; }
+expected_pass_marker='SMOKE PASS:'
+if (( phase_requested )); then expected_pass_marker='SMOKE PHASE PASS:'; fi
+grep -Fq "$expected_pass_marker" "$output_file" || { echo 'SMOKE FAIL: expected pass marker for the requested run' >&2; exit 1; }
 
 owned_home="$(awk -F= '$1 == "SMOKE_OWNED_HOME" { print substr($0, index($0, "=") + 1); exit }' "$output_file")"
 [[ "$owned_home" == "$smoke_home" ]] || { echo 'SMOKE FAIL: smoke did not report the runner-owned home.' >&2; exit 1; }

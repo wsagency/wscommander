@@ -5,6 +5,14 @@ import Foundation
 import WscommanderCore
 import PDFKit
 
+private enum SmokePhase: String {
+    case paneSources = "pane-sources"
+    case utilityDialogs = "utility-dialogs"
+    case search = "search"
+    case paneStatus = "pane-status"
+    case paneInteractions = "pane-interactions"
+}
+
 private struct OwnedSmokeHome {
     let path: String
     private let device: dev_t
@@ -82,6 +90,17 @@ enum WscommanderAppSmoke {
     }
 
     private static func run() -> Int32 {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        let requestedPhase: SmokePhase?
+        if arguments.isEmpty {
+            requestedPhase = nil
+        } else if arguments.count == 2, arguments[0] == "--phase",
+                  let phase = SmokePhase(rawValue: arguments[1]) {
+            requestedPhase = phase
+        } else {
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs]\n", stderr)
+            return 2
+        }
         let temporaryDirectory = FileManager.default.temporaryDirectory
         let initialCommandFiles = Set(((try? FileManager.default.contentsOfDirectory(at: temporaryDirectory,
                                                                                      includingPropertiesForKeys: nil)) ?? [])
@@ -170,11 +189,12 @@ enum WscommanderAppSmoke {
             }
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
-            try runBatchRenameEndToEndSmoke(home: home)
+            if requestedPhase == nil { try runBatchRenameEndToEndSmoke(home: home) }
             let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation,
                                     rightPath: rightLocation, targetPath: targetLocation,
                                     archiveURL: archiveURL, tarGzipArchiveURL: tarGzipArchiveURL,
-                                    cpioArchiveURL: cpioArchiveURL, remoteRoot: remoteRoot, remoteProfile: remoteProfile)
+                                    cpioArchiveURL: cpioArchiveURL, remoteRoot: remoteRoot,
+                                    remoteProfile: remoteProfile, requestedPhase: requestedPhase)
             smoke.start()
             application.run()
             guard hasNoNewCommandFiles() else {
@@ -307,6 +327,7 @@ private final class AppKitSmoke {
     private let cpioArchiveURL: URL
     private let remoteRoot: URL
     private let remoteProfile: RemoteConnectionProfile
+    private let requestedPhase: SmokePhase?
     private var smokeOutput: URL { targetPath.appendingPathComponent("smoke-output", isDirectory: true) }
     private var tarGzipOutput: URL { targetPath.appendingPathComponent("tar-gzip-output", isDirectory: true) }
     private var uploadSource: URL { targetPath.appendingPathComponent("upload-source", isDirectory: true) }
@@ -386,6 +407,7 @@ private final class AppKitSmoke {
     private var didVerifyUtilityComparison = false
     private var didSubmitSearch = false
     private var searchRequestedAt: Date?
+    private var searchCompletionGenerationBeforeSubmit: UInt64 = 0
     private var didStartUtilityAttributes = false
     private var didRevealSearchResult = false
     private var searchRevealRequestedAt: Date?
@@ -407,7 +429,16 @@ private final class AppKitSmoke {
     private var indexedSearchWindow: SearchWindowController?
     private var didSubmitIndexedSearch = false
     private var indexedProbeStartedAt: Date?
+    private var indexedSearchGenerationBeforeSubmit: UInt64 = 0
     private var indexedSearchResultCount: Int?
+    private var phaseSearchController: SearchWindowController?
+    private var phaseSearchObserver: UUID?
+    private var phaseSearchGeneration: UInt64 = 0
+    private var phaseSearchStartedAt: Date?
+    private var phaseSearchResult: SearchReadinessSnapshot?
+    private var paneStatusGeneration: UInt64 = 0
+    private var paneStatusStartedAt: Date?
+    private var paneInteractionsStartedAt: Date?
     private var didOpenBatchRename = false
     private var didSetBatchPrefix = false
     private var didRepeatBatchOpen = false
@@ -433,6 +464,11 @@ private final class AppKitSmoke {
     private var didVerifyQueuedCopies = false
     private var didVerifyExternalFSEvents = false
     private var paneSourcesPhase = 0
+    private var uploadTerminalGeneration: UInt64 = 0
+    private var downloadTerminalGeneration: UInt64 = 0
+    private var downloadDestinationListingGeneration: UInt64 = 0
+    private var downloadDestinationNavigationGeneration: UInt64 = 0
+    private var didRequestDownloadDestinationNavigation = false
     private var didRequestArchiveEntryDelete = false
     private var didRefreshArchiveBeforeDelete = false
     private var didCompletePaneSourcesSmoke = false
@@ -470,7 +506,7 @@ private final class AppKitSmoke {
 
     init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL,
          targetPath: URL, archiveURL: URL, tarGzipArchiveURL: URL, cpioArchiveURL: URL,
-         remoteRoot: URL, remoteProfile: RemoteConnectionProfile) {
+         remoteRoot: URL, remoteProfile: RemoteConnectionProfile, requestedPhase: SmokePhase?) {
         self.application = application
         self.appDelegate = appDelegate
         self.leftPath = leftPath
@@ -481,6 +517,7 @@ private final class AppKitSmoke {
         self.cpioArchiveURL = cpioArchiveURL
         self.remoteRoot = remoteRoot
         self.remoteProfile = remoteProfile
+        self.requestedPhase = requestedPhase
     }
     func start() {
         let mainTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
@@ -498,19 +535,64 @@ private final class AppKitSmoke {
         utilityModalAutomationTimer = modalTimer
         RunLoop.main.add(modalTimer, forMode: .common)
         RunLoop.main.add(modalTimer, forMode: .modalPanel)
-        let fixtureRoot = leftPath.deletingLastPathComponent()
-        let engineTask = Task.detached { try await verifyUtilityEnginePaths(in: fixtureRoot) }
-        Task { @MainActor [weak self] in
-            do {
-                try await engineTask.value
-                self?.didCompleteUtilityEngineChecks = true
-            } catch {
-                self?.utilityEngineFailure = error.localizedDescription
+        if requestedPhase == nil {
+            let fixtureRoot = leftPath.deletingLastPathComponent()
+            let engineTask = Task.detached { try await verifyUtilityEnginePaths(in: fixtureRoot) }
+            Task { @MainActor [weak self] in
+                do {
+                    try await engineTask.value
+                    self?.didCompleteUtilityEngineChecks = true
+                } catch {
+                    self?.utilityEngineFailure = error.localizedDescription
+                }
             }
+            startSupersededFailureRegression()
+            return
         }
-        startSupersededFailureRegression()
-    }
+        paneViewsStage = 10
+        didCompleteNetworkVolumeSmoke = true
+        didCompleteAdvancedComponentsSmoke = true
+        didCompleteExternalOpenSmoke = true
+        didCheckUtilityMenuItems = true
+        didCompleteUtilityEngineChecks = true
+        didCompleteSupersededFailureRegression = true
+        if requestedPhase == .utilityDialogs {
+            didCompletePaneSourcesSmoke = true
+        } else if requestedPhase == .search || requestedPhase == .paneStatus || requestedPhase == .paneInteractions {
+            didCompletePaneSourcesSmoke = true
+        }
 
+    }
+    private func beginPaneStatusReadinessPhase() {
+        let pane = appDelegate.leftPane!
+        paneStatusGeneration = pane.listingSnapshot.generation
+        paneStatusStartedAt = Date()
+        pane.refresh()
+    }
+    private func beginSearchReadinessPhase(timer: Timer) {
+        let controller = SearchWindowController(root: uploadSource, commandDispatcher: appDelegate.commandDispatcher)
+        phaseSearchController = controller
+        controller.showWindow(self)
+        phaseSearchGeneration = controller.completedSearchGeneration
+        phaseSearchStartedAt = Date()
+        phaseSearchObserver = controller.observeReadiness { [weak self] snapshot in
+            guard let self, snapshot.completedGeneration > self.phaseSearchGeneration else { return }
+            self.phaseSearchResult = snapshot
+        }
+        guard let window = controller.window,
+              let content = window.contentView,
+              let query = findView(content, identifier: "search-query-field", as: NSSearchField.self),
+              let action = query.action else {
+            fail("Isolated search phase did not expose its query field/action.", timer: timer)
+            return
+        }
+        query.stringValue = "*marker*"
+        window.makeFirstResponder(query)
+        guard application.sendAction(action, to: query.target, from: query) else {
+            fail("Isolated search phase could not submit its query.", timer: timer)
+            return
+        }
+    }
     private func automateUtilityModal() {
         var modalWindows = application.windows.filter(\.isVisible).flatMap { window in
             [window, window.attachedSheet].compactMap { $0 }.filter(\.isVisible)
@@ -574,6 +656,99 @@ private final class AppKitSmoke {
     }
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
+        if requestedPhase == .paneInteractions {
+            let started = paneInteractionsStartedAt ?? Date()
+            paneInteractionsStartedAt = started
+            guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+                  let content = mainWindow.contentView,
+                  let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+                  let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self),
+                  appDelegate.leftPane != nil, appDelegate.rightPane != nil else {
+                if Date().timeIntervalSince(started) > 30 {
+                    fail("Pane interaction phase did not expose both panes within 30 seconds.", timer: timer)
+                }
+                return
+            }
+            let leftPane = appDelegate.leftPane!
+            let rightPane = appDelegate.rightPane!
+            guard leftPane.listingSnapshot.generation > 0, rightPane.listingSnapshot.generation > 0,
+                  !leftPane.isListingInProgress, !rightPane.isListingInProgress else {
+                if Date().timeIntervalSince(started) > 30 {
+                    fail("Pane interaction phase timed out waiting for initial listings: left=\(leftPane.listingSnapshot.generation)/\(leftPane.isListingInProgress), right=\(rightPane.listingSnapshot.generation)/\(rightPane.isListingInProgress).", timer: timer)
+                }
+                return
+            }
+            fputs("SMOKE_PHASE pane-interactions: entered with committed initial listings.\n", stderr)
+            isRunningPaneInteractionSmoke = true
+            let interactionSmokePassed = verifyPaneInteractionSmoke(leftPane: leftPane, rightPane: rightPane,
+                                                                    leftTable: leftTable, rightTable: rightTable)
+            fputs("SMOKE_PHASE pane-interactions: interaction helper returned.\n", stderr)
+            isRunningPaneInteractionSmoke = false
+            guard interactionSmokePassed else {
+                fail("Pane interaction phase failed its clipboard, cursor, selection, or compare assertions.", timer: timer)
+                return
+            }
+            succeeded = true
+            print("SMOKE PHASE PASS: pane-interactions (selection activation, cursor, clipboard, and compare)")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
+            return
+        }
+        if requestedPhase == .search {
+            if phaseSearchController == nil {
+                guard appDelegate.commandDispatcher != nil else { return }
+                beginSearchReadinessPhase(timer: timer)
+                return
+            }
+            guard let snapshot = phaseSearchResult else {
+                if let phaseSearchStartedAt, Date().timeIntervalSince(phaseSearchStartedAt) > 30 {
+                    fail("Search phase timed out: generation=\(phaseSearchController?.readinessSnapshot.completedGeneration ?? 0), expected>\(phaseSearchGeneration), rows=\(phaseSearchController?.readinessSnapshot.resultCount ?? -1), status=\(phaseSearchController?.readinessSnapshot.status ?? "missing").", timer: timer)
+                }
+                return
+            }
+            guard snapshot.resultCount == 1, !snapshot.isSearching,
+                  snapshot.status.contains("1 results · Complete results") else {
+                fail("Search phase returned unexpected terminal results: rows=\(snapshot.resultCount), status=\(snapshot.status).", timer: timer)
+                return
+            }
+            phaseSearchController?.close()
+            if let phaseSearchObserver { phaseSearchController?.removeReadinessObserver(phaseSearchObserver) }
+            succeeded = true
+            print("SMOKE PHASE PASS: search results committed with one matching result")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
+            return
+        }
+        if requestedPhase == .paneStatus {
+            if paneStatusStartedAt == nil {
+                guard appDelegate.leftPane != nil else { return }
+                beginPaneStatusReadinessPhase()
+                return
+            }
+            let pane = appDelegate.leftPane!
+            let status = findView(pane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing"
+            let expectedSummary = "0 B / 43 B in 0 / 2 files, 0 / 1 folders"
+            if pane.listingSnapshot.generation > paneStatusGeneration && !pane.isListingInProgress {
+                pane.updateStatus()
+            }
+            if status.contains(expectedSummary), !status.contains("Zero KB"),
+               let summaryRange = status.range(of: expectedSummary),
+               status[summaryRange.upperBound...].contains(" free of ") {
+                succeeded = true
+                print("SMOKE PHASE PASS: pane-status (listing statistics and volume capacity)")
+                fflush(stdout)
+                timer.invalidate()
+                utilityModalAutomationTimer?.invalidate()
+                stopApplication()
+            } else if let paneStatusStartedAt, Date().timeIntervalSince(paneStatusStartedAt) > 30 {
+                fail("Pane status phase did not publish the expected summary and capacity: listingGeneration=\(pane.listingSnapshot.generation), loading=\(pane.isListingInProgress), status=\(status).", timer: timer)
+            }
+            return
+        }
         guard Date() < deadline else {
             let mainWindow = application.windows.first(where: { $0.title == "Wscommander" })
             let attachedSheetTitle = mainWindow?.attachedSheet?.title ?? "none"
@@ -628,6 +803,10 @@ private final class AppKitSmoke {
             fail("AppKit smoke could not find the two pane tables in the workspace view.", timer: timer)
             return
         }
+        if requestedPhase == .utilityDialogs, !utilityDialogScenarioStarted {
+            beginUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer)
+            return
+        }
         if paneViewsStage != 10 {
             guard advancePaneViewModesSmoke(window: window, workspace: workspace, panes: panes, timer: timer) else { return }
         }
@@ -678,7 +857,11 @@ private final class AppKitSmoke {
         if utilityDialogScenarioStarted {
             if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
                 succeeded = true
-                print("SMOKE PASS: external open/reveal routing and bundle declarations (callback-level; Finder Services menu and Dock drops unobserved); hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO browsing/extraction; F5 add/F8 delete within ZIP; nested-archive navigation; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
+                if requestedPhase == .utilityDialogs {
+                    print("SMOKE PHASE PASS: utility-dialogs (including expanded duplicate outline selection)")
+                } else {
+                    print("SMOKE PASS: external open/reveal routing and bundle declarations (callback-level; Finder Services menu and Dock drops unobserved); hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO browsing/extraction; F5 add/F8 delete within ZIP; nested-archive navigation; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
+                }
                 fflush(stdout)
                 timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
             }
@@ -687,6 +870,15 @@ private final class AppKitSmoke {
         guard didCompleteSupersededFailureRegression else { return }
         if !didCompletePaneSourcesSmoke {
             advancePaneSourcesSmoke(window: window, panes: panes, leftTable: leftTable, rightTable: rightTable, timer: timer)
+            return
+        }
+        if requestedPhase == .paneSources, didCompletePaneSourcesSmoke {
+            succeeded = true
+            print("SMOKE PHASE PASS: pane-sources (archive navigation, transfers, and SFTP disconnect)")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
             return
         }
         if didVerifyQueuedCopies {
@@ -1141,12 +1333,12 @@ private final class AppKitSmoke {
                   let searchWindow = controller.window,
                   let content = searchWindow.contentView,
                   let query = findView(content, identifier: "search-query-field", as: NSSearchField.self),
-                  let results = findView(content, identifier: "search-results-table", as: NSTableView.self),
                   let mode = findView(content, identifier: "search-mode-choice", as: NSSegmentedControl.self) else { return }
             if !didSubmitIndexedSearch {
                 mode.selectedSegment = 1
                 searchWindow.makeFirstResponder(query)
                 query.stringValue = "boot"
+                indexedSearchGenerationBeforeSubmit = controller.completedSearchGeneration
                 guard let action = query.action,
                       application.sendAction(action, to: query.target, from: query) else {
                     fail("The indexed Spotlight search action was not delivered.", timer: timer)
@@ -1155,16 +1347,19 @@ private final class AppKitSmoke {
                 indexedProbeStartedAt = Date()
                 didSubmitIndexedSearch = true
             }
-            let status = findView(content, identifier: "search-status-label", as: NSTextField.self)?.stringValue ?? ""
-            let finished = status.contains("Indexed results (eventually consistent)")
-            if results.numberOfRows > 0 || finished {
-                indexedSearchResultCount = results.numberOfRows
-            } else if let indexedProbeStartedAt, Date().timeIntervalSince(indexedProbeStartedAt) >= 5 {
-                indexedSearchResultCount = 0
-            } else {
+            let readiness = controller.readinessSnapshot
+            guard readiness.completedGeneration > indexedSearchGenerationBeforeSubmit else {
+                if let indexedProbeStartedAt, Date().timeIntervalSince(indexedProbeStartedAt) >= 30 {
+                    fail("Indexed search did not report terminal readiness: status=\(readiness.status), rows=\(readiness.resultCount), searching=\(readiness.isSearching).", timer: timer)
+                }
                 return
             }
-            indexedSearchResultCount = results.numberOfRows
+            guard !readiness.isSearching,
+                  readiness.status.contains("Indexed results (eventually consistent)") else {
+                fail("Indexed search ended without its expected result status: \(readiness.status).", timer: timer)
+                return
+            }
+            indexedSearchResultCount = readiness.resultCount
             didCompleteIndexedSearch = true
             indexedSearchWindow?.close()
             indexedSearchWindow = nil
@@ -1207,6 +1402,7 @@ private final class AppKitSmoke {
             if !didRevealSearchResult {
                 guard let searchWindow = application.windows.first(where: { $0.title == "Search" && $0.isVisible }),
                       let searchContent = searchWindow.contentView,
+                      let searchController = searchWindow.windowController as? SearchWindowController,
                       let queryField = findView(searchContent, identifier: "search-query-field", as: NSSearchField.self),
                       let rootChoice = findView(searchContent, identifier: "search-root-choice", as: NSPopUpButton.self),
                       let resultsTable = findView(searchContent, identifier: "search-results-table", as: NSTableView.self),
@@ -1219,6 +1415,7 @@ private final class AppKitSmoke {
                     rootChoice.selectItem(at: 1)
                     searchWindow.makeFirstResponder(queryField)
                     queryField.stringValue = "*marker*"
+                    searchCompletionGenerationBeforeSubmit = searchController.completedSearchGeneration
                     guard let action = queryField.action,
                           application.sendAction(action, to: queryField.target, from: queryField) else {
                         fail("The native search query action was not delivered.", timer: timer)
@@ -1228,11 +1425,15 @@ private final class AppKitSmoke {
                     searchRequestedAt = Date()
                 }
                 guard didSubmitSearch else { return }
-                if resultsTable.numberOfRows != 1 {
-                    if let searchRequestedAt, Date().timeIntervalSince(searchRequestedAt) > 5 {
-                        let searchStatus = findView(searchContent, identifier: "search-status-label", as: NSTextField.self)?.stringValue ?? "missing"
-                        fail("Selected-root search result count=\(resultsTable.numberOfRows), rootChoice=\(rootChoice.indexOfSelectedItem), enabled=\(rootChoice.item(at: 1)?.isEnabled ?? false), selected=\(panes[1].selectedEntries.map(\.name)), status=\(searchStatus).", timer: timer)
+                let readiness = searchController.readinessSnapshot
+                guard readiness.completedGeneration > searchCompletionGenerationBeforeSubmit else {
+                    if let searchRequestedAt, Date().timeIntervalSince(searchRequestedAt) > 30 {
+                        fail("Selected-root search did not complete: rows=\(readiness.resultCount), searching=\(readiness.isSearching), status=\(readiness.status).", timer: timer)
                     }
+                    return
+                }
+                guard !readiness.isSearching, readiness.resultCount == 1, resultsTable.numberOfRows == 1 else {
+                    fail("Selected-root search result count=\(readiness.resultCount), tableRows=\(resultsTable.numberOfRows), rootChoice=\(rootChoice.indexOfSelectedItem), enabled=\(rootChoice.item(at: 1)?.isEnabled ?? false), selected=\(panes[1].selectedEntries.map(\.name)), status=\(readiness.status).", timer: timer)
                     return
                 }
                 resultsTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
@@ -1536,6 +1737,8 @@ private final class AppKitSmoke {
             }
             let archiveSelectedNames = panes[1].selectedEntries.map(\.name)
             let extractState = operationState(named: "Extract", in: operationsTable)
+            let destinationStatus = findView(panes[1].view, identifier: "pane-right-status", as: NSTextField.self)?.stringValue ?? "missing"
+            fputs("PANE_SOURCE_DESTINATION_STATE location=\(destinationLocation) snapshot=\(panes[1].listingSnapshot.location.displayString) generation=\(panes[1].listingSnapshot.generation) loading=\(panes[1].isListingInProgress) status=\(destinationStatus).\n", stderr)
             fail("Typed pane/archive/remote smoke timed out in phase \(paneSourcesPhase); remoteNames=\(remoteNames), remoteLocation=\(remoteLocation), destinationLocation=\(destinationLocation), selected=\(panes[0].selectedEntries.map(\.name)), archiveSelectedNames=\(archiveSelectedNames), archiveSelectionRows=\(rightTable.selectedRowIndexes), deleteRequested=\(didRequestArchiveEntryDelete), archiveRefreshRequested=\(didRefreshArchiveBeforeDelete), waitingForSummaryDismissal=\(waitingForOperationSummaryDismissal), attachedSheet=\(window.attachedSheet != nil), status=\(remoteStatus), leftRows=\(leftTable.numberOfRows), visibleNames=\(visibleNames), archiveVisibleNames=\(archiveVisibleNames), archiveContainsMarker=\(archiveContainsMarker), smokeOutputNames=\(smokeOutputNames), packedArchiveExists=\(packedArchiveExists), packedArchiveIsValid=\(packedArchiveIsValid), packState=\(packState), sheet=\(sheetTitle), outputNames=\(outputNames), unpackNames=\(unpackNames), unpackSourceNames=\(unpackSourceNames), unpackedContents=\(unpackedContents), operationNames=\(operationNames), targetCopyState=\(targetCopyState), tarGzipCopyState=\(copyState), cpioCopyState=\(cpioCopyState), extractState=\(extractState).", timer: timer)
             return
         }
@@ -1545,30 +1748,56 @@ private final class AppKitSmoke {
         }
         switch paneSourcesPhase {
         case 0:
+            let leftGeneration = panes[0].listingSnapshot.generation
+            let rightGeneration = panes[1].listingSnapshot.generation
             panes[0].createTab()
             panes[0].goToLocation(.local(targetPath))
             panes[1].createTab()
             panes[1].goToLocation(.local(smokeOutput))
+            guard awaitListing(panes[0], after: leftGeneration, matching: { $0.location == .local(self.targetPath) }) != nil,
+                  awaitListing(panes[1], after: rightGeneration, matching: { $0.location == .local(self.smokeOutput) }) != nil else {
+                fail("Initial typed-pane listings did not commit.", timer: timer)
+                return
+            }
             advance(1)
         case 1:
             guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   panes[0].cursorEntry?.name == "..",
                   panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL else { return }
+            let generation = panes[0].listingSnapshot.generation
             leftTable.keyDown(with: returnEvent(for: window))
+            guard awaitListing(panes[0], after: generation,
+                               matching: { $0.location == .local(self.targetPath.deletingLastPathComponent()) }) != nil else {
+                fail("Parent Return did not commit its listing.", timer: timer)
+                return
+            }
             advance(55)
         case 2:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
                   panes[0].cursorEntry?.name == ".." else { return }
+            let generation = panes[0].listingSnapshot.generation
             leftTable.keyDown(with: returnEvent(for: window))
+            guard awaitListing(panes[0], after: generation,
+                               matching: { $0.location == .local(self.targetPath) }) != nil else {
+                fail("Archive-root parent navigation did not commit its listing.", timer: timer)
+                return
+            }
             advance(51)
         case 52:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
                   panes[0].cursorEntry?.name == "..",
                   let row = rowIndex(named: "archive-source", in: leftTable) else { return }
+            let generation = panes[0].listingSnapshot.generation
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: returnEvent(for: window))
+            let folderLocation = PaneLocation.archive(archiveURL: archiveURL, innerPath: "archive-source")
+            guard awaitListing(panes[0], after: generation,
+                               matching: { $0.location == folderLocation }) != nil else {
+                fail("Archive child navigation did not commit its listing.", timer: timer)
+                return
+            }
             advance(3)
         case 3:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
@@ -1797,27 +2026,59 @@ private final class AppKitSmoke {
         case 17:
             guard panes[1].navigation.location.localStandardizedURL == uploadSource.standardizedFileURL,
                   let row = rowIndex(named: "remote-upload.txt", in: rightTable) else { return }
+            uploadTerminalGeneration = appDelegate.operationTerminalSnapshot.generation
             panes[1].onActivate?()
             rightTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             rightTable.keyDown(with: f5Event(for: window))
             advance(18)
         case 18:
+            let uploadTerminal = appDelegate.operationTerminalSnapshot
+            guard uploadTerminal.generation > uploadTerminalGeneration else { return }
+            guard uploadTerminal.title?.contains("remote-upload.txt") == true, uploadTerminal.state == "completed" else {
+                fail("Remote upload did not finish successfully: \(uploadTerminal.title ?? "unknown") (\(uploadTerminal.state ?? "missing")).", timer: timer)
+                return
+            }
             let uploaded = remoteRoot.appendingPathComponent("remote-upload.txt")
             guard (try? Data(contentsOf: uploaded)) == Data("byte-identical remote transfer".utf8) else { return }
             if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
                 guard acknowledgeOperationSummary(in: window) else { return }
             }
-            panes[1].goToLocation(.local(downloadTarget))
             advance(19)
         case 19:
-            guard panes[1].navigation.location.localStandardizedURL == downloadTarget.standardizedFileURL,
-                  let row = rowIndex(named: "remote-upload.txt", in: leftTable) else { return }
+            if !didRequestDownloadDestinationNavigation {
+                downloadDestinationNavigationGeneration = panes[1].listingSnapshot.generation
+                panes[1].goToLocation(.local(downloadTarget))
+                didRequestDownloadDestinationNavigation = true
+                return
+            }
+            guard awaitListing(panes[1], after: downloadDestinationNavigationGeneration,
+                               matching: { $0.location == .local(self.downloadTarget) }) != nil else {
+                fail("Local destination pane did not commit its requested remote-download target navigation.", timer: timer)
+                return
+            }
+            guard let row = rowIndex(named: "remote-upload.txt", in: leftTable) else { return }
+            downloadTerminalGeneration = appDelegate.operationTerminalSnapshot.generation
+            downloadDestinationListingGeneration = panes[1].listingSnapshot.generation
             panes[0].onActivate?()
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: f5Event(for: window))
             advance(20)
         case 20:
+            let downloadTerminal = appDelegate.operationTerminalSnapshot
+            guard downloadTerminal.generation > downloadTerminalGeneration else { return }
+            guard downloadTerminal.title?.contains("remote-upload.txt") == true, downloadTerminal.state == "completed" else {
+                fail("Remote download did not finish successfully: \(downloadTerminal.title ?? "unknown") (\(downloadTerminal.state ?? "missing")).", timer: timer)
+                return
+            }
             let downloaded = downloadTarget.appendingPathComponent("remote-upload.txt")
+            guard awaitListing(panes[1], after: downloadDestinationListingGeneration,
+                               matching: { snapshot in
+                                   snapshot.location == .local(self.downloadTarget) &&
+                                   snapshot.entries.contains(where: { $0.name == downloaded.lastPathComponent })
+                               }) != nil else {
+                fail("Completed remote download did not refresh and commit the local destination listing.", timer: timer)
+                return
+            }
             guard (try? Data(contentsOf: downloaded)) == Data("byte-identical remote transfer".utf8) else { return }
             if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
                 guard acknowledgeOperationSummary(in: window) else { return }
@@ -1878,7 +2139,9 @@ private final class AppKitSmoke {
             advance(27)
         case 27:
             let status = window.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? ""
-            guard status.localizedCaseInsensitiveContains("disconnected") else { return }
+            guard panes[0].currentConnectionState == .disconnected,
+                  !panes[0].isListingInProgress,
+                  status.localizedCaseInsensitiveContains("disconnected") else { return }
             panes[0].closeTab()
             panes[1].closeTab()
             advance(28)
@@ -2139,7 +2402,13 @@ private final class AppKitSmoke {
         case 51:
             guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   panes[0].cursorEntry?.name == archiveURL.lastPathComponent else { return }
+            let generation = panes[0].listingSnapshot.generation
             leftTable.keyDown(with: returnEvent(for: window))
+            let archiveRoot = PaneLocation.archive(archiveURL: archiveURL, innerPath: "")
+            guard awaitListing(panes[0], after: generation, matching: { $0.location == archiveRoot }) != nil else {
+                fail("Opening the archive did not commit its root listing.", timer: timer)
+                return
+            }
             advance(52)
         case 53:
             guard case .remote(let profileID, let path) = panes[0].navigation.location,
@@ -2159,15 +2428,27 @@ private final class AppKitSmoke {
             guard panes[0].navigation.location.localStandardizedURL
                     == targetPath.deletingLastPathComponent().standardizedFileURL,
                   panes[0].cursorEntry?.name == targetPath.lastPathComponent else { return }
+            let generation = panes[0].listingSnapshot.generation
             leftTable.keyDown(with: returnEvent(for: window))
+            guard awaitListing(panes[0], after: generation,
+                               matching: { $0.location == .local(self.targetPath) }) != nil else {
+                fail("Entering the target directory did not commit its listing.", timer: timer)
+                return
+            }
             advance(56)
         case 56:
             guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   panes[0].cursorEntry?.name == "..",
                   panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL,
                   let row = rowIndex(named: archiveURL.lastPathComponent, in: leftTable) else { return }
+            let generation = panes[0].listingSnapshot.generation
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: returnEvent(for: window))
+            let archiveRoot = PaneLocation.archive(archiveURL: archiveURL, innerPath: "")
+            guard awaitListing(panes[0], after: generation, matching: { $0.location == archiveRoot }) != nil else {
+                fail("Opening the selected archive did not commit its root listing.", timer: timer)
+                return
+            }
             advance(2)
         case 57:
             guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
@@ -2456,6 +2737,56 @@ private final class AppKitSmoke {
         application.postEvent(up, atStart: true)
         header.mouseDown(with: down)
     }
+    private func awaitListing(_ pane: PaneViewController, after generation: UInt64,
+                              timeout: TimeInterval = 10,
+                              matching isReady: @escaping (PaneListingSnapshot) -> Bool) -> PaneListingSnapshot? {
+        var committed: PaneListingSnapshot?
+        let observation = pane.observeListing { snapshot in
+            guard snapshot.generation > generation, !pane.isListingInProgress, isReady(snapshot) else { return }
+            committed = snapshot
+        }
+        defer { pane.removeListingObserver(observation) }
+        let deadline = Date().addingTimeInterval(timeout)
+        while committed == nil, Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+        }
+        if committed == nil {
+            fputs("SMOKE WAIT TIMEOUT: listing generation > \(generation), current=\(pane.listingSnapshot.generation), location=\(pane.router.displayString(for: pane.navigation.location)), loading=\(pane.isListingInProgress), snapshotLocation=\(pane.listingSnapshot.location.displayString), status=\(pane.currentStatusText).\n", stderr)
+        }
+        return committed
+    }
+    private func awaitOperation(after generation: UInt64, titleContaining title: String,
+                                timeout: TimeInterval = 15) -> Bool {
+        var terminal: FileOperationTerminalSnapshot?
+        let observation = appDelegate.observeOperationTerminal { snapshot in
+            guard snapshot.generation > generation, snapshot.title?.contains(title) == true else { return }
+            terminal = snapshot
+        }
+        defer { appDelegate.removeOperationTerminalObserver(observation) }
+        let deadline = Date().addingTimeInterval(timeout)
+        while terminal == nil, Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+        }
+        guard let terminal else {
+            fputs("SMOKE WAIT TIMEOUT: operation '\(title)' after terminal generation \(generation); latest=\(appDelegate.operationTerminalSnapshot).\n", stderr)
+            return false
+        }
+        return terminal.state == "completed"
+    }
+    private func awaitSheetLifecycle(_ window: NSWindow, presented: Bool, timeout: TimeInterval) -> Bool {
+        if (window.attachedSheet != nil) == presented { return true }
+        let notification = presented ? NSWindow.willBeginSheetNotification : NSWindow.didEndSheetNotification
+        var didObserveLifecycleEvent = false
+        let observer = NotificationCenter.default.addObserver(forName: notification, object: window, queue: .main) { _ in
+            didObserveLifecycleEvent = true
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let deadline = Date().addingTimeInterval(timeout)
+        while !didObserveLifecycleEvent, (window.attachedSheet != nil) != presented, Date() < deadline {
+            _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+        }
+        return (window.attachedSheet != nil) == presented || (!presented && didObserveLifecycleEvent)
+    }
     private func waitForItem(_ url: URL, exists: Bool = true) -> Bool {
         let deadline = Date().addingTimeInterval(8)
         while Date() < deadline {
@@ -2467,14 +2798,28 @@ private final class AppKitSmoke {
     }
 
     private func waitAndClickSheetButton(in window: NSWindow, title: String) -> Bool {
-        let deadline = Date().addingTimeInterval(8)
+        guard awaitSheetLifecycle(window, presented: true, timeout: 10) else {
+            fputs("SMOKE_PHASE sheet wait: no sheet appeared for button \(title).\n", stderr)
+            return false
+        }
+        guard let content = window.attachedSheet?.contentView else {
+            fputs("SMOKE_PHASE sheet wait: attached sheet has no content for button \(title).\n", stderr)
+            return false
+        }
+        guard let button = findButton(content, title: title) else {
+            fputs("SMOKE_PHASE sheet wait: button \(title) not found.\n", stderr)
+            return false
+        }
+        let originalSheet = window.attachedSheet
+        fputs("SMOKE_PHASE sheet wait: clicking \(title).\n", stderr)
+        button.performClick(nil)
+        let deadline = Date().addingTimeInterval(10)
         while Date() < deadline {
-            if let content = window.attachedSheet?.contentView, let button = findButton(content, title: title) {
-                button.performClick(nil)
-                return true
-            }
+            let attachedSheet = window.attachedSheet
+            if attachedSheet == nil || (originalSheet != nil && attachedSheet !== originalSheet) { return true }
             _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
         }
+        fputs("SMOKE_PHASE sheet wait: click \(title) did not dismiss or replace the sheet.\n", stderr)
         return false
     }
     private func verifyPaneInteractionSmoke(leftPane: PaneViewController, rightPane: PaneViewController,
@@ -2485,6 +2830,21 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: interaction panes are not both local at the start of the check.\n", stderr)
             return false
         }
+        fputs("SMOKE_PHASE pane-interactions: local panes ready.\n", stderr)
+        let activeBeforeSelection = appDelegate.activePane
+        let inactivePane = activeBeforeSelection === leftPane ? rightPane : leftPane
+        let previousInactiveSelection = inactivePane.selectedEntries.map(\.name)
+        guard let candidate = inactivePane.orderedFileURLs.first?.lastPathComponent else {
+            fputs("SMOKE FAIL: inactive pane had no file for selection-activation check.\n", stderr)
+            return false
+        }
+        guard inactivePane.selectEntries(named: [candidate]).isEmpty,
+              appDelegate.activePane === activeBeforeSelection else {
+            fputs("SMOKE FAIL: changing typed selection activated the inactive pane.\n", stderr)
+            return false
+        }
+        _ = inactivePane.selectEntries(named: Set(previousInactiveSelection))
+        fputs("SMOKE_PHASE pane-interactions: selection remained non-activating.\n", stderr)
         let copied = rightDirectory.appendingPathComponent("left-marker.txt")
         let moved = rightDirectory.appendingPathComponent("notes.md")
         let finderSource = targetPath.appendingPathComponent("finder-style-paste.txt")
@@ -2499,51 +2859,68 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: left-marker.txt was not present in the active left listing.\n", stderr)
             return false
         }
+        fputs("SMOKE_PHASE pane-interactions: starting clipboard copy.\n", stderr)
         leftPane.onActivate?()
         guard appDelegate.commandDispatcher.invoke("file.copyClipboard") else {
             fputs("SMOKE FAIL: registry did not invoke clipboard copy.\n", stderr)
             return false
         }
         rightPane.onActivate?()
+        let copyTerminalGeneration = appDelegate.operationTerminalSnapshot.generation
         guard appDelegate.commandDispatcher.invoke("file.pasteClipboard") else {
             fputs("SMOKE FAIL: registry did not invoke clipboard paste.\n", stderr)
             return false
         }
-        guard waitForItem(copied), (try? Data(contentsOf: copied)) == Data("left fixture".utf8) else {
+        guard awaitOperation(after: copyTerminalGeneration, titleContaining: "left-marker.txt"),
+              FileManager.default.fileExists(atPath: copied.path),
+              (try? Data(contentsOf: copied)) == Data("left fixture".utf8) else {
             fputs("SMOKE FAIL: queued clipboard copy did not preserve file bytes.\n", stderr)
             return false
         }
+        fputs("SMOKE_PHASE pane-interactions: clipboard copy completed.\n", stderr)
+        fputs("SMOKE_PHASE pane-interactions: starting clipboard cut.\n", stderr)
         _ = leftPane.selectEntries(named: ["notes.md"])
         leftPane.onActivate?()
         guard appDelegate.commandDispatcher.invoke("file.cutClipboard") else {
             fputs("SMOKE FAIL: registry did not invoke clipboard cut.\n", stderr)
             return false
         }
+        fputs("SMOKE_PHASE pane-interactions: clipboard cut written.\n", stderr)
         rightPane.onActivate?()
+        let moveTerminalGeneration = appDelegate.operationTerminalSnapshot.generation
         guard appDelegate.commandDispatcher.invoke("file.pasteClipboard") else {
             fputs("SMOKE FAIL: registry did not invoke clipboard paste after cut.\n", stderr)
             return false
         }
-        guard waitForItem(moved), waitForItem(leftDirectory.appendingPathComponent("notes.md"), exists: false),
+        fputs("SMOKE_PHASE pane-interactions: clipboard move queued.\n", stderr)
+        guard awaitOperation(after: moveTerminalGeneration, titleContaining: "notes.md"),
+              FileManager.default.fileExists(atPath: moved.path),
+              !FileManager.default.fileExists(atPath: leftDirectory.appendingPathComponent("notes.md").path),
               (try? Data(contentsOf: moved)) == Data("Project notes for visual review".utf8) else {
             fputs("SMOKE FAIL: clipboard cut/paste did not move the selected file.\n", stderr)
             return false
         }
+        fputs("SMOKE_PHASE pane-interactions: clipboard move completed.\n", stderr)
         try? Data("Project notes for visual review".utf8).write(to: leftDirectory.appendingPathComponent("notes.md"))
         leftPane.refresh()
         board.clearContents()
         board.writeObjects([finderSource as NSURL])
         rightPane.onActivate?()
+        fputs("SMOKE_PHASE pane-interactions: starting Finder-style paste.\n", stderr)
+        let finderTerminalGeneration = appDelegate.operationTerminalSnapshot.generation
         guard appDelegate.commandDispatcher.invoke("file.pasteClipboard") else {
             fputs("SMOKE FAIL: registry did not invoke Finder-style paste.\n", stderr)
             return false
         }
-        guard waitForItem(finderDestination),
+        guard awaitOperation(after: finderTerminalGeneration, titleContaining: finderSource.lastPathComponent),
+              FileManager.default.fileExists(atPath: finderDestination.path),
               (try? Data(contentsOf: finderDestination)) == Data("finder paste bytes".utf8) else {
             fputs("SMOKE FAIL: Finder-style file-URL paste did not copy bytes.\n", stderr)
             return false
         }
         board.clearContents()
+        fputs("SMOKE_PHASE pane-interactions: Finder-style paste completed.\n", stderr)
+        fputs("SMOKE_PHASE pane-interactions: starting drag fixture.\n", stderr)
         let dragSource = leftDirectory.appendingPathComponent("interaction-drag.txt")
         let dragDestination = rightDirectory.appendingPathComponent(dragSource.lastPathComponent)
         defer {
@@ -2553,31 +2930,53 @@ private final class AppKitSmoke {
         }
         do { try Data("drag drop bytes".utf8).write(to: dragSource) }
         catch { fputs("SMOKE FAIL: could not create drag fixture.\n", stderr); return false }
+        let listingGeneration = leftPane.listingSnapshot.generation
         leftPane.refresh()
-        let dragDeadline = Date().addingTimeInterval(8)
-        while Date() < dragDeadline && rowIndex(named: dragSource.lastPathComponent, in: leftTable) == nil {
-            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
-        }
-        guard let dragRow = rowIndex(named: dragSource.lastPathComponent, in: leftTable),
-              let sourceController = leftTable.dataSource as? PaneViewController else {
-            fputs("SMOKE FAIL: drag fixture never appeared in the left pane data source.\n", stderr)
+        guard awaitListing(leftPane, after: listingGeneration,
+                           matching: { $0.location == .local(leftDirectory) }) != nil else {
+            fputs("SMOKE FAIL: drag fixture listing did not commit.\n", stderr)
             return false
         }
+        fputs("SMOKE_PHASE pane-interactions: drag fixture listing ready.\n", stderr)
+        let missingDragEntries = leftPane.selectEntries(named: [dragSource.lastPathComponent])
+        guard missingDragEntries.isEmpty, leftTable.selectedRow >= 0 else {
+            fputs("SMOKE FAIL: drag fixture could not be selected by the pane listing model.\n", stderr)
+            return false
+        }
+        let dragRow = leftTable.selectedRow
+        guard let sourceController = leftTable.dataSource as? PaneViewController else {
+            fputs("SMOKE FAIL: left pane table has no pane data source.\n", stderr)
+            return false
+        }
+        fputs("SMOKE_PHASE pane-interactions: drag row found.\n", stderr)
         let dragBoard = NSPasteboard(name: NSPasteboard.Name("WscommanderSmoke.Drag.\(UUID().uuidString)"))
-        guard sourceController.tableView(leftTable, writeRowsWith: IndexSet(integer: dragRow), to: dragBoard),
-              let referencesData = dragBoard.data(forType: NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")),
+        fputs("SMOKE_PHASE pane-interactions: drag pasteboard created.\n", stderr)
+        let didWriteRows = sourceController.tableView(leftTable, writeRowsWith: IndexSet(integer: dragRow), to: dragBoard)
+        fputs("SMOKE_PHASE pane-interactions: writeRowsWith returned \(didWriteRows).\n", stderr)
+        guard didWriteRows else {
+            fputs("SMOKE FAIL: table drag pasteboard rejected the selected row.\n", stderr)
+            return false
+        }
+        fputs("SMOKE_PHASE pane-interactions: reading drag pasteboard.\n", stderr)
+        guard let referencesData = dragBoard.data(forType: NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")),
               let dragReferences = try? JSONDecoder().decode([PaneEntryReference].self, from: referencesData),
               let dragURLs = dragBoard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
               dragURLs.contains(dragSource) else {
             fputs("SMOKE FAIL: table drag pasteboard did not expose both typed references and file URLs.\n", stderr)
             return false
         }
+        fputs("SMOKE_PHASE pane-interactions: drag pasteboard ready.\n", stderr)
+        let dragTerminalGeneration = appDelegate.operationTerminalSnapshot.generation
         rightPane.onDropEntries?(dragReferences, .local(rightDirectory), false)
-        guard waitForItem(dragDestination), FileManager.default.fileExists(atPath: dragSource.path),
+        fputs("SMOKE_PHASE pane-interactions: invoking pane drop.\n", stderr)
+        guard awaitOperation(after: dragTerminalGeneration, titleContaining: dragSource.lastPathComponent),
+              FileManager.default.fileExists(atPath: dragDestination.path),
+              FileManager.default.fileExists(atPath: dragSource.path),
               (try? Data(contentsOf: dragDestination)) == Data("drag drop bytes".utf8) else {
             fputs("SMOKE FAIL: queued pane drop did not copy the drag fixture.\n", stderr)
             return false
         }
+        fputs("SMOKE_PHASE pane-interactions: drag/drop completed.\n", stderr)
         let originalLeft = leftPane.tabs.navigations.map(\.location)
         leftPane.createTab(at: .local(leftPath.appendingPathComponent("Projects", isDirectory: true)))
         leftPane.createTab(at: .local(targetPath))
@@ -2593,6 +2992,7 @@ private final class AppKitSmoke {
             guard let index = leftPane.tabs.navigations.firstIndex(where: { !originalLeft.contains($0.location) }) else { return false }
             leftPane.closeTab(at: index)
         }
+        fputs("SMOKE_PHASE pane-interactions: tabs restored.\n", stderr)
         leftPane.onActivate?()
         let leftUnique = leftDirectory.appendingPathComponent("interaction-left-only.txt")
         let rightUnique = rightDirectory.appendingPathComponent("interaction-right-only.txt")
@@ -2608,12 +3008,16 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: could not create directory-compare fixtures.\n", stderr)
             return false
         }
+        let leftListingGeneration = leftPane.listingSnapshot.generation
+        let rightListingGeneration = rightPane.listingSnapshot.generation
         leftPane.refresh()
         rightPane.refresh()
-        let rowsDeadline = Date().addingTimeInterval(8)
-        while Date() < rowsDeadline && (rowIndex(named: leftUnique.lastPathComponent, in: leftTable) == nil ||
-                                        rowIndex(named: rightUnique.lastPathComponent, in: rightTable) == nil) {
-            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        guard awaitListing(leftPane, after: leftListingGeneration,
+                           matching: { $0.location == .local(leftDirectory) }) != nil,
+              awaitListing(rightPane, after: rightListingGeneration,
+                           matching: { $0.location == .local(rightDirectory) }) != nil else {
+            fputs("SMOKE FAIL: comparison fixture listings did not commit.\n", stderr)
+            return false
         }
         guard let leftRow = rowIndex(named: "left-marker.txt", in: leftTable),
               let comparison = try? DirectorySync().compare(left: leftDirectory, right: rightDirectory, recursive: false),
@@ -2627,13 +3031,28 @@ private final class AppKitSmoke {
         leftTable.deselectAll(nil)
         rightTable.deselectAll(nil)
         leftPane.onActivate?()
+        mainWindow.makeKeyAndOrderFront(nil)
+        guard mainWindow.makeFirstResponder(leftTable) else {
+            fputs("SMOKE FAIL: could not focus the left pane before testing Shift-F2.\n", stderr)
+            return false
+        }
         let shiftF2 = functionMenuEvent("\u{F705}", keyCode: 120, modifiers: .shift, window: mainWindow)
-        application.sendEvent(shiftF2)
-        guard waitAndClickSheetButton(in: mainWindow, title: "Compare"),
-              waitAndClickSheetButton(in: mainWindow, title: "OK"),
-              leftPane.selectedEntries.contains(where: { $0.name == leftUnique.lastPathComponent }),
+        let compareID = CommandID(rawValue: "mark.compareDirectories")
+        let compareBindings = appDelegate.commandDispatcher.effectiveBindings(for: compareID)
+        let compareAvailable = appDelegate.commandDispatcher.isAvailable(compareID)
+        leftTable.keyDown(with: shiftF2)
+        fputs("SMOKE_PHASE pane-interactions: Shift-F2 scope=\(leftPane.commandBindingScope) bindings=\(compareBindings) available=\(compareAvailable) sheetAttached=\(mainWindow.attachedSheet != nil) left=\(leftPane.navigation.location) right=\(rightPane.navigation.location) status=\(findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing") appWindowMatches=\(appDelegate.window === mainWindow).\n", stderr)
+        guard waitAndClickSheetButton(in: mainWindow, title: "Compare") else {
+            fputs("SMOKE FAIL: Shift-F2 did not present or accept the Compare Directories sheet (attached=\(mainWindow.attachedSheet?.title ?? "none")).\n", stderr)
+            return false
+        }
+        guard waitAndClickSheetButton(in: mainWindow, title: "OK") else {
+            fputs("SMOKE FAIL: Compare Directories did not present its completion sheet (attached=\(mainWindow.attachedSheet?.title ?? "none")).\n", stderr)
+            return false
+        }
+        guard leftPane.selectedEntries.contains(where: { $0.name == leftUnique.lastPathComponent }),
               rightPane.selectedEntries.contains(where: { $0.name == rightUnique.lastPathComponent }) else {
-            fputs("SMOKE FAIL: Shift-F2 did not open Compare Directories and mark unique entries in both panes.\n", stderr)
+            fputs("SMOKE FAIL: Compare Directories did not mark both unique entries.\n", stderr)
             return false
         }
         leftTable.selectRowIndexes(IndexSet(integer: leftRow), byExtendingSelection: false)
@@ -3544,6 +3963,14 @@ private final class AppKitSmoke {
                let duplicateContent = duplicateWindow.contentView,
                let duplicates = findView(duplicateContent, identifier: "utility-duplicate-results-table", as: NSOutlineView.self),
                let selectInPane = findView(duplicateContent, identifier: "utility-duplicate-select-in-pane", as: NSButton.self) {
+                guard duplicates.numberOfRows >= 3 else {
+                    let started = utilityLaunchWaitStartedAt ?? Date()
+                    utilityLaunchWaitStartedAt = started
+                    if Date().timeIntervalSince(started) > 20 {
+                        fail("Duplicate outline did not expand the expected group and two file rows; rows=\(duplicates.numberOfRows), status=\(findView(duplicateContent, identifier: "utility-duplicate-results-table", as: NSOutlineView.self)?.numberOfRows ?? -1).", timer: timer)
+                    }
+                    return false
+                }
                 let rootRows = (0..<duplicates.numberOfRows).filter { duplicates.level(forRow: $0) == 0 }
                 var selectedExpectedGroup = false
                 for row in rootRows {
@@ -3761,21 +4188,27 @@ private extension AppKitSmoke {
             }
             return false
         }
-        let clock = ContinuousClock()
-        let selectAllStarted = clock.now
+        func processCPUSeconds() -> Double {
+            var usage = rusage()
+            guard getrusage(RUSAGE_SELF, &usage) == 0 else { return .infinity }
+            let user = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1_000_000
+            let system = Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1_000_000
+            return user + system
+        }
+        let selectAllStarted = processCPUSeconds()
         table.selectRowIndexes(IndexSet(integersIn: 0..<table.numberOfRows), byExtendingSelection: false)
-        let selectAllDuration = selectAllStarted.duration(to: clock.now)
-        let selectAllStatusStarted = clock.now
+        let selectAllDuration = processCPUSeconds() - selectAllStarted
+        let selectAllStatusStarted = processCPUSeconds()
         pane.updateStatus()
-        let selectAllStatusDuration = selectAllStatusStarted.duration(to: clock.now)
-        let toggleStarted = clock.now
+        let selectAllStatusDuration = processCPUSeconds() - selectAllStatusStarted
+        let toggleStarted = processCPUSeconds()
         table.deselectRow(1)
-        let toggleDuration = toggleStarted.duration(to: clock.now)
-        let toggleStatusStarted = clock.now
+        let toggleDuration = processCPUSeconds() - toggleStarted
+        let toggleStatusStarted = processCPUSeconds()
         pane.updateStatus()
-        let toggleStatusDuration = toggleStatusStarted.duration(to: clock.now)
-        guard selectAllDuration < .milliseconds(250), toggleDuration < .milliseconds(50),
-              selectAllStatusDuration < .milliseconds(50), toggleStatusDuration < .milliseconds(50),
+        let toggleStatusDuration = processCPUSeconds() - toggleStatusStarted
+        guard selectAllDuration < 0.250, toggleDuration < 0.050,
+              selectAllStatusDuration < 0.050, toggleStatusDuration < 0.050,
               table.selectedRowIndexes.count == 100_000,
               status.stringValue.contains("99999 / 100000 files") else {
             fail("The 100k-entry selection/status hot path exceeded its bound or reported incorrect counts: select-all \(selectAllDuration), toggle \(toggleDuration), status \(max(selectAllStatusDuration, toggleStatusDuration)); \(status.stringValue).", timer: timer)
