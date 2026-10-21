@@ -1,7 +1,7 @@
 import Foundation
 
 /// An archive or compressed-stream container recognized from its contents.
-public enum ArchiveFormat: String, Sendable, CaseIterable {
+public enum ArchiveFormat: String, Sendable, CaseIterable, Hashable {
     case zip
     case tar
     case tarGzip
@@ -91,12 +91,49 @@ public enum ArchiveFormat: String, Sendable, CaseIterable {
                 ".lzh", ".lha", ".xar", ".cpio", ".ar"]
             .contains(where: name.hasSuffix)
     }
-
-    public var isWritable: Bool {
+    public var filenameExtension: String {
+        switch self {
+        case .zip: "zip"
+        case .tar: "tar"
+        case .tarGzip: "tar.gz"
+        case .tarXZ: "tar.xz"
+        case .tarBzip2: "tar.bz2"
+        case .gzip: "gz"
+        case .xz: "xz"
+        case .bzip2: "bz2"
+        case .sevenZip: "7z"
+        case .rar, .rar5: "rar"
+        case .iso9660: "iso"
+        case .cab: "cab"
+        case .lzh: "lzh"
+        case .xar: "xar"
+        case .cpio: "cpio"
+        case .ar: "ar"
+        }
+    }
+    public var isModifiable: Bool {
         switch self {
         case .zip, .tar, .tarGzip, .tarXZ, .tarBzip2: true
-        case .gzip, .xz, .bzip2, .sevenZip, .rar, .rar5, .iso9660, .cab, .lzh, .xar, .cpio, .ar: false
+        default: false
         }
+    }
+    public func archiveFilename(for proposedName: String) -> String {
+        let suffixes = Set(Self.allCases.map { "." + $0.filenameExtension })
+        let existingSuffix = suffixes
+            .sorted { $0.count > $1.count }
+            .first { proposedName.lowercased().hasSuffix($0) }
+        let base = existingSuffix.map { String(proposedName.dropLast($0.count)) } ?? proposedName
+        return base + "." + filenameExtension
+    }
+    public static func archiveStem(for url: URL) -> String {
+        let name = url.lastPathComponent
+        let aliases = [".tgz", ".txz", ".tbz", ".tbz2", ".lha"]
+        let suffixes = Set(allCases.map { "." + $0.filenameExtension } + aliases)
+        if let suffix = suffixes.sorted(by: { $0.count > $1.count })
+            .first(where: { name.lowercased().hasSuffix($0) }) {
+            return String(name.dropLast(suffix.count))
+        }
+        return (name as NSString).deletingPathExtension
     }
 }
 
@@ -107,6 +144,38 @@ public enum ArchiveCompressionMethod: Sendable {
     /// Compresses source bytes with DEFLATE.
     case deflate
 }
+public struct ArchivePackOptions: Sendable {
+    public let format: ArchiveFormat
+    public let compressionMethod: ArchiveCompressionMethod
+    public let moveSources: Bool
+    public let separateArchives: Bool
+    public let includeSubdirectories: Bool
+
+    public init(
+        format: ArchiveFormat = .zip,
+        compressionMethod: ArchiveCompressionMethod = .deflate,
+        moveSources: Bool = false,
+        separateArchives: Bool = false,
+        includeSubdirectories: Bool = true
+    ) {
+        self.format = format
+        self.compressionMethod = compressionMethod
+        self.moveSources = moveSources
+        self.separateArchives = separateArchives
+        self.includeSubdirectories = includeSubdirectories
+    }
+}
+
+public struct ArchiveUnpackOptions: Sendable {
+    public let separateSubdirectories: Bool
+    public let fileMask: String
+
+    public init(separateSubdirectories: Bool = false, fileMask: String = "*") {
+        self.separateSubdirectories = separateSubdirectories
+        self.fileMask = fileMask
+    }
+}
+
 /// Errors shared by archive readers that are not specific to ZIP records.
 public enum ArchiveError: Error, LocalizedError, Sendable {
     case encrypted(String)
@@ -141,12 +210,10 @@ public protocol ArchiveReader: Sendable {
 
 /// A writer that creates an archive at a caller-provided staged URL.
 public protocol ArchiveWriter {
-    associatedtype Options: Sendable
-
     static func create(
         from sources: [URL],
         at stagedURL: URL,
-        options: Options,
+        options: ArchivePackOptions,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveCreationResult
 }

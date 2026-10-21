@@ -118,6 +118,11 @@ enum WscommanderAppSmoke {
             let archiveSource = home.appendingPathComponent("archive-source", isDirectory: true)
             try FileManager.default.createDirectory(at: archiveSource, withIntermediateDirectories: false)
             try Data("archive smoke payload".utf8).write(to: archiveSource.appendingPathComponent("archive-payload.txt"))
+            let nestedArchiveSource = home.appendingPathComponent("nested-archive-source", isDirectory: true)
+            try FileManager.default.createDirectory(at: nestedArchiveSource, withIntermediateDirectories: false)
+            try Data("nested archive smoke payload".utf8).write(to: nestedArchiveSource.appendingPathComponent("inside.txt"))
+            let nestedArchiveURL = archiveSource.appendingPathComponent("nested.zip")
+            _ = try ZipArchiveWriter.create(from: [nestedArchiveSource], at: nestedArchiveURL)
             let archiveURL = targetLocation.appendingPathComponent("typed-smoke.zip")
             _ = try ZipArchiveWriter.create(from: [archiveSource], at: archiveURL, method: .deflate)
             let tarGzipArchiveURL = targetLocation.appendingPathComponent("typed-smoke.tar.gz")
@@ -428,6 +433,8 @@ private final class AppKitSmoke {
     private var didVerifyQueuedCopies = false
     private var didVerifyExternalFSEvents = false
     private var paneSourcesPhase = 0
+    private var didRequestArchiveEntryDelete = false
+    private var didRefreshArchiveBeforeDelete = false
     private var didCompletePaneSourcesSmoke = false
     private var advancedComponentsStage = 0
     private var advancedStageStartedAt: Date?
@@ -558,9 +565,12 @@ private final class AppKitSmoke {
                 acknowledgement.performClick(nil)
                 return
             }
-            if utilityDialogScenarioStarted || isRunningPaneInteractionSmoke,
+            if utilityDialogScenarioStarted || isRunningPaneInteractionSmoke || paneSourcesPhase == 12,
                let acknowledgement = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) {
                 acknowledgement.performClick(nil)
+                if let parent = window.sheetParent {
+                    parent.endSheet(window, returnCode: .alertFirstButtonReturn)
+                }
                 return
             }
         }
@@ -671,7 +681,7 @@ private final class AppKitSmoke {
         if utilityDialogScenarioStarted {
             if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
                 succeeded = true
-                print("SMOKE PASS: external open/reveal routing and bundle declarations (callback-level; Finder Services menu and Dock drops unobserved); hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO archive workflows; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.")
+                print("SMOKE PASS: external open/reveal routing and bundle declarations (callback-level; Finder Services menu and Dock drops unobserved); hotlist persistence/navigation; tree deep reveal/select/chooser; command-line cd, shell output, Terminal execution and filename insertion; shell-safe %N user commands; Return/F5 ZIP, TAR.GZ, and CPIO browsing/extraction; F5 add/F8 delete within ZIP; nested-archive navigation; queued ZIP Pack/Unpack with visible progress and partial-Pack cancellation; split/combine, checksums, content compare, sync, duplicate results, attributes, links, Base64/UUE, clipboard and selection workflows passed.)
                 fflush(stdout)
                 timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
             }
@@ -1487,6 +1497,12 @@ private final class AppKitSmoke {
             }
             let sheetTitle = window.attachedSheet?.title ?? "none"
             let outputNames = (try? FileManager.default.contentsOfDirectory(atPath: tarGzipOutput.path)) ?? []
+            let unpackNames = (try? FileManager.default.contentsOfDirectory(atPath: unpackTarget.path)) ?? []
+            let unpackSourceNames = (try? FileManager.default.contentsOfDirectory(
+                atPath: unpackTarget.appendingPathComponent("upload-source", isDirectory: true).path
+            )) ?? []
+            let unpackedFile = unpackTarget.appendingPathComponent("upload-source/remote-upload.txt")
+            let unpackedContents = (try? String(contentsOf: unpackedFile, encoding: .utf8)) ?? "missing-or-invalid-UTF8"
             let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
             let operationsTable = operationsWindow?.contentView.flatMap {
                 findView($0, identifier: "operation-queue-table", as: NSTableView.self)
@@ -1500,7 +1516,16 @@ private final class AppKitSmoke {
             } ?? []
             let copyState = operationState(named: "tar-gzip-output", in: operationsTable)
             let cpioCopyState = operationState(named: "download-target", in: operationsTable)
-            fail("Typed pane/archive/remote smoke timed out in phase \(paneSourcesPhase); remoteNames=\(remoteNames), remoteLocation=\(remoteLocation), destinationLocation=\(destinationLocation), selected=\(panes[0].selectedEntries.map(\.name)), status=\(remoteStatus), leftRows=\(leftTable.numberOfRows), visibleNames=\(visibleNames), sheet=\(sheetTitle), outputNames=\(outputNames), operationNames=\(operationNames), tarGzipCopyState=\(copyState), cpioCopyState=\(cpioCopyState).", timer: timer)
+            let targetCopyState = operationState(named: "target-marker.txt", in: operationsTable)
+            let archiveContainsMarker = (try? ZipArchive(url: archiveURL).entries.contains {
+                $0.path == "target-marker.txt"
+            }) ?? false
+            let archiveVisibleNames = (0..<rightTable.numberOfRows).compactMap { row in
+                (rightTable.view(atColumn: 0, row: row, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue
+            }
+            let archiveSelectedNames = panes[1].selectedEntries.map(\.name)
+            let extractState = operationState(named: "Extract", in: operationsTable)
+            fail("Typed pane/archive/remote smoke timed out in phase \(paneSourcesPhase); remoteNames=\(remoteNames), remoteLocation=\(remoteLocation), destinationLocation=\(destinationLocation), selected=\(panes[0].selectedEntries.map(\.name)), archiveSelectedNames=\(archiveSelectedNames), archiveSelectionRows=\(rightTable.selectedRowIndexes), deleteRequested=\(didRequestArchiveEntryDelete), archiveRefreshRequested=\(didRefreshArchiveBeforeDelete), waitingForSummaryDismissal=\(waitingForOperationSummaryDismissal), attachedSheet=\(window.attachedSheet != nil), status=\(remoteStatus), leftRows=\(leftTable.numberOfRows), visibleNames=\(visibleNames), archiveVisibleNames=\(archiveVisibleNames), archiveContainsMarker=\(archiveContainsMarker), sheet=\(sheetTitle), outputNames=\(outputNames), unpackNames=\(unpackNames), unpackSourceNames=\(unpackSourceNames), unpackedContents=\(unpackedContents), operationNames=\(operationNames), targetCopyState=\(targetCopyState), tarGzipCopyState=\(copyState), cpioCopyState=\(cpioCopyState), extractState=\(extractState).", timer: timer)
             return
         }
         func advance(_ phase: Int) {
@@ -1583,8 +1608,19 @@ private final class AppKitSmoke {
             guard let sheet = window.attachedSheet, let content = sheet.contentView,
                   let name = findView(content, identifier: "pack-archive-name", as: NSTextField.self),
                   let compression = findView(content, identifier: "pack-compression", as: NSPopUpButton.self),
+                  let format = findView(content, identifier: "pack-format", as: NSPopUpButton.self),
+                  let move = findView(content, identifier: "pack-move", as: NSButton.self),
+                  let separate = findView(content, identifier: "pack-separate", as: NSButton.self),
+                  let includeSubdirectories = findView(content, identifier: "pack-include-subdirectories", as: NSButton.self),
                   let pack = findButton(content, title: "Pack") else { return }
             name.stringValue = "smoke-packed"
+            guard format.selectedItem?.representedObject as? ArchiveFormat == .zip else {
+                fail("Pack dialog did not default to ZIP.", timer: timer)
+                return
+            }
+            move.state = .off
+            separate.state = .off
+            includeSubdirectories.state = .on
             compression.selectItem(at: 0)
             pack.performClick(nil)
             advance(8)
@@ -1614,9 +1650,27 @@ private final class AppKitSmoke {
             rightTable.keyDown(with: optionF9Event(for: window))
             advance(10)
         case 10:
+            if let sheet = window.attachedSheet,
+               let content = sheet.contentView,
+               let fileMask = findView(content, identifier: "unpack-file-mask", as: NSTextField.self),
+               let unpack = findButton(content, title: "Unpack") {
+                guard fileMask.stringValue == "*" else {
+                    fail("Unpack dialog did not default its file mask to '*'.", timer: timer)
+                    return
+                }
+                unpack.performClick(nil)
+                return
+            }
             let unpacked = unpackTarget.appendingPathComponent("upload-source/remote-upload.txt")
             guard (try? Data(contentsOf: unpacked)) == Data("byte-identical remote transfer".utf8) else { return }
-            guard acknowledgeOperationSummary(in: window) else { return }
+            let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
+            let operationsTable = operationsWindow?.contentView.flatMap {
+                findView($0, identifier: "operation-queue-table", as: NSTableView.self)
+            }
+            guard operationState(named: "unpack-target", in: operationsTable) == "Completed" else { return }
+            if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
+                guard acknowledgeOperationSummary(in: window) else { return }
+            }
             panes[1].goToLocation(.archive(archiveURL: archiveURL, innerPath: ""))
             panes[0].goToLocation(.local(targetPath))
             advance(11)
@@ -1628,12 +1682,35 @@ private final class AppKitSmoke {
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: f5Event(for: window))
             advance(12)
-        case 12:
-            guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
-                  containsLabel("Unsupported operation", in: sheetContent),
-                  containsLabel("Copying into an archive is unsupported", in: sheetContent),
-                  let ok = findButton(sheetContent, title: "OK") else { return }
-            ok.performClick(nil)
+            let archiveContainsMarker = (try? ZipArchive(url: archiveURL).entries.contains {
+                $0.path == "target-marker.txt"
+            }) ?? true
+            if didRequestArchiveEntryDelete,
+               let content = window.attachedSheet?.contentView,
+               let delete = findButton(content, title: "Delete") {
+                delete.performClick(nil)
+                return
+            }
+            if window.attachedSheet != nil { return }
+            waitingForOperationSummaryDismissal = false
+            if !didRequestArchiveEntryDelete {
+                guard archiveContainsMarker else { return }
+                if !didRefreshArchiveBeforeDelete {
+                    didRefreshArchiveBeforeDelete = true
+                    panes[1].refresh(selecting: "target-marker.txt")
+                    return
+                }
+                panes[1].onActivate?()
+                _ = panes[1].selectEntries(named: ["target-marker.txt"])
+                if !panes[1].selectedEntries.contains(where: { $0.name == "target-marker.txt" }) {
+                    panes[1].markEntries(named: ["target-marker.txt"])
+                }
+                guard panes[1].selectedEntries.contains(where: { $0.name == "target-marker.txt" }) else { return }
+                rightTable.keyDown(with: f8Event(for: window))
+                didRequestArchiveEntryDelete = true
+                return
+            }
+            guard !archiveContainsMarker else { return }
             panes[1].goToLocation(.local(smokeOutput))
             advance(13)
         case 13:
@@ -1944,6 +2021,58 @@ private final class AppKitSmoke {
             advance(42)
         case 42:
             guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
+                  panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
+            panes[0].goToLocation(.local(targetPath))
+            advance(43)
+        case 43:
+            guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  let row = rowIndex(named: archiveURL.lastPathComponent, in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(44)
+        case 44:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
+                  let row = rowIndex(named: "archive-source", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(45)
+        case 45:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner == "archive-source",
+                  let row = rowIndex(named: "nested.zip", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(46)
+        case 46:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL != archiveURL.standardizedFileURL, inner.isEmpty,
+                  let row = rowIndex(named: "nested-archive-source", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(47)
+        case 47:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL != archiveURL.standardizedFileURL, inner == "nested-archive-source",
+                  rowIndex(named: "inside.txt", in: leftTable) != nil,
+                  let parent = rowIndex(named: "..", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: parent), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(48)
+        case 48:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL != archiveURL.standardizedFileURL, inner.isEmpty,
+                  let parent = rowIndex(named: "..", in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: parent), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(49)
+        case 49:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner == "archive-source" else { return }
+            panes[0].goToLocation(.local(targetPath))
+            advance(50)
+        case 50:
+            guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
             panes[0].onActivate?()
             window.makeKeyAndOrderFront(nil)

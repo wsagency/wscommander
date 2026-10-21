@@ -193,6 +193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var quickViewItemIndex: Int?
     private var quickViewActivePaneIndex: Int?
     private var quickViewUpdateWork: DispatchWorkItem?
+    private weak var packCompressionChoice: NSPopUpButton?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -1516,11 +1517,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func enqueueDrop(_ references: [PaneEntryReference], to destination: PaneLocation, move: Bool,
                              pane: PaneViewController, afterCompletion: ((PaneOperationReport) -> Void)? = nil) {
-        if case .archive = destination {
-            pane.setStatus("Transfers into ZIP archives are unsupported; choose a local or remote destination.")
+        if case .archive(let archiveURL, _) = destination,
+           (try? ArchiveFormat.detect(at: archiveURL))?.isModifiable != true {
+            pane.setStatus("This archive format is read-only; choose a writable archive, local, or remote destination.")
             let alert = NSAlert()
-            alert.messageText = "ZIP archives are read-only"
-            alert.informativeText = "Choose a local or remote destination for this transfer."
+            alert.messageText = "Archive format is read-only"
+            alert.informativeText = "Choose a writable archive, local, or remote destination for this transfer."
             alert.beginSheetModal(for: window, completionHandler: nil)
             return
         }
@@ -1614,6 +1616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
+
     private func packSelection() {
         let entries = activePane.selectedEntries
         guard !entries.isEmpty else {
@@ -1628,44 +1631,136 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Pack is currently available for local selections.")
             return
         }
-        promptForArchiveName { [weak self] name, method in
-            guard let self, let name, let valid = self.validName(name, in: self.otherPane) else { return }
-            let archiveName = valid.hasSuffix(".zip") ? valid : valid + ".zip"
-            self.run(PaneOperation.pack(sources, named: archiveName, into: self.otherPane.navigation.location, method: method))
+        Task { [weak self] in
+            let formats = await Task.detached(priority: .utility) {
+                BsdtarCapabilityProbe.writableFormats
+            }.value
+            guard let self else { return }
+            self.promptForArchiveOptions(availableFormats: formats) { [weak self] name, options in
+                guard let self, let name,
+                      let valid = self.validName(name, in: self.otherPane) else { return }
+                let archiveName = options.format.archiveFilename(for: valid)
+                self.run(PaneOperation.pack(
+                    sources, named: archiveName, into: self.otherPane.navigation.location, options: options
+                ))
+            }
         }
     }
 
     private func unpackSelection() {
-        let selected = activePane.selectedEntries
-        let archives: [PaneEntryReference] = selected.compactMap { entry -> PaneEntryReference? in
-            guard case .local(let url) = entry.reference, url.pathExtension.lowercased() == "zip" else { return nil }
+        let archives = activePane.selectedEntries.compactMap { entry -> PaneEntryReference? in
+            guard case .local(let url) = entry.reference, ArchiveFormat.isArchiveFilename(url) else { return nil }
             return .archive(archiveURL: url, path: "")
         }
         guard !archives.isEmpty else {
-            activePane.setStatus("Select one or more local ZIP archives to unpack.")
+            activePane.setStatus("Select one or more local archives to unpack.")
             return
         }
-        run(PaneOperation.extract(archives, to: otherPane.navigation.location))
+        promptForUnpackOptions { [weak self] options in
+            guard let self else { return }
+            self.run(PaneOperation.extract(archives, to: self.otherPane.navigation.location, options: options))
+        }
     }
 
-    private func promptForArchiveName(completion: @escaping (String?, ArchiveCompressionMethod) -> Void) {
+    private func promptForArchiveOptions(
+        availableFormats: Set<ArchiveFormat>,
+        completion: @escaping (String?, ArchivePackOptions) -> Void
+    ) {
         let alert = NSAlert()
         alert.messageText = "Pack Selection"
-        alert.informativeText = "Enter an archive name and compression method."
+        alert.informativeText = "Choose an archive format and packing options."
         alert.addButton(withTitle: "Pack")
         alert.addButton(withTitle: "Cancel")
         let name = NSTextField(string: "Archive.zip")
-        let method = NSPopUpButton()
-        method.addItems(withTitles: ["Deflate", "Store"])
         name.setAccessibilityIdentifier("pack-archive-name")
-        method.setAccessibilityIdentifier("pack-compression")
-        let accessory = NSStackView(views: [name, method])
+        let formatChoice = NSPopUpButton()
+        formatChoice.setAccessibilityIdentifier("pack-format")
+        let formats: [ArchiveFormat] = [.zip, .tar, .tarGzip, .tarXZ, .tarBzip2, .sevenZip]
+            .filter(availableFormats.contains)
+        for format in formats {
+            formatChoice.addItem(withTitle: packFormatTitle(format))
+            formatChoice.lastItem?.representedObject = format
+        }
+        let compression = NSPopUpButton()
+        compression.addItems(withTitles: ["Deflate", "Store"])
+        compression.setAccessibilityIdentifier("pack-compression")
+        compression.target = self
+        formatChoice.target = self
+        formatChoice.action = #selector(packFormatChanged(_:))
+        packCompressionChoice = compression
+        compression.isEnabled = (formats.first == .zip)
+
+        let move = NSButton(checkboxWithTitle: "Move to archive", target: nil, action: nil)
+        move.setAccessibilityIdentifier("pack-move")
+        let separate = NSButton(checkboxWithTitle: "Create separate archive for each selected item", target: nil, action: nil)
+        separate.setAccessibilityIdentifier("pack-separate")
+        let includeSubdirectories = NSButton(checkboxWithTitle: "Include subdirectories", target: nil, action: nil)
+        includeSubdirectories.setAccessibilityIdentifier("pack-include-subdirectories")
+        includeSubdirectories.state = .on
+
+        let formatRow = NSStackView(views: [formatChoice, compression])
+        formatRow.orientation = .horizontal
+        formatRow.spacing = 8
+        let accessory = NSStackView(views: [name, formatRow, move, separate, includeSubdirectories])
+        accessory.orientation = .vertical
+        accessory.spacing = 8
+        alert.accessoryView = accessory
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn else {
+                completion(nil, ArchivePackOptions())
+                return
+            }
+            let format = formatChoice.selectedItem?.representedObject as? ArchiveFormat ?? .zip
+            let method: ArchiveCompressionMethod = compression.indexOfSelectedItem == 0 ? .deflate : .store
+            completion(name.stringValue, ArchivePackOptions(
+                format: format,
+                compressionMethod: method,
+                moveSources: move.state == .on,
+                separateArchives: separate.state == .on,
+                includeSubdirectories: includeSubdirectories.state == .on
+            ))
+            self?.packCompressionChoice = nil
+        }
+    }
+
+    @objc private func packFormatChanged(_ sender: NSPopUpButton) {
+        let format = sender.selectedItem?.representedObject as? ArchiveFormat
+        packCompressionChoice?.isEnabled = format == .zip
+    }
+
+    private func packFormatTitle(_ format: ArchiveFormat) -> String {
+        switch format {
+        case .zip: "ZIP"
+        case .tar: "TAR"
+        case .tarGzip: "TAR.GZ"
+        case .tarXZ: "TAR.XZ"
+        case .tarBzip2: "TAR.BZ2"
+        case .sevenZip: "7z"
+        default: format.rawValue
+        }
+    }
+
+    private func promptForUnpackOptions(completion: @escaping (ArchiveUnpackOptions) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Unpack Archives"
+        alert.informativeText = "Choose where archive contents are unpacked and which names to include."
+        alert.addButton(withTitle: "Unpack")
+        alert.addButton(withTitle: "Cancel")
+        let separate = NSButton(checkboxWithTitle: "Unpack each archive to a separate subdirectory", target: nil, action: nil)
+        separate.setAccessibilityIdentifier("unpack-separate-subdirectories")
+        let fileMask = NSTextField(string: "*")
+        fileMask.setAccessibilityIdentifier("unpack-file-mask")
+        fileMask.placeholderString = "File mask (for example *.txt;*.md)"
+        let accessory = NSStackView(views: [separate, fileMask])
         accessory.orientation = .vertical
         accessory.spacing = 8
         alert.accessoryView = accessory
         alert.beginSheetModal(for: window) { response in
-            guard response == .alertFirstButtonReturn else { completion(nil, .deflate); return }
-            completion(name.stringValue, method.indexOfSelectedItem == 0 ? .deflate : .store)
+            guard response == .alertFirstButtonReturn else { return }
+            completion(ArchiveUnpackOptions(
+                separateSubdirectories: separate.state == .on,
+                fileMask: fileMask.stringValue
+            ))
         }
     }
 
@@ -1766,7 +1861,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func trashSelection() {
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus("Select one or more items to delete."); return }
-        if case .archive = activePane.navigation.location {
+        if case .archive = activePane.navigation.location,
+           !activePane.currentCapabilities.contains(.delete) {
             activePane.setStatus("Archives are read-only.")
             return
         }

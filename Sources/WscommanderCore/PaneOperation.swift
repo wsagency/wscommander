@@ -11,29 +11,44 @@ public struct PaneOperation: Sendable {
     public let name: String?
     public let compressionMethod: ArchiveCompressionMethod
     public let settings: OperationSettings
+    public let packOptions: ArchivePackOptions
+    public let unpackOptions: ArchiveUnpackOptions
     public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil,
-                compressionMethod: ArchiveCompressionMethod = .deflate, settings: OperationSettings = .init()) {
-        self.id = id; self.kind = kind; self.sources = sources; self.destination = destination
-        self.name = name; self.compressionMethod = compressionMethod; self.settings = settings
+                compressionMethod: ArchiveCompressionMethod = .deflate, settings: OperationSettings = .init(),
+                packOptions: ArchivePackOptions = ArchivePackOptions(),
+                unpackOptions: ArchiveUnpackOptions = ArchiveUnpackOptions()) {
+        self.id = id
+        self.kind = kind
+        self.sources = sources
+        self.destination = destination
+        self.name = name
+        self.compressionMethod = compressionMethod
+        self.settings = settings
+        self.packOptions = packOptions
+        self.unpackOptions = unpackOptions
     }
     public func withSettings(_ settings: OperationSettings) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
-             compressionMethod: compressionMethod, settings: settings)
+             compressionMethod: compressionMethod, settings: settings,
+             packOptions: packOptions, unpackOptions: unpackOptions)
     }
     public static func copy(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .copy, sources: sources, destination: destination) }
     public static func move(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .move, sources: sources, destination: destination) }
-    public static func extract(_ sources: [PaneEntryReference], to destination: PaneLocation) -> Self { .init(kind: .extractFromArchive, sources: sources, destination: destination) }
-    /// Creates a ZIP archive from local entries at a destination location; nonlocal destinations are unsupported.
+    public static func extract(_ sources: [PaneEntryReference], to destination: PaneLocation,
+                               options: ArchiveUnpackOptions = ArchiveUnpackOptions()) -> Self {
+        .init(kind: .extractFromArchive, sources: sources, destination: destination, unpackOptions: options)
+    }
+    /// Creates archive output from local entries at a destination location.
     public static func pack(_ sources: [PaneEntryReference], named name: String, into destination: PaneLocation,
-                            method: ArchiveCompressionMethod) -> Self {
-        .init(kind: .pack, sources: sources, destination: destination, name: name, compressionMethod: method)
+                            options: ArchivePackOptions = ArchivePackOptions()) -> Self {
+        .init(kind: .pack, sources: sources, destination: destination, name: name, packOptions: options)
     }
     public static func createDirectory(named name: String, in destination: PaneLocation) -> Self { .init(kind: .createDirectory, destination: destination, name: name) }
     public static func rename(_ source: PaneEntryReference, to name: String) -> Self { .init(kind: .rename, sources: [source], name: name) }
     public static func delete(_ sources: [PaneEntryReference]) -> Self { .init(kind: .delete, sources: sources) }
     public var itemCount: Int {
         switch kind {
-        case .pack: return 1
+        case .pack: return packOptions.separateArchives ? sources.count : 1
         default: return max(1, sources.count)
         }
     }
@@ -74,13 +89,46 @@ public struct PaneFileOperations: Sendable {
             try Task.checkCancellation()
             switch operation.kind {
             case .createDirectory:
-                guard let destination = operation.destination, let name = operation.name else { return unsupported(operation, "Missing directory name or destination") }
-                switch destination {
-                case .local(let url): try FileManager.default.createDirectory(at: url.appendingPathComponent(name, isDirectory: true), withIntermediateDirectories: false)
-                case .remote(let id, let path): try await remoteFileSystem(id).makeDirectory(path: Self.join(path, name))
-                case .archive: return unsupported(operation, "Archives are read-only")
+                guard let destination = operation.destination, let name = operation.name else {
+                    return unsupported(operation, "Missing directory name or destination")
                 }
-                results.append(.init(source: nil, destination: nil, outcome: .completed))
+                let createdDestination: PaneEntryReference?
+                switch destination {
+                case .local(let url):
+                    let target = url.appendingPathComponent(name, isDirectory: true)
+                    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+                    createdDestination = .local(target)
+                case .remote(let id, let path):
+                    let target = Self.join(path, name)
+                    try await remoteFileSystem(id).makeDirectory(path: target)
+                    createdDestination = .remote(profileID: id, path: target)
+                case .archive(let archiveURL, let innerPath):
+                    guard let format = try await ArchiveDirectoryCache().format(at: archiveURL),
+                          format.isModifiable else {
+                        return unsupported(operation, "This archive format is read-only.")
+                    }
+                    let path = try archiveChildPath(innerPath, name)
+                    let existing = try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil
+                    var plan = ArchiveMutationPlan()
+                    if existing {
+                        switch await resolveConflict(PaneFileConflict(
+                            source: nil, destination: .archive(archiveURL: archiveURL, path: path)
+                        )) {
+                        case .skip:
+                            return PaneOperationReport(
+                                items: [.init(source: nil, destination: .archive(archiveURL: archiveURL, path: path),
+                                              outcome: .skipped)],
+                                wasCancelled: false
+                            )
+                        case .replace: plan.removals.insert(path)
+                        case .cancelRemaining: throw CancellationError()
+                        }
+                    }
+                    plan.directories.insert(path)
+                    _ = try await modifyArchive(archiveURL, format: format, plan: plan)
+                    createdDestination = .archive(archiveURL: archiveURL, path: path)
+                }
+                results.append(.init(source: nil, destination: createdDestination, outcome: .completed))
             case .rename:
                 guard let source = operation.sources.first, let name = operation.name else { return unsupported(operation, "Missing source or destination name") }
                 switch source {
@@ -92,7 +140,41 @@ public struct PaneFileOperations: Sendable {
                     let target = (path as NSString).deletingLastPathComponent + "/" + name
                     try await remoteFileSystem(id).rename(from: path, to: target)
                     results.append(.init(source: source, destination: .remote(profileID: id, path: target), outcome: .completed))
-                case .archive: return unsupported(operation, "Archives are read-only")
+                case .archive(let archiveURL, let sourcePath):
+                    guard let format = try await ArchiveDirectoryCache().format(at: archiveURL),
+                          format.isModifiable else {
+                        return unsupported(operation, "This archive format is read-only.")
+                    }
+                    let entries = try archiveMutationEntryMap(at: archiveURL, format: format)
+                    guard entries[sourcePath] != nil else {
+                        throw ArchiveError.invalidArchive("archive entry not found: \(sourcePath)")
+                    }
+                    let parent = (sourcePath as NSString).deletingLastPathComponent
+                    let targetPath = try archiveChildPath(parent == "." ? "" : parent, name)
+                    if targetPath == sourcePath {
+                        results.append(.init(source: source, destination: source, outcome: .completed))
+                        break
+                    }
+                    let targetExists = entries[targetPath] != nil
+                    var plan = ArchiveMutationPlan()
+                    if targetExists {
+                        switch await resolveConflict(PaneFileConflict(
+                            source: source, destination: .archive(archiveURL: archiveURL, path: targetPath)
+                        )) {
+                        case .skip:
+                            results.append(.init(source: source, destination: nil, outcome: .skipped))
+                            break
+                        case .replace: plan.removals.insert(targetPath)
+                        case .cancelRemaining: throw CancellationError()
+                        }
+                    }
+                    if !results.contains(where: { $0.source == source }) {
+                        plan.renames[sourcePath] = targetPath
+                        _ = try await modifyArchive(archiveURL, format: format, plan: plan)
+                        results.append(.init(source: source,
+                                             destination: .archive(archiveURL: archiveURL, path: targetPath),
+                                             outcome: .completed))
+                    }
                 }
             case .delete:
                 for (index, source) in operation.sources.enumerated() {
@@ -105,7 +187,17 @@ public struct PaneFileOperations: Sendable {
                         let name = (path as NSString).lastPathComponent
                         let entry = try await remoteFileSystem(id).list(path: parent).first { $0.name == name }
                         try await remoteFileSystem(id).delete(path: path, isDirectory: entry?.isDirectory ?? false)
-                    case .archive: return unsupported(operation, "Archives are read-only")
+                    case .archive(let archiveURL, let path):
+                        guard let format = try await ArchiveDirectoryCache().format(at: archiveURL),
+                              format.isModifiable else {
+                            return unsupported(operation, "This archive format is read-only.")
+                        }
+                        guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil else {
+                            throw ArchiveError.invalidArchive("archive entry not found: \(path)")
+                        }
+                        var plan = ArchiveMutationPlan()
+                        plan.removals.insert(path)
+                        _ = try await modifyArchive(archiveURL, format: format, plan: plan)
                     }
                     progress(reporter.completed(index: index + 1, path: label(source)))
                 }
@@ -126,26 +218,79 @@ public struct PaneFileOperations: Sendable {
                 guard !sources.isEmpty, sources.count == operation.sources.count else {
                     return unsupported(operation, "Pack requires one or more local entries")
                 }
-                let archiveURL = destinationFolder.appendingPathComponent(name)
-                let created = try await createArchive(
-                    from: sources,
-                    sourceReference: operation.sources.first,
-                    at: archiveURL,
-                    method: operation.compressionMethod,
-                    resolveConflict: resolveConflict
-                ) { path, bytes, _ in
-                    progress(reporter.transferred(bytes, index: 0, path: path))
+                let options = operation.packOptions
+                if options.separateArchives {
+                    for (index, pair) in zip(operation.sources, sources).enumerated() {
+                        try Task.checkCancellation()
+                        let (sourceReference, sourceURL) = pair
+                        let archiveURL = destinationFolder.appendingPathComponent(
+                            options.format.archiveFilename(for: sourceURL.lastPathComponent)
+                        )
+                        let commit = try await createArchive(
+                            from: [sourceURL], sourceReference: sourceReference, at: archiveURL,
+                            options: options, resolveConflict: resolveConflict
+                        ) { path, bytes, _ in
+                            progress(reporter.transferred(bytes, index: index, path: path))
+                        }
+                        let skipped = Self.shouldPreservePackSource(
+                            sourceURL, options: options, skippedSymlinks: commit.skippedSymlinks
+                        )
+                        if commit.created && options.moveSources && !skipped { try await delete(sourceReference) }
+                        results.append(.init(source: sourceReference,
+                                             destination: commit.created ? .local(archiveURL) : nil,
+                                             outcome: commit.created && !skipped ? .completed : .skipped))
+                        progress(reporter.completed(index: index + 1, path: archiveURL.path))
+                    }
+                } else {
+                    let archiveURL = destinationFolder.appendingPathComponent(
+                        options.format.archiveFilename(for: name)
+                    )
+                    let commit = try await createArchive(
+                        from: sources, sourceReference: operation.sources.first, at: archiveURL,
+                        options: options, resolveConflict: resolveConflict
+                    ) { path, bytes, _ in
+                        progress(reporter.transferred(bytes, index: 0, path: path))
+                    }
+                    if commit.created && options.moveSources {
+                        for (sourceReference, sourceURL) in zip(operation.sources, sources)
+                        where !Self.shouldPreservePackSource(
+                            sourceURL, options: options, skippedSymlinks: commit.skippedSymlinks
+                        ) {
+                            try await delete(sourceReference)
+                        }
+                    }
+                    results.append(.init(source: nil, destination: commit.created ? .local(archiveURL) : nil,
+                                         outcome: commit.created ? .completed : .skipped))
+                    for (sourceReference, sourceURL) in zip(operation.sources, sources)
+                    where Self.shouldPreservePackSource(
+                        sourceURL, options: options, skippedSymlinks: commit.skippedSymlinks
+                    ) {
+                        results.append(.init(source: sourceReference, destination: nil, outcome: .skipped))
+                    }
+                    progress(reporter.completed(index: 1, path: archiveURL.path))
                 }
-                results.append(.init(source: nil, destination: .local(archiveURL),
-                                     outcome: created ? .completed : .skipped))
-                progress(reporter.completed(index: 1, path: archiveURL.path))
             case .copy, .move, .extractFromArchive:
-                guard let destination = operation.destination else { return unsupported(operation, "Missing destination") }
-                if case .archive = destination { return unsupported(operation, "Copying into an archive is unsupported") }
+                guard let destination = operation.destination else {
+                    return unsupported(operation, "Missing destination")
+                }
+                if case .archive = destination, operation.kind == .extractFromArchive {
+                    return unsupported(operation, "Unpacking into an archive is unsupported")
+                }
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
-                    let target = try await copy(source, destination: destination, settings: operation.settings,
-                                                conflict: resolveConflict) { transferred in
+                    var targetDestination = destination
+                    if operation.kind == .extractFromArchive,
+                       operation.unpackOptions.separateSubdirectories,
+                       case .archive(let archiveURL, let path) = source,
+                       path.isEmpty {
+                        targetDestination = try await unpackDestination(for: archiveURL, in: destination)
+                    }
+                    let unpackOptions = operation.kind == .extractFromArchive
+                        ? operation.unpackOptions : ArchiveUnpackOptions()
+                    let target = try await copy(
+                        source, destination: targetDestination, settings: operation.settings,
+                        conflict: resolveConflict, unpackOptions: unpackOptions
+                    ) { transferred in
                         progress(reporter.transferred(transferred, index: index, path: label(source)))
                     }
                     if target.skipped {
@@ -171,9 +316,14 @@ public struct PaneFileOperations: Sendable {
         return PaneOperationReport(items: results, wasCancelled: false)
     }
 
-    private func createArchive(from sources: [URL], sourceReference: PaneEntryReference?, at archiveURL: URL,
-                               method: ArchiveCompressionMethod, resolveConflict: @escaping ConflictResolver,
-                               progress: @escaping @Sendable (String, UInt64, UInt64) -> Void) async throws -> Bool {
+    private func createArchive(
+        from sources: [URL],
+        sourceReference: PaneEntryReference?,
+        at archiveURL: URL,
+        options: ArchivePackOptions,
+        resolveConflict: @escaping ConflictResolver,
+        progress: @escaping @Sendable (String, UInt64, UInt64) -> Void
+    ) async throws -> ArchiveCommitResult {
         while true {
             try Task.checkCancellation()
             var metadata = stat()
@@ -183,25 +333,34 @@ public struct PaneFileOperations: Sendable {
             }
             if exists {
                 switch await resolveConflict(PaneFileConflict(source: sourceReference, destination: .local(archiveURL))) {
-                case .skip: return false
-                case .replace:
-                    try Task.checkCancellation()
+                case .skip: return ArchiveCommitResult(created: false, skippedSymlinks: [])
+                case .replace: try Task.checkCancellation()
                 case .cancelRemaining: throw CancellationError()
                 }
             }
             let stagingURL = archiveURL.deletingLastPathComponent()
-                .appendingPathComponent(".wscommander-pack-\(UUID().uuidString).zip")
+                .appendingPathComponent(".wscommander-pack-\(UUID().uuidString).\(options.format.filenameExtension)")
             defer { try? FileManager.default.removeItem(at: stagingURL) }
             let writerTask = Task.detached(priority: .userInitiated) {
-                try ZipArchiveWriter.create(from: sources, at: stagingURL, options: method, progress: progress)
+                switch options.format {
+                case .zip:
+                    try ZipArchiveWriter.create(from: sources, at: stagingURL, options: options, progress: progress)
+                case .tar:
+                    try TarArchiveWriter.create(from: sources, at: stagingURL, options: options, progress: progress)
+                case .tarGzip, .tarXZ, .tarBzip2, .sevenZip:
+                    try BsdtarArchiveWriter.create(from: sources, at: stagingURL, options: options, progress: progress)
+                default:
+                    throw ArchiveProviderError.unsupportedFormat(options.format.rawValue)
+                }
             }
             do {
-                _ = try await withTaskCancellationHandler {
+                let creationResult = try await withTaskCancellationHandler {
                     try await writerTask.value
                 } onCancel: {
                     writerTask.cancel()
                 }
                 try Task.checkCancellation()
+                try verifyArchive(at: stagingURL, format: options.format)
                 let flags = exists ? 0 : UInt32(RENAME_EXCL)
                 let result = stagingURL.withUnsafeFileSystemRepresentation { sourcePath in
                     archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
@@ -209,7 +368,9 @@ public struct PaneFileOperations: Sendable {
                         return renamex_np(sourcePath, destinationPath, flags)
                     }
                 }
-                if result == 0 { return true }
+                if result == 0 {
+                    return ArchiveCommitResult(created: true, skippedSymlinks: creationResult.skippedSymlinks)
+                }
                 if errno == EEXIST { continue }
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             } catch ArchiveError.conflict {
@@ -217,13 +378,251 @@ public struct PaneFileOperations: Sendable {
             }
         }
     }
+
+    private func verifyArchive(at url: URL, format: ArchiveFormat) throws {
+        guard try ArchiveFormat.detect(at: url) == format else {
+            throw ArchiveError.invalidArchive("created output does not match \(format.rawValue)")
+        }
+        switch format {
+        case .zip: _ = try ZipArchive(url: url)
+        case .tar: _ = try TarArchive(url: url)
+        case .gzip, .xz, .bzip2: _ = try CompressedStreamArchiveReader(url: url, format: format)
+        default: _ = try BsdtarArchiveReader(url: url, format: format)
+        }
+    }
+    private func unpackDestination(for archiveURL: URL, in destination: PaneLocation) async throws -> PaneLocation {
+        let stem = ArchiveFormat.archiveStem(for: archiveURL)
+        switch destination {
+        case .local(let folder):
+            let target = folder.appendingPathComponent(stem, isDirectory: true)
+            var metadata = stat()
+            if lstat(target.path, &metadata) == 0 {
+                guard (metadata.st_mode & S_IFMT) == S_IFDIR else {
+                    throw CorePOSIXError(code: EEXIST, path: target.path)
+                }
+            } else if errno == ENOENT {
+                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+            } else {
+                throw CorePOSIXError(code: errno, path: target.path)
+            }
+            return .local(target)
+        case .remote(let profileID, let path):
+            let target = Self.join(path, stem)
+            let fileSystem = try await remoteFileSystem(profileID)
+            if let existing = try await fileSystem.list(path: path).first(where: { $0.name == stem }) {
+                guard existing.isDirectory, !existing.isSymlink else {
+                    throw RemoteFileSystemError.conflict(target)
+                }
+            } else {
+                try await fileSystem.makeDirectory(path: target)
+            }
+            return .remote(profileID: profileID, path: target)
+        case .archive:
+            throw PaneOperationFailure.unsupported("Unpack destination cannot be an archive.")
+        }
+    }
+    private struct ArchiveCommitResult {
+        let created: Bool
+        let skippedSymlinks: [String]
+    }
+
+    private static func shouldPreservePackSource(
+        _ source: URL,
+        options: ArchivePackOptions,
+        skippedSymlinks: [String]
+    ) -> Bool {
+        let path = source.standardizedFileURL.path
+        let prefix = path.hasSuffix("/") ? path : path + "/"
+        if skippedSymlinks.contains(where: { $0 == path || $0.hasPrefix(prefix) }) {
+            return true
+        }
+        guard !options.includeSubdirectories else { return false }
+        var metadata = stat()
+        guard lstat(path, &metadata) == 0 else { return true }
+        return (metadata.st_mode & S_IFMT) == S_IFDIR
+    }
+    private struct ArchiveMutationEntry {
+        let path: String
+        let isDirectory: Bool
+        let isSymlink: Bool
+    }
+
+    private func archiveMutationEntries(at url: URL, format: ArchiveFormat) throws -> [ArchiveMutationEntry] {
+        switch format {
+        case .zip:
+            return try ZipArchive(url: url).entries.map {
+                ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink)
+            }
+        case .tar:
+            return try TarArchive(url: url).entries.map {
+                ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink)
+            }
+        case let format where format == .gzip || format == .xz || format == .bzip2:
+            return try CompressedStreamArchiveReader(url: url, format: format).entries.map {
+                ArchiveMutationEntry(path: $0.path, isDirectory: false, isSymlink: false)
+            }
+        default:
+            return try BsdtarArchiveReader(url: url, format: format).entries.map {
+                ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink)
+            }
+        }
+    }
+    private func archiveMutationEntryMap(
+        at url: URL,
+        format: ArchiveFormat
+    ) throws -> [String: ArchiveMutationEntry] {
+        var result: [String: ArchiveMutationEntry] = [:]
+        for entry in try archiveMutationEntries(at: url, format: format) {
+            let path = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            result[path] = entry
+            let components = path.split(separator: "/")
+            var parent = ""
+            for component in components.dropLast() {
+                parent = parent.isEmpty ? String(component) : parent + "/" + component
+                if result[parent] == nil {
+                    result[parent] = ArchiveMutationEntry(path: parent + "/", isDirectory: true, isSymlink: false)
+                }
+            }
+        }
+        return result
+    }
+
+    private func archiveAdditionPaths(from source: URL, destinationPath: String) throws -> [(path: String, isDirectory: Bool)] {
+        var paths: [(path: String, isDirectory: Bool)] = []
+        func append(_ url: URL, archivePath: String) throws {
+            var metadata = stat()
+            guard lstat(url.path, &metadata) == 0 else {
+                throw CorePOSIXError(code: errno, path: url.path)
+            }
+            let type = metadata.st_mode & S_IFMT
+            if type == S_IFLNK { return }
+            if type == S_IFDIR {
+                paths.append((archivePath + "/", true))
+                let children = try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)
+                    .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+                for child in children {
+                    try append(child, archivePath: archivePath + "/" + child.lastPathComponent)
+                }
+            } else if type == S_IFREG {
+                paths.append((archivePath, false))
+            }
+        }
+        try append(source, archivePath: destinationPath)
+        return paths
+    }
+
+    private func archiveChildPath(_ parent: String, _ name: String) throws -> String {
+        guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
+              !name.contains("\\"), !name.contains("\0") else {
+            throw TarArchiveError.unsafePath(name)
+        }
+        let base = parent.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return base.isEmpty ? name : base + "/" + name
+    }
+
+    private func addToArchive(
+        _ sourceURL: URL,
+        archiveURL: URL,
+        innerPath: String,
+        conflict: @escaping ConflictResolver,
+        progress: @escaping @Sendable (UInt64) -> Void
+    ) async throws -> CopyResult {
+        guard let format = try await ArchiveDirectoryCache().format(at: archiveURL), format.isModifiable else {
+            throw PaneOperationFailure.unsupported("This archive format is read-only.")
+        }
+        let destinationPath = try archiveChildPath(innerPath, sourceURL.lastPathComponent)
+        let candidates = try archiveAdditionPaths(from: sourceURL, destinationPath: destinationPath)
+        guard !candidates.isEmpty else { return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath), skipped: true) }
+
+        var existing: [String: ArchiveMutationEntry] = [:]
+        for entry in try archiveMutationEntries(at: archiveURL, format: format) {
+            let path = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            existing[path] = entry
+            let components = path.split(separator: "/")
+            var parent = ""
+            for component in components.dropLast() {
+                parent = parent.isEmpty ? String(component) : parent + "/" + component
+                if existing[parent] == nil {
+                    existing[parent] = ArchiveMutationEntry(path: parent + "/", isDirectory: true, isSymlink: false)
+                }
+            }
+        }
+
+        var removals = Set<String>()
+        var exclusions = Set<String>()
+        for candidate in candidates {
+            let key = candidate.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard let conflictEntry = existing[key],
+                  !(candidate.isDirectory && conflictEntry.isDirectory) else { continue }
+            let conflictPath = PaneEntryReference.archive(archiveURL: archiveURL, path: key)
+            switch await conflict(PaneFileConflict(source: .local(sourceURL), destination: conflictPath)) {
+            case .skip:
+                exclusions.insert(candidate.path)
+            case .replace:
+                removals.insert(candidate.path)
+            case .cancelRemaining:
+                throw CancellationError()
+            }
+        }
+        if candidates.allSatisfy({ ArchiveMutationPaths.isRemoved($0.path, paths: exclusions) }) {
+            return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath), skipped: true)
+        }
+        let plan = ArchiveMutationPlan(additions: [
+            ArchiveAddition(source: sourceURL, path: destinationPath,
+                            includeSubdirectories: true, excludedPaths: exclusions)
+        ], removals: removals)
+        let result = try await modifyArchive(archiveURL, format: format, plan: plan) { _, bytes, _ in
+            progress(bytes)
+        }
+        return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath),
+                          skipped: !result.skippedSymlinks.isEmpty)
+    }
+
+    private func modifyArchive(
+        _ archiveURL: URL,
+        format: ArchiveFormat,
+        plan: ArchiveMutationPlan,
+        progress: @escaping @Sendable (String, UInt64, UInt64) -> Void = { _, _, _ in }
+    ) async throws -> ArchiveCreationResult {
+        guard format.isModifiable else {
+            throw PaneOperationFailure.unsupported("This archive format is read-only.")
+        }
+        let stagedURL = archiveURL.deletingLastPathComponent()
+            .appendingPathComponent(".wscommander-modify-\(UUID().uuidString).\(format.filenameExtension)")
+        defer { try? FileManager.default.removeItem(at: stagedURL) }
+        let rewriteTask = Task.detached(priority: .userInitiated) {
+            try ArchiveMutator.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
+                                       plan: plan, progress: progress)
+        }
+        let result = try await withTaskCancellationHandler {
+            try await rewriteTask.value
+        } onCancel: {
+            rewriteTask.cancel()
+        }
+        try Task.checkCancellation()
+        try verifyArchive(at: stagedURL, format: format)
+        let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
+            archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
+                guard let sourcePath, let destinationPath else { return Int32(-1) }
+                return renamex_np(sourcePath, destinationPath, 0)
+            }
+        }
+        guard status == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return result
+    }
+
     private struct CopyResult { let reference: PaneEntryReference; let skipped: Bool }
     private func configuredLocalOperations(_ settings: OperationSettings) -> any FileOperations {
         (local as? LocalFileOperations)?.withSettings(settings) ?? local
     }
-    private func copy(_ source: PaneEntryReference, destination: PaneLocation, settings: OperationSettings,
-                      conflict: @escaping ConflictResolver,
-                      progress: @escaping @Sendable (UInt64) -> Void) async throws -> CopyResult {
+    private func copy(
+        _ source: PaneEntryReference,
+        destination: PaneLocation,
+        settings: OperationSettings,
+        conflict: @escaping ConflictResolver,
+        unpackOptions: ArchiveUnpackOptions = ArchiveUnpackOptions(),
+        progress: @escaping @Sendable (UInt64) -> Void
+    ) async throws -> CopyResult {
         let localOperations = configuredLocalOperations(settings)
         switch (source, destination) {
         case (.local(let sourceURL), .local(let folder)):
@@ -265,7 +664,7 @@ public struct PaneFileOperations: Sendable {
             let staging = folder.appendingPathComponent(".wscommander-extract-\(UUID().uuidString)",
                                                         isDirectory: true)
             defer { try? FileManager.default.removeItem(at: staging) }
-            try await extractArchive(archiveURL, path: path, to: staging) { _, amount, _ in
+            try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
                 progress(amount)
             }
             let stagedSources: [URL]
@@ -292,7 +691,7 @@ public struct PaneFileOperations: Sendable {
             let staging = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: staging) }
-            try await extractArchive(archiveURL, path: path, to: staging) { _, amount, _ in
+            try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
                 progress(amount)
             }
             let targetPath = path.isEmpty ? remotePath : Self.join(remotePath, (path as NSString).lastPathComponent)
@@ -302,8 +701,13 @@ public struct PaneFileOperations: Sendable {
             let uploaded = try await uploadTree(root, to: targetPath, profileID: id, policy: policy,
                                                 settings: settings, createRoot: !path.isEmpty, progress: progress)
             return CopyResult(reference: .remote(profileID: id, path: targetPath), skipped: !uploaded)
+        case (.local(let sourceURL), .archive(let archiveURL, let innerPath)):
+            return try await addToArchive(
+                sourceURL, archiveURL: archiveURL, innerPath: innerPath,
+                conflict: conflict, progress: progress
+            )
         case (.remote, .remote): throw PaneOperationFailure.unsupported("Remote-to-remote copy is unsupported")
-        case (_, .archive): throw PaneOperationFailure.unsupported("Copying into an archive is unsupported")
+        case (_, .archive): throw PaneOperationFailure.unsupported("Copying this source into an archive location is unsupported")
         }
     }
     private func performRemoteTransfer(
@@ -356,7 +760,16 @@ public struct PaneFileOperations: Sendable {
             let parent = (path as NSString).deletingLastPathComponent; let name = (path as NSString).lastPathComponent
             let item = try await remoteFileSystem(id).list(path: parent).first { $0.name == name }
             try await remoteFileSystem(id).delete(path: path, isDirectory: item?.isDirectory ?? false)
-        case .archive: throw PaneOperationFailure.unsupported("Archives are read-only")
+        case .archive(let archiveURL, let path):
+            guard let format = try await ArchiveDirectoryCache().format(at: archiveURL), format.isModifiable else {
+                throw PaneOperationFailure.unsupported("This archive format is read-only.")
+            }
+            guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil else {
+                throw ArchiveError.invalidArchive("archive entry not found: \(path)")
+            }
+            var plan = ArchiveMutationPlan()
+            plan.removals.insert(path)
+            _ = try await modifyArchive(archiveURL, format: format, plan: plan)
         }
     }
     private func check(_ report: FileOperationReport) throws {
@@ -377,43 +790,49 @@ private extension PaneFileOperations {
         _ archiveURL: URL,
         path: String,
         to staging: URL,
+        options: ArchiveUnpackOptions,
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void
     ) async throws {
         try ArchiveStagingDirectory.prepare(staging)
         let cache = ArchiveDirectoryCache()
         let format = try await cache.format(at: archiveURL)
-        let prefix = path.isEmpty ? "" : path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/"
         switch format {
         case .zip:
             let archive = try await cache.archive(at: archiveURL)
-            let selected = path.isEmpty ? archive.entries : archive.entries.filter {
-                $0.path == path || $0.path.hasPrefix(prefix)
-            }
+            let selected = selectArchiveEntries(
+                archive.entries, path: path, mask: options.fileMask,
+                entryPath: { $0.path }, isDirectory: { $0.isDirectory }
+            )
             guard !selected.isEmpty else {
                 throw ArchiveError.invalidArchive("archive entry not found: \(path)")
             }
             _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
         case .tar:
             let archive = try await cache.tarArchive(at: archiveURL)
-            let selected = path.isEmpty ? archive.entries : archive.entries.filter {
-                $0.path == path || $0.path.hasPrefix(prefix)
-            }
+            let selected = selectArchiveEntries(
+                archive.entries, path: path, mask: options.fileMask,
+                entryPath: { $0.path }, isDirectory: { $0.isDirectory }
+            )
             guard !selected.isEmpty else {
                 throw TarArchiveError.invalidArchive("archive entry not found: \(path)")
             }
             _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
         case let format? where format == .gzip || format == .xz || format == .bzip2:
             let archive = try await cache.streamArchive(at: archiveURL, format: format)
-            let selected = path.isEmpty ? archive.entries : archive.entries.filter { $0.path == path }
+            let selected = selectArchiveEntries(
+                archive.entries, path: path, mask: options.fileMask,
+                entryPath: { $0.path }, isDirectory: { _ in false }
+            )
             guard !selected.isEmpty else {
                 throw ProcessGroupRunnerError.failed("Compressed stream entry not found: \(path)")
             }
             _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
         case let format? where BsdtarArchiveReader.isProcessBacked(format):
             let archive = try await cache.bsdtarArchive(at: archiveURL, format: format)
-            let selected = path.isEmpty ? archive.entries : archive.entries.filter {
-                $0.path == path || $0.path.hasPrefix(prefix)
-            }
+            let selected = selectArchiveEntries(
+                archive.entries, path: path, mask: options.fileMask,
+                entryPath: { $0.path }, isDirectory: { $0.isDirectory }
+            )
             guard !selected.isEmpty else {
                 throw ProcessGroupRunnerError.failed("Archive entry not found: \(path)")
             }
@@ -445,6 +864,37 @@ private extension PaneFileOperations {
         return localDigest == (try await remoteFileDigest(path, fileSystem: fileSystem))
     }
 
+    private func selectArchiveEntries<Entry>(
+        _ entries: [Entry],
+        path: String,
+        mask: String,
+        entryPath: (Entry) -> String,
+        isDirectory: (Entry) -> Bool
+    ) -> [Entry] {
+        let basePath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let basePrefix = basePath.isEmpty ? "" : basePath + "/"
+        let candidates = entries.filter { entry in
+            let candidatePath = entryPath(entry).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            return basePath.isEmpty || candidatePath == basePath || candidatePath.hasPrefix(basePrefix)
+        }
+        let trimmedMask = mask.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMask.isEmpty, trimmedMask != "*" else { return candidates }
+        let matcher = FileNamePattern.Matcher(patterns: trimmedMask)
+        let includedFiles = candidates.compactMap { entry -> String? in
+            guard !isDirectory(entry), matcher.matches(URL(fileURLWithPath: entryPath(entry)).lastPathComponent) else {
+                return nil
+            }
+            return entryPath(entry).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        }
+        return candidates.filter { entry in
+            let candidatePath = entryPath(entry).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !isDirectory(entry) {
+                return matcher.matches(URL(fileURLWithPath: candidatePath).lastPathComponent)
+            }
+            let prefix = candidatePath.isEmpty ? "" : candidatePath + "/"
+            return includedFiles.contains { $0.hasPrefix(prefix) }
+        }
+    }
 
     func uploadTree(_ root: URL, to destination: String, profileID: String, policy: RemoteConflictPolicy,
                     settings: OperationSettings, createRoot: Bool = true,

@@ -26,14 +26,27 @@ public struct TarEntry: Sendable, Equatable {
     public let isDirectory: Bool
     public let isSymlink: Bool
     public let dataOffset: UInt64
+    public let linkTarget: String?
+    public let linkType: UInt8?
 
-    public init(path: String, size: UInt64, modificationDate: Date?, isDirectory: Bool, isSymlink: Bool, dataOffset: UInt64) {
+    public init(
+        path: String,
+        size: UInt64,
+        modificationDate: Date?,
+        isDirectory: Bool,
+        isSymlink: Bool,
+        dataOffset: UInt64,
+        linkTarget: String? = nil,
+        linkType: UInt8? = nil
+    ) {
         self.path = path
         self.size = size
         self.modificationDate = modificationDate
         self.isDirectory = isDirectory
         self.isSymlink = isSymlink
         self.dataOffset = dataOffset
+        self.linkTarget = linkTarget
+        self.linkType = linkType
     }
 }
 
@@ -171,6 +184,7 @@ public struct TarArchive: Sendable {
                 let safePath = try safeRelative(path)
                 let directory = type == 53 || path.hasSuffix("/")
                 let symlink = type == 50 || type == 49
+                let linkTarget = symlink ? (effectivePAX["linkpath"] ?? field(block, 157, 100)) : nil
                 let mtime = effectivePAX["mtime"].flatMap { Double($0) } ?? (try? number(block, 136, 12)).map(Double.init)
                 let date = mtime.map { Date(timeIntervalSince1970: TimeInterval($0)) }
                 result.append(TarEntry(path: safePath + (directory && !safePath.isEmpty ? "/" : ""),
@@ -178,7 +192,9 @@ public struct TarArchive: Sendable {
                                        modificationDate: date,
                                        isDirectory: directory,
                                        isSymlink: symlink,
-                                       dataOffset: dataOffset))
+                                       dataOffset: dataOffset,
+                                       linkTarget: linkTarget,
+                                       linkType: symlink ? type : nil))
                 pendingLongName = nil
                 localPAX.removeAll(keepingCapacity: true)
             case 76:

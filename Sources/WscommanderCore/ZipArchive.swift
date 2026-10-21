@@ -718,6 +718,7 @@ public enum ZipArchiveWriter {
         from sources: [URL],
         at output: URL,
         method: ArchiveCompressionMethod = .deflate,
+        includeSubdirectories: Bool = true,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)? = nil
     ) throws -> ArchiveCreationResult {
         var files: [(url: URL, path: String, isDirectory: Bool)] = []
@@ -735,17 +736,16 @@ public enum ZipArchiveWriter {
             }
 
             if (rootInfo.st_mode & S_IFMT) == S_IFDIR {
-                guard let enumerator = FileManager.default.enumerator(
-                    at: root,
-                    includingPropertiesForKeys: nil,
-                    options: []
-                ) else {
+                let enumerator = includeSubdirectories
+                    ? FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [])
+                    : nil
+                guard !includeSubdirectories || enumerator != nil else {
                     throw ZipArchiveError.io("Cannot enumerate \(root.path)")
                 }
                 let resolvedRoot = root.resolvingSymlinksInPath().path
                 files.append((root, root.lastPathComponent + "/", true))
 
-                while let item = enumerator.nextObject() as? URL {
+                while let item = enumerator?.nextObject() as? URL {
                     try Task.checkCancellation()
                     var itemInfo = stat()
                     guard lstat(item.path, &itemInfo) == 0 else {
@@ -753,7 +753,7 @@ public enum ZipArchiveWriter {
                     }
                     if (itemInfo.st_mode & S_IFMT) == S_IFLNK {
                         skippedSymlinks.append(item.path)
-                        enumerator.skipDescendants()
+                        enumerator?.skipDescendants()
                         continue
                     }
                     let itemPath = item.resolvingSymlinksInPath().path
@@ -1015,13 +1015,15 @@ public enum ZipArchiveWriter {
         crc: UInt32,
         compressedSize: UInt64,
         uncompressedSize: UInt64,
-        localOffset: UInt64
+        localOffset: UInt64,
+        flags: UInt16 = 0x808,
+        externalAttributes: UInt32? = nil
     ) -> Data {
         var entry = Data()
         entry.put32(0x02014b50)
         entry.put16(45)
         entry.put16(45)
-        entry.put16(0x808)
+        entry.put16(flags)
         entry.put16(method)
         entry.put16(timestamp.time)
         entry.put16(timestamp.date)
@@ -1033,7 +1035,7 @@ public enum ZipArchiveWriter {
         entry.put16(0)
         entry.put16(0)
         entry.put16(0)
-        entry.put32(isDirectory ? 0x10 : 0)
+        entry.put32(externalAttributes ?? (isDirectory ? 0x10 : 0))
         entry.put32(0xffff_ffff)
         entry.append(name)
         entry.put16(1)
@@ -1063,10 +1065,14 @@ extension ZipArchiveWriter: ArchiveWriter {
     public static func create(
         from sources: [URL],
         at stagedURL: URL,
-        options: ArchiveCompressionMethod,
+        options: ArchivePackOptions,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveCreationResult {
-        try create(from: sources, at: stagedURL, method: options, progress: progress)
+        guard options.format == .zip else {
+            throw ArchiveProviderError.unsupportedFormat(options.format.rawValue)
+        }
+        return try create(from: sources, at: stagedURL, method: options.compressionMethod,
+                          includeSubdirectories: options.includeSubdirectories, progress: progress)
     }
 }
 
@@ -1151,5 +1157,264 @@ private extension Data {
     mutating func put64(_ value: UInt64) {
         put32(UInt32(value & 0xffff_ffff))
         put32(UInt32(value >> 32))
+    }
+}
+extension ZipArchiveWriter {
+    private struct RewriteEntry {
+        let archiveURL: URL
+        let entry: ZipEntry
+        let path: String
+    }
+
+    static func rewrite(
+        archiveURL: URL,
+        at stagedURL: URL,
+        plan: ArchiveMutationPlan,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)?
+    ) throws -> ArchiveCreationResult {
+        let original = try ZipArchive(url: archiveURL)
+        if let encrypted = original.entries.first(where: \.isEncrypted) {
+            throw ArchiveError.encrypted(encrypted.path)
+        }
+
+        let workingDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-zip-rewrite-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: workingDirectory) }
+
+        var handles: [String: FileHandle] = [:]
+        let originalHandle = try FileHandle(forReadingFrom: archiveURL)
+        handles[archiveURL.standardizedFileURL.path] = originalHandle
+        defer { for handle in handles.values { try? handle.close() } }
+
+        var entries: [RewriteEntry] = []
+        for entry in original.entries {
+            guard !ArchiveMutationPaths.isRemoved(entry.path, paths: plan.removals) else { continue }
+            entries.append(RewriteEntry(
+                archiveURL: archiveURL,
+                entry: entry,
+                path: ArchiveMutationPaths.renamed(entry.path, by: plan.renames)
+            ))
+        }
+
+        var skippedSymlinks: [String] = []
+        for addition in plan.additions {
+            try Task.checkCancellation()
+            let temporaryArchive = workingDirectory
+                .appendingPathComponent("\(UUID().uuidString).zip")
+            let creation = try create(
+                from: [addition.source],
+                at: temporaryArchive,
+                method: .deflate,
+                includeSubdirectories: addition.includeSubdirectories,
+                progress: progress
+            )
+            skippedSymlinks.append(contentsOf: creation.skippedSymlinks)
+            let addedArchive = try ZipArchive(url: temporaryArchive)
+            let handle = try FileHandle(forReadingFrom: temporaryArchive)
+            handles[temporaryArchive.standardizedFileURL.path] = handle
+            for addedEntry in addedArchive.entries {
+                let path = ArchiveMutationPaths.addedPath(addedEntry.path, source: addition.source, destination: addition.path)
+                guard !ArchiveMutationPaths.isRemoved(path, paths: addition.excludedPaths) else { continue }
+                entries.append(RewriteEntry(archiveURL: temporaryArchive, entry: addedEntry, path: path))
+            }
+        }
+
+        for directory in plan.directories {
+            try Task.checkCancellation()
+            let root = workingDirectory.appendingPathComponent("directory-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            let emptyDirectory = root.appendingPathComponent("empty-directory", isDirectory: true)
+            try FileManager.default.createDirectory(at: emptyDirectory, withIntermediateDirectories: false)
+            let temporaryArchive = root.appendingPathComponent("directory.zip")
+            _ = try create(from: [emptyDirectory], at: temporaryArchive, method: .store,
+                           includeSubdirectories: false, progress: nil)
+            let addedArchive = try ZipArchive(url: temporaryArchive)
+            let handle = try FileHandle(forReadingFrom: temporaryArchive)
+            handles[temporaryArchive.standardizedFileURL.path] = handle
+            for addedEntry in addedArchive.entries {
+                entries.append(RewriteEntry(
+                    archiveURL: temporaryArchive,
+                    entry: addedEntry,
+                    path: directory.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/"
+                ))
+            }
+        }
+
+        var uniquePaths = Set<String>()
+        for entry in entries {
+            guard uniquePaths.insert(entry.path).inserted else {
+                throw ArchiveError.conflict(entry.path)
+            }
+        }
+
+        let descriptor = open(stagedURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: stagedURL.path) }
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var completed = false
+        defer {
+            try? output.close()
+            if !completed { try? FileManager.default.removeItem(at: stagedURL) }
+        }
+
+        var centralDirectory: [Data] = []
+        var writtenPaths: [String] = []
+        for rewriteEntry in entries {
+            try Task.checkCancellation()
+            guard let input = handles[rewriteEntry.archiveURL.standardizedFileURL.path] else {
+                throw ZipArchiveError.io("Missing archive input handle.")
+            }
+            let localOffset = try output.offset()
+            let flags = try copyLocalRecord(from: input, entry: rewriteEntry.entry, path: rewriteEntry.path, to: output)
+            let name = Data(rewriteEntry.path.utf8)
+            let timestamp = dosTimestamp(rewriteEntry.entry.modificationDate ?? Date(timeIntervalSince1970: 0))
+            centralDirectory.append(centralDirectoryEntry(
+                name: name,
+                method: rewriteEntry.entry.method,
+                isDirectory: rewriteEntry.entry.isDirectory,
+                timestamp: timestamp,
+                crc: rewriteEntry.entry.crc32,
+                compressedSize: rewriteEntry.entry.compressedSize,
+                uncompressedSize: rewriteEntry.entry.uncompressedSize,
+                localOffset: localOffset,
+                flags: flags,
+                externalAttributes: rewriteEntry.entry.externalAttributes
+            ))
+            writtenPaths.append(rewriteEntry.path)
+            progress?(rewriteEntry.path, rewriteEntry.entry.uncompressedSize, rewriteEntry.entry.uncompressedSize)
+        }
+
+        let centralOffset = try output.offset()
+        for record in centralDirectory {
+            try Task.checkCancellation()
+            try output.write(contentsOf: record)
+        }
+        let centralEnd = try output.offset()
+        try writeEndRecords(count: UInt64(centralDirectory.count), offset: centralOffset,
+                            size: centralEnd - centralOffset, to: output)
+        try output.synchronize()
+        completed = true
+        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks)
+    }
+
+    private static func copyLocalRecord(
+        from input: FileHandle,
+        entry: ZipEntry,
+        path: String,
+        to output: FileHandle
+    ) throws -> UInt16 {
+        let header = try readRange(input, offset: entry.localOffset, count: 30)
+        guard header.u32(0) == 0x04034b50 else {
+            throw ZipArchiveError.invalidArchive("bad local header")
+        }
+        let originalFlags = header.u16(6)
+        guard originalFlags & 1 == 0 else { throw ArchiveError.encrypted(entry.path) }
+        let originalNameLength = Int(header.u16(26))
+        let extraLength = Int(header.u16(28))
+        let nameOffset = entry.localOffset.addingReportingOverflow(30)
+        guard !nameOffset.overflow else { throw ZipArchiveError.invalidArchive("local header offset overflow") }
+        let extraOffset = nameOffset.partialValue.addingReportingOverflow(UInt64(originalNameLength))
+        guard !extraOffset.overflow else { throw ZipArchiveError.invalidArchive("local name offset overflow") }
+        let originalName = try readRange(input, offset: nameOffset.partialValue, count: originalNameLength)
+        let extra = try readRange(input, offset: extraOffset.partialValue, count: extraLength)
+        let newName = Data(path.utf8)
+        guard newName.count <= Int(UInt16.max) else {
+            throw ZipArchiveError.invalidArchive("filename too long")
+        }
+        let rewrittenName = originalName != newName
+        var flags = originalFlags
+        var localHeader = header
+        if rewrittenName {
+            flags |= 0x0800
+            localHeader[6] = UInt8(flags & 0xff)
+            localHeader[7] = UInt8(flags >> 8)
+            localHeader[26] = UInt8(newName.count & 0xff)
+            localHeader[27] = UInt8((newName.count >> 8) & 0xff)
+            try output.write(contentsOf: localHeader)
+            try output.write(contentsOf: newName)
+            try output.write(contentsOf: extra)
+        } else {
+            try output.write(contentsOf: header)
+            try output.write(contentsOf: originalName)
+            try output.write(contentsOf: extra)
+        }
+
+        let dataOffsetResult = extraOffset.partialValue.addingReportingOverflow(UInt64(extraLength))
+        guard !dataOffsetResult.overflow else { throw ZipArchiveError.invalidArchive("compressed data offset overflow") }
+        let dataOffset = dataOffsetResult.partialValue
+        let dataEnd = dataOffset.addingReportingOverflow(entry.compressedSize)
+        guard !dataEnd.overflow else { throw ZipArchiveError.invalidArchive("compressed data bounds overflow") }
+        let sourceSize = try input.seekToEnd()
+        guard dataEnd.partialValue <= sourceSize else { throw ZipArchiveError.invalidArchive("entry bounds") }
+        try copyRange(input, offset: dataOffset, count: entry.compressedSize, to: output)
+        let descriptorOffset = dataEnd.partialValue
+        if originalFlags & 0x0008 != 0 {
+            let descriptorPrefix = try readRange(input, offset: descriptorOffset, count: 4)
+            let hasSignature = descriptorPrefix.u32(0) == 0x08074b50
+            let zip64 = header.u32(18) == UInt32.max || header.u32(22) == UInt32.max
+                || entry.compressedSize > UInt64(UInt32.max) || entry.uncompressedSize > UInt64(UInt32.max)
+            let descriptorSize: UInt64 = UInt64((hasSignature ? 4 : 0) + 4 + (zip64 ? 16 : 8))
+            let descriptorEnd = descriptorOffset.addingReportingOverflow(descriptorSize)
+            guard !descriptorEnd.overflow, descriptorEnd.partialValue <= sourceSize else {
+                throw ZipArchiveError.invalidArchive("truncated data descriptor")
+            }
+            try copyRange(input, offset: descriptorOffset, count: descriptorSize, to: output)
+        }
+        return flags
+    }
+
+    private static func readRange(_ handle: FileHandle, offset: UInt64, count: Int) throws -> Data {
+        try handle.seek(toOffset: offset)
+        let data = try handle.read(upToCount: count) ?? Data()
+        guard data.count == count else { throw ZipArchiveError.invalidArchive("truncated local record") }
+        return data
+    }
+
+    private static func copyRange(_ input: FileHandle, offset: UInt64, count: UInt64, to output: FileHandle) throws {
+        try input.seek(toOffset: offset)
+        var remaining = count
+        while remaining > 0 {
+            try Task.checkCancellation()
+            let requested = Int(min(UInt64(256 * 1024), remaining))
+            let chunk = try input.read(upToCount: requested) ?? Data()
+            guard !chunk.isEmpty else { throw ZipArchiveError.invalidArchive("truncated compressed data") }
+            try output.write(contentsOf: chunk)
+            remaining -= UInt64(chunk.count)
+        }
+    }
+
+
+    private static func writeEndRecords(count: UInt64, offset: UInt64, size: UInt64, to output: FileHandle) throws {
+        let endOffset = try output.offset()
+        var zip64 = Data()
+        zip64.put32(0x06064b50)
+        zip64.put64(44)
+        zip64.put16(45)
+        zip64.put16(45)
+        zip64.put32(0)
+        zip64.put32(0)
+        zip64.put64(count)
+        zip64.put64(count)
+        zip64.put64(size)
+        zip64.put64(offset)
+        try output.write(contentsOf: zip64)
+
+        var locator = Data()
+        locator.put32(0x07064b50)
+        locator.put32(0)
+        locator.put64(endOffset)
+        locator.put32(1)
+        try output.write(contentsOf: locator)
+
+        var endRecord = Data()
+        endRecord.put32(0x06054b50)
+        endRecord.put16(0)
+        endRecord.put16(0)
+        endRecord.put16(0xffff)
+        endRecord.put16(0xffff)
+        endRecord.put32(UInt32.max)
+        endRecord.put32(UInt32.max)
+        endRecord.put16(0)
+        try output.write(contentsOf: endRecord)
     }
 }

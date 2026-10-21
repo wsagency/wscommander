@@ -179,7 +179,7 @@ public struct ArchivePaneLocationProvider: PaneLocationProvider {
         default:
             throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
         }
-        return PaneListing(entries: entries, capabilities: [])
+        return PaneListing(entries: entries, capabilities: format?.isModifiable == true ? .localWritable : [])
     }
 
     public func parent(of location: PaneLocation) -> PaneLocation? {

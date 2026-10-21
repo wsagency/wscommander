@@ -36,7 +36,7 @@ final class PaneLocationTests: XCTestCase {
         _ = try ZipArchiveWriter.create(from: [folder], at: zip)
         let provider = ArchivePaneLocationProvider()
         let listing = try await provider.list(.archive(archiveURL: zip, innerPath: "src"))
-        XCTAssertEqual(listing.capabilities, [])
+        XCTAssertEqual(listing.capabilities, .localWritable)
         XCTAssertEqual(listing.entries.map(\.name), ["one.txt"])
         XCTAssertEqual(listing.entries.first?.size, 3)
 
@@ -56,7 +56,7 @@ final class PaneLocationTests: XCTestCase {
         try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
         try Data("tar pane bytes".utf8).write(to: nested.appendingPathComponent("item.txt"))
         let tarURL = root.appendingPathComponent("fixture.tar")
-        _ = try TarArchiveWriter.create(from: [source], at: tarURL, options: .plain)
+        _ = try TarArchiveWriter.create(from: [source], at: tarURL, options: ArchivePackOptions(format: .tar))
 
         let provider = ArchivePaneLocationProvider()
         let rows = try await provider.list(.archive(archiveURL: tarURL, innerPath: "source"))
@@ -274,7 +274,8 @@ final class PaneLocationTests: XCTestCase {
         let archiveURL = root.appendingPathComponent("queued-pack.zip")
         let queue = makePackQueue()
 
-        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .deflate))
+        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root),
+                                           options: ArchivePackOptions(format: .zip, compressionMethod: .deflate)))
         await queue.waitUntilFinished(id)
 
         let snapshot = await queue.paneSnapshot()
@@ -282,6 +283,112 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(operation.state, .completed)
         XCTAssertEqual(operation.progress.bytesCopied, Int64(content.count))
         XCTAssertEqual(try ZipArchive(url: archiveURL).entries.map(\.path), ["queued-pack.txt"])
+    }
+    func testQueuedTarPackMovesFilesOnlyAfterSuccessfulArchiveCommit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("move-me.txt")
+        let payload = Data("tar move payload".utf8)
+        try payload.write(to: source)
+        let archiveURL = root.appendingPathComponent("moved.tar")
+        let queue = makePackQueue()
+        let id = await queue.enqueue(.pack(
+            [.local(source)], named: archiveURL.lastPathComponent, into: .local(root),
+            options: ArchivePackOptions(format: .tar, moveSources: true)
+        ))
+        await queue.waitUntilFinished(id)
+
+        let operation = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(operation?.state, .completed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try ArchiveFormat.detect(at: archiveURL), .tar)
+        let archive = try TarArchive(url: archiveURL)
+        let destination = root.appendingPathComponent("verified", isDirectory: true)
+        _ = try archive.extract(nil, to: destination, conflict: .fail, progress: nil)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("move-me.txt")), payload)
+    }
+    func testMovePackPreservesDirectoriesWhenSubdirectoriesAreExcluded() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("source", isDirectory: true)
+        let nested = source.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        try Data("must remain".utf8).write(to: nested.appendingPathComponent("payload.txt"))
+        let archiveURL = root.appendingPathComponent("source.tar")
+        let queue = makePackQueue()
+        let id = await queue.enqueue(.pack(
+            [.local(source)], named: archiveURL.lastPathComponent, into: .local(root),
+            options: ArchivePackOptions(
+                format: .tar, moveSources: true, includeSubdirectories: false
+            )
+        ))
+        await queue.waitUntilFinished(id)
+
+        let operation = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(operation?.state, .completed)
+        XCTAssertEqual(try TarArchive(url: archiveURL).entries.map(\.path), ["source/"])
+        XCTAssertEqual(try Data(contentsOf: nested.appendingPathComponent("payload.txt")), Data("must remain".utf8))
+    }
+
+
+    func testQueuedPackCanCreateOneArchivePerSelectedItem() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("first.txt")
+        let second = root.appendingPathComponent("second.txt")
+        try Data("first".utf8).write(to: first)
+        try Data("second".utf8).write(to: second)
+        let queue = makePackQueue()
+        let id = await queue.enqueue(.pack(
+            [.local(first), .local(second)], named: "ignored.zip", into: .local(root),
+            options: ArchivePackOptions(format: .zip, separateArchives: true)
+        ))
+        await queue.waitUntilFinished(id)
+
+        let operation = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(operation?.state, .completed)
+        XCTAssertEqual(try ZipArchive(url: root.appendingPathComponent("first.txt.zip")).entries.map(\.path), ["first.txt"])
+        XCTAssertEqual(try ZipArchive(url: root.appendingPathComponent("second.txt.zip")).entries.map(\.path), ["second.txt"])
+    }
+
+    func testQueuedUnpackAppliesFileMaskAndSeparateArchiveDirectories() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let zipSource = root.appendingPathComponent("zip-source", isDirectory: true)
+        let tarSource = root.appendingPathComponent("tar-source", isDirectory: true)
+        for folder in [zipSource, tarSource] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data("selected".utf8).write(to: folder.appendingPathComponent("keep.txt"))
+            try Data("excluded".utf8).write(to: folder.appendingPathComponent("skip.bin"))
+        }
+        let zipURL = root.appendingPathComponent("first.zip")
+        let tarURL = root.appendingPathComponent("second.tar")
+        _ = try ZipArchiveWriter.create(from: [zipSource], at: zipURL)
+        _ = try TarArchiveWriter.create(
+            from: [tarSource], at: tarURL, options: ArchivePackOptions(format: .tar)
+        )
+        let destination = root.appendingPathComponent("unpacked", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let queue = makePackQueue()
+        let id = await queue.enqueue(.extract(
+            [.archive(archiveURL: zipURL, path: ""), .archive(archiveURL: tarURL, path: "")],
+            to: .local(destination),
+            options: ArchiveUnpackOptions(separateSubdirectories: true, fileMask: "*.txt")
+        ))
+        await queue.waitUntilFinished(id)
+
+        let operation = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(operation?.state, .completed)
+        for (archiveName, sourceName) in [("first", "zip-source"), ("second", "tar-source")] {
+            let output = destination.appendingPathComponent(archiveName)
+                .appendingPathComponent(sourceName, isDirectory: true)
+            XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("keep.txt")), Data("selected".utf8))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: output.appendingPathComponent("skip.bin").path))
+        }
     }
 
     func testQueuedPackPauseStopsAtProgressBoundaryAndResumeCompletes() async throws {
@@ -292,7 +399,8 @@ final class PaneLocationTests: XCTestCase {
         try writePackFixture(at: source, size: 32 * 1_024 * 1_024)
         let archiveURL = root.appendingPathComponent("pause-pack.zip")
         let queue = makePackQueue()
-        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .store))
+        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root),
+                                           options: ArchivePackOptions(format: .zip, compressionMethod: .store)))
 
         let activeSnapshot = await waitForPackProgress(id, in: queue, minimumBytes: 65_536)
         let active = try XCTUnwrap(activeSnapshot)
@@ -326,7 +434,8 @@ final class PaneLocationTests: XCTestCase {
         let original = Data("previous complete archive".utf8)
         try original.write(to: archiveURL)
         let queue = makePackQueue { _ in .replace }
-        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .deflate))
+        let id = await queue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root),
+                                           options: ArchivePackOptions(format: .zip, compressionMethod: .deflate)))
 
         let activeSnapshot = await waitForPackProgress(id, in: queue, minimumBytes: 65_536)
         let active = try XCTUnwrap(activeSnapshot)
@@ -355,7 +464,8 @@ final class PaneLocationTests: XCTestCase {
         try original.write(to: archiveURL)
 
         let skipQueue = makePackQueue { _ in .skip }
-        let skipID = await skipQueue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .store))
+        let skipID = await skipQueue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root),
+                                                   options: ArchivePackOptions(format: .zip, compressionMethod: .store)))
         await skipQueue.waitUntilFinished(skipID)
         let skippedSnapshot = await skipQueue.paneSnapshot()
         let skipped = try XCTUnwrap(skippedSnapshot?.operations.first { $0.id == skipID })
@@ -363,7 +473,8 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: archiveURL), original)
 
         let replaceQueue = makePackQueue { _ in .replace }
-        let replaceID = await replaceQueue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root), method: .store))
+        let replaceID = await replaceQueue.enqueue(.pack([.local(source)], named: archiveURL.lastPathComponent, into: .local(root),
+                                                          options: ArchivePackOptions(format: .zip, compressionMethod: .store)))
         await replaceQueue.waitUntilFinished(replaceID)
         let replacedSnapshot = await replaceQueue.paneSnapshot()
         let replaced = try XCTUnwrap(replacedSnapshot?.operations.first { $0.id == replaceID })
@@ -379,7 +490,8 @@ final class PaneLocationTests: XCTestCase {
         try Data("remote destination unsupported".utf8).write(to: source)
         let queue = makePackQueue()
         let id = await queue.enqueue(.pack([.local(source)], named: "remote-pack.zip",
-                                            into: .remote(profileID: "pack-test", path: "/"), method: .store))
+                                            into: .remote(profileID: "pack-test", path: "/"),
+                                            options: ArchivePackOptions(format: .zip, compressionMethod: .store)))
         await queue.waitUntilFinished(id)
         let snapshot = await queue.paneSnapshot()
         let outcome = snapshot?.operations.first { $0.id == id }?.report?.items.first?.outcome
@@ -405,7 +517,7 @@ final class PaneLocationTests: XCTestCase {
             XCTAssertEqual(error as? NavigationError, .stalePlan)
         }
     }
-    func testArchiveExtractsToLocalAndReadOnlyOperationsAreUnsupported() async throws {
+    func testArchiveExtractionAndQueuedZIPMutations() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let input = root.appendingPathComponent("input", isDirectory: true)
@@ -426,22 +538,88 @@ final class PaneLocationTests: XCTestCase {
         await queue.waitUntilFinished(extractID)
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("tree/payload.txt")), Data("archive extraction".utf8))
         try FileManager.default.removeItem(at: destination.appendingPathComponent("tree"))
+
+        let addedURL = input.appendingPathComponent("added.txt")
+        try Data("added to ZIP".utf8).write(to: addedURL)
+        let addID = await queue.enqueue(.copy(
+            [.local(addedURL)], to: .archive(archiveURL: archiveURL, innerPath: "tree")
+        ))
+        await queue.waitUntilFinished(addID)
+        let addSnapshot = await queue.paneSnapshot()
+        XCTAssertEqual(addSnapshot?.operations.first { $0.id == addID }?.state, .completed)
+
+        let renameID = await queue.enqueue(.rename(
+            .archive(archiveURL: archiveURL, path: "tree/added.txt"), to: "renamed.txt"
+        ))
+        await queue.waitUntilFinished(renameID)
+        let renameSnapshot = await queue.paneSnapshot()
+        XCTAssertEqual(renameSnapshot?.operations.first { $0.id == renameID }?.state, .completed)
+
+        let createID = await queue.enqueue(.createDirectory(named: "empty", in: .archive(
+            archiveURL: archiveURL, innerPath: "tree"
+        )))
+        await queue.waitUntilFinished(createID)
+        let createSnapshot = await queue.paneSnapshot()
+        XCTAssertEqual(createSnapshot?.operations.first { $0.id == createID }?.state, .completed)
+
+        let deleteID = await queue.enqueue(.delete([.archive(archiveURL: archiveURL, path: "tree/payload.txt")]))
+        await queue.waitUntilFinished(deleteID)
+        let deleteSnapshot = await queue.paneSnapshot()
+        XCTAssertEqual(deleteSnapshot?.operations.first { $0.id == deleteID }?.state, .completed)
+        let zipPaths = Set(try ZipArchive(url: archiveURL).entries.map(\.path))
+        XCTAssertTrue(zipPaths.contains("tree/renamed.txt"))
+        XCTAssertTrue(zipPaths.contains("tree/empty/"))
+        XCTAssertFalse(zipPaths.contains("tree/payload.txt"))
+        XCTAssertEqual(Data("added to ZIP".utf8), try Data(contentsOf: addedURL))
+
         let tarURL = root.appendingPathComponent("tree.tar")
-        _ = try TarArchiveWriter.create(from: [archiveSource], at: tarURL, options: .plain)
-        let tarRef = PaneEntryReference.archive(archiveURL: tarURL, path: "tree")
-        let tarExtractID = await queue.enqueue(.extract([tarRef], to: .local(destination)))
-        await queue.waitUntilFinished(tarExtractID)
-        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("tree/payload.txt")), Data("archive extraction".utf8))
+        _ = try TarArchiveWriter.create(from: [archiveSource], at: tarURL, options: ArchivePackOptions(format: .tar))
+        let tarRenameID = await queue.enqueue(.rename(
+            .archive(archiveURL: tarURL, path: "tree/payload.txt"), to: "renamed.txt"
+        ))
+        await queue.waitUntilFinished(tarRenameID)
+        let tarRenameSnapshot = await queue.paneSnapshot()
+        XCTAssertEqual(tarRenameSnapshot?.operations.first { $0.id == tarRenameID }?.state, .completed)
+        XCTAssertTrue(try TarArchive(url: tarURL).entries.contains { $0.path == "tree/renamed.txt" })
 
-        let delete = await queue.enqueue(.delete([archivedRef]))
-        await queue.waitUntilFinished(delete)
-        let deleteOutcome = await queue.paneSnapshot()?.operations.first { $0.id == delete }?.report?.items.first?.outcome
-        if case .unsupported = deleteOutcome {} else { XCTFail("Archive delete must be rejected as read-only") }
+        let cpioURL = root.appendingPathComponent("tree.cpio")
+        _ = try ProcessGroupRunner.run(
+            executable: "/usr/bin/tar",
+            arguments: ["-cf", cpioURL.path, "--format=cpio", "--disable-copyfile", "-C", root.path, "input"]
+        )
+        let cpioDeleteID = await queue.enqueue(.delete([.archive(archiveURL: cpioURL, path: "input/tree")]))
+        await queue.waitUntilFinished(cpioDeleteID)
+        let cpioOutcome = await queue.paneSnapshot()?.operations.first { $0.id == cpioDeleteID }?.report?.items.first?.outcome
+        if case .unsupported = cpioOutcome {} else { XCTFail("CPIO mutation must be explicitly unsupported") }
+    }
+    func testCompressedTarMutationRecompressesAndPreservesOtherEntryBytes() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        let keptPayload = Data("retained compressed TAR bytes".utf8)
+        try keptPayload.write(to: source.appendingPathComponent("keep.txt"))
+        try Data("remove".utf8).write(to: source.appendingPathComponent("remove.txt"))
+        let archiveURL = root.appendingPathComponent("tree.tar.gz")
+        _ = try ProcessGroupRunner.run(
+            executable: "/usr/bin/tar",
+            arguments: ["-czf", archiveURL.path, "--disable-copyfile", "-C", root.path, "tree"]
+        )
+        let remote = RemotePaneLocationProvider(profiles: []) { _ in StubRemoteFileSystem() }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: remote))
+        let id = await queue.enqueue(.delete([.archive(archiveURL: archiveURL, path: "tree/remove.txt")]))
+        await queue.waitUntilFinished(id)
 
-        let copyIntoArchive = await queue.enqueue(.copy([.local(payloadURL)], to: .archive(archiveURL: archiveURL, innerPath: "")))
-        await queue.waitUntilFinished(copyIntoArchive)
-        let unsupported = await queue.paneSnapshot()?.operations.first { $0.id == copyIntoArchive }?.report?.items.first?.outcome
-        if case .unsupported = unsupported {} else { XCTFail("Copying into an archive must be explicitly unsupported") }
+        let operation = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(operation?.state, .completed)
+        XCTAssertEqual(try ArchiveFormat.detect(at: archiveURL), .tarGzip)
+        let reader = try BsdtarArchiveReader(url: archiveURL, format: .tarGzip)
+        XCTAssertTrue(reader.entries.contains { $0.path == "tree/keep.txt" })
+        XCTAssertFalse(reader.entries.contains { $0.path == "tree/remove.txt" })
+        let destination = root.appendingPathComponent("unpacked", isDirectory: true)
+        _ = try reader.extract(nil, to: destination, conflict: .fail, progress: nil)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("tree/keep.txt")), keptPayload)
     }
     func testLateRemoteConflictNeedsExplicitReplaceBeforeRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

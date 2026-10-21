@@ -225,3 +225,103 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
         return components.filter { !$0.isEmpty && $0 != "." }.joined(separator: "/")
     }
 }
+public enum BsdtarArchiveWriter: ArchiveWriter {
+    public static func create(
+        from sources: [URL],
+        at stagedURL: URL,
+        options: ArchivePackOptions,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)? = nil
+    ) throws -> ArchiveCreationResult {
+        guard [.tarGzip, .tarXZ, .tarBzip2, .sevenZip].contains(options.format) else {
+            throw ArchiveProviderError.unsupportedFormat(options.format.rawValue)
+        }
+        guard !sources.isEmpty else {
+            throw ArchiveError.invalidArchive("no source items were selected")
+        }
+        let urls = sources.map(\.standardizedFileURL)
+        let root = commonDirectory(of: urls)
+        var arguments: [String]
+        switch options.format {
+        case .tarGzip:
+            arguments = ["-czf", stagedURL.path]
+        case .tarXZ:
+            arguments = ["-cJf", stagedURL.path]
+        case .tarBzip2:
+            arguments = ["-cjf", stagedURL.path]
+        case .sevenZip:
+            arguments = ["-cf", stagedURL.path, "--format=7zip"]
+        default:
+            throw ArchiveProviderError.unsupportedFormat(options.format.rawValue)
+        }
+        arguments.append("--disable-copyfile")
+        if !options.includeSubdirectories {
+            arguments.append("--no-recursion")
+        }
+        arguments.append(contentsOf: ["-C", root.path, "--"])
+        let paths = urls.map { url -> String in
+            let relative = String(url.path.dropFirst(root.path == "/" ? 1 : root.path.count + 1))
+            return "./" + relative
+        }
+        arguments.append(contentsOf: paths)
+        var completed = false
+        defer {
+            if !completed { try? FileManager.default.removeItem(at: stagedURL) }
+        }
+        _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar", arguments: arguments,
+                                       outputLimit: 1024 * 1024, errorLimit: 1024 * 1024)
+        try Task.checkCancellation()
+        guard try ArchiveFormat.detect(at: stagedURL) == options.format else {
+            throw ArchiveError.invalidArchive("created output does not match \(options.format.rawValue)")
+        }
+        completed = true
+        let attributes = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
+        let outputSize = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        progress?("archive", outputSize, outputSize)
+        return ArchiveCreationResult(added: paths.map { String($0.dropFirst(2)) }, skippedSymlinks: [])
+    }
+
+    private static func commonDirectory(of urls: [URL]) -> URL {
+        let components = urls.map { $0.deletingLastPathComponent().standardizedFileURL.pathComponents }
+        var shared = components[0]
+        for candidate in components.dropFirst() {
+            var length = 0
+            while length < shared.count, length < candidate.count, shared[length] == candidate[length] {
+                length += 1
+            }
+            shared = Array(shared.prefix(length))
+        }
+        return URL(fileURLWithPath: NSString.path(withComponents: shared), isDirectory: true)
+    }
+}
+public enum BsdtarCapabilityProbe {
+    private static let writable = probeWritableFormats()
+
+    public static var writableFormats: Set<ArchiveFormat> { writable }
+
+    private static func probeWritableFormats() -> Set<ArchiveFormat> {
+        var formats: Set<ArchiveFormat> = [.zip, .tar]
+        let candidates: [ArchiveFormat] = [.tarGzip, .tarXZ, .tarBzip2, .sevenZip]
+        for format in candidates {
+            let root = FileManager.default.temporaryDirectory
+                .appendingPathComponent("wscommander-archive-probe-\(UUID().uuidString)", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+                defer { try? FileManager.default.removeItem(at: root) }
+                let source = root.appendingPathComponent("probe.txt")
+                try Data("archive capability probe".utf8).write(to: source)
+                let output = root.appendingPathComponent("probe.\(format.filenameExtension)")
+                _ = try BsdtarArchiveWriter.create(
+                    from: [source],
+                    at: output,
+                    options: ArchivePackOptions(format: format),
+                    progress: nil
+                )
+                guard try ArchiveFormat.detect(at: output) == format else { continue }
+                formats.insert(format)
+            } catch {
+                continue
+            }
+        }
+        return formats
+    }
+}

@@ -13,6 +13,108 @@ final class ZipArchiveTests: XCTestCase {
         XCTAssertEqual(ArchiveFormat.detect(data: Data([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]), fileExtension: "txz"), .tarXZ)
         XCTAssertNil(ArchiveFormat.detect(data: Data(), fileExtension: "unknown"))
     }
+    func testBsdtarProbesWritableFormatsAtRuntime() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("probe.txt")
+        try Data("capability probe payload".utf8).write(to: source)
+
+        let writable = BsdtarCapabilityProbe.writableFormats
+        XCTAssertTrue(writable.isSuperset(of: [.zip, .tar]))
+        for format in [ArchiveFormat.tarGzip, .tarXZ, .tarBzip2, .sevenZip] {
+            let output = root.appendingPathComponent("probe.\(format.filenameExtension)")
+            if writable.contains(format) {
+                _ = try BsdtarArchiveWriter.create(
+                    from: [source], at: output,
+                    options: ArchivePackOptions(format: format), progress: nil
+                )
+                if format == .sevenZip {
+                    let reader = try BsdtarArchiveReader(url: output, format: format)
+                    XCTAssertTrue(reader.entries.contains { URL(fileURLWithPath: $0.path).lastPathComponent == "probe.txt" })
+                }
+            } else {
+                XCTAssertThrowsError(try BsdtarArchiveWriter.create(
+                    from: [source], at: output,
+                    options: ArchivePackOptions(format: format), progress: nil
+                ))
+            }
+        }
+    }
+
+    func testBsdtarReadsCompressedTarFormatsAvailableOnHost() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data("compressed TAR payload".utf8)
+        try payload.write(to: source.appendingPathComponent("payload.txt"))
+
+        for (format, archiveName, compressionFlag) in [
+            (ArchiveFormat.tarXZ, "fixture.tar.xz", "-cJf"),
+            (.tarBzip2, "fixture.tar.bz2", "-cjf")
+        ] {
+            let archiveURL = root.appendingPathComponent(archiveName)
+            do {
+                _ = try ProcessGroupRunner.run(
+                    executable: "/usr/bin/tar",
+                    arguments: [compressionFlag, archiveURL.path, "--disable-copyfile", "-C", root.path, "source"]
+                )
+            } catch {
+                throw XCTSkip("The host /usr/bin/tar cannot create \(format.rawValue): \(error.localizedDescription)")
+            }
+            let detected = try XCTUnwrap(ArchiveFormat.detect(at: archiveURL))
+            XCTAssertEqual(detected, format)
+            let reader = try BsdtarArchiveReader(url: archiveURL, format: detected)
+            XCTAssertTrue(reader.entries.contains { $0.path == "source/payload.txt" })
+            let destination = root.appendingPathComponent("unpacked-\(format.rawValue)", isDirectory: true)
+            _ = try reader.extract(nil, to: destination, conflict: .fail, progress: nil)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source/payload.txt")), payload)
+        }
+    }
+    func testZipRewriteRawCopiesUnchangedCompressedDataAndChangesEntries() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keep = source.appendingPathComponent("keep.bin")
+        let removed = source.appendingPathComponent("remove.txt")
+        let added = root.appendingPathComponent("added.txt")
+        let keepBytes = Data((0..<120_000).map { UInt8($0 % 239) })
+        try keepBytes.write(to: keep)
+        try Data("remove me".utf8).write(to: removed)
+        try Data("add me".utf8).write(to: added)
+        let originalURL = root.appendingPathComponent("original.zip")
+        _ = try ZipArchiveWriter.create(from: [source], at: originalURL, method: .deflate)
+        let original = try ZipArchive(url: originalURL)
+        let originalEntry = try XCTUnwrap(original.entries.first { $0.path == "source/keep.bin" })
+
+        let stagedURL = root.appendingPathComponent("staged.zip")
+        let plan = ArchiveMutationPlan(
+            additions: [ArchiveAddition(source: added, path: "source/added.txt",
+                                        includeSubdirectories: true, excludedPaths: [])],
+            removals: ["source/remove.txt"]
+        )
+        _ = try ZipArchiveWriter.rewrite(archiveURL: originalURL, at: stagedURL, plan: plan, progress: nil)
+
+        let rewritten = try ZipArchive(url: stagedURL)
+        XCTAssertEqual(Set(rewritten.entries.map(\.path)), ["source/", "source/keep.bin", "source/added.txt"])
+        let rewrittenEntry = try XCTUnwrap(rewritten.entries.first { $0.path == "source/keep.bin" })
+        XCTAssertEqual(try compressedPayload(in: originalURL, entry: originalEntry),
+                       try compressedPayload(in: stagedURL, entry: rewrittenEntry))
+    }
+
+    private func compressedPayload(in archiveURL: URL, entry: ZipEntry) throws -> Data {
+        let archive = try Data(contentsOf: archiveURL)
+        let offset = Int(entry.localOffset)
+        let localSignature = (
+            UInt32(archive[offset]) | UInt32(archive[offset + 1]) << 8 |
+            UInt32(archive[offset + 2]) << 16 | UInt32(archive[offset + 3]) << 24
+        )
+        XCTAssertEqual(localSignature, 0x04034b50)
+        let nameLength = Int(UInt16(archive[offset + 26]) | UInt16(archive[offset + 27]) << 8)
+        let extraLength = Int(UInt16(archive[offset + 28]) | UInt16(archive[offset + 29]) << 8)
+        let dataOffset = offset + 30 + nameLength + extraLength
+        return archive.subdata(in: dataOffset..<(dataOffset + Int(entry.compressedSize)))
+    }
+
+
 
     func testNativeTarReaderIndexesAndExtractsPlainArchive() throws {
         let (root, source) = try fixture()
@@ -69,6 +171,42 @@ final class ZipArchiveTests: XCTestCase {
         XCTAssertEqual(listing.entries[0].size, payloadSize)
     }
 
+    func testTarRewriteStreamCopiesUnchangedPayloadAndAppliesMutations() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let keep = source.appendingPathComponent("keep.txt")
+        let removed = source.appendingPathComponent("remove.txt")
+        let added = root.appendingPathComponent("added.txt")
+        let keepBytes = Data((0..<120_000).map { UInt8($0 % 241) })
+        try keepBytes.write(to: keep)
+        try Data("remove".utf8).write(to: removed)
+        try Data("added".utf8).write(to: added)
+        let originalURL = root.appendingPathComponent("original.tar")
+        _ = try TarArchiveWriter.create(from: [source], at: originalURL,
+                                        options: ArchivePackOptions(format: .tar))
+        let original = try TarArchive(url: originalURL)
+        let originalEntry = try XCTUnwrap(original.entries.first { $0.path == "source/keep.txt" })
+
+        let stagedURL = root.appendingPathComponent("staged.tar")
+        var plan = ArchiveMutationPlan()
+        plan.additions = [ArchiveAddition(source: added, path: "source/added.txt",
+                                          includeSubdirectories: true, excludedPaths: [])]
+        plan.removals = ["source/remove.txt"]
+        plan.renames = ["source/keep.txt": "source/renamed.txt"]
+        plan.directories = ["source/empty"]
+        _ = try TarArchiveWriter.rewrite(archiveURL: originalURL, at: stagedURL, plan: plan, progress: nil)
+
+        let rewritten = try TarArchive(url: stagedURL)
+        XCTAssertEqual(Set(rewritten.entries.map(\.path)),
+                       ["source/", "source/renamed.txt", "source/added.txt", "source/empty/"])
+        let rewrittenEntry = try XCTUnwrap(rewritten.entries.first { $0.path == "source/renamed.txt" })
+        let originalBytes = try Data(contentsOf: originalURL)
+            .subdata(in: Int(originalEntry.dataOffset)..<Int(originalEntry.dataOffset + originalEntry.size))
+        let rewrittenBytes = try Data(contentsOf: stagedURL)
+            .subdata(in: Int(rewrittenEntry.dataOffset)..<Int(rewrittenEntry.dataOffset + rewrittenEntry.size))
+        XCTAssertEqual(originalBytes, rewrittenBytes)
+    }
+
     func testNativeTarWriterInteroperatesWithSystemTar() throws {
         let (root, source) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -77,7 +215,7 @@ final class ZipArchiveTests: XCTestCase {
         let payload = Data(String(repeating: "tar writer ", count: 10_000).utf8)
         try payload.write(to: nested.appendingPathComponent("payload.txt"))
         let archiveURL = root.appendingPathComponent("created.tar")
-        _ = try TarArchiveWriter.create(from: [source], at: archiveURL, options: .plain)
+        _ = try TarArchiveWriter.create(from: [source], at: archiveURL, options: ArchivePackOptions(format: .tar))
 
         try run("/usr/bin/tar", ["-tf", archiveURL.path])
         let archive = try TarArchive(url: archiveURL)
@@ -121,6 +259,27 @@ final class ZipArchiveTests: XCTestCase {
         try Data("keep".utf8).write(to: marker)
         XCTAssertThrowsError(try archive.extract(nil, to: existingStage, conflict: .replace, progress: nil))
         XCTAssertEqual(try Data(contentsOf: marker), Data("keep".utf8))
+    }
+    func testBsdtarReadsARArchive() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data("AR reader payload".utf8)
+        let input = source.appendingPathComponent("ar-payload.txt")
+        try payload.write(to: input)
+        let archiveURL = root.appendingPathComponent("fixture.ar")
+        do {
+            _ = try ProcessGroupRunner.run(executable: "/usr/bin/ar",
+                                           arguments: ["-cr", archiveURL.path, input.path])
+        } catch {
+            throw XCTSkip("The host ar tool cannot generate an AR fixture: \(error.localizedDescription)")
+        }
+        let format = try XCTUnwrap(ArchiveFormat.detect(at: archiveURL))
+        XCTAssertEqual(format, .ar)
+        let archive = try BsdtarArchiveReader(url: archiveURL, format: format)
+        let entry = try XCTUnwrap(archive.entries.first { URL(fileURLWithPath: $0.path).lastPathComponent == input.lastPathComponent })
+        let destination = root.appendingPathComponent("ar-staged", isDirectory: true)
+        _ = try archive.extract([entry], to: destination, conflict: .fail, progress: nil)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(entry.path)), payload)
     }
     func testBsdtarCreatesEscapingSymlinkWithoutWritingOutsideStage() throws {
         let (root, source) = try fixture()
