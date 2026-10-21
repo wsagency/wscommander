@@ -1485,7 +1485,15 @@ private final class AppKitSmoke {
     private func advancePaneSourcesSmoke(window: NSWindow, panes: [PaneViewController], leftTable: CommanderTableView,
                                          rightTable: CommanderTableView, timer: Timer) {
         let phaseTimeout: TimeInterval = paneSourcesPhase == 8 ? 300 : 40
-        if let started = paneSourcesPhaseStartedAt, Date().timeIntervalSince(started) > phaseTimeout {
+        let packed = smokeOutput.appendingPathComponent("smoke-packed.zip")
+        let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
+        let operationsTable = operationsWindow?.contentView.flatMap {
+            findView($0, identifier: "operation-queue-table", as: NSTableView.self)
+        }
+        let packedOutputReady = paneSourcesPhase == 8
+            && FileManager.default.fileExists(atPath: packed.path)
+            && operationState(named: "smoke-packed.zip", in: operationsTable) == "Completed"
+        if let started = paneSourcesPhaseStartedAt, Date().timeIntervalSince(started) > phaseTimeout, !packedOutputReady {
             let remoteNames = (try? FileManager.default.contentsOfDirectory(atPath: remoteRoot.path)) ?? []
             let remoteStatus = window.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? "missing"
             let remoteLocation = panes[0].router.displayString(for: panes[0].navigation.location)
@@ -1630,9 +1638,11 @@ private final class AppKitSmoke {
             pack.performClick(nil)
             advance(8)
         case 8:
-            let packed = smokeOutput.appendingPathComponent("smoke-packed.zip")
-            let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
-            guard FileManager.default.fileExists(atPath: packed.path), isValidZip(packed) else { return }
+            guard packedOutputReady else { return }
+            guard isValidZip(packed) else {
+                fail("Queued Pack output is not a valid ZIP archive.", timer: timer)
+                return
+            }
             if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
                 guard acknowledgeOperationSummary(in: window) else { return }
             }
