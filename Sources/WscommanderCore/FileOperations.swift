@@ -537,37 +537,238 @@ public struct LocalFileOperations: FileOperations {
         if let coordinationError { throw coordinationError }
     }
 
+    private func openDirectory(_ url: URL) throws -> Int32 {
+        let descriptor = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY) } ?? -1 }
+        guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        return descriptor
+    }
+
+    private struct CopyDirectoryItem {
+        let name: String
+        let info: stat
+    }
+
+    private func bulkDirectoryItems(_ descriptor: Int32, path: String) throws -> [CopyDirectoryItem]? {
+        let bufferSize = 64 * 1024
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
+        defer { buffer.deallocate() }
+        var attributes = attrlist()
+        attributes.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS) | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_OBJTYPE) |
+            UInt32(ATTR_CMN_MODTIME) | UInt32(ATTR_CMN_ACCTIME) | UInt32(ATTR_CMN_OWNERID) |
+            UInt32(ATTR_CMN_GRPID) | UInt32(ATTR_CMN_ACCESSMASK) | UInt32(ATTR_CMN_FLAGS) |
+            UInt32(ATTR_CMN_ERROR)
+        attributes.fileattr = attrgroup_t(ATTR_FILE_DATALENGTH)
+        var items: [CopyDirectoryItem] = []
+        while true {
+            try Task.checkCancellation()
+            let count = Darwin.getattrlistbulk(descriptor, &attributes, buffer, bufferSize, 0)
+            if count < 0 {
+                if items.isEmpty && errno == ENOTSUP { return nil }
+                throw CorePOSIXError(code: errno, path: path)
+            }
+            if count == 0 { return items.sorted { $0.name < $1.name } }
+            items.reserveCapacity(items.count + Int(count))
+            var cursor = buffer
+            for _ in 0..<count {
+                let recordLength = Int(cursor.loadUnaligned(as: UInt32.self))
+                guard recordLength >= MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size,
+                      recordLength <= bufferSize else { throw CorePOSIXError(code: EIO, path: path) }
+                let recordEnd = cursor.advanced(by: recordLength)
+                var field = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                let returned = field.loadUnaligned(as: attribute_set_t.self)
+                field = field.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                guard returned.commonattr & attrgroup_t(ATTR_CMN_NAME) != 0 else {
+                    throw CorePOSIXError(code: EIO, path: path)
+                }
+                let nameReference = field.loadUnaligned(as: attrreference_t.self)
+                let nameStart = field.advanced(by: Int(nameReference.attr_dataoffset))
+                let nameLength = Int(nameReference.attr_length)
+                guard nameLength > 0, nameStart >= field, nameStart.advanced(by: nameLength) <= recordEnd else {
+                    throw CorePOSIXError(code: EIO, path: path)
+                }
+                let nameBytes = UnsafeBufferPointer(
+                    start: nameStart.assumingMemoryBound(to: UInt8.self),
+                    count: nameLength
+                )
+                let name = String(decoding: nameBytes.prefix { $0 != 0 }, as: UTF8.self)
+                field = field.advanced(by: MemoryLayout<attrreference_t>.size)
+
+                var info = stat()
+                if returned.commonattr & attrgroup_t(ATTR_CMN_OBJTYPE) != 0 {
+                    let objectType = field.loadUnaligned(as: fsobj_type_t.self)
+                    field = field.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                    switch objectType {
+                    case VREG.rawValue: info.st_mode |= mode_t(S_IFREG)
+                    case VDIR.rawValue: info.st_mode |= mode_t(S_IFDIR)
+                    case VLNK.rawValue: info.st_mode |= mode_t(S_IFLNK)
+                    default: break
+                    }
+                }
+                if returned.commonattr & attrgroup_t(ATTR_CMN_MODTIME) != 0 {
+                    info.st_mtimespec = field.loadUnaligned(as: timespec.self)
+                    field = field.advanced(by: MemoryLayout<timespec>.size)
+                }
+                if returned.commonattr & attrgroup_t(ATTR_CMN_ACCTIME) != 0 {
+                    info.st_atimespec = field.loadUnaligned(as: timespec.self)
+                    field = field.advanced(by: MemoryLayout<timespec>.size)
+                }
+                if returned.commonattr & attrgroup_t(ATTR_CMN_OWNERID) != 0 {
+                    info.st_uid = field.loadUnaligned(as: uid_t.self)
+                    field = field.advanced(by: MemoryLayout<uid_t>.size)
+                }
+                if returned.commonattr & attrgroup_t(ATTR_CMN_GRPID) != 0 {
+                    info.st_gid = field.loadUnaligned(as: gid_t.self)
+                    field = field.advanced(by: MemoryLayout<gid_t>.size)
+                }
+                if returned.commonattr & attrgroup_t(ATTR_CMN_ACCESSMASK) != 0 {
+                    let mode = field.loadUnaligned(as: UInt32.self)
+                    info.st_mode |= mode_t(mode)
+                    field = field.advanced(by: MemoryLayout<UInt32>.size)
+                }
+                if returned.commonattr & attrgroup_t(ATTR_CMN_FLAGS) != 0 {
+                    info.st_flags = field.loadUnaligned(as: UInt32.self)
+                    field = field.advanced(by: MemoryLayout<UInt32>.size)
+                }
+                if returned.commonattr & attrgroup_t(ATTR_CMN_ERROR) != 0 {
+                    let error = field.loadUnaligned(as: Int32.self)
+                    field = field.advanced(by: MemoryLayout<Int32>.size)
+                    if error != 0 { throw CorePOSIXError(code: error, path: path + "/" + name) }
+                }
+                if returned.fileattr & attrgroup_t(ATTR_FILE_DATALENGTH) != 0 {
+                    info.st_size = field.loadUnaligned(as: off_t.self)
+                    field = field.advanced(by: MemoryLayout<off_t>.size)
+                }
+                guard field <= recordEnd else { throw CorePOSIXError(code: EIO, path: path + "/" + name) }
+                items.append(CopyDirectoryItem(name: name, info: info))
+                cursor = recordEnd
+            }
+        }
+    }
+
+    private func filePath(_ parent: URL, _ name: String) -> String { parent.path + "/" + name }
+
+    private func statAt(_ parent: Int32, name: String, path: @autoclosure () -> String, into info: inout stat) throws -> stat {
+        let result = name.withCString { Darwin.fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }
+        guard result == 0 else { throw CorePOSIXError(code: errno, path: path()) }
+        return info
+    }
+
+    private func copySymbolicLinkAt(_ sourceParent: Int32, _ sourceName: String,
+                                    _ destinationParent: Int32, _ destinationName: String,
+                                    sourceParentURL: URL) throws {
+        var capacity = Int(MAXPATHLEN)
+        while capacity <= 1_048_576 {
+            var target = [CChar](repeating: 0, count: capacity)
+            let readCount = sourceName.withCString { name in
+                target.withUnsafeMutableBufferPointer { Darwin.readlinkat(sourceParent, name, $0.baseAddress!, $0.count) }
+            }
+            guard readCount >= 0 else {
+                if errno == EINTR { continue }
+                throw CorePOSIXError(code: errno, path: filePath(sourceParentURL, sourceName))
+            }
+            if readCount == capacity {
+                capacity *= 2
+                continue
+            }
+            target[readCount] = 0
+            let result = destinationName.withCString { name in
+                target.withUnsafeBufferPointer { Darwin.symlinkat($0.baseAddress!, destinationParent, name) }
+            }
+            guard result == 0 else { throw CorePOSIXError(code: errno, path: filePath(sourceParentURL, sourceName)) }
+            return
+        }
+        throw CorePOSIXError(code: ENAMETOOLONG, path: filePath(sourceParentURL, sourceName))
+    }
+
     private func copyNode(_ source: URL, to destination: URL, sourceInfo: stat? = nil, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
+        let sourceParentURL = source.deletingLastPathComponent()
+        let destinationParentURL = destination.deletingLastPathComponent()
+        let sourceParent = try openDirectory(sourceParentURL)
+        defer { _ = Darwin.close(sourceParent) }
+        let destinationParent = try openDirectory(destinationParentURL)
+        defer { _ = Darwin.close(destinationParent) }
+        try copyNodeAt(sourceParent: sourceParent, sourceName: source.lastPathComponent,
+                       destinationParent: destinationParent, destinationName: destination.lastPathComponent,
+                       sourceParentURL: sourceParentURL, destinationParentURL: destinationParentURL,
+                       sourceInfo: sourceInfo, allowClone: true,
+                       streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
+    }
+
+    private func copyNodeAt(
+        sourceParent: Int32, sourceName: String, destinationParent: Int32, destinationName: String,
+        sourceParentURL: URL, destinationParentURL: URL, sourceInfo: stat?, allowClone: Bool,
+        streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void
+    ) throws {
         try Task.checkCancellation()
-        let sourceInfo = try sourceInfo ?? fileStat(source)
-        let type = sourceInfo.st_mode & mode_t(S_IFMT)
+        var discoveredInfo = stat()
+        let info = try sourceInfo ?? statAt(sourceParent, name: sourceName,
+                                            path: filePath(sourceParentURL, sourceName), into: &discoveredInfo)
+        let type = info.st_mode & mode_t(S_IFMT)
         if type == mode_t(S_IFLNK) {
-            try copySymbolicLink(source, to: destination)
+            try copySymbolicLinkAt(sourceParent, sourceName, destinationParent, destinationName,
+                                   sourceParentURL: sourceParentURL)
             return
         }
         if type == mode_t(S_IFDIR) {
-            try makeDirectory(destination, mode: 0o700)
+            let created = destinationName.withCString { Darwin.mkdirat(destinationParent, $0, 0o700) }
+            guard created == 0 else { throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName)) }
+            let source = sourceParentURL.appendingPathComponent(sourceName, isDirectory: true)
+            let destination = destinationParentURL.appendingPathComponent(destinationName, isDirectory: true)
             do {
-                let children = try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil, options: []).sorted { $0.lastPathComponent < $1.lastPathComponent }
-                for child in children {
-                    try copyNode(child, to: destination.appendingPathComponent(child.lastPathComponent), streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
+                let sourceDirectory = sourceName.withCString { Darwin.openat(sourceParent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+                guard sourceDirectory >= 0 else { throw CorePOSIXError(code: errno, path: source.path) }
+                defer { _ = Darwin.close(sourceDirectory) }
+                let destinationDirectory = destinationName.withCString { Darwin.openat(destinationParent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+                guard destinationDirectory >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
+                defer { _ = Darwin.close(destinationDirectory) }
+                let children: [CopyDirectoryItem]
+                if let bulk = try bulkDirectoryItems(sourceDirectory, path: source.path) {
+                    children = bulk
+                } else {
+                    children = try FileManager.default.contentsOfDirectory(atPath: source.path).sorted().map { name in
+                        var info = stat()
+                        _ = try statAt(sourceDirectory, name: name, path: filePath(source, name), into: &info)
+                        return CopyDirectoryItem(name: name, info: info)
+                    }
                 }
-                try copyMetadata(from: source, to: destination)
-                return
+                for child in children {
+                    try copyNodeAt(
+                        sourceParent: sourceDirectory, sourceName: child.name,
+                        destinationParent: destinationDirectory, destinationName: child.name,
+                        sourceParentURL: source, destinationParentURL: destination,
+                        sourceInfo: child.info, allowClone: false, streamingBuffer: streamingBuffer,
+                        bytesCopied: &bytesCopied, progress: progress
+                    )
+                }
+                guard Darwin.fcopyfile(sourceDirectory, destinationDirectory, nil, UInt32(COPYFILE_METADATA)) == 0 else {
+                    throw CorePOSIXError(code: errno, path: destination.path)
+                }
             } catch {
                 throw CopyFailure(error: error, partialDirectory: destination)
             }
-        }
-        guard type == mode_t(S_IFREG) else { throw OperationFailure.unsupportedFileType(source.path) }
-
-        if operationSettings.cloneEnabled, try capabilities.cloneFile(from: source, to: destination) {
-            bytesCopied += Int64(sourceInfo.st_size)
-            progress(bytesCopied)
             return
         }
-
-        try copyRegularFile(source, to: destination, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
+        guard type == mode_t(S_IFREG) else {
+            throw OperationFailure.unsupportedFileType(filePath(sourceParentURL, sourceName))
+        }
+        if allowClone, operationSettings.cloneEnabled {
+            let source = sourceParentURL.appendingPathComponent(sourceName)
+            let destination = destinationParentURL.appendingPathComponent(destinationName)
+            if try capabilities.cloneFile(from: source, to: destination) {
+                bytesCopied += Int64(info.st_size)
+                progress(bytesCopied)
+                return
+            }
+        }
+        try copyRegularFile(sourceParent: sourceParent, sourceName: sourceName,
+                            destinationParent: destinationParent, destinationName: destinationName,
+                            sourceParentURL: sourceParentURL, destinationParentURL: destinationParentURL,
+                            sourceInfo: info, streamingBuffer: streamingBuffer,
+                            bytesCopied: &bytesCopied, progress: progress)
     }
+
     private func copiedContentMatches(_ source: URL, _ destination: URL) throws -> Bool {
         try Task.checkCancellation()
         let sourceType = try fileStat(source).st_mode & mode_t(S_IFMT)
@@ -656,72 +857,47 @@ public struct LocalFileOperations: FileOperations {
         return candidate.substring(with: NSRange(location: rootRange.length, length: 1)) == "/"
     }
 
-    private func copyMetadata(from source: URL, to destination: URL) throws {
-        let result = source.withUnsafeFileSystemRepresentation { sourcePath -> Int32 in
-            guard let sourcePath else { return -1 }
-            return destination.withUnsafeFileSystemRepresentation { destinationPath -> Int32 in
-                guard let destinationPath else { return -1 }
-                return Darwin.copyfile(sourcePath, destinationPath, nil, UInt32(COPYFILE_METADATA | COPYFILE_NOFOLLOW))
+    private func copyRegularFile(
+        sourceParent: Int32, sourceName: String, destinationParent: Int32, destinationName: String,
+        sourceParentURL: URL, destinationParentURL: URL, sourceInfo: stat,
+        streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void
+    ) throws {
+        try Task.checkCancellation()
+        let sourceDescriptor = sourceName.withCString { Darwin.openat(sourceParent, $0, O_RDONLY | O_NOFOLLOW) }
+        guard sourceDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: filePath(sourceParentURL, sourceName)) }
+        defer { _ = Darwin.close(sourceDescriptor) }
+        let destinationDescriptor = destinationName.withCString {
+            Darwin.openat(destinationParent, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, sourceInfo.st_mode & 0o7777)
+        }
+        guard destinationDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName)) }
+        var keepOutput = false
+        defer {
+            _ = Darwin.close(destinationDescriptor)
+            if !keepOutput {
+                _ = destinationName.withCString { Darwin.unlinkat(destinationParent, $0, 0) }
             }
         }
-        guard result == 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
-    }
-    private func copyRegularFile(_ source: URL, to destination: URL, sourceInfo: stat, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
-        // Small files benefit from Darwin's descriptor-based transfer; one file is
-        // the cancellation unit, matching the traversal's per-file boundary.
+
         if sourceInfo.st_size <= 64 * 1024 {
-            try Task.checkCancellation()
-            let sourceDescriptor = try openFile(source, flags: O_RDONLY | O_NOFOLLOW)
-            defer { _ = Darwin.close(sourceDescriptor) }
-            let destinationDescriptor = try openFile(destination, flags: O_WRONLY | O_CREAT | O_EXCL, mode: sourceInfo.st_mode & 0o7777)
-            var keepOutput = false
-            defer {
-                _ = Darwin.close(destinationDescriptor)
-                if !keepOutput { _ = destination.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 } }
-            }
-            let xattrSize = Darwin.flistxattr(sourceDescriptor, nil, 0, 0)
-            guard xattrSize >= 0 else { throw CorePOSIXError(code: errno, path: source.path) }
+            let hasUserXattrs = hasCopyableExtendedAttributes(sourceDescriptor)
             let acl = Darwin.acl_get_fd_np(sourceDescriptor, ACL_TYPE_EXTENDED)
-            if let acl {
-                Darwin.acl_free(UnsafeMutableRawPointer(acl))
-            }
-            if xattrSize > 0 || acl != nil {
+            if let acl { Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
+            if hasUserXattrs || acl != nil {
                 guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil,
                                        UInt32(COPYFILE_DATA | COPYFILE_METADATA)) == 0 else {
-                    throw CorePOSIXError(code: errno, path: destination.path)
+                    throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
                 }
             } else {
                 guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil, UInt32(COPYFILE_DATA)) == 0 else {
-                    throw CorePOSIXError(code: errno, path: destination.path)
+                    throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
                 }
-                guard Darwin.fchmod(destinationDescriptor, sourceInfo.st_mode & 0o7777) == 0 else {
-                    throw CorePOSIXError(code: errno, path: destination.path)
-                }
-                var times = [
-                    timeval(tv_sec: sourceInfo.st_atimespec.tv_sec, tv_usec: Int32(sourceInfo.st_atimespec.tv_nsec / 1_000)),
-                    timeval(tv_sec: sourceInfo.st_mtimespec.tv_sec, tv_usec: Int32(sourceInfo.st_mtimespec.tv_nsec / 1_000))
-                ]
-                guard Darwin.futimes(destinationDescriptor, &times) == 0 else {
-                    throw CorePOSIXError(code: errno, path: destination.path)
-                }
-                guard Darwin.fchflags(destinationDescriptor, sourceInfo.st_flags) == 0 else {
-                    throw CorePOSIXError(code: errno, path: destination.path)
-                }
+                applyStatMetadata(sourceInfo, from: sourceDescriptor, to: destinationDescriptor)
             }
             keepOutput = true
             bytesCopied += Int64(sourceInfo.st_size)
             progress(bytesCopied)
             return
         }
-        let sourceDescriptor = try openFile(source, flags: O_RDONLY | O_NOFOLLOW)
-        defer { _ = Darwin.close(sourceDescriptor) }
-        let destinationDescriptor = try openFile(destination, flags: O_WRONLY | O_CREAT | O_EXCL, mode: sourceInfo.st_mode & 0o7777)
-        var keepOutput = false
-        defer {
-            _ = Darwin.close(destinationDescriptor)
-            if !keepOutput { _ = destination.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 } }
-        }
-
         if streamingBuffer.bytes == nil {
             streamingBuffer.bytes = [UInt8](repeating: 0, count: 1024 * 1024)
         }
@@ -734,7 +910,7 @@ public struct LocalFileOperations: FileOperations {
             if readCount == 0 { break }
             if readCount < 0 {
                 if errno == EINTR { continue }
-                throw CorePOSIXError(code: errno, path: source.path)
+                throw CorePOSIXError(code: errno, path: filePath(sourceParentURL, sourceName))
             }
             var written = 0
             while written < readCount {
@@ -742,10 +918,10 @@ public struct LocalFileOperations: FileOperations {
                 let writeCount = buffer.withUnsafeBytes { bytes in
                     Darwin.write(destinationDescriptor, bytes.baseAddress!.advanced(by: written), readCount - written)
                 }
-                if writeCount == 0 { throw CorePOSIXError(code: EIO, path: destination.path) }
+                if writeCount == 0 { throw CorePOSIXError(code: EIO, path: filePath(destinationParentURL, destinationName)) }
                 if writeCount < 0 {
                     if errno == EINTR { continue }
-                    throw CorePOSIXError(code: errno, path: destination.path)
+                    throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
                 }
                 written += writeCount
             }
@@ -753,55 +929,65 @@ public struct LocalFileOperations: FileOperations {
             progress(bytesCopied)
         }
         guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil, UInt32(COPYFILE_METADATA)) == 0 else {
-            throw CorePOSIXError(code: errno, path: destination.path)
+            throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
         }
         keepOutput = true
     }
 
-    private func copySymbolicLink(_ source: URL, to destination: URL) throws {
-        var capacity = Int(MAXPATHLEN)
-        while capacity <= 1_048_576 {
-            var target = [CChar](repeating: 0, count: capacity)
-            let readCount = source.withUnsafeFileSystemRepresentation { sourcePath -> Int in
-                guard let sourcePath else { return -1 }
-                return target.withUnsafeMutableBufferPointer { buffer in
-                    Darwin.readlink(sourcePath, buffer.baseAddress!, buffer.count)
-                }
+    private func hasCopyableExtendedAttributes(_ descriptor: Int32) -> Bool {
+        withUnsafeTemporaryAllocation(of: CChar.self, capacity: 512) { names in
+            let nameSize = Darwin.flistxattr(descriptor, names.baseAddress, names.count, 0)
+            guard nameSize >= 0 else { return true }
+            if nameSize == 0 { return false }
+
+            // macOS 26 automatically attaches this system-managed provenance
+            // attribute; the destination gets fresh provenance from the OS.
+            let provenance = "com.apple.provenance".utf8
+            guard nameSize == provenance.count + 1 else { return true }
+            for (index, expected) in provenance.enumerated() {
+                if UInt8(bitPattern: names[index]) != expected { return true }
             }
-            guard readCount >= 0 else {
-                if errno == EINTR { continue }
-                throw CorePOSIXError(code: errno, path: source.path)
-            }
-            if readCount == capacity {
-                capacity *= 2
-                continue
-            }
-            target[readCount] = 0
-            let result = destination.withUnsafeFileSystemRepresentation { destinationPath -> Int32 in
-                guard let destinationPath else { return -1 }
-                return target.withUnsafeBufferPointer { buffer in
-                    Darwin.symlink(buffer.baseAddress!, destinationPath)
-                }
-            }
-            guard result == 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
-            return
+            return names[provenance.count] != 0
         }
-        throw CorePOSIXError(code: ENAMETOOLONG, path: source.path)
     }
+
+    private func applyStatMetadata(_ sourceInfo: stat, from sourceDescriptor: Int32, to destinationDescriptor: Int32) {
+        // COPYFILE_STAT copies owner, mode, access/modification times (with
+        // nanosecond precision), and supported BSD flags. It does not copy birthtime.
+        _ = Darwin.fchown(destinationDescriptor, sourceInfo.st_uid, sourceInfo.st_gid)
+
+        var mode = sourceInfo.st_mode & 0o7777
+        if mode & mode_t(S_ISUID | S_ISGID) != 0 {
+            var sourceVolume = statfs()
+            var destinationVolume = statfs()
+            let sourceNoSetID = Darwin.fstatfs(sourceDescriptor, &sourceVolume) == 0
+                && sourceVolume.f_flags & UInt32(MNT_NOSUID) != 0
+            let destinationNoSetID = Darwin.fstatfs(destinationDescriptor, &destinationVolume) == 0
+                && destinationVolume.f_flags & UInt32(MNT_NOSUID) != 0
+            if sourceNoSetID || destinationNoSetID { mode &= ~mode_t(S_ISUID | S_ISGID) }
+        }
+        _ = Darwin.fchmod(destinationDescriptor, mode)
+
+        var attributes = attrlist()
+        attributes.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = attrgroup_t(ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME)
+        var times = (modification: sourceInfo.st_mtimespec, access: sourceInfo.st_atimespec)
+        _ = Darwin.fsetattrlist(destinationDescriptor, &attributes, &times, MemoryLayout.size(ofValue: times), 0)
+
+        let omittedFlags = UInt32(UF_TRACKED | SF_RESTRICTED | SF_NOUNLINK | UF_DATAVAULT)
+        let copiedFlags = sourceInfo.st_flags & ~omittedFlags
+        if copiedFlags != 0 { _ = Darwin.fchflags(destinationDescriptor, copiedFlags) }
+        if copiedFlags & UInt32(UF_COMPRESSED) != 0
+            && copiedFlags & UInt32(UF_IMMUTABLE | SF_IMMUTABLE | UF_APPEND | SF_APPEND) == 0 {
+            _ = Darwin.fsetattrlist(destinationDescriptor, &attributes, &times, MemoryLayout.size(ofValue: times), 0)
+        }
+    }
+
     private func makeDirectory(_ url: URL, mode: mode_t) throws {
         let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.mkdir($0, mode) } ?? -1 }
         guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
     }
 
-    private func openFile(_ url: URL, flags: Int32, mode: mode_t = 0) throws -> Int32 {
-        let descriptor = url.withUnsafeFileSystemRepresentation { path -> Int32 in
-            guard let path else { return -1 }
-            if flags & O_CREAT != 0 { return Darwin.open(path, flags, mode) }
-            return Darwin.open(path, flags)
-        }
-        guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
-        return descriptor
-    }
 
 
     private func removeNode(_ url: URL) throws {

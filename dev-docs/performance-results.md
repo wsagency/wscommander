@@ -110,20 +110,20 @@ Re-ran `Benchmarks/run-listing-benchmark.sh` after rebasing the metadata-column 
 
 The 100k warm p50 remains below the 0.36 s target. First-call attempts are not verified cold-cache timings.
 
-## After streaming fast path
+## After streaming copy metadata and traversal optimizations
 
-Profiled `--scenario tree-streaming` with `/usr/bin/sample` on macOS 26.1 / Mac17,2 / arm64 / local APFS. The pre-change sample contained 15,432 total samples, including 9,351 on the active cooperative worker thread. In that worker call tree, `copyRegularFile` accounted for 3,958 samples; 3,541 samples (37.9% of worker samples) were inside `fcopyfile(COPYFILE_METADATA)`. Its children included `fchmod`, `fchown`, `fsetattrlist`, ACL/xattr enumeration and transfer. The same sample observed URL path conversion/open at 1,519 samples, close at 498, write at 224, read at 86, and lstat at 71. The very low sample counts in the progress throttle and replacement cleanup show those were not material hot spots. These are sampled CPU stacks, not a wall-time syscall breakdown; blocking time is not represented proportionally.
+The original `/usr/bin/sample` profile for the forced-streaming tree measured 9,351 active cooperative worker samples. `fcopyfile(COPYFILE_METADATA)` accounted for 3,541 (37.9%); URL/open path processing 1,519 samples; close 498; write 224; read 86; and lstat 71. These are sampled CPU stacks, not wall-time syscall shares.
 
-The small-file path now uses exclusive descriptor creation and `fcopyfile` for data and metadata, avoiding the Swift read/write loop. Large files retain the existing chunked, cancellable path. For ordinary small files without extended attributes or ACLs, the fast path checks those metadata classes and copies mode, times, and file flags directly; files with xattrs or ACLs continue through `fcopyfile(COPYFILE_METADATA)`. This keeps the zero-length-xattr case on the metadata-preserving path. There is no per-file `fsync`: the existing operation reports completion after successful writes and close, and forced synchronization was not part of its prior durability contract.
+The follow-up implementation uses descriptor-relative traversal (`openat`, `fstatat`, `mkdirat`, `readlinkat`, `symlinkat`) and exclusive file creation. A `getattrlistbulk` parser carries child type, size, uid/gid, timestamps and flags into traversal instead of restatting each child. Small regular files without user xattrs or ACLs transfer data with `fcopyfile(COPYFILE_DATA)` and explicitly apply `COPYFILE_STAT` semantics (owner, mode/set-id rules, nanosecond access/mtime, and filtered BSD flags). Files with user xattrs or ACLs use `COPYFILE_METADATA`; this includes zero-length user xattrs. On this macOS 26.1 host, the OS adds a `com.apple.provenance` xattr to newly created files; it is excluded from the copyable-xattr check because the destination receives fresh OS-managed provenance. No per-file fsync is added: the previous completion/durability contract did not include forced synchronization. `COPYFILE_STAT` does not copy birth time.
 
-| Scenario | Before p50 / p95 | After p50 / p95 | Notes |
-|---|---:|---:|---|
-| Single 1 GiB, forced streaming | 1.048 / 1.199 s | 0.731 / 1.322 s | 1,468.62 logical MB/s p50; SHA-256 passed |
-| Tree, 10,000 × 4 KiB, clone | 0.734 / 0.773 s | 0.721 / 0.726 s | Clone path unchanged |
-| Tree, 10,000 × 4 KiB, forced streaming | 4.567 / 4.717 s | 4.479 / 5.004 s | Full benchmark run; correctness passed |
+| Scenario | Baseline p50 / p95 | Follow-up p50 / p95 | Follow-up logical throughput |
+|---|---:|---:|---:|
+| Single 1 GiB, forced streaming | 1.048 / 1.199 s | 0.948 / 1.220 s | 1,132.75 MB/s |
+| Tree, 10,000 × 4 KiB, clone | 0.734 / 0.773 s | 0.718 / 0.809 s | 57.07 MB/s |
+| Tree, 10,000 × 4 KiB, forced streaming | 4.567 / 4.717 s | 3.074 / 3.490 s | 13.33 MB/s |
 
-The streaming tree p50 improved by 1.9%, but **did not meet the 2.0 s target**. Repeated Replace runs include staging and removal of the prior tree. The 1 GiB forced-streaming p50 measured 1,468.62 logical MB/s; its p95 was 1.322 s. Cache and host variability were not controlled. Existing Core cancellation coverage confirms a cancelled recursive copy reports and retains partial output. The metadata test exercises nonempty and zero-length xattrs, permissions, modification time, symlink preservation, and empty files through the forced-streaming path.
+The end-to-end tree target of 2.0 s p50 remains unmet. Best isolated five-run p50 observed while tuning was 2.713 s; the required full benchmark run measured 3.074 s. The measured result is a floor for the tested implementation, not a hardware lower bound. Repeated Replace copies include staging and old-tree removal. Correctness checks passed on the full benchmark. Forced streaming still exceeds 1 GB/s for the 1 GiB file.
 
-`Benchmarks/run-copy-benchmark.sh --scenario tree-streaming` limits execution to the profileable scenario; other choices are `all`, `single-clone`, `single-streaming`, and `tree-clone`. Scenario fixture generation and correctness checks are excluded from the timed copy interval.
+Regression tests cover no-xattr/no-ACL metadata (mode, BSD flag, nanosecond mtime, and birth-time behavior), ACL fallback, nonempty and zero-length xattrs, permissions, modification date, symlink preservation, empty files and partial-output cancellation. The listing benchmark passed with warm p50/p95 0.002516/0.002813 s (1,000 entries), 0.032020/0.034275 s (10,000), and 0.313954/0.332651 s (100,000), with exact counts and uniqueness.
 
-The listing benchmark also passed on the same host: warm p50/p95 were 0.002901/0.003623 s (1,000 entries), 0.030636/0.032077 s (10,000), and 0.339654/0.350122 s (100,000), with exact entry counts and unique names.
+Scenario selection is available as `Benchmarks/run-copy-benchmark.sh --scenario tree-streaming`; other choices are `all`, `single-clone`, `single-streaming`, and `tree-clone`. Fixture generation and correctness checks are outside the timed copy interval.

@@ -343,6 +343,104 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("clone-source.bin")), contents)
     }
 
+    func testSmallStreamingCopyPreservesStatMetadataWithoutExtendedAttributes() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("plain.bin")
+        let destinationDirectory = fixture.root.appendingPathComponent("plain-destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        try Data(repeating: 0x5a, count: 4096).write(to: source)
+        let oldBirthDate = Date(timeIntervalSince1970: 946_684_800)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o640, .creationDate: oldBirthDate],
+            ofItemAtPath: source.path
+        )
+        var sourceInfo = stat()
+        let sourceStat = source.withUnsafeFileSystemRepresentation { path in path.map { Darwin.lstat($0, &sourceInfo) } ?? -1 }
+        XCTAssertEqual(sourceStat, 0)
+        let sourceFlags = source.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return Darwin.chflags(path, sourceInfo.st_flags | UInt32(UF_NODUMP))
+        }
+        XCTAssertEqual(sourceFlags, 0)
+        let timestampResult = source.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            var attrs = attrlist()
+            attrs.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+            attrs.commonattr = attrgroup_t(ATTR_CMN_MODTIME | ATTR_CMN_ACCTIME)
+            var times = (modification: timespec(tv_sec: 1_650_000_123, tv_nsec: 987_654_321),
+                         access: timespec(tv_sec: 1_650_000_124, tv_nsec: 876_543_210))
+            return Darwin.setattrlist(path, &attrs, &times, MemoryLayout.size(ofValue: times), 0)
+        }
+        XCTAssertEqual(timestampResult, 0)
+        var sourceDescriptor: Int32 = -1
+        source.withUnsafeFileSystemRepresentation { path in
+            if let path { sourceDescriptor = Darwin.open(path, O_RDONLY | O_NOFOLLOW) }
+        }
+        XCTAssertGreaterThanOrEqual(sourceDescriptor, 0)
+        let xattrNameSize = Darwin.flistxattr(sourceDescriptor, nil, 0, 0)
+        XCTAssertGreaterThanOrEqual(xattrNameSize, 0)
+        var xattrNames = [CChar](repeating: 0, count: Int(xattrNameSize) + 1)
+        let actualXattrNameSize = xattrNames.withUnsafeMutableBufferPointer { buffer in
+            Darwin.flistxattr(sourceDescriptor, buffer.baseAddress, buffer.count, 0)
+        }
+        XCTAssertEqual(actualXattrNameSize, xattrNameSize)
+        XCTAssertTrue(xattrNameSize == 0 || String(cString: xattrNames) == "com.apple.provenance")
+        XCTAssertNil(Darwin.acl_get_fd_np(sourceDescriptor, ACL_TYPE_EXTENDED))
+        _ = Darwin.close(sourceDescriptor)
+        let finalSourceStat = source.withUnsafeFileSystemRepresentation { path in path.map { Darwin.lstat($0, &sourceInfo) } ?? -1 }
+        XCTAssertEqual(finalSourceStat, 0)
+        XCTAssertEqual(sourceInfo.st_birthtimespec.tv_sec, Int(oldBirthDate.timeIntervalSince1970))
+
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .copy(sources: [source], destinationDirectory: destinationDirectory),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+        let copied = destinationDirectory.appendingPathComponent("plain.bin")
+        var copiedInfo = stat()
+        let copiedStat = copied.withUnsafeFileSystemRepresentation { path in path.map { Darwin.lstat($0, &copiedInfo) } ?? -1 }
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(copiedStat, 0)
+        XCTAssertEqual(copiedInfo.st_mode & 0o7777, sourceInfo.st_mode & 0o7777)
+        XCTAssertEqual(copiedInfo.st_flags & UInt32(UF_NODUMP), sourceInfo.st_flags & UInt32(UF_NODUMP))
+        XCTAssertEqual(copiedInfo.st_mtimespec.tv_sec, sourceInfo.st_mtimespec.tv_sec)
+        XCTAssertEqual(copiedInfo.st_mtimespec.tv_nsec, sourceInfo.st_mtimespec.tv_nsec)
+        XCTAssertNotEqual(copiedInfo.st_birthtimespec.tv_sec, sourceInfo.st_birthtimespec.tv_sec)
+    }
+
+    func testSmallStreamingCopyPreservesExtendedACL() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("acl-source.bin")
+        let destinationDirectory = fixture.root.appendingPathComponent("acl-destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        try Data("ACL payload".utf8).write(to: source)
+        let sourceDescriptor = source.withUnsafeFileSystemRepresentation { path in path.map { Darwin.open($0, O_RDONLY | O_NOFOLLOW) } ?? -1 }
+        XCTAssertGreaterThanOrEqual(sourceDescriptor, 0)
+        guard let sourceACL = "everyone allow read".withCString({ Darwin.acl_from_text($0) }) else {
+            _ = Darwin.close(sourceDescriptor)
+            throw XCTSkip("The host ACL parser did not accept the test ACL.")
+        }
+        defer { Darwin.acl_free(UnsafeMutableRawPointer(sourceACL)) }
+        XCTAssertEqual(Darwin.acl_set_fd_np(sourceDescriptor, sourceACL, ACL_TYPE_EXTENDED), 0)
+        let sourceACLText = aclDescription(sourceDescriptor)
+        _ = Darwin.close(sourceDescriptor)
+
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .copy(sources: [source], destinationDirectory: destinationDirectory),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+        let copied = destinationDirectory.appendingPathComponent(source.lastPathComponent)
+        let copiedDescriptor = copied.withUnsafeFileSystemRepresentation { path in path.map { Darwin.open($0, O_RDONLY | O_NOFOLLOW) } ?? -1 }
+        XCTAssertGreaterThanOrEqual(copiedDescriptor, 0)
+        let copiedACLText = aclDescription(copiedDescriptor)
+        _ = Darwin.close(copiedDescriptor)
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertNotNil(sourceACLText)
+        XCTAssertEqual(copiedACLText, sourceACLText)
+    }
+
     func testOrdinaryCopyFallbackProducesIdenticalContentsWhenCloningIsUnavailable() async throws {
         let fixture = try Fixture()
         let source = fixture.root.appendingPathComponent("fallback-source.bin")
@@ -704,6 +802,15 @@ final class FileOperationsTests: XCTestCase {
         trashLocation = nil
         XCTAssertEqual(try String(contentsOf: restored, encoding: .utf8), "reversible")
 }
+}
+
+private func aclDescription(_ descriptor: Int32) -> String? {
+    guard let acl = Darwin.acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else { return nil }
+    defer { Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
+    var length: ssize_t = 0
+    guard let text = Darwin.acl_to_text(acl, &length) else { return nil }
+    defer { Darwin.free(UnsafeMutableRawPointer(text)) }
+    return String(cString: text)
 }
 
 private final class Fixture {
