@@ -94,6 +94,85 @@ final class PaneTabsTests: XCTestCase {
     }
 
 }
+final class PaneListingModelTests: XCTestCase {
+    private func local(_ path: String) -> PaneLocation { .local(URL(fileURLWithPath: path, isDirectory: true)) }
+
+    func testNavigationCommitsOnlyAfterNewestListingAndPublishesGeneration() throws {
+        var model = PaneListingModel(navigation: PaneNavigation(location: local("/tmp/start"), home: local("/tmp")))
+        let stale = try XCTUnwrap(model.begin(.openLocation(local("/tmp/slow"))))
+        let current = try XCTUnwrap(model.begin(.openLocation(local("/tmp/fast"))))
+        let listing = PaneListing(entries: [], capabilities: .localWritable)
+
+        XCTAssertFalse(model.commit(stale, listing: listing))
+        XCTAssertEqual(model.navigation.location, local("/tmp/start"))
+        XCTAssertTrue(model.commit(current, listing: listing))
+        XCTAssertEqual(model.navigation.location, local("/tmp/fast"))
+        XCTAssertEqual(model.snapshot.location, local("/tmp/fast"))
+        XCTAssertEqual(model.snapshot.generation, 1)
+    }
+
+    func testRefreshPreservesPendingNavigationDestination() throws {
+        var model = PaneListingModel(navigation: PaneNavigation(location: local("/tmp/start"), home: local("/tmp")))
+        let initial = model.beginRefresh()
+        XCTAssertTrue(model.commit(initial, listing: PaneListing(entries: [], capabilities: [])))
+        let pending = try XCTUnwrap(model.begin(.openLocation(local("/tmp/destination"))))
+
+        let refreshed = model.beginRefresh()
+
+        XCTAssertEqual(refreshed.destination, local("/tmp/destination"))
+        XCTAssertFalse(model.commit(pending, listing: PaneListing(entries: [], capabilities: .localWritable)))
+        XCTAssertTrue(model.commit(refreshed, listing: PaneListing(entries: [], capabilities: .localWritable)))
+        XCTAssertEqual(model.navigation.location, local("/tmp/destination"))
+        XCTAssertEqual(model.snapshot.location, local("/tmp/destination"))
+    }
+    func testFailedLoadLeavesCommittedNavigationAndSnapshotUntouched() throws {
+        var model = PaneListingModel(navigation: PaneNavigation(location: local("/tmp/start"), home: local("/tmp")))
+        let initial = model.beginRefresh()
+        XCTAssertTrue(model.commit(initial, listing: PaneListing(entries: [], capabilities: [])))
+        let beforeFailure = model.snapshot
+        let failed = try XCTUnwrap(model.begin(.openLocation(local("/tmp/missing"))))
+
+        XCTAssertEqual(model.navigation.location, local("/tmp/start"))
+        XCTAssertEqual(model.snapshot.location, beforeFailure.location)
+        XCTAssertEqual(model.snapshot.generation, beforeFailure.generation)
+        model.cancel(failed)
+        XCTAssertEqual(model.navigation.location, local("/tmp/start"))
+        XCTAssertEqual(model.snapshot.generation, beforeFailure.generation)
+    }
+}
+
+final class PaneSelectionModelTests: XCTestCase {
+    private func entry(_ name: String) -> PaneEntry {
+        let path = "/tmp/\(name)"
+        let url = URL(fileURLWithPath: path, isDirectory: name == "..")
+        return PaneEntry(id: .local(path), reference: .local(url), name: name,
+                         kind: name == ".." ? .directory : .file, size: nil, modifiedAt: nil)
+    }
+
+    func testSelectionUsesEntryIdentityAndNeverMarksParentRow() {
+        let parent = entry("..")
+        let first = entry("same.txt")
+        let second = PaneEntry(id: .local("/tmp/other/same.txt"),
+                               reference: .local(URL(fileURLWithPath: "/tmp/other/same.txt")),
+                               name: "same.txt", kind: .file, size: nil, modifiedAt: nil)
+        var selection = PaneSelectionModel(cursorID: parent.id)
+        selection.setSelection([parent.id, first.id], entries: [parent, first, second])
+
+        XCTAssertEqual(selection.selectedEntries(in: [parent, first, second]).map(\.id), [first.id])
+        XCTAssertEqual(selection.cursorID, parent.id)
+    }
+
+    func testRefreshReconcilesRemovedIDsAndKeepsCursorWhenEntrySurvives() {
+        let first = entry("first.txt")
+        let second = entry("second.txt")
+        var selection = PaneSelectionModel(selectedIDs: [first.id, second.id], cursorID: first.id)
+
+        selection.reconcile(entries: [second], preserveSelection: true)
+
+        XCTAssertEqual(selection.selectedIDs, [second.id])
+        XCTAssertEqual(selection.cursorID, first.id == second.id ? first.id : second.id)
+    }
+}
 
 final class DirectoryViewTests: XCTestCase {
     func testSortingIsDeterministicAndDirectoriesPrecedeFiles() {

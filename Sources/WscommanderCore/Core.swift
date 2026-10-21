@@ -728,3 +728,134 @@ public enum NavigationError: Error, Equatable, LocalizedError {
         }
     }
 }
+public struct PaneListingSnapshot: Sendable {
+    public let location: PaneLocation
+    public let entries: [PaneEntry]
+    public let capabilities: PaneCapabilities
+    public let connectionState: PaneConnectionState
+    public let generation: UInt64
+
+    public init(location: PaneLocation, entries: [PaneEntry] = [], capabilities: PaneCapabilities = [],
+                connectionState: PaneConnectionState = .notApplicable, generation: UInt64 = 0) {
+        self.location = location
+        self.entries = entries
+        self.capabilities = capabilities
+        self.connectionState = connectionState
+        self.generation = generation
+    }
+}
+
+public struct PaneListingRequest: Sendable {
+    public let id: UInt64
+    public let destination: PaneLocation
+    fileprivate let plan: NavigationPlan?
+}
+
+/// Coordinates the pure part of a pane listing transaction. Provider I/O and task cancellation belong to the caller.
+public struct PaneListingModel: Sendable {
+    public private(set) var navigation: PaneNavigation
+    public private(set) var snapshot: PaneListingSnapshot
+    private var nextRequestID: UInt64 = 0
+    private var activeRequest: PaneListingRequest?
+
+    public init(navigation: PaneNavigation) {
+        self.navigation = navigation
+        snapshot = PaneListingSnapshot(location: navigation.location)
+    }
+
+    public mutating func begin(_ action: NavigationAction) throws -> PaneListingRequest? {
+        guard let plan = try navigation.prepare(action) else { return nil }
+        return begin(destination: plan.destination, plan: plan)
+    }
+
+    public mutating func beginRefresh() -> PaneListingRequest {
+        if let plan = activeRequest?.plan {
+            return begin(destination: plan.destination, plan: plan)
+        }
+        return begin(destination: navigation.location, plan: nil)
+    }
+
+    private mutating func begin(destination: PaneLocation, plan: NavigationPlan?) -> PaneListingRequest {
+        nextRequestID &+= 1
+        let request = PaneListingRequest(id: nextRequestID, destination: destination, plan: plan)
+        activeRequest = request
+        return request
+    }
+    public mutating func begin(_ plan: NavigationPlan) -> PaneListingRequest {
+        begin(destination: plan.destination, plan: plan)
+    }
+
+    public mutating func cancel(_ request: PaneListingRequest) {
+        if activeRequest?.id == request.id { activeRequest = nil }
+    }
+    /// Commits only the newest request. A failed or stale navigation plan preserves the prior location and snapshot.
+    @discardableResult
+    public mutating func commit(_ request: PaneListingRequest, listing: PaneListing) -> Bool {
+        guard activeRequest?.id == request.id else {
+            return false
+        }
+        guard request.destination == (request.plan?.destination ?? navigation.location) else {
+            return false
+        }
+        var updatedNavigation = navigation
+        if let plan = request.plan {
+            do { try updatedNavigation.commit(plan) }
+            catch {
+                activeRequest = nil
+                return false
+            }
+        }
+        navigation = updatedNavigation
+        activeRequest = nil
+        snapshot = PaneListingSnapshot(location: navigation.location, entries: listing.entries,
+                                       capabilities: listing.capabilities, connectionState: listing.connectionState,
+                                       generation: snapshot.generation &+ 1)
+        return true
+    }
+
+    public mutating func setNavigation(_ navigation: PaneNavigation) {
+        self.navigation = navigation
+        activeRequest = nil
+        snapshot = PaneListingSnapshot(location: navigation.location, generation: snapshot.generation)
+    }
+}
+
+public struct PaneSelectionModel: Sendable {
+    public private(set) var selectedIDs: Set<PaneEntryID> = []
+    public private(set) var cursorID: PaneEntryID?
+
+    public init(selectedIDs: Set<PaneEntryID> = [], cursorID: PaneEntryID? = nil) {
+        self.selectedIDs = selectedIDs
+        self.cursorID = cursorID
+    }
+
+    public mutating func reconcile(entries: [PaneEntry], preserveSelection: Bool) {
+        let available = Set(entries.lazy.filter { $0.name != ".." }.map(\.id))
+        if preserveSelection { selectedIDs.formIntersection(available) }
+        else { selectedIDs.removeAll(keepingCapacity: true) }
+        if let cursorID, !entries.contains(where: { $0.id == cursorID }) {
+            self.cursorID = entries.first?.id
+        }
+    }
+
+    public mutating func setSelection(_ ids: Set<PaneEntryID>, entries: [PaneEntry], extending: Bool = false) {
+        let available = Set(entries.lazy.filter { $0.name != ".." }.map(\.id))
+        selectedIDs = (extending ? selectedIDs.union(ids) : ids).intersection(available)
+    }
+
+    public mutating func toggle(_ id: PaneEntryID) {
+        if !selectedIDs.insert(id).inserted { selectedIDs.remove(id) }
+    }
+
+    public mutating func replaceSelection(with ids: Set<PaneEntryID>) {
+        selectedIDs = ids
+    }
+
+    public mutating func setCursor(_ id: PaneEntryID?) {
+        cursorID = id
+    }
+
+    public func selectedEntries(in entries: [PaneEntry]) -> [PaneEntry] {
+        entries.filter { selectedIDs.contains($0.id) && $0.name != ".." }
+    }
+}
