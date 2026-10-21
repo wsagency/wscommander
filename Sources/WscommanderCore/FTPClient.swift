@@ -25,7 +25,8 @@ public actor FTPClient: RemoteFileSystem {
         self.remoteSettings = remoteSettings
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = remoteSettings.connectTimeout
-        configuration.timeoutIntervalForResource = max(remoteSettings.readTimeout, remoteSettings.writeTimeout)
+        configuration.timeoutIntervalForResource = max(remoteSettings.connectTimeout,
+                                                       max(remoteSettings.readTimeout, remoteSettings.writeTimeout))
         self.session = URLSession(configuration: configuration)
     }
 
