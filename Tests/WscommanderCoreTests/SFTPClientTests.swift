@@ -1,3 +1,5 @@
+import Darwin
+
 import Foundation
 import XCTest
 @testable import WscommanderCore
@@ -43,6 +45,83 @@ final class SFTPClientTests: XCTestCase {
         }
         await transport.close()
     }
+    func testSFTPProcessTransportAllowsSlowButProgressingWrites() async throws {
+        let transport = SFTPProcessTransport(
+            executableURL: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-c", "while /bin/dd if=/dev/stdin of=/dev/null bs=4096 count=1 2>/dev/null; do /bin/sleep 0.1; done"],
+            writeTimeout: 1
+        )
+        try await transport.start()
+        do {
+            try await transport.writePacket(Data(repeating: 0x53, count: 256 * 1024))
+        } catch {
+            await transport.close()
+            throw error
+        }
+        await transport.close()
+    }
+    func testSFTPRenameDeleteAndListingUnderCPUContention() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let processCount = try cpuCount()
+        let nullDescriptor = open("/dev/null", O_WRONLY)
+        XCTAssertGreaterThanOrEqual(nullDescriptor, 0)
+        defer { _ = close(nullDescriptor) }
+
+        var loadGroups: [pid_t] = []
+        defer {
+            for processGroup in loadGroups {
+                _ = ProcessGroupRunner.terminateAndWait(processGroup, gracePeriod: 0.1)
+            }
+        }
+        for _ in 0..<processCount {
+            let processGroup = try ProcessGroupRunner.spawnProcess(
+                executable: "/usr/bin/yes",
+                arguments: [],
+                stdinDescriptor: nullDescriptor,
+                stdoutDescriptor: nullDescriptor,
+                stderrDescriptor: nullDescriptor,
+                closeInChild: []
+            )
+            loadGroups.append(processGroup)
+        }
+
+        let transport = SFTPProcessTransport(
+            executableURL: URL(fileURLWithPath: "/usr/libexec/sftp-server"),
+            arguments: ["-d", root.path],
+            writeTimeout: 1
+        )
+        let client = SFTPClient(profile: makeProfile(root: root), transport: transport)
+        defer { Task { await client.disconnect() } }
+        let source = root.appendingPathComponent("source.txt")
+        try Data(repeating: 0x53, count: 2 * 1024 * 1024).write(to: source)
+        for index in 0..<20 {
+            let original = "source-\(index).txt"
+            let renamed = "renamed-\(index).txt"
+            _ = try await client.upload(from: source, to: original)
+            try await client.rename(from: original, to: renamed)
+            let entries = try await client.list(path: "")
+            XCTAssertTrue(entries.contains { $0.name == renamed })
+            try await client.delete(path: renamed, isDirectory: false)
+            let remaining = try await client.list(path: "")
+            XCTAssertFalse(remaining.contains { $0.name == renamed })
+        }
+        await client.disconnect()
+    }
+
+    private func cpuCount() throws -> Int {
+        let result = try ProcessGroupRunner.runCaptured(
+            executable: "/usr/sbin/sysctl",
+            arguments: ["-n", "hw.ncpu"],
+            outputLimit: 64
+        )
+        guard let count = Int(String(decoding: result.standardOutput, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)),
+              count > 0 else {
+            throw XCTSkip("Unable to determine the CPU count for the SFTP contention test.")
+        }
+        return count
+    }
+
     func testListStatLstatAndRealPath() async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -234,6 +313,22 @@ final class SFTPClientTests: XCTestCase {
         } catch RemoteFileSystemError.connectionLost {
         }
     }
+    func testCocoaProcessLaunchErrorIsNotTreatedAsAProcessExitCode() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let processError = NSError(domain: NSCocoaErrorDomain, code: 3587)
+        let transport = FailingSFTPTransport(startError: processError)
+        let client = SFTPClient(profile: makeProfile(root: root), transport: transport)
+
+        do {
+            _ = try await client.stat(path: ".")
+            XCTFail("Expected the Cocoa process-launch failure to be reported.")
+        } catch RemoteFileSystemError.connectionLost(let reason) {
+            XCTAssertTrue(reason.contains("3587"), reason)
+            XCTAssertTrue(reason.localizedCaseInsensitiveContains("cocoa"), reason)
+        }
+    }
+
 
     func testPaneProviderAndQueueTransferThroughSFTPServer() async throws {
         let root = try temporaryRoot()
@@ -301,6 +396,16 @@ final class SFTPClientTests: XCTestCase {
         let transport = try makeTransport(root: root)
         return (SFTPClient(profile: makeProfile(root: root), transport: transport), transport)
     }
+}
+
+private struct FailingSFTPTransport: SFTPByteTransport {
+    let startError: NSError
+    var stderrText: String { "" }
+
+    func start() async throws { throw startError }
+    func writePacket(_ packet: Data) async throws { throw startError }
+    func readPacket() async throws -> SFTPPacket { throw startError }
+    func close() async {}
 }
 
 private actor AsyncSignal {

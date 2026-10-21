@@ -1147,8 +1147,8 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     private func writeSynchronously(_ descriptor: Int32, bytes: Data, timeout: TimeInterval) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
-        let timeoutMilliseconds = Int32(min(Double(Int32.max), max(1, timeout * 1_000)))
-        let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeoutMilliseconds) * 1_000_000
+        let timeoutNanoseconds = UInt64(min(Double(UInt64.max), max(1, timeout * 1_000_000_000)))
+        var deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNanoseconds
         try bytes.withUnsafeBytes { buffer in
             guard let baseAddress = buffer.baseAddress else { return }
             var offset = 0
@@ -1157,17 +1157,20 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
                 let sent = Darwin.write(descriptor, baseAddress.advanced(by: offset), buffer.count - offset)
                 if sent > 0 {
                     offset += sent
-                } else if sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
-                    continue
+                    deadline = DispatchTime.now().uptimeNanoseconds &+ timeoutNanoseconds
+                } else if sent < 0 {
+                    let writeError = errno
+                    if writeError == EINTR || writeError == EAGAIN || writeError == EWOULDBLOCK { continue }
+                    throw connectionError(String(cString: strerror(writeError)))
                 } else {
-                    throw connectionError(String(cString: strerror(errno)))
+                    throw connectionError("SFTP subprocess accepted no data.")
                 }
             }
         }
     }
 
     private func waitForWritableDescriptor(_ descriptor: Int32, deadline: UInt64,
-                                          timeout: TimeInterval) throws {
+                                           timeout: TimeInterval) throws {
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else {
