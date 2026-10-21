@@ -25,6 +25,11 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var volumeCapacityUpdatedAt: Date?
     private var volumeCapacityRequestID = UUID()
     private var volumeCapacityRefreshWork: DispatchWorkItem?
+    private var listingModel: PaneListingModel!
+    private var listingRequest: PaneListingRequest?
+    private var isListing = false
+    private var pendingListingPublication = false
+    private var listingObservers: [UUID: (PaneListingSnapshot) -> Void] = [:]
     private var listingTask: Task<Void, Never>?
     private var recursiveSizeTask: Task<Void, Never>?
     private var recursiveSizes: [PaneEntryID: Int64] = [:]
@@ -112,8 +117,23 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     var tabs: PaneTabs
     var navigation: PaneNavigation {
         get { tabs.activeNavigation }
-        set { tabs.activeNavigation = newValue }
+        set {
+            tabs.activeNavigation = newValue
+            listingModel?.setNavigation(newValue)
+        }
     }
+    var listingSnapshot: PaneListingSnapshot { listingModel.snapshot }
+    var isListingInProgress: Bool { isListing }
+    var currentConnectionState: PaneConnectionState { connectionState }
+    var currentStatusText: String { status.stringValue }
+    @discardableResult
+    func observeListing(_ observer: @escaping (PaneListingSnapshot) -> Void) -> UUID {
+        let id = UUID()
+        listingObservers[id] = observer
+        observer(listingModel.snapshot)
+        return id
+    }
+    func removeListingObserver(_ id: UUID) { listingObservers.removeValue(forKey: id) }
     var sort: DirectorySort {
         didSet { if isViewLoaded { updateVisibleRows(); onSortChanged?() } }
     }
@@ -172,6 +192,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         self.applicationLauncher = applicationLauncher ?? WorkspaceApplicationLauncher()
         super.init(nibName: nil, bundle: nil)
         tabs.restoreRecentLocations(recents)
+        listingModel = PaneListingModel(navigation: tabs.activeNavigation)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -1532,6 +1553,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         configureTableColumns()
         listingTask?.cancel()
         stopWatching()
+        listingModel.setNavigation(tabs.activeNavigation)
         generation = UUID()
         promptRemoteOnListing = true
         selectedIDs = []
@@ -1620,10 +1642,22 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         }
         if let requestedName = pendingSelectionName {
             DispatchQueue.main.async { [weak self] in
-                guard let self, self.pendingSelectionName == requestedName else { return }
-                self.selectPendingEntryIfAvailable(named: requestedName)
+                guard let self else { return }
+                if self.pendingSelectionName == requestedName {
+                    self.selectPendingEntryIfAvailable(named: requestedName)
+                }
+                self.publishCommittedListingIfReady()
             }
+        } else {
+            publishCommittedListingIfReady()
         }
+    }
+
+    private func publishCommittedListingIfReady() {
+        guard pendingListingPublication else { return }
+        pendingListingPublication = false
+        isListing = false
+        listingObservers.values.forEach { $0(listingModel.snapshot) }
     }
 
     private func parentEntry() -> PaneEntry? {
@@ -1983,16 +2017,21 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         recursiveSizeRequest = UUID()
         recursiveSizeTask?.cancel()
         recursiveSizeTask = nil
-        if plan != nil { stopWatching() }
+        let listingRequest = plan.map { listingModel.begin($0) } ?? listingModel.beginRefresh()
+        self.listingRequest = listingRequest
+        let isNavigation = listingRequest.destination != navigation.location
+        if isNavigation { stopWatching() }
+        isListing = true
+        pendingListingPublication = false
         let request = UUID()
         generation = request
         for task in metadataTasks.values { task.cancel() }
         metadataTasks.removeAll()
         metadataKeyByEntry.removeAll()
         metadataKeyByEntryOrder.removeAll()
-        let destination = plan?.destination ?? navigation.location
+        let destination = listingRequest.destination
         refreshVolumeCapacity(for: destination)
-        status.stringValue = statusMessage ?? (plan == nil ? "Loading…" : "Loading \(router.displayString(for: destination))…")
+        status.stringValue = statusMessage ?? (isNavigation ? "Loading \(router.displayString(for: destination))…" : "Loading…")
         listingTask = Task { [weak self] in
             guard let self else { return }
             let interval = signposter.beginInterval("Directory Listing")
@@ -2001,6 +2040,10 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
                 connectionState = await router.remote.connectionState(profileID: profileID)
                 guard connectionState == .connected else {
                     guard !Task.isCancelled, generation == request else { return }
+                    isListing = false
+                    pendingListingPublication = false
+                    listingModel.cancel(listingRequest)
+                    self.listingRequest = nil
                     sourceEntries = []
                     currentCapabilities = []
                     updateVisibleRows()
@@ -2015,22 +2058,24 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             do {
                 let listing = try await router.list(destination)
                 guard !Task.isCancelled, generation == request else { return }
-                if let plan {
-                    do {
-                        var navigation = self.navigation
-                        try navigation.commit(plan)
-                        self.navigation = navigation
-                        configureTableColumns()
-                        refreshVolumeCapacity(for: navigation.location)
-                    } catch {
-                        setStatus("\(router.displayString(for: destination)): \(error.localizedDescription)")
-                        startWatching(navigation.location)
-                        return
-                    }
+                let didCommitListing = listingModel.commit(listingRequest, listing: listing)
+                guard didCommitListing else {
+                    isListing = false
+                    pendingListingPublication = false
+                    self.listingRequest = nil
+                    return
+                }
+                let didChangeLocation = listingModel.navigation.location != tabs.activeNavigation.location
+                tabs.activeNavigation = listingModel.navigation
+                if didChangeLocation {
+                    configureTableColumns()
+                    refreshVolumeCapacity(for: navigation.location)
                     updatePathDisplay()
                     updateTabStrip()
                     onNavigationChanged?()
                 }
+                pendingListingPublication = true
+                self.listingRequest = nil
                 connectionState = listing.connectionState
                 currentCapabilities = listing.capabilities
                 sourceEntries = listing.entries
@@ -2039,9 +2084,18 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
                 if let selectionName { pendingSelectionName = selectionName }
                 updateVisibleRows()
             } catch is CancellationError {
+                guard generation == request else { return }
+                isListing = false
+                pendingListingPublication = false
+                listingModel.cancel(listingRequest)
+                self.listingRequest = nil
                 return
             } catch {
                 guard !Task.isCancelled, generation == request else { return }
+                isListing = false
+                pendingListingPublication = false
+                listingModel.cancel(listingRequest)
+                self.listingRequest = nil
                 if case .remote = destination { connectionState = .failed(error.localizedDescription) }
                 pathField.stringValue = router.displayString(for: navigation.location)
                 setStatus("\(router.displayString(for: destination)): \(error.localizedDescription)")

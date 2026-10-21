@@ -2674,18 +2674,24 @@ private final class AppKitSmoke {
                 return
             }
             await listing.waitForStaleRequest()
+            defer { Task { await listing.finishFirstNewRequest() } }
             pathField.stringValue = "/tmp/new"
-            guard application.sendAction(action, to: pathField.target, from: pathField) else {
+            guard let action = pathField.action,
+                  application.sendAction(action, to: pathField.target, from: pathField) else {
                 fail("Could not supersede the blocked directory listing.", timer: timer)
                 return
             }
-            let deadline = Date().addingTimeInterval(2)
-            while Date() < deadline && !status.stringValue.contains("in 0 / 2 files") {
+            await listing.waitForFirstNewRequest()
+            pane.refresh()
+            let refreshDeadline = Date().addingTimeInterval(2)
+            while Date() < refreshDeadline &&
+                (pane.navigation.location.localStandardizedURL?.path != "/tmp/new" ||
+                 !status.stringValue.contains("in 0 / 2 files")) {
                 try? await Task.sleep(nanoseconds: 10_000_000)
             }
             guard status.stringValue.contains("in 0 / 2 files"),
                   pane.navigation.location.localStandardizedURL?.path == "/tmp/new" else {
-                fail("The newer directory listing did not commit before the stale failure was released.", timer: timer)
+                fail("Refreshing during a pending navigation discarded the requested destination: location=\(pane.navigation.location), snapshot=\(pane.listingSnapshot.location), generation=\(pane.listingSnapshot.generation), loading=\(pane.isListingInProgress), status=\(status.stringValue).", timer: timer)
                 return
             }
             await listing.failStaleRequest()
@@ -4097,6 +4103,10 @@ private actor SupersededFailureListing: DirectoryListing {
     private var staleContinuation: CheckedContinuation<[FileEntry], Error>?
     private var staleStarted = false
     private var staleWaiter: CheckedContinuation<Void, Never>?
+    private var firstNewContinuation: CheckedContinuation<[FileEntry], Never>?
+    private var firstNewRequestStarted = false
+    private var firstNewRequestWaiter: CheckedContinuation<Void, Never>?
+    private var newRequestCount = 0
 
     func list(_ directory: URL) async throws -> [FileEntry] {
         if directory.lastPathComponent == "stale" {
@@ -4108,6 +4118,15 @@ private actor SupersededFailureListing: DirectoryListing {
             }
         }
         if directory.lastPathComponent == "new" {
+            newRequestCount += 1
+            if newRequestCount == 1 {
+                return await withCheckedContinuation { (continuation: CheckedContinuation<[FileEntry], Never>) in
+                    firstNewContinuation = continuation
+                    firstNewRequestStarted = true
+                    firstNewRequestWaiter?.resume()
+                    firstNewRequestWaiter = nil
+                }
+            }
             return [entry("new-one.txt"), entry("new-two.txt")]
         }
         return [entry("initial.txt")]
@@ -4116,6 +4135,16 @@ private actor SupersededFailureListing: DirectoryListing {
     func waitForStaleRequest() async {
         if staleStarted { return }
         await withCheckedContinuation { staleWaiter = $0 }
+    }
+
+    func waitForFirstNewRequest() async {
+        if firstNewRequestStarted { return }
+        await withCheckedContinuation { firstNewRequestWaiter = $0 }
+    }
+
+    func finishFirstNewRequest() {
+        firstNewContinuation?.resume(returning: [entry("new-one.txt"), entry("new-two.txt")])
+        firstNewContinuation = nil
     }
 
     func failStaleRequest() {
@@ -4749,7 +4778,13 @@ private extension AppKitSmoke {
             return false
 
         case 8:
-            guard leftPane.navigation.location == .local(advancedCommandDirectory) else { return false }
+            guard leftPane.navigation.location == .local(advancedCommandDirectory) else {
+                if let started = advancedStageStartedAt, Date().timeIntervalSince(started) > 20 {
+                    let status = findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing"
+                    fail("Pane navigation after Choose Directory from Tree did not commit: location=\(leftPane.navigation.location), listing=\(leftPane.listingSnapshot.location), generation=\(leftPane.listingSnapshot.generation), loading=\(leftPane.isListingInProgress), status=\(status).", timer: timer)
+                }
+                return false
+            }
             commandLine.submit("cd sub")
             advancedComponentsStage = 9
             return false
