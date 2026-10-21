@@ -1552,14 +1552,20 @@ private final class AppKitSmoke {
             advance(1)
         case 1:
             guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
-                  panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL,
-                  let row = rowIndex(named: archiveURL.lastPathComponent, in: leftTable) else { return }
-            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                  panes[0].cursorEntry?.name == "..",
+                  panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL else { return }
             leftTable.keyDown(with: returnEvent(for: window))
-            advance(2)
+            advance(55)
         case 2:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
+                  panes[0].cursorEntry?.name == ".." else { return }
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(51)
+        case 52:
+            guard case .archive(let url, let inner) = panes[0].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
+                  panes[0].cursorEntry?.name == "..",
                   let row = rowIndex(named: "archive-source", in: leftTable) else { return }
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: returnEvent(for: window))
@@ -1567,6 +1573,7 @@ private final class AppKitSmoke {
         case 3:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner == "archive-source",
+                  panes[0].cursorEntry?.name == "..",
                   let row = rowIndex(named: "archive-payload.txt", in: leftTable) else { return }
             panes[0].onActivate?()
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -1585,12 +1592,16 @@ private final class AppKitSmoke {
         case 5:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
-                  let parent = rowIndex(named: "..", in: leftTable) else { return }
-            leftTable.selectRowIndexes(IndexSet(integer: parent), byExtendingSelection: false)
+                  panes[0].cursorEntry?.name == "archive-source",
+                  rowIndex(named: "..", in: leftTable) != nil else { return }
+            panes[0].onActivate?()
+            _ = panes[0].selectEntries(named: [".."])
+            guard panes[0].cursorEntry?.name == ".." else { return }
             leftTable.keyDown(with: returnEvent(for: window))
             advance(6)
         case 6:
             guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  panes[0].cursorEntry?.name == archiveURL.lastPathComponent,
                   let row = rowIndex(named: "upload-source", in: leftTable) else { return }
             panes[0].onActivate?()
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
@@ -1762,12 +1773,11 @@ private final class AppKitSmoke {
             connect.performClick(nil)
             advance(16)
         case 16:
-            guard case .remote(let profileID, _) = panes[0].navigation.location,
-                  profileID == remoteProfile.id else { return }
-
-            panes[0].onActivate?()
-            panes[1].goToLocation(.local(uploadSource))
-            advance(17)
+            guard case .remote(let profileID, let path) = panes[0].navigation.location,
+                  profileID == remoteProfile.id, path == remoteRoot.path,
+                  panes[0].cursorEntry?.name == ".." else { return }
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(53)
         case 17:
             guard panes[1].navigation.location.localStandardizedURL == uploadSource.standardizedFileURL,
                   let row = rowIndex(named: "remote-upload.txt", in: rightTable) else { return }
@@ -2057,6 +2067,7 @@ private final class AppKitSmoke {
         case 44:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
+                  panes[0].cursorEntry?.name == "..",
                   let row = rowIndex(named: "archive-source", in: leftTable) else { return }
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: returnEvent(for: window))
@@ -2064,6 +2075,7 @@ private final class AppKitSmoke {
         case 45:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner == "archive-source",
+                  panes[0].cursorEntry?.name == "..",
                   let row = rowIndex(named: "nested.zip", in: leftTable) else { return }
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: returnEvent(for: window))
@@ -2071,6 +2083,7 @@ private final class AppKitSmoke {
         case 46:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL != archiveURL.standardizedFileURL, inner.isEmpty,
+                  panes[0].cursorEntry?.name == "..",
                   let row = rowIndex(named: "nested-archive-source", in: leftTable) else { return }
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: returnEvent(for: window))
@@ -2078,6 +2091,7 @@ private final class AppKitSmoke {
         case 47:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL != archiveURL.standardizedFileURL, inner == "nested-archive-source",
+                  panes[0].cursorEntry?.name == "..",
                   rowIndex(named: "inside.txt", in: leftTable) != nil,
                   let parent = rowIndex(named: "..", in: leftTable) else { return }
             leftTable.selectRowIndexes(IndexSet(integer: parent), byExtendingSelection: false)
@@ -2086,6 +2100,7 @@ private final class AppKitSmoke {
         case 48:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
                   url.standardizedFileURL != archiveURL.standardizedFileURL, inner.isEmpty,
+                  panes[0].cursorEntry?.name == "nested-archive-source",
                   rowIndex(named: "nested-archive-source", in: leftTable) != nil,
                   rowIndex(named: "..", in: leftTable) != nil else { return }
             panes[0].onActivate?()
@@ -2095,17 +2110,52 @@ private final class AppKitSmoke {
             advance(49)
         case 49:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
-                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner == "archive-source" else { return }
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner == "archive-source",
+                  panes[0].cursorEntry?.name == "nested.zip" else { return }
             panes[0].goToLocation(.local(targetPath))
             advance(50)
         case 50:
             guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  panes[0].cursorEntry?.name == "..",
                   panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
             panes[0].onActivate?()
             window.makeKeyAndOrderFront(nil)
             window.makeFirstResponder(leftTable)
             didCompletePaneSourcesSmoke = true
             print("SMOKE_PANE_SOURCES_PASS")
+        case 51:
+            guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  panes[0].cursorEntry?.name == archiveURL.lastPathComponent else { return }
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(52)
+        case 53:
+            guard case .remote(let profileID, let path) = panes[0].navigation.location,
+                  profileID == remoteProfile.id,
+                  path == remoteRoot.deletingLastPathComponent().path,
+                  panes[0].cursorEntry?.name == remoteRoot.lastPathComponent else { return }
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(54)
+        case 54:
+            guard case .remote(let profileID, let path) = panes[0].navigation.location,
+                  profileID == remoteProfile.id, path == remoteRoot.path,
+                  panes[0].cursorEntry?.name == ".." else { return }
+            panes[0].onActivate?()
+            panes[1].goToLocation(.local(uploadSource))
+            advance(17)
+        case 55:
+            guard panes[0].navigation.location.localStandardizedURL
+                    == targetPath.deletingLastPathComponent().standardizedFileURL,
+                  panes[0].cursorEntry?.name == targetPath.lastPathComponent else { return }
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(56)
+        case 56:
+            guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
+                  panes[0].cursorEntry?.name == "..",
+                  panes[1].navigation.location.localStandardizedURL == smokeOutput.standardizedFileURL,
+                  let row = rowIndex(named: archiveURL.lastPathComponent, in: leftTable) else { return }
+            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            leftTable.keyDown(with: returnEvent(for: window))
+            advance(2)
         default: break
         }
     }

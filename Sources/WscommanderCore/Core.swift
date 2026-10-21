@@ -406,7 +406,9 @@ public struct PaneNavigation: Sendable {
             return parent == url.standardizedFileURL ? nil : .local(parent)
         case .archive(let url, let inner):
             let components = inner.split(separator: "/")
-            return components.isEmpty ? .local(url.deletingLastPathComponent()) : .archive(archiveURL: url, innerPath: components.dropLast().joined(separator: "/"))
+            return components.isEmpty
+                ? (NestedArchiveCache.containingLocation(for: url) ?? .local(url.deletingLastPathComponent()))
+                : .archive(archiveURL: url, innerPath: components.dropLast().joined(separator: "/"))
         case .remote(let profileID, let path):
             let normalized = RemotePaneLocationProvider.normalize(path)
             guard normalized != "/" else { return nil }

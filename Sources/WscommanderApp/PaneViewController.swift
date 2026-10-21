@@ -763,7 +763,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
     
     private func applySelectionFromIDs() {
-        let indexes = selectedIDs.isEmpty ? IndexSet() : IndexSet(visibleEntries.indices.filter { selectedIDs.contains(visibleEntries[$0].id) })
+        let matching = IndexSet(visibleEntries.indices.filter { selectedIDs.contains(visibleEntries[$0].id) })
+        let indexes = matching.isEmpty && !visibleEntries.isEmpty ? IndexSet(integer: 0) : matching
         isUpdatingCollectionSelection = true
         if usesCollectionPresentation {
             collectionView.selectionIndexPaths = Set(indexes.map { IndexPath(item: $0, section: 0) })
@@ -1418,6 +1419,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
     private func selectPendingEntryIfAvailable(named name: String) {
         guard let row = visibleEntries.firstIndex(where: { $0.name == name }) else { return }
+        if pendingSelectionName == name { pendingSelectionName = nil }
         setSelectedRows(IndexSet(integer: row))
     }
     func selectEntry(named name: String) {
@@ -1743,10 +1745,25 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         setSelectedRows(indexes)
         updateStatus()
     }
+    private func navigationSelectionName(for plan: NavigationPlan, from origin: PaneLocation) -> String {
+        guard router.parent(of: origin) == plan.destination else { return ".." }
+        switch origin {
+        case .local(let url):
+            return url.lastPathComponent
+        case .archive(let url, let innerPath):
+            if innerPath.isEmpty {
+                return NestedArchiveCache.containingEntryName(for: url) ?? url.lastPathComponent
+            }
+            return (innerPath as NSString).lastPathComponent
+        case .remote(_, let path):
+            return (path as NSString).lastPathComponent
+        }
+    }
     private func navigate(_ action: NavigationAction) {
         do {
+            let origin = navigation.location
             guard let plan = try navigation.prepare(action) else { return }
-            loadDirectory(using: plan)
+            loadDirectory(using: plan, selecting: navigationSelectionName(for: plan, from: origin))
         } catch {
             setStatus(error.localizedDescription)
         }
@@ -2019,9 +2036,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
                 sourceEntries = listing.entries
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }
-                if let selectionName, pendingSelectionName == selectionName { pendingSelectionName = nil }
+                if let selectionName { pendingSelectionName = selectionName }
                 updateVisibleRows()
-                if let selectionName { _ = selectEntries(named: [selectionName]) }
             } catch is CancellationError {
                 return
             } catch {

@@ -204,6 +204,15 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(listing.entries.map(\.name), ["inner-source"])
         XCTAssertEqual(provider.parent(of: .archive(archiveURL: extractedNestedURL, innerPath: "")),
                        .archive(archiveURL: outerURL, innerPath: "outer-contents"))
+        XCTAssertEqual(NestedArchiveCache.containingEntryName(for: extractedNestedURL), "inner.zip")
+        var navigation = PaneNavigation(
+            location: .archive(archiveURL: extractedNestedURL, innerPath: ""),
+            home: .local(root)
+        )
+        let up = try XCTUnwrap(navigation.prepare(.up))
+        XCTAssertEqual(up.destination, .archive(archiveURL: outerURL, innerPath: "outer-contents"))
+        try navigation.commit(up)
+        XCTAssertEqual(navigation.location, .archive(archiveURL: outerURL, innerPath: "outer-contents"))
 
         let nestedLocation = PaneLocation.archive(archiveURL: extractedNestedURL, innerPath: "inner-source")
         let workspaceURL = root.appendingPathComponent("workspace.json")

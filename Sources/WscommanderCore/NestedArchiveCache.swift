@@ -76,7 +76,11 @@ public actor NestedArchiveCache {
         try FileManager.default.copyItem(at: extractedURL, to: cacheURL)
         let containingDirectory = (entryPath as NSString).deletingLastPathComponent
         let location = PaneLocation.archive(archiveURL: outerURL, innerPath: containingDirectory == "." ? "" : containingDirectory)
-        NestedArchiveLocationRegistry.shared.register(cacheURL, containingLocation: location)
+        NestedArchiveLocationRegistry.shared.register(
+            cacheURL,
+            containingLocation: location,
+            entryName: (entryPath as NSString).lastPathComponent
+        )
         materialized[key] = cacheURL
         bytesUsed += archiveSize
         return cacheURL
@@ -95,6 +99,10 @@ public actor NestedArchiveCache {
 
     public static func containingLocation(for nestedURL: URL) -> PaneLocation? {
         NestedArchiveLocationRegistry.shared.containingLocation(for: nestedURL)
+    }
+
+    public static func containingEntryName(for nestedURL: URL) -> String? {
+        NestedArchiveLocationRegistry.shared.containingEntryName(for: nestedURL)
     }
 
     public static func persistedLocation(_ location: PaneLocation) -> PaneLocation {
@@ -140,24 +148,35 @@ private final class NestedArchiveSessionStorage: @unchecked Sendable {
 private final class NestedArchiveLocationRegistry: @unchecked Sendable {
     static let shared = NestedArchiveLocationRegistry()
 
-    private let lock = NSLock()
-    private var locations: [String: PaneLocation] = [:]
+    private struct Origin {
+        let location: PaneLocation
+        let entryName: String
+    }
 
-    func register(_ nestedURL: URL, containingLocation: PaneLocation) {
+    private let lock = NSLock()
+    private var origins: [String: Origin] = [:]
+
+    func register(_ nestedURL: URL, containingLocation: PaneLocation, entryName: String) {
         lock.lock()
-        locations[nestedURL.standardizedFileURL.path] = containingLocation
+        origins[nestedURL.standardizedFileURL.path] = Origin(location: containingLocation, entryName: entryName)
         lock.unlock()
     }
 
     func containingLocation(for nestedURL: URL) -> PaneLocation? {
         lock.lock()
         defer { lock.unlock() }
-        return locations[nestedURL.standardizedFileURL.path]
+        return origins[nestedURL.standardizedFileURL.path]?.location
+    }
+
+    func containingEntryName(for nestedURL: URL) -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return origins[nestedURL.standardizedFileURL.path]?.entryName
     }
 
     func removeAll() {
         lock.lock()
-        locations.removeAll()
+        origins.removeAll()
         lock.unlock()
     }
 }
