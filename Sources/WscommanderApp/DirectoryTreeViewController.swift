@@ -181,8 +181,14 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
     private func matchesFilter(_ node: DirectoryTreeNode) -> Bool {
         node.name.localizedLowercase.contains(filterText) || (node.children?.contains(where: matchesFilter) ?? false)
     }
-    public func presentDirectoryChooser(from parent: NSWindow, revealing url: URL? = nil, completion: @escaping (URL?) -> Void) {
-        let chooser = DirectoryTreeChooserWindowController(root: rootURL, showsHiddenDirectories: tree.showsHiddenDirectories) { [weak self] value in self?.activeChooser = nil; completion(value) }
+    func presentDirectoryChooser(from parent: NSWindow, commandDispatcher: CommandDispatcher,
+                                 revealing url: URL? = nil, completion: @escaping (URL?) -> Void) {
+        let chooser = DirectoryTreeChooserWindowController(root: rootURL,
+                                                           showsHiddenDirectories: tree.showsHiddenDirectories,
+                                                           commandDispatcher: commandDispatcher) { [weak self] value in
+            self?.activeChooser = nil
+            completion(value)
+        }
         activeChooser = chooser
         parent.beginSheet(chooser.window!) { _ in }
         if let url { chooser.reveal(url) }
@@ -190,30 +196,56 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
 }
 
 @MainActor
-private final class DirectoryTreeChooserWindowController: NSWindowController {
+protocol DirectoryChooserCommandTarget: AnyObject {
+    func chooseDirectory()
+    func cancelDirectoryChoice()
+}
+
+@MainActor
+private final class DirectoryTreeChooserWindowController: NSWindowController, DirectoryChooserCommandTarget {
     private let completion: (URL?) -> Void
+    private let commandDispatcher: CommandDispatcher
     private var selected: URL?
     private var treeController: DirectoryTreeViewController?
-    init(root: URL, showsHiddenDirectories: Bool, completion: @escaping (URL?) -> Void) {
+    init(root: URL, showsHiddenDirectories: Bool, commandDispatcher: CommandDispatcher,
+         completion: @escaping (URL?) -> Void) {
         self.completion = completion
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 520), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        self.commandDispatcher = commandDispatcher
+        let window = DirectoryTreeChooserWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 520),
+                                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = "Choose Directory from Tree"
         super.init(window: window)
+        window.onKeyDown = { [weak self] event in
+            guard let self else { return false }
+            return self.commandDispatcher.route(event, scope: .directoryChooser, sender: self)
+        }
         do {
             let tree = try DirectoryTreeViewController(root: root, showsHiddenDirectories: showsHiddenDirectories)
             treeController = tree
             tree.onSelectDirectory = { [weak self] in self?.selected = $0 }
-            let ok = NSButton(title: "Choose", target: self, action: #selector(choose)); ok.keyEquivalent = "\r"
-            let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancel)); cancel.keyEquivalent = "\u{1b}"
+            let ok = NSButton(title: "Choose", target: self, action: #selector(dispatchChoose))
+            let cancel = NSButton(title: "Cancel", target: self, action: #selector(dispatchCancel))
+
             let buttons = NSStackView(views: [NSView(), cancel, ok]); buttons.orientation = .horizontal; buttons.spacing = 8
             let stack = NSStackView(views: [tree.view, buttons]); stack.orientation = .vertical; stack.spacing = 8; stack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10); window.contentView = stack
         } catch { window.contentView = NSTextField(labelWithString: error.localizedDescription) }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-    @objc private func choose() { finish(selected) }
-    @objc private func cancel() { finish(nil) }
+    @objc private func dispatchChoose() { _ = commandDispatcher.invoke("directoryChooser.choose", sender: self) }
+    @objc private func dispatchCancel() { _ = commandDispatcher.invoke("directoryChooser.cancel", sender: self) }
+    func chooseDirectory() { finish(selected) }
+    func cancelDirectoryChoice() { finish(nil) }
     private func finish(_ value: URL?) { guard let window else { return }; if let parent = window.sheetParent { parent.endSheet(window) }; window.close(); completion(value) }
     func reveal(_ url: URL) { treeController?.reveal(url) }
+}
+@MainActor
+private final class DirectoryTreeChooserWindow: NSWindow {
+    var onKeyDown: ((NSEvent) -> Bool)?
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, onKeyDown?(event) == true { return }
+        super.sendEvent(event)
+    }
 }
 private final class DirectoryTreeWorkerState: @unchecked Sendable {
     var tree: DirectoryTree

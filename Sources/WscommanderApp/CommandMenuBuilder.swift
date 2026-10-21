@@ -3,33 +3,23 @@ import WscommanderCore
 
 @MainActor
 final class CommandMenuBuilder {
-    static let menuOrder = ["App", "File", "Edit", "Navigate", "View", "Files", "Commands", "Mark", "Window"]
 
     private let registry: CommandRegistry
     private let dispatcher: CommandDispatcher
-    private let settings: SettingsCoordinator
-    private var notificationToken: NSObjectProtocol?
+    private let stateProvider: @MainActor (CommandID) -> NSControl.StateValue?
     private(set) var menuItems: [CommandID: [NSMenuItem]] = [:]
 
-    init(registry: CommandRegistry, dispatcher: CommandDispatcher, settings: SettingsCoordinator) {
+    init(registry: CommandRegistry, dispatcher: CommandDispatcher,
+         stateProvider: @escaping @MainActor (CommandID) -> NSControl.StateValue? = { _ in nil }) {
         self.registry = registry
         self.dispatcher = dispatcher
-        self.settings = settings
-        notificationToken = NotificationCenter.default.addObserver(
-            forName: SettingsCoordinator.didChangeNotification, object: settings, queue: .main
-        ) { [weak self] notification in
-            Task { @MainActor [weak self] in
-                guard let changed = notification.userInfo?["changedKeys"] as? Set<SettingsChangedKey>,
-                      changed.contains(.keyboardPreset) || changed.contains(.keyBindings) else { return }
-                self?.refreshBindings()
-            }
-        }
+        self.stateProvider = stateProvider
     }
 
     func buildMainMenu() -> NSMenu {
         menuItems.removeAll(keepingCapacity: true)
         let mainMenu = NSMenu()
-        for title in Self.menuOrder {
+        for title in BuiltInCommands.menuOrder {
             let rootItem = NSMenuItem()
             let submenu = NSMenu(title: title)
             rootItem.submenu = submenu
@@ -39,6 +29,7 @@ final class CommandMenuBuilder {
         refreshBindings()
         return mainMenu
     }
+    func menuItem(for id: CommandID) -> NSMenuItem? { menuItems[id]?.first }
 
     func refreshBindings() {
         for definition in registry.commands {
@@ -64,20 +55,34 @@ final class CommandMenuBuilder {
         let commands = registry.commands.filter { $0.menuPath == menuPath && $0.surfaces.contains(.menu) }
         var previousCategory: CommandCategory?
         for definition in commands {
+            if definition.isDynamicMenuEntry { continue }
             if let previousCategory, previousCategory != definition.category, !menu.items.isEmpty {
                 menu.addItem(.separator())
             }
-            let item = NSMenuItem(title: Self.localizedTitle(definition), action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
-            item.target = dispatcher
-            item.representedObject = definition.id.rawValue
-            item.toolTip = Self.localizedTitle(definition)
-            menu.addItem(item)
-            menuItems[definition.id, default: []].append(item)
+            let item: NSMenuItem
+            if definition.isMenuGroup {
+                item = NSMenuItem(title: Self.localizedTitle(definition), action: nil, keyEquivalent: "")
+                item.representedObject = definition.id.rawValue
+                let submenu = NSMenu(title: Self.localizedTitle(definition))
+                item.submenu = submenu
+                menu.addItem(item)
+                menuItems[definition.id, default: []].append(item)
+                addCommands(in: submenu, menuPath: definition.menuPath + [Self.localizedTitle(definition)])
+            } else {
+                item = NSMenuItem(title: Self.localizedTitle(definition), action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
+                item.target = dispatcher
+                item.representedObject = definition.id.rawValue
+                item.toolTip = Self.localizedTitle(definition)
+                menu.addItem(item)
+                menuItems[definition.id, default: []].append(item)
+            }
             previousCategory = definition.category
         }
     }
 
     private func applyBindings(for definition: CommandDefinition, to item: NSMenuItem) {
+        if let state = stateProvider(definition.id) { item.state = state }
+        item.isEnabled = definition.isMenuGroup || dispatcher.isAvailable(definition.id)
         let effective = dispatcher.effectiveBindings(for: definition.id)
         guard let binding = effective.first(where: { $0.scope == .application || $0.scope == .pane }),
               let equivalent = AppKitKeyBindingAdapter.menuEquivalent(for: binding) else {

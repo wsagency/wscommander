@@ -27,6 +27,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     private var selectedRoots: [URL] = []
     private let queryField = NSSearchField()
     private let modeChoice = NSSegmentedControl(labels: ["Complete", "Indexed"], trackingMode: .selectOne, target: nil, action: nil)
+    private let commandDispatcher: CommandDispatcher
     private let table = SearchResultsTableView()
     private let rootChoice = NSPopUpButton()
     private let regexNameButton = NSButton(checkboxWithTitle: "Regular expression name", target: nil, action: nil)
@@ -62,18 +63,28 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
     private let revealButton = NSButton(title: "Reveal in Finder", target: nil, action: nil)
     private var results: [SearchDisplayResult] = []
+    var hasSelectedResult: Bool {
+        results.indices.contains(table.clickedRow) || results.indices.contains(table.selectedRow)
+    }
     private var searchTask: Task<Void, Never>?
     private var searchGeneration = UUID()
     private let progressRelay = SearchProgressRelay()
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Search")
 
-    init(root: URL) {
+    init(root: URL, commandDispatcher: CommandDispatcher) {
         self.root = root.standardizedFileURL
+        self.commandDispatcher = commandDispatcher
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 520), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = "Search"
         window.minSize = NSSize(width: 620, height: 380)
         super.init(window: window)
         window.delegate = self
+        table.routeCommand = { [weak commandDispatcher] event in
+            commandDispatcher?.route(event, scope: .search) ?? false
+        }
+        commandDispatcher.register("search.openResult", handler: { [weak self] sender in
+            self?.openSelectedResult(sender as? Int)
+        }, validator: { [weak self] in self?.hasSelectedResult == true })
         buildInterface()
         setSearching(false)
         if let criteria = try? SearchTemplateStore.applicationSupportStore().loadLast() {
@@ -586,21 +597,24 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         setSearching(false)
     }
 
+    func openSelectedResult(_ row: Int? = nil) {
+        let selectedRow = row ?? table.selectedRow
+        guard results.indices.contains(selectedRow) else { return }
+        revealHandler?(results[selectedRow].url)
+    }
     @objc private func openSelected(_ sender: Any?) {
         let clickedRow = table.clickedRow >= 0 ? table.clickedRow : table.selectedRow
         guard results.indices.contains(clickedRow) else { return }
-        revealHandler?(results[clickedRow].url)
+        _ = commandDispatcher.invoke("search.openResult", sender: clickedRow)
     }
 
 }
 
 private final class SearchResultsTableView: NSTableView {
+    var routeCommand: ((NSEvent) -> Bool)?
     override func keyDown(with event: NSEvent) {
-        if (event.keyCode == 36 || event.keyCode == 76), let doubleAction {
-            NSApp.sendAction(doubleAction, to: target, from: self)
-        } else {
-            super.keyDown(with: event)
-        }
+        if routeCommand?(event) == true { return }
+        super.keyDown(with: event)
     }
 }
 

@@ -22,6 +22,8 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     public var currentFileNameProvider: (() -> String?)?
     public var currentFilePathProvider: (() -> URL?)?
     public var onCommand: ((String) -> Bool)?
+    public var onRouteCommand: ((NSEvent, BindingScope) -> Bool)?
+    public var onInvokeCommand: ((CommandID) -> Bool)?
     public var onCancel: (() -> Void)?
     public var onOutputVisibilityChange: ((Bool) -> Void)?
     private var shellUnavailableMessage: String?
@@ -136,24 +138,37 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         field.placeholderString = shellUnavailableMessage ?? "Enter command"
     }
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        handleTextInputCommand(commandSelector, modifiers: NSApp.currentEvent?.modifierFlags ?? [])
+        guard let event = NSApp.currentEvent else {
+            return handleTextInputCommand(commandSelector, modifiers: [])
+        }
+        return onRouteCommand?(event, .commandLine) ?? false
     }
     @discardableResult
     public func handleTextInputCommand(_ commandSelector: Selector, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let commandID: String
         switch NSStringFromSelector(commandSelector) {
-        case "moveUp:": moveHistory(-1); return true
-        case "moveDown:": moveHistory(1); return true
-        case "cancelOperation:": onCancel?(); return true
+        case "moveUp:": commandID = "commandLine.historyPrevious"
+        case "moveDown:": commandID = "commandLine.historyNext"
+        case "cancelOperation:": commandID = "commandLine.cancel"
         case "insertNewline:":
             let flags = modifiers.intersection(.deviceIndependentFlagsMask)
-            if flags.contains([.control, .shift]) { insertCurrent(fullPath: true) }
-            else if flags.contains(.control) || flags.contains(.command) { insertCurrent(fullPath: false) }
-            else { executeCurrent() }
-            return true
+            if flags.contains([.control, .shift]) { commandID = "commandLine.insertCurrentPath" }
+            else if flags.contains(.control) || flags.contains(.command) { commandID = "commandLine.insertCurrentName" }
+            else { commandID = "commandLine.execute" }
         default: return false
         }
+        return onInvokeCommand?(CommandID(commandID)) ?? false
     }
-    public func submit(_ command: String) { field.stringValue = command; _ = handleTextInputCommand(NSSelectorFromString("insertNewline:"), modifiers: []) }
+    public func submit(_ command: String) {
+        field.stringValue = command
+        _ = onInvokeCommand?(CommandID("commandLine.execute"))
+    }
+    func goToPreviousCommand() { moveHistory(-1) }
+    func goToNextCommand() { moveHistory(1) }
+    func executeCommandLine() { executeCurrent() }
+    func insertCurrentFileName() { insertCurrent(fullPath: false) }
+    func insertCurrentFilePath() { insertCurrent(fullPath: true) }
+    func cancelCommandLine() { onCancel?() }
     public func insertText(_ text: String) {
         guard isViewLoaded else { return }
         if let editor = field.currentEditor() { editor.insertText(text) }

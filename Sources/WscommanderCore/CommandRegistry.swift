@@ -82,6 +82,11 @@ public enum CommandAvailability: Equatable, Sendable {
         }
     }
 }
+public enum BuiltInToolbarItem: Equatable, Sendable {
+    case command(CommandID)
+    case paneViewModes
+}
+
 
 public struct CommandDefinition: Equatable, Sendable, Identifiable {
     public let id: CommandID
@@ -92,11 +97,17 @@ public struct CommandDefinition: Equatable, Sendable, Identifiable {
     public let menuPath: [String]
     public let defaultBindings: [KeyBindingPreset: [KeyBinding]]
     public let availability: CommandAvailability
+    public let isMenuGroup: Bool
+    public let isDynamicMenuEntry: Bool
+    public let functionBarIdentifier: String?
+    public let symbolName: String?
 
     public init(id: CommandID, titleKey: String, category: CommandCategory,
                 surfaces: Set<CommandSurface>, menuPath: [String] = [],
                 defaultBindings: [KeyBindingPreset: [KeyBinding]] = [:],
-                availability: CommandAvailability = .always) {
+                availability: CommandAvailability = .always,
+                isMenuGroup: Bool = false, isDynamicMenuEntry: Bool = false,
+                functionBarIdentifier: String? = nil, symbolName: String? = nil) {
         self.id = id
         self.titleKey = titleKey
         self.category = category
@@ -104,10 +115,16 @@ public struct CommandDefinition: Equatable, Sendable, Identifiable {
         self.menuPath = menuPath
         self.defaultBindings = defaultBindings
         self.availability = availability
+        self.isMenuGroup = isMenuGroup
+        self.isDynamicMenuEntry = isDynamicMenuEntry
+        self.functionBarIdentifier = functionBarIdentifier
+        self.symbolName = symbolName
     }
 
     public var idString: String { id.rawValue }
-    public func bindings(for preset: KeyBindingPreset) -> [KeyBinding] { defaultBindings[preset] ?? [] }
+    public func bindings(for preset: KeyBindingPreset) -> [KeyBinding] {
+        defaultBindings[preset] ?? defaultBindings[.totalCommander] ?? []
+    }
 }
 
 public enum CommandRegistryError: Error, LocalizedError, Equatable, Sendable {
@@ -149,6 +166,17 @@ public struct CommandRegistry: Sendable {
 }
 
 public enum BuiltInCommands {
+    public static let menuOrder = ["App", "File", "Edit", "Navigate", "View", "Files", "Commands", "Mark", "Window"]
+    public static let functionBarOrder: [CommandID] = [
+        "file.inspect", "file.edit", "file.copy", "file.move", "file.createFolder", "file.trash", "application.quit"
+    ]
+    public static let toolbarOrder: [BuiltInToolbarItem] = [
+        .command("navigation.back"), .command("navigation.forward"), .command("navigation.refresh"),
+        .paneViewModes, .command("pane.newTab"), .command("search.find"), .command("file.batchRename"),
+        .command("window.showOperations"), .command("view.toggleHiddenFiles"), .command("pane.swap")
+    ]
+    public static let toolbarViewModesIdentifier = "pane.viewModes"
+    public static let toolbarViewModeCommandIDs: [CommandID] = ["view.modeFull", "view.modeBrief", "view.modeThumbnails"]
     private typealias Definition = CommandDefinition
     private static let app: Set<CommandSurface> = [.menu, .palette]
     private static let pane: Set<CommandSurface> = [.menu, .palette]
@@ -161,38 +189,44 @@ public enum BuiltInCommands {
 
     private static func command(_ id: String, _ title: String, _ category: CommandCategory,
                                 _ surfaces: Set<CommandSurface> = pane, menu: [String] = [],
-                                tc: [KeyBinding] = [], mac: [KeyBinding] = [],
-                                availability: CommandAvailability = .always) -> Definition {
-        Definition(id: CommandID(id), titleKey: title, category: category, surfaces: surfaces,
-                   menuPath: menu, defaultBindings: [.totalCommander: tc, .macOSStandard: mac],
-                   availability: availability)
+                                tc: [KeyBinding] = [], mac: [KeyBinding]? = nil,
+                                availability: CommandAvailability = .always,
+                                isMenuGroup: Bool = false, isDynamicMenuEntry: Bool = false,
+                                functionBarIdentifier: String? = nil,
+                                symbolName: String? = nil) -> Definition {
+        var defaults: [KeyBindingPreset: [KeyBinding]] = [.totalCommander: tc]
+        if let mac { defaults[.macOSStandard] = mac }
+        return Definition(id: CommandID(id), titleKey: title, category: category, surfaces: surfaces,
+                          menuPath: menu, defaultBindings: defaults, availability: availability,
+                          isMenuGroup: isMenuGroup, isDynamicMenuEntry: isDynamicMenuEntry,
+                          functionBarIdentifier: functionBarIdentifier, symbolName: symbolName)
     }
-
     public static let definitions: [CommandDefinition] = [
         command("application.about", "About Wscommander", .window, app, menu: ["App"]),
-        command("application.quit", "Quit Wscommander", .window, [.menu, .functionBar, .palette], menu: ["App"], tc: [key(.character("q"), [.command]), key(.function(4), [.option])], mac: [key(.character("q"), [.command]), key(.function(4), [.option])]),
+        command("application.quit", "Quit Wscommander", .window, [.menu, .functionBar, .palette], menu: ["App"], tc: [key(.character("q"), [.command]), key(.function(4), [.option])], mac: [key(.character("q"), [.command]), key(.function(4), [.option])], functionBarIdentifier: "exit"),
         command("navigation.openLocation", "Open Location…", .navigation, app, menu: ["File"], tc: [key(.character("l"), [.command, .shift])], mac: [key(.character("l"), [.command, .shift])]),
         command("navigation.openHotlist", "Directory Hotlist", .navigation, app, menu: ["File"], tc: [key(.character("d"), [.control])]),
-        command("search.find", "Find…", .search, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("f"), [.command])], mac: [key(.character("f"), [.command])]),
+        command("search.find", "Find…", .search, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("f"), [.command])], mac: [key(.character("f"), [.command])], symbolName: "magnifyingglass"),
         command("remote.connect", "Connect to Remote…", .remote, app, menu: ["File"], tc: [key(.character("f"), [.control])]),
         command("remote.connectSaved", "Connect to Saved Remote…", .remote, app, menu: ["File"], tc: [key(.character("n"), [.control])]),
         command("remote.disconnect", "Disconnect Remote", .remote, app, menu: ["File"]),
-        command("file.copy", "Copy to Other Pane", .file, fbar, menu: ["File"], tc: [key(.function(5))], availability: .selection(minimumCount: 1)),
-        command("file.move", "Move to Other Pane", .file, fbar, menu: ["File"], tc: [key(.function(6))], availability: .selection(minimumCount: 1)),
+        command("file.copy", "Copy to Other Pane", .file, fbar, menu: ["File"], tc: [key(.function(5))], availability: .selection(minimumCount: 1), functionBarIdentifier: "f5"),
+        command("file.move", "Move to Other Pane", .file, fbar, menu: ["File"], tc: [key(.function(6))], availability: .selection(minimumCount: 1), functionBarIdentifier: "f6"),
         command("archive.pack", "Pack…", .file, fbar, menu: ["File"], tc: [key(.function(5), [.option])], availability: .localSelection(minimumCount: 1)),
         command("archive.unpack", "Unpack…", .file, app, menu: ["File"], tc: [key(.function(9), [.option])], availability: .localSelection(minimumCount: 1)),
         command("file.rename", "Rename…", .file, app, menu: ["File"], tc: [key(.function(2))], availability: .requiresPaneCapabilities([.rename])),
-        command("file.batchRename", "Batch Rename…", .file, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("m"), [.command, .shift])], mac: [key(.character("m"), [.command, .shift])], availability: .localSelection(minimumCount: 1)),
+        command("file.batchRename", "Batch Rename…", .file, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("m"), [.command, .shift])], mac: [key(.character("m"), [.command, .shift])], availability: .localSelection(minimumCount: 1), symbolName: "pencil"),
         command("file.undoLastBatchRename", "Undo Last Multi-Rename", .file, app, menu: ["File"], availability: .localPane),
-        command("file.inspect", "Inspect Selected File…", .file, fbar, menu: ["File"], tc: [key(.function(3))], availability: .selection(minimumCount: 1)),
-        command("file.createFolder", "New Folder…", .file, fbar, menu: ["File"], tc: [key(.function(7))], availability: .requiresPaneCapabilities([.create])),
-        command("file.trash", "Move to Trash", .file, fbar, menu: ["File"], tc: [key(.function(8)), key(.deleteBackward, [.command])], mac: [key(.character("\u{7f}"), [.command])], availability: .requiresPaneCapabilities([.delete])),
-        command("file.edit", "Edit Selected Text File", .file, fbar, menu: ["File"], tc: [key(.function(4))], availability: .localSelection(minimumCount: 1)),
-        command("file.newTextFile", "New Text File…", .file, app, menu: ["File"], tc: [key(.function(4), [.shift])]),
+        command("file.inspect", "Inspect Selected File…", .file, fbar, menu: ["File"], tc: [key(.function(3))], availability: .selection(minimumCount: 1), functionBarIdentifier: "f3"),
+        command("file.createFolder", "New Folder…", .file, fbar, menu: ["File"], tc: [key(.function(7))], availability: .requiresPaneCapabilities([.create]), functionBarIdentifier: "f7"),
+        command("file.trash", "Move to Trash", .file, fbar, menu: ["File"], tc: [key(.function(8)), key(.deleteBackward, [.command])], mac: [key(.character("\u{7f}"), [.command])], availability: .requiresPaneCapabilities([.delete]), functionBarIdentifier: "f8"),
+        command("file.edit", "Edit Selected Text File", .file, fbar, menu: ["File"], tc: [key(.function(4))], availability: .localSelection(minimumCount: 1), functionBarIdentifier: "f4"),
+        command("file.newTextFile", "New Text File…", .file, [.menu, .palette], menu: ["File"],
+                tc: [key(.function(4), [.shift])], availability: .requiresPaneCapabilities([.create])),
         command("file.revealFinder", "Reveal in Finder", .file, app, menu: ["File"], availability: .localSelection(minimumCount: 1)),
         command("file.openTerminal", "Open in Terminal", .file, app, menu: ["File"], availability: .localPane),
         command("file.share", "Share…", .file, app, menu: ["File"], availability: .localSelection(minimumCount: 1)),
-        command("pane.newTab", "New Tab", .pane, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("t"), [.command])], mac: [key(.character("t"), [.command])]),
+        command("pane.newTab", "New Tab", .pane, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("t"), [.command])], mac: [key(.character("t"), [.command])], symbolName: "plus.square"),
         command("pane.closeTab", "Close Tab", .pane, app, menu: ["File"], tc: [key(.character("w"), [.command, .option])]),
         command("window.close", "Close Window", .window, app, menu: ["File"], tc: [key(.character("w"), [.command])], mac: [key(.character("w"), [.command])]),
         command("edit.undo", "Undo", .edit, app, menu: ["Edit"], tc: [key(.character("z"), [.command])], mac: [key(.character("z"), [.command])]),
@@ -204,18 +238,18 @@ public enum BuiltInCommands {
         command("pane.selectAll", "Select All", .edit, app, menu: ["Edit"], tc: [key(.character("a"), [.command])], mac: [key(.character("a"), [.command])]),
         command("pane.selectGroup", "Select Group…", .mark, app, menu: ["Edit"], tc: [key(.character("="), [.command]), key(.keypadPlus)]),
         command("pane.unselectGroup", "Unselect Group…", .mark, app, menu: ["Edit"], tc: [key(.character("-"), [.command]), key(.keypadMinus)]),
-        command("navigation.back", "Back", .navigation, [.menu, .toolbar, .palette], menu: ["Navigate"], tc: [key(.character("["), [.command])], mac: [key(.character("["), [.command])]),
-        command("navigation.forward", "Forward", .navigation, [.menu, .toolbar, .palette], menu: ["Navigate"], tc: [key(.character("]"), [.command])], mac: [key(.character("]"), [.command])]),
+        command("navigation.back", "Back", .navigation, [.menu, .toolbar, .palette], menu: ["Navigate"], tc: [key(.character("["), [.command])], mac: [key(.character("["), [.command])], symbolName: "chevron.left"),
+        command("navigation.forward", "Forward", .navigation, [.menu, .toolbar, .palette], menu: ["Navigate"], tc: [key(.character("]"), [.command])], mac: [key(.character("]"), [.command])], symbolName: "chevron.right"),
         command("navigation.goParent", "Go to Parent", .navigation, [.menu, .buttonBar, .palette], menu: ["Navigate"], tc: [key(.deleteBackward), key(.arrow(.up), [.command])]),
         command("navigation.goHome", "Go Home", .navigation, [.menu, .buttonBar, .palette], menu: ["Navigate"], tc: [key(.character("h"), [.command, .shift])]),
-        command("navigation.refresh", "Refresh", .navigation, [.menu, .toolbar, .buttonBar, .palette], menu: ["Navigate"], tc: [key(.character("r"), [.command])], mac: [key(.character("r"), [.command])]),
-        command("pane.swap", "Swap Panes", .pane, [.menu, .toolbar, .palette], menu: ["Navigate"], tc: [key(.character("u"), [.command])]),
+        command("navigation.refresh", "Refresh", .navigation, [.menu, .toolbar, .buttonBar, .palette], menu: ["Navigate"], tc: [key(.character("r"), [.command])], mac: [key(.character("r"), [.command])], symbolName: "arrow.clockwise"),
+        command("pane.swap", "Swap Panes", .pane, [.menu, .toolbar, .palette], menu: ["Navigate"], tc: [key(.character("u"), [.command])], symbolName: "arrow.left.arrow.right"),
         command("pane.targetEqualsSource", "Target = Source", .pane, app, menu: ["Navigate"], tc: [key(.character("s"), [.command, .option])]),
         command("pane.nextTab", "Next Tab", .pane, app, menu: ["Navigate"], tc: [key(.arrow(.right), [.command, .option])]),
         command("pane.previousTab", "Previous Tab", .pane, app, menu: ["Navigate"], tc: [key(.arrow(.left), [.command, .option])]),
         command("pane.openDirectoryInNewTab", "Open Directory in New Tab", .pane, app, menu: ["Navigate"], tc: [key(.arrow(.up), [.control])]),
         command("pane.openDirectoryInOtherPaneTab", "Open Directory in Other Pane Tab", .pane, app, menu: ["Navigate"], tc: [key(.arrow(.up), [.control, .shift])]),
-        command("view.toggleHiddenFiles", "Show Hidden Files", .view, [.menu, .toolbar, .palette], menu: ["View"], tc: [key(.character("."), [.command, .shift])]),
+        command("view.toggleHiddenFiles", "Show Hidden Files", .view, [.menu, .toolbar, .palette], menu: ["View"], tc: [key(.character("."), [.command, .shift])], symbolName: "eye"),
         command("view.toggleDirectoryTree", "Toggle Directory Tree", .view, [.menu, .buttonBar, .palette], menu: ["View"], tc: [key(.function(8), [.control])], availability: .localPane),
         command("view.toggleCommandOutput", "Show Command Output", .view, app, menu: ["View"], tc: [key(.character("o"), [.control])]),
         command("view.chooseDirectoryFromTree", "Choose Directory from Tree…", .view, app, menu: ["View"], tc: [key(.function(10), [.option])], availability: .localPane),
@@ -225,6 +259,11 @@ public enum BuiltInCommands {
         command("view.modeThumbnails", "Thumbnails", .view, [.menu, .toolbar, .palette], menu: ["View"], tc: [key(.character("3"), [.command, .option])]),
         command("view.branch", "Branch View", .view, app, menu: ["View"], tc: [key(.character("b"), [.command, .option])], availability: .localPane),
         command("view.branchSelectedDirectories", "Branch View (Selected Directories)", .view, app, menu: ["View"], tc: [key(.character("b"), [.command, .option, .shift])], availability: .localSelection(minimumCount: 1)),
+        command("view.cancelBranchListing", "Cancel Branch Listing", .view, [.palette], tc: [key(.escape, [], .pane)]),
+        command("pane.cursorLeft", "Move Cursor Left", .pane, [.palette], tc: [key(.arrow(.left), [], .paneBrief), key(.arrow(.left), [.shift], .paneBrief), key(.arrow(.left), [.command], .paneBrief)]),
+        command("pane.cursorRight", "Move Cursor Right", .pane, [.palette], tc: [key(.arrow(.right), [], .paneBrief), key(.arrow(.right), [.shift], .paneBrief), key(.arrow(.right), [.command], .paneBrief)]),
+        command("pane.cursorUp", "Move Cursor Up", .pane, [.palette], tc: [key(.arrow(.up), [], .paneBrief), key(.arrow(.up), [.shift], .paneBrief), key(.arrow(.up), [.command], .paneBrief)]),
+        command("pane.cursorDown", "Move Cursor Down", .pane, [.palette], tc: [key(.arrow(.down), [], .paneBrief), key(.arrow(.down), [.shift], .paneBrief), key(.arrow(.down), [.command], .paneBrief)]),
         command("view.quickLook", "Quick Look", .view, app, menu: ["View"], tc: [key(.space)]),
         command("view.quickViewPane", "Quick View Pane", .view, app, menu: ["View"], tc: [key(.character("q"), [.command, .option])]),
         command("view.sortAscending", "Sort by Name (A–Z)", .view, app, menu: ["View"]),
@@ -241,6 +280,7 @@ public enum BuiltInCommands {
         command("utility.decodeFile", "Decode File…", .utilities, app, menu: ["Files"]),
         command("utility.synchronizeDirectories", "Synchronize Directories…", .utilities, app, menu: ["Commands"]),
         command("utility.findDuplicates", "Find Duplicate Files…", .utilities, app, menu: ["Commands"]),
+        command("navigation.hotlistMenu", "Directory Hotlist", .navigation, [.menu], menu: ["Commands"], isMenuGroup: true),
         command("mark.copyNames", "Copy Names", .mark, app, menu: ["Mark"]),
         command("mark.copyPaths", "Copy Full Paths", .mark, app, menu: ["Mark"]),
         command("mark.copyDetails", "Copy Names with Details", .mark, app, menu: ["Mark"]),
@@ -250,15 +290,23 @@ public enum BuiltInCommands {
         command("mark.compareDirectories", "Compare Directories", .mark, app, menu: ["Mark"], tc: [key(.function(2), [.shift])], availability: .localBothPanes),
         command("mark.showOnlySelected", "Show Only Selected", .mark, app, menu: ["Mark"]),
         command("mark.restoreView", "Restore View", .mark, app, menu: ["Mark"]),
-        command("navigation.hotlistEntry", "Open Hotlist Location", .navigation, app),
+        command("navigation.hotlistEntry", "Open Hotlist Location", .navigation, [.menu, .palette],
+                menu: ["Commands", "Directory Hotlist"], isDynamicMenuEntry: true),
+        command("navigation.hotlistAddCurrent", "Add Current Directory…", .navigation, [.menu, .palette],
+                menu: ["Commands", "Directory Hotlist"], isDynamicMenuEntry: true),
+        command("navigation.hotlistConfigure", "Configure…", .navigation, [.menu, .palette],
+                menu: ["Commands", "Directory Hotlist"], isDynamicMenuEntry: true),
         command("pane.switch", "Switch Panes", .pane, [.palette], tc: [key(.tab)]),
         command("pane.open", "Open Selected Entry", .pane, [.palette], tc: [key(.returnKey), key(.keypadEnter)]),
-        command("pane.markCurrent", "Mark Current Entry", .mark, [.palette], tc: [key(.insert)]),
+        command("pane.markCurrent", "Mark Current Entry", .mark, [.palette], tc: [key(.insert), key(.help)]),
         command("pane.invertSelection", "Invert Selection", .mark, [.palette], tc: [key(.keypadMultiply)]),
         command("pane.quickSearch", "Quick Search", .pane, [.palette]),
+        command("search.openResult", "Open Search Result", .search, [.palette], tc: [key(.returnKey, [], .search), key(.keypadEnter, [], .search)]),
         command("settings.open", "Settings…", .settings, app, menu: ["App"], tc: [key(.character(","), [.command])], mac: [key(.character(","), [.command])]),
-        command("commandPalette.show", "Show Command Palette", .settings, [.palette], tc: [key(.character("p"), [.command, .shift])], mac: [key(.character("p"), [.command, .shift])]),
-        command("window.showOperations", "Show/Hide Operations", .window, [.menu, .toolbar, .palette], menu: ["Window"]),
+        command("commandPalette.show", "Show Command Palette", .settings, [.menu], menu: ["Navigate"], tc: [key(.character("p"), [.command, .shift])], mac: [key(.character("p"), [.command, .shift])]),
+        command("commandPalette.execute", "Run Selected Command", .settings, [], tc: [key(.returnKey, [], .palette)]),
+        command("commandPalette.cancel", "Close Command Palette", .settings, [], tc: [key(.escape, [], .palette)]),
+        command("window.showOperations", "Show/Hide Operations", .window, [.menu, .toolbar, .palette], menu: ["Window"], symbolName: "list.bullet.rectangle"),
         command("lister.close", "Close Inspector", .lister, [.palette], tc: [key(.escape, [], .lister)]),
         command("lister.nextFile", "Next File", .lister, [.palette], tc: [key(.character("n"), [], .lister)]),
         command("lister.previousFile", "Previous File", .lister, [.palette], tc: [key(.character("p"), [], .lister)]),
@@ -267,6 +315,8 @@ public enum BuiltInCommands {
         command("lister.findNext", "Find Next in Inspector", .lister, [.palette], tc: [key(.character("g"), [.command], .lister), key(.function(3), [], .lister)]),
         command("lister.findPrevious", "Find Previous in Inspector", .lister, [.palette], tc: [key(.character("g"), [.command, .shift], .lister), key(.function(3), [.shift], .lister)]),
         command("lister.goToOffset", "Go to Line or Byte Offset", .lister, [.palette], tc: [key(.character("l"), [.command], .lister)]),
+        command("lister.pageDown", "Next Inspector Page", .lister, [.palette], tc: [key(.pageDown, [], .lister)]),
+        command("lister.pageUp", "Previous Inspector Page", .lister, [.palette], tc: [key(.pageUp, [], .lister)]),
         command("lister.modeText", "Inspector Text Mode", .lister, [.palette], tc: [key(.character("1"), [], .lister)]),
         command("lister.modeHex", "Inspector Hex Mode", .lister, [.palette], tc: [key(.character("2"), [], .lister)]),
         command("lister.modeImage", "Inspector Image Mode", .lister, [.palette], tc: [key(.character("3"), [], .lister)]),
@@ -283,8 +333,9 @@ public enum BuiltInCommands {
         command("commandLine.cancel", "Return Focus to Pane", .navigation, [.palette], tc: [key(.escape, [], .commandLine)]),
         command("commandLine.insertCurrentName", "Insert Selected File Name", .navigation, [.palette], tc: [key(.returnKey, [.command], .commandLine), key(.returnKey, [.control], .commandLine)]),
         command("commandLine.insertCurrentPath", "Insert Selected File Path", .navigation, [.palette], tc: [key(.returnKey, [.control, .shift], .commandLine)]),
-        command("search.openResult", "Open Search Result", .search, [.palette], tc: [key(.returnKey, [], .lister), key(.keypadEnter, [], .lister)]),
-        command("directoryChooser.choose", "Choose Directory", .navigation, [.palette], tc: [key(.returnKey, [], .directoryChooser)]),
-        command("directoryChooser.cancel", "Cancel Directory Choice", .navigation, [.palette], tc: [key(.escape, [], .directoryChooser)])
+        command("directoryChooser.choose", "Choose Directory", .navigation, [], tc: [key(.returnKey, [], .directoryChooser)]),
+        command("directoryChooser.cancel", "Cancel Directory Choice", .navigation, [], tc: [key(.escape, [], .directoryChooser)]),
+        command("userCommandEditor.save", "Save User Command", .utilities, [], tc: [key(.returnKey, [], .textEditing)]),
+        command("userCommandEditor.cancel", "Cancel User Command Editing", .utilities, [], tc: [key(.escape, [], .textEditing)])
     ]
 }

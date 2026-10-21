@@ -411,6 +411,7 @@ private final class AppKitSmoke {
     private var advancedStageStartedAt: Date?
     private var didCompleteAdvancedComponentsSmoke = false
     private var advancedCommandID = ""
+    private var advancedInternalCommandID = ""
     private var advancedUserCommandStatus = ""
     private var paneSourcesPhaseStartedAt: Date?
     private var didCompleteSupersededFailureRegression = false
@@ -663,7 +664,10 @@ private final class AppKitSmoke {
                 guard leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
                 let initialPaneWidths = panes.map { $0.view.frame.width }
                 guard initialPaneWidths.count == 2, abs(initialPaneWidths[0] - initialPaneWidths[1]) <= 1 else {
-                    fail("The default split panes differ by more than one point: \(initialPaneWidths).", timer: timer)
+                    let paneSplit = workspace.splitController.splitView
+                    let itemFrames = workspace.splitController.splitViewItems.map { $0.viewController.view.frame }
+                    let splitSubviews = paneSplit.subviews.map { $0.frame }
+                    fail("The default split panes differ by more than one point: \(initialPaneWidths), split=\(paneSplit.bounds), divider=\(paneSplit.dividerThickness), items=\(itemFrames), subviews=\(splitSubviews).", timer: timer)
                     return
                 }
                 guard leftTable.tableColumns.map(\.identifier.rawValue) == ["name", "extension", "size", "date", "attributes", "path"],
@@ -1071,7 +1075,8 @@ private final class AppKitSmoke {
         }
         if !didCompleteIndexedSearch {
             if indexedSearchWindow == nil {
-                let controller = SearchWindowController(root: URL(fileURLWithPath: "/System/Volumes/Preboot", isDirectory: true))
+                let controller = SearchWindowController(root: URL(fileURLWithPath: "/System/Volumes/Preboot", isDirectory: true),
+                                                        commandDispatcher: appDelegate.commandDispatcher)
                 indexedSearchWindow = controller
                 controller.showWindow(self)
             }
@@ -2207,15 +2212,31 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: left-marker.txt was not present in the active left listing.\n", stderr)
             return false
         }
-        leftPane.onClipboardCopy?()
-        rightPane.onClipboardPaste?(false)
+        leftPane.onActivate?()
+        guard appDelegate.commandDispatcher.invoke("file.copyClipboard") else {
+            fputs("SMOKE FAIL: registry did not invoke clipboard copy.\n", stderr)
+            return false
+        }
+        rightPane.onActivate?()
+        guard appDelegate.commandDispatcher.invoke("file.pasteClipboard") else {
+            fputs("SMOKE FAIL: registry did not invoke clipboard paste.\n", stderr)
+            return false
+        }
         guard waitForItem(copied), (try? Data(contentsOf: copied)) == Data("left fixture".utf8) else {
             fputs("SMOKE FAIL: queued clipboard copy did not preserve file bytes.\n", stderr)
             return false
         }
         _ = leftPane.selectEntries(named: ["notes.md"])
-        leftPane.onClipboardCut?()
-        rightPane.onClipboardPaste?(false)
+        leftPane.onActivate?()
+        guard appDelegate.commandDispatcher.invoke("file.cutClipboard") else {
+            fputs("SMOKE FAIL: registry did not invoke clipboard cut.\n", stderr)
+            return false
+        }
+        rightPane.onActivate?()
+        guard appDelegate.commandDispatcher.invoke("file.pasteClipboard") else {
+            fputs("SMOKE FAIL: registry did not invoke clipboard paste after cut.\n", stderr)
+            return false
+        }
         guard waitForItem(moved), waitForItem(leftDirectory.appendingPathComponent("notes.md"), exists: false),
               (try? Data(contentsOf: moved)) == Data("Project notes for visual review".utf8) else {
             fputs("SMOKE FAIL: clipboard cut/paste did not move the selected file.\n", stderr)
@@ -2225,7 +2246,11 @@ private final class AppKitSmoke {
         leftPane.refresh()
         board.clearContents()
         board.writeObjects([finderSource as NSURL])
-        rightPane.onClipboardPaste?(false)
+        rightPane.onActivate?()
+        guard appDelegate.commandDispatcher.invoke("file.pasteClipboard") else {
+            fputs("SMOKE FAIL: registry did not invoke Finder-style paste.\n", stderr)
+            return false
+        }
         guard waitForItem(finderDestination),
               (try? Data(contentsOf: finderDestination)) == Data("finder paste bytes".utf8) else {
             fputs("SMOKE FAIL: Finder-style file-URL paste did not copy bytes.\n", stderr)
@@ -2338,7 +2363,11 @@ private final class AppKitSmoke {
         }
         let oldCount = leftPane.tabs.navigations.count
         leftTable.selectRowIndexes(IndexSet(integer: projectsRow), byExtendingSelection: false)
-        leftTable.onOpenInNewTab?(false)
+        leftPane.onActivate?()
+        guard appDelegate.commandDispatcher.invoke("pane.openDirectoryInNewTab") else {
+            fputs("SMOKE FAIL: registry did not invoke opening a tab in the active pane.\n", stderr)
+            return false
+        }
         guard leftPane.tabs.navigations.count == oldCount + 1,
               leftPane.navigation.location == .local(leftPath.appendingPathComponent("Projects", isDirectory: true)) else {
             fputs("SMOKE FAIL: Ctrl+Up did not open the directory under the cursor in a tab.\n", stderr)
@@ -2356,7 +2385,11 @@ private final class AppKitSmoke {
         }
         leftTable.selectRowIndexes(IndexSet(integer: projectsRowAgain), byExtendingSelection: false)
         let otherCount = rightPane.tabs.navigations.count
-        leftTable.onOpenInNewTab?(true)
+        leftPane.onActivate?()
+        guard appDelegate.commandDispatcher.invoke("pane.openDirectoryInOtherPaneTab") else {
+            fputs("SMOKE FAIL: registry did not invoke opening a tab in the other pane.\n", stderr)
+            return false
+        }
         guard rightPane.tabs.navigations.count == otherCount + 1,
               rightPane.navigation.location == .local(leftPath.appendingPathComponent("Projects", isDirectory: true)) else {
             fputs("SMOKE FAIL: Ctrl+Shift+Up did not open the selected directory in the other pane.\n", stderr)
@@ -2401,10 +2434,27 @@ private final class AppKitSmoke {
               let preview = findMenuItem(title: "Quick Look", in: application.mainMenu),
               preview.keyEquivalent == " ", preview.keyEquivalentModifierMask.isEmpty,
               let compare = findMenuItem(title: "Compare Directories", in: application.mainMenu),
-              compare.keyEquivalent == "\u{F705}", compare.keyEquivalentModifierMask == .shift else {
+              compare.keyEquivalent == "\u{F705}", compare.keyEquivalentModifierMask == .shift,
+              let rename = findMenuItem(title: "Rename…", in: application.mainMenu),
+              rename.keyEquivalent == "\u{F705}", rename.keyEquivalentModifierMask.isEmpty else {
             fputs("SMOKE FAIL: Pack/Unpack/Edit/New Text/Quick Look/Compare menu key equivalents are incorrect.\n", stderr)
             return false
         }
+        guard let window = application.windows.first(where: { $0.title == "Wscommander" }) else {
+            fputs("SMOKE FAIL: could not find the main window for Shift-F2 routing.\n", stderr)
+            return false
+        }
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(table)
+        application.sendEvent(functionMenuEvent("\u{F705}", keyCode: 120, modifiers: .shift, window: window))
+        guard let compareSheet = window.attachedSheet,
+              containsLabel("Mark unique and newer files in both panes. Directory contents are not traversed.",
+                            in: compareSheet.contentView),
+              let cancelCompare = compareSheet.contentView.flatMap({ findButton($0, title: "Cancel") }) else {
+            fputs("SMOKE FAIL: Shift-F2 did not open Compare Directories instead of Rename.\n", stderr)
+            return false
+        }
+        cancelCompare.performClick(nil)
         let expected = [
             "Split File…", "Combine Files…", "Create Checksum Files…", "Verify Checksums…", "Compare by Content…", "Change Attributes…",
             "Create Symbolic Link…", "Create Hard Link…", "Encode File…", "Decode File…", "Synchronize Directories…",
@@ -2421,20 +2471,20 @@ private final class AppKitSmoke {
             }
             utilityItems.append(item)
         }
-        guard let utilityTarget = utilityItems.first?.target as? CommanderUtilityMenus else {
-            fputs("SMOKE FAIL: utility menu items have no validation target.\n", stderr); return false
+        guard let utilityDispatcher = utilityItems.first?.target as? CommandDispatcher else {
+            fputs("SMOKE FAIL: utility menu items do not target the command dispatcher.\n", stderr); return false
         }
         let originalNavigation = leftPane.navigation
         leftPane.onActivate?()
-        guard utilityItems.allSatisfy({ utilityTarget.validateMenuItem($0) }) else {
+        guard utilityItems.allSatisfy({ utilityDispatcher.validateMenuItem($0) }) else {
             fputs("SMOKE FAIL: local panes did not enable all utility menu items.\n", stderr); return false
         }
         leftPane.navigation = PaneNavigation(location: .archive(archiveURL: targetPath.appendingPathComponent("typed-smoke.zip"), innerPath: ""),
                                             home: originalNavigation.location)
-        let archiveDisabled = utilityItems.allSatisfy { !utilityTarget.validateMenuItem($0) }
+        let archiveDisabled = utilityItems.allSatisfy { !utilityDispatcher.validateMenuItem($0) }
         leftPane.navigation = PaneNavigation(location: .remote(profileID: "smoke-sftp", path: "/"),
                                             home: originalNavigation.location)
-        let remoteDisabled = utilityItems.allSatisfy { !utilityTarget.validateMenuItem($0) }
+        let remoteDisabled = utilityItems.allSatisfy { !utilityDispatcher.validateMenuItem($0) }
         leftPane.navigation = originalNavigation
         guard archiveDisabled, remoteDisabled else {
             fputs("SMOKE FAIL: archive/remote locations did not disable utility menu items.\n", stderr); return false
@@ -3653,10 +3703,18 @@ private extension AppKitSmoke {
             window.makeFirstResponder(leftTable)
             let markerContents = try? Data(contentsOf: marker)
             let treeWasVisible = workspace.splitController.splitViewItems.contains { $0.viewController is DirectoryTreeViewController }
+            guard let treeToggle = menu(named: "View")?.item(withTitle: "Toggle Directory Tree"),
+                  let trashItem = menu(named: "File")?.item(withTitle: "Move to Trash"),
+                  treeToggle.keyEquivalent == "\u{F70B}", treeToggle.keyEquivalentModifierMask == .control,
+                  trashItem.keyEquivalent == "\u{F70B}", trashItem.keyEquivalentModifierMask.isEmpty else {
+                fail("Ctrl-F8 and F8 did not map to the distinct directory-tree and Move-to-Trash commands.", timer: timer)
+                return false
+            }
             let controlF8 = functionMenuEvent("\u{F70B}", keyCode: 100, modifiers: .control, window: window)
             application.sendEvent(controlF8)
             let treeAfterMenuRouting = workspace.splitController.splitViewItems.contains { $0.viewController is DirectoryTreeViewController }
-            guard markerContents == Data("left fixture".utf8),
+            guard FileManager.default.fileExists(atPath: marker.path),
+                  markerContents == Data("left fixture".utf8),
                   (try? Data(contentsOf: marker)) == markerContents,
                   treeAfterMenuRouting != treeWasVisible else {
                 fail("Ctrl-F8 did not toggle the directory tree without changing files.", timer: timer)
@@ -3694,7 +3752,9 @@ private extension AppKitSmoke {
                   let outline = findView(content, identifier: "directory-tree-outline", as: NSOutlineView.self),
                   let choose = findButton(content, title: "Choose") else {
                 if let started = advancedStageStartedAt, Date().timeIntervalSince(started) > 10 {
-                    fail("Choose Directory from Tree did not present its expected sheet.", timer: timer)
+                    let status = findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing"
+                    let windowTitles = application.windows.map(\.title)
+                    fail("Choose Directory from Tree did not present its expected sheet (attached=\(window.attachedSheet?.title ?? "nil"), paneStatus=\(status), windows=\(windowTitles)).", timer: timer)
                 }
                 return false
             }
@@ -3866,7 +3926,19 @@ private extension AppKitSmoke {
                     _ = application.sendAction(action, to: toggle.target, from: toggle)
                 }
                 leftPane.goToLocation(.local(leftPath))
+                do {
+                    let entry = UserCommandEntry(title: "Smoke Internal Pane Switch", symbolName: "arrow.left.arrow.right",
+                                                 kind: .internalCommand(identifier: "pane.switch"))
+                    try UserCommandsStore(url: UserCommandBarViewController.defaultStoreURL)
+                        .save(try UserCommands(entries: [entry]))
+                    advancedInternalCommandID = entry.id.uuidString
+                    buttonBar.reload()
+                } catch {
+                    fail("Could not persist the internal button-bar command fixture: \(error.localizedDescription).", timer: timer)
+                    return false
+                }
                 advancedComponentsStage = 15
+                advancedStageStartedAt = Date()
                 return false
             }
             if let start = advancedStageStartedAt, Date().timeIntervalSince(start) > 35 {
@@ -3877,11 +3949,49 @@ private extension AppKitSmoke {
         case 15:
             guard leftPane.navigation.location == .local(leftPath),
                   workspace.splitController.splitViewItems.compactMap({ $0.viewController as? PaneViewController }).count == 2 else { return false }
+            guard let button = findView(workspace.view, identifier: "user-command-\(advancedInternalCommandID)", as: NSButton.self) else {
+                if let start = advancedStageStartedAt, Date().timeIntervalSince(start) > 20 {
+                    fail("The internal button-bar command was not rendered.", timer: timer)
+                }
+                return false
+            }
+            let entries = (try? UserCommandsStore(url: UserCommandBarViewController.defaultStoreURL).load().entries) ?? []
+            guard let entry = entries.first(where: { $0.id.uuidString == advancedInternalCommandID }),
+                  case .internalCommand(let rawID) = entry.kind,
+                  let definition = appDelegate.commandDispatcher.commandRegistry.command(id: rawID),
+                  definition.id == "pane.switch" else {
+                fail("The button-bar internal identifier is not a command registry ID.", timer: timer)
+                return false
+            }
+            leftPane.onActivate?()
+            window.makeFirstResponder(leftPane.focusView)
+            guard let action = button.action, application.sendAction(action, to: button.target, from: button),
+                  window.firstResponder === panes[1].focusView else {
+                fail("The internal button-bar command did not route through the registry to Switch Panes.", timer: timer)
+                return false
+            }
+            guard application.sendAction(action, to: button.target, from: button),
+                  window.firstResponder === leftPane.focusView else {
+                fail("The registry-backed internal button command could not restore the active pane.", timer: timer)
+                return false
+            }
+            guard let functionBar = findView(workspace.view, identifier: "commander-function-key-bar", as: NSStackView.self) else {
+                fail("Function-key bar was unavailable for command-surface registry coverage.", timer: timer)
+                return false
+            }
+            if let failure = verifyCommandSurfaceRegistryCoverage(window: window, workspace: workspace,
+                                                                  functionBar: functionBar) {
+                fail("Command-surface registry coverage failed: \(failure)", timer: timer)
+                return false
+            }
+            advancedComponentsStage = 16
+            return false
+
+        case 16:
             try? FileManager.default.removeItem(at: advancedCommandDirectory)
             try? FileManager.default.removeItem(at: advancedTerminalMarker)
             print("SMOKE_ADVANCED_COMPONENTS_PASS")
             return true
-
         default: return true
         }
     }
@@ -3924,7 +4034,17 @@ private extension AppKitSmoke {
         let pdfCanvas = NSView(frame: NSRect(x: 0, y: 0, width: 200, height: 100))
         try pdfCanvas.dataWithPDF(inside: pdfCanvas.bounds).write(to: pdfURL)
 
-        let controller = FileInspectorWindowController(url: textURL, orderedFileURLs: [textURL, pngURL, pdfURL])
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        let settings = SettingsCoordinator(url: directory.appendingPathComponent("settings.json"))
+        let dispatcher = CommandDispatcher(registry: registry, settings: settings) { CommandAvailabilityContext() }
+        let controller = FileInspectorWindowController(url: textURL, orderedFileURLs: [textURL, pngURL, pdfURL],
+                                                       commandDispatcher: dispatcher)
+        dispatcher.register("lister.toggleWrap") { [weak controller] _ in controller?.toggleInspectorWordWrap() }
+        dispatcher.register("lister.nextFile") { [weak controller] _ in controller?.moveToNextFile() }
+        dispatcher.register("lister.modeHex") { [weak controller] _ in controller?.setInspectorMode(1) }
+        dispatcher.register("lister.modeImage") { [weak controller] _ in controller?.setInspectorMode(2) }
+        dispatcher.register("lister.modePreview") { [weak controller] _ in controller?.setInspectorMode(3) }
+        dispatcher.register("lister.close") { [weak controller] _ in controller?.closeInspector() }
         controller.showWindow(self)
         guard let window = controller.window else { throw NSError(domain: "Lister smoke", code: 2) }
         RunLoop.current.run(until: Date().addingTimeInterval(0.15))
@@ -3933,7 +4053,8 @@ private extension AppKitSmoke {
         }
 
         func press(_ key: String) {
-            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0) else { return }
+            let keyCode: UInt16 = key == "\u{1b}" ? 53 : 0
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: keyCode) else { return }
             window.sendEvent(event)
         }
         press("w")
@@ -4236,7 +4357,10 @@ private func runSearchCriteriaSmoke(home: URL) throws {
             NSLocalizedDescriptionKey: "Stop-search smoke did not cancel an in-progress walk."
         ])
     }
-    let controller = SearchWindowController(root: root)
+    let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+    let settings = SettingsCoordinator(url: home.appendingPathComponent("search-controller-settings.json"))
+    let dispatcher = CommandDispatcher(registry: registry, settings: settings) { CommandAvailabilityContext() }
+    let controller = SearchWindowController(root: root, commandDispatcher: dispatcher)
     let stopRoot = home.appendingPathComponent("Fixtures/search-stop", isDirectory: true)
     try FileManager.default.createDirectory(at: stopRoot, withIntermediateDirectories: true)
     let stopFileData = Data(repeating: 0x41, count: 512)
@@ -4397,21 +4521,102 @@ private final class SearchStartGate: @unchecked Sendable {
 }
 @MainActor
 private extension AppKitSmoke {
+    func verifyCommandSurfaceRegistryCoverage(window: NSWindow, workspace: CommanderWorkspaceViewController,
+                                               functionBar: NSStackView) -> String? {
+        guard let registry = try? CommandRegistry(definitions: BuiltInCommands.definitions),
+              let mainMenu = application.mainMenu else {
+            return "Could not construct the command registry or main menu for coverage checks."
+        }
+        func verifyMenu(_ menu: NSMenu) -> Bool {
+            for item in menu.items {
+                if let submenu = item.submenu, !verifyMenu(submenu) { return false }
+                guard item.action != nil, item.target is CommandDispatcher else { continue }
+                let id: CommandID?
+                if let invocation = item.representedObject as? CommandMenuInvocation {
+                    id = invocation.commandID
+                } else if let rawID = item.representedObject as? String {
+                    id = CommandID(rawID)
+                } else {
+                    return false
+                }
+                guard let id, registry.command(id: id)?.surfaces.contains(.menu) == true else { return false }
+            }
+            return true
+        }
+        guard verifyMenu(mainMenu) else { return "An actionable menu item does not map to a menu command ID in the registry." }
+
+        let toolbarCommandIDs = BuiltInCommands.toolbarOrder.flatMap { item -> [CommandID] in
+            switch item {
+            case .command(let id): [id]
+            case .paneViewModes: BuiltInCommands.toolbarViewModeCommandIDs
+            }
+        }
+        for id in toolbarCommandIDs {
+            guard registry.command(id: id)?.surfaces.contains(.toolbar) == true else {
+                return "Toolbar command \(id.rawValue) is not registered for the toolbar surface."
+            }
+        }
+        let toolbarIDs = Set((window.toolbar?.items ?? []).map { $0.itemIdentifier.rawValue })
+        for item in BuiltInCommands.toolbarOrder {
+            switch item {
+            case .command(let id):
+                guard toolbarIDs.contains(id.rawValue) else { return "Toolbar item \(id.rawValue) is missing." }
+            case .paneViewModes:
+                guard toolbarIDs.contains(BuiltInCommands.toolbarViewModesIdentifier),
+                      let control = window.toolbar?.items.first(where: {
+                          $0.itemIdentifier.rawValue == BuiltInCommands.toolbarViewModesIdentifier
+                      })?.view as? NSSegmentedControl,
+                      control.segmentCount == BuiltInCommands.toolbarViewModeCommandIDs.count else {
+                    return "The segmented view-mode toolbar control does not match its registry command IDs."
+                }
+            }
+        }
+
+        let functionIDs = functionBar.arrangedSubviews.compactMap { ($0 as? NSButton)?.identifier?.rawValue }
+        guard functionIDs == BuiltInCommands.functionBarOrder.map(\.rawValue),
+              functionIDs.allSatisfy({ registry.command(id: $0)?.surfaces.contains(.functionBar) == true }) else {
+            return "Function-bar buttons do not map to their registry command IDs in catalog order."
+        }
+
+        let userEntries = (try? UserCommandsStore(url: UserCommandBarViewController.defaultStoreURL).load().entries) ?? []
+        for entry in userEntries {
+            guard case .internalCommand(let rawID) = entry.kind else { continue }
+            guard registry.command(id: rawID) != nil,
+                  findView(workspace.view, identifier: "user-command-\(entry.id.uuidString)", as: NSButton.self) != nil else {
+                return "Internal button-bar action \(rawID) does not map to a registered command button."
+            }
+        }
+        return nil
+    }
+
     func verifyWindowCompositionSmoke(window: NSWindow, workspace: CommanderWorkspaceViewController,
                                       panes: [PaneViewController], commandLine: CommandLineBarViewController) -> String? {
         guard let content = window.contentView,
               let functionBar = findView(workspace.view, identifier: "commander-function-key-bar", as: NSStackView.self),
               let viewMenu = menu(named: "View"),
-              let treeToggle = viewMenu.item(withTitle: "Toggle Directory Tree") else {
+              let treeToggle = viewMenu.item(withTitle: "Toggle Directory Tree"),
+              let fileMenu = menu(named: "File"),
+              let trashItem = fileMenu.item(withTitle: "Move to Trash") else {
             return "Window composition controls are missing."
         }
-        let expectedToolbarItems = ["back", "forward", "refresh", "paneViewMode", "newTab", "find", "batchRename", "operations", "hidden", "swap"]
+        if let coverageFailure = verifyCommandSurfaceRegistryCoverage(window: window, workspace: workspace,
+                                                                      functionBar: functionBar) {
+            return coverageFailure
+        }
+        let expectedToolbarItems = BuiltInCommands.toolbarOrder.map { item -> String in
+            switch item {
+            case .command(let id): id.rawValue
+            case .paneViewModes: BuiltInCommands.toolbarViewModesIdentifier
+            }
+        }
         let visibleToolbarItems = window.toolbar?.items.map(\.itemIdentifier.rawValue).filter { expectedToolbarItems.contains($0) } ?? []
         guard visibleToolbarItems == expectedToolbarItems else {
             return "NSToolbar is missing or reordering commander actions: \(visibleToolbarItems)."
         }
-        guard let modeControl = window.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "paneViewMode" })?.view as? NSSegmentedControl,
-              modeControl.segmentCount == 3 else {
+        guard let modeControl = window.toolbar?.items.first(where: {
+            $0.itemIdentifier.rawValue == BuiltInCommands.toolbarViewModesIdentifier
+        })?.view as? NSSegmentedControl,
+              modeControl.segmentCount == BuiltInCommands.toolbarViewModeCommandIDs.count else {
             return "The pane view mode toolbar segmented control is missing."
         }
         guard let appearanceProbePane = panes.first,
@@ -4419,7 +4624,10 @@ private extension AppKitSmoke {
             return "Pane background layer did not update when NSApp appearance switched between light and dark."
         }
         let expectedControl = NSEvent.ModifierFlags.control
-        guard treeToggle.keyEquivalentModifierMask == expectedControl,
+        guard treeToggle.keyEquivalent == "\u{F70B}",
+              treeToggle.keyEquivalentModifierMask == expectedControl,
+              trashItem.keyEquivalent == "\u{F70B}",
+              trashItem.keyEquivalentModifierMask.isEmpty,
               !commandLine.isOutputDrawerVisible, commandLine.outputDrawerView.isHidden else {
             return "Tree shortcut or idle command-output drawer state is incorrect."
         }

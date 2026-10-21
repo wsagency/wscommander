@@ -133,7 +133,7 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
     }
 }
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, NSMenuItemValidation, UserCommandContextProvider {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, UserCommandContextProvider {
     private var window: NSWindow!
     private var splitController: NSSplitViewController!
     private var workspaceController: CommanderWorkspaceViewController!
@@ -142,13 +142,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var servicesProvider: WscommanderServicesProvider?
     private var commandLineBar: CommandLineBarViewController!
     private var userCommandBar: UserCommandBarViewController!
+    private var functionBarView: NSStackView!
     private var hotlistMenuController: HotlistMenuController!
+    private var utilityMenuController: CommanderUtilityMenus!
     private var treePanelController: DirectoryTreeViewController?
     private var treePanelItem: NSSplitViewItem?
     private var treeChooserSource: DirectoryTreeViewController?
     private var settingsCoordinator: SettingsCoordinator!
     private var commandRegistry: CommandRegistry!
-    private var commandDispatcher: CommandDispatcher!
+    var commandDispatcher: CommandDispatcher!
     private var commandMenuBuilder: CommandMenuBuilder!
     private var pendingSettingsDiagnostic: String?
     private var didPresentSettingsDiagnostic = false
@@ -164,6 +166,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var persistenceWorkItem: DispatchWorkItem?
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
+    private var keyboardSettingsWindowController: KeyboardSettingsWindowController?
+    private var commandPaletteWindowController: CommandPaletteWindowController?
     private var batchRenameWindowController: BatchRenameWindowController?
     private var remoteConnectionWindowController: RemoteConnectionWindowController?
     private var fileInspectorWindowController: FileInspectorWindowController?
@@ -230,15 +234,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         commandDispatcher = CommandDispatcher(registry: commandRegistry, settings: settingsCoordinator) { [weak self] in
             self?.commandAvailabilityContext() ?? CommandAvailabilityContext()
         }
-        commandDispatcher.register("navigation.refresh") { [weak self] _ in self?.activePane.refresh() }
-        commandDispatcher.register("navigation.goParent") { [weak self] _ in self?.activePane.goUp() }
-        commandDispatcher.register("navigation.goHome") { [weak self] _ in self?.activePane.goHome() }
-        commandDispatcher.register("view.toggleDirectoryTree") { [weak self] _ in self?.toggleTreePanel(nil) }
-        commandMenuBuilder = CommandMenuBuilder(registry: commandRegistry, dispatcher: commandDispatcher, settings: settingsCoordinator)
+        registerCommandHandlers()
+        commandMenuBuilder = CommandMenuBuilder(registry: commandRegistry, dispatcher: commandDispatcher,
+                                                stateProvider: { [weak self] in self?.menuState(for: $0) })
         NotificationCenter.default.addObserver(self, selector: #selector(settingsDidChange(_:)),
                                                name: SettingsCoordinator.didChangeNotification, object: settingsCoordinator)
         UserDefaults.standard.register(defaults: ["WscommanderShowUserCommandBar": false])
         commandLineBar = CommandLineBarViewController(directory: home)
+        commandLineBar.onRouteCommand = { [weak self] event, scope in
+            self?.commandDispatcher.route(event, scope: scope) ?? false
+        }
+        commandLineBar.onInvokeCommand = { [weak self] id in self?.commandDispatcher.invoke(id) ?? false }
         commandLineBar.onChangeDirectory = { [weak self] url in self?.activePane.goToLocation(.local(url)) }
         commandLineBar.onOpen = { [weak self] url in self?.openCommandLineItem(url) }
         commandLineBar.currentFilePathProvider = { [weak self] in
@@ -248,7 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         commandLineBar.currentFileNameProvider = { [weak self] in self?.activePane.selectedEntries.first?.name }
         commandLineBar.onCommand = { [weak self] command in self?.handleNonLocalCommand(command) ?? false }
         commandLineBar.onCancel = { [weak self] in self?.activePane.focusTable() }
-        userCommandBar = UserCommandBarViewController()
+        userCommandBar = UserCommandBarViewController(commandDispatcher: commandDispatcher)
         userCommandBar.onCommandsChanged = { [weak self] hasCommands in
             guard let self else { return }
             let enabled = UserDefaults.standard.bool(forKey: "WscommanderShowUserCommandBar")
@@ -261,7 +267,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard let self, case .local(let url) = self.activePane.navigation.location else { return nil }
             return url
         }
-        hotlistMenuController.onNavigate = { [weak self] url in self?.activePane.goToLocation(.local(url)) }
 
         splitController = NSSplitViewController()
         splitController.splitView.isVertical = true
@@ -296,11 +301,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.makeKeyAndOrderFront(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         splitController.view.layoutSubtreeIfNeeded()
-        let splitView = splitController.splitView
-        if splitView.bounds.width > 0 {
-            splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
-        }
         setActivePane(0)
+        window.contentView?.layoutSubtreeIfNeeded()
+        splitController.view.layoutSubtreeIfNeeded()
+        centerPaneSplit()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window, window.isVisible else { return }
+            window.contentView?.layoutSubtreeIfNeeded()
+            self.splitController.view.layoutSubtreeIfNeeded()
+            self.centerPaneSplit()
+        }
+        leftPane.focusTable()
         servicesProvider = WscommanderServicesProvider(appDelegate: self)
         NSApp.servicesProvider = servicesProvider
         NSUpdateDynamicServices()
@@ -333,7 +344,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let paneWidth = max(0, splitView.bounds.width - treeWidth - 2 * divider)
             splitView.setPosition(treeWidth + divider + paneWidth / 2, ofDividerAt: 1)
         } else {
-            splitView.setPosition((splitView.bounds.width - divider) / 2, ofDividerAt: 0)
+            splitView.setPosition(splitView.bounds.width / 2, ofDividerAt: 0)
         }
     }
 
@@ -374,6 +385,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                           selectionCount: activePane.selectedEntries.count,
                                           otherPaneLocationKind: kind(otherPane.navigation.location))
     }
+    private func menuState(for id: CommandID) -> NSControl.StateValue? {
+        switch id.rawValue {
+        case "view.toggleHiddenFiles": return showHiddenFiles ? .on : .off
+        case "view.toggleUserCommandBar": return userCommandBar?.view.isHidden == false ? .on : .off
+        case "view.toggleDirectoryTree": return treePanelItem == nil ? .off : .on
+        case "view.branch": return activePane.isBranchViewActive && !activePane.isSelectedBranchViewActive ? .on : .off
+        case "view.branchSelectedDirectories": return activePane.isSelectedBranchViewActive ? .on : .off
+        case "view.quickViewPane": return quickViewController == nil ? .off : .on
+        case "mark.showOnlySelected": return activePane.isShowingOnlySelected ? .on : .off
+        case "view.modeFull": return activePane.viewMode == .full ? .on : .off
+        case "view.modeBrief": return activePane.viewMode == .brief ? .on : .off
+        case "view.modeThumbnails": return activePane.viewMode == .thumbnails ? .on : .off
+        default: return nil
+        }
+    }
 
     @objc private func settingsDidChange(_ notification: Notification) {
         guard let changed = notification.userInfo?["changedKeys"] as? Set<SettingsChangedKey> else { return }
@@ -385,8 +411,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             rightPane.refresh()
             persistWorkspace()
         }
-        if changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
-            commandMenuBuilder.refreshBindings()
+        if changed.contains(.showHiddenFiles) || changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
+            refreshCommandSurfaces()
         }
     }
 
@@ -488,45 +514,246 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Remote location disconnected.")
         }
     }
+    private func registerCommandHandlers() {
+        let dispatcher = commandDispatcher!
+        dispatcher.register("application.about") { _ in NSApplication.shared.orderFrontStandardAboutPanel(nil) }
+        dispatcher.register("application.quit") { _ in NSApplication.shared.terminate(nil) }
+        dispatcher.register("settings.open") { [weak self] _ in self?.showKeyboardSettings() }
+        dispatcher.register("commandPalette.show") { [weak self] _ in self?.showCommandPalette() }
+        dispatcher.register("commandPalette.execute") { [weak self] _ in self?.commandPaletteWindowController?.runSelectedCommand() }
+        dispatcher.register("commandPalette.cancel") { [weak self] _ in self?.commandPaletteWindowController?.closePalette() }
+        dispatcher.register("navigation.openLocation") { [weak self] _ in self?.activePane.focusPathField() }
+        dispatcher.register("navigation.openHotlist") { [weak self] _ in self?.openHotlist(nil) }
+        dispatcher.register("search.find") { [weak self] _ in self?.find(nil) }
+        dispatcher.register("remote.connect") { [weak self] _ in self?.showRemoteConnectionWindow() }
+        dispatcher.register("remote.connectSaved") { [weak self] _ in self?.showRemoteConnectionWindow() }
+        dispatcher.register("remote.disconnect") { [weak self] _ in self?.disconnectRemote() }
+        dispatcher.register("file.copy") { [weak self] _ in self?.copySelection() }
+        dispatcher.register("file.move") { [weak self] _ in self?.moveSelection() }
+        dispatcher.register("archive.pack") { [weak self] _ in self?.packSelection() }
+        dispatcher.register("archive.unpack") { [weak self] _ in self?.unpackSelection() }
+        dispatcher.register("file.rename") { [weak self] _ in self?.renameSelection() }
+        dispatcher.register("file.batchRename") { [weak self] sender in self?.batchRenameSelection(sender) }
+        dispatcher.register("file.undoLastBatchRename") { [weak self] _ in self?.undoLastMultiRename(nil) }
+        dispatcher.register("file.inspect") { [weak self] _ in self?.inspectSelectedFile(nil) }
+        dispatcher.register("file.createFolder") { [weak self] _ in self?.createFolder() }
+        dispatcher.register("file.trash") { [weak self] _ in self?.trashSelection() }
+        dispatcher.register("file.edit") { [weak self] _ in self?.editSelectedFile(nil) }
+        dispatcher.register("file.newTextFile") { [weak self] _ in self?.createTextFile(nil) }
+        dispatcher.register("file.revealFinder") { [weak self] _ in self?.revealInFinder(nil) }
+        dispatcher.register("file.openTerminal") { [weak self] _ in self?.openInTerminal(nil) }
+        dispatcher.register("lister.close", handler: { [weak self] _ in self?.fileInspectorWindowController?.closeInspector() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.nextFile", handler: { [weak self] _ in self?.fileInspectorWindowController?.moveToNextFile() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.previousFile", handler: { [weak self] _ in self?.fileInspectorWindowController?.moveToPreviousFile() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.toggleWrap", handler: { [weak self] _ in self?.fileInspectorWindowController?.toggleInspectorWordWrap() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.find", handler: { [weak self] _ in self?.fileInspectorWindowController?.showInspectorFind() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.findNext", handler: { [weak self] _ in self?.fileInspectorWindowController?.findNextInInspector() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.findPrevious", handler: { [weak self] _ in self?.fileInspectorWindowController?.findNextInInspector(backwards: true) },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.goToOffset", handler: { [weak self] _ in self?.fileInspectorWindowController?.showInspectorGoToOffset() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.pageDown", handler: { [weak self] _ in self?.fileInspectorWindowController?.loadNextInspectorPage() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.pageUp", handler: { [weak self] _ in self?.fileInspectorWindowController?.loadPreviousInspectorPage() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.modeText", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(0) },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.modeHex", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(1) },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.modeImage", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(2) },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.modePreview", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(3) },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.imageActualSize", handler: { [weak self] _ in self?.fileInspectorWindowController?.showImageActualSize() },
+                            validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
+        dispatcher.register("lister.imageFit", handler: { [weak self] _ in self?.fileInspectorWindowController?.fitInspectorImage() },
+                            validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
+        dispatcher.register("lister.imageZoomIn", handler: { [weak self] _ in self?.fileInspectorWindowController?.zoomInspectorImage(by: 0.1) },
+                            validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
+        dispatcher.register("lister.imageZoomOut", handler: { [weak self] _ in self?.fileInspectorWindowController?.zoomInspectorImage(by: -0.1) },
+                            validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
+        dispatcher.register("lister.fontIncrease", handler: { [weak self] _ in self?.fileInspectorWindowController?.changeInspectorFontSize(by: 1) },
+                            validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
+        dispatcher.register("lister.fontDecrease", handler: { [weak self] _ in self?.fileInspectorWindowController?.changeInspectorFontSize(by: -1) },
+                            validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
+        dispatcher.register("file.share") { [weak self] _ in self?.shareSelection(nil) }
+        dispatcher.register("pane.newTab") { [weak self] _ in self?.createPaneTab(nil) }
+        dispatcher.register("pane.closeTab") { [weak self] _ in self?.closeActiveTab(nil) }
+        dispatcher.register("window.close") { [weak self] _ in self?.window.performClose(nil) }
+        dispatcher.register("commandLine.historyPrevious") { [weak self] _ in self?.commandLineBar.goToPreviousCommand() }
+        dispatcher.register("commandLine.historyNext") { [weak self] _ in self?.commandLineBar.goToNextCommand() }
+        dispatcher.register("commandLine.execute") { [weak self] _ in self?.commandLineBar.executeCommandLine() }
+        dispatcher.register("commandLine.cancel") { [weak self] _ in self?.commandLineBar.cancelCommandLine() }
+        dispatcher.register("commandLine.insertCurrentName") { [weak self] _ in self?.commandLineBar.insertCurrentFileName() }
+        dispatcher.register("commandLine.insertCurrentPath") { [weak self] _ in self?.commandLineBar.insertCurrentFilePath() }
+        dispatcher.register("directoryChooser.choose") { sender in
+            (sender as? DirectoryChooserCommandTarget)?.chooseDirectory()
+        }
+        dispatcher.register("directoryChooser.cancel") { sender in
+            (sender as? DirectoryChooserCommandTarget)?.cancelDirectoryChoice()
+        }
+        dispatcher.register("userCommandEditor.save") { sender in
+            (sender as? UserCommandDialogCommandTarget)?.saveUserCommand()
+        }
+        dispatcher.register("userCommandEditor.cancel") { sender in
+            (sender as? UserCommandDialogCommandTarget)?.cancelUserCommand()
+        }
+        dispatcher.register("edit.undo") { sender in _ = NSApplication.shared.sendAction(NSSelectorFromString("undo:"), to: nil, from: sender) }
+        dispatcher.register("edit.redo") { sender in _ = NSApplication.shared.sendAction(NSSelectorFromString("redo:"), to: nil, from: sender) }
+        dispatcher.register("file.cutClipboard") { [weak self] _ in if let self { self.writeClipboard(from: self.activePane, cutting: true) } }
+        dispatcher.register("file.copyClipboard") { [weak self] _ in if let self { self.writeClipboard(from: self.activePane, cutting: false) } }
+        dispatcher.register("file.pasteClipboard") { [weak self] _ in if let self { self.pasteClipboard(into: self.activePane, forceMove: false) } }
+        dispatcher.register("file.pasteMove") { [weak self] _ in if let self { self.pasteClipboard(into: self.activePane, forceMove: true) } }
+        dispatcher.register("pane.selectAll") { [weak self] _ in self?.activePane.selectAllVisibleEntries() }
+        dispatcher.register("pane.selectGroup") { [weak self] _ in self?.promptForGroupSelection(selecting: true) }
+        dispatcher.register("pane.unselectGroup") { [weak self] _ in self?.promptForGroupSelection(selecting: false) }
+        dispatcher.register("navigation.back") { [weak self] _ in self?.goBack(nil) }
+        dispatcher.register("navigation.forward") { [weak self] _ in self?.goForward(nil) }
+        dispatcher.register("navigation.goParent") { [weak self] _ in self?.goUp(nil) }
+        dispatcher.register("navigation.goHome") { [weak self] _ in self?.goHome(nil) }
+        dispatcher.register("navigation.refresh") { [weak self] _ in self?.activePane.refresh() }
+        dispatcher.register("pane.swap") { [weak self] _ in
+            guard let self else { return }
+            self.leftPane.exchangeContents(with: self.rightPane)
+            self.persistWorkspace()
+            self.refreshAdvancedBars()
+            self.refreshCommandSurfaces()
+            self.scheduleQuickViewUpdate()
+        }
+        dispatcher.register("pane.targetEqualsSource") { [weak self] _ in self?.targetSource(nil) }
+        dispatcher.register("pane.nextTab") { [weak self] _ in self?.goToNextTab(nil) }
+        dispatcher.register("pane.previousTab") { [weak self] _ in self?.goToPreviousTab(nil) }
+        dispatcher.register("pane.openDirectoryInNewTab") { [weak self] _ in self?.activePane.openUnderCursorInNewTab(inOtherPane: false) }
+        dispatcher.register("pane.openDirectoryInOtherPaneTab") { [weak self] _ in self?.activePane.openUnderCursorInNewTab(inOtherPane: true) }
+        dispatcher.register("pane.switch") { [weak self] _ in self?.switchPane() }
+        dispatcher.register("pane.open") { [weak self] _ in self?.activePane.openSelectedEntry() }
+        dispatcher.register("pane.cursorLeft", handler: { [weak self] sender in self?.moveBriefCursor(.left, sender: sender) },
+                            validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
+        dispatcher.register("pane.cursorRight", handler: { [weak self] sender in self?.moveBriefCursor(.right, sender: sender) },
+                            validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
+        dispatcher.register("pane.cursorUp", handler: { [weak self] sender in self?.moveBriefCursor(.up, sender: sender) },
+                            validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
+        dispatcher.register("pane.cursorDown", handler: { [weak self] sender in self?.moveBriefCursor(.down, sender: sender) },
+                            validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
+        dispatcher.register("pane.markCurrent") { [weak self] _ in self?.activePane.toggleCurrentMarkAndAdvance() }
+        dispatcher.register("pane.invertSelection") { [weak self] _ in self?.activePane.invertSelection() }
+        dispatcher.register("view.cancelBranchListing", handler: { [weak self] _ in _ = self?.activePane.cancelBranchListing() },
+                            validator: { [weak self] in self?.activePane.canCancelBranchListing == true })
+        dispatcher.register("view.toggleHiddenFiles") { [weak self] sender in
+            guard let self else { return }
+            self.setHiddenFiles(!self.showHiddenFiles, sender: sender)
+        }
+        dispatcher.register("view.toggleDirectoryTree") { [weak self] sender in
+            guard let self else { return }
+            self.toggleTreePanel(sender)
+            self.refreshCommandSurfaces()
+        }
+        dispatcher.register("view.toggleCommandOutput") { [weak self] sender in self?.toggleCommandOutput(sender) }
+        dispatcher.register("view.chooseDirectoryFromTree") { [weak self] sender in self?.chooseDirectoryFromTree(sender) }
+        dispatcher.register("view.toggleUserCommandBar") { [weak self] sender in
+            guard let self else { return }
+            self.toggleUserCommandBar(sender)
+            self.refreshCommandSurfaces()
+        }
+        dispatcher.register("view.modeFull") { [weak self] _ in self?.setPaneViewMode(.full) }
+        dispatcher.register("view.modeBrief") { [weak self] _ in self?.setPaneViewMode(.brief) }
+        dispatcher.register("view.modeThumbnails") { [weak self] _ in self?.setPaneViewMode(.thumbnails) }
+        dispatcher.register("view.branch") { [weak self] sender in
+            guard let self else { return }
+            self.toggleBranchView(sender)
+            self.refreshCommandSurfaces()
+        }
+        dispatcher.register("view.branchSelectedDirectories") { [weak self] sender in
+            guard let self else { return }
+            self.toggleSelectedBranchView(sender)
+            self.refreshCommandSurfaces()
+        }
+        dispatcher.register("view.quickLook") { [weak self] _ in self?.activePane.toggleQuickLook() }
+        dispatcher.register("view.quickViewPane") { [weak self] sender in
+            guard let self else { return }
+            self.toggleQuickViewPane(sender)
+            self.refreshCommandSurfaces()
+        }
+        dispatcher.register("view.sortAscending") { [weak self] _ in self?.sortAscending(nil) }
+        dispatcher.register("view.sortDescending") { [weak self] _ in self?.sortDescending(nil) }
+        dispatcher.register("mark.compareDirectories") { [weak self] sender in self?.compareDirectories(sender) }
+        dispatcher.register("mark.showOnlySelected") { [weak self] sender in
+            guard let self else { return }
+            self.toggleShowOnlySelected(sender)
+            self.refreshCommandSurfaces()
+        }
+        dispatcher.register("mark.restoreView") { [weak self] sender in
+            guard let self else { return }
+            self.restoreSelectedView(sender)
+            self.refreshCommandSurfaces()
+        }
+        dispatcher.register("window.showOperations") { [weak self] _ in self?.toggleOperations(nil) }
+        dispatcher.register("navigation.hotlistEntry") { [weak self] payload in
+            guard let self, let path = payload as? String else { return }
+            self.activePane.goToLocation(.local(URL(fileURLWithPath: path, isDirectory: true)))
+        }
+        dispatcher.register("navigation.hotlistAddCurrent") { [weak self] _ in self?.hotlistMenuController.addCurrentDirectory() }
+        dispatcher.register("navigation.hotlistConfigure") { [weak self] _ in self?.hotlistMenuController.configure() }
+        utilityMenuController = CommanderUtilityMenus.registerCommands(
+            on: dispatcher,
+            activePane: { [unowned self] in self.activePane },
+            otherPane: { [unowned self] in self.otherPane },
+            leftPane: { [unowned self] in self.leftPane },
+            rightPane: { [unowned self] in self.rightPane },
+            trashURLs: { [unowned self] urls, afterRefresh in
+                self.run(.trash(sources: urls), afterRefresh: afterRefresh)
+            }
+        )
+    }
+    private func showKeyboardSettings() {
+        if keyboardSettingsWindowController == nil {
+            keyboardSettingsWindowController = KeyboardSettingsWindowController(settings: settingsCoordinator,
+                                                                                registry: commandRegistry)
+        }
+        keyboardSettingsWindowController?.showWindow(self)
+        keyboardSettingsWindowController?.window?.makeKeyAndOrderFront(self)
+    }
+    private func showCommandPalette() {
+        if commandPaletteWindowController == nil {
+            commandPaletteWindowController = CommandPaletteWindowController(registry: commandRegistry,
+                                                                            dispatcher: commandDispatcher,
+                                                                            settings: settingsCoordinator)
+        }
+        commandPaletteWindowController?.showPalette()
+    }
+    private func moveBriefCursor(_ direction: KeyDirection, sender: Any?) {
+        guard let event = sender as? NSEvent,
+              let binding = AppKitKeyBindingAdapter.binding(for: event, scope: .paneBrief) else { return }
+        _ = activePane.moveBriefCursor(direction, modifiers: binding.modifiers)
+    }
     private func wire(_ pane: PaneViewController, index: Int) {
-        pane.onActivate = { [weak self] in self?.setActivePane(index) }
-        pane.onSwitchPane = { [weak self] in self?.switchPane() }
+        pane.onActivate = { [weak self] in
+            guard let self, self.activePaneIndex != index else { return }
+            self.setActivePane(index)
+        }
+        pane.onRouteCommand = { [weak self, weak pane] event in
+            guard let self, let pane else { return false }
+            return self.commandDispatcher.route(event, scope: pane.commandBindingScope)
+        }
         pane.onViewModeChanged = { [weak self] in self?.syncPaneViewModeToolbar() }
-        pane.onCursorChanged = { [weak self] in self?.scheduleQuickViewUpdate() }
+        pane.onCursorChanged = { [weak self] in
+            self?.refreshCommandSurfaces()
+            self?.scheduleQuickViewUpdate()
+        }
         pane.onNavigationChanged = { [weak self] in
             guard let self else { return }
             self.persistWorkspace()
             self.refreshAdvancedBars()
-            self.syncPaneViewModeToolbar()
+            self.refreshCommandSurfaces()
             self.scheduleQuickViewUpdate()
         }
         pane.onReconnectRemote = { [weak self] profileID in self?.reconnectRemote(profileID) }
-        pane.onCopy = { [weak self] in self?.copySelection() }
-        pane.onMove = { [weak self] in self?.moveSelection() }
-        pane.onRename = { [weak self] in self?.renameSelection() }
-        pane.onCreateFolder = { [weak self] in self?.createFolder() }
-        pane.onTrash = { [weak self] in self?.trashSelection() }
-        pane.onInspect = { [weak self] in self?.inspectSelectedFile(nil) }
-        pane.onPack = { [weak self] in self?.packSelection() }
-        pane.onUnpack = { [weak self] in self?.unpackSelection() }
-        pane.onEdit = { [weak self] in self?.editSelectedFile(nil) }
-        pane.onCreateTextFile = { [weak self] in self?.createTextFile(nil) }
-        pane.onSortChanged = { [weak self] in self?.persistWorkspace() }
-        pane.onSelectGroup = { [weak self] in self?.promptForGroupSelection(selecting: true) }
-        pane.onUnselectGroup = { [weak self] in self?.promptForGroupSelection(selecting: false) }
-        pane.onInvertSelection = { [weak self] in self?.activePane.invertSelection() }
-        pane.onClipboardCopy = { [weak self, weak pane] in
-            guard let self, let pane else { return }
-            self.writeClipboard(from: pane, cutting: false)
-        }
-        pane.onClipboardCut = { [weak self, weak pane] in
-            guard let self, let pane else { return }
-            self.writeClipboard(from: pane, cutting: true)
-        }
-        pane.onClipboardPaste = { [weak self, weak pane] forceMove in
-            guard let self, let pane else { return }
-            self.pasteClipboard(into: pane, forceMove: forceMove)
-        }
         pane.onDropEntries = { [weak self, weak pane] references, destination, move in
             guard let self, let pane else { return }
             pane.onActivate?()
@@ -559,6 +786,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 .item(withTitle: "Toggle Directory Tree")?.state = .on
         }
         updateKeyboardFocusCycle()
+        refreshCommandSurfaces()
     }
     private func switchPane() {
         setActivePane(activePaneIndex == 0 ? 1 : 0)
@@ -582,7 +810,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc private func openHotlist(_ sender: Any?) {
         guard let content = window.contentView else { return }
-        hotlistMenuController.makeMenu().popUp(positioning: nil, at: NSPoint(x: content.bounds.midX, y: content.bounds.midY), in: content)
+        hotlistMenuController.makeMenu(dispatcher: commandDispatcher).popUp(positioning: nil, at: NSPoint(x: content.bounds.midX, y: content.bounds.midY), in: content)
     }
     @objc private func toggleTreePanel(_ sender: Any?) {
         guard case .local(let location) = activePane.navigation.location else {
@@ -628,7 +856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return
         }
         treeChooserSource = tree
-        tree.presentDirectoryChooser(from: window, revealing: location) { [weak self] url in
+        tree.presentDirectoryChooser(from: window, commandDispatcher: commandDispatcher, revealing: location) { [weak self] url in
             guard let self else { return }
             self.treeChooserSource = nil
             if let url { self.activePane.goToLocation(.local(url)) }
@@ -772,32 +1000,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
     private func makeFunctionBar() -> NSStackView {
         let bar = NSStackView()
+        functionBarView = bar
         bar.setAccessibilityIdentifier("commander-function-key-bar")
         bar.orientation = .horizontal
         bar.distribution = .fillEqually
         bar.spacing = 8
-        for (identifier, title, action) in [
-            ("f3", "F3 View", #selector(inspectSelectedFile(_:))),
-            ("f4", "F4 Edit", #selector(editSelectedFile(_:))),
-            ("f5", "F5 Copy", #selector(copySelection(_:))),
-            ("f6", "F6 Move", #selector(moveSelection(_:))),
-            ("f7", "F7 New Folder", #selector(createFolder(_:))),
-            ("f8", "F8 Delete", #selector(trashSelection(_:))),
-            ("exit", "⌥F4 Exit", #selector(functionExit(_:)))
-        ] {
-            let button = NSButton(title: title, target: self, action: action)
+        for id in BuiltInCommands.functionBarOrder {
+            guard let definition = commandRegistry.command(id: id),
+                  let identifier = definition.functionBarIdentifier else {
+                preconditionFailure("Function bar command metadata is incomplete for \(id.rawValue)")
+            }
+            let title = String(localized: String.LocalizationValue(definition.titleKey))
+            let label = commandMenuBuilder.functionKeyLabel(for: id, fallback: title)
+            let button = NSButton(title: label, target: commandDispatcher,
+                                  action: #selector(CommandDispatcher.dispatchCommand(_:)))
+            button.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
             button.bezelStyle = .rounded
             button.setAccessibilityIdentifier("commander-\(identifier)-button")
-            button.setAccessibilityLabel(title)
+            button.setAccessibilityLabel(button.title)
+            button.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
+            button.isEnabled = commandDispatcher.isAvailable(id)
             bar.addArrangedSubview(button)
         }
         return bar
-    }
-
-    @objc private func functionExit(_ sender: Any?) { NSApplication.shared.terminate(nil) }
-    @objc private func swapPanes(_ sender: Any?) {
-        leftPane.exchangeContents(with: rightPane)
-        persistWorkspace()
     }
     @objc private func targetSource(_ sender: Any?) {
         otherPane.goToLocation(activePane.navigation.location)
@@ -825,7 +1050,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             searchWindowController.setSelectedRoots(selectedRoots)
             searchWindowController.showWindow(self)
         } else {
-            let controller = SearchWindowController(root: root)
+            let controller = SearchWindowController(root: root, commandDispatcher: commandDispatcher)
             controller.revealHandler = { [weak self] fileURL in
                 self?.activePane.reveal(fileURL)
             }
@@ -909,7 +1134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             controller = existing
             controller.inspect(url, orderedFileURLs: orderedFileURLs)
         } else {
-            controller = FileInspectorWindowController(url: url, orderedFileURLs: orderedFileURLs)
+            controller = FileInspectorWindowController(url: url, orderedFileURLs: orderedFileURLs,
+                                                       commandDispatcher: commandDispatcher)
             fileInspectorWindowController = controller
         }
         controller.onWillClose = { [weak self] in
@@ -957,11 +1183,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    @objc private func quickLook(_ sender: Any?) { activePane.toggleQuickLook() }
-    @objc private func setPaneViewModeFromMenu(_ sender: NSMenuItem) {
-        guard let mode = sender.representedObject as? PaneViewMode else { return }
-        activePane.setViewMode(mode)
-    }
     @objc private func toggleBranchView(_ sender: Any?) { activePane.toggleBranchView(selectedOnly: false) }
     @objc private func toggleSelectedBranchView(_ sender: Any?) { activePane.toggleBranchView(selectedOnly: true) }
     @objc private func toggleQuickViewPane(_ sender: Any?) {
@@ -1038,11 +1259,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc private func shareSelection(_ sender: Any?) { activePane.presentSharePicker() }
 
-    @objc private func toggleHidden(_ sender: NSMenuItem) {
-        showHiddenFiles.toggle()
-        sender.state = showHiddenFiles ? .on : .off
-        [leftPane, rightPane].forEach { $0.showHiddenFiles = showHiddenFiles; $0.refresh() }
-        persistWorkspace()
+    private func setHiddenFiles(_ visible: Bool, sender: Any?) {
+        do {
+            let change = try settingsCoordinator.update(.setShowHiddenFiles(visible))
+            if let item = sender as? NSMenuItem {
+                item.state = change.settings.general.showHiddenFiles ? .on : .off
+            }
+        } catch {
+            settingsCoordinator.onPersistenceError?(error)
+        }
     }
 
     @objc private func sortAscending(_ sender: Any?) { setSort(.nameAscending) }
@@ -1168,10 +1393,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         activePane.openUnderCursorInNewTab(inOtherPane: true)
     }
 
-    @objc private func toggleShowOnlySelected(_ sender: NSMenuItem) {
-        let enabled = sender.state != .on
+    @objc private func toggleShowOnlySelected(_ sender: Any?) {
+        let enabled = !activePane.isShowingOnlySelected
         activePane.setShowOnlySelected(enabled)
-        sender.state = enabled ? .on : .off
+        (sender as? NSMenuItem)?.state = enabled ? .on : .off
     }
     @objc private func restoreSelectedView(_ sender: Any?) {
         activePane.setShowOnlySelected(false)
@@ -1216,44 +1441,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             }
         }
     }
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        let location = activePane.navigation.location
-        let isLocal: Bool
-        if case .local = location { isLocal = true } else { isLocal = false }
-        if menuItem.action == #selector(setPaneViewModeFromMenu(_:)) {
-            menuItem.state = (menuItem.representedObject as? PaneViewMode) == activePane.viewMode ? .on : .off
-            return true
-        }
-        if menuItem.action == #selector(toggleBranchView(_:)) {
-            menuItem.state = activePane.isBranchViewActive ? .on : .off
-            return activePane.canShowBranchView
-        }
-        if menuItem.action == #selector(toggleSelectedBranchView(_:)) {
-            menuItem.state = activePane.isBranchViewActive && activePane.canShowSelectedBranchView ? .on : .off
-            return activePane.canShowSelectedBranchView || activePane.isBranchViewActive
-        }
-        if menuItem.action == #selector(toggleQuickViewPane(_:)) {
-            menuItem.state = quickViewController == nil ? .off : .on
-            return true
-        }
-        if menuItem.action == #selector(compareDirectories(_:)) {
-            if case .local = leftPane.navigation.location, case .local = rightPane.navigation.location { return true }
-            return false
-        }
-        if menuItem.action == #selector(renameSelection(_:)) { return activePane.currentCapabilities.contains(.rename) }
-        if menuItem.action == #selector(createFolder(_:)) { return activePane.currentCapabilities.contains(.create) }
-        if menuItem.action == #selector(trashSelection(_:)) { return activePane.currentCapabilities.contains(.delete) }
-        if menuItem.action == #selector(moveSelection(_:)) { return activePane.currentCapabilities.contains(.write) }
-        if menuItem.action == #selector(editSelectedFile(_:)) ||
-           menuItem.action == #selector(revealInFinder(_:)) ||
-           menuItem.action == #selector(openInTerminal(_:)) ||
-           menuItem.action == #selector(shareSelection(_:)) ||
-           menuItem.action == #selector(batchRenameSelection(_:)) { return isLocal }
-        if menuItem.action == #selector(packSelectionMenu(_:)) || menuItem.action == #selector(unpackSelectionMenu(_:)) { return isLocal }
-        if menuItem.action == #selector(toggleTreePanel(_:)) ||
-           menuItem.action == #selector(chooseDirectoryFromTree(_:)) { return isLocal }
-        return true
-    }
 
     private func packSelection() {
         let entries = activePane.selectedEntries
@@ -1289,8 +1476,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         run(PaneOperation.extract(archives, to: otherPane.navigation.location))
     }
 
-    @objc private func packSelectionMenu(_ sender: Any?) { packSelection() }
-    @objc private func unpackSelectionMenu(_ sender: Any?) { unpackSelection() }
     private func promptForArchiveName(completion: @escaping (String?, ArchiveCompressionMethod) -> Void) {
         let alert = NSAlert()
         alert.messageText = "Pack Selection"
@@ -1556,52 +1741,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
-        let actions = ["back", "forward", "refresh", "paneViewMode", "newTab", "find", "batchRename", "operations", "hidden", "swap"].map { NSToolbarItem.Identifier(rawValue: $0) }
-        return Array(actions.prefix(3)) + [.flexibleSpace] + Array(actions.dropFirst(3))
+        let items = BuiltInCommands.toolbarOrder.map { entry -> NSToolbarItem.Identifier in
+            switch entry {
+            case .command(let id): NSToolbarItem.Identifier(rawValue: id.rawValue)
+            case .paneViewModes: NSToolbarItem.Identifier(rawValue: BuiltInCommands.toolbarViewModesIdentifier)
+            }
+        }
+        return Array(items.prefix(3)) + [.flexibleSpace] + Array(items.dropFirst(3))
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
         toolbarDefaultItemIdentifiers(toolbar) + [.space, .flexibleSpace]
     }
 
-    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
-        if itemIdentifier.rawValue == "paneViewMode" {
+    func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
+                 willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
+        if itemIdentifier.rawValue == BuiltInCommands.toolbarViewModesIdentifier {
+            let labels = BuiltInCommands.toolbarViewModeCommandIDs.compactMap { commandRegistry.command(id: $0) }
+                .map { String(localized: String.LocalizationValue($0.titleKey)) }
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-            let control = NSSegmentedControl(labels: ["Full", "Brief", "Thumb"],
-                                             trackingMode: .selectOne,
-                                             target: self,
-                                             action: #selector(paneViewModeToolbarAction(_:)))
+            let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne,
+                                             target: self, action: #selector(paneViewModeToolbarAction(_:)))
             control.controlSize = .small
             control.setWidth(48, forSegment: 0)
             control.setWidth(52, forSegment: 1)
-            control.setWidth(58, forSegment: 2)
-            control.selectedSegment = PaneViewMode.allCases.firstIndex(of: activePane.viewMode) ?? 0
-            control.setAccessibilityLabel("Active pane view mode")
-            item.label = "Pane View"
-            item.paletteLabel = "Pane View"
-            item.toolTip = "Change the active pane's view mode"
+            control.setWidth(78, forSegment: 2)
+            control.selectedSegment = BuiltInCommands.toolbarViewModeCommandIDs.firstIndex(of: commandID(for: activePane.viewMode)) ?? 0
+            control.setAccessibilityLabel(String(localized: "Active pane view mode"))
+            item.label = String(localized: "Pane View")
+            item.paletteLabel = item.label
+            item.toolTip = String(localized: "Change the active pane's view mode")
             item.view = control
             return item
         }
-        let definitions: [String: (String, String, Selector)] = [
-            "back": ("Back", "chevron.left", #selector(goBack(_:))),
-            "forward": ("Forward", "chevron.right", #selector(goForward(_:))),
-            "refresh": ("Refresh", "arrow.clockwise", #selector(refresh(_:))),
-            "newTab": ("New Tab", "plus.square", #selector(createPaneTab(_:))),
-            "find": ("Find", "magnifyingglass", #selector(find(_:))),
-            "batchRename": ("Batch Rename", "pencil", #selector(batchRenameSelection(_:))),
-            "operations": ("Operations", "list.bullet.rectangle", #selector(toggleOperations(_:))),
-            "hidden": ("Hidden Files", "eye", #selector(toggleHiddenToolbar(_:))),
-            "swap": ("Swap Panes", "arrow.left.arrow.right", #selector(swapPanes(_:)))
-        ]
-        guard let (label, imageName, action) = definitions[itemIdentifier.rawValue] else { return nil }
+        let id = CommandID(itemIdentifier.rawValue)
+        guard let definition = commandRegistry.command(id: id) else { return nil }
+        let title = String(localized: String.LocalizationValue(definition.titleKey))
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
-        item.label = label
-        item.paletteLabel = label
-        item.image = NSImage(systemSymbolName: imageName, accessibilityDescription: label)
-        item.toolTip = label
-        item.target = self
-        item.action = action
+        item.label = title
+        item.paletteLabel = title
+        if let symbol = definition.symbolName {
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        }
+        item.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
+        item.target = commandDispatcher
+        item.action = #selector(CommandDispatcher.dispatchCommand(_:))
+        item.isEnabled = commandDispatcher.isAvailable(id)
         return item
     }
 
@@ -1609,230 +1794,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let index = (sender as? NSToolbarItemGroup)?.selectedIndex
             ?? (sender as? NSSegmentedControl)?.selectedSegment
             ?? -1
-        guard PaneViewMode.allCases.indices.contains(index) else { return }
-        activePane.setViewMode(PaneViewMode.allCases[index])
+        guard BuiltInCommands.toolbarViewModeCommandIDs.indices.contains(index) else { return }
+        _ = commandDispatcher.invoke(BuiltInCommands.toolbarViewModeCommandIDs[index], sender: sender)
     }
+
+    private func commandID(for mode: PaneViewMode) -> CommandID {
+        switch mode {
+        case .full: "view.modeFull"
+        case .brief: "view.modeBrief"
+        case .thumbnails: "view.modeThumbnails"
+        }
+    }
+
+    private func setPaneViewMode(_ mode: PaneViewMode) { activePane.setViewMode(mode) }
+
     private func syncPaneViewModeToolbar() {
-        guard let control = window?.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "paneViewMode" })?.view as? NSSegmentedControl else { return }
-        control.selectedSegment = PaneViewMode.allCases.firstIndex(of: activePane.viewMode) ?? 0
+        guard let control = window?.toolbar?.items.first(where: {
+            $0.itemIdentifier.rawValue == BuiltInCommands.toolbarViewModesIdentifier
+        })?.view as? NSSegmentedControl else { return }
+        control.selectedSegment = BuiltInCommands.toolbarViewModeCommandIDs.firstIndex(of: commandID(for: activePane.viewMode)) ?? 0
+    }
+    private func refreshCommandSurfaces() {
+        commandMenuBuilder.refreshBindings()
+        for case let button as NSButton in functionBarView.arrangedSubviews {
+            guard let rawID = button.identifier?.rawValue,
+                  let definition = commandRegistry.command(id: rawID) else { continue }
+            let id = definition.id
+            let title = String(localized: String.LocalizationValue(definition.titleKey))
+            button.title = commandMenuBuilder.functionKeyLabel(for: id, fallback: title)
+            button.setAccessibilityLabel(button.title)
+            button.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
+            button.isEnabled = commandDispatcher.isAvailable(id)
+        }
+        for item in window.toolbar?.items ?? [] {
+            let id = CommandID(item.itemIdentifier.rawValue)
+            guard let definition = commandRegistry.command(id: id) else { continue }
+            let title = String(localized: String.LocalizationValue(definition.titleKey))
+            item.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
+            item.isEnabled = commandDispatcher.isAvailable(id)
+        }
+        syncPaneViewModeToolbar()
     }
 
-    @objc private func toggleHiddenToolbar(_ sender: Any?) {
-        showHiddenFiles.toggle()
-        [leftPane, rightPane].forEach { $0.showHiddenFiles = showHiddenFiles; $0.refresh() }
-        persistWorkspace()
-    }
     private func installMenus() {
-        let main = NSMenu()
-        let appMenuItem = NSMenuItem()
-        main.addItem(appMenuItem)
-        let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "About Wscommander", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
-        appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Quit Wscommander", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        appMenuItem.submenu = appMenu
-
-        let fileMenuItem = NSMenuItem()
-        main.addItem(fileMenuItem)
-        let file = NSMenu(title: "File")
-        let openLocation = file.addItem(withTitle: "Open Location…", action: #selector(openLocation(_:)), keyEquivalent: "l")
-        openLocation.keyEquivalentModifierMask = [.command, .shift]
-        openLocation.target = self
-        let hotlistShortcut = file.addItem(withTitle: "Directory Hotlist", action: #selector(openHotlist(_:)), keyEquivalent: "d")
-        hotlistShortcut.keyEquivalentModifierMask = .control
-        hotlistShortcut.target = self
-        let search = file.addItem(withTitle: "Find…", action: #selector(find(_:)), keyEquivalent: "f")
-        search.keyEquivalentModifierMask = .command
-        search.target = self
-        let connectF = file.addItem(withTitle: "Connect to Remote…", action: #selector(openRemoteConnection(_:)), keyEquivalent: "f")
-        connectF.keyEquivalentModifierMask = .control
-        connectF.target = self
-        let connectN = file.addItem(withTitle: "Connect to Saved Remote…", action: #selector(openRemoteConnection(_:)), keyEquivalent: "n")
-        connectN.keyEquivalentModifierMask = .control
-        connectN.target = self
-        let disconnect = file.addItem(withTitle: "Disconnect Remote", action: #selector(disconnectRemoteCommand(_:)), keyEquivalent: "")
-        disconnect.target = self
-        file.addItem(.separator())
-        let copy = file.addItem(withTitle: "Copy to Other Pane", action: #selector(copySelection(_:)), keyEquivalent: "")
-        copy.target = self
-        let move = file.addItem(withTitle: "Move to Other Pane", action: #selector(moveSelection(_:)), keyEquivalent: "")
-        move.target = self
-        let pack = file.addItem(withTitle: "Pack…", action: #selector(packSelectionMenu(_:)), keyEquivalent: "\u{F708}")
-        pack.keyEquivalentModifierMask = .option
-        pack.target = self
-        let unpack = file.addItem(withTitle: "Unpack…", action: #selector(unpackSelectionMenu(_:)), keyEquivalent: "\u{F70C}")
-        unpack.keyEquivalentModifierMask = .option
-        unpack.target = self
-        let rename = file.addItem(withTitle: "Rename…", action: #selector(renameSelection(_:)), keyEquivalent: "")
-        rename.target = self
-        let batchRename = file.addItem(withTitle: "Batch Rename…", action: #selector(batchRenameSelection(_:)), keyEquivalent: "m")
-        batchRename.keyEquivalentModifierMask = [.command, .shift]
-        batchRename.target = self
-        let undoRename = file.addItem(withTitle: "Undo Last Multi-Rename", action: #selector(undoLastMultiRename(_:)), keyEquivalent: "")
-        undoRename.target = self
-        let inspect = file.addItem(withTitle: "Inspect Selected File…", action: #selector(inspectSelectedFile(_:)), keyEquivalent: "")
-        inspect.target = self
-        let folder = file.addItem(withTitle: "New Folder…", action: #selector(createFolder(_:)), keyEquivalent: "")
-        folder.target = self
-        let trash = file.addItem(withTitle: "Move to Trash", action: #selector(trashSelection(_:)), keyEquivalent: "")
-        trash.target = self
-        let editFile = file.addItem(withTitle: "Edit Selected Text File", action: #selector(editSelectedFile(_:)), keyEquivalent: "\u{F707}")
-        editFile.keyEquivalentModifierMask = []
-        editFile.target = self
-        let newText = file.addItem(withTitle: "New Text File…", action: #selector(createTextFile(_:)), keyEquivalent: "\u{F707}")
-        newText.keyEquivalentModifierMask = .shift
-        newText.target = self
-        file.addItem(.separator())
-        let reveal = file.addItem(withTitle: "Reveal in Finder", action: #selector(revealInFinder(_:)), keyEquivalent: "")
-        reveal.target = self
-        let terminal = file.addItem(withTitle: "Open in Terminal", action: #selector(openInTerminal(_:)), keyEquivalent: "")
-        terminal.target = self
-        let share = file.addItem(withTitle: "Share…", action: #selector(shareSelection(_:)), keyEquivalent: "")
-        share.target = self
-        file.addItem(.separator())
-        let newTab = file.addItem(withTitle: "New Tab", action: #selector(createPaneTab(_:)), keyEquivalent: "t")
-        newTab.keyEquivalentModifierMask = .command
-        newTab.target = self
-        let closeTab = file.addItem(withTitle: "Close Tab", action: #selector(closeActiveTab(_:)), keyEquivalent: "w")
-        closeTab.keyEquivalentModifierMask = [.command, .option]
-        closeTab.target = self
-        file.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
-        fileMenuItem.submenu = file
-
-        let editMenuItem = NSMenuItem()
-        main.addItem(editMenuItem)
-        let edit = NSMenu(title: "Edit")
-        edit.addItem(withTitle: "Undo", action: NSSelectorFromString("undo:"), keyEquivalent: "z")
-        edit.addItem(withTitle: "Redo", action: NSSelectorFromString("redo:"), keyEquivalent: "Z")
-        edit.addItem(.separator())
-        let cut = edit.addItem(withTitle: "Cut Files", action: #selector(cutFilesToClipboard(_:)), keyEquivalent: "x")
-        cut.target = self
-        let copyFilesItem = edit.addItem(withTitle: "Copy Files", action: #selector(copyFilesToClipboard(_:)), keyEquivalent: "c")
-        copyFilesItem.target = self
-        let paste = edit.addItem(withTitle: "Paste Files", action: #selector(pasteFilesFromClipboard(_:)), keyEquivalent: "v")
-        paste.target = self
-        let pasteMove = edit.addItem(withTitle: "Paste-Move", action: #selector(pasteMoveFromClipboard(_:)), keyEquivalent: "v")
-        pasteMove.keyEquivalentModifierMask = [.command, .option]
-        pasteMove.target = self
-        edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
-        let selectGroup = edit.addItem(withTitle: "Select Group…", action: #selector(selectGroupMenu(_:)), keyEquivalent: "=")
-        selectGroup.keyEquivalentModifierMask = .command
-        selectGroup.target = self
-        let unselectGroup = edit.addItem(withTitle: "Unselect Group…", action: #selector(unselectGroupMenu(_:)), keyEquivalent: "-")
-        unselectGroup.keyEquivalentModifierMask = .command
-        unselectGroup.target = self
-        editMenuItem.submenu = edit
-
-        let navigateMenuItem = NSMenuItem()
-        main.addItem(navigateMenuItem)
-        let navigate = NSMenu(title: "Navigate")
-        let back = navigate.addItem(withTitle: "Back", action: #selector(goBack(_:)), keyEquivalent: "[")
-        back.keyEquivalentModifierMask = .command
-        back.target = self
-        let forward = navigate.addItem(withTitle: "Forward", action: #selector(goForward(_:)), keyEquivalent: "]")
-        forward.keyEquivalentModifierMask = .command
-        forward.target = self
-        let parent = navigate.addItem(withTitle: "Go to Parent", action: #selector(goUp(_:)), keyEquivalent: "")
-        parent.target = self
-        let home = navigate.addItem(withTitle: "Go Home", action: #selector(goHome(_:)), keyEquivalent: "h")
-        home.keyEquivalentModifierMask = [.command, .shift]
-        home.target = self
-        let refresh = navigate.addItem(withTitle: "Refresh", action: #selector(refresh(_:)), keyEquivalent: "r")
-        refresh.keyEquivalentModifierMask = .command
-        refresh.target = self
-        let swap = navigate.addItem(withTitle: "Swap Panes", action: #selector(swapPanes(_:)), keyEquivalent: "u")
-        swap.keyEquivalentModifierMask = .command
-        swap.target = self
-        let target = navigate.addItem(withTitle: "Target = Source", action: #selector(targetSource(_:)), keyEquivalent: "s")
-        target.keyEquivalentModifierMask = [.command, .option]
-        target.target = self
-        navigate.addItem(.separator())
-        let nextTab = navigate.addItem(withTitle: "Next Tab", action: #selector(goToNextTab(_:)), keyEquivalent: "\u{F703}")
-        nextTab.keyEquivalentModifierMask = [.command, .option]
-        nextTab.target = self
-        let previousTab = navigate.addItem(withTitle: "Previous Tab", action: #selector(goToPreviousTab(_:)), keyEquivalent: "\u{F702}")
-        previousTab.keyEquivalentModifierMask = [.command, .option]
-        previousTab.target = self
-        let openTab = navigate.addItem(withTitle: "Open Directory in New Tab", action: #selector(openDirectoryInNewTab(_:)), keyEquivalent: "\u{F700}")
-        openTab.keyEquivalentModifierMask = .control
-        openTab.target = self
-        let openOtherTab = navigate.addItem(withTitle: "Open Directory in Other Pane Tab", action: #selector(openDirectoryInOtherPaneTab(_:)), keyEquivalent: "\u{F700}")
-        openOtherTab.keyEquivalentModifierMask = [.control, .shift]
-        openOtherTab.target = self
-        navigateMenuItem.submenu = navigate
-
-        let viewMenuItem = NSMenuItem()
-        main.addItem(viewMenuItem)
-        let view = NSMenu(title: "View")
-        let hiddenItem = view.addItem(withTitle: "Show Hidden Files", action: #selector(toggleHidden(_:)), keyEquivalent: ".")
-        hiddenItem.keyEquivalentModifierMask = [.command, .shift]
-        hiddenItem.state = showHiddenFiles ? .on : .off
-        hiddenItem.target = self
-        let treeToggle = view.addItem(withTitle: "Toggle Directory Tree", action: #selector(toggleTreePanel(_:)), keyEquivalent: "\u{F70B}")
-        treeToggle.keyEquivalentModifierMask = .control
-        treeToggle.target = self
-        let outputToggle = view.addItem(withTitle: "Show Command Output", action: #selector(toggleCommandOutput(_:)), keyEquivalent: "o")
-        outputToggle.keyEquivalentModifierMask = .control
-        outputToggle.target = self
-        let treeChooser = view.addItem(withTitle: "Choose Directory from Tree…", action: #selector(chooseDirectoryFromTree(_:)), keyEquivalent: "\u{F70D}")
-        treeChooser.keyEquivalentModifierMask = .option
-        treeChooser.target = self
-        let userBar = view.addItem(withTitle: "Show User Command Bar", action: #selector(toggleUserCommandBar(_:)), keyEquivalent: "")
-        userBar.state = userCommandBar.view.isHidden ? .off : .on
-        userBar.target = self
-        view.addItem(.separator())
-        let fullView = view.addItem(withTitle: "Full View", action: #selector(setPaneViewModeFromMenu(_:)), keyEquivalent: "1")
-        fullView.keyEquivalentModifierMask = [.command, .option]
-        fullView.representedObject = PaneViewMode.full
-        fullView.target = self
-        let briefView = view.addItem(withTitle: "Brief View", action: #selector(setPaneViewModeFromMenu(_:)), keyEquivalent: "2")
-        briefView.keyEquivalentModifierMask = [.command, .option]
-        briefView.representedObject = PaneViewMode.brief
-        briefView.target = self
-        let thumbnailsView = view.addItem(withTitle: "Thumbnails", action: #selector(setPaneViewModeFromMenu(_:)), keyEquivalent: "3")
-        thumbnailsView.keyEquivalentModifierMask = [.command, .option]
-        thumbnailsView.representedObject = PaneViewMode.thumbnails
-        thumbnailsView.target = self
-        let branch = view.addItem(withTitle: "Branch View", action: #selector(toggleBranchView(_:)), keyEquivalent: "b")
-        branch.keyEquivalentModifierMask = [.command, .option]
-        branch.target = self
-        let selectedBranch = view.addItem(withTitle: "Branch View (Selected Directories)", action: #selector(toggleSelectedBranchView(_:)), keyEquivalent: "b")
-        selectedBranch.keyEquivalentModifierMask = [.command, .option, .shift]
-        selectedBranch.target = self
-        view.addItem(.separator())
-        let preview = view.addItem(withTitle: "Quick Look", action: #selector(quickLook(_:)), keyEquivalent: " ")
-        preview.keyEquivalentModifierMask = []
-        let quickView = view.addItem(withTitle: "Quick View Pane", action: #selector(toggleQuickViewPane(_:)), keyEquivalent: "q")
-        quickView.keyEquivalentModifierMask = [.command, .option]
-        quickView.target = self
-        let ascending = view.addItem(withTitle: "Sort by Name (A–Z)", action: #selector(sortAscending(_:)), keyEquivalent: "")
-        ascending.target = self
-        let descending = view.addItem(withTitle: "Sort by Name (Z–A)", action: #selector(sortDescending(_:)), keyEquivalent: "")
-        descending.target = self
-        viewMenuItem.submenu = view
-        CommanderUtilityMenus.install(on: main, activePane: { self.activePane }, otherPane: { self.otherPane }, leftPane: { self.leftPane }, rightPane: { self.rightPane }, trashURLs: { urls, afterRefresh in self.run(.trash(sources: urls), afterRefresh: afterRefresh) })
-        if let markMenu = main.items.compactMap(\.submenu).first(where: { $0.title == "Mark" }) {
-            markMenu.addItem(.separator())
-            let compare = markMenu.addItem(withTitle: "Compare Directories", action: #selector(compareDirectories(_:)), keyEquivalent: "\u{F705}")
-            compare.keyEquivalentModifierMask = .shift
-            compare.target = self
-            let onlySelected = markMenu.addItem(withTitle: "Show Only Selected", action: #selector(toggleShowOnlySelected(_:)), keyEquivalent: "")
-            onlySelected.target = self
-            let restore = markMenu.addItem(withTitle: "Restore View", action: #selector(restoreSelectedView(_:)), keyEquivalent: "")
-            restore.target = self
-        }
-        if let commandsMenu = main.items.compactMap(\.submenu).first(where: { $0.title == "Commands" }) {
-            commandsMenu.addItem(.separator())
-            let hotlist = NSMenuItem(title: "Directory Hotlist", action: nil, keyEquivalent: "")
-            hotlist.submenu = hotlistMenuController.makeMenu()
-            commandsMenu.addItem(hotlist)
-        }
-        let windowMenuItem = NSMenuItem()
-        main.addItem(windowMenuItem)
-        let windowMenu = NSMenu(title: "Window")
-        let operationsItem = windowMenu.addItem(withTitle: "Show/Hide Operations", action: #selector(toggleOperations(_:)), keyEquivalent: "")
-        operationsItem.target = self
-        windowMenuItem.submenu = windowMenu
+        let main = commandMenuBuilder.buildMainMenu()
+        commandMenuBuilder.menuItem(for: "navigation.hotlistMenu")?.submenu =
+            hotlistMenuController.makeMenu(dispatcher: commandDispatcher)
         NSApplication.shared.mainMenu = main
     }
 }

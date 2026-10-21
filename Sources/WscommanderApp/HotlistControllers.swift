@@ -7,7 +7,7 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
     private let currentDirectory: () -> URL?
     private var hotlist = try! DirectoryHotlist()
     private var editor: HotlistEditorWindowController?
-    public var onNavigate: ((URL) -> Void)?
+    private weak var commandDispatcher: CommandDispatcher?
 
     public init(storeURL: URL = HotlistMenuController.defaultStoreURL, currentDirectory: @escaping () -> URL?) {
         self.store = DirectoryHotlistStore(url: storeURL)
@@ -21,7 +21,8 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
             .appendingPathComponent("Wscommander", isDirectory: true).appendingPathComponent("hotlist.json")
     }
 
-    public func makeMenu() -> NSMenu {
+    func makeMenu(dispatcher: CommandDispatcher) -> NSMenu {
+        commandDispatcher = dispatcher
         let menu = NSMenu(title: "Directory Hotlist")
         menu.delegate = self
         rebuild(menu)
@@ -39,12 +40,13 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
     }
 
     private func rebuild(_ menu: NSMenu) {
+        guard let commandDispatcher else { return }
         menu.removeAllItems()
         var groups: [String: [DirectoryHotlistEntry]] = [:]
         var groupOrder: [String] = []
         for entry in hotlist.entries {
             guard let name = entry.group?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
-                menu.addItem(item(for: entry))
+                menu.addItem(item(for: entry, dispatcher: commandDispatcher))
                 continue
             }
             if groups[name] == nil { groupOrder.append(name); groups[name] = [] }
@@ -53,46 +55,53 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
         for group in groupOrder {
             let groupItem = NSMenuItem(title: group, action: nil, keyEquivalent: "")
             let submenu = NSMenu(title: group)
-            for entry in groups[group] ?? [] { submenu.addItem(item(for: entry)) }
+            for entry in groups[group] ?? [] {
+                submenu.addItem(item(for: entry, dispatcher: commandDispatcher))
+            }
             groupItem.submenu = submenu
             menu.addItem(groupItem)
         }
         if currentDirectory() != nil {
-            let add = NSMenuItem(title: "Add Current Directory…", action: #selector(addCurrentDirectory), keyEquivalent: "")
-            add.target = self
-            menu.addItem(add)
+            menu.addItem(commandItem(id: "navigation.hotlistAddCurrent", payload: nil,
+                                     dispatcher: commandDispatcher))
         }
-        let configure = NSMenuItem(title: "Configure…", action: #selector(configure), keyEquivalent: "")
-        configure.target = self
-        menu.addItem(configure)
+        menu.addItem(commandItem(id: "navigation.hotlistConfigure", payload: nil,
+                                 dispatcher: commandDispatcher))
     }
 
-    private func item(for entry: DirectoryHotlistEntry) -> NSMenuItem {
+    private func item(for entry: DirectoryHotlistEntry, dispatcher: CommandDispatcher) -> NSMenuItem {
         let title = entry.shortcutIndex.map { "\($0).  \(entry.name)" } ?? entry.name
-        let item = NSMenuItem(title: title, action: #selector(navigate(_:)), keyEquivalent: "")
-        if let shortcutIndex = entry.shortcutIndex, (1...9).contains(shortcutIndex) {
-            item.keyEquivalent = String(shortcutIndex)
-            item.keyEquivalentModifierMask = .control
-        }
-        item.representedObject = entry.path
+        let item = NSMenuItem(title: title, action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
+        item.target = dispatcher
+        item.representedObject = CommandMenuInvocation(commandID: "navigation.hotlistEntry", payload: entry.path)
         item.toolTip = entry.path
-        item.target = self
+        if let index = entry.shortcutIndex, (1...9).contains(index) {
+            let binding = KeyBinding(key: .character(String(index)), modifiers: [.control], scope: .application)
+            if let shortcut = AppKitKeyBindingAdapter.menuEquivalent(for: binding) {
+                item.keyEquivalent = shortcut.key
+                item.keyEquivalentModifierMask = shortcut.modifiers
+            }
+        }
         return item
     }
 
-    @objc private func navigate(_ sender: NSMenuItem) {
-        guard let path = sender.representedObject as? String else { return }
-        onNavigate?(URL(fileURLWithPath: path, isDirectory: true))
+    private func commandItem(id: String, payload: Any?, dispatcher: CommandDispatcher) -> NSMenuItem {
+        let commandID = CommandID(id)
+        let title = dispatcher.localizedTitle(for: commandID) ?? id
+        let item = NSMenuItem(title: title, action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
+        item.target = dispatcher
+        item.representedObject = CommandMenuInvocation(commandID: commandID, payload: payload)
+        return item
     }
 
-    @objc private func addCurrentDirectory() {
+    func addCurrentDirectory() {
         guard let value = currentDirectory() else { return }
         editor = HotlistEditorWindowController(store: store, initialDirectory: value)
         editor?.onSaved = { [weak self] in self?.reload() }
         editor?.showWindow(nil)
     }
 
-    @objc private func configure() {
+    func configure() {
         editor = HotlistEditorWindowController(store: store)
         editor?.onSaved = { [weak self] in self?.reload() }
         editor?.showWindow(nil)

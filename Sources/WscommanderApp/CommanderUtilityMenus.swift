@@ -3,15 +3,16 @@ import WscommanderCore
 import UniformTypeIdentifiers
 
 @MainActor
-final class CommanderUtilityMenus: NSObject, NSMenuItemValidation {
-    private static var retained: CommanderUtilityMenus?
+final class CommanderUtilityMenus: NSObject {
     private let activePane: () -> PaneViewController
     private let otherPane: () -> PaneViewController
     private let leftPane: () -> PaneViewController
     private let rightPane: () -> PaneViewController
     private let trashURLs: ([URL], @escaping () -> Void) -> Void
 
-    private init(activePane: @escaping () -> PaneViewController, otherPane: @escaping () -> PaneViewController, leftPane: @escaping () -> PaneViewController, rightPane: @escaping () -> PaneViewController, trashURLs: @escaping ([URL], @escaping () -> Void) -> Void) {
+    private init(activePane: @escaping () -> PaneViewController, otherPane: @escaping () -> PaneViewController,
+                 leftPane: @escaping () -> PaneViewController, rightPane: @escaping () -> PaneViewController,
+                 trashURLs: @escaping ([URL], @escaping () -> Void) -> Void) {
         self.activePane = activePane
         self.otherPane = otherPane
         self.leftPane = leftPane
@@ -19,38 +20,37 @@ final class CommanderUtilityMenus: NSObject, NSMenuItemValidation {
         self.trashURLs = trashURLs
     }
 
-    static func install(on main: NSMenu, activePane: @escaping () -> PaneViewController, otherPane: @escaping () -> PaneViewController, leftPane: @escaping () -> PaneViewController, rightPane: @escaping () -> PaneViewController, trashURLs: @escaping ([URL], @escaping () -> Void) -> Void) {
-        let controller = CommanderUtilityMenus(activePane: activePane, otherPane: otherPane, leftPane: leftPane, rightPane: rightPane, trashURLs: trashURLs)
-        retained = controller
-        controller.addMenu("Files", to: main, items: [
-            ("Split File…", #selector(splitFile(_:)), ""), ("Combine Files…", #selector(combineFiles(_:)), ""),
-            ("Create Checksum Files…", #selector(createChecksums(_:)), ""), ("Verify Checksums…", #selector(verifyChecksums(_:)), ""),
-            ("Compare by Content…", #selector(compareFiles(_:)), ""), ("Change Attributes…", #selector(changeAttributes(_:)), ""),
-            ("Create Symbolic Link…", #selector(createSymbolicLink(_:)), ""), ("Create Hard Link…", #selector(createHardLink(_:)), ""),
-            ("Encode File…", #selector(encodeFile(_:)), ""), ("Decode File…", #selector(decodeFile(_:)), "")
-        ])
-        controller.addMenu("Commands", to: main, items: [
-            ("Synchronize Directories…", #selector(synchronize(_:)), ""), ("Find Duplicate Files…", #selector(findDuplicates(_:)), "")
-        ])
-        controller.addMenu("Mark", to: main, items: [
-            ("Copy Names", #selector(copyNames(_:)), ""), ("Copy Full Paths", #selector(copyPaths(_:)), ""),
-            ("Copy Names with Details", #selector(copyDetails(_:)), ""), (.separator, nil, ""),
-            ("Save Selection…", #selector(saveSelection(_:)), ""), ("Load Selection…", #selector(loadSelection(_:)), ""),
-            ("Restore Selection from Clipboard", #selector(restoreSelection(_:)), "")
-        ])
+    static func registerCommands(on dispatcher: CommandDispatcher,
+                                 activePane: @escaping () -> PaneViewController,
+                                 otherPane: @escaping () -> PaneViewController,
+                                 leftPane: @escaping () -> PaneViewController,
+                                 rightPane: @escaping () -> PaneViewController,
+                                 trashURLs: @escaping ([URL], @escaping () -> Void) -> Void) -> CommanderUtilityMenus {
+        let controller = CommanderUtilityMenus(activePane: activePane, otherPane: otherPane,
+                                               leftPane: leftPane, rightPane: rightPane, trashURLs: trashURLs)
+        controller.registerHandlers(on: dispatcher)
+        return controller
     }
 
-    private func addMenu(_ title: String, to main: NSMenu, items: [(String, Selector?, String)]) {
-        let item = NSMenuItem(); main.addItem(item)
-        let menu = NSMenu(title: title)
-        for (name, action, key) in items {
-            if name == .separator { menu.addItem(.separator()); continue }
-            let entry = menu.addItem(withTitle: name, action: action, keyEquivalent: key)
-            entry.target = self
-            if name == "Change Attributes…" { entry.keyEquivalent = "a"; entry.keyEquivalentModifierMask = [.command, .option] }
-            if name == "Compare by Content…" { entry.keyEquivalent = "d"; entry.keyEquivalentModifierMask = [.command, .option] }
-        }
-        item.submenu = menu
+    private func registerHandlers(on dispatcher: CommandDispatcher) {
+        dispatcher.register("utility.splitFile", handler: { [weak self] in self?.splitFile($0) }) { [weak self] in self?.canPerform("utility.splitFile") ?? false }
+        dispatcher.register("utility.combineFiles", handler: { [weak self] in self?.combineFiles($0) }) { [weak self] in self?.canPerform("utility.combineFiles") ?? false }
+        dispatcher.register("utility.createChecksums", handler: { [weak self] in self?.createChecksums($0) }) { [weak self] in self?.canPerform("utility.createChecksums") ?? false }
+        dispatcher.register("utility.verifyChecksums", handler: { [weak self] in self?.verifyChecksums($0) }) { [weak self] in self?.canPerform("utility.verifyChecksums") ?? false }
+        dispatcher.register("utility.compareContent", handler: { [weak self] in self?.compareFiles($0) }) { [weak self] in self?.canPerform("utility.compareContent") ?? false }
+        dispatcher.register("utility.changeAttributes", handler: { [weak self] in self?.changeAttributes($0) }) { [weak self] in self?.canPerform("utility.changeAttributes") ?? false }
+        dispatcher.register("utility.createSymbolicLink", handler: { [weak self] in self?.createSymbolicLink($0) }) { [weak self] in self?.canPerform("utility.createSymbolicLink") ?? false }
+        dispatcher.register("utility.createHardLink", handler: { [weak self] in self?.createHardLink($0) }) { [weak self] in self?.canPerform("utility.createHardLink") ?? false }
+        dispatcher.register("utility.encodeFile", handler: { [weak self] in self?.encodeFile($0) }) { [weak self] in self?.canPerform("utility.encodeFile") ?? false }
+        dispatcher.register("utility.decodeFile", handler: { [weak self] in self?.decodeFile($0) }) { [weak self] in self?.canPerform("utility.decodeFile") ?? false }
+        dispatcher.register("utility.synchronizeDirectories", handler: { [weak self] in self?.synchronize($0) }) { [weak self] in self?.canPerform("utility.synchronizeDirectories") ?? false }
+        dispatcher.register("utility.findDuplicates", handler: { [weak self] in self?.findDuplicates($0) }) { [weak self] in self?.canPerform("utility.findDuplicates") ?? false }
+        dispatcher.register("mark.copyNames", handler: { [weak self] in self?.copyNames($0) }) { [weak self] in self?.canPerform("mark.copyNames") ?? false }
+        dispatcher.register("mark.copyPaths", handler: { [weak self] in self?.copyPaths($0) }) { [weak self] in self?.canPerform("mark.copyPaths") ?? false }
+        dispatcher.register("mark.copyDetails", handler: { [weak self] in self?.copyDetails($0) }) { [weak self] in self?.canPerform("mark.copyDetails") ?? false }
+        dispatcher.register("mark.saveSelection", handler: { [weak self] in self?.saveSelection($0) }) { [weak self] in self?.canPerform("mark.saveSelection") ?? false }
+        dispatcher.register("mark.loadSelection", handler: { [weak self] in self?.loadSelection($0) }) { [weak self] in self?.canPerform("mark.loadSelection") ?? false }
+        dispatcher.register("mark.restoreClipboardSelection", handler: { [weak self] in self?.restoreSelection($0) }) { [weak self] in self?.canPerform("mark.restoreClipboardSelection") ?? false }
     }
 
     private var pane: PaneViewController { activePane() }
@@ -59,35 +59,41 @@ final class CommanderUtilityMenus: NSObject, NSMenuItemValidation {
         guard case .local(let url) = pane.navigation.location else { return nil }
         return url
     }
-    private var selectedLocalEntries: [(PaneEntry, URL)] {
-        pane.selectedEntries.compactMap { entry in
-            guard case .local(let url) = entry.reference else { return nil }
-            return (entry, url)
+    private var selectedLocalEntries: [PaneEntry] {
+        guard case .local = pane.navigation.location else { return [] }
+        return pane.selectedEntries.filter {
+            if case .local = $0.reference { return true }
+            return false
         }
     }
-    private var files: [URL] { selectedLocalEntries.map { $0.1 } }
+    private var files: [URL] {
+        selectedLocalEntries.compactMap {
+            if case .local(let url) = $0.reference { return url }
+            return nil
+        }
+    }
     private var selectedFileEntries: [FileEntry] {
-        selectedLocalEntries.map { selection in
-            let (entry, url) = selection
+        selectedLocalEntries.compactMap { entry in
+            guard case .local(let url) = entry.reference else { return nil }
             return FileEntry(url: url, name: entry.name, isDirectory: entry.isDirectory,
-                             size: Int64(clamping: entry.size ?? 0), modifiedAt: entry.modifiedAt)
+                             size: Int64(clamping: entry.size ?? 0), modifiedAt: entry.modifiedAt,
+                             attributes: entry.attributes ?? "")
         }
     }
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        guard localDirectory(for: pane) != nil, let action = menuItem.action else { return false }
-        if action == #selector(synchronize(_:)) {
+
+    private func canPerform(_ commandID: String) -> Bool {
+        guard localDirectory != nil else { return false }
+        switch commandID {
+        case "utility.synchronizeDirectories":
             return localDirectory(for: leftPane()) != nil && localDirectory(for: rightPane()) != nil
-        }
-        let requiresOtherPane: [Selector] = [
-            #selector(splitFile(_:)), #selector(combineFiles(_:)),
-            #selector(createSymbolicLink(_:)), #selector(createHardLink(_:)),
-            #selector(encodeFile(_:)), #selector(decodeFile(_:))
-        ]
-        if requiresOtherPane.contains(action) { return localDirectory(for: otherPane()) != nil }
-        if action == #selector(compareFiles(_:)) {
+        case "utility.splitFile", "utility.combineFiles", "utility.createSymbolicLink",
+             "utility.createHardLink", "utility.encodeFile", "utility.decodeFile":
+            return localDirectory(for: otherPane()) != nil
+        case "utility.compareContent":
             return selectedLocalEntries.count >= 2 || localDirectory(for: otherPane()) != nil
+        default:
+            return true
         }
-        return true
     }
     private func showError(_ error: Error) { alert("Operation Failed", error.localizedDescription) }
     private func alert(_ title: String, _ message: String) {

@@ -102,6 +102,9 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
     var viewMode: PaneViewMode { tabs.activeViewMode }
     var isBranchViewActive: Bool { branchState != nil }
+    var isSelectedBranchViewActive: Bool { branchState?.selectedOnly == true }
+    var isShowingOnlySelected: Bool { showOnlySelected }
+    var canCancelBranchListing: Bool { branchState?.isLoading == true }
     var canShowBranchView: Bool { if case .local = navigation.location { true } else { false } }
     var canShowSelectedBranchView: Bool {
         canShowBranchView && selectedEntries.contains { $0.isDirectory && $0.name != ".." }
@@ -112,26 +115,10 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
     var showHiddenFiles: Bool
     var onActivate: (() -> Void)?
-    var onSwitchPane: (() -> Void)?
+    var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
     var onReconnectRemote: ((String) -> Void)?
     var onSortChanged: (() -> Void)?
-    var onCopy: (() -> Void)?
-    var onMove: (() -> Void)?
-    var onRename: (() -> Void)?
-    var onCreateFolder: (() -> Void)?
-    var onTrash: (() -> Void)?
-    var onInspect: (() -> Void)?
-    var onPack: (() -> Void)?
-    var onUnpack: (() -> Void)?
-    var onEdit: (() -> Void)?
-    var onCreateTextFile: (() -> Void)?
-    var onSelectGroup: (() -> Void)?
-    var onUnselectGroup: (() -> Void)?
-    var onInvertSelection: (() -> Void)?
-    var onClipboardCopy: (() -> Void)?
-    var onClipboardCut: (() -> Void)?
-    var onClipboardPaste: ((Bool) -> Void)?
     var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
     var onViewModeChanged: (() -> Void)?
@@ -194,6 +181,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         pathField.placeholderString = "Path"
         pathField.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         pathField.cell?.lineBreakMode = .byTruncatingHead
+        pathField.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        pathField.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
         pathField.delegate = self
         pathField.target = self
         pathField.action = #selector(commitPath(_:))
@@ -269,40 +258,15 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         collectionView.register(PaneCollectionViewItem.self, forItemWithIdentifier: PaneCollectionViewItem.reuseIdentifier)
         collectionView.onActivate = { [weak self] in self?.onActivate?() }
         collectionView.onForwardKey = { [weak self] event in self?.table.keyDown(with: event) }
-        collectionView.onBriefNavigation = { [weak self] event in self?.moveBriefCursor(with: event) ?? false }
         status.setAccessibilityIdentifier("pane-\(paneID)-status")
         table.allowsMultipleSelection = true
         table.onActivate = { [weak self] in self?.onActivate?() }
-        table.onSwitchPane = { [weak self] in self?.onSwitchPane?() }
-        table.onOpen = { [weak self] in self?.openSelected(nil) }
-        table.onCancelBranch = { [weak self] in self?.cancelBranchListing() ?? false }
-        table.onGoUp = { [weak self] in self?.goUp() }
-        table.onQuickLook = { [weak self] in self?.toggleQuickLook() }
-        table.onRefresh = { [weak self] in self?.refresh() }
-        table.onCopy = { [weak self] in self?.onCopy?() }
-        table.onMove = { [weak self] in self?.onMove?() }
-        table.onRename = { [weak self] in self?.onRename?() }
-        table.onMarkCurrent = { [weak self] in self?.toggleCurrentMarkAndAdvance() }
-        table.onEdit = { [weak self] in self?.onEdit?() }
-        table.onCreateTextFile = { [weak self] in self?.onCreateTextFile?() }
-        table.onSelectGroup = { [weak self] in self?.onSelectGroup?() }
-        table.onUnselectGroup = { [weak self] in self?.onUnselectGroup?() }
-        table.onInvertSelection = { [weak self] in self?.onInvertSelection?() }
+        table.onRouteCommand = { [weak self] event in self?.onRouteCommand?(event) ?? false }
         table.registerForDraggedTypes([.fileURL, NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")])
         table.setDraggingSourceOperationMask([.copy, .move], forLocal: true)
         table.setDraggingSourceOperationMask(.copy, forLocal: false)
         tabStrip.onDoubleClickEmpty = { [weak self] in self?.createTab() }
         tabStrip.onReorder = { [weak self] from, to in self?.reorderTab(from: from, to: to) }
-        table.onClipboardCopy = { [weak self] in self?.onClipboardCopy?() }
-        table.onClipboardCut = { [weak self] in self?.onClipboardCut?() }
-        table.onClipboardPaste = { [weak self] move in self?.onClipboardPaste?(move) }
-        table.onOpenInNewTab = { [weak self] other in self?.openUnderCursorInNewTab(inOtherPane: other) }
-        table.onCloseTab = { [weak self] in self?.closeTab() }
-        table.onCreateFolder = { [weak self] in self?.onCreateFolder?() }
-        table.onTrash = { [weak self] in self?.onTrash?() }
-        table.onInspect = { [weak self] in self?.onInspect?() }
-        table.onPack = { [weak self] in self?.onPack?() }
-        table.onUnpack = { [weak self] in self?.onUnpack?() }
         table.doubleAction = #selector(openSelected(_:))
         table.target = self
         scrollView.documentView = table
@@ -346,6 +310,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         status.font = .systemFont(ofSize: 10)
         status.lineBreakMode = .byTruncatingTail
         status.textColor = .secondaryLabelColor
+        status.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        status.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
 
         let stack = NSStackView(views: [tabStrip, header, thumbnailControls, contentHost, status])
         stack.orientation = .vertical
@@ -363,7 +329,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             status.heightAnchor.constraint(equalToConstant: 18),
             thumbnailControls.heightAnchor.constraint(equalToConstant: 26),
             locationMenu.widthAnchor.constraint(equalToConstant: 160),
-            filterField.widthAnchor.constraint(equalToConstant: 120)
+            filterField.widthAnchor.constraint(equalToConstant: 120),
+            pathField.widthAnchor.constraint(lessThanOrEqualToConstant: 120)
         ])
         view = root
         updatePresentation()
@@ -638,7 +605,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         }
     }
     @discardableResult
-    private func cancelBranchListing() -> Bool {
+    func cancelBranchListing() -> Bool {
         guard var state = branchState, state.isLoading else { return false }
         branchTask?.cancel()
         branchTask = nil
@@ -703,26 +670,26 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         updateStatus()
         onCursorChanged?()
     }
-    private func moveBriefCursor(with event: NSEvent) -> Bool {
-        guard tabs.activeViewMode == .brief, branchState == nil else { return false }
+    var canUseBriefNavigation: Bool { tabs.activeViewMode == .brief && branchState == nil }
+    var commandBindingScope: BindingScope { canUseBriefNavigation ? .paneBrief : .pane }
+    func moveBriefCursor(_ direction: KeyDirection, modifiers: KeyModifiers) -> Bool {
+        guard canUseBriefNavigation else { return false }
         let current = currentCursorIndex >= 0 ? currentCursorIndex : 0
         let rowsPerColumn = max(1, Int(collectionView.bounds.height / max(collectionLayout.itemSize.height, 1)))
         let next: Int
-        switch event.keyCode {
-        case 123: next = current - rowsPerColumn
-        case 124: next = current + rowsPerColumn
-        case 125: next = current + 1
-        case 126: next = current - 1
-        default: return false
+        switch direction {
+        case .left: next = current - rowsPerColumn
+        case .right: next = current + rowsPerColumn
+        case .down: next = current + 1
+        case .up: next = current - 1
         }
         guard visibleEntries.indices.contains(next) else { return true }
-        let shift = event.modifierFlags.contains(.shift)
-        if event.modifierFlags.contains(.command) {
+        if modifiers.contains(.command) {
             var indexes = currentSelectedIndexes
             if indexes.contains(next) { indexes.remove(next) } else { indexes.insert(next) }
             setSelectedRows(indexes)
         } else {
-            setSelectedRows(IndexSet(integer: next), extending: shift)
+            setSelectedRows(IndexSet(integer: next), extending: modifiers.contains(.shift))
         }
         return true
     }
@@ -929,7 +896,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         onDropEntries?(references, destination, NSEvent.modifierFlags.contains(.shift))
         return true
     }
-    private func toggleCurrentMarkAndAdvance() {
+    func toggleCurrentMarkAndAdvance() {
         let row = currentCursorIndex >= 0 ? currentCursorIndex : 0
         guard visibleEntries.indices.contains(row) else { return }
         var selected = currentSelectedIndexes
@@ -1117,6 +1084,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     @objc private func chooseRecent(_ sender: NSMenuItem) {
         if let location = sender.representedObject as? PaneLocation { navigate(.openLocation(location)); return }
     }
+
+    func openSelectedEntry() { openSelected(nil) }
 
     @objc private func openSelected(_ sender: Any?) {
         guard let entry = selectedEntries.first ?? cursorEntry else { return }
@@ -1491,6 +1460,9 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         return names.subtracting(foundNames).sorted()
     }
 
+    func selectAllVisibleEntries() {
+        setSelectedRows(IndexSet(visibleEntries.indices.filter { visibleEntries[$0].name != ".." }))
+    }
     func invertSelection() {
         let selected = currentSelectedIndexes
         var indexes = IndexSet()
@@ -1572,6 +1544,9 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             button.tag = index
             button.bezelStyle = .texturedRounded
             button.setButtonType(.pushOnPushOff)
+            button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            button.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
+            button.cell?.lineBreakMode = .byTruncatingTail
             button.state = index == tabs.activeIndex ? .on : .off
             button.onClose = { [weak self] in self?.closeTab(at: index) }
             button.onReorder = { [weak self] source, point in self?.tabStrip.moveTab(from: source, toward: point) }
@@ -1840,7 +1815,7 @@ private final class CommanderPaneCollectionView: NSCollectionView {
     var mode: PaneViewMode = .full
     var onActivate: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
-    var onBriefNavigation: ((NSEvent) -> Bool)?
+
 
     override func mouseDown(with event: NSEvent) {
         onActivate?()
@@ -1849,8 +1824,10 @@ private final class CommanderPaneCollectionView: NSCollectionView {
 
     override func keyDown(with event: NSEvent) {
         onActivate?()
-        if mode == .brief, onBriefNavigation?(event) == true { return }
-        if mode == .thumbnails, [123, 124, 125, 126].contains(event.keyCode) {
+        let isArrow = AppKitKeyBindingAdapter.binding(for: event, scope: .pane).map {
+            if case .arrow = $0.key { true } else { false }
+        } ?? false
+        if mode == .thumbnails, isArrow {
             super.keyDown(with: event)
         } else if let onForwardKey {
             onForwardKey(event)

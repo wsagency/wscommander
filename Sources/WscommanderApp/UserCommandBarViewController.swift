@@ -8,6 +8,7 @@ public protocol UserCommandContextProvider: AnyObject {
 
 @MainActor
 public final class UserCommandBarViewController: NSViewController {
+    private let commandDispatcher: CommandDispatcher
     private let store: UserCommandsStore
     private var commands = try! UserCommands()
     private let stack = NSStackView()
@@ -19,8 +20,11 @@ public final class UserCommandBarViewController: NSViewController {
     public var onCommandsChanged: ((Bool) -> Void)?
     public var hasCommands: Bool { !commands.entries.isEmpty }
 
-    public init(storeURL: URL = UserCommandBarViewController.defaultStoreURL) {
-        store = UserCommandsStore(url: storeURL); super.init(nibName: nil, bundle: nil)
+    init(storeURL: URL = UserCommandBarViewController.defaultStoreURL,
+         commandDispatcher: CommandDispatcher) {
+        self.commandDispatcher = commandDispatcher
+        store = UserCommandsStore(url: storeURL)
+        super.init(nibName: nil, bundle: nil)
         reload()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -76,7 +80,7 @@ public final class UserCommandBarViewController: NSViewController {
     }
     @objc private func configureCommands() {
         guard let parent = view.window else { return }
-        let controller = UserCommandEditorWindowController(store: store)
+        let controller = UserCommandEditorWindowController(store: store, commandDispatcher: commandDispatcher)
         controller.onSaved = { [weak self] in self?.reload() }
         editor = controller
         parent.beginSheet(controller.window!) { [weak self] _ in self?.editor = nil }
@@ -157,6 +161,7 @@ public final class UserCommandBarViewController: NSViewController {
 @MainActor
 private final class UserCommandEditorWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate {
     private let store: UserCommandsStore
+    private let commandDispatcher: CommandDispatcher
     private let table = NSTableView()
     private var entries: [UserCommandEntry] = []
     private var loading = true
@@ -165,10 +170,15 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
     private var activeForm: UserCommandEditWindowController?
     var onSaved: (() -> Void)?
 
-    init(store: UserCommandsStore) {
+    init(store: UserCommandsStore, commandDispatcher: CommandDispatcher) {
         self.store = store
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 390), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.title = "Button Bar Commands"; super.init(window: window); buildUI(); load()
+        self.commandDispatcher = commandDispatcher
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 390),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.title = "Button Bar Commands"
+        super.init(window: window)
+        buildUI()
+        load()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     private func buildUI() {
@@ -192,7 +202,7 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
     @objc private func editCommand() { guard entries.indices.contains(table.selectedRow) else { return }; edit(table.selectedRow) }
     private func edit(_ row: Int?) {
         let existing = row.map { entries[$0] }
-        let form = UserCommandEditWindowController(entry: existing) { [weak self] result in
+        let form = UserCommandEditWindowController(entry: existing, commandDispatcher: commandDispatcher) { [weak self] result in
             guard let self else { return }
             if let row { self.entries[row] = result } else { self.entries.append(result) }
             self.table.reloadData(); self.persist()
@@ -217,7 +227,13 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
 }
 
 @MainActor
-private final class UserCommandEditWindowController: NSWindowController {
+protocol UserCommandDialogCommandTarget: AnyObject {
+    func saveUserCommand()
+    func cancelUserCommand()
+}
+
+@MainActor
+private final class UserCommandEditWindowController: NSWindowController, UserCommandDialogCommandTarget {
     private let titleField = NSTextField(string: "")
     private let symbolField = NSTextField(string: "play.fill")
     private let kind = NSPopUpButton()
@@ -225,37 +241,63 @@ private final class UserCommandEditWindowController: NSWindowController {
     private let parametersField = NSTextField(string: "")
     private let startPathField = NSTextField(string: "")
     private var existing: UserCommandEntry?
+    private let commandDispatcher: CommandDispatcher
     private let completion: (UserCommandEntry) -> Void
     var onClose: (() -> Void)?
-    init(entry: UserCommandEntry?, completion: @escaping (UserCommandEntry) -> Void) {
-        existing = entry; self.completion = completion
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 330), styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = entry == nil ? "Add Button Command" : "Edit Button Command"; super.init(window: window); buildUI(); populate(entry)
+    init(entry: UserCommandEntry?, commandDispatcher: CommandDispatcher,
+         completion: @escaping (UserCommandEntry) -> Void) {
+        existing = entry
+        self.commandDispatcher = commandDispatcher
+        self.completion = completion
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 330),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.title = entry == nil ? "Add Button Command" : "Edit Button Command"
+        super.init(window: window)
+        buildUI()
+        populate(entry)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     private func buildUI() {
         kind.addItems(withTitles: ["Shell command", "Open application", "Internal command"])
         let fields: [(String, NSView)] = [("Title", titleField), ("SF Symbol", symbolField), ("Action", kind), ("Command / path / identifier", commandField), ("Parameter template", parametersField), ("Start in path (optional)", startPathField)]
         let grid = NSGridView(views: fields.map { [NSTextField(labelWithString: $0.0), $0.1] }); grid.rowSpacing = 9; grid.columnSpacing = 10
-        let save = NSButton(title: "Save", target: self, action: #selector(save)); save.keyEquivalent = "\r"
-        let cancel = NSButton(title: "Cancel", target: self, action: #selector(cancel)); cancel.keyEquivalent = "\u{1b}"
+        let save = NSButton(title: "Save", target: self, action: #selector(dispatchSave))
+        let cancel = NSButton(title: "Cancel", target: self, action: #selector(dispatchCancel))
+        applyShortcut(for: "userCommandEditor.save", to: save)
+        applyShortcut(for: "userCommandEditor.cancel", to: cancel)
         let buttons = NSStackView(views: [NSView(), cancel, save]); buttons.orientation = .horizontal; buttons.spacing = 8
         let root = NSStackView(views: [grid, buttons]); root.orientation = .vertical; root.spacing = 12; root.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14); window?.contentView = root
+    }
+    private func applyShortcut(for id: CommandID, to button: NSButton) {
+        guard let binding = commandDispatcher.effectiveBindings(for: id).first(where: { $0.scope == .textEditing }),
+              let equivalent = AppKitKeyBindingAdapter.menuEquivalent(for: binding) else { return }
+        button.keyEquivalent = equivalent.key
+        button.keyEquivalentModifierMask = equivalent.modifiers
     }
     private func populate(_ entry: UserCommandEntry?) {
         guard let entry else { return }; titleField.stringValue = entry.title; symbolField.stringValue = entry.symbolName; parametersField.stringValue = entry.parameterTemplate; startPathField.stringValue = entry.startInPath ?? ""
         switch entry.kind { case .shell(let value): kind.selectItem(at: 0); commandField.stringValue = value; case .openApplication(let value): kind.selectItem(at: 1); commandField.stringValue = value; case .internalCommand(let value): kind.selectItem(at: 2); commandField.stringValue = value }
     }
-    @objc private func save() {
+    @objc private func dispatchSave() { _ = commandDispatcher.invoke("userCommandEditor.save", sender: self) }
+    @objc private func dispatchCancel() { _ = commandDispatcher.invoke("userCommandEditor.cancel", sender: self) }
+    func saveUserCommand() {
         guard !titleField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             NSSound.beep()
             return
         }
         let action: UserCommandKind
-        switch kind.indexOfSelectedItem { case 0: action = .shell(command: commandField.stringValue); case 1: action = .openApplication(bundlePath: commandField.stringValue); default: action = .internalCommand(identifier: commandField.stringValue) }
-        let result = UserCommandEntry(id: existing?.id ?? UUID(), title: titleField.stringValue, symbolName: symbolField.stringValue, kind: action, parameterTemplate: parametersField.stringValue, startInPath: startPathField.stringValue.isEmpty ? nil : startPathField.stringValue)
-        completion(result); finish()
+        switch kind.indexOfSelectedItem {
+        case 0: action = .shell(command: commandField.stringValue)
+        case 1: action = .openApplication(bundlePath: commandField.stringValue)
+        default: action = .internalCommand(identifier: commandField.stringValue)
+        }
+        let result = UserCommandEntry(id: existing?.id ?? UUID(), title: titleField.stringValue,
+                                      symbolName: symbolField.stringValue, kind: action,
+                                      parameterTemplate: parametersField.stringValue,
+                                      startInPath: startPathField.stringValue.isEmpty ? nil : startPathField.stringValue)
+        completion(result)
+        finish()
     }
-    @objc private func cancel() { finish() }
+    func cancelUserCommand() { finish() }
     private func finish() { guard let window else { return }; if let parent = window.sheetParent { parent.endSheet(window) }; window.close(); onClose?() }
 }

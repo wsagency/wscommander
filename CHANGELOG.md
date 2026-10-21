@@ -10,6 +10,8 @@ All notable changes are recorded here. This file has no release or version claim
 - Corrected negative range endpoints and case conversion so end-relative ranges are inclusive and capitalization lowercases each word remainder.
 - Added magic-byte archive detection, bounded ZIP/TAR directory caching, in-process plain TAR indexing/creation, TAR.GZ and gzip stream extraction, and a cancellable bsdtar reader exercised with CPIO fixtures. Broader format coverage, additional pack formats, and in-archive modification remain incomplete.
 - Added Finder/Dock/command-line file opening, `wscommander://open` and `wscommander://reveal` URL handling, and Finder Services declarations.
+- Added a stable Core command registry and shared AppKit dispatcher for menu, toolbar, function-bar, button-bar internal, and scoped keyboard actions. Added Total Commander/macOS Standard presets, editable command bindings, immediate key-equivalent/tooltip/label refresh, and a searchable palette ordered by recent use.
+- Fixed exact-modifier function-key routing: Ctrl+F8 toggles the directory tree without invoking F8 Trash, Shift+F2 opens Compare Directories instead of F2 Rename, Pack is ⌥F5, Unpack is ⌥F9, Edit is F4, and New Text is ⇧F4.
 - Fixed the home-safety runner to terminate its smoke child and remove its owned temporary home on exit, interrupt, and timeout signals.
 - Fixed replace transfers to stage local copies, downloads, uploads, ZIP extraction, and ZIP packing before committing, preserving existing destinations on transfer failure; hardened ZIP extraction with descriptor-relative, no-follow parent traversal.
 - Fixed FTP Unix LIST date parsing for recent-time and older-year entries.

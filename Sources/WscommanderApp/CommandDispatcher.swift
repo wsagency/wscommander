@@ -1,6 +1,10 @@
 import AppKit
 import WscommanderCore
 
+struct CommandMenuInvocation {
+    let commandID: CommandID
+    let payload: Any?
+}
 @MainActor
 final class CommandDispatcher: NSObject, NSMenuItemValidation {
     typealias Handler = @MainActor (Any?) -> Void
@@ -22,6 +26,10 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
     }
 
     var commandRegistry: CommandRegistry { registry }
+    func localizedTitle(for id: CommandID) -> String? {
+        guard let definition = registry.command(id: id) else { return nil }
+        return String(localized: String.LocalizationValue(definition.titleKey))
+    }
 
     func register(_ id: CommandID, handler: @escaping Handler,
                   validator: AdditionalValidator? = nil) {
@@ -40,22 +48,46 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
               definition.availability.evaluate(availabilityProvider()).isAvailable,
               additionalValidators[id]?() != false else { return false }
         handler(sender)
-        settings.recordRecentCommand(id)
+        if definition.surfaces.contains(.palette) { settings.recordRecentCommand(id) }
+        return true
+    }
+    func isAvailable(_ id: CommandID) -> Bool {
+        guard let definition = registry.command(id: id), handlers[id] != nil,
+              definition.availability.evaluate(availabilityProvider()).isAvailable,
+              additionalValidators[id]?() != false else { return false }
         return true
     }
 
     func invoke(_ id: String, sender: Any? = nil) -> Bool { invoke(CommandID(id), sender: sender) }
 
-    @objc func dispatchMenuItem(_ sender: NSMenuItem) {
-        guard let rawID = sender.representedObject as? String else { return }
-        _ = invoke(rawID, sender: sender)
+    @objc func dispatchMenuItem(_ sender: NSMenuItem) { dispatchCommand(sender) }
+
+    @objc func dispatchCommand(_ sender: Any?) {
+        if let item = sender as? NSMenuItem {
+            if let invocation = item.representedObject as? CommandMenuInvocation {
+                _ = invoke(invocation.commandID, sender: invocation.payload)
+            } else if let rawID = item.representedObject as? String {
+                _ = invoke(rawID, sender: item)
+            }
+        } else if let item = sender as? NSToolbarItem {
+            _ = invoke(item.itemIdentifier.rawValue, sender: item)
+        } else if let button = sender as? NSButton, let rawID = button.identifier?.rawValue {
+            _ = invoke(rawID, sender: button)
+        }
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
-        guard let rawID = menuItem.representedObject as? String,
-              let definition = registry.command(id: rawID), handlers[definition.id] != nil,
+        let id: CommandID
+        if let invocation = menuItem.representedObject as? CommandMenuInvocation {
+            id = invocation.commandID
+        } else if let rawID = menuItem.representedObject as? String {
+            id = CommandID(rawID)
+        } else {
+            return false
+        }
+        guard let definition = registry.command(id: id), handlers[id] != nil,
               definition.availability.evaluate(availabilityProvider()).isAvailable,
-              additionalValidators[definition.id]?() != false else { return false }
+              additionalValidators[id]?() != false else { return false }
         return true
     }
 
@@ -66,10 +98,10 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
     }
 
     @discardableResult
-    func route(_ event: NSEvent, scope: BindingScope) -> Bool {
+    func route(_ event: NSEvent, scope: BindingScope, sender: Any? = nil) -> Bool {
         guard let binding = AppKitKeyBindingAdapter.binding(for: event, scope: scope) else { return false }
         for definition in registry.commands where effectiveBindings(for: definition.id).contains(binding) {
-            if invoke(definition.id, sender: event) { return true }
+            if invoke(definition.id, sender: sender ?? event) { return true }
         }
         return false
     }

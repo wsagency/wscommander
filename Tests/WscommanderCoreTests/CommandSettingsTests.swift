@@ -38,10 +38,19 @@ final class KeyBindingTests: XCTestCase {
         XCTAssertTrue(conflicts.contains { $0.firstCommand == ids[2] && $0.reservedReason != nil })
     }
 
-    func testPresetCatalogContainsTCAndMacOSStandardProfiles() {
+    func testPresetCatalogContainsTCAndMacOSStandardProfiles() throws {
         XCTAssertEqual(Set(KeyBindingPreset.allCases), [.totalCommander, .macOSStandard])
         XCTAssertFalse(BuiltInCommands.definitions.isEmpty)
         XCTAssertTrue(BuiltInCommands.definitions.contains { $0.id.rawValue == "file.copy" })
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        XCTAssertEqual(registry.command(id: "file.inspect")?.bindings(for: .macOSStandard),
+                       [KeyBinding(key: .function(3), scope: .pane)])
+        XCTAssertEqual(registry.command(id: "file.copyClipboard")?.bindings(for: .macOSStandard),
+                       [KeyBinding(key: .character("c"), modifiers: [.command], scope: .pane)])
+        let briefUp = KeyBinding(key: .arrow(.up), scope: .paneBrief)
+        XCTAssertTrue(registry.command(id: "pane.cursorUp")?.bindings(for: .totalCommander).contains(briefUp) == true)
+        XCTAssertFalse(registry.command(id: "pane.cursorUp")?.bindings(for: .totalCommander)
+            .contains(KeyBinding(key: .arrow(.up), scope: .pane)) == true)
     }
 }
 

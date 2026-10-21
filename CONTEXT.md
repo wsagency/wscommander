@@ -5,6 +5,9 @@
 - **Archive format** — A container or compression-stream type classified from its content signature, with its filename extension used only to resolve ambiguous signatures.
 - **Authorization** — Permission to access a filesystem location; distinct from knowing or displaying its path.
 - **Compare** — A presentation of differences between two files or directory trees, without implying that either side has been changed.
+- **Command** — A named action a user can invoke through an available interface such as a menu, toolbar, button, shortcut, or command palette.
+- **Command ID** — The stable identity of a built-in command, independent of its localized title and assigned shortcut.
+- **Command palette** — A searchable surface for currently available commands, with recently used commands surfaced first.
 - **Directory listing** — The set of filesystem entries presented for one location.
 - **Entry** — A file, directory, package, or other filesystem object represented in a listing.
 - **File operation** — An action that changes, transfers, inspects, or derives information from one or more filesystem entries.
@@ -13,6 +16,9 @@
 - **Typed selection** — The selected `PaneEntry` values in one pane; their `PaneEntryID` and `PaneEntryReference` preserve provider identity instead of treating every item as a local URL.
 - **Location provider** — A component that gives a supported location its listing and parent/child navigation behavior while reporting the operations that location permits.
 - **Pane location** — A pane address represented as a local directory, an archive and its inner path, or a remote profile identifier and remote path.
+- **Application settings** — Preferences that describe how the application behaves; distinct from workspace state such as pane locations and window geometry.
+- **Key binding** — A key plus an exact modifier set and the focus context in which the key invokes a command.
+- **Keyboard preset** — A named default key-binding profile that can be supplemented by user-assigned bindings.
 - **Pane** — One independently navigable file-list area in the two-panel workspace.
 - **Pane view mode** — A pane’s per-tab presentation of its current entries: Full, Brief, or Thumbnails.
 - **Branch view** — A flat recursive listing rooted at the current local location, with each entry retaining its relative path; selected-only branch view uses selected directories as roots.

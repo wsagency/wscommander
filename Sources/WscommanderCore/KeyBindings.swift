@@ -60,10 +60,13 @@ public enum KeyCode: Codable, Hashable, Sendable {
 public enum BindingScope: String, Codable, CaseIterable, Sendable {
     case application
     case pane
+    case paneBrief
     case commandLine
     case lister
+    case search
     case directoryChooser
     case textEditing
+    case palette
 }
 
 public struct KeyBinding: Codable, Hashable, Sendable {

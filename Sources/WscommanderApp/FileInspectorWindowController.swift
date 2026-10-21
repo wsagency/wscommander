@@ -4,6 +4,7 @@ import WscommanderCore
 
 @MainActor
 final class FileInspectorWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    private let commandDispatcher: CommandDispatcher
     private var url: URL
     private var orderedFileURLs: [URL]
     private var siblingIndex: Int
@@ -40,9 +41,12 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var caseSensitive = false
     private var hexSearch = false
     private var findTask: Task<Void, Never>?
+    var isImageMode: Bool { modeChoice.selectedSegment == 2 }
+    var canAdjustInspectorFont: Bool { modeChoice.selectedSegment == 0 || modeChoice.selectedSegment == 1 }
 
-    init(url: URL, orderedFileURLs: [URL] = []) {
+    init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher) {
         self.url = url.standardizedFileURL
+        self.commandDispatcher = commandDispatcher
         self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
         if let index = orderedFileURLs.firstIndex(where: { $0.standardizedFileURL == url.standardizedFileURL }) { siblingIndex = index }
         else { self.orderedFileURLs = [url.standardizedFileURL] + orderedFileURLs.map(\.standardizedFileURL); siblingIndex = 0 }
@@ -50,7 +54,9 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         window.title = "File Inspector"
         window.minSize = NSSize(width: 680, height: 460)
         super.init(window: window)
-        (window as? ListerWindow)?.onKeyDown = { [weak self] event in self?.handleKey(event) ?? false }
+        (window as? ListerWindow)?.onKeyDown = { [weak self] event in
+            self?.commandDispatcher.route(event, scope: .lister) ?? false
+        }
         window.delegate = self
         buildInterface()
         loadPreview()
@@ -347,38 +353,37 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     @objc private func modeChanged(_ sender: Any?) { renderInspection() }
     @objc private func prefixChanged(_ sender: Any?) { loadPreview() }
     @objc private func fallbackChanged(_ sender: Any?) { loadPreview() }
-    private func handleKey(_ event: NSEvent) -> Bool {
-        let command = event.modifierFlags.contains(.command)
-        let key = event.charactersIgnoringModifiers?.lowercased() ?? ""
-        if key == "\u{1b}" { close(); return true }
-        if key == "n" { moveSibling(1); return true }
-        if key == "p" { moveSibling(-1); return true }
-        if key == "w" { wordWrap.toggle(); textView.textContainer?.widthTracksTextView = wordWrap; return true }
-        if ["1", "2", "3", "4"].contains(key) {
-            modeChoice.selectedSegment = Int(key)! - 1
-            renderInspection()
-            return true
-        }
-        if command && key == "f" { promptFind(); return true }
-        if command && key == "g" { runFind(from: currentOffset &+ 1, backwards: event.modifierFlags.contains(.shift)); return true }
-        if command && key == "l" { promptGoTo(); return true }
-        if modeChoice.selectedSegment == 2 && key == "a" { setImageScale(actualSize: true); return true }
-        if modeChoice.selectedSegment == 2 && key == "f" { setImageScale(actualSize: false); return true }
-        if modeChoice.selectedSegment == 2 && (key == "+" || key == "=" || key == "-") {
-            imageZoom = max(0.1, min(8, imageZoom + (key == "-" ? -0.1 : 0.1)))
-            setImageScale(actualSize: true)
-            return true
-        }
-        if command && (key == "+" || key == "=" || key == "-") {
-            fontSize = max(6, min(48, fontSize + (key == "-" ? -1 : 1)))
-            textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
-            return true
-        }
-        if event.keyCode == 98 { promptFind(); return true }
-        if event.keyCode == 99 { runFind(from: currentOffset &+ 1, backwards: event.modifierFlags.contains(.shift)); return true }
-        if event.keyCode == 121 { loadPage(at: currentOffset &+ UInt64(PagedFileReader.defaultPageSize)); return true }
-        if event.keyCode == 116 { loadPage(at: currentOffset > UInt64(PagedFileReader.defaultPageSize) ? currentOffset - UInt64(PagedFileReader.defaultPageSize) : 0); return true }
-        return false
+    func closeInspector() { close() }
+    func moveToNextFile() { moveSibling(1) }
+    func moveToPreviousFile() { moveSibling(-1) }
+    func toggleInspectorWordWrap() {
+        wordWrap.toggle()
+        textView.textContainer?.widthTracksTextView = wordWrap
+    }
+    func showInspectorFind() { promptFind() }
+    func findNextInInspector(backwards: Bool = false) {
+        runFind(from: currentOffset &+ 1, backwards: backwards)
+    }
+    func showInspectorGoToOffset() { promptGoTo() }
+    func setInspectorMode(_ index: Int) {
+        guard (0..<4).contains(index) else { return }
+        modeChoice.selectedSegment = index
+        renderInspection()
+    }
+    func showImageActualSize() { setImageScale(actualSize: true) }
+    func fitInspectorImage() { setImageScale(actualSize: false) }
+    func zoomInspectorImage(by delta: CGFloat) {
+        imageZoom = max(0.1, min(8, imageZoom + delta))
+        setImageScale(actualSize: true)
+    }
+    func changeInspectorFontSize(by delta: CGFloat) {
+        fontSize = max(6, min(48, fontSize + delta))
+        textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+    }
+    func loadNextInspectorPage() { loadPage(at: currentOffset &+ UInt64(PagedFileReader.defaultPageSize)) }
+    func loadPreviousInspectorPage() {
+        let pageSize = UInt64(PagedFileReader.defaultPageSize)
+        loadPage(at: currentOffset > pageSize ? currentOffset - pageSize : 0)
     }
 
     private func moveSibling(_ delta: Int) {
