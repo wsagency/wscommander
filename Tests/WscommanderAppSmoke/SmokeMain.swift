@@ -1725,7 +1725,7 @@ private final class AppKitSmoke {
             advance(25)
         case 25:
             guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
-                  let delete = findButton(sheetContent, title: "Delete") else { return }
+                  let delete = findButton(sheetContent, title: "Permanently Delete") else { return }
             delete.performClick(nil)
             advance(26)
         case 26:
