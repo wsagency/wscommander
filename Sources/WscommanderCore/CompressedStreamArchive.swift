@@ -1,3 +1,4 @@
+import Compression
 import Darwin
 import Foundation
 
@@ -62,18 +63,23 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
             throw CorePOSIXError(code: errno, path: output.path)
         }
 
-        let tool: String
-        switch format {
-        case .gzip: tool = "/usr/bin/gzip"
-        case .xz: tool = "/usr/bin/xz"
-        case .bzip2: tool = "/usr/bin/bzip2"
-        default: throw ArchiveProviderError.unsupportedFormat(format.rawValue)
-        }
-        guard FileManager.default.isExecutableFile(atPath: tool) else {
-            throw ArchiveProviderError.unsupportedFormat(format.rawValue)
-        }
         do {
-            try ProcessGroupRunner.runToFile(executable: tool, arguments: ["-dc", "--", url.path], outputURL: output)
+            let size: UInt64
+            if format == .xz {
+                size = try decodeXZ(to: output, path: relativePath, progress: progress)
+            } else {
+                let tool = format == .gzip ? "/usr/bin/gzip" : "/usr/bin/bzip2"
+                guard FileManager.default.isExecutableFile(atPath: tool) else {
+                    throw ArchiveProviderError.unsupportedFormat(format.rawValue)
+                }
+                try ProcessGroupRunner.runToFile(
+                    executable: tool, arguments: ["-dc", "--", url.path], outputURL: output
+                )
+                size = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber)?
+                    .uint64Value ?? 0
+            }
+            progress?(relativePath, size, size)
+            return ArchiveExtractionResult(extracted: [relativePath], skipped: [])
         } catch {
             try? FileManager.default.removeItem(at: output)
             if let error = error as? ProcessGroupRunnerError,
@@ -83,9 +89,85 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
             }
             throw error
         }
-        let size = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber)?.uint64Value ?? 0
-        progress?(relativePath, size, size)
-        return ArchiveExtractionResult(extracted: [relativePath], skipped: [])
+    }
+
+    private func decodeXZ(
+        to output: URL,
+        path: String,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)?
+    ) throws -> UInt64 {
+        let inputDescriptor = open(url.path, O_RDONLY)
+        guard inputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        defer { _ = close(inputDescriptor) }
+        let outputDescriptor = open(output.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
+        guard outputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: output.path) }
+        defer { _ = close(outputDescriptor) }
+
+        let bufferSize = 64 * 1024
+        let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        let outputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer {
+            inputBuffer.deallocate()
+            outputBuffer.deallocate()
+        }
+        var stream = compression_stream(
+            dst_ptr: outputBuffer, dst_size: bufferSize,
+            src_ptr: UnsafePointer(inputBuffer), src_size: 0, state: nil
+        )
+        guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZMA) != COMPRESSION_STATUS_ERROR else {
+            throw ArchiveError.invalidArchive("cannot initialize xz decoder")
+        }
+        defer { compression_stream_destroy(&stream) }
+
+        var inputFinished = false
+        var ended = false
+        var outputBytes: UInt64 = 0
+        while !ended {
+            try Task.checkCancellation()
+            if stream.src_size == 0 && !inputFinished {
+                let count = Darwin.read(inputDescriptor, inputBuffer, bufferSize)
+                if count < 0 {
+                    if errno == EINTR { continue }
+                    throw CorePOSIXError(code: errno, path: url.path)
+                }
+                if count == 0 {
+                    inputFinished = true
+                } else {
+                    stream.src_ptr = UnsafePointer(inputBuffer)
+                    stream.src_size = count
+                }
+            }
+
+            let previousSourceSize = stream.src_size
+            stream.dst_ptr = outputBuffer
+            stream.dst_size = bufferSize
+            let flags = inputFinished ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+            let status = compression_stream_process(&stream, flags)
+            let produced = bufferSize - stream.dst_size
+            if produced > 0 {
+                var offset = 0
+                while offset < produced {
+                    try Task.checkCancellation()
+                    let count = Darwin.write(outputDescriptor, outputBuffer.advanced(by: offset), produced - offset)
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        throw CorePOSIXError(code: errno, path: output.path)
+                    }
+                    guard count > 0 else { throw ArchiveError.invalidArchive("xz output write made no progress") }
+                    offset += count
+                }
+                outputBytes += UInt64(produced)
+                progress?(path, outputBytes, 0)
+            }
+            if status == COMPRESSION_STATUS_END {
+                ended = true
+            } else if status == COMPRESSION_STATUS_ERROR {
+                throw ArchiveError.invalidArchive("xz decoding failed")
+            } else if stream.src_size == previousSourceSize && produced == 0 {
+                throw ArchiveError.invalidArchive(inputFinished ? "truncated xz stream" : "xz decoder made no progress")
+            }
+        }
+        return outputBytes
     }
 
     private static func outputName(for url: URL, format: ArchiveFormat) -> String {

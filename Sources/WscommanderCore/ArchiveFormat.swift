@@ -181,6 +181,7 @@ public enum ArchiveError: Error, LocalizedError, Sendable {
     case encrypted(String)
     case invalidArchive(String)
     case conflict(String)
+    case unsupportedEntry(String)
 
     public var errorDescription: String? {
         switch self {
@@ -190,6 +191,8 @@ public enum ArchiveError: Error, LocalizedError, Sendable {
             "Invalid archive: \(message)"
         case .conflict(let path):
             "Archive output already exists: \(path)"
+        case .unsupportedEntry(let message):
+            "Cannot extract archive entry: \(message)"
         }
     }
 }

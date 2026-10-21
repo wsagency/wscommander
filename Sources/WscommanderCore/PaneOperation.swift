@@ -809,14 +809,31 @@ private extension PaneFileOperations {
             _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
         case .tar:
             let archive = try await cache.tarArchive(at: archiveURL)
-            let selected = selectArchiveEntries(
-                archive.entries, path: path, mask: options.fileMask,
-                entryPath: { $0.path }, isDirectory: { $0.isDirectory }
-            )
-            guard !selected.isEmpty else {
-                throw TarArchiveError.invalidArchive("archive entry not found: \(path)")
+            if archive.entries.contains(where: { $0.path.contains("\u{fffd}") }) {
+                let reader = try await cache.bsdtarArchive(at: archiveURL, format: .tar)
+                let selected = selectArchiveEntries(
+                    reader.entries, path: path, mask: options.fileMask,
+                    entryPath: { $0.path }, isDirectory: { $0.isDirectory }
+                )
+                guard !selected.isEmpty else {
+                    throw TarArchiveError.invalidArchive("archive entry not found: \(path)")
+                }
+                let mask = options.fileMask.trimmingCharacters(in: .whitespacesAndNewlines)
+                if path.isEmpty && (mask.isEmpty || mask == "*") {
+                    _ = try reader.extract(nil, to: staging, conflict: .fail, progress: progress)
+                } else {
+                    _ = try reader.extract(selected, to: staging, conflict: .fail, progress: progress)
+                }
+            } else {
+                let selected = selectArchiveEntries(
+                    archive.entries, path: path, mask: options.fileMask,
+                    entryPath: { $0.path }, isDirectory: { $0.isDirectory }
+                )
+                guard !selected.isEmpty else {
+                    throw TarArchiveError.invalidArchive("archive entry not found: \(path)")
+                }
+                _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
             }
-            _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
         case let format? where format == .gzip || format == .xz || format == .bzip2:
             let archive = try await cache.streamArchive(at: archiveURL, format: format)
             let selected = selectArchiveEntries(

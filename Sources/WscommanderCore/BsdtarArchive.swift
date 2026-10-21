@@ -8,15 +8,18 @@ public struct BsdtarEntry: Sendable, Equatable {
     public let isDirectory: Bool
     public let isSymlink: Bool
     public let isEncrypted: Bool
+    public let isLatin1FallbackName: Bool
+    public var isIndividuallyExtractable: Bool { !isLatin1FallbackName }
 
     public init(path: String, size: UInt64, modificationDate: Date?, isDirectory: Bool,
-                isSymlink: Bool, isEncrypted: Bool = false) {
+                isSymlink: Bool, isEncrypted: Bool = false, isLatin1FallbackName: Bool = false) {
         self.path = path
         self.size = size
         self.modificationDate = modificationDate
         self.isDirectory = isDirectory
         self.isSymlink = isSymlink
         self.isEncrypted = isEncrypted
+        self.isLatin1FallbackName = isLatin1FallbackName
     }
 }
 
@@ -27,7 +30,7 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
     public let entries: [BsdtarEntry]
 
     public init(url: URL, format: ArchiveFormat) throws {
-        guard Self.isProcessBacked(format) else {
+        guard format == .tar || Self.isProcessBacked(format) else {
             throw ArchiveProviderError.unsupportedFormat(format.rawValue)
         }
         self.url = url
@@ -77,7 +80,13 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
         conflict _: ArchiveConflictPolicy,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveExtractionResult {
+        let extractAll = selected == nil
         let chosen = selected ?? entries
+        if !extractAll, let entry = chosen.first(where: \.isLatin1FallbackName) {
+            throw ArchiveError.unsupportedEntry(
+                "\(entry.path) has a non-UTF-8 name shown using a Latin-1 fallback. Extract the whole archive instead."
+            )
+        }
         try ArchiveStagingDirectory.prepare(destination)
         var extracted: [String] = []
         var patterns: [String] = []
@@ -95,13 +104,18 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
                 }
             }
             guard !entry.isEncrypted else { throw ArchiveError.encrypted(path) }
-            patterns.append(Self.escapePattern(path))
+            if !extractAll { patterns.append(Self.escapePattern(path)) }
             extracted.append(path)
             progress?(path, 0, entry.size)
         }
-        guard !patterns.isEmpty else { return ArchiveExtractionResult(extracted: [], skipped: []) }
-        var arguments = ["-xf", url.path, "-C", destination.path, "--no-same-owner", "--no-same-permissions", "--"]
-        arguments.append(contentsOf: patterns)
+        guard extractAll ? !chosen.isEmpty : !patterns.isEmpty else {
+            return ArchiveExtractionResult(extracted: [], skipped: [])
+        }
+        var arguments = ["-xf", url.path, "-C", destination.path, "--no-same-owner", "--no-same-permissions"]
+        if extractAll, entries.contains(where: \.isLatin1FallbackName) {
+            arguments.append("--options=hdrcharset=ISO-8859-1")
+        }
+        if !extractAll { arguments.append("--"); arguments.append(contentsOf: patterns) }
         do {
             _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar", arguments: arguments, outputLimit: 1024 * 1024)
         } catch let error as ProcessGroupRunnerError {
@@ -128,6 +142,11 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
         }
     }
 
+    private struct MtreeToken {
+        let value: String
+        let isLatin1Fallback: Bool
+    }
+
     private static func parseMtree(_ data: Data) throws -> [BsdtarEntry] {
         guard let text = String(data: data, encoding: .utf8) else {
             throw TarArchiveError.invalidArchive("mtree listing is not valid UTF-8")
@@ -138,29 +157,32 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
             guard !raw.isEmpty, !raw.hasPrefix("#") else { continue }
             let tokens = try tokenizeMtree(raw)
             guard let encodedPath = tokens.first else { continue }
-            var path = encodedPath
+            var path = encodedPath.value
             if path.hasPrefix("./") { path.removeFirst(2) }
             let safePath = try safeRelative(path)
             var attributes: [String: String] = [:]
             for token in tokens.dropFirst() {
-                guard let equals = token.firstIndex(of: "=") else { continue }
-                attributes[String(token[..<equals])] = String(token[token.index(after: equals)...])
+                let value = token.value
+                guard let equals = value.firstIndex(of: "=") else { continue }
+                attributes[String(value[..<equals])] = String(value[value.index(after: equals)...])
             }
             let type = attributes["type"] ?? "file"
             let isDirectory = type == "dir"
             let isSymlink = type == "link" || type == "symlink"
             let size = UInt64(attributes["size"] ?? "0") ?? 0
             let modified = attributes["time"].flatMap(Double.init).map(Date.init(timeIntervalSince1970:))
-            entries.append(BsdtarEntry(path: safePath + (isDirectory && !safePath.isEmpty ? "/" : ""),
-                                       size: size, modificationDate: modified,
-                                       isDirectory: isDirectory, isSymlink: isSymlink))
+            entries.append(BsdtarEntry(
+                path: safePath + (isDirectory && !safePath.isEmpty ? "/" : ""),
+                size: size, modificationDate: modified, isDirectory: isDirectory,
+                isSymlink: isSymlink, isLatin1FallbackName: encodedPath.isLatin1Fallback
+            ))
         }
         return entries
     }
 
-    private static func tokenizeMtree(_ line: String) throws -> [String] {
+    private static func tokenizeMtree(_ line: String) throws -> [MtreeToken] {
         let input = Array(line.utf8)
-        var tokens: [String] = []
+        var tokens: [MtreeToken] = []
         var bytes: [UInt8] = []
         var index = 0
         while index < input.count {
@@ -201,11 +223,14 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
         return tokens
     }
 
-    private static func decodeMtreeToken(_ bytes: [UInt8]) throws -> String {
-        guard let value = String(bytes: bytes, encoding: .utf8) else {
-            throw TarArchiveError.invalidArchive("mtree name is not valid UTF-8")
+    private static func decodeMtreeToken(_ bytes: [UInt8]) throws -> MtreeToken {
+        if let value = String(bytes: bytes, encoding: .utf8) {
+            return MtreeToken(value: value, isLatin1Fallback: false)
         }
-        return value
+        guard let value = String(bytes: bytes, encoding: .isoLatin1) else {
+            throw TarArchiveError.invalidArchive("mtree token cannot be decoded")
+        }
+        return MtreeToken(value: value, isLatin1Fallback: true)
     }
 
     private static func escapePattern(_ path: String) -> String {

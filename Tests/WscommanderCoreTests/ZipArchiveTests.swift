@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import WscommanderCore
 
@@ -64,6 +65,40 @@ final class ZipArchiveTests: XCTestCase {
             }
         }
     }
+    func testSevenZipArchiveListsAndExtractsSelectedAndAllEntries() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let nested = source.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+        let selectedBytes = Data("selected 7z payload".utf8)
+        let untouchedBytes = Data("untouched 7z payload".utf8)
+        try selectedBytes.write(to: source.appendingPathComponent("selected.txt"))
+        try untouchedBytes.write(to: nested.appendingPathComponent("untouched.txt"))
+        let archiveURL = root.appendingPathComponent("fixture.7z")
+        _ = try BsdtarArchiveWriter.create(
+            from: [source], at: archiveURL, options: ArchivePackOptions(format: .sevenZip)
+        )
+
+        let reader = try BsdtarArchiveReader(url: archiveURL, format: .sevenZip)
+        let selected = try XCTUnwrap(reader.entries.first { $0.path == "source/selected.txt" })
+        XCTAssertTrue(reader.entries.contains { $0.path == "source/nested/untouched.txt" })
+
+        let selectedDestination = root.appendingPathComponent("selected-out", isDirectory: true)
+        _ = try reader.extract([selected], to: selectedDestination, conflict: .fail, progress: nil)
+        XCTAssertEqual(try Data(contentsOf: selectedDestination.appendingPathComponent("source/selected.txt")),
+                       selectedBytes)
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: selectedDestination.appendingPathComponent("source/nested/untouched.txt").path
+        ))
+
+        let allDestination = root.appendingPathComponent("all-out", isDirectory: true)
+        _ = try reader.extract(nil, to: allDestination, conflict: .fail, progress: nil)
+        XCTAssertEqual(try Data(contentsOf: allDestination.appendingPathComponent("source/selected.txt")),
+                       selectedBytes)
+        XCTAssertEqual(try Data(contentsOf: allDestination.appendingPathComponent("source/nested/untouched.txt")),
+                       untouchedBytes)
+    }
+
 
     func testBsdtarReadsCompressedTarFormatsAvailableOnHost() throws {
         let (root, source) = try fixture()
@@ -304,6 +339,91 @@ final class ZipArchiveTests: XCTestCase {
         _ = try archive.extract([entry], to: destination, conflict: .fail, progress: nil)
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(entry.path)), payload)
     }
+    func testBsdtarReadsAndExtractsXARFixture() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data("XAR fixture payload".utf8)
+        try payload.write(to: source.appendingPathComponent("payload.txt"))
+        let archiveURL = root.appendingPathComponent("fixture.xar")
+        do {
+            _ = try ProcessGroupRunner.run(
+                executable: "/usr/bin/tar",
+                arguments: ["-cf", archiveURL.path, "--format=xar", "--disable-copyfile", "-C", root.path, "source"]
+            )
+        } catch {
+            throw XCTSkip("The host /usr/bin/tar cannot create XAR fixtures: \(error.localizedDescription)")
+        }
+        let format = try XCTUnwrap(ArchiveFormat.detect(at: archiveURL))
+        XCTAssertEqual(format, .xar)
+        let archive = try BsdtarArchiveReader(url: archiveURL, format: format)
+        let entry = try XCTUnwrap(archive.entries.first { $0.path == "source/payload.txt" })
+        let destination = root.appendingPathComponent("xar-staged", isDirectory: true)
+        _ = try archive.extract([entry], to: destination, conflict: .fail, progress: nil)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(entry.path)), payload)
+    }
+
+    func testBsdtarReadsAndExtractsISO9660Fixture() throws {
+        let (root, source) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data("ISO9660 fixture payload".utf8)
+        try payload.write(to: source.appendingPathComponent("payload.txt"))
+        let archiveURL = root.appendingPathComponent("fixture.iso")
+        do {
+            _ = try ProcessGroupRunner.run(
+                executable: "/usr/bin/hdiutil",
+                arguments: ["makehybrid", "-iso", "-joliet", "-o", archiveURL.path, source.path]
+            )
+        } catch {
+            throw XCTSkip("hdiutil makehybrid could not create an ISO9660 fixture: \(error.localizedDescription)")
+        }
+        let format = try XCTUnwrap(ArchiveFormat.detect(at: archiveURL))
+        XCTAssertEqual(format, .iso9660)
+        let archive = try BsdtarArchiveReader(url: archiveURL, format: format)
+        let entry = try XCTUnwrap(archive.entries.first { $0.path.lowercased().hasSuffix("payload.txt") })
+        let destination = root.appendingPathComponent("iso-staged", isDirectory: true)
+        _ = try archive.extract([entry], to: destination, conflict: .fail, progress: nil)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent(entry.path)), payload)
+    }
+    func testBsdtarKeepsLatin1TarNameVisibleAndExtractAllWorks() async throws {
+        let (root, _) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archiveURL = root.appendingPathComponent("latin1.tar")
+        let memberName = [UInt8](arrayLiteral: 0x63, 0x61, 0x66, 0xe9, 0x2e, 0x74, 0x78, 0x74)
+        let payload = Data("raw Latin-1 member bytes".utf8)
+        try writeRawUstarArchive(at: archiveURL, name: memberName, payload: payload)
+
+        let reader = try BsdtarArchiveReader(url: archiveURL, format: .tar)
+        let entry = try XCTUnwrap(reader.entries.first)
+        XCTAssertEqual(entry.path, "café.txt")
+        XCTAssertTrue(entry.isLatin1FallbackName)
+        XCTAssertFalse(entry.isIndividuallyExtractable)
+        let listing = try await ArchivePaneLocationProvider().list(
+            .archive(archiveURL: archiveURL, innerPath: "")
+        )
+        XCTAssertEqual(listing.entries.map(\.name), ["café.txt"])
+        XCTAssertEqual(
+            listing.entries.first?.attributes,
+            "Latin-1 fallback; individual extraction unavailable"
+        )
+        let individualDestination = root.appendingPathComponent("individual-staged", isDirectory: true)
+        XCTAssertThrowsError(
+            try reader.extract([entry], to: individualDestination, conflict: .fail, progress: nil)
+        ) { error in
+            guard case ArchiveError.unsupportedEntry(let message) = error else {
+                return XCTFail("Expected an explicit non-UTF-8 extraction error, got \(error)")
+            }
+            XCTAssertTrue(message.contains("Extract the whole archive"))
+        }
+        let destination = root.appendingPathComponent("all-staged", isDirectory: true)
+        _ = try reader.extract(nil, to: destination, conflict: .fail, progress: nil)
+        let extractedNames = try FileManager.default.contentsOfDirectory(atPath: destination.path)
+        XCTAssertEqual(extractedNames.count, 1)
+        XCTAssertEqual(
+            try Data(contentsOf: destination.appendingPathComponent(try XCTUnwrap(extractedNames.first))),
+            payload
+        )
+    }
+
     func testBsdtarCreatesEscapingSymlinkWithoutWritingOutsideStage() throws {
         let (root, source) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -650,6 +770,35 @@ final class ZipArchiveTests: XCTestCase {
         } catch {
             XCTFail("Unexpected archive creation error: \(error)")
         }
+    }
+
+    private func writeRawUstarArchive(at url: URL, name: [UInt8], payload: Data) throws {
+        precondition(name.count < 100)
+        var header = Data(repeating: 0, count: 512)
+        header.replaceSubrange(0..<name.count, with: Data(name))
+        func putOctal(_ value: UInt64, offset: Int, length: Int) {
+            let text = String(format: "%0*llo", length - 1, value)
+            header.replaceSubrange(offset..<(offset + length - 1), with: Data(text.utf8.suffix(length - 1)))
+            header[offset + length - 1] = 0
+        }
+        putOctal(0o644, offset: 100, length: 8)
+        putOctal(0, offset: 108, length: 8)
+        putOctal(0, offset: 116, length: 8)
+        putOctal(UInt64(payload.count), offset: 124, length: 12)
+        putOctal(0, offset: 136, length: 12)
+        for index in 148..<156 { header[index] = 32 }
+        header[156] = 48
+        header.replaceSubrange(257..<263, with: Data([117, 115, 116, 97, 114, 0]))
+        header.replaceSubrange(263..<265, with: Data("00".utf8))
+        let checksum = header.reduce(UInt64(0)) { $0 + UInt64($1) }
+        header.replaceSubrange(148..<154, with: Data(String(format: "%06o", checksum).utf8))
+        header[154] = 0
+        header[155] = 32
+        var archive = header
+        archive.append(payload)
+        let padding = (512 - payload.count % 512) % 512
+        archive.append(Data(repeating: 0, count: padding + 1024))
+        try archive.write(to: url)
     }
 
     private func fixture() throws -> (URL, URL) {

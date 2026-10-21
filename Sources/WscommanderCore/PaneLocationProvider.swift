@@ -146,14 +146,30 @@ public struct ArchivePaneLocationProvider: PaneLocationProvider {
             }
         case .tar:
             let archive = try await cache.tarArchive(at: url)
-            entries = archive.children(of: inner).map { item in
-                let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
-                let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
-                return PaneEntry(id: .archive(url.standardizedFileURL.path, path),
-                                 reference: .archive(archiveURL: url, path: path),
-                                 name: path.split(separator: "/").last.map(String.init) ?? path,
-                                 kind: kind, size: item.size, modifiedAt: item.modificationDate,
-                                 attributes: nil)
+            if archive.entries.contains(where: { $0.path.contains("\u{fffd}") }) {
+                let bsdtar = try await cache.bsdtarArchive(at: url, format: .tar)
+                entries = bsdtar.children(of: inner).map { item in
+                    let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
+                    let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
+                    return PaneEntry(
+                        id: .archive(url.standardizedFileURL.path, path),
+                        reference: .archive(archiveURL: url, path: path),
+                        name: path.split(separator: "/").last.map(String.init) ?? path,
+                        kind: kind, size: item.size, modifiedAt: item.modificationDate,
+                        attributes: item.isLatin1FallbackName
+                            ? "Latin-1 fallback; individual extraction unavailable" : nil
+                    )
+                }
+            } else {
+                entries = archive.children(of: inner).map { item in
+                    let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
+                    let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
+                    return PaneEntry(id: .archive(url.standardizedFileURL.path, path),
+                                     reference: .archive(archiveURL: url, path: path),
+                                     name: path.split(separator: "/").last.map(String.init) ?? path,
+                                     kind: kind, size: item.size, modifiedAt: item.modificationDate,
+                                     attributes: nil)
+                }
             }
         case let format? where format == .gzip || format == .xz || format == .bzip2:
             let archive = try await cache.streamArchive(at: url, format: format)
@@ -174,7 +190,8 @@ public struct ArchivePaneLocationProvider: PaneLocationProvider {
                                  reference: .archive(archiveURL: url, path: path),
                                  name: path.split(separator: "/").last.map(String.init) ?? path,
                                  kind: kind, size: item.size, modifiedAt: item.modificationDate,
-                                 attributes: nil)
+                                 attributes: item.isLatin1FallbackName
+                                    ? "Latin-1 fallback; individual extraction unavailable" : nil)
             }
         default:
             throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")

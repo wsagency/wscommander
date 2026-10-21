@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 import XCTest
 @testable import WscommanderCore
@@ -153,6 +154,46 @@ final class PaneLocationTests: XCTestCase {
         await queue.waitUntilFinished(id)
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("notes.txt")), payload)
     }
+    func testStandaloneXZAndBzip2StreamsListAndExtractVirtualFiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data(String(repeating: "compressed stream fixture ", count: 128).utf8)
+        let source = root.appendingPathComponent("notes.txt")
+        try payload.write(to: source)
+        let xzURL = root.appendingPathComponent("notes.txt.xz")
+        var encoded = [UInt8](repeating: 0, count: payload.count + 4096)
+        let encodedCount = payload.withUnsafeBytes { sourceBytes in
+            encoded.withUnsafeMutableBufferPointer { destinationBytes in
+                compression_encode_buffer(
+                    destinationBytes.baseAddress!, destinationBytes.count,
+                    sourceBytes.baseAddress!.assumingMemoryBound(to: UInt8.self), sourceBytes.count,
+                    nil, COMPRESSION_LZMA
+                )
+            }
+        }
+        guard encodedCount > 0 else { throw XCTSkip("Compression could not create an LZMA fixture.") }
+        try Data(encoded.prefix(encodedCount)).write(to: xzURL)
+
+        let bzip2 = "/usr/bin/bzip2"
+        guard FileManager.default.isExecutableFile(atPath: bzip2) else {
+            throw XCTSkip("The host does not provide /usr/bin/bzip2.")
+        }
+        let bzip2URL = root.appendingPathComponent("notes.txt.bz2")
+        try ProcessGroupRunner.runToFile(executable: bzip2, arguments: ["-c", source.path], outputURL: bzip2URL)
+
+        let provider = ArchivePaneLocationProvider()
+        for (format, archiveURL) in [(ArchiveFormat.xz, xzURL), (.bzip2, bzip2URL)] {
+            XCTAssertEqual(try ArchiveFormat.detect(at: archiveURL), format)
+            let listing = try await provider.list(.archive(archiveURL: archiveURL, innerPath: ""))
+            XCTAssertEqual(listing.entries.map(\.name), ["notes.txt"])
+            let destination = root.appendingPathComponent("unpacked-\(format.rawValue)", isDirectory: true)
+            let reader = try CompressedStreamArchiveReader(url: archiveURL, format: format)
+            _ = try reader.extract(nil, to: destination, conflict: .fail, progress: nil)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("notes.txt")), payload)
+        }
+    }
+
 
 
     func testRemoteParentNormalizationAndTypedWorkspaceV6HasNoSecrets() throws {
@@ -630,6 +671,66 @@ final class PaneLocationTests: XCTestCase {
         _ = try reader.extract(nil, to: destination, conflict: .fail, progress: nil)
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("tree/keep.txt")), keptPayload)
     }
+    func testTarXZAndTarBzip2SupportQueuedAddDeleteAndSystemExtraction() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+        let keptBytes = Data("preserved compressed member".utf8)
+        let removedBytes = Data("remove this member".utf8)
+        let addedBytes = Data("added through F5".utf8)
+        try keptBytes.write(to: source.appendingPathComponent("keep.txt"))
+        try removedBytes.write(to: source.appendingPathComponent("remove.txt"))
+        let addedURL = root.appendingPathComponent("added.txt")
+        try addedBytes.write(to: addedURL)
+        let remote = RemotePaneLocationProvider(profiles: []) { _ in StubRemoteFileSystem() }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: remote))
+
+        for (format, ext) in [(ArchiveFormat.tarXZ, "tar.xz"), (.tarBzip2, "tar.bz2")] {
+            let archiveURL = root.appendingPathComponent("fixture.\(ext)")
+            _ = try BsdtarArchiveWriter.create(
+                from: [source], at: archiveURL, options: ArchivePackOptions(format: format)
+            )
+
+            let addID = await queue.enqueue(.copy(
+                [.local(addedURL)], to: .archive(archiveURL: archiveURL, innerPath: "tree")
+            ))
+            await queue.waitUntilFinished(addID)
+            let addedOperation = await queue.paneSnapshot()?.operations.first { $0.id == addID }
+            XCTAssertEqual(addedOperation?.state, .completed)
+
+            let deleteID = await queue.enqueue(.delete([
+                .archive(archiveURL: archiveURL, path: "tree/remove.txt")
+            ]))
+            await queue.waitUntilFinished(deleteID)
+            let deletedOperation = await queue.paneSnapshot()?.operations.first { $0.id == deleteID }
+            XCTAssertEqual(deletedOperation?.state, .completed)
+
+            let listing = try ProcessGroupRunner.run(
+                executable: "/usr/bin/tar", arguments: ["-tf", archiveURL.path]
+            )
+            let paths = Set(String(decoding: listing, as: UTF8.self).split(whereSeparator: \.isNewline).map { path in
+                path.hasPrefix("./") ? String(path.dropFirst(2)) : String(path)
+            })
+            XCTAssertTrue(paths.contains("tree/keep.txt"))
+            XCTAssertTrue(paths.contains("tree/added.txt"))
+            XCTAssertFalse(paths.contains("tree/remove.txt"))
+
+            let destination = root.appendingPathComponent("extracted-\(format.rawValue)", isDirectory: true)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            _ = try ProcessGroupRunner.run(
+                executable: "/usr/bin/tar",
+                arguments: ["-xf", archiveURL.path, "-C", destination.path]
+            )
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("tree/keep.txt")), keptBytes)
+            XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("tree/added.txt")), addedBytes)
+            XCTAssertFalse(FileManager.default.fileExists(
+                atPath: destination.appendingPathComponent("tree/remove.txt").path
+            ))
+        }
+    }
+
     func testLateRemoteConflictNeedsExplicitReplaceBeforeRetry() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
