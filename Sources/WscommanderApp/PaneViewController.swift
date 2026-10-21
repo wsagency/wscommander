@@ -1283,7 +1283,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         QLThumbnailGenerator.shared.cancel(pending.request)
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !usesCollectionPresentation, !isUpdatingVisibleRows else { return }
+        guard !usesCollectionPresentation, !isUpdatingVisibleRows, !isUpdatingCollectionSelection else { return }
         onActivate?()
         let indexes = table.selectedRowIndexes
         updateSelectedStatistics(for: indexes)

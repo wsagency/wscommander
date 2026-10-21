@@ -1575,18 +1575,30 @@ private final class AppKitSmoke {
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner == "archive-source",
                   panes[0].cursorEntry?.name == "..",
                   let row = rowIndex(named: "archive-payload.txt", in: leftTable) else { return }
+            if operationsWindow?.isVisible != true {
+                guard let operations = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+                      let action = operations.action,
+                      application.sendAction(action, to: operations.target, from: operations) else {
+                    fail("Could not open the Operations panel before archive extraction.", timer: timer)
+                    return
+                }
+            }
             panes[0].onActivate?()
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: f5Event(for: window))
             advance(4)
         case 4:
             let extracted = smokeOutput.appendingPathComponent("archive-source/archive-payload.txt")
-            guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8) else { return }
+            guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8),
+                  operationState(named: "archive-payload.txt", in: operationsTable) == "Completed" else { return }
             if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
                 guard acknowledgeOperationSummary(in: window) else { return }
             }
-            guard let parent = rowIndex(named: "..", in: leftTable) else { return }
-            leftTable.selectRowIndexes(IndexSet(integer: parent), byExtendingSelection: false)
+            guard rowIndex(named: "..", in: leftTable) != nil else { return }
+            panes[0].onActivate?()
+            _ = panes[0].selectEntries(named: [".."])
+            guard panes[0].cursorEntry?.name == ".." else { return }
+            window.makeFirstResponder(leftTable)
             leftTable.keyDown(with: returnEvent(for: window))
             advance(5)
         case 5:
@@ -1715,7 +1727,7 @@ private final class AppKitSmoke {
             }) ?? true
             if didRequestArchiveEntryDelete,
                let content = window.attachedSheet?.contentView,
-               let delete = findButton(content, title: "Delete") {
+               let delete = findButton(content, title: "Permanently Delete") {
                 delete.performClick(nil)
                 return
             }
@@ -1740,6 +1752,10 @@ private final class AppKitSmoke {
                 return
             }
             guard !archiveContainsMarker else { return }
+            guard case .archive(let url, let inner) = panes[1].navigation.location,
+                  url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
+                  rowIndex(named: "archive-source", in: rightTable) != nil,
+                  rowIndex(named: "target-marker.txt", in: rightTable) == nil else { return }
             panes[1].goToLocation(.local(smokeOutput))
             advance(13)
         case 13:
@@ -2118,11 +2134,8 @@ private final class AppKitSmoke {
             guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   panes[0].cursorEntry?.name == "..",
                   panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
-            panes[0].onActivate?()
-            window.makeKeyAndOrderFront(nil)
-            window.makeFirstResponder(leftTable)
-            didCompletePaneSourcesSmoke = true
-            print("SMOKE_PANE_SOURCES_PASS")
+            panes[0].goToLocation(.local(leftPath))
+            advance(57)
         case 51:
             guard panes[0].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
                   panes[0].cursorEntry?.name == archiveURL.lastPathComponent else { return }
@@ -2156,6 +2169,16 @@ private final class AppKitSmoke {
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             leftTable.keyDown(with: returnEvent(for: window))
             advance(2)
+        case 57:
+            guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
+                  panes[0].cursorEntry?.name == "..",
+                  panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL,
+                  leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
+            panes[0].onActivate?()
+            window.makeKeyAndOrderFront(nil)
+            window.makeFirstResponder(leftTable)
+            didCompletePaneSourcesSmoke = true
+            print("SMOKE_PANE_SOURCES_PASS")
         default: break
         }
     }
@@ -3264,13 +3287,28 @@ private final class AppKitSmoke {
                 return false
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(10)) { [self] in
-                _ = self.application.sendAction(action, to: target, from: item)
+                guard self.application.sendAction(action, to: target, from: item) else {
+                    self.fail("Utility menu action was not handled: \(title).", timer: timer)
+                    return
+                }
             }
             utilityDialogActionLaunched = true
             return true
         }
         func settle(_ condition: Bool, refresh pane: PaneViewController) -> Bool {
-            guard condition, mainWindow.attachedSheet == nil else { return false }
+            guard condition, mainWindow.attachedSheet == nil else {
+                if utilityDialogActionLaunched {
+                    let started = utilityLaunchWaitStartedAt ?? Date()
+                    utilityLaunchWaitStartedAt = started
+                    if Date().timeIntervalSince(started) > 20 {
+                        let modalTitle = application.modalWindow?.title ?? mainWindow.attachedSheet?.title ?? "none"
+                        let visibleWindows = application.windows.filter(\.isVisible).map(\.title)
+                        let activePane = appDelegate.activePane
+                        fail("Utility smoke output did not settle at stage \(utilityDialogScenarioStage); modal=\(modalTitle), windows=\(visibleWindows), prompts=\(utilityPromptAnswers), active=\(activePane.router.displayString(for: activePane.navigation.location)), selected=\(activePane.selectedEntries.map(\.name)), outputReady=\(condition).", timer: timer)
+                    }
+                }
+                return false
+            }
             pane.refresh()
             utilityDialogActionLaunched = false
             utilityLaunchWaitStartedAt = nil
@@ -3493,18 +3531,31 @@ private final class AppKitSmoke {
             if let duplicateWindow = application.windows.first(where: { $0.title == "Duplicate Files" }),
                let duplicateContent = duplicateWindow.contentView,
                let duplicates = findView(duplicateContent, identifier: "utility-duplicate-results-table", as: NSOutlineView.self),
-               let selectInPane = findView(duplicateContent, identifier: "utility-duplicate-select-in-pane", as: NSButton.self),
-               duplicates.numberOfRows == 3 {
-                duplicates.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-                selectInPane.performClick(nil)
-                guard leftPane.selectedEntries.map(\.name).sorted() == ["utility-duplicate-a.txt", "utility-duplicate-b.txt"] else {
-                    fail("Duplicate Select in Pane did not select the matching entries.", timer: timer); return false
+               let selectInPane = findView(duplicateContent, identifier: "utility-duplicate-select-in-pane", as: NSButton.self) {
+                let rootRows = (0..<duplicates.numberOfRows).filter { duplicates.level(forRow: $0) == 0 }
+                var selectedExpectedGroup = false
+                for row in rootRows {
+                    duplicates.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                    selectInPane.performClick(nil)
+                    if leftPane.selectedEntries.map(\.name).sorted() == ["utility-duplicate-a.txt", "utility-duplicate-b.txt"] {
+                        selectedExpectedGroup = true
+                        break
+                    }
                 }
-                guard FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-duplicate-a.txt").path),
-                      FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-duplicate-b.txt").path) else {
-                    fail("Duplicate search unexpectedly changed its fixture files.", timer: timer); return false
+                if selectedExpectedGroup {
+                    guard FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-duplicate-a.txt").path),
+                          FileManager.default.fileExists(atPath: left.appendingPathComponent("utility-duplicate-b.txt").path) else {
+                        fail("Duplicate search unexpectedly changed its fixture files.", timer: timer); return false
+                    }
+                    duplicateWindow.performClose(nil); utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
+                    utilityLaunchWaitStartedAt = nil
+                } else {
+                    let started = utilityLaunchWaitStartedAt ?? Date()
+                    utilityLaunchWaitStartedAt = started
+                    if Date().timeIntervalSince(started) > 20 {
+                        fail("Duplicate Select in Pane did not identify the expected duplicate group; rows=\(duplicates.numberOfRows), roots=\(rootRows.count), selected=\(leftPane.selectedEntries.map(\.name)).", timer: timer)
+                    }
                 }
-                duplicateWindow.performClose(nil); utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
             }
             return false
 
@@ -4967,10 +5018,11 @@ private func runSearchCriteriaSmoke(home: URL) throws {
     while table.numberOfRows == 0 && Date() < searchDeadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     }
+    let searchStatus = (findSearchSmokeView("search-status-label", in: window.contentView ?? NSView()) as? NSTextField)?.stringValue ?? "missing"
     guard table.numberOfRows == 1 else {
         controller.close()
         throw NSError(domain: "WscommanderAppSmoke.Search", code: 6, userInfo: [
-            NSLocalizedDescriptionKey: "Find Files smoke did not display the expected result."
+            NSLocalizedDescriptionKey: "Find Files smoke did not display the expected result: rows=\(table.numberOfRows), status=\(searchStatus), query=\(query.stringValue), root=\(root.path)"
         ])
     }
     guard let sizeColumn = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("size")),
@@ -5384,12 +5436,15 @@ private extension AppKitSmoke {
         pane.onActivate?()
         table.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
         window.makeKeyAndOrderFront(nil)
-        guard appDelegate.commandDispatcher.invoke("file.trash"),
-              let sheet = window.attachedSheet,
-              findButton(sheet.contentView ?? NSView(), title: "Permanently Delete") != nil,
+        let deleteHandled = appDelegate.commandDispatcher.invoke("file.trash")
+        let deleteSheet = window.attachedSheet
+        let deleteSettings = appDelegate.settingsCoordinator.settings
+        let permanentButton = deleteSheet.flatMap { findButton($0.contentView ?? NSView(), title: "Permanently Delete") } != nil
+        let trashButton = deleteSheet.flatMap { findButton($0.contentView ?? NSView(), title: "Move to Trash") } != nil
+        guard deleteHandled, let sheet = deleteSheet, permanentButton,
               let cancel = findButton(sheet.contentView ?? NSView(), title: "Cancel") else {
             settingsWindow.close()
-            return "Permanent deletion did not require explicit confirmation."
+            return "Permanent deletion did not require explicit confirmation (handled=\(deleteHandled), behavior=\(deleteSettings.operations.deleteBehavior.rawValue), generalConfirm=\(deleteSettings.general.confirmDestructiveOperations), permanentConfirm=\(deleteSettings.operations.confirmPermanentDelete), selected=\(pane.selectedEntries.map(\.name)), sheet=\(deleteSheet?.title ?? "none"), permanentButton=\(permanentButton), trashButton=\(trashButton))."
         }
         cancel.performClick(nil)
         guard (try? Data(contentsOf: leftPath.appendingPathComponent("left-marker.txt"))) == originalMarker else {

@@ -11,6 +11,7 @@ output_file="$(mktemp "${TMPDIR:-/tmp}/wscommander-home-safety-output.XXXXXX")"
 smoke_home=""
 smoke_home_identity=""
 smoke_pid=""
+output_printed=0
 cleanup() {
   local status=$?
   trap - EXIT HUP INT TERM
@@ -24,6 +25,9 @@ cleanup() {
         -n "$smoke_home_identity" &&
         "$(stat -f '%d:%i' "$smoke_home" 2>/dev/null || true)" == "$smoke_home_identity" ]]; then
     rm -rf -- "$smoke_home"
+  fi
+  if (( status != 0 && output_printed == 0 )) && [[ -s "$output_file" ]]; then
+    cat "$output_file"
   fi
   rm -rf -- "$ordinary_home"
   rm -f -- "$output_file"
@@ -49,10 +53,10 @@ else
 fi
 smoke_pid=""
 if (( smoke_status != 0 )); then
-  cat "$output_file"
   exit "$smoke_status"
 fi
 cat "$output_file"
+output_printed=1
 grep -Fq 'SMOKE PASS:' "$output_file" || { echo 'SMOKE FAIL: expected normal smoke pass' >&2; exit 1; }
 
 owned_home="$(awk -F= '$1 == "SMOKE_OWNED_HOME" { print substr($0, index($0, "=") + 1); exit }' "$output_file")"
