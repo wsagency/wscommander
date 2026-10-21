@@ -2183,8 +2183,7 @@ private final class AppKitSmoke {
               let comparison = try? DirectorySync().compare(left: leftDirectory, right: rightDirectory, recursive: false),
               comparison.comparisons.contains(where: { $0.relativePath == leftUnique.lastPathComponent && $0.difference == .leftOnly }),
               comparison.comparisons.contains(where: { $0.relativePath == rightUnique.lastPathComponent && $0.difference == .rightOnly }),
-              let compareItem = findMenuItem(title: "Compare Directories", in: application.mainMenu),
-              let compareAction = compareItem.action, let compareTarget = compareItem.target,
+              findMenuItem(title: "Compare Directories", in: application.mainMenu) != nil,
               let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }) else {
             fputs("SMOKE FAIL: directory comparison menu or unique-file classifications were missing.\n", stderr)
             return false
@@ -2192,12 +2191,13 @@ private final class AppKitSmoke {
         leftTable.deselectAll(nil)
         rightTable.deselectAll(nil)
         leftPane.onActivate?()
-        guard application.sendAction(compareAction, to: compareTarget, from: compareItem),
-              waitAndClickSheetButton(in: mainWindow, title: "Compare"),
+        let shiftF2 = functionMenuEvent("\u{F705}", keyCode: 120, modifiers: .shift, window: mainWindow)
+        application.sendEvent(shiftF2)
+        guard waitAndClickSheetButton(in: mainWindow, title: "Compare"),
               waitAndClickSheetButton(in: mainWindow, title: "OK"),
               leftPane.selectedEntries.contains(where: { $0.name == leftUnique.lastPathComponent }),
               rightPane.selectedEntries.contains(where: { $0.name == rightUnique.lastPathComponent }) else {
-            fputs("SMOKE FAIL: Compare Directories did not mark unique entries in both panes.\n", stderr)
+            fputs("SMOKE FAIL: Shift-F2 did not open Compare Directories and mark unique entries in both panes.\n", stderr)
             return false
         }
         leftTable.selectRowIndexes(IndexSet(integer: leftRow), byExtendingSelection: false)
@@ -2266,6 +2266,21 @@ private final class AppKitSmoke {
         return true
     }
     private func verifyUtilityMenusAndCopyNames(leftPane: PaneViewController, table: CommanderTableView) -> Bool {
+        guard let pack = findMenuItem(title: "Pack…", in: application.mainMenu),
+              pack.keyEquivalent == "\u{F708}", pack.keyEquivalentModifierMask == .option,
+              let unpack = findMenuItem(title: "Unpack…", in: application.mainMenu),
+              unpack.keyEquivalent == "\u{F70C}", unpack.keyEquivalentModifierMask == .option,
+              let editFile = findMenuItem(title: "Edit Selected Text File", in: application.mainMenu),
+              editFile.keyEquivalent == "\u{F707}", editFile.keyEquivalentModifierMask.isEmpty,
+              let newText = findMenuItem(title: "New Text File…", in: application.mainMenu),
+              newText.keyEquivalent == "\u{F707}", newText.keyEquivalentModifierMask == .shift,
+              let preview = findMenuItem(title: "Quick Look", in: application.mainMenu),
+              preview.keyEquivalent == " ", preview.keyEquivalentModifierMask.isEmpty,
+              let compare = findMenuItem(title: "Compare Directories", in: application.mainMenu),
+              compare.keyEquivalent == "\u{F705}", compare.keyEquivalentModifierMask == .shift else {
+            fputs("SMOKE FAIL: Pack/Unpack/Edit/New Text/Quick Look/Compare menu key equivalents are incorrect.\n", stderr)
+            return false
+        }
         let expected = [
             "Split File…", "Combine Files…", "Create Checksum Files…", "Verify Checksums…", "Compare by Content…", "Change Attributes…",
             "Create Symbolic Link…", "Create Hard Link…", "Encode File…", "Decode File…", "Synchronize Directories…",
@@ -2438,6 +2453,12 @@ private final class AppKitSmoke {
         NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
                          windowNumber: window.windowNumber, context: nil, characters: "",
                          charactersIgnoringModifiers: "", isARepeat: false, keyCode: keyCode)!
+    }
+    private func functionMenuEvent(_ keyEquivalent: String, keyCode: UInt16,
+                                  modifiers: NSEvent.ModifierFlags, window: NSWindow) -> NSEvent {
+        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                         windowNumber: window.windowNumber, context: nil, characters: keyEquivalent,
+                         charactersIgnoringModifiers: keyEquivalent, isARepeat: false, keyCode: keyCode)!
     }
 
     private func acknowledgeOperationSummary(in window: NSWindow) -> Bool {
@@ -3501,9 +3522,28 @@ private extension AppKitSmoke {
             return false
 
         case 3:
-            guard leftPane.navigation.location == .local(leftPath) else { return false }
-            guard let toggle = viewMenu.item(withTitle: "Toggle Directory Tree"), let action = toggle.action else { return false }
-            _ = application.sendAction(action, to: toggle.target, from: toggle)
+            guard leftPane.navigation.location == .local(leftPath),
+                  let leftTable = findView(window.contentView ?? NSView(), identifier: "left-pane-table", as: CommanderTableView.self) else { return false }
+            let marker = leftPath.appendingPathComponent("left-marker.txt")
+            leftPane.onActivate?()
+            window.makeFirstResponder(leftTable)
+            let markerContents = try? Data(contentsOf: marker)
+            let treeWasVisible = workspace.splitController.splitViewItems.contains { $0.viewController is DirectoryTreeViewController }
+            let controlF8 = functionMenuEvent("\u{F70B}", keyCode: 100, modifiers: .control, window: window)
+            application.sendEvent(controlF8)
+            let treeAfterMenuRouting = workspace.splitController.splitViewItems.contains { $0.viewController is DirectoryTreeViewController }
+            guard markerContents == Data("left fixture".utf8),
+                  (try? Data(contentsOf: marker)) == markerContents,
+                  treeAfterMenuRouting != treeWasVisible else {
+                fail("Ctrl-F8 did not toggle the directory tree without changing files.", timer: timer)
+                return false
+            }
+            if !treeAfterMenuRouting { application.sendEvent(controlF8) }
+            guard (try? Data(contentsOf: marker)) == markerContents,
+                  workspace.splitController.splitViewItems.contains(where: { $0.viewController is DirectoryTreeViewController }) else {
+                fail("The directory tree could not be restored after the Ctrl-F8 shortcut assertion.", timer: timer)
+                return false
+            }
             advancedComponentsStage = 4
             return false
 

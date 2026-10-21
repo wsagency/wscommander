@@ -35,44 +35,53 @@ final class CommanderTableView: NSTableView {
 
     override func keyDown(with event: NSEvent) {
         onActivate?()
-        let command = event.modifierFlags.contains(.command)
-        let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control])
-        if event.keyCode == 53, onCancelBranch?() == true { return }
-        if event.keyCode == 48 { onSwitchPane?(); return }
-        if event.keyCode == 49 { onQuickLook?(); return }
-        if event.keyCode == 36 || event.keyCode == 76 { onOpen?(); return }
-        if event.keyCode == 114 { onMarkCurrent?(); return }
-        if event.keyCode == 51, command { onTrash?(); return }
-        if event.keyCode == 51 { onGoUp?(); return }
-        if modifiers.contains(.control), event.keyCode == 126 {
-            onOpenInNewTab?(modifiers.contains(.shift)); return
+        let modifiers = event.modifierFlags.intersection([.command, .option, .shift, .control, .function])
+        if modifiers.isEmpty, event.keyCode == 53, onCancelBranch?() == true { return }
+        if modifiers.isEmpty, event.keyCode == 48 { onSwitchPane?(); return }
+        if modifiers.isEmpty, event.keyCode == 49 { onQuickLook?(); return }
+        if modifiers.isEmpty, event.keyCode == 36 || (modifiers.isEmpty && event.keyCode == 76) {
+            onOpen?()
+            return
+        }
+        if modifiers.isEmpty, event.keyCode == 114 { onMarkCurrent?(); return }
+        if modifiers == [.command], event.keyCode == 51 { onTrash?(); return }
+        if modifiers.isEmpty, event.keyCode == 51 { onGoUp?(); return }
+        if modifiers == [.control], event.keyCode == 126 {
+            onOpenInNewTab?(false)
+            return
+        }
+        if modifiers == [.control, .shift], event.keyCode == 126 {
+            onOpenInNewTab?(true)
+            return
         }
         if modifiers == [.command], event.charactersIgnoringModifiers?.lowercased() == "c" { onClipboardCopy?(); return }
         if modifiers == [.command], event.charactersIgnoringModifiers?.lowercased() == "x" { onClipboardCut?(); return }
         if modifiers == [.command], event.charactersIgnoringModifiers?.lowercased() == "v" { onClipboardPaste?(false); return }
         if modifiers == [.command, .option], event.charactersIgnoringModifiers?.lowercased() == "v" { onClipboardPaste?(true); return }
-        if command, event.keyCode == 126 { onGoUp?(); return }
-        if command, event.charactersIgnoringModifiers == "=" { onSelectGroup?(); return }
-        if command, event.charactersIgnoringModifiers == "-" { onUnselectGroup?(); return }
-        if event.keyCode == 69 { onSelectGroup?(); return }
-        if event.keyCode == 78 { onUnselectGroup?(); return }
-        if event.keyCode == 67 { onInvertSelection?(); return }
+        if modifiers == [.command], event.keyCode == 126 { onGoUp?(); return }
+        if modifiers == [.command], event.charactersIgnoringModifiers == "=" { onSelectGroup?(); return }
+        if modifiers == [.command], event.charactersIgnoringModifiers == "-" { onUnselectGroup?(); return }
+        if modifiers.isEmpty, event.keyCode == 69 { onSelectGroup?(); return }
+        if modifiers.isEmpty, event.keyCode == 78 { onUnselectGroup?(); return }
+        if modifiers.isEmpty, event.keyCode == 67 { onInvertSelection?(); return }
         if event.keyCode == 118 {
-            if event.modifierFlags.contains(.option) { NSApplication.shared.terminate(nil) }
-            else if event.modifierFlags.contains(.shift) { onCreateTextFile?() }
-            else { onEdit?() }
+            switch modifiers {
+            case []: onEdit?()
+            case [.shift]: onCreateTextFile?()
+            case [.option]: NSApplication.shared.terminate(nil)
+            default: super.keyDown(with: event)
+            }
             return
         }
-        switch event.keyCode {
-        case 120: onRename?()       // F2
-        case 96:
-            if event.modifierFlags.contains(.option) { onPack?() } else { onCopy?() }
-        case 97: onMove?()          // F6
-        case 98: onCreateFolder?()  // F7
-        case 99: onInspect?()       // F3
-        case 100: onTrash?()        // F8
-        case 101:
-            if event.modifierFlags.contains(.option) { onUnpack?() } else { super.keyDown(with: event) }
+        switch (event.keyCode, modifiers) {
+        case (120, []): onRename?()       // F2
+        case (96, []): onCopy?()           // F5
+        case (96, [.option]): onPack?()
+        case (97, []): onMove?()           // F6
+        case (98, []): onCreateFolder?()   // F7
+        case (99, []): onInspect?()        // F3
+        case (100, []): onTrash?()         // F8
+        case (101, [.option]): onUnpack?() // F9
         default: super.keyDown(with: event)
         }
     }

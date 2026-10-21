@@ -1552,10 +1552,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         copy.target = self
         let move = file.addItem(withTitle: "Move to Other Pane", action: #selector(moveSelection(_:)), keyEquivalent: "")
         move.target = self
-        let pack = file.addItem(withTitle: "Pack…", action: #selector(packSelectionMenu(_:)), keyEquivalent: "\u{F704}")
+        let pack = file.addItem(withTitle: "Pack…", action: #selector(packSelectionMenu(_:)), keyEquivalent: "\u{F708}")
         pack.keyEquivalentModifierMask = .option
         pack.target = self
-        let unpack = file.addItem(withTitle: "Unpack…", action: #selector(unpackSelectionMenu(_:)), keyEquivalent: "\u{F708}")
+        let unpack = file.addItem(withTitle: "Unpack…", action: #selector(unpackSelectionMenu(_:)), keyEquivalent: "\u{F70C}")
         unpack.keyEquivalentModifierMask = .option
         unpack.target = self
         let rename = file.addItem(withTitle: "Rename…", action: #selector(renameSelection(_:)), keyEquivalent: "")
@@ -1569,9 +1569,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         folder.target = self
         let trash = file.addItem(withTitle: "Move to Trash", action: #selector(trashSelection(_:)), keyEquivalent: "")
         trash.target = self
-        let editFile = file.addItem(withTitle: "Edit Selected Text File", action: #selector(editSelectedFile(_:)), keyEquivalent: "\u{F70D}")
+        let editFile = file.addItem(withTitle: "Edit Selected Text File", action: #selector(editSelectedFile(_:)), keyEquivalent: "\u{F707}")
+        editFile.keyEquivalentModifierMask = []
         editFile.target = self
-        let newText = file.addItem(withTitle: "New Text File…", action: #selector(createTextFile(_:)), keyEquivalent: "\u{F70D}")
+        let newText = file.addItem(withTitle: "New Text File…", action: #selector(createTextFile(_:)), keyEquivalent: "\u{F707}")
         newText.keyEquivalentModifierMask = .shift
         newText.target = self
         file.addItem(.separator())
@@ -1693,7 +1694,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         selectedBranch.target = self
         view.addItem(.separator())
         let preview = view.addItem(withTitle: "Quick Look", action: #selector(quickLook(_:)), keyEquivalent: " ")
-        preview.target = self
+        preview.keyEquivalentModifierMask = []
         let quickView = view.addItem(withTitle: "Quick View Pane", action: #selector(toggleQuickViewPane(_:)), keyEquivalent: "q")
         quickView.keyEquivalentModifierMask = [.command, .option]
         quickView.target = self
