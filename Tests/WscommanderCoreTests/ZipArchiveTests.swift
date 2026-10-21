@@ -13,6 +13,17 @@ final class ZipArchiveTests: XCTestCase {
         XCTAssertEqual(ArchiveFormat.detect(data: Data([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]), fileExtension: "txz"), .tarXZ)
         XCTAssertNil(ArchiveFormat.detect(data: Data(), fileExtension: "unknown"))
     }
+    func testExtendedArchiveMagicCoversBsdtarReadFormats() {
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x00]), fileExtension: ""), .rar)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0x52, 0x61, 0x72, 0x21, 0x1a, 0x07, 0x01, 0x00]), fileExtension: ""), .rar5)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data("MSCF".utf8), fileExtension: ""), .cab)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data("xar!".utf8), fileExtension: ""), .xar)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data("!<arch>\n".utf8), fileExtension: ""), .ar)
+        XCTAssertEqual(ArchiveFormat.detect(data: Data([0, 0, 0x2d, 0x6c, 0x68, 0x30, 0x2d]), fileExtension: ""), .lzh)
+        var iso = Data(repeating: 0, count: 0x8006)
+        iso.replaceSubrange(0x8001..<0x8006, with: Data("CD001".utf8))
+        XCTAssertEqual(ArchiveFormat.detect(data: iso, fileExtension: ""), .iso9660)
+    }
     func testBsdtarReaderRoutesAllExtendedFormatsThroughRuntimeProbe() {
         let formats: [ArchiveFormat] = [
             .sevenZip, .rar, .rar5, .iso9660, .cab, .lzh, .xar, .cpio, .ar,
