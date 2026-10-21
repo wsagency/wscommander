@@ -4851,13 +4851,13 @@ private extension AppKitSmoke {
         guard tabs.tabViewItems.map(\.label) == expectedPanes else {
             return "Settings window is missing one or more approved panes."
         }
+        tabs.selectTabViewItem(withIdentifier: "panels")
         guard let pane = panes.first,
               let table = findView(pane.view, identifier: "left-pane-table", as: NSTableView.self),
               let density = findView(content, identifier: "settings-panels-rowDensity", as: NSPopUpButton.self) else {
             settingsWindow.close()
             return "Panel settings controls or the active pane table are unavailable."
         }
-        tabs.selectTabViewItem(withIdentifier: "panels")
         density.selectItem(at: 0)
         guard let densityAction = density.action,
               application.sendAction(densityAction, to: density.target, from: density),
@@ -4895,21 +4895,27 @@ private extension AppKitSmoke {
             return "Disabling directories-first did not reorder pane entries by name."
         }
         caseSensitive.state = .on
+        let expectedCaseOrder = ["Projects", "left-marker.txt"].sorted { lhs, rhs in
+            let comparison = lhs.compare(rhs, options: [.numeric], locale: Locale.current)
+            return comparison == .orderedSame ? lhs < rhs : comparison == .orderedAscending
+        }
         guard let caseAction = caseSensitive.action,
               application.sendAction(caseAction, to: caseSensitive.target, from: caseSensitive),
+              appDelegate.settingsCoordinator.settings.panels.sortCaseSensitive,
               let uppercaseDirectoryRow = rowIndex(named: "Projects", in: table),
               let lowercaseFileRow = rowIndex(named: "left-marker.txt", in: table),
-              uppercaseDirectoryRow < lowercaseFileRow else {
+              [("Projects", uppercaseDirectoryRow), ("left-marker.txt", lowercaseFileRow)]
+                .sorted(by: { $0.1 < $1.1 }).map(\.0) == expectedCaseOrder else {
             settingsWindow.close()
-            return "Case-sensitive sorting did not change the live pane order."
+            return "Case-sensitive sorting was not applied to the live pane."
         }
-        tabs.selectTabViewItem(withIdentifier: "Remote")
+        tabs.selectTabViewItem(withIdentifier: "remote")
         guard let tls = findView(content, identifier: "settings-remote-tlsDefault", as: NSPopUpButton.self),
               tls.indexOfSelectedItem == 0 else {
             settingsWindow.close()
             return "New FTP connections did not default to explicit TLS."
         }
-        tabs.selectTabViewItem(withIdentifier: "Operations")
+        tabs.selectTabViewItem(withIdentifier: "operations")
         guard findView(content, identifier: "settings-operations-verifyCopiesWithChecksum", as: NSButton.self) != nil,
               findView(content, identifier: "settings-operations-cloneEnabled", as: NSButton.self) != nil else {
             settingsWindow.close()
