@@ -1066,7 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return
         }
         if isDirectory.boolValue { activePane.goToLocation(.local(url)) }
-        else if url.pathExtension.lowercased() == "zip" { activePane.goToLocation(.archive(archiveURL: url, innerPath: "")) }
+        else if ArchiveFormat.isArchiveFilename(url) { activePane.goToLocation(.archive(archiveURL: url, innerPath: "")) }
         else { _ = applicationLauncher.open(url) }
     }
 
