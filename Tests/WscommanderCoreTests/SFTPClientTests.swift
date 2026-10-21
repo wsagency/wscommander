@@ -23,6 +23,26 @@ final class SFTPClientTests: XCTestCase {
         await transport.close()
     }
 
+    func testSFTPProcessTransportAppliesWriteTimeout() async throws {
+        let executable = URL(fileURLWithPath: "/bin/sh")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw XCTSkip("/bin/sh is unavailable")
+        }
+        let transport = SFTPProcessTransport(executableURL: executable,
+                                             arguments: ["-c", "/bin/sleep 3; /bin/cat >/dev/null"],
+                                             writeTimeout: 1)
+        try await transport.start()
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        do {
+            try await transport.writePacket(Data(repeating: 0, count: 1_048_576))
+            XCTFail("A stalled SFTP subprocess exceeded its configured write timeout.")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.localizedCaseInsensitiveContains("timed out"))
+            let elapsed = Double(DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000_000
+            XCTAssertLessThan(elapsed, 2.5)
+        }
+        await transport.close()
+    }
     func testListStatLstatAndRealPath() async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }

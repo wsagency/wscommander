@@ -1041,6 +1041,13 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
                 _ = fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC)
             }
         }
+        let inputFlags = fcntl(inputPipe[1], F_GETFL, 0)
+        guard inputFlags >= 0,
+              fcntl(inputPipe[1], F_SETFL, inputFlags | O_NONBLOCK) == 0 else {
+            let code = errno
+            Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
+            throw RemoteFileSystemError.connectionLost(String(cString: strerror(code)))
+        }
 
         let childID: pid_t
         do {
@@ -1140,20 +1147,39 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     private func writeSynchronously(_ descriptor: Int32, bytes: Data, timeout: TimeInterval) throws {
         writeLock.lock()
         defer { writeLock.unlock() }
+        let timeoutMilliseconds = Int32(min(Double(Int32.max), max(1, timeout * 1_000)))
+        let deadline = DispatchTime.now().uptimeNanoseconds &+ UInt64(timeoutMilliseconds) * 1_000_000
         try bytes.withUnsafeBytes { buffer in
             guard let baseAddress = buffer.baseAddress else { return }
             var offset = 0
             while offset < buffer.count {
-                try waitForDescriptor(descriptor, events: Int16(POLLOUT), timeout: timeout)
+                try waitForWritableDescriptor(descriptor, deadline: deadline, timeout: timeout)
                 let sent = Darwin.write(descriptor, baseAddress.advanced(by: offset), buffer.count - offset)
                 if sent > 0 {
                     offset += sent
-                } else if sent < 0 && errno == EINTR {
+                } else if sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                     continue
                 } else {
                     throw connectionError(String(cString: strerror(errno)))
                 }
             }
+        }
+    }
+
+    private func waitForWritableDescriptor(_ descriptor: Int32, deadline: UInt64,
+                                          timeout: TimeInterval) throws {
+        while true {
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline else {
+                throw RemoteFileSystemError.connectionLost("SFTP network operation timed out after \(timeout) seconds.")
+            }
+            let remainingNanoseconds = deadline - now
+            let milliseconds = Int32(min(UInt64(Int32.max), max(UInt64(1), (remainingNanoseconds + 999_999) / 1_000_000)))
+            var item = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+            let ready = Darwin.poll(&item, 1, milliseconds)
+            if ready > 0 { return }
+            if ready == 0 { continue }
+            if errno != EINTR { throw connectionError(String(cString: strerror(errno))) }
         }
     }
 
