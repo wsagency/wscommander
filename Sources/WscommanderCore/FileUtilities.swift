@@ -323,9 +323,11 @@ public struct FileUtilities {
 
 /// Supported algorithms for standard checksum files.
 public enum ChecksumAlgorithm: String, CaseIterable, Sendable {
+    case crc32 = "sfv"
     case md5
     case sha1
     case sha256
+    case sha384
     case sha512
 }
 
@@ -368,9 +370,11 @@ public enum FileChecksums {
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: utilityBufferSize, alignment: 1)
         defer { buffer.deallocate() }
 
+        var crc: UInt32 = 0xffff_ffff
         var md5 = Insecure.MD5()
         var sha1 = Insecure.SHA1()
         var sha256 = SHA256()
+        var sha384 = SHA384()
         var sha512 = SHA512()
 
         while true {
@@ -384,9 +388,11 @@ public enum FileChecksums {
             buffer.withMemoryRebound(to: UInt8.self, capacity: count) { bytes in
                 let input = UnsafeRawBufferPointer(start: bytes, count: count)
                 switch algorithm {
+                case .crc32: crc = CRC32.update(crc, input)
                 case .md5: md5.update(bufferPointer: input)
                 case .sha1: sha1.update(bufferPointer: input)
                 case .sha256: sha256.update(bufferPointer: input)
+                case .sha384: sha384.update(bufferPointer: input)
                 case .sha512: sha512.update(bufferPointer: input)
                 }
             }
@@ -394,9 +400,11 @@ public enum FileChecksums {
 
         let digestBytes: [UInt8]
         switch algorithm {
+        case .crc32: digestBytes = withUnsafeBytes(of: crc ^ 0xffff_ffff) { Array($0.reversed()) }
         case .md5: digestBytes = Array(md5.finalize())
         case .sha1: digestBytes = Array(sha1.finalize())
         case .sha256: digestBytes = Array(sha256.finalize())
+        case .sha384: digestBytes = Array(sha384.finalize())
         case .sha512: digestBytes = Array(sha512.finalize())
         }
         return digestBytes.map { String(format: "%02x", $0) }.joined()
@@ -434,7 +442,10 @@ public enum FileChecksums {
             } else {
                 name = url.lastPathComponent
             }
-            let line = "\(try digest(url, algorithm: algorithm))  \(name)\n"
+            let digestValue = try digest(url, algorithm: algorithm)
+            let line = algorithm == .crc32
+                ? "\(name) \(digestValue.uppercased())\n"
+                : "\(digestValue)  \(name)\n"
             let bytes = Array(line.utf8)
             try bytes.withUnsafeBytes { input in
                 try writeAll(descriptor, buffer: input.baseAddress!, count: bytes.count)
@@ -456,7 +467,7 @@ public enum FileChecksums {
     }
 
     /// Verifies a standard checksum file and reports each entry independently.
-    /// Supported extensions are `.md5`, `.sha1`, `.sha256`, and `.sha512`.
+    /// Supports `.sfv`, `.md5`, `.sha1`, `.sha256`, `.sha384`, and `.sha512`.
     public static func verify(_ checksumFile: URL) throws -> ChecksumVerification {
         guard let algorithm = ChecksumAlgorithm(rawValue: checksumFile.pathExtension.lowercased()) else {
             throw FileUtilitiesError.unsupportedChecksumExtension(checksumFile.pathExtension)
@@ -466,26 +477,46 @@ public enum FileChecksums {
         var malformedLines: [Int] = []
         let expectedLength: Int
         switch algorithm {
+        case .crc32: expectedLength = 8
         case .md5: expectedLength = 32
         case .sha1: expectedLength = 40
         case .sha256: expectedLength = 64
+        case .sha384: expectedLength = 96
         case .sha512: expectedLength = 128
         }
 
         for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
             let value = String(line)
+            if algorithm == .crc32 && value.trimmingCharacters(in: .whitespaces).hasPrefix(";") { continue }
             guard !value.isEmpty else { continue }
-            guard value.count > expectedLength + 2 else {
-                malformedLines.append(index + 1)
-                continue
+            let hex: String
+            let name: String
+            if algorithm == .crc32 {
+                let tokens = value.split(whereSeparator: \.isWhitespace)
+                guard tokens.count >= 2,
+                      tokens[tokens.count - 1].count == expectedLength,
+                      tokens[tokens.count - 1].utf8.allSatisfy({
+                          (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0)
+                      }) else {
+                    malformedLines.append(index + 1)
+                    continue
+                }
+                hex = String(tokens[tokens.count - 1])
+                let hashStart = value.range(of: hex, options: .backwards)!.lowerBound
+                name = String(value[..<hashStart]).trimmingCharacters(in: .whitespaces)
+            } else {
+                guard value.count > expectedLength + 2 else {
+                    malformedLines.append(index + 1)
+                    continue
+                }
+                let separator = value.index(value.startIndex, offsetBy: expectedLength)
+                guard value[separator...].hasPrefix("  ") else {
+                    malformedLines.append(index + 1)
+                    continue
+                }
+                hex = String(value[..<separator])
+                name = String(value[value.index(separator, offsetBy: 2)...])
             }
-            let separator = value.index(value.startIndex, offsetBy: expectedLength)
-            guard value[separator...].hasPrefix("  ") else {
-                malformedLines.append(index + 1)
-                continue
-            }
-            let hex = String(value[..<separator])
-            let name = String(value[value.index(separator, offsetBy: 2)...])
             guard !name.isEmpty,
                   hex.utf8.allSatisfy({
                       (48...57).contains($0) || (97...102).contains($0) || (65...70).contains($0)

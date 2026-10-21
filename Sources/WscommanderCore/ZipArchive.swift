@@ -1113,7 +1113,7 @@ private func writeAllToDescriptor(_ descriptor: Int32, bytes: UnsafeRawBufferPoi
     }
 }
 
-private enum CRC32 {
+enum CRC32 {
     private static let table: [UInt32] = (0..<256).map { index in
         var value = UInt32(index)
         for _ in 0..<8 {
@@ -1121,7 +1121,6 @@ private enum CRC32 {
         }
         return value
     }
-
 
     static func update(_ crc: UInt32, _ bytes: UnsafeRawBufferPointer) -> UInt32 {
         var value = crc

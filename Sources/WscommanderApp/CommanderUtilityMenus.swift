@@ -193,18 +193,20 @@ final class CommanderUtilityMenus: NSObject {
         let selected = files
         guard !selected.isEmpty else { alert("Create Checksum Files", "Select one or more local files."); return }
         guard let directory = localDirectory else { return }
-        guard let algorithmName = prompt("Create Checksum Files", message: "Algorithm: md5, sha1, sha256, or sha512.", value: "sha256"), let algorithm = Self.algorithm(algorithmName) else { return }
+        guard let algorithmName = prompt("Create Checksum Files", message: "Algorithm: crc32 (SFV), md5, sha1, sha256, sha384, or sha512.", value: "sha256"), let algorithm = Self.algorithm(algorithmName) else { return }
         let mode = prompt("Checksum Output", message: "Choose combined or per-file output.", value: "combined")?.lowercased()
         guard let mode, mode == "combined" || mode == "per-file" else { return }
         let base = directory
         if mode == "combined" {
-            guard let name = prompt("Checksum Output", message: "Output filename.", value: "checksums.\(algorithmName.lowercased())") else { return }
+            let outputExtension = algorithm == .crc32 ? "sfv" : algorithm.rawValue
+            guard let name = prompt("Checksum Output", message: "Output filename.", value: "checksums.\(outputExtension)") else { return }
             let output = directory.appendingPathComponent(name)
             run("Creating Checksums") { try FileChecksums.write(selected, algorithm: algorithm, to: output, relativeTo: base); return "Created \(output.path)." } completion: { [weak self] in self?.completed($0) }
         } else {
             run("Creating Checksums") {
                 for file in selected {
-                    let output = directory.appendingPathComponent(file.lastPathComponent + ".\(algorithmName.lowercased())")
+                    let outputExtension = algorithm == .crc32 ? "sfv" : algorithm.rawValue
+                    let output = directory.appendingPathComponent(file.lastPathComponent + ".\(outputExtension)")
                     try FileChecksums.write([file], algorithm: algorithm, to: output, relativeTo: base)
                 }
                 return "Created \(selected.count) checksum files in \(directory.path)."
@@ -222,7 +224,7 @@ final class CommanderUtilityMenus: NSObject {
         }
     }
     private static func algorithm(_ value: String) -> ChecksumAlgorithm? {
-        switch value.lowercased() { case "md5": return .md5; case "sha1", "sha-1": return .sha1; case "sha256", "sha-256": return .sha256; case "sha512", "sha-512": return .sha512; default: return nil }
+        switch value.lowercased() { case "crc32", "crc-32", "sfv": return .crc32; case "md5": return .md5; case "sha1", "sha-1": return .sha1; case "sha256", "sha-256": return .sha256; case "sha384", "sha-384": return .sha384; case "sha512", "sha-512": return .sha512; default: return nil }
     }
 
     @objc private func compareFiles(_ sender: Any?) {
