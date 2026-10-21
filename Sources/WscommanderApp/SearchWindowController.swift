@@ -21,6 +21,12 @@ private struct SpotlightSearchResults: Sendable {
     let metadata: [URL: SearchResultMetadata]
 }
 
+struct SearchReadinessSnapshot {
+    let completedGeneration: UInt64
+    let resultCount: Int
+    let status: String
+    let isSearching: Bool
+}
 @MainActor
 final class SearchWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     private var root: URL
@@ -68,6 +74,28 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     }
     private var searchTask: Task<Void, Never>?
     private var searchGeneration = UUID()
+    private(set) var completedSearchGeneration: UInt64 = 0
+    private(set) var isSearchInProgress = false
+    var readinessSnapshot: SearchReadinessSnapshot {
+        SearchReadinessSnapshot(completedGeneration: completedSearchGeneration, resultCount: results.count,
+                                status: status.stringValue, isSearching: isSearchInProgress)
+    }
+    private var readinessObservers: [UUID: (SearchReadinessSnapshot) -> Void] = [:]
+
+    @discardableResult
+    func observeReadiness(_ observer: @escaping (SearchReadinessSnapshot) -> Void) -> UUID {
+        let id = UUID()
+        readinessObservers[id] = observer
+        observer(readinessSnapshot)
+        return id
+    }
+
+    func removeReadinessObserver(_ id: UUID) { readinessObservers.removeValue(forKey: id) }
+
+    private func publishReadiness() {
+        let snapshot = readinessSnapshot
+        readinessObservers.values.forEach { $0(snapshot) }
+    }
     private let progressRelay = SearchProgressRelay()
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Search")
 
@@ -284,6 +312,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         }
     }
     private func setSearching(_ searching: Bool) {
+        isSearchInProgress = searching
         let controls: [NSControl] = [
             queryField, rootChoice, regexNameButton, nameRegexField, contentField,
             contentEnabledButton, notContainingButton, contentRegexButton,
@@ -408,18 +437,24 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 let method = indexed ? "Indexed results (eventually consistent)" : "Complete results"
                 status.stringValue = "\(results.count) results · \(method)"
                 searchTask = nil
+                completedSearchGeneration &+= 1
+                publishReadiness()
             } catch is CancellationError {
                 guard searchGeneration == generation else { return }
                 progressRelay.finish()
                 setSearching(false)
                 status.stringValue = "Search stopped."
                 searchTask = nil
+                completedSearchGeneration &+= 1
+                publishReadiness()
             } catch {
                 guard searchGeneration == generation else { return }
                 progressRelay.finish()
                 setSearching(false)
                 status.stringValue = "Search failed: \(error.localizedDescription)"
                 searchTask = nil
+                completedSearchGeneration &+= 1
+                publishReadiness()
             }
         }
     }

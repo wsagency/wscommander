@@ -5,151 +5,23 @@ import WscommanderCore
 import Darwin
 
 @MainActor
-class AppearanceAwareBackgroundView: NSView {
-    override var wantsUpdateLayer: Bool { true }
-    override var isOpaque: Bool { true }
-
-    override func updateLayer() {
-        super.updateLayer()
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        }
-    }
-}
-
-@MainActor
-final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDelegate {
-    let splitController: NSSplitViewController
-    private let functionBar: NSStackView
-    private let commandLineBar: CommandLineBarViewController
-    private let buttonBar: UserCommandBarViewController
-    private let contentStack = NSStackView()
-    private let rootStack = NSStackView()
-    private let outputSplit = NSSplitView()
-    private let outputDrawer: NSView
-
-    init(splitController: NSSplitViewController, functionBar: NSStackView,
-         commandLineBar: CommandLineBarViewController, buttonBar: UserCommandBarViewController) {
-        self.splitController = splitController
-        self.functionBar = functionBar
-        self.commandLineBar = commandLineBar
-        self.buttonBar = buttonBar
-        self.outputDrawer = commandLineBar.outputDrawerView
-        super.init(nibName: nil, bundle: nil)
-        addChild(splitController)
-        addChild(commandLineBar)
-        addChild(buttonBar)
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-
-    override func loadView() {
-        let root = AppearanceAwareBackgroundView()
-        contentStack.orientation = .vertical
-        contentStack.alignment = .width
-        contentStack.distribution = .fill
-        contentStack.spacing = 0
-        contentStack.autoresizingMask = [.width, .height]
-        contentStack.translatesAutoresizingMaskIntoConstraints = false
-        contentStack.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        commandLineBar.view.setContentHuggingPriority(.required, for: .vertical)
-        commandLineBar.view.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        splitController.view.setContentHuggingPriority(.defaultLow, for: .vertical)
-        splitController.view.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        outputSplit.isVertical = false
-        outputSplit.dividerStyle = .thin
-        outputSplit.delegate = self
-        outputSplit.translatesAutoresizingMaskIntoConstraints = false
-        outputSplit.setContentHuggingPriority(.defaultLow, for: .vertical)
-        rootStack.orientation = .vertical
-        rootStack.alignment = .width
-        rootStack.distribution = .fill
-        rootStack.spacing = 0
-        rootStack.addArrangedSubview(contentStack)
-        rootStack.addArrangedSubview(functionBar)
-        rootStack.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(rootStack)
-        NSLayoutConstraint.activate([
-            rootStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
-            rootStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
-            rootStack.topAnchor.constraint(equalTo: root.topAnchor),
-            rootStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            contentStack.widthAnchor.constraint(equalTo: root.widthAnchor),
-            functionBar.heightAnchor.constraint(equalToConstant: 32),
-            functionBar.widthAnchor.constraint(equalTo: root.widthAnchor)
-        ])
-        contentStack.addArrangedSubview(buttonBar.view)
-        contentStack.addArrangedSubview(splitController.view)
-        contentStack.addArrangedSubview(commandLineBar.view)
-        buttonBar.view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-        splitController.view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-        commandLineBar.view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
-        buttonBar.view.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        commandLineBar.view.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        outputDrawer.isHidden = true
-        outputDrawer.setContentHuggingPriority(.required, for: .vertical)
-        view = root
-        commandLineBar.onOutputVisibilityChange = { [weak self] visible in
-            self?.setOutputDrawerVisible(visible)
-        }
-    }
-    override func viewDidAppear() {
-        super.viewDidAppear()
-        setOutputDrawerVisible(commandLineBar.isOutputDrawerVisible)
-    }
-
-    func setButtonBarVisible(_ visible: Bool) { buttonBar.view.isHidden = !visible }
-    func setOutputDrawerVisible(_ visible: Bool) {
-        guard isViewLoaded else { return }
-        if visible {
-            if !rootStack.arrangedSubviews.contains(where: { $0 === outputSplit }) {
-                rootStack.removeArrangedSubview(contentStack)
-                contentStack.removeFromSuperview()
-                outputSplit.addSubview(contentStack)
-                outputSplit.addSubview(outputDrawer)
-                rootStack.insertArrangedSubview(outputSplit, at: 0)
-            }
-            outputDrawer.isHidden = false
-            view.layoutSubtreeIfNeeded()
-            let height = outputSplit.bounds.height
-            if height >= 320 {
-                let drawerHeight = min(150, max(100, height * 0.25))
-                outputSplit.setPosition(height - drawerHeight, ofDividerAt: 0)
-            }
-        } else if rootStack.arrangedSubviews.contains(where: { $0 === outputSplit }) {
-            outputDrawer.isHidden = true
-            outputDrawer.removeFromSuperview()
-            contentStack.removeFromSuperview()
-            rootStack.removeArrangedSubview(outputSplit)
-            outputSplit.removeFromSuperview()
-            rootStack.insertArrangedSubview(contentStack, at: 0)
-            view.layoutSubtreeIfNeeded()
-        }
-    }
-    func splitView(_ splitView: NSSplitView, constrainSplitPosition proposedPosition: CGFloat, ofSubviewAt dividerIndex: Int) -> CGFloat {
-        guard dividerIndex == 0 else { return proposedPosition }
-        guard outputDrawer.superview === splitView else { return splitView.bounds.height }
-        return min(max(220, proposedPosition), max(220, splitView.bounds.height - 100))
-    }
-}
-@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, UserCommandContextProvider {
     var applicationLauncher: any ExternalApplicationLaunching = WorkspaceApplicationLauncher()
     var networkVolumeMountOperation: NetworkConnectionWindowController.MountOperation = { address, allowUserInteraction in
         try await NetworkVolumeMounter().mount(address, allowUserInteraction: allowUserInteraction)
     }
     var networkRecentServersFileURL: URL?
-    private var window: NSWindow!
+    var window: NSWindow!
     private var splitController: NSSplitViewController!
     private var workspaceController: CommanderWorkspaceViewController!
     var leftPane: PaneViewController!
     var rightPane: PaneViewController!
     private var servicesProvider: WscommanderServicesProvider?
-    private var commandLineBar: CommandLineBarViewController!
+    var commandLineBar: CommandLineBarViewController!
     private var userCommandBar: UserCommandBarViewController!
     private var functionBarView: NSStackView!
-    private var hotlistMenuController: HotlistMenuController!
-    private var utilityMenuController: CommanderUtilityMenus!
+    var hotlistMenuController: HotlistMenuController!
+    var utilityMenuController: CommanderUtilityMenus!
     private var treePanelController: DirectoryTreeViewController?
     private var treePanelItem: NSSplitViewItem?
     private var treeChooserSource: DirectoryTreeViewController?
@@ -167,17 +39,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private let remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     private var operationPresenter = FileOperationPresenter()
-    private var showHiddenFiles = false
+    var showHiddenFiles = false
     private var persistenceWorkItem: DispatchWorkItem?
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
     private var settingsWindowController: SettingsWindowController?
-    private var commandPaletteWindowController: CommandPaletteWindowController?
+    var commandPaletteWindowController: CommandPaletteWindowController?
     private var batchRenameWindowController: BatchRenameWindowController?
     private var remoteConnectionWindowController: RemoteConnectionWindowController?
     private(set) var networkConnectionWindowController: NetworkConnectionWindowController?
-    private var networkUnmountInProgress = false
-    private var fileInspectorWindowController: FileInspectorWindowController?
+    var networkUnmountInProgress = false
+    var fileInspectorWindowController: FileInspectorWindowController?
     private var inspectorStagingURL: URL?
     private var inspectorStagingRoots: Set<URL> = []
     private var operationSummaries: [FileOperationReport] = []
@@ -392,6 +264,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     var activePane: PaneViewController { activePaneIndex == 0 ? leftPane : rightPane }
     var otherPane: PaneViewController { activePaneIndex == 0 ? rightPane : leftPane }
+    var operationTerminalSnapshot: FileOperationTerminalSnapshot { operationPresenter.terminalSnapshot }
+    @discardableResult
+    func observeOperationTerminal(_ observer: @escaping (FileOperationTerminalSnapshot) -> Void) -> UUID {
+        operationPresenter.observeTerminal(observer)
+    }
+    func removeOperationTerminalObserver(_ id: UUID) { operationPresenter.removeTerminalObserver(id) }
     private func commandAvailabilityContext() -> CommandAvailabilityContext {
         func kind(_ location: PaneLocation) -> PaneLocationKind {
             switch location {
@@ -513,7 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alert.beginSheetModal(for: window)
     }
 
-    private func showRemoteConnectionWindow(profileID: String? = nil) {
+    func showRemoteConnectionWindow(profileID: String? = nil) {
         let profiles = loadRemoteProfiles()
         let controller = RemoteConnectionWindowController(profiles: profiles, credentialStore: remoteCredentials,
                                                           selectedProfileID: profileID,
@@ -557,7 +435,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             }
         }
     }
-    private func disconnectRemote() {
+    func disconnectRemote() {
         guard case .remote(let profileID, _) = activePane.navigation.location else {
             activePane.setStatus("The active pane is not remote.")
             return
@@ -568,7 +446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Remote location disconnected.")
         }
     }
-    private func showNetworkConnectionWindow() {
+    func showNetworkConnectionWindow() {
         guard networkConnectionWindowController == nil else { return }
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wscommander", isDirectory: true)
@@ -591,7 +469,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func mountedNetworkVolume(containing location: PaneLocation) -> NetworkVolumeInfo? {
+    func mountedNetworkVolume(containing location: PaneLocation) -> NetworkVolumeInfo? {
         guard case .local(let url) = location else { return nil }
         let path = url.standardizedFileURL.path
         return NetworkVolumeMounter.mountedNetworkVolumes().first { volume in
@@ -600,7 +478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func disconnectNetworkVolume() {
+    func disconnectNetworkVolume() {
         guard !networkUnmountInProgress,
               let volume = mountedNetworkVolume(containing: activePane.navigation.location) else { return }
         let pane = activePane
@@ -635,212 +513,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func registerCommandHandlers() {
-        let dispatcher = commandDispatcher!
-        dispatcher.register("application.about") { _ in NSApplication.shared.orderFrontStandardAboutPanel(nil) }
-        dispatcher.register("application.quit") { _ in NSApplication.shared.terminate(nil) }
-        dispatcher.register("settings.open") { [weak self] _ in self?.showSettings() }
-        dispatcher.register("commandPalette.show") { [weak self] _ in self?.showCommandPalette() }
-        dispatcher.register("commandPalette.execute") { [weak self] _ in self?.commandPaletteWindowController?.runSelectedCommand() }
-        dispatcher.register("commandPalette.cancel") { [weak self] _ in self?.commandPaletteWindowController?.closePalette() }
-        dispatcher.register("navigation.openLocation") { [weak self] _ in self?.activePane.focusPathField() }
-        dispatcher.register("navigation.openHotlist") { [weak self] _ in self?.openHotlist(nil) }
-        dispatcher.register("search.find") { [weak self] _ in self?.find(nil) }
-        dispatcher.register("net.connectServer") { [weak self] _ in self?.showNetworkConnectionWindow() }
-        dispatcher.register("net.disconnect", handler: { [weak self] _ in self?.disconnectNetworkVolume() },
-                            validator: { [weak self] in
-            guard let self else { return false }
-            return !networkUnmountInProgress && mountedNetworkVolume(containing: activePane.navigation.location) != nil
-        })
-        dispatcher.register("remote.connect") { [weak self] _ in self?.showRemoteConnectionWindow() }
-        dispatcher.register("remote.connectSaved") { [weak self] _ in self?.showRemoteConnectionWindow() }
-        dispatcher.register("remote.disconnect") { [weak self] _ in self?.disconnectRemote() }
-        dispatcher.register("file.copy") { [weak self] _ in self?.copySelection() }
-        dispatcher.register("file.move") { [weak self] _ in self?.moveSelection() }
-        dispatcher.register("archive.pack") { [weak self] _ in self?.packSelection() }
-        dispatcher.register("archive.unpack") { [weak self] _ in self?.unpackSelection() }
-        dispatcher.register("file.rename") { [weak self] _ in self?.renameSelection() }
-        dispatcher.register("file.batchRename") { [weak self] sender in self?.batchRenameSelection(sender) }
-        dispatcher.register("file.undoLastBatchRename") { [weak self] _ in self?.undoLastMultiRename(nil) }
-        dispatcher.register("file.inspect") { [weak self] _ in self?.inspectSelectedFile(nil) }
-        dispatcher.register("file.downloadNow") { [weak self] _ in self?.downloadSelectedUbiquitousItems() }
-        dispatcher.register("file.removeDownload") { [weak self] _ in self?.removeSelectedUbiquitousDownloads() }
-        dispatcher.register("file.createFolder") { [weak self] _ in self?.createFolder() }
-        dispatcher.register("file.trash") { [weak self] _ in self?.trashSelection() }
-        dispatcher.register("file.edit") { [weak self] _ in self?.editSelectedFile(nil) }
-        dispatcher.register("file.newTextFile") { [weak self] _ in self?.createTextFile(nil) }
-        dispatcher.register("file.revealFinder") { [weak self] _ in self?.revealInFinder(nil) }
-        dispatcher.register("file.openTerminal") { [weak self] _ in self?.openInTerminal(nil) }
-        dispatcher.register("lister.close", handler: { [weak self] _ in self?.fileInspectorWindowController?.closeInspector() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.nextFile", handler: { [weak self] _ in self?.fileInspectorWindowController?.moveToNextFile() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.previousFile", handler: { [weak self] _ in self?.fileInspectorWindowController?.moveToPreviousFile() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.toggleWrap", handler: { [weak self] _ in self?.fileInspectorWindowController?.toggleInspectorWordWrap() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.find", handler: { [weak self] _ in self?.fileInspectorWindowController?.showInspectorFind() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.findNext", handler: { [weak self] _ in self?.fileInspectorWindowController?.findNextInInspector() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.findPrevious", handler: { [weak self] _ in self?.fileInspectorWindowController?.findNextInInspector(backwards: true) },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.goToOffset", handler: { [weak self] _ in self?.fileInspectorWindowController?.showInspectorGoToOffset() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.pageDown", handler: { [weak self] _ in self?.fileInspectorWindowController?.loadNextInspectorPage() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.pageUp", handler: { [weak self] _ in self?.fileInspectorWindowController?.loadPreviousInspectorPage() },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modeText", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(0) },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modeHex", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(1) },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modeImage", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(2) },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.modePreview", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(3) },
-                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.imageActualSize", handler: { [weak self] _ in self?.fileInspectorWindowController?.showImageActualSize() },
-                            validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
-        dispatcher.register("lister.imageFit", handler: { [weak self] _ in self?.fileInspectorWindowController?.fitInspectorImage() },
-                            validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
-        dispatcher.register("lister.imageZoomIn", handler: { [weak self] _ in self?.fileInspectorWindowController?.zoomInspectorImage(by: 0.1) },
-                            validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
-        dispatcher.register("lister.imageZoomOut", handler: { [weak self] _ in self?.fileInspectorWindowController?.zoomInspectorImage(by: -0.1) },
-                            validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
-        dispatcher.register("lister.fontIncrease", handler: { [weak self] _ in self?.fileInspectorWindowController?.changeInspectorFontSize(by: 1) },
-                            validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
-        dispatcher.register("lister.fontDecrease", handler: { [weak self] _ in self?.fileInspectorWindowController?.changeInspectorFontSize(by: -1) },
-                            validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
-        dispatcher.register("file.share") { [weak self] _ in self?.shareSelection(nil) }
-        dispatcher.register("pane.newTab") { [weak self] _ in self?.createPaneTab(nil) }
-        dispatcher.register("pane.closeTab") { [weak self] _ in self?.closeActiveTab(nil) }
-        dispatcher.register("window.close") { [weak self] _ in self?.window.performClose(nil) }
-        dispatcher.register("commandLine.historyPrevious") { [weak self] _ in self?.commandLineBar.goToPreviousCommand() }
-        dispatcher.register("commandLine.historyNext") { [weak self] _ in self?.commandLineBar.goToNextCommand() }
-        dispatcher.register("commandLine.execute") { [weak self] _ in self?.commandLineBar.executeCommandLine() }
-        dispatcher.register("commandLine.cancel") { [weak self] _ in self?.commandLineBar.cancelCommandLine() }
-        dispatcher.register("commandLine.insertCurrentName") { [weak self] _ in self?.commandLineBar.insertCurrentFileName() }
-        dispatcher.register("commandLine.insertCurrentPath") { [weak self] _ in self?.commandLineBar.insertCurrentFilePath() }
-        dispatcher.register("directoryChooser.choose") { sender in
-            (sender as? DirectoryChooserCommandTarget)?.chooseDirectory()
-        }
-        dispatcher.register("directoryChooser.cancel") { sender in
-            (sender as? DirectoryChooserCommandTarget)?.cancelDirectoryChoice()
-        }
-        dispatcher.register("userCommandEditor.save") { sender in
-            (sender as? UserCommandDialogCommandTarget)?.saveUserCommand()
-        }
-        dispatcher.register("userCommandEditor.cancel") { sender in
-            (sender as? UserCommandDialogCommandTarget)?.cancelUserCommand()
-        }
-        dispatcher.register("edit.undo") { sender in _ = NSApplication.shared.sendAction(NSSelectorFromString("undo:"), to: nil, from: sender) }
-        dispatcher.register("edit.redo") { sender in _ = NSApplication.shared.sendAction(NSSelectorFromString("redo:"), to: nil, from: sender) }
-        dispatcher.register("file.cutClipboard") { [weak self] _ in if let self { self.writeClipboard(from: self.activePane, cutting: true) } }
-        dispatcher.register("file.copyClipboard") { [weak self] _ in if let self { self.writeClipboard(from: self.activePane, cutting: false) } }
-        dispatcher.register("file.pasteClipboard") { [weak self] _ in if let self { self.pasteClipboard(into: self.activePane, forceMove: false) } }
-        dispatcher.register("file.pasteMove") { [weak self] _ in if let self { self.pasteClipboard(into: self.activePane, forceMove: true) } }
-        dispatcher.register("pane.selectAll") { [weak self] _ in self?.activePane.selectAllVisibleEntries() }
-        dispatcher.register("pane.selectGroup") { [weak self] _ in self?.promptForGroupSelection(selecting: true) }
-        dispatcher.register("pane.unselectGroup") { [weak self] _ in self?.promptForGroupSelection(selecting: false) }
-        dispatcher.register("navigation.back") { [weak self] _ in self?.goBack(nil) }
-        dispatcher.register("navigation.forward") { [weak self] _ in self?.goForward(nil) }
-        dispatcher.register("navigation.goParent") { [weak self] _ in self?.goUp(nil) }
-        dispatcher.register("navigation.goHome") { [weak self] _ in self?.goHome(nil) }
-        dispatcher.register("navigation.refresh") { [weak self] _ in self?.activePane.refresh() }
-        dispatcher.register("pane.swap") { [weak self] _ in
-            guard let self else { return }
-            self.leftPane.exchangeContents(with: self.rightPane)
-            self.persistWorkspace()
-            self.refreshAdvancedBars()
-            self.refreshCommandSurfaces()
-            self.scheduleQuickViewUpdate()
-        }
-        dispatcher.register("pane.targetEqualsSource") { [weak self] _ in self?.targetSource(nil) }
-        dispatcher.register("pane.nextTab") { [weak self] _ in self?.goToNextTab(nil) }
-        dispatcher.register("pane.previousTab") { [weak self] _ in self?.goToPreviousTab(nil) }
-        dispatcher.register("pane.openDirectoryInNewTab") { [weak self] _ in self?.activePane.openUnderCursorInNewTab(inOtherPane: false) }
-        dispatcher.register("pane.openDirectoryInOtherPaneTab") { [weak self] _ in self?.activePane.openUnderCursorInNewTab(inOtherPane: true) }
-        dispatcher.register("pane.switch") { [weak self] _ in self?.switchPane() }
-        dispatcher.register("pane.open") { [weak self] _ in self?.activePane.openSelectedEntry() }
-        dispatcher.register("pane.cursorLeft", handler: { [weak self] sender in self?.moveBriefCursor(.left, sender: sender) },
-                            validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
-        dispatcher.register("pane.cursorRight", handler: { [weak self] sender in self?.moveBriefCursor(.right, sender: sender) },
-                            validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
-        dispatcher.register("pane.cursorUp", handler: { [weak self] sender in self?.moveBriefCursor(.up, sender: sender) },
-                            validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
-        dispatcher.register("pane.cursorDown", handler: { [weak self] sender in self?.moveBriefCursor(.down, sender: sender) },
-                            validator: { [weak self] in self?.activePane.canUseBriefNavigation == true })
-        dispatcher.register("pane.markCurrent") { [weak self] _ in self?.activePane.toggleCurrentMarkAndAdvance() }
-        dispatcher.register("pane.invertSelection") { [weak self] _ in self?.activePane.invertSelection() }
-        dispatcher.register("view.cancelBranchListing", handler: { [weak self] _ in _ = self?.activePane.cancelBranchListing() },
-                            validator: { [weak self] in self?.activePane.canCancelBranchListing == true })
-        dispatcher.register("view.toggleHiddenFiles") { [weak self] sender in
-            guard let self else { return }
-            self.setHiddenFiles(!self.showHiddenFiles, sender: sender)
-        }
-        dispatcher.register("view.toggleDirectoryTree") { [weak self] sender in
-            guard let self else { return }
-            self.toggleTreePanel(sender)
-            self.refreshCommandSurfaces()
-        }
-        dispatcher.register("view.toggleCommandOutput") { [weak self] sender in self?.toggleCommandOutput(sender) }
-        dispatcher.register("view.chooseDirectoryFromTree") { [weak self] sender in self?.chooseDirectoryFromTree(sender) }
-        dispatcher.register("view.toggleUserCommandBar") { [weak self] sender in
-            guard let self else { return }
-            self.toggleUserCommandBar(sender)
-            self.refreshCommandSurfaces()
-        }
-        dispatcher.register("view.modeFull") { [weak self] _ in self?.setPaneViewMode(.full) }
-        dispatcher.register("view.modeBrief") { [weak self] _ in self?.setPaneViewMode(.brief) }
-        dispatcher.register("view.modeThumbnails") { [weak self] _ in self?.setPaneViewMode(.thumbnails) }
-        dispatcher.register("view.branch") { [weak self] sender in
-            guard let self else { return }
-            self.toggleBranchView(sender)
-            self.refreshCommandSurfaces()
-        }
-        dispatcher.register("view.branchSelectedDirectories") { [weak self] sender in
-            guard let self else { return }
-            self.toggleSelectedBranchView(sender)
-            self.refreshCommandSurfaces()
-        }
-        dispatcher.register("view.quickLook") { [weak self] _ in self?.activePane.toggleQuickLook() }
-        dispatcher.register("view.quickViewPane") { [weak self] sender in
-            guard let self else { return }
-            self.toggleQuickViewPane(sender)
-            self.refreshCommandSurfaces()
-        }
-        dispatcher.register("view.sortAscending") { [weak self] _ in self?.sortAscending(nil) }
-        dispatcher.register("view.sortDescending") { [weak self] _ in self?.sortDescending(nil) }
-        dispatcher.register("mark.compareDirectories") { [weak self] sender in self?.compareDirectories(sender) }
-        dispatcher.register("mark.showOnlySelected") { [weak self] sender in
-            guard let self else { return }
-            self.toggleShowOnlySelected(sender)
-            self.refreshCommandSurfaces()
-        }
-        dispatcher.register("mark.restoreView") { [weak self] sender in
-            guard let self else { return }
-            self.restoreSelectedView(sender)
-            self.refreshCommandSurfaces()
-        }
-        dispatcher.register("window.showOperations") { [weak self] _ in self?.toggleOperations(nil) }
-        dispatcher.register("navigation.hotlistEntry") { [weak self] payload in
-            guard let self, let path = payload as? String else { return }
-            self.activePane.goToLocation(.local(URL(fileURLWithPath: path, isDirectory: true)))
-        }
-        dispatcher.register("navigation.hotlistAddCurrent") { [weak self] _ in self?.hotlistMenuController.addCurrentDirectory() }
-        dispatcher.register("navigation.hotlistConfigure") { [weak self] _ in self?.hotlistMenuController.configure() }
-        utilityMenuController = CommanderUtilityMenus.registerCommands(
-            on: dispatcher,
-            activePane: { [unowned self] in self.activePane },
-            otherPane: { [unowned self] in self.otherPane },
-            leftPane: { [unowned self] in self.leftPane },
-            rightPane: { [unowned self] in self.rightPane },
-            trashURLs: { [unowned self] urls, afterRefresh in
-                self.run(.trash(sources: urls), afterRefresh: afterRefresh)
-            },
-            applicationLauncher: applicationLauncher
-        )
+        registerApplicationCommandFamily()
+        registerConnectionCommandFamily()
+        registerFileOperationCommandFamily()
+        registerPaneCommandFamily()
+        registerViewCommandFamily()
+        registerUtilityCommandFamily()
     }
-    private func showSettings() {
+    func showSettings() {
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(settings: settingsCoordinator,
                                                                 registry: commandRegistry)
@@ -848,7 +528,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         settingsWindowController?.showWindow(self)
         settingsWindowController?.window?.makeKeyAndOrderFront(self)
     }
-    private func showCommandPalette() {
+    func showCommandPalette() {
         if commandPaletteWindowController == nil {
             commandPaletteWindowController = CommandPaletteWindowController(registry: commandRegistry,
                                                                             dispatcher: commandDispatcher,
@@ -856,7 +536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         commandPaletteWindowController?.showPalette()
     }
-    private func moveBriefCursor(_ direction: KeyDirection, sender: Any?) {
+    func moveBriefCursor(_ direction: KeyDirection, sender: Any?) {
         guard let event = sender as? NSEvent,
               let binding = AppKitKeyBindingAdapter.binding(for: event, scope: .paneBrief) else { return }
         _ = activePane.moveBriefCursor(direction, modifiers: binding.modifiers)
@@ -928,11 +608,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         updateKeyboardFocusCycle()
         refreshCommandSurfaces()
     }
-    private func switchPane() {
+    func switchPane() {
         setActivePane(activePaneIndex == 0 ? 1 : 0)
         activePane.focusTable()
     }
-    private func refreshAdvancedBars() {
+    func refreshAdvancedBars() {
         let location = activePane.navigation.location
         let prompt = activePane.router.displayString(for: location) + " ›"
         if case .local(let url) = location {
@@ -948,11 +628,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    @objc private func openHotlist(_ sender: Any?) {
+    @objc func openHotlist(_ sender: Any?) {
         guard let content = window.contentView else { return }
         hotlistMenuController.makeMenu(dispatcher: commandDispatcher).popUp(positioning: nil, at: NSPoint(x: content.bounds.midX, y: content.bounds.midY), in: content)
     }
-    @objc private func toggleTreePanel(_ sender: Any?) {
+    @objc func toggleTreePanel(_ sender: Any?) {
         guard case .local(let location) = activePane.navigation.location else {
             activePane.setStatus("The directory tree is available only for local locations.")
             return
@@ -986,7 +666,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Could not open directory tree: \(error.localizedDescription)")
         }
     }
-    @objc private func chooseDirectoryFromTree(_ sender: Any?) {
+    @objc func chooseDirectoryFromTree(_ sender: Any?) {
         guard case .local(let location) = activePane.navigation.location else {
             activePane.setStatus("Choose Directory from Tree is available only for local locations.")
             return
@@ -1039,7 +719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let width = item.viewController.view.frame.width
         if width >= 190 { UserDefaults.standard.set(width, forKey: "WscommanderTreePanelWidth") }
     }
-    @objc private func toggleCommandOutput(_ sender: Any?) {
+    @objc func toggleCommandOutput(_ sender: Any?) {
         let show = !commandLineBar.isOutputDrawerVisible
         commandLineBar.setOutputDrawerVisible(show)
         (sender as? NSMenuItem)?.state = commandLineBar.isOutputDrawerVisible ? .on : .off
@@ -1052,7 +732,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         rightPane.view.nextKeyView = commandLineBar.focusField
         commandLineBar.focusField.nextKeyView = activePane.view
     }
-    @objc private func toggleUserCommandBar(_ sender: Any?) {
+    @objc func toggleUserCommandBar(_ sender: Any?) {
         let visible = userCommandBar.view.isHidden
         workspaceController.setButtonBarVisible(visible)
         UserDefaults.standard.set(visible, forKey: "WscommanderShowUserCommandBar")
@@ -1164,21 +844,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         return bar
     }
-    @objc private func targetSource(_ sender: Any?) {
+    @objc func targetSource(_ sender: Any?) {
         otherPane.goToLocation(activePane.navigation.location)
     }
-    @objc private func createPaneTab(_ sender: Any?) { activePane.createTab() }
-    @objc private func closeActiveTab(_ sender: Any?) { activePane.closeTab() }
-    @objc private func goToNextTab(_ sender: Any?) { activePane.selectNextTab() }
-    @objc private func goToPreviousTab(_ sender: Any?) { activePane.selectPreviousTab() }
-    @objc private func toggleOperations(_ sender: Any?) { operationPresenter.toggleOperations(in: window) }
+    @objc func createPaneTab(_ sender: Any?) { activePane.createTab() }
+    @objc func closeActiveTab(_ sender: Any?) { activePane.closeTab() }
+    @objc func goToNextTab(_ sender: Any?) { activePane.selectNextTab() }
+    @objc func goToPreviousTab(_ sender: Any?) { activePane.selectPreviousTab() }
+    @objc func toggleOperations(_ sender: Any?) { operationPresenter.toggleOperations(in: window) }
 
-    @objc private func goUp(_ sender: Any?) { activePane.goUp() }
-    @objc private func goHome(_ sender: Any?) { activePane.goHome() }
-    @objc private func goBack(_ sender: Any?) { activePane.goBack() }
-    @objc private func goForward(_ sender: Any?) { activePane.goForward() }
+    @objc func goUp(_ sender: Any?) { activePane.goUp() }
+    @objc func goHome(_ sender: Any?) { activePane.goHome() }
+    @objc func goBack(_ sender: Any?) { activePane.goBack() }
+    @objc func goForward(_ sender: Any?) { activePane.goForward() }
     @objc private func openLocation(_ sender: Any?) { activePane.focusPathField() }
-    @objc private func find(_ sender: Any?) {
+    @objc func find(_ sender: Any?) {
         guard case .local(let root) = activePane.navigation.location else {
             activePane.setStatus("Find Files is available only for local locations.")
             return
@@ -1205,7 +885,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func renameSelection(_ sender: Any? = nil) { renameSelection() }
     @objc private func createFolder(_ sender: Any? = nil) { createFolder() }
     @objc private func trashSelection(_ sender: Any? = nil) { trashSelection() }
-    @objc private func batchRenameSelection(_ sender: Any?) {
+    @objc func batchRenameSelection(_ sender: Any?) {
         let selected = activePane.selectedEntries
         let selection = activePane.localURLs(for: selected)
         guard !selection.isEmpty, selection.count == selected.count else {
@@ -1226,7 +906,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         batchRenameWindowController = controller
         controller.showWindow(self)
     }
-    @objc private func undoLastMultiRename(_ sender: Any?) {
+    @objc func undoLastMultiRename(_ sender: Any?) {
         do {
             let report = try BatchRenameWindowController.undoLast()
             let restored = report.execution?.items.filter { $0.outcome == .completed }.count ?? 0
@@ -1241,7 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Could not undo the last multi-rename: \(error.localizedDescription)")
         }
     }
-    @objc private func inspectSelectedFile(_ sender: Any?) {
+    @objc func inspectSelectedFile(_ sender: Any?) {
         let selected = activePane.selectedEntries
         guard selected.count == 1, let entry = selected.first, !entry.isDirectory else {
             activePane.setStatus("Select one file to inspect.")
@@ -1303,7 +983,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         controller.showWindow(self)
         controller.window?.makeKeyAndOrderFront(self)
     }
-    @objc private func editSelectedFile(_ sender: Any?) {
+    @objc func editSelectedFile(_ sender: Any?) {
         guard let entry = activePane.selectedEntries.first, !entry.isDirectory,
               let url = activePane.localURLs(for: [entry]).first else {
             activePane.setStatus("Edit is available only for local text files.")
@@ -1328,7 +1008,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    @objc private func createTextFile(_ sender: Any?) {
+    @objc func createTextFile(_ sender: Any?) {
         promptForName(title: "New Text File", message: "Enter a file name.", initialValue: "New Text File.txt") { [weak self] value in
             guard let self, let name = self.validName(value, in: self.activePane) else { return }
             guard case .local(let directory) = self.activePane.navigation.location else {
@@ -1351,9 +1031,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    @objc private func toggleBranchView(_ sender: Any?) { activePane.toggleBranchView(selectedOnly: false) }
-    @objc private func toggleSelectedBranchView(_ sender: Any?) { activePane.toggleBranchView(selectedOnly: true) }
-    @objc private func toggleQuickViewPane(_ sender: Any?) {
+    @objc func toggleBranchView(_ sender: Any?) { activePane.toggleBranchView(selectedOnly: false) }
+    @objc func toggleSelectedBranchView(_ sender: Any?) { activePane.toggleBranchView(selectedOnly: true) }
+    @objc func toggleQuickViewPane(_ sender: Any?) {
         if quickViewController != nil {
             restoreQuickViewPane()
             return
@@ -1392,7 +1072,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         quickViewActivePaneIndex = nil
         splitController.view.layoutSubtreeIfNeeded()
     }
-    private func scheduleQuickViewUpdate() {
+    func scheduleQuickViewUpdate() {
         guard quickViewController != nil else { return }
         quickViewUpdateWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -1403,7 +1083,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
-    @objc private func revealInFinder(_ sender: Any?) {
+    @objc func revealInFinder(_ sender: Any?) {
         let selected = activePane.localURLs(for: activePane.selectedEntries)
         let urls: [URL]
         if selected.count == activePane.selectedEntries.count && !selected.isEmpty { urls = selected }
@@ -1412,7 +1092,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         applicationLauncher.revealInFinder(urls)
     }
 
-    @objc private func openInTerminal(_ sender: Any?) {
+    @objc func openInTerminal(_ sender: Any?) {
         guard case .local(let location) = activePane.terminalLocation else {
             activePane.setStatus("Terminal is available only for local locations.")
             return
@@ -1428,9 +1108,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    @objc private func shareSelection(_ sender: Any?) { activePane.presentSharePicker() }
+    @objc func shareSelection(_ sender: Any?) { activePane.presentSharePicker() }
 
-    private func setHiddenFiles(_ visible: Bool, sender: Any?) {
+    func setHiddenFiles(_ visible: Bool, sender: Any?) {
         do {
             let change = try settingsCoordinator.update(.setShowHiddenFiles(visible))
             if let item = sender as? NSMenuItem {
@@ -1441,21 +1121,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    @objc private func sortAscending(_ sender: Any?) { setSort(.nameAscending) }
-    @objc private func sortDescending(_ sender: Any?) { setSort(.nameDescending) }
+    @objc func sortAscending(_ sender: Any?) { setSort(.nameAscending) }
+    @objc func sortDescending(_ sender: Any?) { setSort(.nameDescending) }
 
     private func setSort(_ value: DirectorySort) {
         activePane.sort = value
         persistWorkspace()
     }
 
-    private func copySelection() {
+    func copySelection() {
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus("Select one or more items to copy."); return }
         run(PaneOperation.copy(selected.map(\.reference), to: otherPane.navigation.location))
     }
 
-    private func moveSelection() {
+    func moveSelection() {
         guard activePane.currentCapabilities.contains(.write) else { activePane.setStatus("This location is read-only."); return }
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus("Select one or more items to move."); return }
@@ -1466,7 +1146,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let cut: Bool
     }
 
-    private func writeClipboard(from pane: PaneViewController, cutting: Bool) {
+    func writeClipboard(from pane: PaneViewController, cutting: Bool) {
         let entries = pane.selectedEntries
         guard !entries.isEmpty else { pane.setStatus("Select one or more items first."); return }
         let references = entries.map(\.reference)
@@ -1490,7 +1170,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func pasteClipboard(into pane: PaneViewController, forceMove: Bool) {
+    func pasteClipboard(into pane: PaneViewController, forceMove: Bool) {
         let pasteboard = NSPasteboard.general
         let customType = NSPasteboard.PasteboardType("com.wscommander.pane-entry-references")
         let clipboardData = pasteboard.data(forType: customType)
@@ -1567,18 +1247,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         activePane.openUnderCursorInNewTab(inOtherPane: true)
     }
 
-    @objc private func toggleShowOnlySelected(_ sender: Any?) {
+    @objc func toggleShowOnlySelected(_ sender: Any?) {
         let enabled = !activePane.isShowingOnlySelected
         activePane.setShowOnlySelected(enabled)
         (sender as? NSMenuItem)?.state = enabled ? .on : .off
     }
-    @objc private func restoreSelectedView(_ sender: Any?) {
+    @objc func restoreSelectedView(_ sender: Any?) {
         activePane.setShowOnlySelected(false)
         NSApplication.shared.mainMenu?.items.compactMap(\.submenu)
             .first(where: { $0.title == "Mark" })?.item(withTitle: "Show Only Selected")?.state = .off
     }
 
-    @objc private func compareDirectories(_ sender: Any?) {
+    @objc func compareDirectories(_ sender: Any?) {
         guard case .local(let left) = leftPane.navigation.location,
               case .local(let right) = rightPane.navigation.location else {
             activePane.setStatus("Compare Directories is available only for local directories.")
@@ -1617,7 +1297,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
 
-    private func packSelection() {
+    func packSelection() {
         let entries = activePane.selectedEntries
         guard !entries.isEmpty else {
             activePane.setStatus("Select one or more items to pack.")
@@ -1647,7 +1327,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func unpackSelection() {
+    func unpackSelection() {
         let archives = activePane.selectedEntries.compactMap { entry -> PaneEntryReference? in
             guard case .local(let url) = entry.reference, ArchiveFormat.isArchiveFilename(url) else { return nil }
             return .archive(archiveURL: url, path: "")
@@ -1764,7 +1444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func renameSelection() {
+    func renameSelection() {
         let selected = activePane.selectedEntries
         guard activePane.currentCapabilities.contains(.rename) else { activePane.setStatus("This location is read-only."); return }
         guard selected.count == 1, let entry = selected.first else {
@@ -1779,13 +1459,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     @objc private func selectGroupMenu(_ sender: Any?) { promptForGroupSelection(selecting: true) }
     @objc private func unselectGroupMenu(_ sender: Any?) { promptForGroupSelection(selecting: false) }
-    private func promptForGroupSelection(selecting: Bool) {
+    func promptForGroupSelection(selecting: Bool) {
         promptForName(title: selecting ? "Select Group" : "Unselect Group", message: "Enter wildcard patterns (separate multiple patterns with semicolons).", initialValue: "*.txt") { [weak self] pattern in
             guard let self, let pattern, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.activePane.selectGroup(pattern: pattern, selecting: selecting)
         }
     }
-    private func createFolder() {
+    func createFolder() {
         guard activePane.currentCapabilities.contains(.create) else {
             activePane.setStatus("This location does not support creating directories.")
             return
@@ -1830,7 +1510,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func downloadSelectedUbiquitousItems() {
+    func downloadSelectedUbiquitousItems() {
         let urls = selectedUbiquitousURLs()
         guard !urls.isEmpty else { activePane.setStatus("Select an iCloud Drive item to download."); return }
         for url in urls {
@@ -1841,7 +1521,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         activePane.refresh()
     }
 
-    private func removeSelectedUbiquitousDownloads() {
+    func removeSelectedUbiquitousDownloads() {
         let urls = selectedUbiquitousURLs()
         guard !urls.isEmpty else { activePane.setStatus("Select an iCloud Drive item to remove its download."); return }
         let alert = NSAlert()
@@ -1858,7 +1538,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         activePane.refresh()
     }
 
-    private func trashSelection() {
+    func trashSelection() {
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus("Select one or more items to delete."); return }
         if case .archive = activePane.navigation.location,
@@ -1974,7 +1654,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func run(_ operation: FileOperation, afterRefresh: (() -> Void)? = nil) {
+    func run(_ operation: FileOperation, afterRefresh: (() -> Void)? = nil) {
         operationPresenter.run(operation, in: window) { [weak self] report in
             guard let self else { return }
             leftPane.refresh()
@@ -2027,7 +1707,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func persistWorkspace() {
+    func persistWorkspace() {
         guard let window, let leftPane, let rightPane, let store else { return }
         let recent = Array((leftPane.recentLocations + rightPane.recentLocations).reduce(into: [PaneLocation]()) { result, location in
             if !result.contains(location) { result.append(location) }
@@ -2126,7 +1806,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    private func setPaneViewMode(_ mode: PaneViewMode) { activePane.setViewMode(mode) }
+    func setPaneViewMode(_ mode: PaneViewMode) { activePane.setViewMode(mode) }
 
     private func syncPaneViewModeToolbar() {
         guard let control = window?.toolbar?.items.first(where: {
@@ -2134,7 +1814,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         })?.view as? NSSegmentedControl else { return }
         control.selectedSegment = BuiltInCommands.toolbarViewModeCommandIDs.firstIndex(of: commandID(for: activePane.viewMode)) ?? 0
     }
-    private func refreshCommandSurfaces() {
+    func refreshCommandSurfaces() {
         commandMenuBuilder.refreshBindings()
         for case let button as NSButton in functionBarView.arrangedSubviews {
             guard let rawID = button.identifier?.rawValue,

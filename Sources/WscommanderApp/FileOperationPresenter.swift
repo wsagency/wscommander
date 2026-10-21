@@ -2,6 +2,14 @@ import AppKit
 import WscommanderCore
 import os
 
+struct FileOperationTerminalSnapshot {
+    let generation: UInt64
+    let id: UUID?
+    let title: String?
+    let state: String?
+    let isPaneOperation: Bool
+}
+
 private final class ProgressUpdateCoalescer: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: FileOperationProgress?
@@ -192,6 +200,32 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var terminationCompletion: (() -> Void)?
     private var aggregateProgress = FileOperationProgress(completedItems: 0, totalItems: 0, currentPath: nil, bytesCopied: 0)
 
+    private var terminalObservers: [UUID: (FileOperationTerminalSnapshot) -> Void] = [:]
+    private(set) var terminalSnapshot = FileOperationTerminalSnapshot(
+        generation: 0, id: nil, title: nil, state: nil, isPaneOperation: false
+    )
+
+    @discardableResult
+    func observeTerminal(_ observer: @escaping (FileOperationTerminalSnapshot) -> Void) -> UUID {
+        let id = UUID()
+        terminalObservers[id] = observer
+        observer(terminalSnapshot)
+        return id
+    }
+
+    func removeTerminalObserver(_ id: UUID) { terminalObservers.removeValue(forKey: id) }
+
+    private func publishTerminal(_ row: OperationRow) {
+        terminalSnapshot = FileOperationTerminalSnapshot(
+            generation: terminalSnapshot.generation &+ 1,
+            id: row.id,
+            title: row.title,
+            state: String(describing: row.state),
+            isPaneOperation: row.usesPaneQueue
+        )
+        terminalObservers.values.forEach { $0(terminalSnapshot) }
+    }
+
     private lazy var trackedOperations = TrackedFileOperations(
         base: LocalFileOperations(),
         relay: tokenRelay,
@@ -243,6 +277,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                     rows[index].state = .cancelled
                     rows[index].hasUnfinishedWork = false
                     rows[index].countsTowardAggregate = false
+                    publishTerminal(rows[index])
                 }
                 progressRegistry.remove(id)
                 let completion = completions.removeValue(forKey: id)
@@ -293,6 +328,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                     rows[index].state = .cancelled
                     rows[index].hasUnfinishedWork = false
                     rows[index].countsTowardAggregate = false
+                    publishTerminal(rows[index])
                 }
                 let completion = paneCompletions.removeValue(forKey: id)
                 completion?(PaneOperationReport(items: [], wasCancelled: true))
@@ -327,6 +363,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                     rows[index].countsTowardAggregate = false
                     rows[index].hasUnfinishedWork = false
                     rows[index].state = Self.state(for: report)
+                    publishTerminal(rows[index])
                 }
                 if activeOperationID == id { activeOperationID = nil }
                 let completion = paneCompletions.removeValue(forKey: id)
@@ -486,6 +523,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows[index].countsTowardAggregate = false
         rows[index].hasUnfinishedWork = false
         rows[index].state = Self.state(for: report)
+        publishTerminal(rows[index])
         if activeOperationID == id { activeOperationID = nil }
         let completion = completions.removeValue(forKey: id)
         updateQueueUI()
