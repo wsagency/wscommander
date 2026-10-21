@@ -4020,6 +4020,15 @@ private extension AppKitSmoke {
                     fail("F3 did not record the configured external viewer request.", timer: timer)
                     return false
                 }
+                var internalViewerSettings = appDelegate.settingsCoordinator.settings
+                internalViewerSettings.viewerEditorTerminal.inspectorBehavior = .internalLister
+                do {
+                    _ = try appDelegate.settingsCoordinator.replace(with: internalViewerSettings,
+                                                                    changedKeys: [.viewerEditorTerminal])
+                } catch {
+                    fail("Smoke could not restore the internal viewer setting: \(error.localizedDescription)", timer: timer)
+                    return false
+                }
                 _ = appDelegate.commandDispatcher.invoke("file.revealFinder")
                 guard recording.requests.contains(where: {
                     if case let .reveal(urls) = $0 {
