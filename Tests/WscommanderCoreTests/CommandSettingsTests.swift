@@ -1,0 +1,126 @@
+import XCTest
+@testable import WscommanderCore
+
+final class KeyBindingTests: XCTestCase {
+    func testFunctionKeyModifiersAndKeypadKeysRemainDistinct() {
+        let controlF8 = KeyBinding(key: .function(8), modifiers: [.control], scope: .pane)
+        let unmodifiedF8 = KeyBinding(key: .function(8), scope: .pane)
+        let keypadPlus = KeyBinding(key: .keypadPlus, scope: .pane)
+        let characterPlus = KeyBinding(key: .character("+"), scope: .pane)
+        let enter = KeyBinding(key: .returnKey, scope: .pane)
+        let keypadEnter = KeyBinding(key: .keypadEnter, scope: .pane)
+        let help = KeyBinding(key: .help, scope: .pane)
+        let insert = KeyBinding(key: .insert, scope: .pane)
+
+        XCTAssertNotEqual(controlF8, unmodifiedF8)
+        XCTAssertNotEqual(keypadPlus, characterPlus)
+        XCTAssertNotEqual(enter, keypadEnter)
+        XCTAssertNotEqual(help, insert)
+        XCTAssertEqual(controlF8, try JSONDecoder().decode(KeyBinding.self, from: JSONEncoder().encode(controlF8)))
+    }
+
+    func testConflictAnalysisReportsDuplicateBindingsAndReservedSystemShortcuts() throws {
+        let binding = KeyBinding(key: .function(2), modifiers: [.shift], scope: .pane)
+        let spotlight = KeyBinding(key: .space, modifiers: [.command], scope: .application)
+        let ids = [CommandID("file.rename"), CommandID("mark.compareDirectories"), CommandID("app.palette")]
+        let bindings = [
+            ids[0]: [binding],
+            ids[1]: [binding],
+            ids[2]: [spotlight]
+        ]
+        let conflicts = KeyBindingAnalyzer.conflicts(
+            in: bindings,
+            reserved: KeyBindingAnalyzer.macOSReservedBindings
+        )
+
+        XCTAssertEqual(conflicts.count, 2)
+        XCTAssertTrue(conflicts.contains { $0.firstCommand == ids[0] && $0.secondCommand == ids[1] })
+        XCTAssertTrue(conflicts.contains { $0.firstCommand == ids[2] && $0.reservedReason != nil })
+    }
+
+    func testPresetCatalogContainsTCAndMacOSStandardProfiles() {
+        XCTAssertEqual(Set(KeyBindingPreset.allCases), [.totalCommander, .macOSStandard])
+        XCTAssertFalse(BuiltInCommands.definitions.isEmpty)
+        XCTAssertTrue(BuiltInCommands.definitions.contains { $0.id.rawValue == "file.copy" })
+    }
+}
+
+final class CommandRegistryTests: XCTestCase {
+    func testRegistryRejectsDuplicateStableIdentifiers() {
+        let duplicate = CommandDefinition(id: "file.copy", titleKey: "Copy", category: .file,
+                                          surfaces: [.menu, .palette])
+        XCTAssertThrowsError(try CommandRegistry(definitions: [duplicate, duplicate])) { error in
+            XCTAssertEqual(error as? CommandRegistryError, .duplicateIdentifier(CommandID("file.copy")))
+        }
+    }
+
+    func testBuiltInRegistryHasUniqueIDsAndCommandsForEverySurface() throws {
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        XCTAssertEqual(registry.commands.count, Set(registry.commands.map(\.id)).count)
+        for surface in CommandSurface.allCases {
+            XCTAssertTrue(registry.commands.contains { $0.surfaces.contains(surface) }, "Missing \(surface) command")
+        }
+        XCTAssertTrue(registry.command(id: "archive.pack")?.surfaces.contains(.menu) == true)
+        XCTAssertTrue(registry.command(id: "file.undoLastBatchRename")?.surfaces.contains(.menu) == true)
+    }
+
+    func testAvailabilityUsesTypedPaneCapabilitiesAndContext() throws {
+        let command = CommandDefinition(id: "file.trash", titleKey: "Move to Trash", category: .file,
+                                        surfaces: [.menu, .palette], availability: .requiresPaneCapabilities([.delete]))
+        let local = CommandAvailabilityContext(locationKind: .local, capabilities: [.delete], selectionCount: 1)
+        let archive = CommandAvailabilityContext(locationKind: .archive, capabilities: [], selectionCount: 1)
+        XCTAssertTrue(command.availability.evaluate(local).isAvailable)
+        XCTAssertFalse(command.availability.evaluate(archive).isAvailable)
+    }
+}
+
+final class SettingsStoreTests: XCTestCase {
+    func testSettingsRoundTripUsesInjectedURLAndVersionedDocument() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("settings.json")
+        let store = SettingsStore(url: url)
+        var settings = ApplicationSettings.default
+        settings.keyboard.preset = .macOSStandard
+        settings.keyboard.bindings[CommandID("file.copy")] = [KeyBinding(key: .character("c"), modifiers: [.command], scope: .pane)]
+        settings.panels.iconsEnabled = false
+
+        try store.save(settings)
+        let loaded = try store.loadOrBackup()
+        XCTAssertEqual(loaded.settings, settings)
+        let document = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        XCTAssertEqual(document["schemaVersion"] as? Int, SettingsStore.currentSchemaVersion)
+    }
+
+    func testCorruptAndUnknownSettingsAreBackedUpBeforeDefaultsAreReturned() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("settings.json")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("not-json".utf8).write(to: url)
+        let corrupt = try SettingsStore(url: url).loadOrBackup()
+        XCTAssertEqual(corrupt.settings, .default)
+        XCTAssertNotNil(corrupt.backupURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(corrupt.backupURL).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        try Data(#"{"schemaVersion":999}"#.utf8).write(to: url)
+        let unknown = try SettingsStore(url: url).loadOrBackup()
+        XCTAssertEqual(unknown.settings, .default)
+        XCTAssertNotNil(unknown.backupURL)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: try XCTUnwrap(unknown.backupURL).path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    func testSettingsChangesAreReportedWithMonotonicGeneration() throws {
+        let settings = ApplicationSettings.default
+        var revision = SettingsRevision(0)
+        let first = try settings.applying(.setShowHiddenFiles(true), revision: revision)
+        revision = first.revision
+        XCTAssertTrue(first.changedKeys.contains(.showHiddenFiles))
+        XCTAssertEqual(first.settings.general.showHiddenFiles, true)
+        let unchanged = try first.settings.applying(.setShowHiddenFiles(true), revision: revision)
+        XCTAssertTrue(unchanged.changedKeys.isEmpty)
+        XCTAssertEqual(unchanged.revision, revision)
+    }
+}
