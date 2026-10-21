@@ -6476,6 +6476,7 @@ private actor SmokeInjectedCredentialStore: RemoteCredentialStore {
     func password(for profileID: String) async throws -> String? { storedPassword }
     func setPassword(_ password: String, for profileID: String) async throws { storedPassword = password }
     func removePassword(for profileID: String) async throws { storedPassword = nil }
+}
 private extension AppKitSmoke {
     func advanceArchiveSearchSmoke(panes: [PaneViewController], timer: Timer) {
         let fixtureBase = targetPath.appendingPathComponent("archive-search-smoke", isDirectory: true)
