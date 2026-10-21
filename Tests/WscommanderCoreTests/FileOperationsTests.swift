@@ -416,12 +416,36 @@ final class FileOperationsTests: XCTestCase {
         try Data("ACL payload".utf8).write(to: source)
         let sourceDescriptor = source.withUnsafeFileSystemRepresentation { path in path.map { Darwin.open($0, O_RDONLY | O_NOFOLLOW) } ?? -1 }
         XCTAssertGreaterThanOrEqual(sourceDescriptor, 0)
-        guard let sourceACL = "everyone allow read".withCString({ Darwin.acl_from_text($0) }) else {
+        guard let sourceACL = Darwin.acl_init(1) else {
             _ = Darwin.close(sourceDescriptor)
-            throw XCTSkip("The host ACL parser did not accept the test ACL.")
+            throw XCTSkip("The host could not allocate an ACL.")
         }
-        defer { Darwin.acl_free(UnsafeMutableRawPointer(sourceACL)) }
-        XCTAssertEqual(Darwin.acl_set_fd_np(sourceDescriptor, sourceACL, ACL_TYPE_EXTENDED), 0)
+        var mutableACL: acl_t? = sourceACL
+        var sourceEntry: acl_entry_t?
+        XCTAssertEqual(Darwin.acl_create_entry(&mutableACL, &sourceEntry), 0)
+        guard let preparedACL = mutableACL else {
+            _ = Darwin.close(sourceDescriptor)
+            throw XCTSkip("The host could not allocate an ACL entry.")
+        }
+        defer { Darwin.acl_free(UnsafeMutableRawPointer(preparedACL)) }
+        guard let sourceEntry else {
+            _ = Darwin.close(sourceDescriptor)
+            throw XCTSkip("The host could not allocate an ACL entry.")
+        }
+        XCTAssertEqual(Darwin.acl_set_tag_type(sourceEntry, ACL_EXTENDED_ALLOW), 0)
+        var sourcePermissions: acl_permset_t?
+        XCTAssertEqual(Darwin.acl_get_permset(sourceEntry, &sourcePermissions), 0)
+        if let sourcePermissions {
+            XCTAssertEqual(Darwin.acl_add_perm(sourcePermissions, ACL_READ_DATA), 0)
+            XCTAssertEqual(Darwin.acl_add_perm(sourcePermissions, ACL_READ_ATTRIBUTES), 0)
+            XCTAssertEqual(Darwin.acl_add_perm(sourcePermissions, ACL_READ_EXTATTRIBUTES), 0)
+            XCTAssertEqual(Darwin.acl_add_perm(sourcePermissions, ACL_READ_SECURITY), 0)
+            XCTAssertEqual(Darwin.acl_set_permset(sourceEntry, sourcePermissions), 0)
+        } else {
+            _ = Darwin.close(sourceDescriptor)
+            throw XCTSkip("The host did not expose an ACL permission set.")
+        }
+        XCTAssertEqual(Darwin.acl_set_fd_np(sourceDescriptor, preparedACL, ACL_TYPE_EXTENDED), 0)
         let sourceACLText = aclDescription(sourceDescriptor)
         _ = Darwin.close(sourceDescriptor)
 
