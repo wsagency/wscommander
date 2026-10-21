@@ -97,3 +97,16 @@ Re-ran `Benchmarks/run-listing-benchmark.sh` on macOS 26.1 / Mac17,2 / arm64 and
 | 100,000 | 0.340153 s | 0.332337 s | 0.341561 s | PASS |
 
 Warm p50/p95 use nearest-rank order statistics. The 100k warm p50 is below the 0.36 s target; the first-call attempt is not a verified cold-cache result.
+
+## Post-rebase verification
+
+Re-ran `Benchmarks/run-listing-benchmark.sh` after rebasing the metadata-column and iCloud work on the NetFS update. Host and volume remain macOS 26.1 / Mac17,2 / arm64 / local APFS. The script compiled all Core sources and validated exact counts and unique names.
+
+| Entries | First-call attempt | Warm p50 | Warm p95 | Correctness |
+|---:|---:|---:|---:|---|
+| 1,000 | 0.010255 s | 0.003282 s | 0.005444 s | PASS |
+| 10,000 | 0.076297 s | 0.035562 s | 0.038968 s | PASS |
+| 100,000 | 0.333492 s | 0.332634 s | 0.346218 s | PASS |
+
+The 100k warm p50 remains below the 0.36 s target. First-call attempts are not verified cold-cache timings.
+
