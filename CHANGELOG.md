@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Added the network-volume address, mounting, mounted-volume inspection, and recent-server persistence core engine; connection UI is pending.
 - Added an APFS copy benchmark comparing clone and forced-streaming copies, with byte/hash and shared-block verification plus a Core clone-verification test.
 - Added an APFS directory-level clone fast path, removed duplicate source metadata lookups, copied symlinks directly through Darwin, and throttled copy progress to 50 ms or 1 MiB intervals.
 - Extended batch-rename mask parsing with negative ranges, fill ranges, case markers (`[F]` and `[O]`), and fixed-calendar date-field coverage.
