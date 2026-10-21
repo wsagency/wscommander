@@ -135,6 +135,10 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, UserCommandContextProvider {
     var applicationLauncher: any ExternalApplicationLaunching = WorkspaceApplicationLauncher()
+    var networkVolumeMountOperation: NetworkConnectionWindowController.MountOperation = { address, allowUserInteraction in
+        try await NetworkVolumeMounter().mount(address, allowUserInteraction: allowUserInteraction)
+    }
+    var networkRecentServersFileURL: URL?
     private var window: NSWindow!
     private var splitController: NSSplitViewController!
     private var workspaceController: CommanderWorkspaceViewController!
@@ -171,6 +175,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var commandPaletteWindowController: CommandPaletteWindowController?
     private var batchRenameWindowController: BatchRenameWindowController?
     private var remoteConnectionWindowController: RemoteConnectionWindowController?
+    private(set) var networkConnectionWindowController: NetworkConnectionWindowController?
+    private var networkUnmountInProgress = false
     private var fileInspectorWindowController: FileInspectorWindowController?
     private var inspectorStagingURL: URL?
     private var inspectorStagingRoots: Set<URL> = []
@@ -549,6 +555,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus("Remote location disconnected.")
         }
     }
+    private func showNetworkConnectionWindow() {
+        guard networkConnectionWindowController == nil else { return }
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Wscommander", isDirectory: true)
+        let recentURL = networkRecentServersFileURL ?? support.appendingPathComponent("recent-network-servers.json")
+        let controller = NetworkConnectionWindowController(
+            recentStore: RecentServersStore(fileURL: recentURL),
+            mountOperation: networkVolumeMountOperation
+        )
+        controller.onMounted = { [weak self] mountURL in
+            guard let self else { return }
+            activePane.goToLocation(.local(mountURL))
+            activePane.setStatus("Connected to \(mountURL.absoluteString)")
+            persistWorkspace()
+        }
+        networkConnectionWindowController = controller
+        controller.present(asSheetFor: window) { [weak self, weak controller] in
+            if self?.networkConnectionWindowController === controller {
+                self?.networkConnectionWindowController = nil
+            }
+        }
+    }
+
+    private func mountedNetworkVolume(containing location: PaneLocation) -> NetworkVolumeInfo? {
+        guard case .local(let url) = location else { return nil }
+        let path = url.standardizedFileURL.path
+        return NetworkVolumeMounter.mountedNetworkVolumes().first { volume in
+            let root = volume.url.standardizedFileURL.path
+            return path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+        }
+    }
+
+    private func disconnectNetworkVolume() {
+        guard !networkUnmountInProgress,
+              let volume = mountedNetworkVolume(containing: activePane.navigation.location) else { return }
+        let pane = activePane
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Disconnect Network Volume"
+        alert.informativeText = "Disconnect \(volume.name) from \(volume.serverURL?.absoluteString ?? volume.url.path)?"
+        alert.addButton(withTitle: "Disconnect")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self, weak pane] response in
+            guard response == .alertFirstButtonReturn, let self, let pane else { return }
+            self.networkUnmountInProgress = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                defer { self.networkUnmountInProgress = false }
+                do {
+                    try await NetworkVolumeMounter().unmount(volume.url)
+                    if case .local(let currentURL) = pane.navigation.location {
+                        let currentPath = currentURL.standardizedFileURL.path
+                        let rootPath = volume.url.standardizedFileURL.path
+                        if currentPath == rootPath || currentPath.hasPrefix(rootPath == "/" ? "/" : rootPath + "/") {
+                            pane.goHome()
+                        }
+                    }
+                    pane.setStatus("Disconnected network volume \(volume.name).")
+                    self.persistWorkspace()
+                } catch {
+                    pane.setStatus(error.localizedDescription)
+                }
+            }
+        }
+    }
+
     private func registerCommandHandlers() {
         let dispatcher = commandDispatcher!
         dispatcher.register("application.about") { _ in NSApplication.shared.orderFrontStandardAboutPanel(nil) }
@@ -560,6 +632,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         dispatcher.register("navigation.openLocation") { [weak self] _ in self?.activePane.focusPathField() }
         dispatcher.register("navigation.openHotlist") { [weak self] _ in self?.openHotlist(nil) }
         dispatcher.register("search.find") { [weak self] _ in self?.find(nil) }
+        dispatcher.register("net.connectServer") { [weak self] _ in self?.showNetworkConnectionWindow() }
+        dispatcher.register("net.disconnect", handler: { [weak self] _ in self?.disconnectNetworkVolume() },
+                            validator: { [weak self] in
+            guard let self else { return false }
+            return !networkUnmountInProgress && mountedNetworkVolume(containing: activePane.navigation.location) != nil
+        })
         dispatcher.register("remote.connect") { [weak self] _ in self?.showRemoteConnectionWindow() }
         dispatcher.register("remote.connectSaved") { [weak self] _ in self?.showRemoteConnectionWindow() }
         dispatcher.register("remote.disconnect") { [weak self] _ in self?.disconnectRemote() }

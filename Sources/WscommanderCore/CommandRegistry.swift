@@ -207,6 +207,8 @@ public enum BuiltInCommands {
         command("navigation.openLocation", "Open Location…", .navigation, app, menu: ["File"], tc: [key(.character("l"), [.command, .shift])], mac: [key(.character("l"), [.command, .shift])]),
         command("navigation.openHotlist", "Directory Hotlist", .navigation, app, menu: ["File"], tc: [key(.character("d"), [.control])]),
         command("search.find", "Find…", .search, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("f"), [.command])], mac: [key(.character("f"), [.command])], symbolName: "magnifyingglass"),
+        command("net.connectServer", "Connect to Server…", .remote, app, menu: ["File"], tc: [key(.character("k"), [.command])], mac: [key(.character("k"), [.command])], symbolName: "network"),
+        command("net.disconnect", "Disconnect Network Volume", .remote, app, menu: ["File"], availability: .localPane),
         command("remote.connect", "Connect to Remote…", .remote, app, menu: ["File"], tc: [key(.character("f"), [.control])]),
         command("remote.connectSaved", "Connect to Saved Remote…", .remote, app, menu: ["File"], tc: [key(.character("n"), [.control])]),
         command("remote.disconnect", "Disconnect Remote", .remote, app, menu: ["File"]),

@@ -457,6 +457,9 @@ private final class AppKitSmoke {
     private var didCompleteExternalOpenSmoke = false
     private var externalURLBeforePaths: [String?]?
     private var cancelSummaryDismissedAt: Date?
+    private var networkVolumeSmokeStage = 0
+    private var didCompleteNetworkVolumeSmoke = false
+    private var networkVolumeSheetWaitStartedAt: Date?
 
     init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL,
          targetPath: URL, archiveURL: URL, tarGzipArchiveURL: URL, cpioArchiveURL: URL,
@@ -620,6 +623,10 @@ private final class AppKitSmoke {
         }
         if paneViewsStage != 10 {
             guard advancePaneViewModesSmoke(window: window, workspace: workspace, panes: panes, timer: timer) else { return }
+        }
+        if !didCompleteNetworkVolumeSmoke {
+            advanceNetworkVolumeConnectionSmoke(window: window, timer: timer)
+            return
         }
         if !didCompleteAdvancedComponentsSmoke {
             guard advanceAdvancedComponentsSmoke(window: window, workspace: workspace, panes: panes, timer: timer) else { return }
@@ -5257,6 +5264,141 @@ private extension AppKitSmoke {
             didCompleteExternalOpenSmoke = true
         default:
             fail("External-open smoke reached an unexpected stage.", timer: timer)
+        }
+    }
+}
+@MainActor
+private extension AppKitSmoke {
+    func advanceNetworkVolumeConnectionSmoke(window: NSWindow, timer: Timer) {
+        let smokeHome = targetPath.deletingLastPathComponent().deletingLastPathComponent()
+        let recentURL = smokeHome.appendingPathComponent("Library/Application Support/Wscommander/recent-network-servers.json")
+        let fakeMountURL = smokeHome.appendingPathComponent("Fixtures/network-smoke-mount", isDirectory: true)
+        if networkVolumeSmokeStage == 0 {
+            do {
+                try FileManager.default.createDirectory(at: fakeMountURL, withIntermediateDirectories: true)
+            } catch {
+                fail("Could not create fake network mount fixture: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            appDelegate.networkRecentServersFileURL = recentURL
+            appDelegate.networkVolumeMountOperation = { address, allowUserInteraction in
+                guard allowUserInteraction else {
+                    throw NSError(domain: "NetworkConnectionSmoke", code: 1,
+                                  userInfo: [NSLocalizedDescriptionKey: "The sheet did not request the normal interactive mount mode."])
+                }
+                if address.url.host == "smoke-success.invalid" { return [fakeMountURL] }
+                return try await NetworkVolumeMounter().mount(address, allowUserInteraction: false)
+            }
+            guard appDelegate.commandDispatcher.invoke("net.connectServer"),
+                  let controller = appDelegate.networkConnectionWindowController else {
+                fail("Connect to Server command did not create its sheet controller.", timer: timer)
+                return
+            }
+            controller.addressField.stringValue = "vnc://unsupported-host"
+            controller.validateAddress()
+            guard !controller.connectButton.isEnabled,
+                  controller.validationMessage.stringValue.contains("valid") else {
+                fail("Invalid server input did not disable Connect with validation feedback.", timer: timer)
+                return
+            }
+            networkVolumeSmokeStage = 1
+            return
+        }
+
+        if networkVolumeSmokeStage == 1 {
+            guard let controller = appDelegate.networkConnectionWindowController else { return }
+            if window.attachedSheet !== controller.window {
+                if networkVolumeSheetWaitStartedAt == nil { networkVolumeSheetWaitStartedAt = Date() }
+                if let networkVolumeSheetWaitStartedAt,
+                   Date().timeIntervalSince(networkVolumeSheetWaitStartedAt) > 10 {
+                    fail("Connect to Server controller did not attach to the main window as a sheet.", timer: timer)
+                }
+                return
+            }
+            networkVolumeSheetWaitStartedAt = nil
+            controller.addressField.stringValue = "smoke-success.invalid/share"
+            controller.validateAddress()
+            guard controller.connectButton.isEnabled,
+                  controller.normalizedAddress.stringValue == "Connect to smb://smoke-success.invalid/share" else {
+                fail("A valid network address did not normalize to its SMB URL.", timer: timer)
+                return
+            }
+            controller.connectButton.performClick(nil)
+            networkVolumeSmokeStage = 2
+            return
+        }
+
+        if networkVolumeSmokeStage == 2 {
+            guard appDelegate.networkConnectionWindowController == nil,
+                  appDelegate.activePane.navigation.location.localStandardizedURL == fakeMountURL.standardizedFileURL else { return }
+            do {
+                let recent = try RecentServersStore(fileURL: recentURL).load()
+                guard recent.first?.url.absoluteString == "smb://smoke-success.invalid/share" else {
+                    fail("The successful connection did not persist the normalized address in smoke HOME recents.", timer: timer)
+                    return
+                }
+            } catch {
+                fail("Could not read recent servers from smoke HOME: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            guard !appDelegate.commandDispatcher.isAvailable("net.disconnect") else {
+                fail("Disconnect Network Volume was enabled for a local non-network volume.", timer: timer)
+                return
+            }
+            appDelegate.activePane.goHome()
+            guard appDelegate.commandDispatcher.invoke("net.connectServer"),
+                  let controller = appDelegate.networkConnectionWindowController else {
+                fail("Could not reopen Connect to Server for the refused-endpoint check.", timer: timer)
+                return
+            }
+            controller.addressField.stringValue = "smb://127.0.0.1:1/nonexistent"
+            controller.validateAddress()
+            guard controller.connectButton.isEnabled else {
+                fail("The refused SMB endpoint was not considered valid input.", timer: timer)
+                return
+            }
+            controller.connectButton.performClick(nil)
+            networkVolumeSmokeStage = 3
+            return
+        }
+
+        if networkVolumeSmokeStage == 3 {
+            guard let controller = appDelegate.networkConnectionWindowController,
+                  controller.validationMessage.stringValue == "The network server could not be reached." else { return }
+            do {
+                let recent = try RecentServersStore(fileURL: recentURL).load()
+                guard recent.count == 1 else {
+                    fail("The failed mount was incorrectly recorded as a recent server.", timer: timer)
+                    return
+                }
+            } catch {
+                fail("Could not verify recent servers after failed mount: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            controller.cancelButton.performClick(nil)
+            networkVolumeSmokeStage = 4
+            return
+        }
+
+        if networkVolumeSmokeStage == 4 {
+            guard appDelegate.networkConnectionWindowController == nil else { return }
+            appDelegate.networkVolumeMountOperation = { address, allowUserInteraction in
+                try await NetworkVolumeMounter().mount(address, allowUserInteraction: allowUserInteraction)
+            }
+            appDelegate.activePane.goToLocation(.local(leftPath))
+            networkVolumeSmokeStage = 5
+            return
+        }
+
+        if networkVolumeSmokeStage == 5 {
+            guard appDelegate.activePane.navigation.location.localStandardizedURL == leftPath.standardizedFileURL else { return }
+            guard !appDelegate.commandDispatcher.isAvailable("net.disconnect") else {
+                fail("Disconnect Network Volume was enabled after returning to a local non-network volume.", timer: timer)
+                return
+            }
+            didCompleteNetworkVolumeSmoke = true
+            print("SMOKE PASS: Connect to Server sheet validation and SMB URL normalization, smoke-HOME recent persistence, no-UI refused NetFS error mapping, and local disconnect availability.")
+            fflush(stdout)
         }
     }
 }

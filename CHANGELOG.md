@@ -4,7 +4,7 @@ All notable changes are recorded here. This file has no release or version claim
 
 ## Unreleased
 - Routed external application launches through an injectable launcher and replaced real app launches in the AppKit smoke with recorded request assertions.
-- Added the network-volume address, mounting, mounted-volume inspection, and recent-server persistence core engine; connection UI is pending.
+- Added the network-volume address parser, NetFS mount/unmount engine, mounted-volume inspection, and versioned credential-free recent-server persistence.
 - Added the full Settings window (`⌘,`) with General, Panels, Operations, Viewer/Editor/Terminal, Keyboard, Remote, and Advanced panes. Pane formatting and sorting update live; copy verification and clone choices are captured per queued operation; Trash/permanent-delete confirmations, external app bundle IDs, remote TLS/timeouts, and logging preferences now reach their consumers. F8 is labeled neutrally as Delete Selection because its configured local behavior may be permanent deletion.
 - Fixed SFTP subprocess writes so a stalled reader cannot bypass the configured write timeout.
 - Added an APFS copy benchmark comparing clone and forced-streaming copies, with byte/hash and shared-block verification plus a Core clone-verification test.

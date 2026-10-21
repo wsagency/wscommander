@@ -32,7 +32,7 @@ Wscommander is a Swift macOS application with a native AppKit front end and a Fo
 - `ListingExport.swift` and `FileEncoding.swift`: listing/selection export and streaming Base64/uuencode codecs.
 - `PaneOperation.swift` and `PaneOperationQueue.swift`: typed cross-location operation plans, outcomes, byte progress, conflict handling, and execution through the serial pausable operation queue, including cancellable ZIP creation.
 - `RemoteFileSystem.swift`, `FTPClient.swift`, and `SFTPClient.swift`: remote filesystem contracts and FTP/FTPS and SSH/SFTP clients. AppKit connects stored non-secret profiles to these providers and obtains credentials separately; TLS FTPS behavior and live external-server behavior are not implied by the injected SFTP smoke transport.
-- `NetworkVolumes.swift`: validates and normalizes SMB, AFP, NFS, and HTTP(S)/WebDAV server addresses, mounts and unmounts volumes through public NetFS/Foundation APIs, reports mounted network volumes, and stores a bounded versioned list of credential-free recent servers. Connection UI is pending.
+- `NetworkVolumes.swift`: validates and normalizes SMB, AFP, NFS, and HTTP(S)/WebDAV server addresses, mounts and unmounts volumes through public NetFS/Foundation APIs, reports mounted network volumes, and stores a bounded versioned list of credential-free recent servers. `NetworkConnectionWindowController` presents Connect to Server as a sheet; AppDelegate routes successful mounts to the active pane and confirms disconnects. Real server mounting remains unobserved in smoke runs.
 
 These boundaries keep AppKit presentation out of the core provider and workflow models; asynchronous work reports values and progress for the controllers to present.
 

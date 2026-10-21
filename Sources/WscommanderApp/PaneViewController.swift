@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 import os
 
 @MainActor
-final class PaneViewController: NSViewController, @preconcurrency NSTableViewDataSource, NSTableViewDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+final class PaneViewController: NSViewController, @preconcurrency NSTableViewDataSource, NSTableViewDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, NSMenuDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     var router: PaneLocationRouter
     var applicationLauncher: any ExternalApplicationLaunching
     private var sourceEntries: [PaneEntry] = []
@@ -65,6 +65,9 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private let status = NSTextField(labelWithString: "")
     private let scrollView = NSScrollView()
     private let locationMenu = NSPopUpButton()
+    private var mountedNetworkVolumes: [NetworkVolumeInfo] = []
+    private var mountedNetworkVolumesTask: Task<Void, Never>?
+    private var needsMountedNetworkVolumesRefresh = false
     private let tabStrip = PaneTabStripView()
     private var isActive = false
     private var showOnlySelected = false
@@ -226,6 +229,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         locationMenu.setAccessibilityIdentifier("pane-\(paneID)-volume-menu")
         locationMenu.target = self
         locationMenu.action = #selector(selectRecent(_:))
+        locationMenu.menu?.delegate = self
         pathField.setAccessibilityIdentifier("pane-\(paneID)-path")
         pathField.placeholderString = "Path"
         pathField.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
@@ -1554,19 +1558,53 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
     private func updatePathDisplay() {
         guard isViewLoaded else { return }
-        let display = router.displayString(for: navigation.location)
-        pathField.stringValue = display
+        pathField.stringValue = router.displayString(for: navigation.location)
+        rebuildLocationMenu()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === locationMenu.menu else { return }
+        refreshMountedNetworkVolumeMenu()
+    }
+
+    private func refreshMountedNetworkVolumeMenu() {
+        guard mountedNetworkVolumesTask == nil else {
+            needsMountedNetworkVolumesRefresh = true
+            return
+        }
+        mountedNetworkVolumesTask = Task { [weak self] in
+            let volumes = await Task.detached(priority: .utility) {
+                NetworkVolumeMounter.mountedNetworkVolumes()
+            }.value
+            guard let self else { return }
+            mountedNetworkVolumes = volumes
+            let shouldRefreshAgain = needsMountedNetworkVolumesRefresh
+            needsMountedNetworkVolumesRefresh = false
+            mountedNetworkVolumesTask = nil
+            rebuildLocationMenu()
+            if shouldRefreshAgain { refreshMountedNetworkVolumeMenu() }
+        }
+    }
+
+    private func rebuildLocationMenu() {
+        guard isViewLoaded else { return }
         locationMenu.removeAllItems()
+        let display = router.displayString(for: navigation.location)
         let currentTitle: String
         let currentImage: NSImage?
+        let currentNetworkVolume: NetworkVolumeInfo?
         if case .local(let url) = navigation.location {
             let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
             let volume = mounted.first { url.path == $0.path || url.path.hasPrefix($0.path.hasSuffix("/") ? $0.path : $0.path + "/") } ?? url
             let values = try? volume.resourceValues(forKeys: [.volumeNameKey])
             currentTitle = values?.volumeName ?? volume.lastPathComponent
-            currentImage = NSWorkspace.shared.icon(forFile: volume.path)
+            currentNetworkVolume = networkVolume(containing: url)
+            currentImage = currentNetworkVolume == nil
+                ? NSWorkspace.shared.icon(forFile: volume.path)
+                : NSImage(systemSymbolName: "network", accessibilityDescription: "Network volume")
         } else {
             currentTitle = display
+            currentNetworkVolume = nil
             let imageName: String
             if case .archive = navigation.location { imageName = "archivebox" } else { imageName = "network" }
             currentImage = NSImage(systemSymbolName: imageName, accessibilityDescription: nil)
@@ -1575,6 +1613,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         current.target = self
         current.representedObject = navigation.location
         current.image = currentImage
+        current.toolTip = currentNetworkVolume?.serverURL?.absoluteString
         locationMenu.menu?.addItem(current)
         locationMenu.menu?.addItem(.separator())
         let recentHeader = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
@@ -1589,20 +1628,43 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         if case .local = navigation.location {
             locationMenu.menu?.addItem(.separator())
             addLocationMenuItem(title: "Home", location: .local(FileManager.default.homeDirectoryForCurrentUser))
+            let networkPaths = Set(mountedNetworkVolumes.map { $0.url.standardizedFileURL.path })
             let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
-            for volume in volumes {
+            for volume in volumes where !networkPaths.contains(volume.standardizedFileURL.path) {
                 let capacity = try? volume.resourceValues(forKeys: [.volumeNameKey, .volumeAvailableCapacityKey])
                 let available = capacity?.volumeAvailableCapacity.map { displayBytes(Int64($0)) } ?? "?"
                 let name = capacity?.volumeName ?? volume.lastPathComponent
                 addLocationMenuItem(title: "\(name) · \(available) free", location: .local(volume))
             }
+            if !mountedNetworkVolumes.isEmpty {
+                locationMenu.menu?.addItem(.separator())
+                let networkHeader = NSMenuItem(title: "Network Volumes", action: nil, keyEquivalent: "")
+                networkHeader.isEnabled = false
+                locationMenu.menu?.addItem(networkHeader)
+                for volume in mountedNetworkVolumes {
+                    let item = addLocationMenuItem(title: volume.name, location: .local(volume.url))
+                    item.image = NSImage(systemSymbolName: "network", accessibilityDescription: "Network volume")
+                    item.toolTip = volume.serverURL?.absoluteString ?? volume.url.path
+                }
+            }
         }
     }
-    private func addLocationMenuItem(title: String, location: PaneLocation) {
+
+    private func networkVolume(containing url: URL) -> NetworkVolumeInfo? {
+        let path = url.standardizedFileURL.path
+        return mountedNetworkVolumes.first { volume in
+            let root = volume.url.standardizedFileURL.path
+            return path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
+        }
+    }
+
+    @discardableResult
+    private func addLocationMenuItem(title: String, location: PaneLocation) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: #selector(chooseRecent(_:)), keyEquivalent: "")
         item.target = self
         item.representedObject = location
         locationMenu.menu?.addItem(item)
+        return item
     }
 
     private func updateTabStrip() {

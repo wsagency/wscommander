@@ -52,6 +52,20 @@ final class KeyBindingTests: XCTestCase {
         XCTAssertFalse(registry.command(id: "pane.cursorUp")?.bindings(for: .totalCommander)
             .contains(KeyBinding(key: .arrow(.up), scope: .pane)) == true)
     }
+
+    func testConnectToServerCommandKBindingIsConflictFreeInBothPresets() throws {
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        let command = CommandID("net.connectServer")
+        let commandK = KeyBinding(key: .character("k"), modifiers: [.command], scope: .pane)
+        XCTAssertEqual(registry.command(id: command)?.bindings(for: .totalCommander), [commandK])
+        XCTAssertEqual(registry.command(id: command)?.bindings(for: .macOSStandard), [commandK])
+        for preset in KeyBindingPreset.allCases {
+            let bindings = Dictionary(uniqueKeysWithValues: registry.commands.map { ($0.id, $0.bindings(for: preset)) })
+            let conflicts = KeyBindingAnalyzer.conflicts(in: bindings)
+            XCTAssertFalse(conflicts.contains { $0.firstCommand == command || $0.secondCommand == command },
+                           "Connect to Server has a conflicting binding in \(preset)")
+        }
+    }
 }
 
 final class CommandRegistryTests: XCTestCase {
