@@ -1030,69 +1030,19 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
             }
         }
 
-        var actions: posix_spawn_file_actions_t? = nil
-        let actionStatus = posix_spawn_file_actions_init(&actions)
-        guard actionStatus == 0 else {
+        let childID: pid_t
+        do {
+            childID = try ProcessGroupRunner.spawnProcess(
+                executable: executableURL.path,
+                arguments: arguments,
+                stdinDescriptor: inputPipe[0],
+                stdoutDescriptor: outputPipe[1],
+                stderrDescriptor: errorPipe[1],
+                closeInChild: inputPipe + outputPipe + errorPipe
+            )
+        } catch {
             Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
-            throw RemoteFileSystemError.io(String(cString: strerror(actionStatus)))
-        }
-        defer { posix_spawn_file_actions_destroy(&actions) }
-        var attributes: posix_spawnattr_t? = nil
-        let attributeStatus = posix_spawnattr_init(&attributes)
-        guard attributeStatus == 0 else {
-            Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
-            throw RemoteFileSystemError.io(String(cString: strerror(attributeStatus)))
-        }
-        defer { posix_spawnattr_destroy(&attributes) }
-
-        let setupStatuses = [
-            posix_spawn_file_actions_adddup2(&actions, inputPipe[0], STDIN_FILENO),
-            posix_spawn_file_actions_adddup2(&actions, outputPipe[1], STDOUT_FILENO),
-            posix_spawn_file_actions_adddup2(&actions, errorPipe[1], STDERR_FILENO),
-            posix_spawn_file_actions_addclose(&actions, inputPipe[0]),
-            posix_spawn_file_actions_addclose(&actions, inputPipe[1]),
-            posix_spawn_file_actions_addclose(&actions, outputPipe[0]),
-            posix_spawn_file_actions_addclose(&actions, outputPipe[1]),
-            posix_spawn_file_actions_addclose(&actions, errorPipe[0]),
-            posix_spawn_file_actions_addclose(&actions, errorPipe[1]),
-            posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP)),
-            posix_spawnattr_setpgroup(&attributes, 0)
-        ]
-        if let setupStatus = setupStatuses.compactMap({ $0 }).first(where: { $0 != 0 }) {
-            Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
-            throw RemoteFileSystemError.io(String(cString: strerror(setupStatus)))
-        }
-
-        let arguments = [executableURL.path] + arguments
-        let argumentPointers = arguments.map { strdup($0)! }
-        let environment = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
-        let environmentPointers = environment.map { strdup($0)! }
-        defer {
-            for pointer in argumentPointers { free(pointer) }
-            for pointer in environmentPointers { free(pointer) }
-        }
-        var argumentVector = argumentPointers.map(Optional.some)
-        var environmentVector = environmentPointers.map(Optional.some)
-        argumentVector.append(nil)
-        environmentVector.append(nil)
-        var childID: pid_t = 0
-        let spawnStatus = executableURL.path.withCString { executable in
-            argumentVector.withUnsafeMutableBufferPointer { argumentBuffer in
-                environmentVector.withUnsafeMutableBufferPointer { environmentBuffer in
-                    posix_spawn(
-                        &childID,
-                        executable,
-                        &actions,
-                        &attributes,
-                        argumentBuffer.baseAddress!,
-                        environmentBuffer.baseAddress!
-                    )
-                }
-            }
-        }
-        guard spawnStatus == 0 else {
-            Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
-            throw RemoteFileSystemError.connectionLost(String(cString: strerror(spawnStatus)))
+            throw RemoteFileSystemError.connectionLost(error.localizedDescription)
         }
 
         _ = Darwin.close(inputPipe[0])
@@ -1232,9 +1182,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         source?.cancel()
         Self.closeDescriptors(descriptors)
         if childID > 0 {
-            _ = kill(-childID, SIGTERM)
-            var status: Int32 = 0
-            while waitpid(childID, &status, 0) < 0 && errno == EINTR {}
+            _ = ProcessGroupRunner.terminateAndWait(childID, gracePeriod: 0.5)
         }
     }
 

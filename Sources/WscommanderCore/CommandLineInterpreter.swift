@@ -340,7 +340,7 @@ private final class ShellExecutionSession: @unchecked Sendable {
         scheduleTimeoutIfNeeded()
 
         let waitStatus = await waitForProcess(processID)
-        if processGroupExists(processID) {
+        if ProcessGroupRunner.processGroupExists(processID) {
             terminateGroup(timedOut: false, cancelled: false)
         }
         await waitForReaders(readers)
@@ -388,13 +388,8 @@ private final class ShellExecutionSession: @unchecked Sendable {
         let stderrReader = self.stderrReader
         stateLock.unlock()
 
-        if processGroupExists(processGroupID) {
-            _ = Darwin.kill(-processGroupID, SIGTERM)
-        }
+        ProcessGroupRunner.requestTermination(processGroupID, gracePeriod: gracePeriod)
         DispatchQueue.global().asyncAfter(deadline: .now() + gracePeriod) {
-            if self.processGroupExists(processGroupID) {
-                _ = Darwin.kill(-processGroupID, SIGKILL)
-            }
             stdoutReader?.stop()
             stderrReader?.stop()
         }
@@ -418,61 +413,20 @@ private final class ShellExecutionSession: @unchecked Sendable {
     }
 
     private func spawn(stdin: Int32, stdout: PipePair, stderr: PipePair) throws -> pid_t {
-        var actions: posix_spawn_file_actions_t? = nil
-        let actionsStatus = posix_spawn_file_actions_init(&actions)
-        guard actionsStatus == 0 else { throw spawnError(actionsStatus) }
-        defer { posix_spawn_file_actions_destroy(&actions) }
-
-        var attributes: posix_spawnattr_t? = nil
-        let attributesStatus = posix_spawnattr_init(&attributes)
-        guard attributesStatus == 0 else { throw spawnError(attributesStatus) }
-        defer { posix_spawnattr_destroy(&attributes) }
-
-        try checkSpawnStatus(posix_spawn_file_actions_adddup2(&actions, stdin, STDIN_FILENO))
-        try checkSpawnStatus(posix_spawn_file_actions_adddup2(&actions, stdout.writeDescriptor, STDOUT_FILENO))
-        try checkSpawnStatus(posix_spawn_file_actions_adddup2(&actions, stderr.writeDescriptor, STDERR_FILENO))
-        try checkSpawnStatus(posix_spawn_file_actions_addclose(&actions, stdin))
-        try checkSpawnStatus(posix_spawn_file_actions_addclose(&actions, stdout.readDescriptor))
-        try checkSpawnStatus(posix_spawn_file_actions_addclose(&actions, stdout.writeDescriptor))
-        try checkSpawnStatus(posix_spawn_file_actions_addclose(&actions, stderr.readDescriptor))
-        try checkSpawnStatus(posix_spawn_file_actions_addclose(&actions, stderr.writeDescriptor))
-        let directoryStatus = workingDirectory.path.withCString { path in
-            posix_spawn_file_actions_addchdir_np(&actions, path)
+        do {
+            return try ProcessGroupRunner.spawnProcess(
+                executable: "/bin/zsh",
+                arguments: ["-lc", command],
+                stdinDescriptor: stdin,
+                stdoutDescriptor: stdout.writeDescriptor,
+                stderrDescriptor: stderr.writeDescriptor,
+                closeInChild: [stdin, stdout.readDescriptor, stdout.writeDescriptor,
+                               stderr.readDescriptor, stderr.writeDescriptor],
+                workingDirectory: workingDirectory
+            )
+        } catch {
+            throw CommandLineExecutionError.launchFailed(error.localizedDescription)
         }
-        try checkSpawnStatus(directoryStatus)
-        try checkSpawnStatus(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP)))
-        try checkSpawnStatus(posix_spawnattr_setpgroup(&attributes, 0))
-
-        let arguments = ["/bin/zsh", "-lc", command]
-        let environment = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
-        let argumentPointers = arguments.map { strdup($0)! }
-        let environmentPointers = environment.map { strdup($0)! }
-        defer {
-            for pointer in argumentPointers { free(pointer) }
-            for pointer in environmentPointers { free(pointer) }
-        }
-        var argumentVector = argumentPointers.map(Optional.some)
-        var environmentVector = environmentPointers.map(Optional.some)
-        argumentVector.append(nil)
-        environmentVector.append(nil)
-
-        var processID: pid_t = 0
-        let spawnStatus = "/bin/zsh".withCString { executable in
-            argumentVector.withUnsafeMutableBufferPointer { arguments in
-                environmentVector.withUnsafeMutableBufferPointer { environment in
-                    posix_spawn(
-                        &processID,
-                        executable,
-                        &actions,
-                        &attributes,
-                        arguments.baseAddress!,
-                        environment.baseAddress!
-                    )
-                }
-            }
-        }
-        try checkSpawnStatus(spawnStatus)
-        return processID
     }
 
     private func makePipe() throws -> PipePair {
@@ -515,10 +469,7 @@ private final class ShellExecutionSession: @unchecked Sendable {
         }
     }
 
-    private func processGroupExists(_ processGroupID: pid_t) -> Bool {
-        if Darwin.kill(-processGroupID, 0) == 0 { return true }
-        return errno == EPERM
-    }
+
 
     private func decodeExitStatus(_ status: Int32) -> Int32 {
         guard status >= 0 else { return status }
@@ -527,11 +478,5 @@ private final class ShellExecutionSession: @unchecked Sendable {
         return signal
     }
 
-    private func checkSpawnStatus(_ status: Int32) throws {
-        if status != 0 { throw spawnError(status) }
-    }
 
-    private func spawnError(_ code: Int32) -> CommandLineExecutionError {
-        .launchFailed(String(cString: strerror(code)))
-    }
 }

@@ -1,0 +1,339 @@
+import Darwin
+import Foundation
+
+public enum ProcessGroupRunnerError: Error, LocalizedError, Sendable {
+    case launch(String)
+    case failed(String)
+    case outputTooLarge
+    case timedOut(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .launch(let message): "Could not start system process: \(message)"
+        case .failed(let message): message
+        case .outputTooLarge: "System process output exceeded the safety limit."
+        case .timedOut(let message): message
+        }
+    }
+}
+
+struct ProcessGroupRunnerResult: Sendable {
+    let standardOutput: Data
+    let standardError: Data
+    let exitStatus: Int32
+    let outputTruncated: Bool
+    let timedOut: Bool
+}
+
+/// Runs a system archive executable with an argument vector and a cancellable process group.
+enum ProcessGroupRunner {
+    static func run(
+        executable: String,
+        arguments: [String],
+        workingDirectory: URL? = nil,
+        timeout: TimeInterval? = nil,
+        terminationGracePeriod: TimeInterval = 0.5,
+        outputLimit: Int = 128 * 1024 * 1024,
+        errorLimit: Int = 64 * 1024
+    ) throws -> Data {
+        let result = try runCaptured(executable: executable, arguments: arguments,
+                                     workingDirectory: workingDirectory, timeout: timeout,
+                                     terminationGracePeriod: terminationGracePeriod,
+                                     outputLimit: outputLimit, errorLimit: errorLimit)
+        if result.outputTruncated { throw ProcessGroupRunnerError.outputTooLarge }
+        return result.standardOutput
+    }
+
+    static func runCaptured(
+        executable: String,
+        arguments: [String],
+        workingDirectory: URL? = nil,
+        timeout: TimeInterval? = nil,
+        terminationGracePeriod: TimeInterval = 0.5,
+        outputLimit: Int = 1024 * 1024,
+        errorLimit: Int = 1024 * 1024
+    ) throws -> ProcessGroupRunnerResult {
+        try execute(executable: executable, arguments: arguments, workingDirectory: workingDirectory,
+                    timeout: timeout, terminationGracePeriod: terminationGracePeriod,
+                    outputLimit: outputLimit, errorLimit: errorLimit, outputURL: nil)
+    }
+
+    static func runToFile(
+        executable: String,
+        arguments: [String],
+        outputURL: URL,
+        errorLimit: Int = 64 * 1024
+    ) throws {
+        let result = try execute(executable: executable, arguments: arguments, workingDirectory: nil,
+                                 timeout: nil, terminationGracePeriod: 0.5,
+                                 outputLimit: 0, errorLimit: errorLimit, outputURL: outputURL)
+        try check(result)
+    }
+
+    private static func execute(
+        executable: String,
+        arguments: [String],
+        workingDirectory: URL?,
+        timeout: TimeInterval?,
+        terminationGracePeriod: TimeInterval,
+        outputLimit: Int,
+        errorLimit: Int,
+        outputURL: URL?
+    ) throws -> ProcessGroupRunnerResult {
+        try Task.checkCancellation()
+        let stdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
+        guard stdin >= 0 else { throw ProcessGroupRunnerError.launch(String(cString: strerror(errno))) }
+        defer { _ = close(stdin) }
+        let stdout = outputURL == nil ? try makePipe() : nil
+        let stdoutFile: Int32
+        if let outputURL {
+            stdoutFile = open(outputURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            guard stdoutFile >= 0 else { throw CorePOSIXError(code: errno, path: outputURL.path) }
+        } else {
+            stdoutFile = -1
+        }
+        let stderr = try makePipe()
+        let stdoutRead = stdout?.readDescriptor ?? -1
+        let stdoutWrite = stdout?.writeDescriptor ?? stdoutFile
+        let closeAfterSpawn = [stdin, stdoutRead, stdoutWrite, stderr.readDescriptor, stderr.writeDescriptor]
+        let processID: pid_t
+        do {
+            processID = try spawnProcess(executable: executable, arguments: arguments,
+                                         stdinDescriptor: stdin, stdoutDescriptor: stdoutWrite,
+                                         stderrDescriptor: stderr.writeDescriptor,
+                                         closeInChild: closeAfterSpawn, workingDirectory: workingDirectory)
+        } catch {
+            closeDescriptors(closeAfterSpawn)
+            throw error
+        }
+        if stdoutWrite >= 0 { close(stdoutWrite) }
+        close(stderr.writeDescriptor)
+
+        let stdoutCapture = stdout.map { BoundedPipeCapture(descriptor: $0.readDescriptor, limit: outputLimit) }
+        let stderrCapture = BoundedPipeCapture(descriptor: stderr.readDescriptor, limit: errorLimit)
+        if let stdoutCapture {
+            DispatchQueue.global(qos: .utility).async { stdoutCapture.readToEnd() }
+        }
+        DispatchQueue.global(qos: .utility).async { stderrCapture.readToEnd() }
+
+        var status: Int32 = 0
+        var timedOut = false
+        let deadline = timeout.map { Date().addingTimeInterval($0) }
+        while true {
+            if Task.isCancelled {
+                _ = terminateAndWait(processID, gracePeriod: terminationGracePeriod)
+                throw CancellationError()
+            }
+            if let deadline, Date() >= deadline {
+                timedOut = true
+                status = terminateAndWait(processID, gracePeriod: terminationGracePeriod)
+                break
+            }
+            let result = waitpid(processID, &status, WNOHANG)
+            if result == processID { break }
+            if result < 0, errno != EINTR {
+                _ = terminateAndWait(processID, gracePeriod: terminationGracePeriod)
+                throw ProcessGroupRunnerError.failed(String(cString: strerror(errno)))
+            }
+            usleep(10_000)
+        }
+
+        stdoutCapture?.waitUntilFinished()
+        stderrCapture.waitUntilFinished()
+        let truncated = stdoutCapture?.exceededLimit == true || stderrCapture.exceededLimit
+        let result = ProcessGroupRunnerResult(
+            standardOutput: stdoutCapture?.data ?? Data(),
+            standardError: stderrCapture.data,
+            exitStatus: decodeExitStatus(status),
+            outputTruncated: truncated,
+            timedOut: timedOut
+        )
+        try Task.checkCancellation()
+        return result
+    }
+
+    static func spawnProcess(
+        executable: String,
+        arguments: [String],
+        stdinDescriptor: Int32,
+        stdoutDescriptor: Int32,
+        stderrDescriptor: Int32,
+        closeInChild: [Int32],
+        workingDirectory: URL? = nil
+    ) throws -> pid_t {
+        var actions: posix_spawn_file_actions_t? = nil
+        let actionsStatus = posix_spawn_file_actions_init(&actions)
+        guard actionsStatus == 0 else {
+            throw ProcessGroupRunnerError.launch(String(cString: strerror(actionsStatus)))
+        }
+        defer { posix_spawn_file_actions_destroy(&actions) }
+
+        var attributes: posix_spawnattr_t? = nil
+        let attributesStatus = posix_spawnattr_init(&attributes)
+        guard attributesStatus == 0 else {
+            throw ProcessGroupRunnerError.launch(String(cString: strerror(attributesStatus)))
+        }
+        defer { posix_spawnattr_destroy(&attributes) }
+
+        var setup = [
+            posix_spawn_file_actions_adddup2(&actions, stdinDescriptor, STDIN_FILENO),
+            posix_spawn_file_actions_adddup2(&actions, stdoutDescriptor, STDOUT_FILENO),
+            posix_spawn_file_actions_adddup2(&actions, stderrDescriptor, STDERR_FILENO),
+            posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP)),
+            posix_spawnattr_setpgroup(&attributes, 0)
+        ]
+        for descriptor in Set(closeInChild) where descriptor > STDERR_FILENO {
+            setup.append(posix_spawn_file_actions_addclose(&actions, descriptor))
+        }
+        if let workingDirectory {
+            setup.append(workingDirectory.path.withCString { path in
+                posix_spawn_file_actions_addchdir_np(&actions, path)
+            })
+        }
+        if let status = setup.first(where: { $0 != 0 }) {
+            throw ProcessGroupRunnerError.launch(String(cString: strerror(status)))
+        }
+
+        let argumentPointers = ([executable] + arguments).map { strdup($0)! }
+        let environmentPointers = ProcessInfo.processInfo.environment.map { strdup("\($0.key)=\($0.value)")! }
+        defer {
+            for pointer in argumentPointers { free(pointer) }
+            for pointer in environmentPointers { free(pointer) }
+        }
+        var argumentVector = argumentPointers.map(Optional.some)
+        var environmentVector = environmentPointers.map(Optional.some)
+        argumentVector.append(nil)
+        environmentVector.append(nil)
+
+        var processID: pid_t = 0
+        let status = executable.withCString { path in
+            argumentVector.withUnsafeMutableBufferPointer { argv in
+                environmentVector.withUnsafeMutableBufferPointer { envp in
+                    posix_spawn(&processID, path, &actions, &attributes, argv.baseAddress!, envp.baseAddress!)
+                }
+            }
+        }
+        guard status == 0 else {
+            throw ProcessGroupRunnerError.launch(String(cString: strerror(status)))
+        }
+        return processID
+    }
+
+    static func requestTermination(_ processGroupID: pid_t, gracePeriod: TimeInterval) {
+        guard processGroupID > 0 else { return }
+        _ = kill(-processGroupID, SIGTERM)
+        DispatchQueue.global().asyncAfter(deadline: .now() + max(0, gracePeriod)) {
+            if processGroupExists(processGroupID) { _ = kill(-processGroupID, SIGKILL) }
+        }
+    }
+
+    @discardableResult
+    static func terminateAndWait(_ processGroupID: pid_t, gracePeriod: TimeInterval = 0.5) -> Int32 {
+        guard processGroupID > 0 else { return -1 }
+        _ = kill(-processGroupID, SIGTERM)
+        let deadline = Date().addingTimeInterval(max(0, gracePeriod))
+        var status: Int32 = 0
+        while Date() < deadline {
+            let result = waitpid(processGroupID, &status, WNOHANG)
+            if result == processGroupID {
+                if processGroupExists(processGroupID) { _ = kill(-processGroupID, SIGKILL) }
+                return status
+            }
+            if result < 0, errno != EINTR { break }
+            usleep(10_000)
+        }
+        _ = kill(-processGroupID, SIGKILL)
+        while waitpid(processGroupID, &status, 0) < 0, errno == EINTR {}
+        return status
+    }
+
+    static func processGroupExists(_ processGroupID: pid_t) -> Bool {
+        if kill(-processGroupID, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    private static func check(_ result: ProcessGroupRunnerResult) throws {
+        if result.timedOut { throw ProcessGroupRunnerError.timedOut(String(decoding: result.standardError, as: UTF8.self)) }
+        guard result.exitStatus == 0 else {
+            let message = String(decoding: result.standardError, as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            throw ProcessGroupRunnerError.failed(message.isEmpty ? "System process failed." : message)
+        }
+    }
+
+    private static func makePipe() throws -> (readDescriptor: Int32, writeDescriptor: Int32) {
+        var descriptors: [Int32] = [0, 0]
+        guard Darwin.pipe(&descriptors) == 0 else {
+            throw ProcessGroupRunnerError.launch(String(cString: strerror(errno)))
+        }
+        for descriptor in descriptors {
+            let flags = fcntl(descriptor, F_GETFD, 0)
+            if flags >= 0 { _ = fcntl(descriptor, F_SETFD, flags | FD_CLOEXEC) }
+        }
+        return (descriptors[0], descriptors[1])
+    }
+
+    private static func closeDescriptors(_ descriptors: [Int32]) {
+        for descriptor in descriptors { _ = close(descriptor) }
+    }
+
+    private static func decodeExitStatus(_ status: Int32) -> Int32 {
+        guard status >= 0 else { return status }
+        let signal = status & 0x7f
+        return signal == 0 ? (status >> 8) & 0xff : signal
+    }
+}
+
+
+private final class BoundedPipeCapture: @unchecked Sendable {
+    private let descriptor: Int32
+    private let limit: Int
+    private let lock = NSLock()
+    private let finished = DispatchSemaphore(value: 0)
+    private var captured = Data()
+    private var didExceed = false
+
+    init(descriptor: Int32, limit: Int) {
+        self.descriptor = descriptor
+        self.limit = max(0, limit)
+    }
+
+    var data: Data {
+        lock.lock()
+        defer { lock.unlock() }
+        return captured
+    }
+
+    var exceededLimit: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return didExceed
+    }
+
+    func readToEnd() {
+        defer {
+            _ = close(descriptor)
+            finished.signal()
+        }
+        var buffer = [UInt8](repeating: 0, count: 32 * 1024)
+        while true {
+            let count = Darwin.read(descriptor, &buffer, buffer.count)
+            if count == 0 { return }
+            if count < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            lock.lock()
+            let available = max(0, limit - captured.count)
+            if count > available { didExceed = true }
+            if available > 0 {
+                captured.append(contentsOf: buffer.prefix(min(count, available)))
+            }
+            lock.unlock()
+        }
+    }
+
+    func waitUntilFinished() {
+        finished.wait()
+    }
+}
