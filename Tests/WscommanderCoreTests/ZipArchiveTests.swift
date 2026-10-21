@@ -13,6 +13,18 @@ final class ZipArchiveTests: XCTestCase {
         XCTAssertEqual(ArchiveFormat.detect(data: Data([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00]), fileExtension: "txz"), .tarXZ)
         XCTAssertNil(ArchiveFormat.detect(data: Data(), fileExtension: "unknown"))
     }
+    func testBsdtarReaderRoutesAllExtendedFormatsThroughRuntimeProbe() {
+        let formats: [ArchiveFormat] = [
+            .sevenZip, .rar, .rar5, .iso9660, .cab, .lzh, .xar, .cpio, .ar,
+            .tarGzip, .tarXZ, .tarBzip2
+        ]
+        for format in formats {
+            XCTAssertTrue(BsdtarArchiveReader.isProcessBacked(format), "\(format) must be probed by the runtime reader")
+        }
+        for format in [ArchiveFormat.zip, .tar, .gzip, .xz, .bzip2] {
+            XCTAssertFalse(BsdtarArchiveReader.isProcessBacked(format), "\(format) uses its in-process or stream reader")
+        }
+    }
     func testBsdtarProbesWritableFormatsAtRuntime() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
