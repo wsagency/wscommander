@@ -34,7 +34,11 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var recursiveSizeTask: Task<Void, Never>?
     private var recursiveSizes: [PaneEntryID: Int64] = [:]
     private var metadataTasks: [PaneEntryID: Task<Void, Never>] = [:]
-    private var selectedIDs: Set<PaneEntryID> = []
+    private var selectionModel = PaneSelectionModel()
+    private var selectedIDs: Set<PaneEntryID> {
+        get { selectionModel.selectedIDs }
+        set { selectionModel.replaceSelection(with: newValue) }
+    }
     private var metadataCache = PaneMetadataCache<[PaneColumn: String]>(maximumEntries: 512)
     private var metadataKeyByEntry: [PaneEntryID: LocalMetadataCacheKey] = [:]
     private var metadataKeyByEntryOrder: [PaneEntryID] = []
@@ -794,6 +798,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         }
         isUpdatingCollectionSelection = false
         recomputeSelectedStatistics(for: indexes)
+        selectionModel.setCursor(indexes.last.flatMap { visibleEntries.indices.contains($0) ? visibleEntries[$0].id : nil })
     }
     private func setSelectedRows(_ indexes: IndexSet, extending: Bool = false) {
         var desired = extending ? currentSelectedIndexes : IndexSet()
@@ -814,6 +819,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             guard visibleEntries.indices.contains(row), visibleEntries[row].name != ".." else { return nil }
             return visibleEntries[row].id
         })
+        selectionModel.setCursor(indexes.last.flatMap { visibleEntries.indices.contains($0) ? visibleEntries[$0].id : nil })
         recomputeSelectedStatistics(for: desired)
         updateStatus()
         onCursorChanged?()
@@ -1305,16 +1311,16 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !usesCollectionPresentation, !isUpdatingVisibleRows, !isUpdatingCollectionSelection else { return }
-        onActivate?()
         let indexes = table.selectedRowIndexes
+        selectionModel.setCursor(visibleEntries.indices.contains(currentCursorIndex) ? visibleEntries[currentCursorIndex].id : nil)
         updateSelectedStatistics(for: indexes)
         onCursorChanged?()
         if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
     }
     func collectionViewSelectionDidChange(_ notification: Notification) {
         guard usesCollectionPresentation, !isUpdatingCollectionSelection else { return }
-        onActivate?()
         let indexes = currentSelectedIndexes
+        selectionModel.setCursor(visibleEntries.indices.contains(currentCursorIndex) ? visibleEntries[currentCursorIndex].id : nil)
         updateSelectedStatistics(for: indexes)
         onCursorChanged?()
         if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
