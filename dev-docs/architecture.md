@@ -10,6 +10,8 @@ Wscommander is a Swift macOS application with a native AppKit front end and a Fo
 
 `PaneMetadataLoader` owns the AppKit-side metadata cache, deduplicated provider requests, and publication guards while Spotlight, QuickTime, and filesystem reads stay off-main. Core `PaneVisibleRows` performs hidden/selected/query filtering, sorting, and visible statistics. `PaneStatusModel` formats size and branch/listing summaries without AppKit; `PaneVolumeStatusAdapter` owns the local capacity lookup, cache, and stale-result guard while the pane projects the resulting text.
 
+`FullPanePresentationAdapter` owns the Full-mode table, column layout, adaptive visibility, and cell rendering; `PaneViewController` supplies its current listing snapshot and coordinates selection, navigation, and command callbacks. Brief and Thumbnails collection rendering remains in the pane façade until its collection adapter is extracted.
+
 ### Commands and application settings
 
 `CommandRegistry` in Core is the catalog for stable command IDs, titles, surfaces, availability rules, menu paths, function-bar metadata, and per-preset defaults. `CommandDispatcher` is the AppKit runtime: it owns command handlers, evaluates availability, applies user overrides, and resolves exact key/modifier/scope tuples. `AppKitKeyBindingAdapter` translates AppKit events and menu equivalents at that boundary. Pane tables, Brief-view navigation, command-line input, search results, the Lister window, the directory chooser, and the command palette route keyboard events through the dispatcher; menus, toolbar items, function-bar buttons, utility menus, hotlist actions, and internal button-bar commands invoke the same registry IDs.

@@ -8,7 +8,7 @@ import UniformTypeIdentifiers
 import os
 
 @MainActor
-final class PaneViewController: NSViewController, @preconcurrency NSTableViewDataSource, NSTableViewDelegate, NSCollectionViewDataSource, NSCollectionViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, NSMenuDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+final class PaneViewController: NSViewController, NSCollectionViewDataSource, NSCollectionViewDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, NSMenuDelegate, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     var router: PaneLocationRouter
     var applicationLauncher: any ExternalApplicationLaunching
     private var sourceEntries: [PaneEntry] = []
@@ -50,7 +50,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private let paneID: String
     private let pathField = NSTextField()
     private let filterField = NSSearchField()
-    private let table = CommanderTableView()
+    private let fullPresentation = FullPanePresentationAdapter()
+    private var table: CommanderTableView { fullPresentation.tableView }
     private let collectionView = CommanderPaneCollectionView()
     private let collectionLayout = NSCollectionViewFlowLayout()
     private let collectionScrollView = NSScrollView()
@@ -69,7 +70,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var branchLastFlush = Date.distantPast
     private var isUpdatingCollectionSelection = false
     private let status = NSTextField(labelWithString: "")
-    private let scrollView = NSScrollView()
+    private var scrollView: NSScrollView { fullPresentation.scrollView }
     private let locationMenu = NSPopUpButton()
     private var mountedNetworkVolumes: [NetworkVolumeInfo] = []
     private var mountedNetworkVolumesTask: Task<Void, Never>?
@@ -81,14 +82,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var springLoadWorkItem: DispatchWorkItem?
     private var springLoadRow: Int?
     private var isUpdatingVisibleRows = false
-    private var isUpdatingResponsiveColumns = false
-    private var usesDateOnlyFormat = false
     private var panelSettings = PanelSettings()
     private var quickSearchMode = QuickSearchMode.typeToFilter
-    private var regularRowFont = NSFont.systemFont(ofSize: 12)
-    private var monospacedRowFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
-    private var monospacedDigitRowFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-    private let modifiedDateFormatter = DateFormatter()
     private func displayBytes(_ value: Int64) -> String {
         PaneStatusModel.formatSize(value, format: panelSettings.sizeFormat)
     }
@@ -136,7 +131,6 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
     var onColumnsChanged: (([PaneColumn]) -> Void)?
-    private var columnMenu: NSMenu?
     var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
     var onViewModeChanged: (() -> Void)?
@@ -144,10 +138,10 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     var onSortChanged: (() -> Void)?
     var onReconnectRemote: ((String) -> Void)?
     func setTableNextFocusView(_ view: NSView?) {
-        table.nextKeyView = view
+        fullPresentation.setNextFocusView(view)
         collectionView.nextKeyView = view
     }
-    var focusView: NSView { usesCollectionPresentation ? collectionView : table }
+    var focusView: NSView { usesCollectionPresentation ? collectionView : fullPresentation.focusView }
     var onCreateFilePromise: ((PaneEntryReference, String, Bool) -> NSPasteboardWriting?)?
 
     var selectedEntries: [PaneEntry] {
@@ -173,6 +167,29 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         self.applicationLauncher = applicationLauncher ?? WorkspaceApplicationLauncher()
         super.init(nibName: nil, bundle: nil)
         volumeStatusAdapter.onChange = { [weak self] in self?.updateStatus() }
+        fullPresentation.onColumnsChanged = { [weak self] columns in
+            guard let self else { return }
+            if self.paneID == "left" { self.panelSettings.leftColumns = columns }
+            else { self.panelSettings.rightColumns = columns }
+            self.onColumnsChanged?(columns)
+        }
+        fullPresentation.onSort = { [weak self] column in
+            guard let self else { return }
+            self.sort = self.sort.toggled(for: column)
+        }
+        fullPresentation.onSelectionChanged = { [weak self] indexes in self?.tableSelectionDidChange(indexes) }
+        fullPresentation.onWriteRows = { [weak self] indexes, pasteboard in
+            guard let self else { return false }
+            return self.tableView(self.table, writeRowsWith: indexes, to: pasteboard)
+        }
+        fullPresentation.onValidateDrop = { [weak self] info, row, operation in
+            guard let self else { return [] }
+            return self.tableView(self.table, validateDrop: info, proposedRow: row, proposedDropOperation: operation)
+        }
+        fullPresentation.onAcceptDrop = { [weak self] info, row, operation in
+            guard let self else { return false }
+            return self.tableView(self.table, acceptDrop: info, row: row, dropOperation: operation)
+        }
         tabs.restoreRecentLocations(recents)
         listingModel = PaneListingModel(navigation: tabs.activeNavigation)
         metadataLoader = PaneMetadataLoader()
@@ -181,22 +198,11 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
-        let previousColumns = panelSettings.columns(forPaneID: paneID)
-        self.panelSettings = panels
+        panelSettings = panels
         self.quickSearchMode = quickSearchMode
-        let size = CGFloat(panels.fontSize)
-        regularRowFont = panels.fontName == "system"
-            ? .systemFont(ofSize: size)
-            : (NSFont(name: panels.fontName, size: size) ?? .systemFont(ofSize: size))
-        monospacedRowFont = .monospacedSystemFont(ofSize: size, weight: .regular)
-        monospacedDigitRowFont = .monospacedDigitSystemFont(ofSize: size, weight: .regular)
-        updateDateFormatter(dateOnly: usesDateOnlyFormat)
         guard isViewLoaded else { return }
-        if previousColumns != panels.columns(forPaneID: paneID) { configureTableColumns() }
-        table.rowHeight = rowHeight(for: panels.rowDensity)
         updatePresentation()
         updateVisibleRows()
-        table.reloadData()
     }
     private func rowHeight(for density: RowDensity) -> CGFloat {
         switch density {
@@ -205,92 +211,24 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         case .comfortable: 24
         }
     }
+    private func presentationSnapshot() -> PanePresentationSnapshot {
+        PanePresentationSnapshot(paneID: paneID, location: navigation.location,
+                                 entries: visibleEntries, selectedIDs: selectedIDs,
+                                 cursorID: selectionModel.cursorID,
+                                 recursiveSizes: recursiveSizes, branchPaths: branchPaths,
+                                 cutEntryIDs: cutEntryIDs, settings: panelSettings,
+                                 isBranchView: branchState != nil,
+                                 rowHeight: rowHeight(for: panelSettings.rowDensity),
+                                 metadataValue: { [weak self] entry, column in
+                                     self?.metadataValue(for: entry, column: column) ?? "?"
+                                 })
+    }
+    private func refreshFullPresentation() {
+        fullPresentation.render(presentationSnapshot())
+    }
     private func configureTableColumns() {
         guard isViewLoaded else { return }
-        for column in table.tableColumns { table.removeTableColumn(column) }
-        let selected = Set(panelSettings.columns(forPaneID: paneID))
-        let supported = PaneColumn.available(in: navigation.location)
-        let orderedColumns = panelSettings.columns(forPaneID: paneID) + PaneColumn.allCases.filter { !selected.contains($0) }
-        for paneColumn in orderedColumns {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(paneColumn.rawValue))
-            column.headerCell = AppearanceAwareTableHeaderCell(textCell: paneColumn.title)
-            column.width = switch paneColumn {
-            case .name: 180
-            case .modified, .created, .accessed, .dateAdded: 130
-            case .attributes, .permissions, .finderTags, .dimensions, .duration: 95
-            default: 70
-            }
-            column.minWidth = paneColumn == .name ? 110 : 45
-            column.headerToolTip = supported.contains(paneColumn)
-                ? nil
-                : "\(paneColumn.title) is unavailable in this location."
-            column.isHidden = !selected.contains(paneColumn) || !supported.contains(paneColumn)
-            table.addTableColumn(column)
-        }
-        let pathColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("path"))
-        pathColumn.title = "Path"
-        pathColumn.width = 180
-        pathColumn.minWidth = 100
-        pathColumn.isHidden = branchState == nil
-        table.addTableColumn(pathColumn)
-        if isViewLoaded { table.headerView?.menu = buildColumnMenu() }
-    }
-
-    private func buildColumnMenu() -> NSMenu {
-        let menu = NSMenu(title: "Columns")
-        let available = PaneColumn.available(in: navigation.location)
-        for paneColumn in PaneColumn.allCases {
-            let item = NSMenuItem(title: paneColumn.title, action: #selector(toggleColumn(_:)), keyEquivalent: "")
-            item.target = self
-            item.representedObject = paneColumn.rawValue
-            item.state = panelSettings.columns(forPaneID: paneID).contains(paneColumn) ? .on : .off
-            item.isEnabled = available.contains(paneColumn)
-            if !available.contains(paneColumn) { item.toolTip = "\(paneColumn.title) is unavailable in this location." }
-            menu.addItem(item)
-        }
-        return menu
-    }
-
-    @objc private func toggleColumn(_ sender: NSMenuItem) {
-        guard let raw = sender.representedObject as? String, let paneColumn = PaneColumn(rawValue: raw) else { return }
-        var columns = panelSettings.columns(forPaneID: paneID)
-        if paneColumn == .name { return }
-        if columns.contains(paneColumn) { columns.removeAll { $0 == paneColumn } }
-        else { columns.append(paneColumn) }
-        columns = PanelSettings.normalized(columns)
-        onColumnsChanged?(columns)
-        var updated = panelSettings
-        if paneID == "left" { updated.leftColumns = columns } else { updated.rightColumns = columns }
-        panelSettings = updated
-        configureTableColumns()
-        table.reloadData()
-    }
-
-    @objc private func tableColumnsDidMove(_ notification: Notification) {
-        let ordered = table.tableColumns.compactMap { column -> PaneColumn? in
-            guard column.identifier.rawValue != "path", !column.isHidden else { return nil }
-            return PaneColumn(rawValue: column.identifier.rawValue)
-        }
-        let oldColumns = panelSettings.columns(forPaneID: paneID)
-        let hidden = oldColumns.filter { !ordered.contains($0) }
-        let columns = PanelSettings.normalized(ordered + hidden)
-        guard columns != oldColumns else { return }
-        if paneID == "left" { panelSettings.leftColumns = columns } else { panelSettings.rightColumns = columns }
-        onColumnsChanged?(columns)
-    }
-
-    private func updateDateFormatter(dateOnly: Bool) {
-        if panelSettings.dateFormat == .iso8601 {
-            modifiedDateFormatter.locale = Locale(identifier: "en_US_POSIX")
-            modifiedDateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-            modifiedDateFormatter.dateFormat = dateOnly ? "yyyy-MM-dd" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
-        } else {
-            modifiedDateFormatter.locale = .current
-            modifiedDateFormatter.timeZone = .current
-            modifiedDateFormatter.dateFormat = nil
-            modifiedDateFormatter.dateStyle = .short
-            modifiedDateFormatter.timeStyle = dateOnly ? .none : .short
-        }
+        refreshFullPresentation()
     }
 
     deinit {
@@ -361,20 +299,6 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         closeTab.setAccessibilityLabel("Close active tab")
         closeTab.setAccessibilityIdentifier("pane-\(paneID)-close-tab")
         tabStrip.addArrangedSubview(closeTab)
-        configureTableColumns()
-        table.headerView?.menu = buildColumnMenu()
-        NotificationCenter.default.addObserver(self, selector: #selector(tableColumnsDidMove(_:)),
-                                               name: NSTableView.columnDidMoveNotification, object: table)
-        table.allowsColumnReordering = true
-        table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
-        table.style = .fullWidth
-        table.rowHeight = rowHeight(for: panelSettings.rowDensity)
-        table.usesAlternatingRowBackgroundColors = true
-        table.intercellSpacing = NSSize(width: 1, height: 0)
-        table.selectionHighlightStyle = .regular
-        table.setAccessibilityIdentifier("\(paneID)-pane-table")
-        table.dataSource = self
-        table.delegate = self
         collectionView.setAccessibilityIdentifier("pane-\(paneID)-collection-view")
         collectionView.collectionViewLayout = collectionLayout
         collectionView.dataSource = self
@@ -385,7 +309,6 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         collectionView.onActivate = { [weak self] in self?.onActivate?() }
         collectionView.onForwardKey = { [weak self] event in self?.table.keyDown(with: event) }
         status.setAccessibilityIdentifier("pane-\(paneID)-status")
-        table.allowsMultipleSelection = true
         table.onActivate = { [weak self] in self?.onActivate?() }
         table.onRouteCommand = { [weak self] event in self?.onRouteCommand?(event) ?? false }
         table.onQuickSearch = { [weak self] event in self?.handleQuickSearch(event) ?? false }
@@ -396,8 +319,6 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         tabStrip.onReorder = { [weak self] from, to in self?.reorderTab(from: from, to: to) }
         table.doubleAction = #selector(openSelected(_:))
         table.target = self
-        scrollView.documentView = table
-        scrollView.hasVerticalScroller = true
         scrollView.contentView.postsBoundsChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(visibleTableRowsDidChange(_:)),
                                                name: NSView.boundsDidChangeNotification, object: scrollView.contentView)
@@ -538,15 +459,11 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private func updatePresentation() {
         guard isViewLoaded else { return }
         cancelThumbnailRequests()
+        fullPresentation.render(presentationSnapshot())
         let useCollection = usesCollectionPresentation
         scrollView.isHidden = useCollection
         collectionScrollView.isHidden = !useCollection
         thumbnailControls.isHidden = !useCollection || tabs.activeViewMode != .thumbnails
-        if let pathColumn = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path")),
-           pathColumn.isHidden != (branchState == nil) {
-            table.reloadData()
-            pathColumn.isHidden = branchState == nil
-        }
         collectionView.mode = tabs.activeViewMode
         let brief = useCollection && tabs.activeViewMode == .brief
         collectionLayout.scrollDirection = brief ? .horizontal : .vertical
@@ -762,7 +679,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             (query.isEmpty || $0.name.range(of: query, options: [.caseInsensitive], locale: Locale(identifier: "en_US_POSIX")) != nil)
         })
         branchLastFlush = Date()
-        table.reloadData()
+        refreshFullPresentation()
         updateStatus()
     }
     
@@ -832,28 +749,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     private func updateResponsiveColumns() {
-        guard isViewLoaded, !isUpdatingResponsiveColumns else { return }
-        let width = scrollView.contentView.bounds.width
-        guard width > 0 else { return }
-        isUpdatingResponsiveColumns = true
-        defer { isUpdatingResponsiveColumns = false }
-        let dateOnly = (view.window?.frame.width ?? .greatestFiniteMagnitude) <= 760
-        if dateOnly != usesDateOnlyFormat {
-            updateDateFormatter(dateOnly: dateOnly)
-            usesDateOnlyFormat = dateOnly
-            table.reloadData()
-        }
-        let visibility: [(String, Bool)] = [
-            ("attributes", width < 432),
-            ("extension", width < 364),
-            ("size", width < 322),
-            ("modified", width < 262)
-        ]
-        for (identifier, hidden) in visibility {
-            guard let column = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(identifier)),
-                  column.isHidden != hidden else { continue }
-            column.isHidden = hidden
-        }
+        guard isViewLoaded else { return }
+        fullPresentation.updateResponsiveColumns(windowWidth: view.window?.frame.width ?? .greatestFiniteMagnitude)
     }
 
     func setActive(_ active: Bool) {
@@ -953,7 +850,6 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
     func focusPathField() { view.window?.makeFirstResponder(pathField); pathField.selectText(nil) }
     func setStatus(_ message: String) { status.stringValue = message }
-    func numberOfRows(in tableView: NSTableView) -> Int { visibleEntries.count }
     func tableView(_ tableView: NSTableView, writeRowsWith rowIndexes: IndexSet, to pasteboard: NSPasteboard) -> Bool {
         let entries = rowIndexes.compactMap { visibleEntries.indices.contains($0) ? visibleEntries[$0] : nil }
             .filter { $0.name != ".." }
@@ -1039,121 +935,10 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
             setSelectedRows(IndexSet(integer: row + 1), extending: true)
         }
     }
-
     func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
-        let key = tableColumn.identifier.rawValue
-        let sortKey = key == "modified" ? SortColumn.date.rawValue : key
-        guard let column = SortColumn(rawValue: sortKey) else { return }
-        sort = sort.toggled(for: column)
+        fullPresentation.sortByClickedColumn(tableColumn)
     }
-    func tableView(_ tableView: NSTableView, typeSelectStringFor tableColumn: NSTableColumn?, row: Int) -> String? {
-        guard let tableColumn, tableColumn.identifier.rawValue == "name", visibleEntries.indices.contains(row) else { return nil }
-        return visibleEntries[row].name
-    }
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let entry = visibleEntries[row]
-        let columnID = tableColumn?.identifier ?? NSUserInterfaceItemIdentifier("name")
-        let cell = tableView.makeView(withIdentifier: columnID, owner: self) as? NSTableCellView ?? {
-            let result = NSTableCellView()
-            let image = NSImageView()
-            image.translatesAutoresizingMaskIntoConstraints = false
-            image.imageScaling = .scaleProportionallyDown
-            let text = NSTextField(labelWithString: "")
-            text.lineBreakMode = .byTruncatingMiddle
-            text.translatesAutoresizingMaskIntoConstraints = false
-            result.addSubview(image)
-            result.addSubview(text)
-            result.imageView = image
-            result.textField = text
-            NSLayoutConstraint.activate([
-                image.leadingAnchor.constraint(equalTo: result.leadingAnchor, constant: 3),
-                image.centerYAnchor.constraint(equalTo: result.centerYAnchor),
-                image.widthAnchor.constraint(equalToConstant: 16),
-                image.heightAnchor.constraint(equalToConstant: 16),
-                text.leadingAnchor.constraint(equalTo: columnID.rawValue == "name" ? image.trailingAnchor : result.leadingAnchor, constant: 4),
-                text.trailingAnchor.constraint(equalTo: result.trailingAnchor, constant: -4),
-                text.centerYAnchor.constraint(equalTo: result.centerYAnchor)
-            ])
-            result.identifier = columnID
-            return result
-        }()
-        switch columnID.rawValue {
-        case "name":
-            cell.textField?.stringValue = entry.name
-            cell.textField?.font = regularRowFont
-            if panelSettings.iconsEnabled {
-                if entry.name == ".." { cell.imageView?.image = NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: "Parent folder") }
-                else if case .local(let url) = entry.reference { cell.imageView?.image = NSWorkspace.shared.icon(forFile: url.path) }
-                else if case .archive = entry.reference { cell.imageView?.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: "Archive entry") }
-                else { cell.imageView?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "Remote entry") }
-            } else {
-                cell.imageView?.image = nil
-            }
-            cell.imageView?.isHidden = !panelSettings.iconsEnabled
-        case "extension":
-            cell.textField?.stringValue = entry.isDirectory ? "" : URL(fileURLWithPath: entry.name).pathExtension
-            cell.textField?.font = regularRowFont
-        case "size":
-            if let size = recursiveSizes[entry.id] { cell.textField?.stringValue = displayBytes(size) }
-            else if entry.isDirectory { cell.textField?.stringValue = "<DIR>" }
-            else if let size = entry.size { cell.textField?.stringValue = displayBytes(Int64(clamping: size)) }
-            else { cell.textField?.stringValue = "?" }
-            cell.textField?.alignment = .right
-            cell.textField?.font = monospacedDigitRowFont
-        case "modified":
-            cell.textField?.stringValue = entry.modifiedAt.map(modifiedDateFormatter.string(from:)) ?? ""
-            cell.textField?.font = monospacedDigitRowFont
-        case "path":
-            cell.textField?.stringValue = branchPaths[entry.id] ?? ""
-            cell.textField?.font = regularRowFont
-        case "attributes":
-            cell.textField?.stringValue = entry.attributes ?? ""
-            cell.textField?.font = monospacedRowFont
-        default:
-            if let column = PaneColumn(rawValue: columnID.rawValue) {
-                let value = metadataValue(for: entry, column: column)
-                if column == .finderTags {
-                    cell.textField?.attributedStringValue = finderTagText(value)
-                } else {
-                    cell.textField?.stringValue = value
-                }
-                cell.textField?.font = column == .permissions ? monospacedRowFont : regularRowFont
-            } else {
-                cell.textField?.stringValue = ""
-                cell.textField?.font = regularRowFont
-            }
-        }
-        if columnID.rawValue == PaneColumn.finderTags.rawValue {
-            cell.textField?.attributedStringValue = finderTagText(cell.textField?.stringValue ?? "")
-        } else {
-            cell.textField?.textColor = cutEntryIDs.contains(entry.id) ? .secondaryLabelColor : .labelColor
-        }
-        return cell
-    }
-    private func finderTagText(_ value: String) -> NSAttributedString {
-        let result = NSMutableAttributedString(string: value)
-        let labels = NSWorkspace.shared.fileLabels
-        let colors = NSWorkspace.shared.fileLabelColors
-        let fullRange = NSRange(value.startIndex..<value.endIndex, in: value)
-        var searchRange = fullRange
-        while searchRange.length > 0 {
-            let dotRange = (value as NSString).range(of: "●", options: [], range: searchRange)
-            guard dotRange.location != NSNotFound else { break }
-            let nameStart = dotRange.location + dotRange.length
-            let tail = NSRange(location: nameStart, length: fullRange.location + fullRange.length - nameStart)
-            let nextDot = (value as NSString).range(of: "●", options: [], range: tail)
-            let nameEnd = nextDot.location == NSNotFound ? fullRange.location + fullRange.length : nextDot.location
-            let nameRange = NSRange(location: nameStart, length: max(0, nameEnd - nameStart))
-            let rawName = (value as NSString).substring(with: nameRange).trimmingCharacters(in: .whitespaces)
-            if let colorIndex = labels.firstIndex(where: { rawName.localizedCaseInsensitiveContains($0) }),
-               colors.indices.contains(colorIndex) {
-                result.addAttribute(.foregroundColor, value: colors[colorIndex], range: dotRange)
-            }
-            let next = dotRange.location + dotRange.length
-            searchRange = NSRange(location: next, length: fullRange.location + fullRange.length - next)
-        }
-        return result
-    }
+
     private func metadataValue(for entry: PaneEntry, column: PaneColumn) -> String {
         let columns = Set(panelSettings.columns(forPaneID: paneID)).subtracting([.name, .extension, .size, .modified])
         return metadataLoader.value(
@@ -1258,10 +1043,10 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         guard let pending = thumbnailRequests.removeValue(forKey: id) else { return }
         QLThumbnailGenerator.shared.cancel(pending.request)
     }
-    func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !usesCollectionPresentation, !isUpdatingVisibleRows, !isUpdatingCollectionSelection else { return }
-        let indexes = table.selectedRowIndexes
-        selectionModel.setCursor(visibleEntries.indices.contains(currentCursorIndex) ? visibleEntries[currentCursorIndex].id : nil)
+    private func tableSelectionDidChange(_ indexes: IndexSet) {
+        guard !isUpdatingVisibleRows, !isUpdatingCollectionSelection else { return }
+        let cursorIndex = indexes.last ?? -1
+        selectionModel.setCursor(visibleEntries.indices.contains(cursorIndex) ? visibleEntries[cursorIndex].id : nil)
         updateSelectedStatistics(for: indexes)
         onCursorChanged?()
         if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
@@ -1496,13 +1281,13 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
 
     func setCutEntries(_ references: [PaneEntryReference]) {
         cutEntryIDs = Set(sourceEntries.filter { entry in references.contains(entry.reference) }.map(\.id))
-        table.reloadData()
+        refreshFullPresentation()
         collectionView.reloadData()
     }
 
     func clearCutEntries() {
         cutEntryIDs.removeAll()
-        table.reloadData()
+        refreshFullPresentation()
         collectionView.reloadData()
     }
     func markEntries(named names: Set<String>) {
@@ -1531,7 +1316,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         selectedStatistics = PaneEntryStatistics()
         trackedSelectedRows = []
         table.deselectAll(nil)
-        table.reloadData()
+        refreshFullPresentation()
         collectionView.selectionIndexPaths = []
         updatePresentation()
         updatePathDisplay()
@@ -1592,7 +1377,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         if branchState == nil, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
         if branchState != nil { visibleStatistics = PaneEntryStatistics(entries: visibleEntries) }
         if usesCollectionPresentation { cancelThumbnailRequests() }
-        table.reloadData()
+        refreshFullPresentation()
         visibleTableRowsDidChange(Notification(name: NSView.boundsDidChangeNotification))
         collectionView.reloadData()
         applySelectionFromIDs()
@@ -2120,15 +1905,6 @@ private final class PaneRootView: AppearanceAwareBackgroundView {
     }
 }
 
-@MainActor
-private final class AppearanceAwareTableHeaderCell: NSTableHeaderCell {
-    override func draw(withFrame cellFrame: NSRect, in controlView: NSView) {
-        let appearance = NSApplication.shared.appearance ?? controlView.effectiveAppearance
-        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        textColor = isDark ? .white : .black
-        super.draw(withFrame: cellFrame, in: controlView)
-    }
-}
 
 @MainActor
 private final class CommanderPaneCollectionView: NSCollectionView {

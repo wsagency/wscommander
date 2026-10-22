@@ -3038,7 +3038,7 @@ private final class AppKitSmoke {
             return false
         }
         let dragRow = leftTable.selectedRow
-        guard let sourceController = leftTable.dataSource as? PaneViewController else {
+        guard let sourceController = leftTable.dataSource as? FullPanePresentationAdapter else {
             fputs("SMOKE FAIL: left pane table has no pane data source.\n", stderr)
             return false
         }
