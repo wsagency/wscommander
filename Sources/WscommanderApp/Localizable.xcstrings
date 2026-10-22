@@ -1072,7 +1072,7 @@
     "%1$@ of %2$lld folders" : { "localizations" : { "en" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ of %2$lld folder" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ of %2$lld folders" } } } } }, "hr" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ od %2$lld mape" } }, "few" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ od %2$lld mape" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ od %2$lld mapa" } } } } } } },
     "%1$@ free of %2$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "slobodno %1$@ od %2$@" } } } },
     "%1$@ · %2$@ · %3$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ · %2$@ · %3$@" } } } },
-    "Archive.zip" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Arhiva.zip" } } } }
+    "Archive.zip" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Arhiva.zip" } } } },
     "Nearby": {
       "extractionState": "manual",
       "localizations": {
