@@ -1,2 +1,2 @@
-"Open folder in %@" = "Otvori mapu u %@";
-"Get selected files from %@" = "Dohvati odabrane datoteke iz aplikacije %@";
+"Open folder in ${applicationName}" = "Otvori mapu u aplikaciji ${applicationName}";
+"Get selected files from ${applicationName}" = "Dohvati odabrane datoteke iz aplikacije ${applicationName}";

@@ -1,2 +1,2 @@
-"Open folder in %@" = "Open folder in %@";
-"Get selected files from %@" = "Get selected files from %@";
+"Open folder in ${applicationName}" = "Open folder in ${applicationName}";
+"Get selected files from ${applicationName}" = "Get selected files from ${applicationName}";
