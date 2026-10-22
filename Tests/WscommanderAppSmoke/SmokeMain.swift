@@ -5665,7 +5665,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
     try Data(repeating: 0x42, count: 1_500).write(to: excludedByName)
     try Data(("forbidden " + String(repeating: "C", count: 1_500)).utf8).write(to: excludedByContent)
 
-    let criteria = SearchCriteria(
+    let criteria = WscommanderCore.SearchCriteria(
         namePatterns: "*.txt | *_exclude.txt",
         minimumSize: SearchSizeLimit(value: 1, unit: .kibibytes),
         content: SearchContentCriteria(text: "forbidden", filesNotContaining: true)
@@ -5693,7 +5693,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
         defer { finished.signal() }
         await startGate.wait()
         do {
-            let report = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria()) { _ in
+            let report = try WscommanderCore.SearchCriteria.walk(roots: [root], criteria: WscommanderCore.SearchCriteria()) { _ in
                 cancellation.cancel()
             }
             cancellation.finish(.success(false))
@@ -5736,7 +5736,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
         try handle.truncate(atOffset: stopLargeFileSize)
         try handle.close()
     }
-    let stopCriteria = SearchCriteria(content: SearchContentCriteria(
+    let stopCriteria = WscommanderCore.SearchCriteria(content: SearchContentCriteria(
         text: stopContentQuery, filesNotContaining: false
     ))
     let fullSearchStartedAt = ProcessInfo.processInfo.systemUptime
@@ -5868,7 +5868,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
         ])
     }
     controller.close()
-    try store.saveLast(SearchCriteria())
+    try store.saveLast(WscommanderCore.SearchCriteria())
     try FileManager.default.removeItem(at: stopRoot)
     try FileManager.default.removeItem(at: root)
 }
@@ -6139,13 +6139,13 @@ private final class SearchWalkResultBox: @unchecked Sendable {
 @MainActor
 private func walkSearchCriteriaResponsively(
     roots: [URL],
-    criteria: SearchCriteria,
+    criteria: WscommanderCore.SearchCriteria,
     timeout: TimeInterval = 120
 ) throws -> SearchWalkReport {
     let resultBox = SearchWalkResultBox()
     let finished = DispatchSemaphore(value: 0)
     let worker = Task.detached(priority: .utility) {
-        let result = Result { try SearchCriteria.walk(roots: roots, criteria: criteria) }
+        let result = Result { try WscommanderCore.SearchCriteria.walk(roots: roots, criteria: criteria) }
         resultBox.store(result)
         finished.signal()
     }
@@ -7159,7 +7159,7 @@ private extension AppKitSmoke {
                 let otherLocation = right.navigation.location
                 let oldTabCount = left.tabs.navigations.count
                 let openIntent = OpenFolderInWscommanderIntent()
-                openIntent.folder = IntentFile(fileURL: opened)
+                openIntent.folder = AppIntents.IntentFile(fileURL: opened)
                 openIntent.targetPane = .left
                 openIntent.newTab = false
                 _ = try await openIntent.perform()
@@ -7167,7 +7167,7 @@ private extension AppKitSmoke {
                 guard left.navigation.location.localStandardizedURL == opened.standardizedFileURL,
                       right.navigation.location == otherLocation else { throw NSError(domain: "CommanderIntentsSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "Open Folder changed the wrong pane."]) }
                 openIntent.newTab = true
-                openIntent.folder = IntentFile(fileURL: searchRoot)
+                openIntent.folder = AppIntents.IntentFile(fileURL: searchRoot)
                 _ = try await openIntent.perform()
                 try await waitForLocalFolder(left, searchRoot)
                 guard left.tabs.navigations.count == oldTabCount + 1,
@@ -7175,7 +7175,7 @@ private extension AppKitSmoke {
                       right.navigation.location == otherLocation else { throw NSError(domain: "CommanderIntentsSmoke", code: 2, userInfo: [NSLocalizedDescriptionKey: "Open Folder in a new tab changed the wrong tab or pane."]) }
                 left.onActivate?()
                 let reveal = RevealInWscommanderIntent()
-                reveal.file = IntentFile(fileURL: alpha)
+                reveal.file = AppIntents.IntentFile(fileURL: alpha)
                 _ = try await reveal.perform()
                 for _ in 0..<200 {
                     if left.navigation.location.localStandardizedURL == searchRoot.standardizedFileURL,
@@ -7203,12 +7203,12 @@ private extension AppKitSmoke {
                 guard let cursorResult = try await selected.perform().value,
                       cursorResult.compactMap({ $0.fileURL?.standardizedFileURL }) == [cursorOnlyRoot.appendingPathComponent("cursor.txt").standardizedFileURL] else { throw NSError(domain: "CommanderIntentsSmoke", code: 6, userInfo: [NSLocalizedDescriptionKey: "Get Selected Files did not return the cursor item when nothing was marked."]) }
                 let checksum = CalculateChecksumIntent()
-                checksum.file = IntentFile(fileURL: alpha)
+                checksum.file = AppIntents.IntentFile(fileURL: alpha)
                 checksum.algorithm = .sha256
                 let checksumValue = try await checksum.perform().value
                 guard checksumValue == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" else { throw NSError(domain: "CommanderIntentsSmoke", code: 7, userInfo: [NSLocalizedDescriptionKey: "Calculate Checksum returned an incorrect SHA-256 vector."]) }
                 let find = FindFilesIntent()
-                find.folder = IntentFile(fileURL: searchRoot)
+                find.folder = AppIntents.IntentFile(fileURL: searchRoot)
                 find.namePattern = "*.txt"
                 find.containingText = nil
                 find.includeSubfolders = true
