@@ -83,6 +83,30 @@ final class KeyBindingTests: XCTestCase {
         }
     }
 
+    func testListerFindKeysStayScopedAwayFromPaneCommands() {
+        func resolved(_ key: KeyCode, modifiers: KeyModifiers = [], scope: BindingScope,
+                      preset: KeyBindingPreset) -> [CommandID] {
+            let binding = KeyBinding(key: key, modifiers: modifiers, scope: scope)
+            return BuiltInCommands.definitions
+                .filter { $0.bindings(for: preset).contains(binding) }
+                .map(\.id)
+        }
+
+        for preset in KeyBindingPreset.allCases {
+            XCTAssertEqual(resolved(.function(3), scope: .pane, preset: preset), ["file.inspect"])
+            XCTAssertEqual(resolved(.function(7), scope: .pane, preset: preset), ["file.createFolder"])
+            XCTAssertEqual(resolved(.function(3), modifiers: [.shift], scope: .pane, preset: preset), [])
+            XCTAssertEqual(resolved(.character("f"), modifiers: [.command], scope: .pane, preset: preset), ["search.find"])
+            XCTAssertEqual(resolved(.character("g"), modifiers: [.command], scope: .pane, preset: preset), [])
+
+            XCTAssertEqual(resolved(.function(3), scope: .lister, preset: preset), ["lister.findNext"])
+            XCTAssertEqual(resolved(.function(7), scope: .lister, preset: preset), ["lister.find"])
+            XCTAssertEqual(resolved(.function(3), modifiers: [.shift], scope: .lister, preset: preset), ["lister.findPrevious"])
+            XCTAssertEqual(resolved(.character("f"), modifiers: [.command], scope: .lister, preset: preset), ["lister.find"])
+            XCTAssertEqual(resolved(.character("g"), modifiers: [.command], scope: .lister, preset: preset), ["lister.findNext"])
+        }
+    }
+
     func testMainWindowKeyboardCommandsAreAvailableAndConflictFreeInBothPresets() throws {
         let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
         let expected: [(CommandID, KeyBinding)] = [

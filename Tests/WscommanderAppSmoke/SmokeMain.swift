@@ -179,8 +179,6 @@ enum WscommanderAppSmoke {
             try Data("Project notes for visual review".utf8).write(to: leftLocation.appendingPathComponent("notes.md"))
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
-            let listerSearchFixture = targetLocation.appendingPathComponent("lister-search-smoke.txt")
-            try Data("tA tB tA-0123456789abcdef".utf8).write(to: listerSearchFixture)
             let application = NSApplication.shared
             var setupPhaseStartedAt = Date()
             try runRemoteProfileStoreSmoke(home: home)
@@ -486,6 +484,7 @@ private final class AppKitSmoke {
     private var didVerifyOriginalBack = false
     private var didVerifyOriginalForward = false
     private var didClosePaneTab = false
+    private var paneTabRowsWaitStartedAt: Date?
     private var didSubmitPath = false
     private var didOpenSearch = false
     private var didCheckUtilityMenuItems = false
@@ -784,14 +783,16 @@ private final class AppKitSmoke {
         }
     }
     private func advance(_ timer: Timer) {
-        guard !isRunningPaneInteractionSmoke, !isRunningListerSearchSmoke else { return }
+        guard !isRunningPaneInteractionSmoke else { return }
         if requestedPhase == .listerSearch {
             recordSmokePhase("lister-search")
             guard appDelegate.commandDispatcher != nil, !isRunningListerSearchSmoke else { return }
             isRunningListerSearchSmoke = true
             do {
                 try runListerSearchNavigationSmoke(appDelegate: appDelegate,
-                    fixture: targetPath.appendingPathComponent("lister-search-smoke.txt"))
+                    fixture: targetPath.deletingLastPathComponent()
+                        .appendingPathComponent("lister-search", isDirectory: true)
+                        .appendingPathComponent("lister-search-smoke.txt"))
             } catch {
                 isRunningListerSearchSmoke = false
                 fail("Lister search/navigation smoke failed: \(error.localizedDescription)", timer: timer)
@@ -1522,9 +1523,20 @@ private final class AppKitSmoke {
             didClosePaneTab = true
             return
         }
-        guard panes[1].tabs.navigations.count == 1, panes[1].tabs.activeIndex == 0,
-              panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL,
-              leftTable.numberOfRows == 5, rightTable.numberOfRows == 10 else { return }
+        let paneTabRowsSettled = panes[1].tabs.navigations.count == 1
+            && panes[1].tabs.activeIndex == 0
+            && panes[1].navigation.location.localStandardizedURL == targetPath.standardizedFileURL
+            && leftTable.numberOfRows == 5
+            && rightTable.numberOfRows == 10
+        guard paneTabRowsSettled else {
+            let startedAt = paneTabRowsWaitStartedAt ?? Date()
+            paneTabRowsWaitStartedAt = startedAt
+            if Date().timeIntervalSince(startedAt) >= 20 {
+                fail("Pane-tab close did not settle: expected rows=5/10, actual rows=\(leftTable.numberOfRows)/\(rightTable.numberOfRows), tabs=\(panes[1].tabs.navigations.count)/\(panes[1].tabs.activeIndex), location=\(panes[1].router.displayString(for: panes[1].navigation.location)).", timer: timer)
+            }
+            return
+        }
+        paneTabRowsWaitStartedAt = nil
         if !didCloseQuickLook {
             window.makeFirstResponder(rightTable)
             guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
@@ -1772,7 +1784,9 @@ private final class AppKitSmoke {
                 isRunningListerSearchSmoke = true
                 do {
                     try runListerSearchNavigationSmoke(appDelegate: appDelegate,
-                        fixture: targetPath.appendingPathComponent("lister-search-smoke.txt"))
+                        fixture: targetPath.deletingLastPathComponent()
+                            .appendingPathComponent("lister-search", isDirectory: true)
+                            .appendingPathComponent("lister-search-smoke.txt"))
                     didRunListerSearchSmoke = true
                     isRunningListerSearchSmoke = false
                 } catch {
@@ -7913,7 +7927,16 @@ private func runNetworkNearbySmoke() throws {
 }
 @MainActor
 private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: URL) throws {
+    let windowState = NSApp.windows.map {
+        "\($0.title){visible=\($0.isVisible), attachedSheet=\($0.attachedSheet?.title ?? "none")}"
+    }.joined(separator: "; ")
+    let firstResponder = NSApp.keyWindow?.firstResponder.map { String(describing: type(of: $0)) } ?? "none"
+    fputs("LISTER_SMOKE_START windows=[\(windowState)] modal=\(NSApp.modalWindow?.title ?? "none") key=\(NSApp.keyWindow?.title ?? "none") firstResponder=\(firstResponder) activePane=\(appDelegate.activePane.navigation.location)\n", stderr)
     let expected = Data("tA tB tA-0123456789abcdef".utf8)
+    let fixtureDirectory = fixture.deletingLastPathComponent()
+    try FileManager.default.createDirectory(at: fixtureDirectory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: fixtureDirectory) }
+    try expected.write(to: fixture)
     guard (try? Data(contentsOf: fixture)) == expected else {
         throw smokeError("Lister search fixture bytes changed unexpectedly.")
     }
