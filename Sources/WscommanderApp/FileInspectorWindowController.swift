@@ -396,7 +396,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
-    @objc private func modeChanged(_ sender: Any?) { renderInspection() }
+    @objc private func modeChanged(_ sender: Any?) {
+        renderInspection()
+        focusInspectorContent()
+    }
     @objc private func prefixChanged(_ sender: Any?) { loadPreview() }
     @objc private func fallbackChanged(_ sender: Any?) { loadPreview() }
     func closeInspector() { close() }
@@ -435,6 +438,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         guard (0..<4).contains(index) else { return }
         modeChoice.selectedSegment = index
         renderInspection()
+        focusInspectorContent()
     }
     func showImageActualSize() { setImageScale(actualSize: true) }
     func fitInspectorImage() { setImageScale(actualSize: false) }
@@ -611,7 +615,16 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         }
     }
 
+    private func focusInspectorContent() {
+        switch modeChoice.selectedSegment {
+        case 0: window?.makeFirstResponder(textView)
+        case 1: window?.makeFirstResponder(hexTable)
+        default: break
+        }
+    }
+
     private func loadPage(at offset: UInt64, selecting matchRange: Range<UInt64>? = nil) {
+        focusInspectorContent()
         let url = self.url
         let generation = inspectionGeneration
         let encoding = selectedEncoding
