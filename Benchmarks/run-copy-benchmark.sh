@@ -1,6 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+printf 'Start 1-minute load: %s\n' "$(sysctl -n vm.loadavg | tr -d '{}' | awk '{print $1}')"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/wscommander-copy.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 BIN="$TMP/CopyBenchmark"

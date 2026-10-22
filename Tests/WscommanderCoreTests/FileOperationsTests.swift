@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 import XCTest
-import WscommanderCore
+@testable import WscommanderCore
 
 final class FileOperationsTests: XCTestCase {
     func testUbiquitousTransferPolicyCoordinatesOnlyUbiquitousSources() {
@@ -826,6 +826,170 @@ final class FileOperationsTests: XCTestCase {
         trashLocation = nil
         XCTAssertEqual(try String(contentsOf: restored, encoding: .utf8), "reversible")
 }
+    func testConcurrentConflictRequestsAreSerializedAndResolvedOnce() async throws {
+        let fixture = try Fixture()
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let sources = try (0..<6).map { index -> URL in
+            let source = fixture.root.appendingPathComponent("source-\(index).txt")
+            try Data("source \(index)".utf8).write(to: source)
+            try Data("existing \(index)".utf8).write(to: destination.appendingPathComponent(source.lastPathComponent))
+            return source
+        }
+        let recorder = ConflictConcurrencyRecorder()
+        let service = LocalFileOperations(capabilities: NoCloneCapabilities())
+        let reports = await withTaskGroup(of: FileOperationReport.self, returning: [FileOperationReport].self) { group in
+            for source in sources {
+                group.addTask {
+                    await service.perform(
+                        .copy(sources: [source], destinationDirectory: destination),
+                        resolveConflict: { conflict in
+                            recorder.enter(conflict.destination.lastPathComponent)
+                            try? await Task.sleep(nanoseconds: 15_000_000)
+                            recorder.leave(conflict.destination.lastPathComponent)
+                            return .skip
+                        },
+                        progress: { _ in }
+                    )
+                }
+            }
+            var reports: [FileOperationReport] = []
+            for await report in group { reports.append(report) }
+            return reports
+        }
+
+        XCTAssertEqual(reports.count, sources.count)
+        XCTAssertTrue(reports.allSatisfy { $0.items.map(\.outcome) == [.skipped] })
+        XCTAssertEqual(recorder.maximumConcurrent, 1)
+        XCTAssertEqual(recorder.totalCalls, sources.count)
+        XCTAssertEqual(recorder.perDestinationCalls, Dictionary(uniqueKeysWithValues: sources.map { ($0.lastPathComponent, 1) }))
+    }
+
+    func testCancelRemainingConflictStopsFurtherItems() async throws {
+        let fixture = try Fixture()
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let sources = try (0..<4).map { index -> URL in
+            let source = fixture.root.appendingPathComponent("conflict-\(index).txt")
+            try Data("source".utf8).write(to: source)
+            try Data("destination".utf8).write(to: destination.appendingPathComponent(source.lastPathComponent))
+            return source
+        }
+        let recorder = ResolutionRecorder()
+        let report = await LocalFileOperations().perform(
+            .copy(sources: sources, destinationDirectory: destination),
+            resolveConflict: { _ in recorder.record(); return .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(recorder.count, 1)
+        XCTAssertEqual(report.items.map(\.outcome), [.cancelled, .cancelled, .cancelled, .cancelled])
+        XCTAssertTrue(report.wasCancelled)
+    }
+
+    func testLocalCopyWorkerCountUsesMultipleBoundedWorkers() throws {
+        let fixture = try Fixture()
+        let count = LocalFileOperations().copyWorkerCount(source: fixture.root, destination: fixture.root)
+        XCTAssertEqual(count, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        XCTAssertGreaterThan(count, 1)
+    }
+
+    func testParallelDirectoryCopyPreservesDirectoryModificationTime() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("tree", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        for index in 0..<64 {
+            try Data("file \(index)".utf8).write(to: source.appendingPathComponent("file-\(index).txt"))
+        }
+        let expected = Date(timeIntervalSince1970: 1_650_000_123)
+        try FileManager.default.setAttributes([.modificationDate: expected], ofItemAtPath: source.path)
+
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining }, progress: { _ in }
+        )
+        let copied = destination.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+        let attributes = try FileManager.default.attributesOfItem(atPath: copied.path)
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual((attributes[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0,
+                       expected.timeIntervalSince1970, accuracy: 0.002)
+    }
+
+    func testOneFailingTreeChildDoesNotPreventOtherChildrenFromCopying() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("tree", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data("copied".utf8).write(to: source.appendingPathComponent("good.txt"))
+        let fifoResult = source.appendingPathComponent("unsupported-fifo").withUnsafeFileSystemRepresentation {
+            path in path.map { Darwin.mkfifo($0, 0o600) } ?? -1
+        }
+        XCTAssertEqual(fifoResult, 0)
+
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining }, progress: { _ in }
+        )
+        let copied = destination.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copied.appendingPathComponent("good.txt").path))
+        guard case .partialOutput(_, let message)? = report.items.first?.outcome else {
+            return XCTFail("A child failure should retain and report the partial directory output")
+        }
+        XCTAssertTrue(message.contains("Unsupported filesystem object"))
+    }
+
+    func testProgressTotalsRemainExactDuringParallelTreeCopy() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("tree", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        for index in 0..<128 {
+            try Data("file \(index)".utf8).write(to: source.appendingPathComponent("file-\(index).txt"))
+        }
+        let reports = ProgressRecorder()
+        let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+            .copy(sources: [source], destinationDirectory: destination),
+            resolveConflict: { _ in .cancelRemaining }, progress: { reports.record($0) }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertFalse(reports.values.isEmpty)
+        XCTAssertTrue(reports.values.allSatisfy { $0.totalItems == 1 && (0...1).contains($0.completedItems) })
+        XCTAssertEqual(reports.values.map(\.completedItems).max(), 1)
+        let expectedBytes = (0..<128).reduce(Int64(0)) { $0 + Int64("file \($1)".utf8.count) }
+        XCTAssertEqual(reports.values.map(\.bytesCopied).max(), expectedBytes)
+    }
+
+    func testCancelledStreamingCopyRemovesInFlightPartialFile() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("large.bin")
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        try Data(repeating: 0x5a, count: 64 * 1024 * 1024).write(to: source)
+        let stream = AsyncStream<FileOperationProgress>.makeStream(bufferingPolicy: .unbounded)
+        let task = Task {
+            await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
+                .copy(sources: [source], destinationDirectory: destination),
+                resolveConflict: { _ in .cancelRemaining }, progress: { stream.continuation.yield($0) }
+            )
+        }
+        for await progress in stream.stream {
+            if progress.bytesCopied >= 1024 * 1024 {
+                task.cancel()
+                break
+            }
+        }
+        let report = await task.value
+        stream.continuation.finish()
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent(source.lastPathComponent).path))
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
+    }
+
 }
 
 private func aclDescription(_ descriptor: Int32) -> String? {
@@ -887,6 +1051,38 @@ private struct CorruptCloneCapabilities: FileSystemCapabilities {
     }
 }
 
+
+private final class ConflictConcurrencyRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var active = 0
+    private var maximum = 0
+    private var calls: [String: Int] = [:]
+
+    var maximumConcurrent: Int { lock.lock(); defer { lock.unlock() }; return maximum }
+    var totalCalls: Int { lock.lock(); defer { lock.unlock() }; return calls.values.reduce(0, +) }
+    var perDestinationCalls: [String: Int] { lock.lock(); defer { lock.unlock() }; return calls }
+
+    func enter(_ name: String) {
+        lock.lock()
+        active += 1
+        maximum = max(maximum, active)
+        calls[name, default: 0] += 1
+        lock.unlock()
+    }
+
+    func leave(_ name: String) {
+        lock.lock()
+        active -= 1
+        lock.unlock()
+    }
+}
+
+private final class ProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [FileOperationProgress] = []
+    var values: [FileOperationProgress] { lock.lock(); defer { lock.unlock() }; return entries }
+    func record(_ progress: FileOperationProgress) { lock.lock(); entries.append(progress); lock.unlock() }
+}
 
 private final class ResolutionRecorder: @unchecked Sendable {
     private let lock = NSLock()

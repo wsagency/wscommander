@@ -77,13 +77,88 @@ func reportScenario(_ name: String, runs: [Double], bytes: Int64) {
     print("scenario=\(name) p50_s=\(String(format: "%.6f", p50)) p95_s=\(String(format: "%.6f", p95)) MB_s=\(String(format: "%.2f", mbps)) runs=\(runs.count) times_s=\(runs.map { String(format: "%.6f", $0) }.joined(separator: ","))")
 }
 
+func fcopyfileDataBaseline(_ source: URL, destination: URL) throws -> Double {
+    let sourceDescriptor = source.withUnsafeFileSystemRepresentation {
+        path in path.map { Darwin.open($0, O_RDONLY) } ?? -1
+    }
+    guard sourceDescriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    defer { _ = Darwin.close(sourceDescriptor) }
+    let destinationDescriptor = destination.withUnsafeFileSystemRepresentation {
+        path in path.map { Darwin.open($0, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600)) } ?? -1
+    }
+    guard destinationDescriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    defer { _ = Darwin.close(destinationDescriptor) }
+    let start = DispatchTime.now().uptimeNanoseconds
+    guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil, UInt32(COPYFILE_DATA)) == 0 else {
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+    }
+    return Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000_000
+}
+
+func rawDiskBaseline(_ url: URL, byteCount: Int64) throws -> (writeSeconds: Double, readSeconds: Double) {
+    let descriptor = url.withUnsafeFileSystemRepresentation {
+        path in path.map { Darwin.open($0, O_RDWR | O_CREAT | O_TRUNC, mode_t(0o600)) } ?? -1
+    }
+    guard descriptor >= 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    defer {
+        _ = Darwin.close(descriptor)
+        try? FileManager.default.removeItem(at: url)
+    }
+    _ = Darwin.fcntl(descriptor, F_NOCACHE, 1)
+    var buffer = [UInt8](repeating: 0x5a, count: 8 * 1024 * 1024)
+    let writeStart = DispatchTime.now().uptimeNanoseconds
+    var writtenTotal: Int64 = 0
+    while writtenTotal < byteCount {
+        let amount = min(Int64(buffer.count), byteCount - writtenTotal)
+        let wrote = buffer.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress!, Int(amount)) }
+        if wrote < 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard wrote > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)) }
+        writtenTotal += Int64(wrote)
+    }
+    guard Darwin.fsync(descriptor) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    let writeSeconds = Double(DispatchTime.now().uptimeNanoseconds - writeStart) / 1_000_000_000
+    guard Darwin.lseek(descriptor, 0, SEEK_SET) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+    let readStart = DispatchTime.now().uptimeNanoseconds
+    var readTotal: Int64 = 0
+    while readTotal < byteCount {
+        let amount = min(Int64(buffer.count), byteCount - readTotal)
+        let got = buffer.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress!, Int(amount)) }
+        if got < 0 {
+            if errno == EINTR { continue }
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        guard got > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)) }
+        readTotal += Int64(got)
+    }
+    let readSeconds = Double(DispatchTime.now().uptimeNanoseconds - readStart) / 1_000_000_000
+    return (writeSeconds, readSeconds)
+}
+
 @main struct CopyBenchmark {
     static func main() async {
         do {
-            guard CommandLine.arguments.count == 2 || (CommandLine.arguments.count == 4 && CommandLine.arguments[2] == "--scenario") else {
-                fail("usage: CopyBenchmark <fixture-root> [--scenario all|single-clone|single-streaming|tree-clone|tree-streaming]")
+            guard CommandLine.arguments.count >= 2 else {
+                fail("usage: CopyBenchmark <fixture-root> [--scenario all|single-clone|single-streaming|tree-clone|tree-streaming] [--runs count]")
             }
-            let selectedScenario = CommandLine.arguments.count == 4 ? CommandLine.arguments[3] : "all"
+            var selectedScenario = "all"
+            var runCount = 5
+            var argumentIndex = 2
+            while argumentIndex < CommandLine.arguments.count {
+                let option = CommandLine.arguments[argumentIndex]
+                guard argumentIndex + 1 < CommandLine.arguments.count else { fail("missing value for \(option)") }
+                let value = CommandLine.arguments[argumentIndex + 1]
+                switch option {
+                case "--scenario": selectedScenario = value
+                case "--runs":
+                    guard let count = Int(value), count > 0 else { fail("--runs must be a positive integer") }
+                    runCount = count
+                default: fail("unknown option: \(option)")
+                }
+                argumentIndex += 2
+            }
             let validScenarios: Set<String> = ["all", "single-clone", "single-streaming", "tree-clone", "tree-streaming"]
             guard validScenarios.contains(selectedScenario) else { fail("unknown scenario: \(selectedScenario)") }
             let runAll = selectedScenario == "all"
@@ -94,12 +169,30 @@ func reportScenario(_ name: String, runs: [Double], bytes: Int64) {
             let cloneOps = LocalFileOperations()
             let streamOps = LocalFileOperations(capabilities: StreamingCapabilities())
             if runAll || selectedScenario.hasPrefix("single-") {
+                let baseline = try rawDiskBaseline(root.appendingPathComponent("raw-disk-baseline.bin"), byteCount: 1_073_741_824)
+                let bytes = 1_073_741_824.0
+                print("raw_disk_baseline bytes=1073741824 write_s=\(String(format: "%.6f", baseline.writeSeconds)) write_MB_s=\(String(format: "%.2f", bytes / 1_000_000 / baseline.writeSeconds)) read_s=\(String(format: "%.6f", baseline.readSeconds)) read_MB_s=\(String(format: "%.2f", bytes / 1_000_000 / baseline.readSeconds))")
+            }
+            if runAll || selectedScenario.hasPrefix("single-") {
                 try FileManager.default.createDirectory(at: cloneDir, withIntermediateDirectories: true)
                 try FileManager.default.createDirectory(at: streamDir, withIntermediateDirectories: true)
                 let expectedDigest = try digest(source)
+                if runAll || selectedScenario == "single-streaming" {
+                    let fcopyfileDestination = root.appendingPathComponent("fcopyfile-data-baseline.bin")
+                    var fcopyfileTimes: [Double] = []
+                    for _ in 1...runCount {
+                        try? FileManager.default.removeItem(at: fcopyfileDestination)
+                        fcopyfileTimes.append(try fcopyfileDataBaseline(source, destination: fcopyfileDestination))
+                        guard try digest(fcopyfileDestination) == expectedDigest else {
+                            throw NSError(domain: "CopyBenchmark", code: 8, userInfo: [NSLocalizedDescriptionKey: "fcopyfile DATA baseline hash mismatch"])
+                        }
+                        try FileManager.default.removeItem(at: fcopyfileDestination)
+                    }
+                    reportScenario("single-1GiB-fcopyfile-COPYFILE_DATA", runs: fcopyfileTimes, bytes: 1_073_741_824)
+                }
                 if runAll || selectedScenario == "single-clone" {
                     var cloneTimes: [Double] = []
-                    for _ in 1...5 {
+                    for _ in 1...runCount {
                         cloneTimes.append(try await runCopy([source], into: cloneDir, operations: cloneOps))
                         guard try digest(cloneDir.appendingPathComponent(source.lastPathComponent)) == expectedDigest else { throw NSError(domain: "CopyBenchmark", code: 2, userInfo: [NSLocalizedDescriptionKey: "clone copy SHA-256 mismatch"]) }
                     }
@@ -110,7 +203,7 @@ func reportScenario(_ name: String, runs: [Double], bytes: Int64) {
                 }
                 if runAll || selectedScenario == "single-streaming" {
                     var streamTimes: [Double] = []
-                    for _ in 1...5 {
+                    for _ in 1...runCount {
                         streamTimes.append(try await runCopy([source], into: streamDir, operations: streamOps))
                         guard try digest(streamDir.appendingPathComponent(source.lastPathComponent)) == expectedDigest else { throw NSError(domain: "CopyBenchmark", code: 4, userInfo: [NSLocalizedDescriptionKey: "streaming copy SHA-256 mismatch"]) }
                     }
@@ -139,11 +232,11 @@ func reportScenario(_ name: String, runs: [Double], bytes: Int64) {
                 var treeCloneTimes: [Double] = [], treeStreamTimes: [Double] = []
                 if runAll || selectedScenario == "tree-clone" {
                     try FileManager.default.createDirectory(at: treeClone, withIntermediateDirectories: true)
-                    for _ in 1...5 { treeCloneTimes.append(try await runCopy([tree], into: treeClone, operations: cloneOps)) }
+                    for _ in 1...runCount { treeCloneTimes.append(try await runCopy([tree], into: treeClone, operations: cloneOps)) }
                 }
                 if runAll || selectedScenario == "tree-streaming" {
                     try FileManager.default.createDirectory(at: treeStream, withIntermediateDirectories: true)
-                    for _ in 1...5 { treeStreamTimes.append(try await runCopy([tree], into: treeStream, operations: streamOps)) }
+                    for _ in 1...runCount { treeStreamTimes.append(try await runCopy([tree], into: treeStream, operations: streamOps)) }
                 }
                 let streamRoot = treeStream.appendingPathComponent("tree", isDirectory: true)
                 if !treeStreamTimes.isEmpty {

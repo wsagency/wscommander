@@ -4,6 +4,7 @@ All notable changes are recorded here. This file has no release or version claim
 
 ## Unreleased
 - Added streaming SHA3-256, SHA3-512 and BLAKE3 checksums, extension-aware standard checksum verification, and XXE encode/decode alongside Base64 and UUE.
+- Parallelized small-file tree copies with bounded per-directory workers and serialized conflict decisions; switched large streaming data to callback-enabled `fcopyfile(COPYFILE_DATA)` while preserving cancellation, progress, metadata, and partial-output behavior.
 - Balanced the Find/Replace, Name mask/Extension mask, and Prefix/Suffix fields in Multi-Rename so paired controls share width and aligned label columns as the window resizes.
 - Extracted pure pane filtering, sorting, row statistics, and status summaries into Core; moved metadata and volume-capacity request/cache ownership behind AppKit adapters.
 - Reduced full AppKit smoke runtime by reusing in-memory large-list fixtures, shrinking unnecessary generated data, and cleaning phase-local files; added per-phase and teardown measurements.

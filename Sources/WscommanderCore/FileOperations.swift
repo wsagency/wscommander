@@ -1,6 +1,73 @@
 import Darwin
 import Foundation
 
+private actor ConflictResolutionGate {
+    private var occupied = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func resolve(_ conflict: FileConflict,
+                 using handler: @Sendable (FileConflict) async -> ConflictResolution) async -> ConflictResolution {
+        await acquire()
+        let resolution = await handler(conflict)
+        release()
+        return resolution
+    }
+
+    private func acquire() async {
+        if !occupied {
+            occupied = true
+            return
+        }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    private func release() {
+        if waiters.isEmpty {
+            occupied = false
+        } else {
+            waiters.removeFirst().resume()
+        }
+    }
+}
+
+private final class CopyFileProgressContext: @unchecked Sendable {
+    private let lock = NSLock()
+    private let isCancelled: @Sendable () -> Bool
+    private let progress: @Sendable (Int64) -> Void
+    private var reportedBytes: Int64 = 0
+
+    init(isCancelled: @escaping @Sendable () -> Bool,
+         progress: @escaping @Sendable (Int64) -> Void) {
+        self.isCancelled = isCancelled
+        self.progress = progress
+    }
+
+    func shouldCancel() -> Bool { isCancelled() }
+
+    func report(totalBytes: Int64) {
+        lock.lock()
+        let delta = max(0, totalBytes - reportedBytes)
+        reportedBytes = max(reportedBytes, totalBytes)
+        lock.unlock()
+        if delta > 0 { progress(delta) }
+    }
+}
+
+private let copyfileProgressCallback: copyfile_callback_t = { what, stage, state, _, _, rawContext in
+    guard let rawContext else { return Int32(COPYFILE_CONTINUE) }
+    let context = Unmanaged<CopyFileProgressContext>.fromOpaque(rawContext).takeUnretainedValue()
+    if context.shouldCancel() { return Int32(COPYFILE_QUIT) }
+    guard what == Int32(COPYFILE_COPY_DATA), stage == Int32(COPYFILE_PROGRESS) else {
+        return Int32(COPYFILE_CONTINUE)
+    }
+    var copied: off_t = 0
+    guard Darwin.copyfile_state_get(state, UInt32(COPYFILE_STATE_COPIED), &copied) == 0 else {
+        return Int32(COPYFILE_CONTINUE)
+    }
+    context.report(totalBytes: Int64(copied))
+    return Int32(COPYFILE_CONTINUE)
+}
+
 public enum UbiquitousTransferPolicy {
     public static func requiresCoordination(isUbiquitous: Bool) -> Bool { isUbiquitous }
 }
@@ -122,6 +189,7 @@ public protocol FileOperations: Sendable {
 public struct LocalFileOperations: FileOperations {
     private let capabilities: any FileSystemCapabilities
     private let operationSettings: OperationSettings
+    private let conflictResolutionGate = ConflictResolutionGate()
 
     public init(capabilities: any FileSystemCapabilities = DarwinFileSystemCapabilities()) {
         self.capabilities = capabilities
@@ -181,18 +249,48 @@ public struct LocalFileOperations: FileOperations {
         case createDirectory
         case trash
     }
-    private final class StreamingCopyBuffer {
-        var bytes: [UInt8]?
+    private final class CopyCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            lock.unlock()
+        }
+
+        func check() throws {
+            lock.lock()
+            let wasCancelled = cancelled
+            lock.unlock()
+            if wasCancelled || Task.isCancelled { throw CancellationError() }
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
     }
-    private final class CopyProgressThrottle {
+
+    private final class CopyContext: @unchecked Sendable {
+        let cancellation: CopyCancellation
+        init(cancellation: CopyCancellation = CopyCancellation()) {
+            self.cancellation = cancellation
+        }
+    }
+    private final class CopyProgressThrottle: @unchecked Sendable {
         private let completedItems: Int
         private let totalItems: Int
         private let currentPath: String
         private let progress: @Sendable (FileOperationProgress) -> Void
+        private let lock = NSLock()
         private var lastReportTime = DispatchTime.now().uptimeNanoseconds
         private var lastReportBytes: Int64 = 0
+        private var totalBytes: Int64 = 0
 
-        init(completedItems: Int, totalItems: Int, currentPath: String, progress: @escaping @Sendable (FileOperationProgress) -> Void) {
+        init(completedItems: Int, totalItems: Int, currentPath: String,
+             progress: @escaping @Sendable (FileOperationProgress) -> Void) {
             self.completedItems = completedItems
             self.totalItems = totalItems
             self.currentPath = currentPath
@@ -200,11 +298,60 @@ public struct LocalFileOperations: FileOperations {
         }
 
         func report(bytesCopied: Int64) {
+            lock.lock()
+            totalBytes += bytesCopied
             let now = DispatchTime.now().uptimeNanoseconds
-            guard bytesCopied - lastReportBytes >= 1024 * 1024 || now - lastReportTime >= 50_000_000 else { return }
+            guard totalBytes - lastReportBytes >= 1024 * 1024 || now - lastReportTime >= 50_000_000 else {
+                lock.unlock()
+                return
+            }
             lastReportTime = now
-            lastReportBytes = bytesCopied
-            progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems, currentPath: currentPath, bytesCopied: bytesCopied))
+            lastReportBytes = totalBytes
+            progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems,
+                                           currentPath: currentPath, bytesCopied: totalBytes))
+            lock.unlock()
+        }
+
+        func finish() {
+            lock.lock()
+            defer { lock.unlock() }
+            guard totalBytes != lastReportBytes else { return }
+            lastReportTime = DispatchTime.now().uptimeNanoseconds
+            lastReportBytes = totalBytes
+            progress(FileOperationProgress(completedItems: completedItems, totalItems: totalItems,
+                                           currentPath: currentPath, bytesCopied: totalBytes))
+        }
+    }
+    private final class CopyWorkerResults: @unchecked Sendable {
+        private let lock = NSLock()
+        private var failures: [Int: Error] = [:]
+
+        func record(_ error: Error, at index: Int) {
+            lock.lock()
+            failures[index] = error
+            lock.unlock()
+        }
+
+        func firstFailure() -> Error? {
+            lock.lock()
+            defer { lock.unlock() }
+            return failures.keys.min().flatMap { failures[$0] }
+        }
+    }
+
+    private final class CopyDirectoryWorkQueue: @unchecked Sendable {
+        private let lock = NSLock()
+        private let items: [(Int, CopyDirectoryItem)]
+        private var nextIndex = 0
+
+        init(_ items: [(Int, CopyDirectoryItem)]) { self.items = items }
+
+        func next() -> (Int, CopyDirectoryItem)? {
+            lock.lock()
+            defer { lock.unlock() }
+            guard nextIndex < items.count else { return nil }
+            defer { nextIndex += 1 }
+            return items[nextIndex]
         }
     }
     private enum DirectoryEntryAlias {
@@ -234,7 +381,7 @@ public struct LocalFileOperations: FileOperations {
         completedItems: Int,
         totalItems: Int
     ) async -> FileOperationItemResult {
-        let streamingBuffer = StreamingCopyBuffer()
+        let streamingBuffer = CopyContext()
         var sourceInfo: stat?
         var replacementDestination: URL?
         var isCaseOnlyRename = false
@@ -275,7 +422,7 @@ public struct LocalFileOperations: FileOperations {
             }
         }
         if let destination = item.destination, pathExists(destination), !isCaseOnlyRename {
-            switch await resolveConflict(FileConflict(source: item.source, destination: destination)) {
+            switch await conflictResolutionGate.resolve(FileConflict(source: item.source, destination: destination), using: resolveConflict) {
             case .skip:
                 return FileOperationItemResult(source: item.source, destination: destination, outcome: .skipped)
             case .cancelRemaining:
@@ -309,10 +456,15 @@ public struct LocalFileOperations: FileOperations {
                     }
                     if !usedDirectoryClone {
                         let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
-                        try copyNodeCoordinated(source, to: output, sourceInfo: rootInfo, isUbiquitous: sourceIsUbiquitous,
-                                                streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
-                            throttle.report(bytesCopied: currentBytes)
+                        try await withTaskCancellationHandler {
+                            try copyNodeCoordinated(source, to: output, sourceInfo: rootInfo, isUbiquitous: sourceIsUbiquitous,
+                                                    streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                                throttle.report(bytesCopied: currentBytes)
+                            }
+                        } onCancel: {
+                            streamingBuffer.cancellation.cancel()
                         }
+                        throttle.finish()
                     }
                     if operationSettings.verifyCopiesWithChecksum {
                         do {
@@ -505,8 +657,8 @@ public struct LocalFileOperations: FileOperations {
         (try? source.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true
     }
     private func copyNodeCoordinated(_ source: URL, to destination: URL, sourceInfo: stat, isUbiquitous: Bool,
-                                    streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64,
-                                    progress: (Int64) -> Void) throws {
+                                    streamingBuffer: CopyContext, bytesCopied: inout Int64,
+                                    progress: @escaping @Sendable (Int64) -> Void) throws {
         try Task.checkCancellation()
         guard UbiquitousTransferPolicy.requiresCoordination(isUbiquitous: isUbiquitous) else {
             try copyNode(source, to: destination, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer,
@@ -543,9 +695,31 @@ public struct LocalFileOperations: FileOperations {
         return descriptor
     }
 
-    private struct CopyDirectoryItem {
+    private struct CopyDirectoryItem: @unchecked Sendable {
         let name: String
         let info: stat
+    }
+
+    func copyWorkerCount(source: URL, destination: URL) -> Int {
+        guard let sourceDescriptor = try? openDirectory(source),
+              let destinationDescriptor = try? openDirectory(destination) else { return 2 }
+        defer {
+            _ = Darwin.close(sourceDescriptor)
+            _ = Darwin.close(destinationDescriptor)
+        }
+        return copyWorkerCount(sourceDescriptor: sourceDescriptor, destinationDescriptor: destinationDescriptor)
+    }
+
+    private func copyWorkerCount(sourceDescriptor: Int32, destinationDescriptor: Int32) -> Int {
+        var sourceVolume = statfs()
+        var destinationVolume = statfs()
+        let sourceIsLocal = Darwin.fstatfs(sourceDescriptor, &sourceVolume) == 0
+            && sourceVolume.f_flags & UInt32(MNT_LOCAL) != 0
+        let destinationIsLocal = Darwin.fstatfs(destinationDescriptor, &destinationVolume) == 0
+            && destinationVolume.f_flags & UInt32(MNT_LOCAL) != 0
+        let processorLimit = min(ProcessInfo.processInfo.activeProcessorCount, 8)
+        guard sourceIsLocal, destinationIsLocal else { return min(processorLimit, 2) }
+        return max(1, processorLimit)
     }
 
     private func bulkDirectoryItems(_ descriptor: Int32, path: String) throws -> [CopyDirectoryItem]? {
@@ -692,7 +866,7 @@ public struct LocalFileOperations: FileOperations {
         throw CorePOSIXError(code: ENAMETOOLONG, path: filePath(sourceParentURL, sourceName))
     }
 
-    private func copyNode(_ source: URL, to destination: URL, sourceInfo: stat? = nil, streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void) throws {
+    private func copyNode(_ source: URL, to destination: URL, sourceInfo: stat? = nil, streamingBuffer: CopyContext, bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void) throws {
         let sourceParentURL = source.deletingLastPathComponent()
         let destinationParentURL = destination.deletingLastPathComponent()
         let sourceParent = try openDirectory(sourceParentURL)
@@ -709,9 +883,9 @@ public struct LocalFileOperations: FileOperations {
     private func copyNodeAt(
         sourceParent: Int32, sourceName: String, destinationParent: Int32, destinationName: String,
         sourceParentURL: URL, destinationParentURL: URL, sourceInfo: stat?, allowClone: Bool,
-        streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void
+        streamingBuffer: CopyContext, bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void
     ) throws {
-        try Task.checkCancellation()
+        try streamingBuffer.cancellation.check()
         var discoveredInfo = stat()
         let info = try sourceInfo ?? statAt(sourceParent, name: sourceName,
                                             path: filePath(sourceParentURL, sourceName), into: &discoveredInfo)
@@ -743,15 +917,50 @@ public struct LocalFileOperations: FileOperations {
                         return CopyDirectoryItem(name: name, info: info)
                     }
                 }
-                for child in children {
-                    try copyNodeAt(
-                        sourceParent: sourceDirectory, sourceName: child.name,
-                        destinationParent: destinationDirectory, destinationName: child.name,
-                        sourceParentURL: source, destinationParentURL: destination,
-                        sourceInfo: child.info, allowClone: false, streamingBuffer: streamingBuffer,
-                        bytesCopied: &bytesCopied, progress: progress
-                    )
+                let workerResults = CopyWorkerResults()
+                let fileChildren = children.enumerated().filter { $0.element.info.st_mode & mode_t(S_IFMT) != mode_t(S_IFDIR) }
+                let workQueue = CopyDirectoryWorkQueue(fileChildren)
+                let queue = OperationQueue()
+                let workerCount = min(copyWorkerCount(sourceDescriptor: sourceDirectory, destinationDescriptor: destinationDirectory), fileChildren.count)
+                queue.maxConcurrentOperationCount = max(1, workerCount)
+                for _ in 0..<workerCount {
+                    queue.addOperation { [self] in
+                        while !streamingBuffer.cancellation.isCancelled,
+                              let (index, child) = workQueue.next() {
+                            do {
+                                var childBytesCopied: Int64 = 0
+                                try copyNodeAt(
+                                    sourceParent: sourceDirectory, sourceName: child.name,
+                                    destinationParent: destinationDirectory, destinationName: child.name,
+                                    sourceParentURL: source, destinationParentURL: destination,
+                                    sourceInfo: child.info, allowClone: false, streamingBuffer: CopyContext(cancellation: streamingBuffer.cancellation),
+                                    bytesCopied: &childBytesCopied, progress: progress
+                                )
+                            } catch {
+                                if streamingBuffer.cancellation.isCancelled { return }
+                                workerResults.record(error, at: index)
+                            }
+                        }
+                    }
                 }
+                queue.waitUntilAllOperationsAreFinished()
+                for (index, child) in children.enumerated()
+                    where child.info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) {
+                    if streamingBuffer.cancellation.isCancelled { break }
+                    do {
+                        try copyNodeAt(
+                            sourceParent: sourceDirectory, sourceName: child.name,
+                            destinationParent: destinationDirectory, destinationName: child.name,
+                            sourceParentURL: source, destinationParentURL: destination,
+                            sourceInfo: child.info, allowClone: false, streamingBuffer: streamingBuffer,
+                            bytesCopied: &bytesCopied, progress: progress
+                        )
+                    } catch {
+                        workerResults.record(error, at: index)
+                    }
+                }
+                if let error = workerResults.firstFailure() { throw error }
+                try streamingBuffer.cancellation.check()
                 guard Darwin.fcopyfile(sourceDirectory, destinationDirectory, nil, UInt32(COPYFILE_METADATA)) == 0 else {
                     throw CorePOSIXError(code: errno, path: destination.path)
                 }
@@ -768,7 +977,7 @@ public struct LocalFileOperations: FileOperations {
             let destination = destinationParentURL.appendingPathComponent(destinationName)
             if try capabilities.cloneFile(from: source, to: destination) {
                 bytesCopied += Int64(info.st_size)
-                progress(bytesCopied)
+                progress(Int64(info.st_size))
                 return
             }
         }
@@ -870,9 +1079,9 @@ public struct LocalFileOperations: FileOperations {
     private func copyRegularFile(
         sourceParent: Int32, sourceName: String, destinationParent: Int32, destinationName: String,
         sourceParentURL: URL, destinationParentURL: URL, sourceInfo: stat,
-        streamingBuffer: StreamingCopyBuffer, bytesCopied: inout Int64, progress: (Int64) -> Void
+        streamingBuffer: CopyContext, bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void
     ) throws {
-        try Task.checkCancellation()
+        try streamingBuffer.cancellation.check()
         let sourceDescriptor = sourceName.withCString { Darwin.openat(sourceParent, $0, O_RDONLY | O_NOFOLLOW) }
         guard sourceDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: filePath(sourceParentURL, sourceName)) }
         defer { _ = Darwin.close(sourceDescriptor) }
@@ -905,42 +1114,44 @@ public struct LocalFileOperations: FileOperations {
             }
             keepOutput = true
             bytesCopied += Int64(sourceInfo.st_size)
-            progress(bytesCopied)
+            progress(Int64(sourceInfo.st_size))
             return
         }
-        if streamingBuffer.bytes == nil {
-            streamingBuffer.bytes = [UInt8](repeating: 0, count: 1024 * 1024)
+        var preallocation = fstore_t()
+        preallocation.fst_flags = UInt32(F_ALLOCATECONTIG)
+        preallocation.fst_posmode = F_PEOFPOSMODE
+        preallocation.fst_offset = 0
+        preallocation.fst_length = sourceInfo.st_size
+        if Darwin.fcntl(destinationDescriptor, F_PREALLOCATE, &preallocation) != 0 {
+            preallocation.fst_flags = UInt32(F_ALLOCATEALL)
+            _ = Darwin.fcntl(destinationDescriptor, F_PREALLOCATE, &preallocation)
         }
-        var buffer = streamingBuffer.bytes!
-        streamingBuffer.bytes = nil
-        defer { streamingBuffer.bytes = buffer }
-        while true {
-            try Task.checkCancellation()
-            let readCount = buffer.withUnsafeMutableBytes { bytes in Darwin.read(sourceDescriptor, bytes.baseAddress, bytes.count) }
-            if readCount == 0 { break }
-            if readCount < 0 {
-                if errno == EINTR { continue }
-                throw CorePOSIXError(code: errno, path: filePath(sourceParentURL, sourceName))
-            }
-            var written = 0
-            while written < readCount {
-                try Task.checkCancellation()
-                let writeCount = buffer.withUnsafeBytes { bytes in
-                    Darwin.write(destinationDescriptor, bytes.baseAddress!.advanced(by: written), readCount - written)
-                }
-                if writeCount == 0 { throw CorePOSIXError(code: EIO, path: filePath(destinationParentURL, destinationName)) }
-                if writeCount < 0 {
-                    if errno == EINTR { continue }
-                    throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
-                }
-                written += writeCount
-            }
-            bytesCopied += Int64(readCount)
-            progress(bytesCopied)
+        _ = Darwin.fcntl(sourceDescriptor, F_NOCACHE, 1)
+        _ = Darwin.fcntl(destinationDescriptor, F_NOCACHE, 1)
+
+        guard let copyState = Darwin.copyfile_state_alloc() else {
+            throw CorePOSIXError(code: ENOMEM, path: filePath(destinationParentURL, destinationName))
         }
+        defer { _ = Darwin.copyfile_state_free(copyState) }
+        let callbackContext = CopyFileProgressContext(
+            isCancelled: { streamingBuffer.cancellation.isCancelled }, progress: progress
+        )
+        let callbackPointer = unsafeBitCast(copyfileProgressCallback, to: UnsafeRawPointer.self)
+        let callbackStatus = Darwin.copyfile_state_set(copyState, UInt32(COPYFILE_STATE_STATUS_CB), callbackPointer)
+        let contextPointer = Unmanaged.passUnretained(callbackContext).toOpaque()
+        let contextStatus = Darwin.copyfile_state_set(copyState, UInt32(COPYFILE_STATE_STATUS_CTX), contextPointer)
+        guard callbackStatus == 0, contextStatus == 0 else {
+            throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
+        }
+        let copied = Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, copyState, UInt32(COPYFILE_DATA))
+        if streamingBuffer.cancellation.isCancelled { throw CancellationError() }
+        guard copied == 0 else { throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName)) }
+        callbackContext.report(totalBytes: Int64(sourceInfo.st_size))
+        try streamingBuffer.cancellation.check()
         guard Darwin.fcopyfile(sourceDescriptor, destinationDescriptor, nil, UInt32(COPYFILE_METADATA)) == 0 else {
             throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
         }
+        bytesCopied += Int64(sourceInfo.st_size)
         keepOutput = true
     }
 
