@@ -658,7 +658,23 @@
     "The file changed while the inspection was opening it." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteka se promijenila tijekom otvaranja za pregled." } } } },
     "Visited entry count: %1$lld" : { "localizations" : { "hr" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "Broj pregledanih unosa: %1$lld" } }, "few" : { "stringUnit" : { "state" : "translated", "value" : "Broj pregledanih unosa: %1$lld" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "Broj pregledanih unosa: %1$lld" } } } } } } },
     "Result count: %1$lld" : { "localizations" : { "hr" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "Broj rezultata: %1$lld" } }, "few" : { "stringUnit" : { "state" : "translated", "value" : "Broj rezultata: %1$lld" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "Broj rezultata: %1$lld" } } } } } } },
-    "%1$@ · %2$@…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ · %2$@…" } } } }
+    "%1$@ · %2$@…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ · %2$@…" } } } },
+    "Not a regular file: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nije obična datoteka: %1$@" } } } },
+    "Text comparison exceeds configured size or edit-distance limits." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Usporedba teksta prelazi konfigurirana ograničenja veličine ili udaljenosti uređivanja." } } } },
+    "Unable to decode text input." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ulazni tekst nije moguće dekodirati." } } } },
+    "Encoding input is not a regular file: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ulaz nije obična datoteka: %1$@" } } } },
+    "Encoding output already exists: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Izlazna datoteka već postoji: %1$@" } } } },
+    "Malformed encoded input: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Neispravno kodirani ulaz: %1$@" } } } },
+    "A uuencoded filename cannot contain a newline." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Naziv uuencoded datoteke ne smije sadržavati novi redak." } } } },
+    "Keyboard shortcuts" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Tipkovnički prečaci" } } } },
+    "Available commands" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Dostupne naredbe" } } } },
+    "Command: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Naredba: %1$@" } } } },
+    "Shortcut: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prečac: %1$@" } } } },
+    "Normalized server address" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Normalizirana adresa poslužitelja" } } } },
+    "Address validation" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Provjera adrese" } } } },
+    "Connecting to server" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Povezivanje s poslužiteljem" } } } },
+    "Shell execution options are invalid." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mogućnosti izvršavanja ljuske nisu valjane." } } } },
+    "Unable to start shell command: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nije moguće pokrenuti naredbu ljuske: %1$@" } } } }
   },
   "version" : "1.0"
 }

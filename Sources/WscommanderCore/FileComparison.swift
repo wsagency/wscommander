@@ -9,9 +9,9 @@ public enum FileComparisonError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .notRegularFile(let path): return "Not a regular file: \(path)"
-        case .textTooLarge: return "Text comparison exceeds configured size or edit-distance limits."
-        case .invalidText: return "Unable to decode text input."
+        case .notRegularFile(let path): return String(localized: "Not a regular file: \(path)", bundle: .main, comment: "File comparison error when an input is not a regular file.")
+        case .textTooLarge: return String(localized: "Text comparison exceeds configured size or edit-distance limits.", bundle: .main, comment: "File comparison error when text is too large for configured limits.")
+        case .invalidText: return String(localized: "Unable to decode text input.", bundle: .main, comment: "File comparison error when a text input cannot be decoded.")
         }
     }
 }

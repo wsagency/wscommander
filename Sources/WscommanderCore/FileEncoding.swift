@@ -16,10 +16,10 @@ public enum FileEncodingError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .notRegularFile(let path): return "Encoding input is not a regular file: \(path)"
-        case .outputExists(let path): return "Encoding output already exists: \(path)"
-        case .malformedInput(let path): return "Malformed encoded input: \(path)"
-        case .invalidFilename: return "A uuencoded filename cannot contain a newline."
+        case .notRegularFile(let path): return String(localized: "Encoding input is not a regular file: \(path)", bundle: .main, comment: "File encoding error when an input is not a regular file.")
+        case .outputExists(let path): return String(localized: "Encoding output already exists: \(path)", bundle: .main, comment: "File encoding error when output would overwrite an existing file.")
+        case .malformedInput(let path): return String(localized: "Malformed encoded input: \(path)", bundle: .main, comment: "File encoding error when encoded input is malformed.")
+        case .invalidFilename: return String(localized: "A uuencoded filename cannot contain a newline.", bundle: .main, comment: "File encoding error for a filename containing a newline.")
         }
     }
 }
