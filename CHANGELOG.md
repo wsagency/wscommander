@@ -6,6 +6,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Added English and Croatian String Catalog resources and localized secondary windows, file utilities, directory tree, command line, and user command controls. Main-window and pane strings remain scheduled for phase 2.
 - Localized Core file comparison, file encoding, and shell execution errors in English and Croatian.
 - Localized Core file-operation, file utility, and link-creation errors in English and Croatian.
+- Removed duplicate keys from the localization catalog.
 - Added CRC-32 SFV and SHA-384 checksum creation and verification, including space-containing SFV filenames and ignored SFV comments.
 - Added SFTP password authentication through a one-shot same-user askpass socket and explicit SHA256 host-key confirmation, retaining strict known_hosts checking and refusing changed keys.
 - Added Find Files archive search: supported magic-detected archives are traversed as directories, archive entries honor name/size/date and content criteria, one nested level is searched, oversized content entries and archive issues are summarized, and Go to File navigates to the archive parent and selects the entry.
