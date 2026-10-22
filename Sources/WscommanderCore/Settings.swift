@@ -261,15 +261,35 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
     public var externalViewerBundleIdentifier: String?
     public var editorBundleIdentifier: String?
     public var terminalBundleIdentifier: String
+    public var inspectorWordWrap: Bool
+    public var inspectorFontSize: Double
 
     public init(inspectorBehavior: InspectorBehavior = .internalLister,
                 externalViewerBundleIdentifier: String? = nil,
                 editorBundleIdentifier: String? = nil,
-                terminalBundleIdentifier: String = "com.apple.Terminal") {
+                terminalBundleIdentifier: String = "com.apple.Terminal",
+                inspectorWordWrap: Bool = true, inspectorFontSize: Double = 12) {
         self.inspectorBehavior = inspectorBehavior
         self.externalViewerBundleIdentifier = externalViewerBundleIdentifier
         self.editorBundleIdentifier = editorBundleIdentifier
         self.terminalBundleIdentifier = terminalBundleIdentifier
+        self.inspectorWordWrap = inspectorWordWrap
+        self.inspectorFontSize = min(48, max(6, inspectorFontSize))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case inspectorBehavior, externalViewerBundleIdentifier, editorBundleIdentifier
+        case terminalBundleIdentifier, inspectorWordWrap, inspectorFontSize
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(inspectorBehavior: try values.decodeIfPresent(InspectorBehavior.self, forKey: .inspectorBehavior) ?? .internalLister,
+                  externalViewerBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .externalViewerBundleIdentifier),
+                  editorBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .editorBundleIdentifier),
+                  terminalBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .terminalBundleIdentifier) ?? "com.apple.Terminal",
+                  inspectorWordWrap: try values.decodeIfPresent(Bool.self, forKey: .inspectorWordWrap) ?? true,
+                  inspectorFontSize: try values.decodeIfPresent(Double.self, forKey: .inspectorFontSize) ?? 12)
     }
 }
 

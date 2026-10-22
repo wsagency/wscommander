@@ -66,6 +66,23 @@ final class KeyBindingTests: XCTestCase {
                            "Connect to Server has a conflicting binding in \(preset)")
         }
     }
+    func testListerSearchNavigationAndViewCommandsAreAvailableInBothPresets() throws {
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        let ids: [CommandID] = ["lister.find", "lister.findNext", "lister.findPrevious", "lister.goToOffset",
+                                "lister.toggleWrap", "lister.fontIncrease", "lister.fontDecrease",
+                                "lister.fontReset", "lister.reload"]
+        for preset in KeyBindingPreset.allCases {
+            let bindings = Dictionary(uniqueKeysWithValues: registry.commands.map { ($0.id, $0.bindings(for: preset)) })
+            let conflicts = KeyBindingAnalyzer.conflicts(in: bindings)
+            for id in ids {
+                let command = try XCTUnwrap(registry.command(id: id))
+                XCTAssertFalse(command.bindings(for: preset).isEmpty, "\(id) has no binding in \(preset)")
+                XCTAssertFalse(conflicts.contains { $0.firstCommand == id || $0.secondCommand == id },
+                               "\(id) conflicts in \(preset)")
+            }
+        }
+    }
+
     func testMainWindowKeyboardCommandsAreAvailableAndConflictFreeInBothPresets() throws {
         let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
         let expected: [(CommandID, KeyBinding)] = [
@@ -306,4 +323,21 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertFalse(UbiquitousContainerPath.isInside(path: home + "/Documents/file.txt", homeDirectory: home))
     }
 
+}
+
+final class ViewerEditorTerminalSettingsTests: XCTestCase {
+    func testListerViewPreferencesRoundTripAndClampFontSize() throws {
+        var settings = ViewerEditorTerminalSettings(inspectorWordWrap: false, inspectorFontSize: 20)
+        settings.inspectorFontSize = 20
+        let decoded = try JSONDecoder().decode(ViewerEditorTerminalSettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertFalse(decoded.inspectorWordWrap)
+        XCTAssertEqual(decoded.inspectorFontSize, 20)
+        XCTAssertEqual(ViewerEditorTerminalSettings(inspectorFontSize: 100).inspectorFontSize, 48)
+    }
+
+    func testMissingListerViewPreferencesUseBackwardCompatibleDefaults() throws {
+        let decoded = try JSONDecoder().decode(ViewerEditorTerminalSettings.self, from: Data(#"{"inspectorBehavior":"internalLister","terminalBundleIdentifier":"com.apple.Terminal"}"#.utf8))
+        XCTAssertTrue(decoded.inspectorWordWrap)
+        XCTAssertEqual(decoded.inspectorFontSize, 12)
+    }
 }

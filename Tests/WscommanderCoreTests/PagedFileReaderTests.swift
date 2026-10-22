@@ -45,7 +45,100 @@ final class PagedFileReaderTests: XCTestCase {
         XCTAssertEqual(PagedFileReader.formatHexRow(Data([0x41, 0x20, 0xff]), offset: 16), "00000010  41 20 FF" + String(repeating: " ", count: 41) + "|A .|")
     }
 
+    func testSearchesEncodingsAndNonASCIIWithoutCaseSensitivity() throws {
+        let fixtures: [(InspectorTextEncoding, String.Encoding, String)] = [
+            (.utf8, .utf8, "žluťoučký"),
+            (.utf16LittleEndian, .utf16LittleEndian, "ČĆŽŠĐ"),
+            (.utf16BigEndian, .utf16BigEndian, "ČĆŽŠĐ"),
+            (.isoLatin1, .isoLatin1, "café"),
+            (.windowsCP1250, .windowsCP1250, "čćžšđ")
+        ]
+        for (index, fixture) in fixtures.enumerated() {
+            let url = temporaryFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let text = "prefix-\(fixture.2)-suffix"
+            let data = try XCTUnwrap(text.data(using: fixture.1))
+            try data.write(to: url)
+            let reader = try PagedFileReader(url: url)
+            let needle = try XCTUnwrap(fixture.2.uppercased().data(using: fixture.1))
+            let expected = try XCTUnwrap(data.range(of: try XCTUnwrap(fixture.2.data(using: fixture.1))))
+            let chunkSize = fixture.0 == .utf16LittleEndian || fixture.0 == .utf16BigEndian ? 12 : max(1, needle.count - 1)
+            XCTAssertEqual(try reader.find(fixture.2.uppercased(), encoding: fixture.0, chunkSize: chunkSize), UInt64(expected.lowerBound), "encoding case \(index)")
+        }
+    }
+
+    func testFindsMarkerNearEndOfSparseFileLargerThanFourGiB() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fd = open(url.path, O_CREAT | O_WRONLY, mode_t(0o600))
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        let fileSize: off_t = 5_000_000_000
+        XCTAssertEqual(ftruncate(fd, fileSize), 0)
+        let marker = Data("four-gib-plus-marker".utf8)
+        let location = fileSize - off_t(marker.count)
+        let written = marker.withUnsafeBytes { Darwin.pwrite(fd, $0.baseAddress!, marker.count, location) }
+        XCTAssertEqual(written, marker.count)
+        _ = close(fd)
+        let reader = try PagedFileReader(url: url)
+        XCTAssertEqual(try reader.find("four-gib-plus-marker", from: UInt64(location - 4), encoding: .utf8, chunkSize: 32), UInt64(location))
+    }
+
+    func testRegexWholeWordAndExactByteRange() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        let data = Data("scatter catapult cat".utf8)
+        try data.write(to: url)
+        let reader = try PagedFileReader(url: url)
+        let wholeWord = try XCTUnwrap(reader.search("cat", options: InspectorSearchOptions(encoding: .utf8, wholeWords: true, chunkSize: 4)))
+        XCTAssertEqual(wholeWord.byteRange, 17..<20)
+        let regex = try XCTUnwrap(reader.search("c.t", options: InspectorSearchOptions(encoding: .utf8, regularExpression: true, chunkSize: 4)))
+        XCTAssertEqual(regex.byteRange, 1..<4)
+    }
+
+    func testSearchReportsMonotonicProgress() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(repeating: 0, count: 1_000_000).write(to: url)
+        let reader = try PagedFileReader(url: url)
+        let recorder = SearchProgressRecorder()
+        XCTAssertNil(try reader.search("missing", options: InspectorSearchOptions(encoding: .utf8, chunkSize: 32 * 1024),
+                                       progress: { recorder.append($0) }))
+        let values = recorder.values
+        XCTAssertFalse(values.isEmpty)
+        XCTAssertEqual(values.last, 1)
+        XCTAssertTrue(zip(values, values.dropFirst()).allSatisfy { $0 <= $1 })
+    }
+
+    func testHexSearchAndNoMatch() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data([0x00, 0xde, 0xad, 0xbe, 0xef, 0xff]).write(to: url)
+        let reader = try PagedFileReader(url: url)
+        XCTAssertEqual(try reader.find("DE AD BE EF", mode: .hexadecimal, chunkSize: 2), 1)
+        XCTAssertNil(try reader.find("CA FE", mode: .hexadecimal, chunkSize: 2))
+    }
+
+    func testSearchHonorsTaskCancellation() async throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data(repeating: 0, count: 1_000_000).write(to: url)
+        let reader = try PagedFileReader(url: url)
+        let search = Task.detached { try reader.find("not-present", encoding: .utf8, chunkSize: 32) }
+        search.cancel()
+        do {
+            _ = try await search.value
+            XCTFail("Expected a cancelled search")
+        } catch is CancellationError { }
+    }
+
     private func temporaryFile() -> URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("lister-\(UUID().uuidString).bin")
     }
+}
+
+private final class SearchProgressRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [Double] = []
+    var values: [Double] { lock.lock(); defer { lock.unlock() }; return storage }
+    func append(_ value: Double) { lock.lock(); storage.append(value); lock.unlock() }
 }

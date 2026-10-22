@@ -1328,6 +1328,21 @@
         }
       }
     }
+    "Byte offset %1$llu" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pomak bajta %1$llu" } } } },
+    "Byte offset (decimal or 0x hexadecimal)" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pomak bajta (decimalno ili heksadecimalno 0x)" } } } },
+    "Go to Line" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Idi na redak" } } } },
+    "Go to Offset" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Idi na pomak" } } } },
+    "Invalid line number or byte offset." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Neispravan broj retka ili pomak bajta." } } } },
+    "Line number" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Broj retka" } } } },
+    "Match at byte %1$llu" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Podudaranje na bajtu %1$llu" } } } },
+    "Navigation failed: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Navigacija nije uspjela: %1$@" } } } },
+    "No matches found." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nema pronađenih podudaranja." } } } },
+    "Reload Inspector File" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ponovno učitaj datoteku u pregledniku" } } } },
+    "Reset Inspector Text Size" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Vrati zadanu veličinu teksta preglednika" } } } },
+    "Search cancelled." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje je otkazano." } } } },
+    "Search wrapped to the beginning or end of the file." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje je nastavljeno od početka ili kraja datoteke." } } } },
+    "Search wrapped to the beginning or end of the file. %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje je nastavljeno od početka ili kraja datoteke. %1$@" } } } },
+    "Searching…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje…" } } } }
   },
   "version" : "1.0"
 }

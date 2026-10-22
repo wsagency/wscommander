@@ -1058,8 +1058,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             controller = existing
             controller.inspect(url, orderedFileURLs: orderedFileURLs)
         } else {
+            let viewSettings = settingsCoordinator.settings.viewerEditorTerminal
             controller = FileInspectorWindowController(url: url, orderedFileURLs: orderedFileURLs,
-                                                       commandDispatcher: commandDispatcher)
+                                                       commandDispatcher: commandDispatcher,
+                                                       wordWrap: viewSettings.inspectorWordWrap,
+                                                       fontSize: CGFloat(viewSettings.inspectorFontSize),
+                                                       onViewSettingsChanged: { [weak self] wordWrap, fontSize in
+                guard let self else { return }
+                var updated = self.settingsCoordinator.settings
+                updated.viewerEditorTerminal.inspectorWordWrap = wordWrap
+                updated.viewerEditorTerminal.inspectorFontSize = Double(fontSize)
+                do {
+                    _ = try self.settingsCoordinator.replace(with: updated, changedKeys: [.viewerEditorTerminal])
+                } catch {
+                    self.activePane.setStatus(error.localizedDescription)
+                }
+            })
             fileInspectorWindowController = controller
         }
         controller.onWillClose = { [weak self] in

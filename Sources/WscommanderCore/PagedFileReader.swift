@@ -6,6 +6,31 @@ public enum InspectorSearchMode: Equatable, Sendable {
     case hexadecimal
 }
 
+public struct InspectorSearchOptions: Sendable {
+    public var mode: InspectorSearchMode
+    public var encoding: InspectorTextEncoding?
+    public var caseSensitive: Bool
+    public var wholeWords: Bool
+    public var regularExpression: Bool
+    public var chunkSize: Int
+
+    public init(mode: InspectorSearchMode = .text, encoding: InspectorTextEncoding? = nil,
+                caseSensitive: Bool = false, wholeWords: Bool = false,
+                regularExpression: Bool = false, chunkSize: Int = 256 * 1024) {
+        self.mode = mode
+        self.encoding = encoding
+        self.caseSensitive = caseSensitive
+        self.wholeWords = wholeWords
+        self.regularExpression = regularExpression
+        self.chunkSize = chunkSize
+    }
+}
+
+public struct InspectorSearchMatch: Equatable, Sendable {
+    public let byteRange: Range<UInt64>
+    public init(byteRange: Range<UInt64>) { self.byteRange = byteRange }
+}
+
 /// Bounded random-access reader for regular local files. Every operation reads at most its requested range.
 public final class PagedFileReader: @unchecked Sendable {
     public static let defaultPageSize = 64 * 1024
@@ -52,59 +77,128 @@ public final class PagedFileReader: @unchecked Sendable {
         try read(offset: offset, count: pageSize)
     }
 
-    /// Searches in bounded chunks and retains enough overlap to match patterns crossing page boundaries.
-    public func find(_ query: String, from startOffset: UInt64 = 0, backwards: Bool = false, caseSensitive: Bool = false, mode: InspectorSearchMode = .text, encoding: InspectorTextEncoding? = nil, chunkSize: Int = 256 * 1024) throws -> UInt64? {
-        let textEncoding: InspectorTextEncoding?
-        if mode == .text {
-            if let encoding { textEncoding = encoding }
+    /// Streams a file in bounded chunks and returns the byte range of the first matching text or byte pattern.
+    public func search(_ query: String, from startOffset: UInt64 = 0, backwards: Bool = false,
+                       options: InspectorSearchOptions = .init(),
+                       progress: (@Sendable (Double) -> Void)? = nil) throws -> InspectorSearchMatch? {
+        guard !query.isEmpty, options.chunkSize > 0 else { return nil }
+        let encoding: InspectorTextEncoding?
+        if options.mode == .text {
+            if let selected = options.encoding { encoding = selected }
             else {
                 let sample = try read(offset: 0, count: min(4096, Int(fileSize)))
-                textEncoding = Self.decode(sample).encoding
+                encoding = Self.decode(sample).encoding
             }
-        } else { textEncoding = nil }
-        let needle: [UInt8]
-        if mode == .hexadecimal {
+        } else { encoding = nil }
+        let foundationEncoding = encoding.map(Self.foundationEncoding(for:))
+        let byteNeedle: [UInt8]
+        if options.mode == .hexadecimal {
             let compact = query.filter { !$0.isWhitespace }
-            guard compact.count.isMultiple(of: 2), let bytes = Self.decodeHex(compact) else { return nil }
-            needle = bytes
+            guard !compact.isEmpty, compact.count.isMultiple(of: 2), let decoded = Self.decodeHex(compact) else { return nil }
+            byteNeedle = decoded
         } else {
-            guard !query.isEmpty, let textEncoding else { return nil }
-            let normalized = caseSensitive ? query : query.lowercased()
-            guard let bytes = normalized.data(using: Self.foundationEncoding(for: textEncoding)) else { return nil }
-            needle = Array(bytes)
+            guard let foundationEncoding else { return nil }
+            if options.regularExpression {
+                byteNeedle = []
+            } else {
+                let needleText = options.caseSensitive ? query : query.lowercased()
+                guard let data = needleText.data(using: foundationEncoding) else { return nil }
+                byteNeedle = Array(data)
+            }
         }
-        guard !needle.isEmpty, chunkSize > 0, fileSize > 0 else { return nil }
-        let overlap = needle.count - 1
+        let regex: NSRegularExpression?
+        if options.mode == .text {
+            var pattern = options.regularExpression ? query : NSRegularExpression.escapedPattern(for: query)
+            if options.wholeWords { pattern = "(?<![\\p{L}\\p{M}\\p{N}_])(?:\(pattern))(?![\\p{L}\\p{M}\\p{N}_])" }
+            regex = try NSRegularExpression(pattern: pattern, options: options.caseSensitive ? [] : [.caseInsensitive])
+        } else { regex = nil }
+        let overlap = max(byteNeedle.count, options.regularExpression ? max(64 * 1024, query.utf8.count) : 0)
+        let total = max(UInt64(1), fileSize)
+        var lastReportedProgress = 0.0
+
+        func matches(in data: Data, base: UInt64) -> [InspectorSearchMatch] {
+            if options.mode == .hexadecimal {
+                let bytes = Array(data)
+                guard let range = (backwards ? bytes.lastRange(of: byteNeedle) : bytes.firstRange(of: byteNeedle)) else { return [] }
+                let start = base + UInt64(range.lowerBound)
+                return [InspectorSearchMatch(byteRange: start..<(start + UInt64(range.count)))]
+            }
+            guard let foundationEncoding, let text = String(data: data, encoding: foundationEncoding), let regex else { return [] }
+            let nsText = text as NSString
+            let found = regex.matches(in: text, range: NSRange(location: 0, length: nsText.length))
+            let ordered = backwards ? Array(found.reversed()) : found
+            var result: [InspectorSearchMatch] = []
+            for match in ordered where match.range.length > 0 {
+                let startIndex = String.Index(utf16Offset: match.range.location, in: text)
+                let endIndex = String.Index(utf16Offset: NSMaxRange(match.range), in: text)
+                let prefix = text[..<startIndex]
+                let matched = text[startIndex..<endIndex]
+                guard let prefixData = prefix.data(using: foundationEncoding), let matchData = matched.data(using: foundationEncoding) else { continue }
+                let matchStart = base + UInt64(prefixData.count)
+                let matchEnd = matchStart + UInt64(matchData.count)
+                result.append(InspectorSearchMatch(byteRange: matchStart..<matchEnd))
+                if !backwards { break }
+            }
+            return result
+        }
+
         if backwards {
             var cursor = min(startOffset, fileSize)
+            var carry = Data()
             while cursor > 0 {
                 try Task.checkCancellation()
-                let blockSize = max(64 * 1024, max(chunkSize, needle.count + 1))
-                let begin = cursor > UInt64(blockSize) ? cursor - UInt64(blockSize) : 0
-                let bytes = try read(offset: begin, count: Int(cursor - begin))
-                let haystack = Self.searchBytes(bytes, encoding: textEncoding, caseSensitive: caseSensitive, mode: mode)
-                if let index = haystack.lastRange(of: needle)?.lowerBound { return begin + UInt64(index) }
-                if begin == 0 { return nil }
-                cursor = begin + UInt64(overlap)
+                let begin = cursor > UInt64(options.chunkSize) ? cursor - UInt64(options.chunkSize) : 0
+                let block = try read(offset: begin, count: Int(cursor - begin))
+                if block.isEmpty { break }
+                var combined = block
+                combined.append(carry)
+                if let match = matches(in: combined, base: begin).first(where: { $0.byteRange.lowerBound < startOffset }) {
+                    progress?(1)
+                    return match
+                }
+                carry = Data(block.prefix(overlap))
+                cursor = begin
+                let fraction = 1 - Double(cursor) / Double(total)
+                if let progress, fraction - lastReportedProgress >= 0.01 {
+                    progress(fraction)
+                    lastReportedProgress = fraction
+                }
             }
+            progress?(1)
             return nil
         }
+
         var cursor = min(startOffset, fileSize)
         var carry = Data()
         while cursor < fileSize {
             try Task.checkCancellation()
-            let bytes = try read(offset: cursor, count: chunkSize)
-            if bytes.isEmpty { return nil }
+            let block = try read(offset: cursor, count: options.chunkSize)
+            if block.isEmpty { break }
             var combined = carry
-            combined.append(bytes)
-            let haystack = Self.searchBytes(combined, encoding: textEncoding, caseSensitive: caseSensitive, mode: mode)
-            if let index = haystack.firstRange(of: needle)?.lowerBound {
-                return cursor - UInt64(carry.count) + UInt64(index)
+            combined.append(block)
+            let base = cursor - UInt64(carry.count)
+            if let match = matches(in: combined, base: base).first(where: { $0.byteRange.lowerBound >= startOffset }) {
+                progress?(1)
+                return match
             }
             carry = Data(combined.suffix(overlap))
-            cursor += UInt64(bytes.count)
+            cursor += UInt64(block.count)
+            let fraction = min(1, Double(cursor) / Double(total))
+            if let progress, fraction - lastReportedProgress >= 0.01 {
+                progress(fraction)
+                lastReportedProgress = fraction
+            }
         }
+        progress?(1)
         return nil
+    }
+
+    public func find(_ query: String, from startOffset: UInt64 = 0, backwards: Bool = false,
+                     caseSensitive: Bool = false, mode: InspectorSearchMode = .text,
+                     encoding: InspectorTextEncoding? = nil, chunkSize: Int = 256 * 1024) throws -> UInt64? {
+        try search(query, from: startOffset, backwards: backwards,
+                   options: InspectorSearchOptions(mode: mode, encoding: encoding,
+                                                  caseSensitive: caseSensitive, chunkSize: chunkSize))?.byteRange.lowerBound
     }
 
     public func offset(forLine line: UInt64, chunkSize: Int = 256 * 1024) throws -> UInt64 {

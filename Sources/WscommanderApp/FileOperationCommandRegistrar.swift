@@ -61,6 +61,10 @@ extension AppDelegate {
                             validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
         dispatcher.register("lister.fontDecrease", handler: { [weak self] _ in self?.fileInspectorWindowController?.changeInspectorFontSize(by: -1) },
                             validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
+        dispatcher.register("lister.fontReset", handler: { [weak self] _ in self?.fileInspectorWindowController?.resetInspectorFontSize() },
+                            validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
+        dispatcher.register("lister.reload", handler: { [weak self] _ in self?.fileInspectorWindowController?.reloadInspectorFile() },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
         dispatcher.register("file.share") { [weak self] _ in self?.shareSelection(nil) }
     }
 }

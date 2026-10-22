@@ -178,6 +178,8 @@ enum WscommanderAppSmoke {
             try Data("Project notes for visual review".utf8).write(to: leftLocation.appendingPathComponent("notes.md"))
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
+            let listerSearchFixture = targetLocation.appendingPathComponent("lister-search-smoke.txt")
+            try Data("tA tB tA-0123456789abcdef".utf8).write(to: listerSearchFixture)
             let application = NSApplication.shared
             var setupPhaseStartedAt = Date()
             try runRemoteProfileStoreSmoke(home: home)
@@ -534,6 +536,7 @@ private final class AppKitSmoke {
     private var didStartDigest = false
     private var didStartVerify = false
     private var didPreviewInspectorText = false
+    private var didRunListerSearchSmoke = false
     private var didStartF5Copy = false
     private var didDismissOperationSummary = false
     private var waitingForOperationSummaryDismissal = false
@@ -1740,6 +1743,16 @@ private final class AppKitSmoke {
             let fixtureExists = FileManager.default.fileExists(atPath: fixtureURL.path)
             let fixtureUnchanged = (try? Data(contentsOf: fixtureURL)) == Data("target fixture".utf8)
             guard digestMatches, fixtureExists, fixtureUnchanged else { return }
+            if !didRunListerSearchSmoke {
+                do {
+                    try runListerSearchNavigationSmoke(appDelegate: appDelegate,
+                        fixture: targetPath.appendingPathComponent("lister-search-smoke.txt"))
+                    didRunListerSearchSmoke = true
+                } catch {
+                    fail("Lister search/navigation smoke failed: \(error.localizedDescription)", timer: timer)
+                    return
+                }
+            }
             inspectorWindow.close()
             window.makeFirstResponder(rightTable)
             guard let markerRow = rowIndex(named: "target-marker.txt", in: rightTable) else { return }
@@ -7869,4 +7882,56 @@ private func runNetworkNearbySmoke() throws {
                       userInfo: [NSLocalizedDescriptionKey: "Closing Connect to Server did not stop Bonjour browsing."])
     }
     print("SMOKE PASS: Bonjour nearby discovery used the injected fake browser and prefilled SMB/SFTP routes")
+}
+private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: URL) throws {
+    let expected = Data("tA tB tA-0123456789abcdef".utf8)
+    guard (try? Data(contentsOf: fixture)) == expected else {
+        throw smokeError("Lister search fixture bytes changed unexpectedly.")
+    }
+    let reader = try PagedFileReader(url: fixture)
+    guard try reader.search("t", options: InspectorSearchOptions(encoding: .utf8))?.byteRange == (UInt64(0)..<UInt64(1)),
+          try reader.search("t", from: 1, options: InspectorSearchOptions(encoding: .utf8))?.byteRange == (UInt64(3)..<UInt64(4)),
+          try reader.search("t", from: 3, backwards: true, options: InspectorSearchOptions(encoding: .utf8))?.byteRange == (UInt64(0)..<UInt64(1)) else {
+        throw smokeError("Lister Find, Find Next, or Find Previous returned an incorrect byte range.")
+    }
+    let controller = FileInspectorWindowController(url: fixture, commandDispatcher: appDelegate.commandDispatcher)
+    defer { controller.closeInspector() }
+    controller.showWindow(nil)
+    guard let content = controller.window?.contentView,
+          let textView = findSmokeView("inspector-text-view", in: content) as? NSTextView,
+          let status = findSmokeView("inspector-prefix-status", in: content) as? NSTextField,
+          let hexTable = findSmokeView("inspector-hex-table", in: content) as? NSTableView else {
+        throw smokeError("Lister search smoke could not find the text, status, or hex views.")
+    }
+    func waitFor(_ predicate: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline && !predicate() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        return predicate()
+    }
+    guard waitFor({ textView.string.contains("tA tB tA") }) else {
+        throw smokeError("Lister search fixture was not loaded into the text view.")
+    }
+    controller.performInspectorSearch("t")
+    guard waitFor({ status.stringValue.contains("Match at byte 0") && textView.selectedRange().length == 1 }) else {
+        throw smokeError("Lister Find did not select the first text match at byte 0.")
+    }
+    controller.findNextInInspector()
+    guard waitFor({ status.stringValue.contains("Match at byte 3") && textView.selectedRange().length == 1 }) else {
+        throw smokeError("Lister Find Next did not select the second text match at byte 3.")
+    }
+    controller.findNextInInspector(backwards: true)
+    guard waitFor({ status.stringValue.contains("Match at byte 0") && textView.selectedRange().length == 1 }) else {
+        throw smokeError("Lister Find Previous did not return to byte 0.")
+    }
+    controller.setInspectorMode(1)
+    controller.performInspectorSearch("74", mode: .hexadecimal)
+    guard waitFor({ status.stringValue.contains("Match at byte 0") && hexTable.selectedRow == 0 }) else {
+        throw smokeError("Lister hexadecimal Find did not select the matching byte row.")
+    }
+    guard controller.navigateInspector(toOffset: "0x10"),
+          waitFor({ status.stringValue.contains("Byte offset 16") && hexTable.selectedRow == 1 }) else {
+        throw smokeError("Lister Go to Offset did not scroll to hexadecimal offset 0x10.")
+    }
 }

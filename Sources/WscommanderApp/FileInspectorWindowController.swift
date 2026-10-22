@@ -44,14 +44,22 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var fontSize: CGFloat = 12
     private var searchText = ""
     private var caseSensitive = false
+    private var wholeWords = false
+    private var regularExpression = false
     private var hexSearch = false
     private var findTask: Task<Void, Never>?
+    private var selectedSearchRange: Range<UInt64>?
     var isImageMode: Bool { modeChoice.selectedSegment == 2 }
     var canAdjustInspectorFont: Bool { modeChoice.selectedSegment == 0 || modeChoice.selectedSegment == 1 }
 
-    init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher) {
+    init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher,
+         wordWrap: Bool = true, fontSize: CGFloat = 12,
+         onViewSettingsChanged: ((Bool, CGFloat) -> Void)? = nil) {
         self.url = url.standardizedFileURL
         self.commandDispatcher = commandDispatcher
+        self.wordWrap = wordWrap
+        self.fontSize = max(6, min(48, fontSize))
+        self.onViewSettingsChanged = onViewSettingsChanged
         self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
         if let index = orderedFileURLs.firstIndex(where: { $0.standardizedFileURL == url.standardizedFileURL }) { siblingIndex = index }
         else { self.orderedFileURLs = [url.standardizedFileURL] + orderedFileURLs.map(\.standardizedFileURL); siblingIndex = 0 }
@@ -60,7 +68,13 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         window.minSize = NSSize(width: 680, height: 460)
         super.init(window: window)
         (window as? ListerWindow)?.onKeyDown = { [weak self] event in
-            self?.commandDispatcher.route(event, scope: .lister) ?? false
+            if event.type == .keyDown, event.keyCode == 53, let self, let task = self.findTask {
+                task.cancel()
+                self.findTask = nil
+                self.fileInfo.stringValue = String(localized: "Search cancelled.", comment: "Lister status when the current search is cancelled.")
+                return true
+            }
+            return self?.commandDispatcher.route(event, scope: .lister) ?? false
         }
         window.delegate = self
         buildInterface()
@@ -69,6 +83,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     var onWillClose: (() -> Void)?
+    var onViewSettingsChanged: ((Bool, CGFloat) -> Void)?
 
     func inspect(_ url: URL) {
         let standardized = url.standardizedFileURL
@@ -158,7 +173,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
         textView.isEditable = false
         textView.isSelectable = true
-        textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
         textView.textContainer?.widthTracksTextView = wordWrap
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.setAccessibilityIdentifier("inspector-text-view")
@@ -175,6 +190,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         hexTable.addTableColumn(column)
         column.title = String(localized: "Offset and hexadecimal bytes", comment: "Lister hexadecimal table column heading.")
         hexTable.rowHeight = 18
+        hexTable.allowsMultipleSelection = true
         hexTable.gridStyleMask = [.solidHorizontalGridLineMask]
         hexTable.dataSource = self
         hexTable.delegate = self
@@ -349,6 +365,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard tableView === hexTable else { return nil }
         let field = NSTextField(labelWithString: "")
+        field.isSelectable = true
         field.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
         field.lineBreakMode = .byClipping
         field.identifier = NSUserInterfaceItemIdentifier("hex-\(inspectionGeneration.uuidString)-\(row)")
@@ -388,10 +405,30 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     func toggleInspectorWordWrap() {
         wordWrap.toggle()
         textView.textContainer?.widthTracksTextView = wordWrap
+        onViewSettingsChanged?(wordWrap, fontSize)
     }
     func showInspectorFind() { promptFind() }
+    func performInspectorSearch(_ query: String, mode: InspectorSearchMode = .text, backwards: Bool = false) {
+        searchText = query
+        hexSearch = mode == .hexadecimal
+        caseSensitive = true
+        wholeWords = false
+        regularExpression = false
+        runFind(from: backwards ? currentOffset : currentOffset, backwards: backwards)
+    }
+    func navigateInspector(toOffset input: String) -> Bool {
+        let raw = input.lowercased().hasPrefix("offset:") ? String(input.dropFirst(7)) : input
+        let isHex = raw.lowercased().hasPrefix("0x")
+        let digits = isHex ? String(raw.dropFirst(2)) : raw
+        guard let offset = UInt64(digits, radix: isHex ? 16 : 10) else { return false }
+        currentOffset = min(offset, pagedReader?.fileSize ?? offset)
+        selectedSearchRange = nil
+        fileInfo.stringValue = String(localized: "Byte offset \(currentOffset)", comment: "Lister status after navigating to a byte offset.")
+        loadPage(at: currentOffset)
+        return true
+    }
     func findNextInInspector(backwards: Bool = false) {
-        runFind(from: currentOffset &+ 1, backwards: backwards)
+        runFind(from: backwards ? currentOffset : currentOffset &+ 1, backwards: backwards)
     }
     func showInspectorGoToOffset() { promptGoTo() }
     func setInspectorMode(_ index: Int) {
@@ -408,6 +445,20 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     func changeInspectorFontSize(by delta: CGFloat) {
         fontSize = max(6, min(48, fontSize + delta))
         textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        hexTable.reloadData()
+        onViewSettingsChanged?(wordWrap, fontSize)
+    }
+    func resetInspectorFontSize() {
+        fontSize = 12
+        textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        hexTable.reloadData()
+        onViewSettingsChanged?(wordWrap, fontSize)
+    }
+    func reloadInspectorFile() {
+        findTask?.cancel()
+        currentOffset = 0
+        selectedSearchRange = nil
+        loadPreview()
     }
     func loadNextInspectorPage() { loadPage(at: currentOffset &+ UInt64(PagedFileReader.defaultPageSize)) }
     func loadPreviousInspectorPage() {
@@ -428,9 +479,13 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let field = NSTextField(string: searchText)
         let caseButton = NSButton(checkboxWithTitle: String(localized: "Case sensitive", comment: "Find option to match letter case."), target: nil, action: nil)
         caseButton.state = caseSensitive ? .on : .off
+        let wordsButton = NSButton(checkboxWithTitle: String(localized: "Whole words", comment: "Find option to match whole words only."), target: nil, action: nil)
+        wordsButton.state = wholeWords ? .on : .off
+        let regexButton = NSButton(checkboxWithTitle: String(localized: "Regular expression", comment: "Find option to use a regular expression."), target: nil, action: nil)
+        regexButton.state = regularExpression ? .on : .off
         let hexButton = NSButton(checkboxWithTitle: String(localized: "Search hexadecimal bytes", comment: "Find option to search for hexadecimal byte values."), target: nil, action: nil)
         hexButton.state = hexSearch ? .on : .off
-        let options = NSStackView(views: [field, caseButton, hexButton])
+        let options = NSStackView(views: [field, caseButton, wordsButton, regexButton, hexButton])
         options.orientation = .vertical
         alert.accessoryView = options
         alert.addButton(withTitle: String(localized: "Find Next", comment: "Find the next match in the Lister."))
@@ -438,38 +493,59 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         searchText = field.stringValue
         caseSensitive = caseButton.state == .on
+        wholeWords = wordsButton.state == .on
+        regularExpression = regexButton.state == .on
         hexSearch = hexButton.state == .on
         runFind(from: currentOffset)
 
     }
     private func promptGoTo() {
+        let isHexMode = modeChoice.selectedSegment == 1
         let alert = NSAlert()
-        alert.messageText = String(localized: "Go to line or offset", comment: "Go to location alert title in the Lister.")
+        alert.messageText = isHexMode
+            ? String(localized: "Go to Offset", comment: "Go to byte offset alert title in the Lister.")
+            : String(localized: "Go to Line", comment: "Go to line alert title in the Lister.")
         let field = NSTextField(string: "")
-        field.placeholderString = String(localized: "line:123 or offset:0x1000", comment: "Example of line number or byte offset syntax.")
+        field.placeholderString = isHexMode
+            ? String(localized: "Byte offset (decimal or 0x hexadecimal)", comment: "Example input for a Lister byte offset.")
+            : String(localized: "Line number", comment: "Example input for a Lister line number.")
         alert.accessoryView = field
         alert.addButton(withTitle: String(localized: "Go", comment: "Navigate to the requested line or file offset."))
         alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel navigation in the Lister."))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let value = field.stringValue
+        let value = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lineInput = value.lowercased().hasPrefix("line:") || (!isHexMode && !value.lowercased().hasPrefix("offset:"))
+        guard lineInput else {
+            guard navigateInspector(toOffset: value) else {
+                fileInfo.stringValue = String(localized: "Invalid line number or byte offset.", comment: "Lister status for invalid Go To input.")
+                return
+            }
+            return
+        }
+        let raw = value.lowercased().hasPrefix("line:") ? String(value.dropFirst(5)) : value
         let generation = inspectionGeneration
         let url = self.url
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let reader = try PagedFileReader(url: url)
-                let target: UInt64?
-                if value.lowercased().hasPrefix("line:") {
-                    target = try reader.offset(forLine: UInt64(String(value.dropFirst(5))) ?? 1)
-                } else {
-                    let raw = value.lowercased().replacingOccurrences(of: "offset:", with: "")
-                    target = UInt64(raw.hasPrefix("0x") ? String(raw.dropFirst(2)) : raw, radix: raw.hasPrefix("0x") ? 16 : 10)
-                }
+                let target = UInt64(raw).flatMap { $0 > 0 ? $0 : nil }
+                let offset = try target.map { try reader.offset(forLine: $0) }
                 await MainActor.run {
-                    guard let self, self.inspectionGeneration == generation, let target else { return }
-                    self.currentOffset = min(target, reader.fileSize)
+                    guard let self, self.inspectionGeneration == generation else { return }
+                    guard let offset else {
+                        self.fileInfo.stringValue = String(localized: "Invalid line number or byte offset.", comment: "Lister status for invalid Go To input.")
+                        return
+                    }
+                    self.currentOffset = min(offset, reader.fileSize)
+                    self.selectedSearchRange = nil
                     self.loadPage(at: self.currentOffset)
                 }
-            } catch { }
+            } catch {
+                await MainActor.run {
+                    guard let self, self.inspectionGeneration == generation else { return }
+                    self.fileInfo.stringValue = String(localized: "Navigation failed: \(error.localizedDescription)", comment: "Lister status when Go To navigation fails.")
+                }
+            }
         }
     }
     private func runFind(from offset: UInt64, backwards: Bool = false) {
@@ -478,24 +554,64 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let query = searchText
         let mode: InspectorSearchMode = hexSearch ? .hexadecimal : .text
         let sensitive = caseSensitive
+        let words = wholeWords
+        let regex = regularExpression
         let encoding = selectedEncoding
         let backwardsSearch = backwards
         let generation = inspectionGeneration
+        fileInfo.stringValue = String(localized: "Searching…", comment: "Lister status while searching file contents.")
+        hashProgress.isIndeterminate = false
+        hashProgress.doubleValue = 0
+        hashProgress.startAnimation(nil)
         findTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 let reader = try PagedFileReader(url: url)
-                let found = try reader.find(query, from: offset, backwards: backwardsSearch, caseSensitive: sensitive, mode: mode, encoding: encoding)
+                let searchOffset = backwardsSearch && offset == 0 ? reader.fileSize : offset
+                let options = InspectorSearchOptions(mode: mode, encoding: encoding, caseSensitive: sensitive,
+                                                     wholeWords: words, regularExpression: regex)
+                let progress: @Sendable (Double) -> Void = { [weak self] fraction in
+                    Task { @MainActor in
+                        guard let self, self.inspectionGeneration == generation else { return }
+                        self.hashProgress.doubleValue = fraction
+                    }
+                }
+                var match = try reader.search(query, from: searchOffset, backwards: backwardsSearch, options: options, progress: progress)
+                let wrapped = match == nil && searchOffset != 0
+                if wrapped {
+                    match = try reader.search(query, from: backwardsSearch ? reader.fileSize : 0,
+                                              backwards: backwardsSearch, options: options)
+                }
                 await MainActor.run {
                     guard let self, self.inspectionGeneration == generation else { return }
-                    if let found { self.currentOffset = found; self.loadPage(at: found) }
-                    else { NSSound.beep() }
+                    if let match {
+                        self.currentOffset = match.byteRange.lowerBound
+                        self.selectedSearchRange = match.byteRange
+                        let foundStatus = String(localized: "Match at byte \(match.byteRange.lowerBound)", comment: "Lister status with the byte offset of a found match.")
+                        self.fileInfo.stringValue = wrapped
+                            ? String(localized: "Search wrapped to the beginning or end of the file. \(foundStatus)", comment: "Lister status when a search wraps around the file to a match.")
+                            : foundStatus
+                        self.loadPage(at: match.byteRange.lowerBound, selecting: match.byteRange)
+                    } else {
+                        self.fileInfo.stringValue = String(localized: "No matches found.", comment: "Lister status when a search finds no matches.")
+                        NSSound.beep()
+                    }
+                    self.hashProgress.stopAnimation(nil)
                     self.findTask = nil
                 }
-            } catch { }
+            } catch {
+                await MainActor.run {
+                    guard let self, self.inspectionGeneration == generation else { return }
+                    self.hashProgress.stopAnimation(nil)
+                    self.fileInfo.stringValue = Task.isCancelled
+                        ? String(localized: "Search cancelled.", comment: "Lister status when the current search is cancelled.")
+                        : String(localized: "Search failed: \(error.localizedDescription)", comment: "Lister status when searching fails.")
+                    self.findTask = nil
+                }
+            }
         }
     }
 
-    private func loadPage(at offset: UInt64) {
+    private func loadPage(at offset: UInt64, selecting matchRange: Range<UInt64>? = nil) {
         let url = self.url
         let generation = inspectionGeneration
         let encoding = selectedEncoding
@@ -506,17 +622,35 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                     await MainActor.run {
                         guard let self, self.inspectionGeneration == generation else { return }
                         self.currentOffset = offset
+                        self.selectedSearchRange = matchRange
                         let row = Int(offset / 16)
-                        if row < self.hexTable.numberOfRows { self.hexTable.scrollRowToVisible(row) }
+                        if row < self.hexTable.numberOfRows {
+                            self.hexTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                            self.hexTable.scrollRowToVisible(row)
+                        }
                     }
                 } else {
                     let reader = try PagedFileReader(url: url)
                     let data = try reader.readPage(at: offset)
                     let decoded = PagedFileReader.decode(data, encoding: encoding)
+                    let selectionText: String?
+                    if let matchRange, matchRange.lowerBound >= offset {
+                        let relativeStart = Int(matchRange.lowerBound - offset)
+                        let length = Int(matchRange.upperBound - matchRange.lowerBound)
+                        if relativeStart + length <= data.count {
+                            selectionText = PagedFileReader.decode(Data(data[relativeStart..<(relativeStart + length)]), encoding: decoded.encoding).text
+                        } else { selectionText = nil }
+                    } else { selectionText = nil }
                     await MainActor.run {
                         guard let self, self.inspectionGeneration == generation else { return }
                         self.currentOffset = offset
+                        self.selectedSearchRange = matchRange
                         self.textView.string = decoded.text
+                        if let selectionText {
+                            let selection = NSRange(location: 0, length: selectionText.utf16.count)
+                            self.textView.setSelectedRange(selection)
+                            self.textView.scrollRangeToVisible(selection)
+                        }
                     }
                 }
             } catch { }
