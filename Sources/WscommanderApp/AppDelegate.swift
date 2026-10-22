@@ -460,14 +460,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
     func disconnectRemote() {
-        guard case .remote(let profileID, _) = activePane.navigation.location else {
-            activePane.setStatus("The active pane is not remote.")
+        let pane = activePane
+        guard case .remote(let profileID, _) = pane.navigation.location else {
+            pane.setStatus("The active pane is not remote.")
             return
         }
-        Task { @MainActor in
-            await remoteSessions.disconnect(profileID: profileID)
-            activePane.refresh()
-            activePane.setStatus("Remote location disconnected.")
+        let sessions = remoteSessions
+        Task { @MainActor [weak pane] in
+            await sessions.disconnect(profileID: profileID)
+            guard let pane,
+                  case .remote(let currentProfileID, _) = pane.navigation.location,
+                  currentProfileID == profileID else { return }
+            pane.refresh()
+            pane.setStatus("Remote location disconnected.")
         }
     }
     func showNetworkConnectionWindow() {

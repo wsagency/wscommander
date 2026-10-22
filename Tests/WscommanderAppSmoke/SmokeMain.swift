@@ -2217,10 +2217,15 @@ private final class AppKitSmoke {
                 _ = acknowledgeOperationSummary(in: window)
                 return
             }
-            guard let disconnect = findMenuItem(title: "Disconnect Remote", in: application.mainMenu),
+            guard !panes[0].isListingInProgress,
+                  let disconnect = findMenuItem(title: "Disconnect Remote", in: application.mainMenu),
                   let action = disconnect.action else { return }
             panes[0].onActivate?()
-            _ = application.sendAction(action, to: disconnect.target, from: disconnect)
+            guard application.sendAction(action, to: disconnect.target, from: disconnect) else {
+                fail("Disconnect Remote menu command was not delivered.", timer: timer)
+                return
+            }
+            panes[1].onActivate?()
             advance(27)
         case 27:
             let status = window.contentView.flatMap { findView($0, identifier: "pane-left-status", as: NSTextField.self)?.stringValue } ?? ""
