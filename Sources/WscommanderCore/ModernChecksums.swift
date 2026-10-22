@@ -2,8 +2,68 @@ import Darwin
 import Foundation
 
 /// Incremental SHA-3 (FIPS 202) and BLAKE3 hash implementations.
+private struct KeccakState: Sendable {
+    var a0: UInt64 = 0
+    var a1: UInt64 = 0
+    var a2: UInt64 = 0
+    var a3: UInt64 = 0
+    var a4: UInt64 = 0
+    var a5: UInt64 = 0
+    var a6: UInt64 = 0
+    var a7: UInt64 = 0
+    var a8: UInt64 = 0
+    var a9: UInt64 = 0
+    var a10: UInt64 = 0
+    var a11: UInt64 = 0
+    var a12: UInt64 = 0
+    var a13: UInt64 = 0
+    var a14: UInt64 = 0
+    var a15: UInt64 = 0
+    var a16: UInt64 = 0
+    var a17: UInt64 = 0
+    var a18: UInt64 = 0
+    var a19: UInt64 = 0
+    var a20: UInt64 = 0
+    var a21: UInt64 = 0
+    var a22: UInt64 = 0
+    var a23: UInt64 = 0
+    var a24: UInt64 = 0
+
+    mutating func absorbSHA3_256(_ block: UnsafeRawBufferPointer) {
+        a0 ^= block.loadUnaligned(fromByteOffset: 0, as: UInt64.self).littleEndian
+        a1 ^= block.loadUnaligned(fromByteOffset: 8, as: UInt64.self).littleEndian
+        a2 ^= block.loadUnaligned(fromByteOffset: 16, as: UInt64.self).littleEndian
+        a3 ^= block.loadUnaligned(fromByteOffset: 24, as: UInt64.self).littleEndian
+        a4 ^= block.loadUnaligned(fromByteOffset: 32, as: UInt64.self).littleEndian
+        a5 ^= block.loadUnaligned(fromByteOffset: 40, as: UInt64.self).littleEndian
+        a6 ^= block.loadUnaligned(fromByteOffset: 48, as: UInt64.self).littleEndian
+        a7 ^= block.loadUnaligned(fromByteOffset: 56, as: UInt64.self).littleEndian
+        a8 ^= block.loadUnaligned(fromByteOffset: 64, as: UInt64.self).littleEndian
+        a9 ^= block.loadUnaligned(fromByteOffset: 72, as: UInt64.self).littleEndian
+        a10 ^= block.loadUnaligned(fromByteOffset: 80, as: UInt64.self).littleEndian
+        a11 ^= block.loadUnaligned(fromByteOffset: 88, as: UInt64.self).littleEndian
+        a12 ^= block.loadUnaligned(fromByteOffset: 96, as: UInt64.self).littleEndian
+        a13 ^= block.loadUnaligned(fromByteOffset: 104, as: UInt64.self).littleEndian
+        a14 ^= block.loadUnaligned(fromByteOffset: 112, as: UInt64.self).littleEndian
+        a15 ^= block.loadUnaligned(fromByteOffset: 120, as: UInt64.self).littleEndian
+        a16 ^= block.loadUnaligned(fromByteOffset: 128, as: UInt64.self).littleEndian
+    }
+
+    mutating func absorbSHA3_512(_ block: UnsafeRawBufferPointer) {
+        a0 ^= block.loadUnaligned(fromByteOffset: 0, as: UInt64.self).littleEndian
+        a1 ^= block.loadUnaligned(fromByteOffset: 8, as: UInt64.self).littleEndian
+        a2 ^= block.loadUnaligned(fromByteOffset: 16, as: UInt64.self).littleEndian
+        a3 ^= block.loadUnaligned(fromByteOffset: 24, as: UInt64.self).littleEndian
+        a4 ^= block.loadUnaligned(fromByteOffset: 32, as: UInt64.self).littleEndian
+        a5 ^= block.loadUnaligned(fromByteOffset: 40, as: UInt64.self).littleEndian
+        a6 ^= block.loadUnaligned(fromByteOffset: 48, as: UInt64.self).littleEndian
+        a7 ^= block.loadUnaligned(fromByteOffset: 56, as: UInt64.self).littleEndian
+        a8 ^= block.loadUnaligned(fromByteOffset: 64, as: UInt64.self).littleEndian
+    }
+}
+
 public struct SHA3: Sendable {
-    private var state = [UInt64](repeating: 0, count: 25)
+    private var state = KeccakState()
     private var buffer: [UInt8] = []
     private let outputBytes: Int
     private let rate: Int
@@ -21,11 +81,14 @@ public struct SHA3: Sendable {
             let amount = min(rate - buffer.count, input.count)
             if amount > 0 { buffer.append(contentsOf: input.bindMemory(to: UInt8.self)[0..<amount]) }
             offset = amount
-            if buffer.count == rate { buffer.withUnsafeBufferPointer { absorb($0) }; buffer.removeAll(keepingCapacity: true) }
+            if buffer.count == rate {
+                buffer.withUnsafeBytes { absorb($0) }
+                buffer.removeAll(keepingCapacity: true)
+            }
         }
         let bytes = input.bindMemory(to: UInt8.self)
         while input.count - offset >= rate {
-            let block = UnsafeBufferPointer(start: bytes.baseAddress!.advanced(by: offset), count: rate)
+            let block = UnsafeRawBufferPointer(start: bytes.baseAddress!.advanced(by: offset), count: rate)
             absorb(block)
             offset += rate
         }
@@ -39,15 +102,21 @@ public struct SHA3: Sendable {
         final.append(0x06)
         final.append(contentsOf: repeatElement(0, count: rate - final.count))
         final[rate - 1] |= 0x80
-        final.withUnsafeBufferPointer { absorb($0) }
+        final.withUnsafeBytes { absorb($0) }
         var result: [UInt8] = []
         result.reserveCapacity(outputBytes)
-        for i in 0..<outputBytes { result.append(UInt8(truncatingIfNeeded: state[i >> 3] >> UInt64((i & 7) * 8))) }
+        func appendLane(_ lane: UInt64) {
+            for byteIndex in 0..<8 where result.count < outputBytes {
+                result.append(UInt8(truncatingIfNeeded: lane >> UInt64(byteIndex * 8)))
+            }
+        }
+        appendLane(state.a0); appendLane(state.a1); appendLane(state.a2); appendLane(state.a3)
+        appendLane(state.a4); appendLane(state.a5); appendLane(state.a6); appendLane(state.a7)
         return result
     }
 
-    private mutating func absorb(_ block: UnsafeBufferPointer<UInt8>) {
-        for i in 0..<rate { state[i >> 3] ^= UInt64(block[i]) << UInt64((i & 7) * 8) }
+    private mutating func absorb(_ block: UnsafeRawBufferPointer) {
+        if rate == 136 { state.absorbSHA3_256(block) } else { state.absorbSHA3_512(block) }
         Self.permute(&state)
     }
 
@@ -59,26 +128,227 @@ public struct SHA3: Sendable {
         0x8000000000008002,0x8000000000000080,0x000000000000800a,0x800000008000000a,
         0x8000000080008081,0x8000000000008080,0x0000000080000001,0x8000000080008008
     ]
-    private static let rotations: [Int] = [0,1,62,28,27,36,44,6,55,20,3,10,43,25,39,41,45,15,21,8,18,2,61,56,14]
 
-    private static func permute(_ a: inout [UInt64]) {
-        withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 30) { scratch in
-            let c = scratch.baseAddress!
-            let b = c.advanced(by: 5)
-            for rc in roundConstants {
-                for x in 0..<5 { c[x] = a[x] ^ a[x+5] ^ a[x+10] ^ a[x+15] ^ a[x+20] }
-                for y in 0..<5 { for x in 0..<5 { a[x+5*y] ^= c[(x+4)%5] ^ ((c[(x+1)%5] << 1) | (c[(x+1)%5] >> 63)) } }
-                for y in 0..<5 { for x in 0..<5 {
-                    let value = a[x+5*y], r = rotations[x+5*y]
-                    let rotated = r == 0 ? value : (value << UInt64(r)) | (value >> UInt64(64-r))
-                    b[y + 5*((2*x+3*y)%5)] = rotated
-                } }
-                for y in 0..<5 { for x in 0..<5 { a[x+5*y] = b[x+5*y] ^ ((~b[(x+1)%5+5*y]) & b[(x+2)%5+5*y]) } }
-                a[0] ^= rc
-            }
-        }
+    @inline(__always) private static func rotateLeft(_ value: UInt64, _ amount: UInt64) -> UInt64 {
+        (value << amount) | (value >> (64 - amount))
     }
 
+    private static func permute(_ state: inout KeccakState) {
+        var a0 = state.a0
+        var a1 = state.a1
+        var a2 = state.a2
+        var a3 = state.a3
+        var a4 = state.a4
+        var a5 = state.a5
+        var a6 = state.a6
+        var a7 = state.a7
+        var a8 = state.a8
+        var a9 = state.a9
+        var a10 = state.a10
+        var a11 = state.a11
+        var a12 = state.a12
+        var a13 = state.a13
+        var a14 = state.a14
+        var a15 = state.a15
+        var a16 = state.a16
+        var a17 = state.a17
+        var a18 = state.a18
+        var a19 = state.a19
+        var a20 = state.a20
+        var a21 = state.a21
+        var a22 = state.a22
+        var a23 = state.a23
+        var a24 = state.a24
+        for rc in roundConstants {
+            let c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20
+            let c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21
+            let c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22
+            let c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23
+            let c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24
+            let d0 = c4 ^ Self.rotateLeft(c1, 1)
+            let d1 = c0 ^ Self.rotateLeft(c2, 1)
+            let d2 = c1 ^ Self.rotateLeft(c3, 1)
+            let d3 = c2 ^ Self.rotateLeft(c4, 1)
+            let d4 = c3 ^ Self.rotateLeft(c0, 1)
+            a0 ^= d0
+            a5 ^= d0
+            a10 ^= d0
+            a15 ^= d0
+            a20 ^= d0
+            a1 ^= d1
+            a6 ^= d1
+            a11 ^= d1
+            a16 ^= d1
+            a21 ^= d1
+            a2 ^= d2
+            a7 ^= d2
+            a12 ^= d2
+            a17 ^= d2
+            a22 ^= d2
+            a3 ^= d3
+            a8 ^= d3
+            a13 ^= d3
+            a18 ^= d3
+            a23 ^= d3
+            a4 ^= d4
+            a9 ^= d4
+            a14 ^= d4
+            a19 ^= d4
+            a24 ^= d4
+            // Apply the rho/pi permutation in-place along its 24-lane cycle.
+            var temp = a1
+            var saved = a10
+            a10 = Self.rotateLeft(temp, 1)
+            temp = saved
+            saved = a7
+            a7 = Self.rotateLeft(temp, 3)
+            temp = saved
+            saved = a11
+            a11 = Self.rotateLeft(temp, 6)
+            temp = saved
+            saved = a17
+            a17 = Self.rotateLeft(temp, 10)
+            temp = saved
+            saved = a18
+            a18 = Self.rotateLeft(temp, 15)
+            temp = saved
+            saved = a3
+            a3 = Self.rotateLeft(temp, 21)
+            temp = saved
+            saved = a5
+            a5 = Self.rotateLeft(temp, 28)
+            temp = saved
+            saved = a16
+            a16 = Self.rotateLeft(temp, 36)
+            temp = saved
+            saved = a8
+            a8 = Self.rotateLeft(temp, 45)
+            temp = saved
+            saved = a21
+            a21 = Self.rotateLeft(temp, 55)
+            temp = saved
+            saved = a24
+            a24 = Self.rotateLeft(temp, 2)
+            temp = saved
+            saved = a4
+            a4 = Self.rotateLeft(temp, 14)
+            temp = saved
+            saved = a15
+            a15 = Self.rotateLeft(temp, 27)
+            temp = saved
+            saved = a23
+            a23 = Self.rotateLeft(temp, 41)
+            temp = saved
+            saved = a19
+            a19 = Self.rotateLeft(temp, 56)
+            temp = saved
+            saved = a13
+            a13 = Self.rotateLeft(temp, 8)
+            temp = saved
+            saved = a12
+            a12 = Self.rotateLeft(temp, 25)
+            temp = saved
+            saved = a2
+            a2 = Self.rotateLeft(temp, 43)
+            temp = saved
+            saved = a20
+            a20 = Self.rotateLeft(temp, 62)
+            temp = saved
+            saved = a14
+            a14 = Self.rotateLeft(temp, 18)
+            temp = saved
+            saved = a22
+            a22 = Self.rotateLeft(temp, 39)
+            temp = saved
+            saved = a9
+            a9 = Self.rotateLeft(temp, 61)
+            temp = saved
+            saved = a6
+            a6 = Self.rotateLeft(temp, 20)
+            temp = saved
+            saved = a1
+            a1 = Self.rotateLeft(temp, 44)
+            var t0 = a0
+            var t1 = a1
+            var t2 = a2
+            var t3 = a3
+            var t4 = a4
+            a0 = t0 ^ ((~t1) & t2)
+            a1 = t1 ^ ((~t2) & t3)
+            a2 = t2 ^ ((~t3) & t4)
+            a3 = t3 ^ ((~t4) & t0)
+            a4 = t4 ^ ((~t0) & t1)
+            t0 = a5
+            t1 = a6
+            t2 = a7
+            t3 = a8
+            t4 = a9
+            a5 = t0 ^ ((~t1) & t2)
+            a6 = t1 ^ ((~t2) & t3)
+            a7 = t2 ^ ((~t3) & t4)
+            a8 = t3 ^ ((~t4) & t0)
+            a9 = t4 ^ ((~t0) & t1)
+
+            t0 = a10
+            t1 = a11
+            t2 = a12
+            t3 = a13
+            t4 = a14
+            a10 = t0 ^ ((~t1) & t2)
+            a11 = t1 ^ ((~t2) & t3)
+            a12 = t2 ^ ((~t3) & t4)
+            a13 = t3 ^ ((~t4) & t0)
+            a14 = t4 ^ ((~t0) & t1)
+
+            t0 = a15
+            t1 = a16
+            t2 = a17
+            t3 = a18
+            t4 = a19
+            a15 = t0 ^ ((~t1) & t2)
+            a16 = t1 ^ ((~t2) & t3)
+            a17 = t2 ^ ((~t3) & t4)
+            a18 = t3 ^ ((~t4) & t0)
+            a19 = t4 ^ ((~t0) & t1)
+
+            t0 = a20
+            t1 = a21
+            t2 = a22
+            t3 = a23
+            t4 = a24
+            a20 = t0 ^ ((~t1) & t2)
+            a21 = t1 ^ ((~t2) & t3)
+            a22 = t2 ^ ((~t3) & t4)
+            a23 = t3 ^ ((~t4) & t0)
+            a24 = t4 ^ ((~t0) & t1)
+            a0 ^= rc
+        }
+        state.a0 = a0
+        state.a1 = a1
+        state.a2 = a2
+        state.a3 = a3
+        state.a4 = a4
+        state.a5 = a5
+        state.a6 = a6
+        state.a7 = a7
+        state.a8 = a8
+        state.a9 = a9
+        state.a10 = a10
+        state.a11 = a11
+        state.a12 = a12
+        state.a13 = a13
+        state.a14 = a14
+        state.a15 = a15
+        state.a16 = a16
+        state.a17 = a17
+        state.a18 = a18
+        state.a19 = a19
+        state.a20 = a20
+        state.a21 = a21
+        state.a22 = a22
+        state.a23 = a23
+        state.a24 = a24
+    }
 }
 
 /// Incremental BLAKE3 with 256-bit output.

@@ -93,6 +93,13 @@ final class ChecksumsTests: XCTestCase {
         XCTAssertEqual(digest(Data("abc".utf8), bits: 256), "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532")
         XCTAssertEqual(digest(Data(), bits: 512), "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26")
         XCTAssertEqual(digest(Data("abc".utf8), bits: 512), "b751850b1a57168a5693cd924b6b096e08f621827444f70d884f5d0240d2712e10e116e9192af3c91a7ec57647e3934057340b4cf408d5a56592f8274eec53f0")
+        let message448 = Data("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq".utf8)
+        XCTAssertEqual(digest(message448, bits: 256), "41c0dba2a9d6240849100376a8235e2c82e1b9998a999e21db32dd97496d3376")
+        XCTAssertEqual(digest(message448, bits: 512), "04a371e84ecfb5b8b77cb48610fca8182dd457ce6f326a0fd3d7ec2f1e91636dee691fbe0c985302ba1b0d8dc78c086346b533b49c030d99a27daf1139d6e75e")
+        let message896 = Data("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu".utf8)
+        XCTAssertEqual(digest(message896, bits: 256), "916f6061fe879741ca6469b43971dfdb28b1a32dc36cb3254e812be27aad1d18")
+        XCTAssertEqual(digest(message896, bits: 512), "afebb2ef542e6579c50cad06d2e578f9f8dd6881d7dc824d26360feebf18a4fa73e3261122948efcfd492e74e82e2189ed0fb440d187f382270cb455f21dd185")
+
         let long = Data(repeating: 0x61, count: 1_000_000)
         XCTAssertEqual(digest(long, bits: 256), "5c8875ae474a3634ba4fd55ec85bffd661f32aca75c6d699d0cdcb6c115891c1")
         XCTAssertEqual(digest(Data(repeating: 0x61, count: 56), bits: 256), "f6fe8de5c8f5014786f07e9f7b08130f920dd55e587d47021686b26cf2323deb")
