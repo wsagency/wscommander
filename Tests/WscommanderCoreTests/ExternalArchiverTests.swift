@@ -14,6 +14,20 @@ final class ExternalArchiverTests: XCTestCase {
         XCTAssertEqual(Set(result.extracted), ["dir/space name.txt", "目录/é.txt", "-leading.txt"])
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("目录/é.txt"), encoding: .utf8), "fixture-bytes")
     }
+    func testExtractAllFallbackValidatesUnselectedArchiveMembers() throws {
+        let listing = #"{"lsarContents":[{"XADFileName":"safe.txt"},{"XADFileName":"../escape.txt"}]}"#
+        let (root, executable, archive, definition) = try fixture(listingJSON: listing)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fallback = ExternalArchiverDefinition(id: definition.id, displayName: definition.displayName,
+            extensions: definition.extensions, executable: definition.executable,
+            templates: .init(list: definition.templates.list, extractAll: ["omit"]),
+            listParser: definition.listParser)
+        let backend = try ExternalArchiveBackend(archiveURL: archive, definition: fallback, executablePath: executable.path)
+        XCTAssertThrowsError(try backend.extract(paths: ["safe.txt"], to: root.appendingPathComponent("out"),
+                                                 conflict: .fail, progress: nil)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("../escape.txt"))
+        }
+    }
 
     func testLsarModificationDateIsParsed() throws {
         let json = #"{"lsarContents":[{"XADFileName":"dated.txt","XADFileSize":3,"XADLastModificationDate":"2026-10-22 12:34:56 +0000"}]}"#

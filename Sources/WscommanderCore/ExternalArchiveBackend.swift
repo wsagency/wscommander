@@ -86,8 +86,9 @@ struct ExternalArchiveBackend: ArchiveBackend {
             throw ExternalArchiveError.unsafePath("selected path")
         }
         let template = selected == nil ? definition.templates.extractAll : (definition.templates.extractEntries ?? definition.templates.extractAll)
+        let hasSelectedExtractionTemplate = selected != nil && definition.templates.extractEntries != nil
         let entriesToExtract = entries.filter { entry in
-            guard let selected else { return true }
+            guard hasSelectedExtractionTemplate, let selected else { return true }
             return selected.contains { $0 == entry.path || entry.path.hasPrefix($0 + "/") }
         }
         guard entriesToExtract.allSatisfy({ Self.safeRelativePath($0.path) && !$0.isSymlink }) else {
@@ -300,9 +301,10 @@ struct ExternalArchiveBackend: ArchiveBackend {
             let directory: Bool
             let symlink: Bool
             if kind == .unrarTechnical {
-                directory = fields["Type"]?.caseInsensitiveCompare("Directory") == .orderedSame
+                let type = fields["Type"] ?? ""
+                directory = type.caseInsensitiveCompare("Directory") == .orderedSame
                 let attributes = fields["Attributes"] ?? ""
-                symlink = (fields["Type"]?.localizedCaseInsensitiveContains("symbolic") ?? false) || attributes.hasPrefix("L")
+                symlink = type.localizedCaseInsensitiveContains("symlink") || type.localizedCaseInsensitiveContains("symbolic") || attributes.hasPrefix("L")
             } else {
                 let attributes = fields["Attributes"] ?? ""
                 directory = fields["Folder"] == "+" || attributes.hasPrefix("D")
@@ -311,7 +313,8 @@ struct ExternalArchiveBackend: ArchiveBackend {
             let size = UInt64(fields["Size"] ?? "") ?? 0
             let dateText = fields["mtime"] ?? fields["Modified"] ?? ""
             let date = formatters.lazy.compactMap { $0.date(from: dateText) }.first
-            let encrypted = fields["Encrypted"] == "+" || fields["Encrypted"]?.lowercased() == "true"
+            let flags = fields["Flags"] ?? ""
+            let encrypted = fields["Encrypted"] == "+" || fields["Encrypted"]?.lowercased() == "true" || flags.localizedCaseInsensitiveContains("encrypted")
             return ExternalArchiveEntry(path: name, size: size, modificationDate: date, isDirectory: directory,
                                         isSymlink: symlink, isEncrypted: encrypted)
         }
