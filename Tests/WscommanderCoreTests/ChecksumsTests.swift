@@ -83,6 +83,41 @@ final class ChecksumsTests: XCTestCase {
         } catch is CancellationError { }
     }
 
+    func testSHA3StreamingAcrossRateBoundariesAndRandomChunks() {
+        func hexDigest(_ hasher: inout SHA3) -> String {
+            hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        }
+
+        let input = Data((0..<1_200).map { UInt8(truncatingIfNeeded: $0 * 31 + 17) })
+        let cases: [(bits: Int, splits: [Int])] = [
+            (256, [135, 136, 137, 271, 272, 273]),
+            (512, [71, 72, 73])
+        ]
+        for (bits, splits) in cases {
+            var oneShot = SHA3(bits: bits)
+            oneShot.update(input)
+            let expected = hexDigest(&oneShot)
+
+            for split in splits {
+                var streamed = SHA3(bits: bits)
+                streamed.update(input.subdata(in: 0..<split))
+                streamed.update(input.subdata(in: split..<input.count))
+                XCTAssertEqual(hexDigest(&streamed), expected, "SHA3-\(bits) split at byte \(split)")
+            }
+
+            var randomChunked = SHA3(bits: bits)
+            var offset = 0
+            var seed: UInt64 = 0x9e3779b97f4a7c15
+            while offset < input.count {
+                seed = seed &* 6_364_136_223_846_793_005 &+ 1
+                let length = min(1 + Int(seed % 257), input.count - offset)
+                randomChunked.update(input.subdata(in: offset..<(offset + length)))
+                offset += length
+            }
+            XCTAssertEqual(hexDigest(&randomChunked), expected, "SHA3-\(bits) randomized chunk sizes")
+        }
+    }
+
     func testSHA3KnownVectorsAndStreamingBoundaries() throws {
         func digest(_ input: Data, bits: Int) -> String {
             var hasher = SHA3(bits: bits)
