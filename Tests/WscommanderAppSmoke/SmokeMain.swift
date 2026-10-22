@@ -30,27 +30,50 @@ private struct OwnedSmokeHome {
             createdHere = false
         } else {
             var template = Array("/Users/Shared/wscommander-smoke.XXXXXX".utf8CString)
-            guard let created = mkdtemp(&template) else { return nil }
-            path = String(cString: created)
+            let creation = template.withUnsafeMutableBufferPointer { buffer -> (String?, Int32) in
+                guard let baseAddress = buffer.baseAddress else { return (nil, EINVAL) }
+                guard let created = mkdtemp(baseAddress) else { return (nil, errno) }
+                return (String(cString: created), 0)
+            }
+            guard let created = creation.0 else {
+                let code = creation.1
+                fputs("SMOKE FAIL: could not create an owned home under /Users/Shared: \(String(cString: strerror(code))) (errno \(code)).\n", stderr)
+                return nil
+            }
+            path = created
             createdHere = true
         }
         var directory = stat()
-        guard path.hasPrefix("/Users/Shared/wscommander-smoke."),
-              URL(fileURLWithPath: path).deletingLastPathComponent().path == "/Users/Shared",
-              path != "/",
-              path != inheritedHome,
-              path != inheritedFixedHome,
-              geteuid() != 0,
-              lstat(path, &directory) == 0,
-              (directory.st_mode & S_IFMT) == S_IFDIR,
-              directory.st_uid == geteuid(),
-              directory.st_uid != 0,
-              setenv("HOME", path, 1) == 0,
-              setenv("CFFIXED_USER_HOME", path, 1) == 0,
-              getenv("HOME").map({ String(cString: $0) }) == path,
-              getenv("CFFIXED_USER_HOME").map({ String(cString: $0) }) == path
-        else {
+        let locationMatches = path.hasPrefix("/Users/Shared/wscommander-smoke.")
+            && URL(fileURLWithPath: path).deletingLastPathComponent().path == "/Users/Shared"
+        let differsFromOriginalHome = path != "/" && path != inheritedHome && path != inheritedFixedHome
+        let isNonRoot = geteuid() != 0
+        let lstatStatus = lstat(path, &directory)
+        let lstatError = lstatStatus == 0 ? 0 : errno
+        let isDirectory = lstatStatus == 0 && (directory.st_mode & S_IFMT) == S_IFDIR
+        let isOwnedByCurrentUser = isDirectory && directory.st_uid == geteuid() && directory.st_uid != 0
+        guard locationMatches, differsFromOriginalHome, isNonRoot, isOwnedByCurrentUser else {
             if createdHere { _ = rmdir(path) }
+            let parent = URL(fileURLWithPath: path).deletingLastPathComponent().path
+            fputs("SMOKE FAIL: owned-home validation failed (path=\(path.debugDescription), supplied=\(suppliedPath != nil), createdHere=\(createdHere), parent=\(parent), prefix=\(path.hasPrefix("/Users/Shared/wscommander-smoke.")), originalHome=\(differsFromOriginalHome), nonRoot=\(isNonRoot), directory=\(isDirectory), owner=\(isOwnedByCurrentUser), lstatErrno=\(lstatError)).\n", stderr)
+            return nil
+        }
+        guard setenv("HOME", path, 1) == 0 else {
+            let code = errno
+            if createdHere { _ = rmdir(path) }
+            fputs("SMOKE FAIL: could not set HOME for the owned smoke home: \(String(cString: strerror(code))) (errno \(code)).\n", stderr)
+            return nil
+        }
+        guard setenv("CFFIXED_USER_HOME", path, 1) == 0 else {
+            let code = errno
+            if createdHere { _ = rmdir(path) }
+            fputs("SMOKE FAIL: could not set CFFIXED_USER_HOME for the owned smoke home: \(String(cString: strerror(code))) (errno \(code)).\n", stderr)
+            return nil
+        }
+        guard getenv("HOME").map({ String(cString: $0) }) == path,
+              getenv("CFFIXED_USER_HOME").map({ String(cString: $0) }) == path else {
+            if createdHere { _ = rmdir(path) }
+            fputs("SMOKE FAIL: the owned HOME environment did not remain installed.\n", stderr)
             return nil
         }
         print("SMOKE_OWNED_HOME=\(path)")

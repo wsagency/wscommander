@@ -20,10 +20,15 @@ public final class SSHAskpassChannel: @unchecked Sendable {
         self.password = password
         self.timeout = timeout
         var template = Array("\(NSTemporaryDirectory())wscommander-askpass.XXXXXX".utf8CString)
-        guard let directoryPointer = mkdtemp(&template) else {
-            throw RemoteFileSystemError.io("Could not create a private askpass directory: \(String(cString: strerror(errno)))")
+        let creation = template.withUnsafeMutableBufferPointer { buffer -> (String?, Int32) in
+            guard let baseAddress = buffer.baseAddress else { return (nil, EINVAL) }
+            guard let created = mkdtemp(baseAddress) else { return (nil, errno) }
+            return (String(cString: created), 0)
         }
-        directory = String(cString: directoryPointer)
+        guard let createdDirectory = creation.0 else {
+            throw RemoteFileSystemError.io("Could not create a private askpass directory: \(String(cString: strerror(creation.1)))")
+        }
+        directory = createdDirectory
         guard chmod(directory, 0o700) == 0 else {
             let code = errno
             _ = rmdir(directory)
