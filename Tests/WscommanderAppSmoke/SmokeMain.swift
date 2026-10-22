@@ -325,6 +325,13 @@ private func verifyUtilityEnginePaths(in root: URL) async throws {
     guard checksums.entries.count == 1, checksums.entries[0].status == .ok, checksums.malformedLines.isEmpty else {
         throw NSError(domain: "UtilitySmoke", code: 2, userInfo: [NSLocalizedDescriptionKey: "Checksum create/verify failed."])
     }
+    let blake3File = work.appendingPathComponent("checksums.blake3")
+    try FileChecksums.write([source], algorithm: .blake3, to: blake3File, relativeTo: work)
+    let blake3Verification = try FileChecksums.verify(blake3File)
+    guard blake3Verification.entries.count == 1, blake3Verification.entries[0].status == .ok,
+          blake3Verification.malformedLines.isEmpty else {
+        throw NSError(domain: "UtilitySmoke", code: 3, userInfo: [NSLocalizedDescriptionKey: "BLAKE3 create/verify failed."])
+    }
     let textCopy = work.appendingPathComponent("text-copy.txt")
     try Data("Utility engine round-trip fixture\nchanged line\n".utf8).write(to: textCopy)
     guard try FileComparison.text(source, textCopy).contains(where: { $0.kind != .equal }) else {
@@ -3912,14 +3919,14 @@ private final class AppKitSmoke {
 
         case 3: // Create Checksum Files…
             if !utilityDialogActionLaunched {
-                _ = launch("Create Checksum Files…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["sha256", "combined", "checksums.sha256"])
+                _ = launch("Create Checksum Files…", pane: leftPane, table: leftTable, names: ["utility-source.txt"], answers: ["blake3", "combined", "checksums.blake3"])
                 return false
             }
-            return settle(FileManager.default.fileExists(atPath: left.appendingPathComponent("checksums.sha256").path), refresh: leftPane)
+            return settle(FileManager.default.fileExists(atPath: left.appendingPathComponent("checksums.blake3").path), refresh: leftPane)
 
         case 4: // Verify Checksums…
             if !utilityDialogActionLaunched {
-                _ = launch("Verify Checksums…", pane: leftPane, table: leftTable, names: ["checksums.sha256"])
+                _ = launch("Verify Checksums…", pane: leftPane, table: leftTable, names: ["checksums.blake3"])
                 return false
             }
             if let resultWindow = application.windows.first(where: { $0.title == "Verify Checksums" }),
@@ -3930,7 +3937,7 @@ private final class AppKitSmoke {
                 let statusView = resultTable.view(atColumn: statusColumn, row: 0, makeIfNecessary: true)
                 let status = (statusView as? NSTextField)?.stringValue ?? ((statusView as? NSTableCellView)?.textField?.stringValue ?? "")
                 guard status.lowercased() == "ok" else {
-                    fail("Verify Checksums menu result was \(status), not OK.", timer: timer); return false
+                    fail("Verify BLAKE3 checksum menu result was \(status), not OK.", timer: timer); return false
                 }
                 resultWindow.performClose(nil); utilityDialogActionLaunched = false; utilityDialogScenarioStage += 1
             }

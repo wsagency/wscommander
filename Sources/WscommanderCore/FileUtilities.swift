@@ -329,6 +329,9 @@ public enum ChecksumAlgorithm: String, CaseIterable, Sendable {
     case sha256
     case sha384
     case sha512
+    case sha3_256 = "sha3-256"
+    case sha3_512 = "sha3-512"
+    case blake3
 }
 
 /// Result status for an entry in a checksum file.
@@ -376,6 +379,9 @@ public enum FileChecksums {
         var sha256 = SHA256()
         var sha384 = SHA384()
         var sha512 = SHA512()
+        var sha3_256 = SHA3(bits: 256)
+        var sha3_512 = SHA3(bits: 512)
+        var blake3 = BLAKE3()
 
         while true {
             try Task.checkCancellation()
@@ -394,6 +400,9 @@ public enum FileChecksums {
                 case .sha256: sha256.update(bufferPointer: input)
                 case .sha384: sha384.update(bufferPointer: input)
                 case .sha512: sha512.update(bufferPointer: input)
+                case .sha3_256: sha3_256.update(input)
+                case .sha3_512: sha3_512.update(input)
+                case .blake3: blake3.update(input)
                 }
             }
         }
@@ -406,6 +415,9 @@ public enum FileChecksums {
         case .sha256: digestBytes = Array(sha256.finalize())
         case .sha384: digestBytes = Array(sha384.finalize())
         case .sha512: digestBytes = Array(sha512.finalize())
+        case .sha3_256: digestBytes = sha3_256.finalize()
+        case .sha3_512: digestBytes = sha3_512.finalize()
+        case .blake3: digestBytes = blake3.finalize()
         }
         return digestBytes.map { String(format: "%02x", $0) }.joined()
     }
@@ -467,7 +479,7 @@ public enum FileChecksums {
     }
 
     /// Verifies a standard checksum file and reports each entry independently.
-    /// Supports `.sfv`, `.md5`, `.sha1`, `.sha256`, `.sha384`, and `.sha512`.
+    /// Supports `.sfv`, `.md5`, `.sha1`, `.sha256`, `.sha384`, `.sha512`, `.sha3-256`, `.sha3-512`, and `.blake3`.
     public static func verify(_ checksumFile: URL) throws -> ChecksumVerification {
         guard let algorithm = ChecksumAlgorithm(rawValue: checksumFile.pathExtension.lowercased()) else {
             throw FileUtilitiesError.unsupportedChecksumExtension(checksumFile.pathExtension)
@@ -483,6 +495,8 @@ public enum FileChecksums {
         case .sha256: expectedLength = 64
         case .sha384: expectedLength = 96
         case .sha512: expectedLength = 128
+        case .sha3_256, .blake3: expectedLength = 64
+        case .sha3_512: expectedLength = 128
         }
 
         for (index, line) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {

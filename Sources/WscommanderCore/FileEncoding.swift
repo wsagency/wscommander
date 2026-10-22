@@ -5,6 +5,7 @@ import Foundation
 public enum FileEncodingFormat: Sendable {
     case base64
     case uuencode
+    case xxencode
 }
 
 /// Errors raised while encoding or decoding files.
@@ -19,12 +20,12 @@ public enum FileEncodingError: Error, LocalizedError, Sendable {
         case .notRegularFile(let path): return String(localized: "Encoding input is not a regular file: \(path)", bundle: .main, comment: "File encoding error when an input is not a regular file.")
         case .outputExists(let path): return String(localized: "Encoding output already exists: \(path)", bundle: .main, comment: "File encoding error when output would overwrite an existing file.")
         case .malformedInput(let path): return String(localized: "Malformed encoded input: \(path)", bundle: .main, comment: "File encoding error when encoded input is malformed.")
-        case .invalidFilename: return String(localized: "A uuencoded filename cannot contain a newline.", bundle: .main, comment: "File encoding error for a filename containing a newline.")
+        case .invalidFilename: return String(localized: "An encoded filename cannot contain a newline.", bundle: .main, comment: "File encoding error for a filename containing a newline in a text format.")
         }
     }
 }
 
-/// Streaming Base64 and traditional uuencode file conversions.
+/// Streaming Base64, traditional uuencode, and XXencode file conversions.
 public enum FileEncoding {
     private static let ioBufferSize = 64 * 1024
     private static let base64Alphabet = Array("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".utf8)
@@ -261,6 +262,91 @@ public enum FileEncoding {
         if outputCount > 0 {
             try writeAll(destination.descriptor, from: outputBuffer, count: outputCount)
         }
+        try destination.finish(mode: mode)
+    }
+
+    /// Encodes a regular file using the historical XXencode alphabet and begin/end framing.
+    public static func encodeXX(from input: URL, to output: URL, filename: String? = nil) throws {
+        let source = try openRegularFile(input)
+        defer { close(source.descriptor) }
+        let name = filename ?? input.lastPathComponent
+        guard !name.contains("\n"), !name.contains("\r") else { throw FileEncodingError.invalidFilename }
+        let destination = try OutputFile(url: output)
+        let header = Array(String(format: "begin %03o %@\n", mode_t(source.info.st_mode & 0o777), name).utf8)
+        try writeAll(destination.descriptor, bytes: header)
+        let inputBuffer = UnsafeMutableRawPointer.allocate(byteCount: 45, alignment: 1)
+        defer { inputBuffer.deallocate() }
+        let alphabet = Array("+-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".utf8)
+        while true {
+            try Task.checkCancellation()
+            let count = try readUpTo(source.descriptor, into: inputBuffer, capacity: 45)
+            if count == 0 { break }
+            var line = [UInt8](repeating: 0, count: 1 + ((count + 2) / 3) * 4 + 1)
+            line[0] = alphabet[count]
+            var offset = 0
+            var out = 1
+            let bytes = inputBuffer.assumingMemoryBound(to: UInt8.self)
+            while offset < count {
+                let a = bytes[offset]
+                let b = offset + 1 < count ? bytes[offset + 1] : 0
+                let c = offset + 2 < count ? bytes[offset + 2] : 0
+                line[out] = alphabet[Int((a >> 2) & 0x3f)]
+                line[out+1] = alphabet[Int(((a << 4) | (b >> 4)) & 0x3f)]
+                line[out+2] = alphabet[Int(((b << 2) | (c >> 6)) & 0x3f)]
+                line[out+3] = alphabet[Int(c & 0x3f)]
+                offset += 3
+                out += 4
+            }
+            line[out] = 10
+            try writeAll(destination.descriptor, bytes: line)
+        }
+        try Task.checkCancellation()
+        try writeAll(destination.descriptor, bytes: Array("+\nend\n".utf8))
+        try destination.finish()
+    }
+
+    /// Decodes XXencoded input and applies the POSIX mode from its header.
+    public static func decodeXX(from input: URL, to output: URL) throws {
+        let source = try openRegularFile(input)
+        defer { close(source.descriptor) }
+        let destination = try OutputFile(url: output)
+        let reader = EncodedLineReader(descriptor: source.descriptor, path: input)
+        guard let header = try reader.readLine(), let (mode, _) = parseUUHeader(header) else {
+            throw FileEncodingError.malformedInput(input.path)
+        }
+        let alphabet = Array("+-0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".utf8)
+        let values = Dictionary(uniqueKeysWithValues: alphabet.enumerated().map { ($1, UInt8($0)) })
+        let outBuffer = UnsafeMutableRawPointer.allocate(byteCount: ioBufferSize, alignment: 1)
+        defer { outBuffer.deallocate() }
+        var outCount = 0
+        var sawEnd = false
+        func append(_ byte: UInt8) throws {
+            outBuffer.storeBytes(of: byte, toByteOffset: outCount, as: UInt8.self)
+            outCount += 1
+            if outCount == ioBufferSize { try writeAll(destination.descriptor, from: outBuffer, count: outCount); outCount = 0 }
+        }
+        while let line = try reader.readLine() {
+            try Task.checkCancellation()
+            if line == Array("end".utf8) { sawEnd = true; break }
+            guard let first = line.first, let lengthValue = values[first], lengthValue <= 45 else {
+                throw FileEncodingError.malformedInput(input.path)
+            }
+            let length = Int(lengthValue)
+            if length == 0 { guard line.count == 1 else { throw FileEncodingError.malformedInput(input.path) }; continue }
+            let encodedCount = ((length + 2) / 3) * 4
+            guard line.count == encodedCount + 1 else { throw FileEncodingError.malformedInput(input.path) }
+            var decoded = 0
+            var index = 1
+            while decoded < length {
+                guard let a=values[line[index]], let b=values[line[index+1]], let c=values[line[index+2]], let d=values[line[index+3]] else { throw FileEncodingError.malformedInput(input.path) }
+                let group = [(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]
+                for byte in group where decoded < length { try append(byte); decoded += 1 }
+                index += 4
+            }
+        }
+        guard sawEnd else { throw FileEncodingError.malformedInput(input.path) }
+        try Task.checkCancellation()
+        if outCount > 0 { try writeAll(destination.descriptor, from: outBuffer, count: outCount) }
         try destination.finish(mode: mode)
     }
 

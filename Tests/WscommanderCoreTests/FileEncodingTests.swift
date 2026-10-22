@@ -82,6 +82,32 @@ final class FileEncodingTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
     }
 
+    func testXXEncodeLineFormatAndRoundTrip() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let source = directory.appendingPathComponent("source.bin")
+        let encoded = directory.appendingPathComponent("source.xxe")
+        let decoded = directory.appendingPathComponent("decoded.bin")
+        let bytes = Data((0..<5_123).map { UInt8($0 % 251) })
+        try bytes.write(to: source)
+        try FileEncoding.encodeXX(from: source, to: encoded, filename: "sample.bin")
+        let text = try String(contentsOf: encoded, encoding: .ascii)
+        XCTAssertTrue(text.hasPrefix("begin 644 sample.bin\n"))
+        XCTAssertTrue(text.hasSuffix("+\nend\n"))
+        try FileEncoding.decodeXX(from: encoded, to: decoded)
+        XCTAssertEqual(try Data(contentsOf: decoded), bytes)
+    }
+
+    func testMalformedXXInputDoesNotLeaveOutput() throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let malformed = directory.appendingPathComponent("bad.xxe")
+        let output = directory.appendingPathComponent("output.bin")
+        try "begin 644 bad\n?\nend\n".write(to: malformed, atomically: true, encoding: .ascii)
+        XCTAssertThrowsError(try FileEncoding.decodeXX(from: malformed, to: output))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    }
+
     private func makeTemporaryDirectory() throws -> URL {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

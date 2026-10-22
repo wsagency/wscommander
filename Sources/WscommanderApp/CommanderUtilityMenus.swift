@@ -196,7 +196,7 @@ final class CommanderUtilityMenus: NSObject {
         let selected = files
         guard !selected.isEmpty else { alert(String(localized: "Create Checksum Files", comment: "Utility title for creating checksum files."), String(localized: "Select one or more local files.", comment: "Validation message when no files are selected for checksumming.")); return }
         guard let directory = localDirectory else { return }
-        guard let algorithmName = prompt(String(localized: "Create Checksum Files", comment: "Utility title for creating checksum files."), message: String(localized: "Algorithm: crc32 (SFV), md5, sha1, sha256, sha384, or sha512.", comment: "Prompt listing supported checksum algorithms."), value: "sha256"), let algorithm = Self.algorithm(algorithmName) else { return }
+        guard let algorithmName = prompt(String(localized: "Create Checksum Files", comment: "Utility title for creating checksum files."), message: String(localized: "Algorithm: crc32 (SFV), md5, sha1, sha256, sha384, sha512, sha3-256, sha3-512, or blake3.", comment: "Prompt listing supported checksum algorithms."), value: "sha256"), let algorithm = Self.algorithm(algorithmName) else { return }
         let mode = prompt(String(localized: "Checksum Output", comment: "Utility prompt title for selecting checksum output."), message: String(localized: "Choose combined or per-file output.", comment: "Prompt for choosing combined or per-file checksum output."), value: "combined")?.lowercased()
         guard let mode, mode == "combined" || mode == "per-file" else { return }
         let base = directory
@@ -227,7 +227,7 @@ final class CommanderUtilityMenus: NSObject {
         }
     }
     private static func algorithm(_ value: String) -> ChecksumAlgorithm? {
-        switch value.lowercased() { case "crc32", "crc-32", "sfv": return .crc32; case "md5": return .md5; case "sha1", "sha-1": return .sha1; case "sha256", "sha-256": return .sha256; case "sha384", "sha-384": return .sha384; case "sha512", "sha-512": return .sha512; default: return nil }
+        switch value.lowercased() { case "crc32", "crc-32", "sfv": return .crc32; case "md5": return .md5; case "sha1", "sha-1": return .sha1; case "sha256", "sha-256": return .sha256; case "sha384", "sha-384": return .sha384; case "sha512", "sha-512": return .sha512; case "sha3-256", "sha3_256": return .sha3_256; case "sha3-512", "sha3_512": return .sha3_512; case "blake3": return .blake3; default: return nil }
     }
 
     @objc private func compareFiles(_ sender: Any?) {
@@ -420,14 +420,17 @@ final class CommanderUtilityMenus: NSObject {
     private func encode(decode: Bool) {
         guard let source = files.first ?? chooseFile(decode ? String(localized: "Choose encoded file", comment: "File picker title for selecting an encoded file.") : String(localized: "Choose file to encode", comment: "File picker title for selecting a file to encode.")) else { return }
         guard let outputDirectory = localDirectory(for: otherPane()) else { return }
-        guard let format = prompt(decode ? String(localized: "Decode File", comment: "Prompt title for decoding a file.") : String(localized: "Encode File", comment: "Prompt title for encoding a file."), message: String(localized: "Format: base64 or uue.", comment: "Prompt for selecting Base64 or uuencode format."), value: "base64")?.lowercased(), format == "base64" || format == "uue" else { return }
-        let fallbackName = source.lastPathComponent + (decode ? ".decoded" : (format == "uue" ? ".uue" : ".base64"))
+        guard let format = prompt(decode ? String(localized: "Decode File", comment: "Prompt title for decoding a file.") : String(localized: "Encode File", comment: "Prompt title for encoding a file."), message: String(localized: "Format: base64, uue, or xxe.", comment: "Prompt for selecting Base64, uuencode or XXencode format."), value: "base64")?.lowercased(), format == "base64" || format == "uue" || format == "xxe" else { return }
+        let fallbackName = source.lastPathComponent + (decode ? ".decoded" : (format == "uue" ? ".uue" : (format == "xxe" ? ".xxe" : ".base64")))
         guard let outputName = prompt(decode ? String(localized: "Decode File", comment: "Prompt title for decoding a file.") : String(localized: "Encode File", comment: "Prompt title for encoding a file."), message: String(localized: "Output filename in the other pane.", comment: "Prompt for the name of an encoded or decoded output file."), value: fallbackName) else { return }
         let destination = outputDirectory.appendingPathComponent(outputName)
         run(decode ? String(localized: "Decoding File", comment: "Progress title while decoding a file.") : String(localized: "Encoding File", comment: "Progress title while encoding a file.")) {
             if format == "uue" {
                 if decode { try FileEncoding.decodeUU(from: source, to: destination) }
                 else { try FileEncoding.encodeUU(from: source, to: destination, filename: source.lastPathComponent) }
+            } else if format == "xxe" {
+                if decode { try FileEncoding.decodeXX(from: source, to: destination) }
+                else { try FileEncoding.encodeXX(from: source, to: destination, filename: source.lastPathComponent) }
             } else if decode {
                 try FileEncoding.decodeBase64(from: source, to: destination)
             } else {
