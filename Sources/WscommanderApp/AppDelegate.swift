@@ -237,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let paneWidth = max(0, splitView.bounds.width - treeWidth - 2 * divider)
             splitView.setPosition(treeWidth + divider + paneWidth / 2, ofDividerAt: 1)
         } else {
-            splitView.setPosition(splitView.bounds.width / 2, ofDividerAt: 0)
+            splitView.setPosition((splitView.bounds.width - divider) / 2, ofDividerAt: 0)
         }
     }
 
