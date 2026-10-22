@@ -7933,25 +7933,28 @@ private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: U
     guard waitFor({ textView.string.contains("tA tB tA") }) else {
         throw smokeError("Lister search fixture was not loaded into the text view.")
     }
+    func matchStatus(at offset: UInt64) -> Bool {
+        status.stringValue.contains("Match at byte \(offset)") || status.stringValue.contains("Podudaranje na bajtu \(offset)")
+    }
     controller.performInspectorSearch("t")
-    guard waitFor({ status.stringValue.contains("Match at byte 0") && textView.selectedRange().length == 1 }) else {
+    guard waitFor({ matchStatus(at: 0) && textView.selectedRange().length == 1 }) else {
         throw smokeError("Lister Find did not select the first text match at byte 0.")
     }
     controller.findNextInInspector()
-    guard waitFor({ status.stringValue.contains("Match at byte 3") && textView.selectedRange().length == 1 }) else {
+    guard waitFor({ matchStatus(at: 3) && textView.selectedRange().length == 1 }) else {
         throw smokeError("Lister Find Next did not select the second text match at byte 3.")
     }
     controller.findNextInInspector(backwards: true)
-    guard waitFor({ status.stringValue.contains("Match at byte 0") && textView.selectedRange().length == 1 }) else {
+    guard waitFor({ matchStatus(at: 0) && textView.selectedRange().length == 1 }) else {
         throw smokeError("Lister Find Previous did not return to byte 0.")
     }
     controller.setInspectorMode(1)
     controller.performInspectorSearch("74", mode: .hexadecimal)
-    guard waitFor({ status.stringValue.contains("Match at byte 0") && hexTable.selectedRow == 0 }) else {
+    guard waitFor({ matchStatus(at: 0) && hexTable.selectedRow == 0 }) else {
         throw smokeError("Lister hexadecimal Find did not select the matching byte row.")
     }
     guard controller.navigateInspector(toOffset: "0x10"),
-          waitFor({ status.stringValue.contains("Byte offset 16") && hexTable.selectedRow == 1 }) else {
+          waitFor({ (status.stringValue.contains("Byte offset 16") || status.stringValue.contains("Pomak bajta 16")) && hexTable.selectedRow == 1 }) else {
         throw smokeError("Lister Go to Offset did not scroll to hexadecimal offset 0x10.")
     }
 }
