@@ -15,19 +15,19 @@ public enum FileUtilitiesError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidRequest:
-            return "The file utility request is invalid."
+            return String(localized: "The file utility request is invalid.", bundle: .main, comment: "File utility error for an incomplete request.")
         case .notRegularFile(let path):
-            return "Not a regular file: \(path)"
+            return String(localized: "Not a regular file: \(path)", bundle: .main, comment: "File utility error when an input is not a regular file.")
         case .outputExists(let path):
-            return "Output already exists: \(path)"
+            return String(localized: "Output already exists: \(path)", bundle: .main, comment: "File utility error when the output path already exists.")
         case .missingPart(let path):
-            return "Missing split part: \(path)"
+            return String(localized: "Missing split part: \(path)", bundle: .main, comment: "File utility error when a split-file part is missing.")
         case .verificationMismatch:
-            return "The combined file does not match its manifest."
+            return String(localized: "The combined file does not match its manifest.", bundle: .main, comment: "File utility error when a combined file fails manifest verification.")
         case .malformedManifest:
-            return "The split manifest is malformed."
+            return String(localized: "The split manifest is malformed.", bundle: .main, comment: "File utility error for a malformed split-file manifest.")
         case .unsupportedChecksumExtension(let ext):
-            return "Unsupported checksum file extension: .\(ext)"
+            return String(localized: "Unsupported checksum file extension: .\(ext)", bundle: .main, comment: "File utility error for an unsupported checksum extension.")
         }
     }
 }
