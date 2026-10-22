@@ -17,11 +17,11 @@ public enum LinkCreationError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidName(let name): return "Invalid link name: \(name)"
-        case .destinationExists(let path): return "The link destination already exists: \(path)"
-        case .parentIsNotDirectory(let path): return "The destination parent is not a directory: \(path)"
-        case .sourceIsNotRegularFile(let path): return "A hard-link source must be a regular file: \(path)"
-        case .differentVolumes: return "A hard link cannot cross filesystem volumes."
+        case .invalidName(let name): return String(localized: "Invalid link name: \(name)", bundle: .main, comment: "Link creation error for an invalid link name.")
+        case .destinationExists(let path): return String(localized: "The link destination already exists: \(path)", bundle: .main, comment: "Link creation error when a destination already exists.")
+        case .parentIsNotDirectory(let path): return String(localized: "The destination parent is not a directory: \(path)", bundle: .main, comment: "Link creation error when the destination parent is not a directory.")
+        case .sourceIsNotRegularFile(let path): return String(localized: "A hard-link source must be a regular file: \(path)", bundle: .main, comment: "Link creation error when a hard-link source is not a regular file.")
+        case .differentVolumes: return String(localized: "A hard link cannot cross filesystem volumes.", bundle: .main, comment: "Link creation error when a hard link crosses volumes.")
         }
     }
 }

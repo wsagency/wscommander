@@ -1039,9 +1039,9 @@ private enum OperationFailure: Error, LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .invalidRequest: return "The file operation request is incomplete."
-        case .unsupportedFileType(let path): return "Unsupported filesystem object: \(path)"
-        case .destinationInsideSource: return "A directory cannot be copied, moved, or renamed into its own descendant."
+        case .invalidRequest: return String(localized: "The file operation request is incomplete.", bundle: .main, comment: "File operation error for an incomplete request.")
+        case .unsupportedFileType(let path): return String(localized: "Unsupported filesystem object: \(path)", bundle: .main, comment: "File operation error for an unsupported filesystem object.")
+        case .destinationInsideSource: return String(localized: "A directory cannot be copied, moved, or renamed into its own descendant.", bundle: .main, comment: "File operation error when a directory is targeted inside itself.")
         }
     }
 }

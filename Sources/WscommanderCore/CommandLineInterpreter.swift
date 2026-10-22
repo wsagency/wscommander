@@ -178,8 +178,8 @@ public enum CommandLineExecutionError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidOptions: return "Shell execution options are invalid."
-        case .launchFailed(let message): return "Unable to start shell command: \(message)"
+        case .invalidOptions: return String(localized: "Shell execution options are invalid.", bundle: .main, comment: "Shell command error for invalid execution options.")
+        case .launchFailed(let message): return String(localized: "Unable to start shell command: \(message)", bundle: .main, comment: "Shell command error when the shell process cannot be launched.")
         }
     }
 }

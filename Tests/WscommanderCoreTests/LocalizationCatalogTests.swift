@@ -80,9 +80,10 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommandLineBarViewController.swift", "UserCommandBarViewController.swift", "ExternalOpenHandling.swift"
         ]
         let coreFiles = [
-            "ArchiveFormat.swift", "BranchListing.swift", "Checksums.swift", "CommandRegistry.swift", "Core.swift",
-            "DirectoryHotlist.swift", "DirectorySearching.swift", "DirectoryTree.swift", "DirectoryWatching.swift",
-            "DuplicateFinder.swift", "FileInspector.swift"
+            "ArchiveFormat.swift", "BranchListing.swift", "Checksums.swift", "CommandLineInterpreter.swift",
+            "CommandRegistry.swift", "Core.swift", "DirectoryHotlist.swift", "DirectorySearching.swift",
+            "DirectoryTree.swift", "DirectoryWatching.swift", "DuplicateFinder.swift", "FileComparison.swift",
+            "FileEncoding.swift", "FileInspector.swift", "FileOperations.swift", "FileUtilities.swift", "LinkCreation.swift"
         ]
         let catalogURL = appDirectory.appendingPathComponent("Localizable.xcstrings")
         let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
@@ -107,6 +108,10 @@ final class LocalizationCatalogTests: XCTestCase {
         XCTAssertTrue(keys.contains("Exit status: %1$lld%2$@%3$@"), "Missing formatted command status key.")
         XCTAssertTrue(keys.contains("Visited entry count: %1$lld"), "Missing visited-entry count key.")
         XCTAssertTrue(keys.contains("Result count: %1$lld"), "Missing search result count key.")
+        XCTAssertTrue(keys.contains("Command: %1$@"), "Missing command palette command label key.")
+        XCTAssertTrue(keys.contains("Shortcut: %1$@"), "Missing command palette shortcut label key.")
+        XCTAssertTrue(keys.contains("Run internal command %1$@"), "Missing accessible internal-command help key.")
+        XCTAssertTrue(keys.contains("%1$@: %2$@"), "Missing accessible result-label template.")
     }
 
 
