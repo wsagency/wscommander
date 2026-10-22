@@ -12,6 +12,7 @@ private enum SmokePhase: String {
     case search = "search"
     case paneStatus = "pane-status"
     case paneInteractions = "pane-interactions"
+    case appIntents = "app-intents"
 }
 
 private struct OwnedSmokeHome {
@@ -143,7 +144,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs|app-intents]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -584,6 +585,7 @@ private final class AppKitSmoke {
     private var didCompleteExternalOpenSmoke = false
     private var appIntentsSmokeStarted = false
     private var appIntentsSmokeCompleted = false
+    private var appIntentsSmokeStartedAt: Date?
     private var externalURLBeforePaths: [String?]?
     private var cancelSummaryDismissedAt: Date?
     private var networkVolumeSmokeStage = 0
@@ -869,6 +871,37 @@ private final class AppKitSmoke {
                 stopApplication()
             } else if let paneStatusStartedAt, Date().timeIntervalSince(paneStatusStartedAt) > 30 {
                 fail("Pane status phase did not publish the expected summary and capacity: listingGeneration=\(pane.listingSnapshot.generation), loading=\(pane.isListingInProgress), status=\(status).", timer: timer)
+            }
+            return
+        }
+        if requestedPhase == .appIntents {
+            recordSmokePhase("app-intents")
+            let started = appIntentsSmokeStartedAt ?? Date()
+            appIntentsSmokeStartedAt = started
+            guard appDelegate.leftPane != nil, appDelegate.rightPane != nil,
+                  appDelegate.leftPane.listingSnapshot.generation > 0,
+                  appDelegate.rightPane.listingSnapshot.generation > 0,
+                  !appDelegate.leftPane.isListingInProgress,
+                  !appDelegate.rightPane.isListingInProgress,
+                  appDelegate.leftPane.navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
+                  appDelegate.rightPane.navigation.location.localStandardizedURL == rightPath.standardizedFileURL else {
+                if Date().timeIntervalSince(started) > 30 {
+                    fail("App Intents phase did not reach committed initial pane listings.", timer: timer)
+                }
+                return
+            }
+            if !appIntentsSmokeStarted {
+                runCommanderIntentsSmoke(timer: timer)
+                return
+            }
+            if appIntentsSmokeCompleted {
+                finishSmokePhase()
+                succeeded = true
+                print("SMOKE PHASE PASS: app-intents")
+                fflush(stdout)
+                timer.invalidate()
+                utilityModalAutomationTimer?.invalidate()
+                stopApplication()
             }
             return
         }

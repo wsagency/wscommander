@@ -2,18 +2,18 @@
 set -euo pipefail
 
 if [[ ( $# -ne 1 && $# -ne 3 ) || ! -x "$1" ]]; then
-  echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs]" >&2
+  echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs|app-intents]" >&2
   exit 2
 fi
 phase_args=()
 phase_requested=0
 if [[ $# -eq 3 ]]; then
   if [[ "$2" != "--phase" ]]; then
-    echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs]" >&2
+    echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs|app-intents]" >&2
     exit 2
   fi
   case "$3" in
-    pane-sources|pane-status|pane-interactions|search|utility-dialogs)
+    pane-sources|pane-status|pane-interactions|search|utility-dialogs|app-intents)
       phase_args=(--phase "$3")
       phase_requested=1
       ;;
