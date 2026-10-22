@@ -772,6 +772,7 @@
     "Wscommander is not ready to handle this action." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Wscommander nije spreman za ovu radnju." } } } },
     "Choose a local folder in Wscommander first; archive and remote locations cannot be returned as local folders." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Najprije odaberite lokalnu mapu u Wscommanderu; arhivske i udaljene lokacije ne mogu se vratiti kao lokalne mape." } } } },
     "Selected files can only be returned from a local folder. Switch the pane to a local folder in Wscommander." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odabrane datoteke mogu se vratiti samo iz lokalne mape. Prebacite okno na lokalnu mapu u Wscommanderu." } } } },
+    "Open a Wscommander window before requesting its current folder or selected files." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvorite prozor aplikacije Wscommander prije zahtjeva za trenutačnom mapom ili odabranim datotekama." } } } },
     "Open Folder in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori mapu u Wscommanderu" } } } },
     "Reveal in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u Wscommanderu" } } } },
     "Get Current Folder" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Dohvati trenutačnu mapu" } } } },

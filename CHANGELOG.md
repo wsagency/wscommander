@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Guarded pane-returning App Intents until both panes are initialized, bounded Find Files traversal at its result limit, and staged external-archive replacements with backup restoration on failure.
 - Added streaming SHA3-256, SHA3-512 and BLAKE3 checksums, extension-aware standard checksum verification, and XXE encode/decode alongside Base64 and UUE.
 - Parallelized small-file tree copies with bounded per-directory workers and serialized conflict decisions; switched large streaming data to callback-enabled `fcopyfile(COPYFILE_DATA)` while preserving cancellation, progress, metadata, and partial-output behavior.
 - Balanced the Find/Replace, Name mask/Extension mask, and Prefix/Suffix fields in Multi-Rename so paired controls share width and aligned label columns as the window resizes.

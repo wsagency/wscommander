@@ -3,6 +3,39 @@ import XCTest
 @testable import WscommanderCore
 
 final class ExternalArchiverTests: XCTestCase {
+    private final class FailingReplacementFileManager: FileManager {
+        let replacementURL: URL
+        var didFailReplacement = false
+
+        init(replacementURL: URL) { self.replacementURL = replacementURL }
+
+        override func moveItem(at srcURL: URL, to dstURL: URL) throws {
+            if dstURL == replacementURL && !didFailReplacement {
+                didFailReplacement = true
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try super.moveItem(at: srcURL, to: dstURL)
+        }
+    }
+
+    func testReplaceRestoresOriginalWhenInstallingExtractedItemFails() throws {
+        let (root, executable, archive, definition) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let destination = root.appendingPathComponent("out", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let target = destination.appendingPathComponent("dir/space name.txt")
+        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("original contents".utf8).write(to: target)
+        let failingFileManager = FailingReplacementFileManager(replacementURL: target)
+        let backend = try ExternalArchiveBackend(archiveURL: archive, definition: definition, executablePath: executable.path)
+
+        XCTAssertThrowsError(try backend.extract(paths: ["dir/space name.txt"], to: destination, conflict: .replace,
+                                                 progress: nil, fileManager: failingFileManager))
+
+        XCTAssertTrue(failingFileManager.didFailReplacement)
+        XCTAssertEqual(try Data(contentsOf: target), Data("original contents".utf8))
+    }
+
     func testFakeArchiverListsAndExtractsUnicodeSpacedAndLeadingDashNames() throws {
         let (root, executable, archive, definition) = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }

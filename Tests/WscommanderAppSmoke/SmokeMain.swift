@@ -7187,6 +7187,15 @@ private extension AppKitSmoke {
                 guard left.navigation.location.localStandardizedURL == searchRoot.standardizedFileURL,
                       left.cursorEntry?.name == "alpha.txt",
                       left.selectedEntries.contains(where: { $0.name == "alpha.txt" }) else { throw NSError(domain: "CommanderIntentsSmoke", code: 3, userInfo: [NSLocalizedDescriptionKey: "Reveal did not open the parent and put the cursor on the file."]) }
+                let savedLeftPane = appDelegate.leftPane
+                appDelegate.leftPane = nil
+                var readinessErrors: [String] = []
+                do { _ = try await GetCurrentFolderIntent().perform() } catch { readinessErrors.append(error.localizedDescription) }
+                do { _ = try await GetSelectedFilesIntent().perform() } catch { readinessErrors.append(error.localizedDescription) }
+                appDelegate.leftPane = savedLeftPane
+                guard readinessErrors.count == 2, readinessErrors.allSatisfy({ $0.contains("Open a Wscommander window") }) else {
+                    throw NSError(domain: "CommanderIntentsSmoke", code: 21, userInfo: [NSLocalizedDescriptionKey: "Pane-returning intents did not report the localized workspace-readiness error: \(readinessErrors)"])
+                }
                 var current = GetCurrentFolderIntent()
                 current.targetPane = .left
                 guard let currentResult = try await current.perform().value,

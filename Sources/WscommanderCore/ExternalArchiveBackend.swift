@@ -81,6 +81,12 @@ struct ExternalArchiveBackend: ArchiveBackend {
 
     func extract(paths: [String]?, to destination: URL, conflict: ArchiveConflictPolicy,
                  progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws -> ArchiveExtractionResult {
+        try extract(paths: paths, to: destination, conflict: conflict, progress: progress, fileManager: .default)
+    }
+
+    func extract(paths: [String]?, to destination: URL, conflict: ArchiveConflictPolicy,
+                 progress: (@Sendable (String, UInt64, UInt64) -> Void)?,
+                 fileManager: FileManager) throws -> ArchiveExtractionResult {
         let selected = paths.map { Array(Set($0.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 })).sorted() }
         guard (selected ?? []).allSatisfy(Self.safeRelativePath) else {
             throw ExternalArchiveError.unsafePath("selected path")
@@ -127,7 +133,7 @@ struct ExternalArchiveBackend: ArchiveBackend {
                 let relative = String(item.path.dropFirst(staging.path.count + 1))
                 throw ExternalArchiveError.missingExtractedEntry(relative)
             }
-            try Self.moveExtractedItem(item, from: staging, to: destination, conflict: conflict, moved: &moved)
+            try Self.moveExtractedItem(item, from: staging, to: destination, conflict: conflict, moved: &moved, fileManager: fileManager)
         }
         return ArchiveExtractionResult(extracted: moved, skipped: [])
     }
@@ -364,19 +370,33 @@ struct ExternalArchiveBackend: ArchiveBackend {
     }
 
     private static func moveExtractedItem(_ item: URL, from staging: URL, to destination: URL,
-                                          conflict: ArchiveConflictPolicy, moved: inout [String]) throws {
+                                          conflict: ArchiveConflictPolicy, moved: inout [String],
+                                          fileManager: FileManager) throws {
         let relative = item.path.replacingOccurrences(of: staging.path + "/", with: "")
         try validateExtractedTree(item, relativePath: relative)
         let target = destination.appendingPathComponent(relative)
         try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-        if FileManager.default.fileExists(atPath: target.path) {
+        if fileManager.fileExists(atPath: target.path) {
             switch conflict {
             case .fail: throw ArchiveError.conflict(target.path)
             case .skip: return
-            case .replace: try FileManager.default.removeItem(at: target)
+            case .replace:
+                let backup = target.deletingLastPathComponent()
+                    .appendingPathComponent(".wscommander-backup-\(UUID().uuidString)")
+                try fileManager.moveItem(at: target, to: backup)
+                do {
+                    try fileManager.moveItem(at: item, to: target)
+                } catch {
+                    let moveError = error
+                    try fileManager.moveItem(at: backup, to: target)
+                    throw moveError
+                }
+                try? fileManager.removeItem(at: backup)
+                moved.append(relative)
+                return
             }
         }
-        try FileManager.default.moveItem(at: item, to: target)
+        try fileManager.moveItem(at: item, to: target)
         moved.append(relative)
     }
 

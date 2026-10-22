@@ -313,6 +313,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         criteria: SearchCriteria,
         now: Date = Date(),
         calendar: Calendar = .current,
+        maximumMatches: Int? = nil,
         progress: (@Sendable (SearchWalkProgress) -> Void)? = nil
     ) throws -> SearchWalkReport {
         try criteria.validate()
@@ -323,6 +324,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         var seen: Set<String> = []
         var visitedDirectories: Set<SearchDirectoryIdentity> = []
         var skippedLargeArchiveEntries = 0
+        var reachedMatchLimit = maximumMatches.map { $0 <= 0 } ?? false
         let (includePatterns, excludePatterns) = criteria.splitPatterns(criteria.namePatterns)
         let includeMatcher = FileNamePattern.Matcher(patterns: includePatterns)
         let excludeMatcher = FileNamePattern.Matcher(patterns: excludePatterns)
@@ -331,6 +333,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
 
         func visit(_ url: URL, depth: Int) throws {
             try Task.checkCancellation()
+            guard !reachedMatchLimit else { return }
             let path = url.standardizedFileURL.path
             guard seen.insert(path).inserted else { return }
             var linkInfo = stat()
@@ -369,6 +372,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
             } else {
                 try process(url, info: info, isLink: isLink, depth: depth)
             }
+            if reachedMatchLimit { return }
             if mode == S_IFDIR {
                 guard criteria.maximumDepth.map({ depth <= $0 }) ?? true else { return }
                 let identity = SearchDirectoryIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
@@ -380,7 +384,10 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                     issues.append(SearchWalkIssue(url: url, message: error.localizedDescription))
                     return
                 }
-                for name in children { try visit(url.appendingPathComponent(name), depth: depth + 1) }
+                for name in children {
+                    try visit(url.appendingPathComponent(name), depth: depth + 1)
+                    if reachedMatchLimit { break }
+                }
             } else if let detectedArchiveFormat {
                 try visitArchive(url, format: detectedArchiveFormat)
             }
@@ -397,6 +404,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 guard let archive = try makeSearchArchiveView(url: archiveURL, format: format) else { return }
                 for entry in archive.entries {
                     try Task.checkCancellation()
+                    if reachedMatchLimit { break }
                     let entryPath = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                     guard !entryPath.isEmpty else { continue }
                     let name = (entryPath as NSString).lastPathComponent
@@ -540,9 +548,13 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
             )
             matches.append(match)
             progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: url, match: match))
+            if let maximumMatches, matches.count >= maximumMatches { reachedMatchLimit = true }
         }
 
-        for root in roots { try visit(root, depth: 0) }
+        for root in roots {
+            try visit(root, depth: 0)
+            if reachedMatchLimit { break }
+        }
         return SearchWalkReport(matches: matches, inaccessibleDirectories: inaccessible, issues: issues,
                                 visitedCount: visited, skippedLargeArchiveEntries: skippedLargeArchiveEntries)
     }

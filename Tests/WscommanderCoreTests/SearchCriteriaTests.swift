@@ -4,6 +4,19 @@ import XCTest
 @testable import WscommanderCore
 
 final class SearchCriteriaTests: XCTestCase {
+    func testWalkerStopsAfterMaximumMatches() throws {
+        let root = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        for index in 0..<40 {
+            try Data("match".utf8).write(to: root.appendingPathComponent(String(format: "%02d.txt", index)))
+        }
+
+        let report = try SearchCriteria.walk(roots: [root], criteria: SearchCriteria(namePatterns: "*.txt"), maximumMatches: 3)
+
+        XCTAssertEqual(report.matches.count, 3)
+        XCTAssertEqual(report.visitedCount, 4)
+    }
+
     func testNamePatternsExcludeRegexAndMetadataFilters() throws {
         let root = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }

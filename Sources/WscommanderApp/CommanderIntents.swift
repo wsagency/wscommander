@@ -6,11 +6,14 @@ import WscommanderCore
 @MainActor
 protocol CommanderIntentWorkspace: AnyObject {
     func pane(for destination: CommanderPane) -> PaneViewController
+    var isReadyForPaneIntents: Bool { get }
     func handle(_ request: ExternalOpenRequest)
 }
 
 @MainActor
 extension AppDelegate: CommanderIntentWorkspace {
+    var isReadyForPaneIntents: Bool { leftPane != nil && rightPane != nil }
+
     func pane(for destination: CommanderPane) -> PaneViewController {
         switch destination {
         case .active: activePane
@@ -44,6 +47,14 @@ private struct IntentError: LocalizedError {
 @MainActor
 private func pane(for destination: CommanderPane, in workspace: any CommanderIntentWorkspace) -> PaneViewController {
     workspace.pane(for: destination)
+}
+
+@MainActor
+private func readyPane(for destination: CommanderPane, in workspace: any CommanderIntentWorkspace) throws -> PaneViewController {
+    guard workspace.isReadyForPaneIntents else {
+        throw IntentError(String(localized: "Open a Wscommander window before requesting its current folder or selected files.", comment: "App Intent error when the workspace panes have not been initialized."))
+    }
+    return pane(for: destination, in: workspace)
 }
 
 @MainActor
@@ -146,7 +157,7 @@ struct GetCurrentFolderIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<IntentFile> {
-        let url = try localFolder(of: pane(for: targetPane ?? .active, in: commanderWorkspace()))
+        let url = try localFolder(of: readyPane(for: targetPane ?? .active, in: commanderWorkspace()))
         return .result(value: IntentFile(fileURL: url))
     }
 }
@@ -159,7 +170,7 @@ struct GetSelectedFilesIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<[IntentFile]> {
-        .result(value: try intentFiles(for: pane(for: targetPane ?? .active, in: commanderWorkspace())))
+        .result(value: try intentFiles(for: readyPane(for: targetPane ?? .active, in: commanderWorkspace())))
     }
 }
 
@@ -202,10 +213,10 @@ struct FindFilesIntent: AppIntent {
             maximumDepth: includeSubfolders ? nil : 0,
             searchArchives: false
         )
-        let report = try SearchCriteria.walk(roots: [try intentFileURL(folder)], criteria: criteria)
+        let report = try SearchCriteria.walk(roots: [try intentFileURL(folder)], criteria: criteria, maximumMatches: limit)
         try Task.checkCancellation()
-        let values = report.matches.prefix(limit).map { IntentFile(fileURL: $0.url) }
-        return .result(value: Array(values))
+        let values = report.matches.map { IntentFile(fileURL: $0.url) }
+        return .result(value: values)
     }
 }
 
