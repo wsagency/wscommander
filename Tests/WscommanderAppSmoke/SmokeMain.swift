@@ -6961,6 +6961,59 @@ private func runSecondaryAccessibilityAuditSmoke(home: URL) throws {
         if rightMargin < 19.5 {
             violationLines.append("Batch Rename: Apply button has only \(rightMargin) pt trailing margin")
         }
+        let pairedFields = [
+            ("batch-rename-find", "batch-rename-replace"),
+            ("batch-rename-name-mask", "batch-rename-extension-mask"),
+            ("batch-rename-prefix", "batch-rename-suffix")
+        ]
+        var leftLabelOrigins: [CGFloat] = []
+        var rightLabelOrigins: [CGFloat] = []
+        var leftFieldOrigins: [CGFloat] = []
+        var rightFieldOrigins: [CGFloat] = []
+        for (leftID, rightID) in pairedFields {
+            guard let leftField = findSmokeView(leftID, in: content),
+                  let rightField = findSmokeView(rightID, in: content),
+                  let leftGroup = leftField.superview as? NSStackView,
+                  let rightGroup = rightField.superview as? NSStackView,
+                  let leftLabel = leftGroup.arrangedSubviews.first as? NSTextField,
+                  let rightLabel = rightGroup.arrangedSubviews.first as? NSTextField else {
+                violationLines.append("Batch Rename: paired field group is missing its label or field")
+                continue
+            }
+            let leftGroupFrame = leftGroup.convert(leftGroup.bounds, to: content)
+            let rightGroupFrame = rightGroup.convert(rightGroup.bounds, to: content)
+            let leftFieldFrame = leftField.convert(leftField.bounds, to: content)
+            let rightFieldFrame = rightField.convert(rightField.bounds, to: content)
+            let leftLabelFrame = leftLabel.convert(leftLabel.bounds, to: content)
+            let rightLabelFrame = rightLabel.convert(rightLabel.bounds, to: content)
+            if abs(leftGroupFrame.width - rightGroupFrame.width) > 0.5
+                || abs(leftFieldFrame.width - rightFieldFrame.width) > 0.5 {
+                violationLines.append("Batch Rename: paired fields \(leftID) and \(rightID) have unequal widths")
+            }
+            if abs(leftLabelFrame.width - rightLabelFrame.width) > 0.5 {
+                violationLines.append("Batch Rename: paired field labels have unequal column widths")
+            }
+            leftLabelOrigins.append(leftLabelFrame.minX)
+            rightLabelOrigins.append(rightLabelFrame.minX)
+            leftFieldOrigins.append(leftFieldFrame.minX)
+            rightFieldOrigins.append(rightFieldFrame.minX)
+        }
+        if let leftMinimum = leftLabelOrigins.min(), let leftMaximum = leftLabelOrigins.max(),
+           leftMaximum - leftMinimum > 0.5 {
+            violationLines.append("Batch Rename: left-column labels do not align")
+        }
+        if let rightMinimum = rightLabelOrigins.min(), let rightMaximum = rightLabelOrigins.max(),
+           rightMaximum - rightMinimum > 0.5 {
+            violationLines.append("Batch Rename: right-column labels do not align")
+        }
+        if let leftMinimum = leftFieldOrigins.min(), let leftMaximum = leftFieldOrigins.max(),
+           leftMaximum - leftMinimum > 0.5 {
+            violationLines.append("Batch Rename: left-column fields do not align")
+        }
+        if let rightMinimum = rightFieldOrigins.min(), let rightMaximum = rightFieldOrigins.max(),
+           rightMaximum - rightMinimum > 0.5 {
+            violationLines.append("Batch Rename: right-column fields do not align")
+        }
     } else {
         violationLines.append("Batch Rename: layout controls required by the geometry audit are missing")
     }

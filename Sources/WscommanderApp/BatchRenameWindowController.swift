@@ -216,6 +216,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         prefixField.setAccessibilityIdentifier("batch-rename-prefix")
         prefixField.placeholderString = String(localized: "Prefix", comment: "Placeholder for text to prepend to each filename.")
         suffixField.placeholderString = String(localized: "Suffix", comment: "Placeholder for text to append to each filename.")
+        suffixField.setAccessibilityIdentifier("batch-rename-suffix")
         nameMaskField.placeholderString = String(localized: "Name mask ([N]_[C])", comment: "Filename mask placeholder; [N] and [C] are mask syntax tokens.")
         extensionMaskField.placeholderString = String(localized: "Extension mask ([E])", comment: "Extension mask placeholder; [E] is a mask syntax token.")
         nameMaskField.setAccessibilityIdentifier("batch-rename-name-mask")
@@ -281,10 +282,24 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         table.setAccessibilityIdentifier("batch-rename-preview-table")
         table.setAccessibilityLabel(String(localized: "Rename preview", comment: "Accessibility label for the batch rename preview table."))
 
-        let findRow = NSStackView(views: [fieldGroup(String(localized: "Find", comment: "Find-text control label in batch rename."), findField), fieldGroup(String(localized: "Replace", comment: "Replacement-text control label in batch rename."), replaceField)])
+        let findGroup = fieldGroup(String(localized: "Find", comment: "Find-text control label in batch rename."), findField)
+        let replaceGroup = fieldGroup(String(localized: "Replace", comment: "Replacement-text control label in batch rename."), replaceField)
+        let findRow = NSStackView(views: [findGroup, replaceGroup])
         let replaceOptionsRow = NSStackView(views: [regexToggle, caseSensitiveToggle, firstOnlyToggle, includeExtensionToggle])
-        let maskRow = NSStackView(views: [fieldGroup(String(localized: "Name mask", comment: "Filename mask control label."), nameMaskField), fieldGroup(String(localized: "Extension mask", comment: "Extension mask control label."), extensionMaskField)])
-        let affixRow = NSStackView(views: [fieldGroup(String(localized: "Prefix", comment: "Prefix control label."), prefixField), fieldGroup(String(localized: "Suffix", comment: "Suffix control label."), suffixField)])
+        let nameMaskGroup = fieldGroup(String(localized: "Name mask", comment: "Filename mask control label."), nameMaskField)
+        let extensionMaskGroup = fieldGroup(String(localized: "Extension mask", comment: "Extension mask control label."), extensionMaskField)
+        let maskRow = NSStackView(views: [nameMaskGroup, extensionMaskGroup])
+        let prefixGroup = fieldGroup(String(localized: "Prefix", comment: "Prefix control label."), prefixField)
+        let suffixGroup = fieldGroup(String(localized: "Suffix", comment: "Suffix control label."), suffixField)
+        let affixRow = NSStackView(views: [prefixGroup, suffixGroup])
+        let pairedGroups = [(findGroup, replaceGroup), (nameMaskGroup, extensionMaskGroup), (prefixGroup, suffixGroup)]
+        let pairedLabels = pairedGroups.flatMap { pair in
+            [pair.0.arrangedSubviews.first, pair.1.arrangedSubviews.first].compactMap { $0 as? NSTextField }
+        }
+        let pairedLabelWidth = pairedLabels.map(\.fittingSize.width).max() ?? 0
+        let pairedLabelWidthConstraints = pairedLabels.map {
+            $0.widthAnchor.constraint(equalToConstant: pairedLabelWidth)
+        }
         let transformRow = NSStackView(views: [fieldGroup(String(localized: "Basename", comment: "Filename basename transform control label."), basenameChoice), fieldGroup(String(localized: "Extension", comment: "File extension transform control label."), extensionChoice)])
         let presetRow = NSStackView(views: [fieldGroup(String(localized: "Preset", comment: "Saved rename preset selector label."), presetChoice), fieldGroup(String(localized: "Preset name", comment: "Rename preset name label."), presetNameField), savePresetButton, deletePresetButton])
         let counterRow = NSStackView(views: [counterToggle, fieldGroup(String(localized: "Start", comment: "Counter start value label."), counterStartField), fieldGroup(String(localized: "Step", comment: "Counter increment label."), counterStepField), fieldGroup(String(localized: "Zero-pad width", comment: "Counter zero-padding width label."), counterWidthField), counterResetToggle])
@@ -367,6 +382,12 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
             stack.trailingAnchor.constraint(equalTo: window!.contentView!.trailingAnchor),
             stack.topAnchor.constraint(equalTo: window!.contentView!.topAnchor),
             stack.bottomAnchor.constraint(equalTo: window!.contentView!.bottomAnchor),
+            findGroup.widthAnchor.constraint(equalTo: replaceGroup.widthAnchor),
+            nameMaskGroup.widthAnchor.constraint(equalTo: extensionMaskGroup.widthAnchor),
+            prefixGroup.widthAnchor.constraint(equalTo: suffixGroup.widthAnchor),
+            findField.widthAnchor.constraint(equalTo: replaceField.widthAnchor),
+            nameMaskField.widthAnchor.constraint(equalTo: extensionMaskField.widthAnchor),
+            prefixField.widthAnchor.constraint(equalTo: suffixField.widthAnchor),
             findRow.heightAnchor.constraint(equalToConstant: 36),
             presetRow.heightAnchor.constraint(equalToConstant: 36),
             replaceOptionsRow.heightAnchor.constraint(equalToConstant: 30),
@@ -397,7 +418,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
             deletePresetButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
             previewOrderChoice.widthAnchor.constraint(equalToConstant: 160),
             editNamesButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 160)
-        ])
+        ] + pairedLabelWidthConstraints)
     }
 
     private func fieldGroup(_ title: String, _ control: NSView) -> NSStackView {
