@@ -32,19 +32,19 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     private var root: URL
     private var selectedRoots: [URL] = []
     private let queryField = NSSearchField()
-    private let modeChoice = NSSegmentedControl(labels: ["Complete", "Indexed"], trackingMode: .selectOne, target: nil, action: nil)
+    private let modeChoice = NSSegmentedControl(labels: [String(localized: "Complete", comment: "Complete filesystem search mode."), String(localized: "Indexed", comment: "Spotlight indexed search mode.")], trackingMode: .selectOne, target: nil, action: nil)
     private let commandDispatcher: CommandDispatcher
     private let table = SearchResultsTableView()
     private let rootChoice = NSPopUpButton()
-    private let regexNameButton = NSButton(checkboxWithTitle: "Regular expression name", target: nil, action: nil)
+    private let regexNameButton = NSButton(checkboxWithTitle: String(localized: "Regular expression name", comment: "Search option to interpret the filename pattern as a regular expression."), target: nil, action: nil)
     private let nameRegexField = NSTextField(string: "")
     private let contentField = NSTextField(string: "")
-    private let contentEnabledButton = NSButton(checkboxWithTitle: "Find text", target: nil, action: nil)
-    private let notContainingButton = NSButton(checkboxWithTitle: "NOT containing", target: nil, action: nil)
-    private let contentRegexButton = NSButton(checkboxWithTitle: "Regular expression", target: nil, action: nil)
-    private let caseSensitiveButton = NSButton(checkboxWithTitle: "Case sensitive", target: nil, action: nil)
-    private let wholeWordsButton = NSButton(checkboxWithTitle: "Whole words", target: nil, action: nil)
-    private let searchArchivesButton = NSButton(checkboxWithTitle: "Search in archives", target: nil, action: nil)
+    private let contentEnabledButton = NSButton(checkboxWithTitle: String(localized: "Find text", comment: "Search option to search file contents."), target: nil, action: nil)
+    private let notContainingButton = NSButton(checkboxWithTitle: String(localized: "NOT containing", comment: "Search option to find files that do not contain the text."), target: nil, action: nil)
+    private let contentRegexButton = NSButton(checkboxWithTitle: String(localized: "Regular expression", comment: "Search option to interpret content query as a regular expression."), target: nil, action: nil)
+    private let caseSensitiveButton = NSButton(checkboxWithTitle: String(localized: "Case sensitive", comment: "Search option to match letter case."), target: nil, action: nil)
+    private let wholeWordsButton = NSButton(checkboxWithTitle: String(localized: "Whole words", comment: "Search option to match whole words only."), target: nil, action: nil)
+    private let searchArchivesButton = NSButton(checkboxWithTitle: String(localized: "Search in archives", comment: "Search option to search supported archive contents."), target: nil, action: nil)
     private let encodingChoice = NSPopUpButton()
     private let depthField = NSTextField(string: "")
     private let minimumSizeField = NSTextField(string: "")
@@ -54,22 +54,22 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     private let modifiedBeforeField = NSTextField(string: "")
     private let notOlderField = NSTextField(string: "")
     private let ageUnitChoice = NSPopUpButton()
-    private let hiddenButton = NSButton(checkboxWithTitle: "Hidden", target: nil, action: nil)
-    private let symlinkButton = NSButton(checkboxWithTitle: "Symlink", target: nil, action: nil)
-    private let executableButton = NSButton(checkboxWithTitle: "Executable", target: nil, action: nil)
-    private let filesOnlyButton = NSButton(checkboxWithTitle: "Files only", target: nil, action: nil)
-    private let directoriesOnlyButton = NSButton(checkboxWithTitle: "Directories only", target: nil, action: nil)
-    private let templateButton = NSButton(title: "Save Template…", target: nil, action: nil)
-    private let loadTemplateButton = NSButton(title: "Load Template…", target: nil, action: nil)
+    private let hiddenButton = NSButton(checkboxWithTitle: String(localized: "Hidden", comment: "Search filter for hidden files."), target: nil, action: nil)
+    private let symlinkButton = NSButton(checkboxWithTitle: String(localized: "Symlink", comment: "Search filter for symbolic links."), target: nil, action: nil)
+    private let executableButton = NSButton(checkboxWithTitle: String(localized: "Executable", comment: "Search filter for executable files."), target: nil, action: nil)
+    private let filesOnlyButton = NSButton(checkboxWithTitle: String(localized: "Files only", comment: "Search filter limiting results to files."), target: nil, action: nil)
+    private let directoriesOnlyButton = NSButton(checkboxWithTitle: String(localized: "Directories only", comment: "Search filter limiting results to directories."), target: nil, action: nil)
+    private let templateButton = NSButton(title: String(localized: "Save Template…", comment: "Save the current search criteria as a template."), target: nil, action: nil)
+    private let loadTemplateButton = NSButton(title: String(localized: "Load Template…", comment: "Load a saved search template."), target: nil, action: nil)
     var revealHandler: ((URL) -> Void)? {
-        didSet { revealButton.title = revealHandler == nil ? "Reveal in Finder" : "Reveal in Pane" }
+        didSet { revealButton.title = revealHandler == nil ? String(localized: "Reveal in Finder", comment: "Reveal a search result in Finder.") : String(localized: "Reveal in Pane", comment: "Reveal a search result in the active pane.") }
     }
     var revealArchiveHandler: ((URL, String, String) -> Void)?
-    private let status = NSTextField(labelWithString: "Enter a query to search this folder and its descendants.")
+    private let status = NSTextField(labelWithString: String(localized: "Enter a query to search this folder and its descendants.", comment: "Initial search status prompt."))
     private let progress = NSProgressIndicator()
-    private let searchButton = NSButton(title: "Search", target: nil, action: nil)
-    private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
-    private let revealButton = NSButton(title: "Reveal in Finder", target: nil, action: nil)
+    private let searchButton = NSButton(title: String(localized: "Search", comment: "Start searching for files."), target: nil, action: nil)
+    private let cancelButton = NSButton(title: String(localized: "Cancel", comment: "Cancel an operation."), target: nil, action: nil)
+    private let revealButton = NSButton(title: String(localized: "Reveal in Finder", comment: "Reveal a search result in Finder."), target: nil, action: nil)
     private var results: [SearchDisplayResult] = []
     var hasSelectedResult: Bool {
         results.indices.contains(table.clickedRow) || results.indices.contains(table.selectedRow)
@@ -104,9 +104,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     init(root: URL, commandDispatcher: CommandDispatcher) {
         self.root = root.standardizedFileURL
         self.commandDispatcher = commandDispatcher
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 520), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Search"
-        window.minSize = NSSize(width: 620, height: 380)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 850, height: 520), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = String(localized: "Search", comment: "Search window title.")
+        window.minSize = NSSize(width: 830, height: 380)
         super.init(window: window)
         window.delegate = self
         table.routeCommand = { [weak commandDispatcher] event in
@@ -130,7 +130,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         searchGeneration = UUID()
         cancelSearch()
         self.root = root.standardizedFileURL
-        status.stringValue = "Search root: \(self.root.path)"
+        status.stringValue = String(localized: "Search root: \(self.root.path)", comment: "Search status with the root folder path.")
     }
 
     func setSelectedRoots(_ roots: [URL]) {
@@ -183,7 +183,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     }
 
     private func buildInterface() {
-        queryField.placeholderString = "Name patterns (include | exclude)"
+        queryField.placeholderString = String(localized: "Name patterns (include | exclude)", comment: "Search field placeholder describing include and exclude filename patterns.")
         queryField.stringValue = "*"
         queryField.setAccessibilityIdentifier("search-query-field")
         queryField.target = self
@@ -193,19 +193,30 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         modeChoice.target = self
         modeChoice.action = #selector(modeChanged(_:))
         rootChoice.setAccessibilityIdentifier("search-root-choice")
-        rootChoice.addItems(withTitles: ["Active pane", "Selected directories", "All local volumes"])
+        rootChoice.addItems(withTitles: [
+            String(localized: "Active pane", comment: "Search root selection."),
+            String(localized: "Selected directories", comment: "Search root selection."),
+            String(localized: "All local volumes", comment: "Search root selection.")
+        ])
         rootChoice.item(at: 1)?.isEnabled = false
         contentField.setAccessibilityIdentifier("search-content-field")
         searchArchivesButton.setAccessibilityIdentifier("search-archives-checkbox")
-        encodingChoice.addItems(withTitles: ["UTF-8", "UTF-16 LE", "UTF-16 BE", "Latin-1", "Windows-1252"])
-        sizeUnitChoice.addItems(withTitles: ["Bytes", "KiB", "MiB", "GiB"])
-        ageUnitChoice.addItems(withTitles: ["Minutes", "Hours", "Days", "Weeks", "Months", "Years"])
+        encodingChoice.addItems(withTitles: ["UTF-8", "UTF-16 LE", "UTF-16 BE", String(localized: "Latin-1", comment: "Text encoding option."), "Windows-1252"])
+        sizeUnitChoice.addItems(withTitles: [String(localized: "Bytes", comment: "File size unit."), "KiB", "MiB", "GiB"])
+        ageUnitChoice.addItems(withTitles: [
+            String(localized: "Minutes", comment: "Search time interval unit."),
+            String(localized: "Hours", comment: "Search time interval unit."),
+            String(localized: "Days", comment: "Search time interval unit."),
+            String(localized: "Weeks", comment: "Search time interval unit."),
+            String(localized: "Months", comment: "Search time interval unit."),
+            String(localized: "Years", comment: "Search time interval unit.")
+        ])
 
         for (identifier, title, width) in [
-            ("name", "Name", CGFloat(230)),
-            ("location", "Path", CGFloat(330)),
-            ("size", "Size", CGFloat(90)),
-            ("date", "Date modified", CGFloat(130))
+            ("name", String(localized: "Name", comment: "Search results name column heading."), CGFloat(230)),
+            ("location", String(localized: "Path", comment: "Search results path column heading."), CGFloat(330)),
+            ("size", String(localized: "Size", comment: "Search results size column heading."), CGFloat(90)),
+            ("date", String(localized: "Date modified", comment: "Search results modification date column heading."), CGFloat(130))
         ] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
             column.title = title
@@ -220,11 +231,11 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
 
         searchButton.target = self
         searchButton.action = #selector(startSearch(_:))
-        revealButton.title = "Go to File"
+        revealButton.title = String(localized: "Go to File", comment: "Navigate to the selected search result.")
         revealButton.target = self
         revealButton.action = #selector(goToFile(_:))
         revealButton.setAccessibilityIdentifier("search-go-to-file")
-        cancelButton.title = "Stop"
+        cancelButton.title = String(localized: "Stop", comment: "Stop the current search.")
         cancelButton.target = self
         cancelButton.action = #selector(cancelSearchAction(_:))
         cancelButton.setAccessibilityIdentifier("search-stop-button")
@@ -247,13 +258,13 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         let textRow = row([contentEnabledButton, contentField, notContainingButton])
         let contentOptions = row([nameRegexField, caseSensitiveButton, wholeWordsButton, contentRegexButton, encodingChoice])
         let advancedRow = row([
-            NSTextField(labelWithString: "Depth"), depthField,
-            NSTextField(labelWithString: "Min size"), minimumSizeField,
-            NSTextField(labelWithString: "Max size"), maximumSizeField,
+            NSTextField(labelWithString: String(localized: "Depth", comment: "Maximum search depth label.")), depthField,
+            NSTextField(labelWithString: String(localized: "Min size", comment: "Minimum file size filter label.")), minimumSizeField,
+            NSTextField(labelWithString: String(localized: "Max size", comment: "Maximum file size filter label.")), maximumSizeField,
             sizeUnitChoice,
-            NSTextField(labelWithString: "Modified after"), modifiedAfterField,
-            NSTextField(labelWithString: "Before"), modifiedBeforeField,
-            NSTextField(labelWithString: "Not older than"), notOlderField,
+            NSTextField(labelWithString: String(localized: "Modified after", comment: "Filter for files modified after a date.")), modifiedAfterField,
+            NSTextField(labelWithString: String(localized: "Before", comment: "Filter for files modified before a date.")), modifiedBeforeField,
+            NSTextField(labelWithString: String(localized: "Not older than", comment: "Filter for a maximum file age.")), notOlderField,
             ageUnitChoice
         ])
         let attributesRow = row([hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton])
@@ -265,11 +276,15 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         let advancedStack = NSStackView(views: [advancedRow, attributesRow])
         advancedStack.orientation = .vertical
         advancedStack.spacing = 10
-        let indexedStack = NSStackView(views: [NSTextField(labelWithString: "Spotlight indexed search is eventually consistent.")])
+        let indexedStack = NSStackView(views: [NSTextField(labelWithString: String(localized: "Spotlight indexed search is eventually consistent.", comment: "Explanation that Spotlight results may be delayed."))])
         indexedStack.orientation = .vertical
         let tabs = NSTabView()
         tabs.setAccessibilityIdentifier("search-tabs")
-        for (name, view) in [("General", generalStack), ("Advanced", advancedStack), ("Indexed", indexedStack)] {
+        for (name, view) in [
+            (String(localized: "General", comment: "Search tab title."), generalStack),
+            (String(localized: "Advanced", comment: "Search tab title."), advancedStack),
+            (String(localized: "Indexed", comment: "Search tab title for Spotlight search options."), indexedStack)
+        ] {
             let item = NSTabViewItem(identifier: name)
             item.label = name
             item.view = view
@@ -299,13 +314,14 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             contentField.widthAnchor.constraint(greaterThanOrEqualToConstant: 220),
             depthField.widthAnchor.constraint(equalToConstant: 56),
             minimumSizeField.widthAnchor.constraint(equalToConstant: 72),
-            maximumSizeField.widthAnchor.constraint(equalToConstant: 72)
+            maximumSizeField.widthAnchor.constraint(equalToConstant: 72),
+            nameRegexField.widthAnchor.constraint(equalToConstant: 240)
         ])
-        contentField.placeholderString = "Text to find"
-        nameRegexField.placeholderString = "Filename regex"
-        depthField.placeholderString = "Unlimited"
-        minimumSizeField.placeholderString = "Any"
-        maximumSizeField.placeholderString = "Any"
+        contentField.placeholderString = String(localized: "Text to find", comment: "Search field placeholder for text content.")
+        nameRegexField.placeholderString = String(localized: "Filename regex", comment: "Search field placeholder for a filename regular expression.")
+        depthField.placeholderString = String(localized: "Unlimited", comment: "Search depth placeholder indicating no limit.")
+        minimumSizeField.placeholderString = String(localized: "Any", comment: "Search size placeholder indicating no minimum.")
+        maximumSizeField.placeholderString = String(localized: "Any", comment: "Search size placeholder indicating no maximum.")
         modifiedAfterField.placeholderString = "YYYY-MM-DD"
         modifiedBeforeField.placeholderString = "YYYY-MM-DD"
         notOlderField.placeholderString = "N"
@@ -315,9 +331,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
 
     private func updateModeStatus() {
         if modeChoice.selectedSegment == 1 {
-            status.stringValue = "Indexed Spotlight search is eventually consistent. Root: \(root.path)"
+            status.stringValue = String(localized: "Indexed Spotlight search is eventually consistent. Root: \(root.path)", comment: "Search status for Spotlight search, including the root folder.")
         } else {
-            status.stringValue = "Complete filesystem search. Root: \(root.path)"
+            status.stringValue = String(localized: "Complete filesystem search. Root: \(root.path)", comment: "Search status for complete filesystem search, including the root folder.")
         }
         searchArchivesButton.isEnabled = modeChoice.selectedSegment == 0
     }
@@ -345,13 +361,13 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         let patterns = queryField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let contentText = contentField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !patterns.isEmpty || (contentEnabledButton.state == .on && !contentText.isEmpty) else {
-            status.stringValue = "Enter name patterns or text to find."
+            status.stringValue = String(localized: "Enter name patterns or text to find.", comment: "Validation message when a search has no filename or content query.")
             return
         }
         let criteria: SearchCriteria
         do { criteria = try makeCriteria(patterns: patterns.isEmpty ? "*" : patterns, contentText: contentText) }
         catch {
-            status.stringValue = "Invalid search criteria: \(error.localizedDescription)"
+            status.stringValue = String(localized: "Invalid search criteria: \(error.localizedDescription)", comment: "Search validation error with its reason.")
             return
         }
         persistCurrentCriteria()
@@ -364,8 +380,8 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         setSearching(true)
         let indexed = modeChoice.selectedSegment == 1
         status.stringValue = indexed
-            ? "Searching the Spotlight index (eventually consistent)…"
-            : "Searching the filesystem…"
+            ? String(localized: "Searching the Spotlight index (eventually consistent)…", comment: "Progress status while searching the Spotlight index.")
+            : String(localized: "Searching the filesystem…", comment: "Progress status while searching the filesystem.")
         let roots = selectedSearchRoots()
         let searchRoot = root
         let request = DirectorySearchRequest(root: searchRoot, query: contentText.isEmpty ? patterns : contentText, includeContents: contentEnabledButton.state == .on)
@@ -384,7 +400,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                         relay.submit(update) { [weak self] progress in
                             Task { @MainActor [weak self] in
                                 guard let self, self.searchGeneration == generation else { return }
-                                self.status.stringValue = "Indexed search: \(progress.matchCount) results so far…"
+                                self.status.stringValue = String(localized: "Indexed search: \(progress.matchCount) results so far…", comment: "Search progress with current Spotlight result count.")
                             }
                         }
                     }
@@ -407,7 +423,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                                     if !batch.isEmpty {
                                         self.table.insertRows(at: IndexSet(integersIn: start..<self.results.count), withAnimation: [])
                                     }
-                                    self.status.stringValue = "Visited \(visited) entries · \(count) results…"
+                                    let visitedStatus = String(localized: "Visited entry count: \(visited)", comment: "Search progress count of filesystem entries visited.")
+                                    let resultStatus = String(localized: "Result count: \(count)", comment: "Search progress count of matching results.")
+                                    self.status.stringValue = String.localizedStringWithFormat(String(localized: "%1$@ · %2$@…", comment: "Search progress status combining visited-entry and result counts."), visitedStatus, resultStatus)
                                 }
                             }
                         }
@@ -447,10 +465,10 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 }
                 table.reloadData()
                 setSearching(false)
-                let method = indexed ? "Indexed results (eventually consistent)" : "Complete results"
-                let issueSummary = report.issues.isEmpty ? "" : " · \(report.issues.count) search issues"
-                status.stringValue = "\(results.count) results · \(method)" +
-                    (skippedArchiveEntries > 0 ? " · \(skippedArchiveEntries) large archive entries skipped (>16 MiB)" : "") +
+                let method = indexed ? String(localized: "Indexed results (eventually consistent)", comment: "Description of results from Spotlight search.") : String(localized: "Complete results", comment: "Description of complete filesystem results.")
+                let issueSummary = report.issues.isEmpty ? "" : String(localized: " · \(report.issues.count) search issues", comment: "Summary count of search issues.")
+                status.stringValue = String(localized: "\(results.count) results · \(method)", comment: "Completed search result count and search method.") +
+                    (skippedArchiveEntries > 0 ? String(localized: " · \(skippedArchiveEntries) large archive entries skipped (>16 MiB)", comment: "Search status with number of skipped large archive entries.") : "") +
                     issueSummary
                 status.toolTip = report.issues.map { "\($0.url.path): \($0.message)" }.joined(separator: "\n")
                 searchTask = nil
@@ -460,7 +478,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 guard searchGeneration == generation else { return }
                 progressRelay.finish()
                 setSearching(false)
-                status.stringValue = "Search stopped."
+                status.stringValue = String(localized: "Search stopped.", comment: "Status after stopping a search.")
                 searchTask = nil
                 completedSearchGeneration &+= 1
                 publishReadiness()
@@ -468,7 +486,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 guard searchGeneration == generation else { return }
                 progressRelay.finish()
                 setSearching(false)
-                status.stringValue = "Search failed: \(error.localizedDescription)"
+                status.stringValue = String(localized: "Search failed: \(error.localizedDescription)", comment: "Search failure status with its reason.")
                 searchTask = nil
                 completedSearchGeneration &+= 1
                 publishReadiness()
@@ -563,19 +581,19 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
 
     @objc private func saveTemplate(_ sender: Any?) {
         let alert = NSAlert()
-        alert.messageText = "Save Search Template"
+        alert.messageText = String(localized: "Save Search Template", comment: "Alert title for saving a search template.")
         let name = NSTextField(string: "")
-        name.placeholderString = "Template name"
+        name.placeholderString = String(localized: "Template name", comment: "Placeholder for the search template name.")
         name.frame = NSRect(x: 0, y: 0, width: 260, height: 24)
         alert.accessoryView = name
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: String(localized: "Save", comment: "Save the current search template."))
+        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel saving a search template."))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         do {
             try SearchTemplateStore.applicationSupportStore().save(currentCriteria(), named: name.stringValue)
-            status.stringValue = "Saved template “\(name.stringValue)”"
+            status.stringValue = String(localized: "Saved template “\(name.stringValue)”", comment: "Status after saving a search template.")
         } catch {
-            status.stringValue = "Could not save template: \(error.localizedDescription)"
+            status.stringValue = String(localized: "Could not save template: \(error.localizedDescription)", comment: "Error status when saving a search template.")
         }
     }
 
@@ -583,20 +601,20 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         do {
             let store = try SearchTemplateStore.applicationSupportStore()
             let names = try store.names()
-            guard !names.isEmpty else { status.stringValue = "No saved search templates."; return }
+            guard !names.isEmpty else { status.stringValue = String(localized: "No saved search templates.", comment: "Status when no search templates are available."); return }
             let alert = NSAlert()
-            alert.messageText = "Load Search Template"
+            alert.messageText = String(localized: "Load Search Template", comment: "Alert title for loading a search template.")
             let choice = NSPopUpButton()
             choice.addItems(withTitles: names)
             choice.frame = NSRect(x: 0, y: 0, width: 260, height: 26)
             alert.accessoryView = choice
-            alert.addButton(withTitle: "Load")
-            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: String(localized: "Load", comment: "Load the selected search template."))
+            alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel loading a search template."))
             guard alert.runModal() == .alertFirstButtonReturn,
                   let criteria = try store.load(named: choice.titleOfSelectedItem ?? "") else { return }
             apply(criteria)
         } catch {
-            status.stringValue = "Could not load templates: \(error.localizedDescription)"
+            status.stringValue = String(localized: "Could not load templates: \(error.localizedDescription)", comment: "Error status when loading search templates.")
         }
     }
 
@@ -635,7 +653,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
 
     private func persistCurrentCriteria() {
         do { try SearchTemplateStore.applicationSupportStore().saveLast(currentCriteria()) }
-        catch { status.stringValue = "Could not remember search criteria: \(error.localizedDescription)" }
+        catch { status.stringValue = String(localized: "Could not remember search criteria: \(error.localizedDescription)", comment: "Error status when saving the last used search criteria.") }
     }
 
     @objc private func goToFile(_ sender: Any?) {

@@ -10,13 +10,13 @@ public enum DirectoryHotlistError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidEntry:
-            return "A hotlist entry must have a nonempty name and path."
+            return String(localized: "A hotlist entry must have a nonempty name and path.", bundle: .main, comment: "Hotlist error for an entry without a name or path.")
         case .invalidIndex(let index):
-            return "The hotlist index is out of range: \(index)."
+            return String(localized: "The hotlist index is out of range: \(index).", bundle: .main, comment: "Hotlist error for an invalid entry index.")
         case .unsupportedSchemaVersion(let version):
-            return "Unsupported directory hotlist schema version: \(version)."
+            return String(localized: "Unsupported directory hotlist schema version: \(version).", bundle: .main, comment: "Hotlist error for an unsupported document schema version.")
         case .invalidDocument:
-            return "The directory hotlist document is invalid."
+            return String(localized: "The directory hotlist document is invalid.", bundle: .main, comment: "Hotlist error for an invalid persisted document.")
         }
     }
 }

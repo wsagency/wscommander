@@ -99,26 +99,26 @@ final class CommanderUtilityMenus: NSObject {
             return true
         }
     }
-    private func showError(_ error: Error) { alert("Operation Failed", error.localizedDescription) }
+    private func showError(_ error: Error) { alert(String(localized: "Operation Failed", comment: "Alert title for a failed utility operation."), error.localizedDescription) }
     private func alert(_ title: String, _ message: String) {
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = message; alert.alertStyle = .informational
-        let button = alert.addButton(withTitle: "OK"); button.setAccessibilityIdentifier("utility-alert-ok")
+        let button = alert.addButton(withTitle: String(localized: "OK", comment: "Dismiss a utility alert.")); button.setAccessibilityIdentifier("utility-alert-ok")
         alert.runModal()
     }
     private func prompt(_ title: String, message: String, value: String = "") -> String? {
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = message; alert.alertStyle = .informational
         let field = NSTextField(string: value); field.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
         field.setAccessibilityIdentifier("utility-prompt-field"); alert.accessoryView = field
-        let accept = alert.addButton(withTitle: "OK"); accept.setAccessibilityIdentifier("utility-prompt-accept")
-        let cancel = alert.addButton(withTitle: "Cancel"); cancel.setAccessibilityIdentifier("utility-prompt-cancel")
+        let accept = alert.addButton(withTitle: String(localized: "OK", comment: "Confirm a utility prompt.")); accept.setAccessibilityIdentifier("utility-prompt-accept")
+        let cancel = alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel a utility prompt.")); cancel.setAccessibilityIdentifier("utility-prompt-cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }; return field.stringValue
     }
     private func chooseSyncDirection() -> SyncDirection? {
-        let alert = NSAlert(); alert.messageText = "Synchronize Directories"; alert.informativeText = "Choose the direction for planned operations."
-        let leftToRight = alert.addButton(withTitle: "Left to Right"); leftToRight.setAccessibilityIdentifier("utility-sync-direction-left")
-        let rightToLeft = alert.addButton(withTitle: "Right to Left"); rightToLeft.setAccessibilityIdentifier("utility-sync-direction-right")
-        let both = alert.addButton(withTitle: "Both"); both.setAccessibilityIdentifier("utility-sync-direction-both")
-        alert.addButton(withTitle: "Cancel")
+        let alert = NSAlert(); alert.messageText = String(localized: "Synchronize Directories", comment: "Alert title for choosing a directory synchronization direction."); alert.informativeText = String(localized: "Choose the direction for planned operations.", comment: "Instructions for selecting a synchronization direction.")
+        let leftToRight = alert.addButton(withTitle: String(localized: "Left to Right", comment: "Synchronization direction from the left pane to the right pane.")); leftToRight.setAccessibilityIdentifier("utility-sync-direction-left")
+        let rightToLeft = alert.addButton(withTitle: String(localized: "Right to Left", comment: "Synchronization direction from the right pane to the left pane.")); rightToLeft.setAccessibilityIdentifier("utility-sync-direction-right")
+        let both = alert.addButton(withTitle: String(localized: "Both", comment: "Synchronization direction for both panes.")); both.setAccessibilityIdentifier("utility-sync-direction-both")
+        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel choosing a synchronization direction."))
         switch alert.runModal() {
         case .alertFirstButtonReturn: return .leftToRight
         case .alertSecondButtonReturn: return .rightToLeft
@@ -134,13 +134,13 @@ final class CommanderUtilityMenus: NSObject {
     }
     private func run<T: Sendable>(_ title: String, operation: @escaping @Sendable () async throws -> T, completion: @escaping @MainActor (Result<T, Error>) -> Void) {
         guard let window = pane.view.window else {
-            completion(.failure(NSError(domain: "CommanderUtilityMenus", code: 1, userInfo: [NSLocalizedDescriptionKey: "The file manager window is not available."])))
+            completion(.failure(NSError(domain: "CommanderUtilityMenus", code: 1, userInfo: [NSLocalizedDescriptionKey: String(localized: "The file manager window is not available.", comment: "Utility error when the file manager window cannot be found.") ])))
             return
         }
         let progress = NSProgressIndicator(); progress.style = .bar; progress.isIndeterminate = true; progress.startAnimation(nil)
-        let alert = NSAlert(); alert.messageText = title; alert.informativeText = "Working…"; alert.accessoryView = progress
-        let cancelButton = alert.addButton(withTitle: "Cancel"); cancelButton.setAccessibilityIdentifier("utility-work-cancel")
-        let closeButton = alert.addButton(withTitle: "Close"); closeButton.setAccessibilityIdentifier("utility-work-close")
+        let alert = NSAlert(); alert.messageText = title; alert.informativeText = String(localized: "Working…", comment: "Progress alert status while a utility operation is running."); alert.accessoryView = progress
+        let cancelButton = alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel a running utility operation.")); cancelButton.setAccessibilityIdentifier("utility-work-cancel")
+        let closeButton = alert.addButton(withTitle: String(localized: "Close", comment: "Close the completed utility operation alert.")); closeButton.setAccessibilityIdentifier("utility-work-close")
         let task = Task.detached(priority: .userInitiated) { try await operation() }
         var cancelled = false
         alert.beginSheetModal(for: window) { response in
@@ -159,14 +159,14 @@ final class CommanderUtilityMenus: NSObject {
     }
     private func completed(_ result: Result<String, Error>) {
         switch result {
-        case .success(let text): alert("Complete", text)
-        case .failure(let error) where error is CancellationError: alert("Cancelled", "The operation was cancelled.")
+        case .success(let text): alert(String(localized: "Complete", comment: "Alert title for a completed utility operation."), text)
+        case .failure(let error) where error is CancellationError: alert(String(localized: "Cancelled", comment: "Alert title for a cancelled utility operation."), String(localized: "The operation was cancelled.", comment: "Message shown when a utility operation is cancelled."))
         case .failure(let error): showError(error)
         }
     }
     @objc private func splitFile(_ sender: Any?) {
-        guard let file = files.first ?? chooseFile("Choose a file to split") else { return }
-        let choice = prompt("Split File", message: "Part size: 1.44 MB, 100 MB, 650 MB, 4 GB, or a custom byte count.", value: "100 MB")?.lowercased()
+        guard let file = files.first ?? chooseFile(String(localized: "Choose a file to split", comment: "File picker title for choosing a file to split.")) else { return }
+        let choice = prompt(String(localized: "Split File", comment: "Utility prompt title for splitting a file."), message: String(localized: "Part size: 1.44 MB, 100 MB, 650 MB, 4 GB, or a custom byte count.", comment: "Instructions for choosing a split-file part size."), value: "100 MB")?.lowercased()
         guard let choice else { return }
         let size: UInt64
         switch choice {
@@ -174,48 +174,48 @@ final class CommanderUtilityMenus: NSObject {
         case "100 mb": size = 100 * 1_024 * 1_024
         case "650 mb": size = 650 * 1_024 * 1_024
         case "4 gb": size = 4 * 1_024 * 1_024 * 1_024
-        default: guard let custom = UInt64(choice), custom > 0 else { alert("Split File", "Enter a listed preset or a positive byte count."); return }; size = custom
+        default: guard let custom = UInt64(choice), custom > 0 else { alert(String(localized: "Split File", comment: "Utility prompt title for splitting a file."), String(localized: "Enter a listed preset or a positive byte count.", comment: "Validation message for the split-file part size.")); return }; size = custom
         }
         guard let destination = localDirectory(for: otherPane()) else { return }
-        run("Splitting File") { _ = try FileUtilities.split(file, partSize: size, to: destination); return "Split \(file.lastPathComponent) into \(destination.path)." } completion: { [weak self] in self?.completed($0) }
+        run(String(localized: "Splitting File", comment: "Progress title while splitting a file.")) { _ = try FileUtilities.split(file, partSize: size, to: destination); return String(localized: "Split \(file.lastPathComponent) into \(destination.path).", comment: "Result message after splitting a file.") } completion: { [weak self] in self?.completed($0) }
     }
 
     @objc private func combineFiles(_ sender: Any?) {
-        guard let part = files.first(where: { $0.path.hasSuffix(".001") || $0.path.hasSuffix(".crc") }) ?? chooseFile("Choose .001 or .crc file") else { return }
+        guard let part = files.first(where: { $0.path.hasSuffix(".001") || $0.path.hasSuffix(".crc") }) ?? chooseFile(String(localized: "Choose .001 or .crc file", comment: "File picker title for choosing the first file part.")) else { return }
         guard let directory = localDirectory(for: otherPane()),
-              let name = prompt("Combine Files", message: "Output filename in the other pane.", value: part.deletingPathExtension().lastPathComponent) else { return }
+              let name = prompt(String(localized: "Combine Files", comment: "Utility prompt title for combining split files."), message: String(localized: "Output filename in the other pane.", comment: "Prompt for the filename of the combined file."), value: part.deletingPathExtension().lastPathComponent) else { return }
         let output = directory.appendingPathComponent(name)
         let firstPart = part.pathExtension.lowercased() == "crc" ? part.deletingPathExtension().appendingPathExtension("001") : part
-        run("Combining File") { _ = try FileUtilities.combine(firstPart: firstPart, to: output); return "Combined file written to \(output.path)." } completion: { [weak self] in self?.completed($0) }
+        run(String(localized: "Combining File", comment: "Progress title while combining split files.")) { _ = try FileUtilities.combine(firstPart: firstPart, to: output); return String(localized: "Combined file written to \(output.path).", comment: "Result message after combining file parts.") } completion: { [weak self] in self?.completed($0) }
     }
 
     @objc private func createChecksums(_ sender: Any?) {
         let selected = files
-        guard !selected.isEmpty else { alert("Create Checksum Files", "Select one or more local files."); return }
+        guard !selected.isEmpty else { alert(String(localized: "Create Checksum Files", comment: "Utility title for creating checksum files."), String(localized: "Select one or more local files.", comment: "Validation message when no files are selected for checksumming.")); return }
         guard let directory = localDirectory else { return }
-        guard let algorithmName = prompt("Create Checksum Files", message: "Algorithm: crc32 (SFV), md5, sha1, sha256, sha384, or sha512.", value: "sha256"), let algorithm = Self.algorithm(algorithmName) else { return }
-        let mode = prompt("Checksum Output", message: "Choose combined or per-file output.", value: "combined")?.lowercased()
+        guard let algorithmName = prompt(String(localized: "Create Checksum Files", comment: "Utility title for creating checksum files."), message: String(localized: "Algorithm: crc32 (SFV), md5, sha1, sha256, sha384, or sha512.", comment: "Prompt listing supported checksum algorithms."), value: "sha256"), let algorithm = Self.algorithm(algorithmName) else { return }
+        let mode = prompt(String(localized: "Checksum Output", comment: "Utility prompt title for selecting checksum output."), message: String(localized: "Choose combined or per-file output.", comment: "Prompt for choosing combined or per-file checksum output."), value: "combined")?.lowercased()
         guard let mode, mode == "combined" || mode == "per-file" else { return }
         let base = directory
         if mode == "combined" {
             let outputExtension = algorithm == .crc32 ? "sfv" : algorithm.rawValue
-            guard let name = prompt("Checksum Output", message: "Output filename.", value: "checksums.\(outputExtension)") else { return }
+            guard let name = prompt(String(localized: "Checksum Output", comment: "Utility prompt title for selecting checksum output."), message: String(localized: "Output filename.", comment: "Prompt for a checksum output filename."), value: "checksums.\(outputExtension)") else { return }
             let output = directory.appendingPathComponent(name)
-            run("Creating Checksums") { try FileChecksums.write(selected, algorithm: algorithm, to: output, relativeTo: base); return "Created \(output.path)." } completion: { [weak self] in self?.completed($0) }
+            run(String(localized: "Creating Checksums", comment: "Progress title while creating checksum files.")) { try FileChecksums.write(selected, algorithm: algorithm, to: output, relativeTo: base); return String(localized: "Created \(output.path).", comment: "Result message after creating a checksum file.") } completion: { [weak self] in self?.completed($0) }
         } else {
-            run("Creating Checksums") {
+            run(String(localized: "Creating Checksums", comment: "Progress title while creating checksum files.")) {
                 for file in selected {
                     let outputExtension = algorithm == .crc32 ? "sfv" : algorithm.rawValue
                     let output = directory.appendingPathComponent(file.lastPathComponent + ".\(outputExtension)")
                     try FileChecksums.write([file], algorithm: algorithm, to: output, relativeTo: base)
                 }
-                return "Created \(selected.count) checksum files in \(directory.path)."
+                return String(localized: "Created \(selected.count) checksum files in \(directory.path).", comment: "Result message with number of checksum files created.")
             } completion: { [weak self] in self?.completed($0) }
         }
     }
     @objc private func verifyChecksums(_ sender: Any?) {
-        guard let file = files.first ?? chooseFile("Choose checksum file") else { return }
-        run("Verifying Checksums") { try FileChecksums.verify(file) } completion: { [weak self] result in
+        guard let file = files.first ?? chooseFile(String(localized: "Choose checksum file", comment: "File picker title for selecting a checksum file.")) else { return }
+        run(String(localized: "Verifying Checksums", comment: "Progress title while verifying checksum files.")) { try FileChecksums.verify(file) } completion: { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let verification): UtilityChecksumResultsWindowController.open(verification)
@@ -232,12 +232,12 @@ final class CommanderUtilityMenus: NSObject {
         let pair: [URL]
         if selected.count >= 2 { pair = Array(selected.prefix(2)) }
         else {
-            let left = selected.first ?? chooseFile("Choose left file")
+            let left = selected.first ?? chooseFile(String(localized: "Choose left file", comment: "File picker title for selecting the left comparison file."))
             guard let left, let directory = localDirectory(for: otherPane()),
-                  let right = chooseFile("Choose right file", directory: directory) else { return }
+                  let right = chooseFile(String(localized: "Choose right file", comment: "File picker title for selecting the right comparison file."), directory: directory) else { return }
             pair = [left, right]
         }
-        run("Comparing Files") {
+        run(String(localized: "Comparing Files", comment: "Progress title while comparing files.")) {
             do { return UtilityComparison.text(try FileComparison.text(pair[0], pair[1])) }
             catch FileComparisonError.invalidText { return UtilityComparison.binary(try FileComparison.binary(pair[0], pair[1])) }
         } completion: { [weak self] result in
@@ -245,7 +245,7 @@ final class CommanderUtilityMenus: NSObject {
             switch result {
             case .failure(let error): self.showError(error)
             case .success(.binary(let value)):
-                self.alert("Compare by Content", value.identical ? "Files are identical (\(value.leftSize) bytes)." : "First difference at byte \(value.firstDifference ?? 0); sizes \(value.leftSize) and \(value.rightSize) bytes.")
+                self.alert(String(localized: "Compare by Content", comment: "Utility dialog title for comparing file contents."), value.identical ? String(localized: "Files are identical (\(value.leftSize) bytes).", comment: "Result shown when two files are identical.") : String(localized: "First difference at byte \(value.firstDifference ?? 0); sizes \(value.leftSize) and \(value.rightSize) bytes.", comment: "Result shown with the first differing byte and file sizes."))
             case .success(.text(let lines)):
                 UtilityTextDiffWindowController.open(left: pair[0], right: pair[1], lines: lines)
             }
@@ -253,14 +253,14 @@ final class CommanderUtilityMenus: NSObject {
     }
     @objc private func synchronize(_ sender: Any?) {
         guard let left = localDirectory(for: leftPane()), let right = localDirectory(for: rightPane()) else { return }
-        guard let recursiveText = prompt("Synchronize Directories", message: "Recursive comparison? Type yes or no.", value: "yes")?.lowercased(), recursiveText == "yes" || recursiveText == "no" else { return }
-        guard let compareText = prompt("Synchronize Directories", message: "Compare file contents? Type yes or no.", value: "no")?.lowercased(), compareText == "yes" || compareText == "no" else { return }
+        guard let recursiveText = prompt(String(localized: "Synchronize Directories", comment: "Utility prompt title for directory synchronization."), message: String(localized: "Recursive comparison? Type yes or no.", comment: "Prompt for recursive directory comparison."), value: "yes")?.lowercased(), recursiveText == "yes" || recursiveText == "no" else { return }
+        guard let compareText = prompt(String(localized: "Synchronize Directories", comment: "Utility prompt title for directory synchronization."), message: String(localized: "Compare file contents? Type yes or no.", comment: "Prompt for comparing file contents during synchronization."), value: "no")?.lowercased(), compareText == "yes" || compareText == "no" else { return }
         let recursive = recursiveText == "yes"; let compareContent = compareText == "yes"
-        guard let toleranceText = prompt("Synchronize Directories", message: "Date tolerance in seconds.", value: "0"), let tolerance = TimeInterval(toleranceText) else { return }
-        guard let patternText = prompt("Synchronize Directories", message: "Include pattern (blank includes all).", value: "") else { return }
+        guard let toleranceText = prompt(String(localized: "Synchronize Directories", comment: "Utility prompt title for directory synchronization."), message: String(localized: "Date tolerance in seconds.", comment: "Prompt for allowed modification time difference."), value: "0"), let tolerance = TimeInterval(toleranceText) else { return }
+        guard let patternText = prompt(String(localized: "Synchronize Directories", comment: "Utility prompt title for directory synchronization."), message: String(localized: "Include pattern (blank includes all).", comment: "Prompt for an optional filename inclusion pattern."), value: "") else { return }
         let pattern = patternText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let direction = chooseSyncDirection() else { return }
-        run("Comparing Directories") {
+        run(String(localized: "Comparing Directories", comment: "Progress title while comparing directory contents.")) {
             let engine = DirectorySync()
             let comparison = try engine.compare(left: left, right: right, recursive: recursive, dateTolerance: tolerance, compareContents: compareContent, includePattern: pattern.isEmpty ? nil : pattern)
             let plan = engine.plan(comparisons: comparison.comparisons, leftRoot: left, rightRoot: right, direction: direction)
@@ -273,14 +273,14 @@ final class CommanderUtilityMenus: NSObject {
                 UtilitySyncResultsWindowController.open(preview: preview) { [weak self] selected in
                     guard let self else { return }
                     let plan = DirectorySync().plan(comparisons: selected, leftRoot: left, rightRoot: right, direction: direction)
-                    self.run("Synchronizing Directories") {
+                    self.run(String(localized: "Synchronizing Directories", comment: "Progress title while applying directory synchronization.")) {
                         let report = await DirectorySync().execute(plan)
                         let failures = report.outcomes.compactMap { item -> String? in
                             if case .failed(let message) = item.outcome { return "\(item.relativePath): \(message)" }
-                            if case .skipped = item.outcome { return "\(item.relativePath): skipped" }
+                            if case .skipped = item.outcome { return String(localized: "\(item.relativePath): skipped", comment: "Directory synchronization result for a skipped item.") }
                             return nil
                         }
-                        return "Completed \(report.outcomes.count) operations\(report.wasCancelled ? " (cancelled)" : "")." + (failures.isEmpty ? "" : "\n\n" + failures.joined(separator: "\n"))
+                        return String(localized: "Completed \(report.outcomes.count) operations\(report.wasCancelled ? " (cancelled)" : "").", comment: "Directory synchronization completion status with operation count.") + (failures.isEmpty ? "" : "\n\n" + failures.joined(separator: "\n"))
                     } completion: { [weak self] result in
                         self?.leftPane().refresh(); self?.rightPane().refresh(); self?.completed(result)
                     }
@@ -293,9 +293,9 @@ final class CommanderUtilityMenus: NSObject {
     @objc private func findDuplicates(_ sender: Any?) {
         guard let localDirectory else { return }
         let roots = files.isEmpty ? [localDirectory] : files
-        guard let sameNameAnswer = prompt("Find Duplicate Files", message: "Require the same filename? Type yes or no.", value: "no")?.lowercased() else { return }
-        guard let minimumText = prompt("Find Duplicate Files", message: "Minimum file size in bytes (0 includes empty files).", value: "1"), let minimumSize = UInt64(minimumText) else { return }
-        run("Finding Duplicate Files") {
+        guard let sameNameAnswer = prompt(String(localized: "Find Duplicate Files", comment: "Utility prompt title for finding duplicate files."), message: String(localized: "Require the same filename? Type yes or no.", comment: "Prompt whether duplicate files must have the same filename."), value: "no")?.lowercased() else { return }
+        guard let minimumText = prompt(String(localized: "Find Duplicate Files", comment: "Utility prompt title for finding duplicate files."), message: String(localized: "Minimum file size in bytes (0 includes empty files).", comment: "Prompt for the minimum size of duplicate files."), value: "1"), let minimumSize = UInt64(minimumText) else { return }
+        run(String(localized: "Finding Duplicate Files", comment: "Progress title while searching for duplicate files.")) {
             let result = try DuplicateFinder.find(in: roots, options: DuplicateFinderOptions(requireSameName: sameNameAnswer == "yes", includeEmptyFiles: minimumSize == 0))
             return UtilityDuplicateResult(groups: result.groups.filter { $0.files.allSatisfy { $0.size >= minimumSize } }, scannedFiles: result.scannedFiles, inaccessible: result.inaccessibleDirectories.map(\.path))
         } completion: { [weak self] response in
@@ -317,30 +317,40 @@ final class CommanderUtilityMenus: NSObject {
     }
 
     @objc private func changeAttributes(_ sender: Any?) {
-        let selected = files; guard !selected.isEmpty else { alert("Change Attributes", "Select one or more files."); return }
-        let alert = NSAlert(); alert.messageText = "Change Attributes"; alert.informativeText = "Choose Set, Clear, or Unchanged for each value."
+        let selected = files; guard !selected.isEmpty else { alert(String(localized: "Change Attributes", comment: "Utility title for changing file attributes."), String(localized: "Select one or more files.", comment: "Validation message when no files are selected for attribute changes.")); return }
+        let alert = NSAlert(); alert.messageText = String(localized: "Change Attributes", comment: "Utility title for changing file attributes."); alert.informativeText = String(localized: "Choose Set, Clear, or Unchanged for each value.", comment: "Instructions for setting, clearing, or leaving file attributes unchanged.")
         let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 5
         func triState(_ title: String) -> NSButton {
             let checkbox = NSButton(checkboxWithTitle: title, target: nil, action: nil)
             checkbox.allowsMixedState = true; checkbox.state = .mixed
             stack.addArrangedSubview(checkbox); return checkbox
         }
-        let bits: [(UInt16, String)] = [(0o400, "Owner read"), (0o200, "Owner write"), (0o100, "Owner execute"), (0o040, "Group read"), (0o020, "Group write"), (0o010, "Group execute"), (0o004, "Other read"), (0o002, "Other write"), (0o001, "Other execute")]
+        let bits: [(UInt16, String)] = [
+            (0o400, String(localized: "Owner read", comment: "Unix permission for owner to read.")),
+            (0o200, String(localized: "Owner write", comment: "Unix permission for owner to write.")),
+            (0o100, String(localized: "Owner execute", comment: "Unix permission for owner to execute.")),
+            (0o040, String(localized: "Group read", comment: "Unix permission for group to read.")),
+            (0o020, String(localized: "Group write", comment: "Unix permission for group to write.")),
+            (0o010, String(localized: "Group execute", comment: "Unix permission for group to execute.")),
+            (0o004, String(localized: "Other read", comment: "Unix permission for others to read.")),
+            (0o002, String(localized: "Other write", comment: "Unix permission for others to write.")),
+            (0o001, String(localized: "Other execute", comment: "Unix permission for others to execute."))
+        ]
         let permissionControls = bits.map { ($0.0, triState($0.1)) }
-        let hidden = triState("Hidden"); hidden.setAccessibilityIdentifier("utility-attribute-hidden")
-        let locked = triState("Locked")
-        let recursive = NSButton(checkboxWithTitle: "Apply recursively", target: nil, action: nil); stack.addArrangedSubview(recursive)
-        let modified = NSTextField(string: ""); modified.placeholderString = "Modification date (ISO 8601; blank = unchanged)"
-        let created = NSTextField(string: ""); created.placeholderString = "Creation date (ISO 8601; blank = unchanged)"
+        let hidden = triState(String(localized: "Hidden", comment: "Finder hidden attribute.")); hidden.setAccessibilityIdentifier("utility-attribute-hidden")
+        let locked = triState(String(localized: "Locked", comment: "Finder locked attribute."))
+        let recursive = NSButton(checkboxWithTitle: String(localized: "Apply recursively", comment: "Apply attribute changes to items inside folders."), target: nil, action: nil); stack.addArrangedSubview(recursive)
+        let modified = NSTextField(string: ""); modified.placeholderString = String(localized: "Modification date (ISO 8601; blank = unchanged)", comment: "Placeholder for modification date in attribute changes.")
+        let created = NSTextField(string: ""); created.placeholderString = String(localized: "Creation date (ISO 8601; blank = unchanged)", comment: "Placeholder for creation date in attribute changes.")
         modified.identifier = NSUserInterfaceItemIdentifier("attribute-modified-date"); created.identifier = NSUserInterfaceItemIdentifier("attribute-created-date")
-        let now = NSButton(title: "Set both dates to now", target: self, action: #selector(setAttributeDatesNow(_:)))
+        let now = NSButton(title: String(localized: "Set both dates to now", comment: "Set creation and modification dates to the current time."), target: self, action: #selector(setAttributeDatesNow(_:)))
         stack.addArrangedSubview(modified); stack.addArrangedSubview(created); stack.addArrangedSubview(now)
-        let tags = NSTextField(string: ""); tags.placeholderString = "Finder tags, comma separated"
-        let tagMode = NSPopUpButton(); tagMode.addItems(withTitles: ["Leave tags", "Add tags", "Remove tags"])
+        let tags = NSTextField(string: ""); tags.placeholderString = String(localized: "Finder tags, comma separated", comment: "Placeholder for comma-separated Finder tags.")
+        let tagMode = NSPopUpButton(); tagMode.addItems(withTitles: [String(localized: "Leave tags", comment: "Finder tag update mode."), String(localized: "Add tags", comment: "Finder tag update mode."), String(localized: "Remove tags", comment: "Finder tag update mode.")])
         stack.addArrangedSubview(tagMode); stack.addArrangedSubview(tags)
         alert.accessoryView = stack
-        let apply = alert.addButton(withTitle: "Apply"); apply.setAccessibilityIdentifier("utility-attribute-apply")
-        alert.addButton(withTitle: "Cancel")
+        let apply = alert.addButton(withTitle: String(localized: "Apply", comment: "Apply file attribute changes.")); apply.setAccessibilityIdentifier("utility-attribute-apply")
+        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel file attribute changes."))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         var setMask: UInt16 = 0, clearMask: UInt16 = 0
         for (mask, control) in permissionControls {
@@ -354,7 +364,7 @@ final class CommanderUtilityMenus: NSObject {
             return ISO8601DateFormatter().date(from: field.stringValue)
         }
         if (!modified.stringValue.isEmpty && date(modified) == nil) || (!created.stringValue.isEmpty && date(created) == nil) {
-            self.alert("Change Attributes", "Dates must use ISO 8601, for example 2026-10-20T12:00:00Z."); return
+            self.alert(String(localized: "Change Attributes", comment: "Utility title for changing file attributes."), String(localized: "Dates must use ISO 8601, for example 2026-10-20T12:00:00Z.", comment: "Validation message for date format.")); return
         }
         let tagValues = tags.stringValue.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         let tagChange: FinderTagChange?
@@ -363,7 +373,7 @@ final class CommanderUtilityMenus: NSObject {
         else { tagChange = nil }
         let changes = FileAttributeChanges(permissions: permissionChange, modificationDate: date(modified), creationDate: date(created), hidden: boolChange(hidden), locked: boolChange(locked), tags: tagChange)
         let applyRecursively = recursive.state == .on
-        run("Changing Attributes") {
+        run(String(localized: "Changing Attributes", comment: "Progress title while changing file attributes.")) {
             let report = try FileAttributesEditing.apply(to: selected, changes: changes, recursively: applyRecursively)
             let failed = report.outcomes.filter { !$0.succeeded }
             let details = failed.map { item in
@@ -391,26 +401,27 @@ final class CommanderUtilityMenus: NSObject {
     @objc private func createSymbolicLink(_ sender: Any?) { createLink(hard: false) }
     @objc private func createHardLink(_ sender: Any?) { createLink(hard: true) }
     private func createLink(hard: Bool) {
-        guard let source = files.first ?? chooseFile("Choose link target"), let name = prompt(hard ? "Create Hard Link" : "Create Symbolic Link", message: hard ? "Link name in the other pane." : "Link name in the other pane.", value: source.lastPathComponent) else { return }
+        guard let source = files.first ?? chooseFile(String(localized: "Choose link target", comment: "File picker title for choosing a link target.")), let name = prompt(hard ? String(localized: "Create Hard Link", comment: "Prompt title for creating a hard link.") : String(localized: "Create Symbolic Link", comment: "Prompt title for creating a symbolic link."), message: String(localized: "Link name in the other pane.", comment: "Prompt for the new link name."), value: source.lastPathComponent) else { return }
         guard let destination = localDirectory(for: otherPane()) else { return }
         if hard {
-            run("Creating Hard Link") { try LinkCreation.hardLink(to: source, named: name, in: destination).path } completion: { [weak self] in self?.completed($0) }
+            run(String(localized: "Creating Hard Link", comment: "Progress title while creating a hard link.")) { try LinkCreation.hardLink(to: source, named: name, in: destination).path } completion: { [weak self] in self?.completed($0) }
         } else {
-            guard let styleText = prompt("Symbolic Link Target", message: "Type relative or absolute.", value: "relative")?.lowercased(), styleText == "relative" || styleText == "absolute" else { return }
-            let style: SymbolicLinkTargetStyle = styleText == "absolute" ? .absolute : .relative
-            run("Creating Symbolic Link") { try LinkCreation.symbolicLink(to: source, named: name, in: destination, targetStyle: style).path } completion: { [weak self] in self?.completed($0) }
+            guard let styleText = prompt(String(localized: "Symbolic Link Target", comment: "Prompt title for selecting a symbolic-link target style."), message: String(localized: "Type relative or absolute.", comment: "Prompt asking whether a symbolic link should use a relative or absolute target."), value: "relative")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else { return }
+            guard ["relative", "relativno"].contains(styleText) || ["absolute", "apsolutno"].contains(styleText) else { return }
+            let style: SymbolicLinkTargetStyle = ["absolute", "apsolutno"].contains(styleText) ? .absolute : .relative
+            run(String(localized: "Creating Symbolic Link", comment: "Progress title while creating a symbolic link.")) { try LinkCreation.symbolicLink(to: source, named: name, in: destination, targetStyle: style).path } completion: { [weak self] in self?.completed($0) }
         }
     }
     @objc private func encodeFile(_ sender: Any?) { encode(decode: false) }
     @objc private func decodeFile(_ sender: Any?) { encode(decode: true) }
     private func encode(decode: Bool) {
-        guard let source = files.first ?? chooseFile(decode ? "Choose encoded file" : "Choose file to encode") else { return }
+        guard let source = files.first ?? chooseFile(decode ? String(localized: "Choose encoded file", comment: "File picker title for selecting an encoded file.") : String(localized: "Choose file to encode", comment: "File picker title for selecting a file to encode.")) else { return }
         guard let outputDirectory = localDirectory(for: otherPane()) else { return }
-        guard let format = prompt(decode ? "Decode File" : "Encode File", message: "Format: base64 or uue.", value: "base64")?.lowercased(), format == "base64" || format == "uue" else { return }
+        guard let format = prompt(decode ? String(localized: "Decode File", comment: "Prompt title for decoding a file.") : String(localized: "Encode File", comment: "Prompt title for encoding a file."), message: String(localized: "Format: base64 or uue.", comment: "Prompt for selecting Base64 or uuencode format."), value: "base64")?.lowercased(), format == "base64" || format == "uue" else { return }
         let fallbackName = source.lastPathComponent + (decode ? ".decoded" : (format == "uue" ? ".uue" : ".base64"))
-        guard let outputName = prompt(decode ? "Decode File" : "Encode File", message: "Output filename in the other pane.", value: fallbackName) else { return }
+        guard let outputName = prompt(decode ? String(localized: "Decode File", comment: "Prompt title for decoding a file.") : String(localized: "Encode File", comment: "Prompt title for encoding a file."), message: String(localized: "Output filename in the other pane.", comment: "Prompt for the name of an encoded or decoded output file."), value: fallbackName) else { return }
         let destination = outputDirectory.appendingPathComponent(outputName)
-        run(decode ? "Decoding File" : "Encoding File") {
+        run(decode ? String(localized: "Decoding File", comment: "Progress title while decoding a file.") : String(localized: "Encoding File", comment: "Progress title while encoding a file.")) {
             if format == "uue" {
                 if decode { try FileEncoding.decodeUU(from: source, to: destination) }
                 else { try FileEncoding.encodeUU(from: source, to: destination, filename: source.lastPathComponent) }
@@ -419,7 +430,7 @@ final class CommanderUtilityMenus: NSObject {
             } else {
                 try FileEncoding.encodeBase64(from: source, to: destination)
             }
-            return "Wrote \(destination.path)."
+            return String(localized: "Wrote \(destination.path).", comment: "Result message after writing an encoded or decoded file.")
         } completion: { [weak self] in self?.completed($0) }
     }
 
@@ -535,7 +546,7 @@ private final class UtilitySyncResultsWindowController: NSWindowController, NSTa
         self.preview = preview; self.onExecute = onExecute
         self.selectedRows = Set(preview.comparisons.indices.filter { preview.comparisons[$0].selected })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 620), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Synchronize Directories"
+        window.title = String(localized: "Synchronize Directories", comment: "Directory synchronization window title.")
         super.init(window: window); window.delegate = self
         configure()
     }
@@ -543,10 +554,11 @@ private final class UtilitySyncResultsWindowController: NSWindowController, NSTa
     private func configure() {
         guard let window else { return }
         let root = NSStackView(); root.orientation = .vertical; root.spacing = 8; root.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
-        let summary = NSTextField(labelWithString: "\(preview.plan.actions.count) proposed actions · \(preview.comparisons.count) comparisons · \(preview.inaccessible.count) inaccessible")
+        let summary = NSTextField(labelWithString: String(localized: "\(preview.plan.actions.count) proposed actions · \(preview.comparisons.count) comparisons · \(preview.inaccessible.count) inaccessible", comment: "Summary of planned directory synchronization actions, comparisons, and inaccessible items."))
         let filtersRow = NSStackView(); filtersRow.orientation = .horizontal; filtersRow.spacing = 10
+        let categoryTitles = ["Equal": String(localized: "Equal", comment: "Synchronization category for identical items."), "Different": String(localized: "Different", comment: "Synchronization category for differing items."), "Left only": String(localized: "Left only", comment: "Synchronization category for items present only in the left pane."), "Right only": String(localized: "Right only", comment: "Synchronization category for items present only in the right pane.")]
         for category in ["Equal", "Different", "Left only", "Right only"] {
-            let control = NSButton(checkboxWithTitle: category, target: self, action: #selector(filterChanged(_:)))
+            let control = NSButton(checkboxWithTitle: categoryTitles[category]!, target: self, action: #selector(filterChanged(_:)))
             control.state = .on; filters[category] = control; filtersRow.addArrangedSubview(control)
         }
         for (identifier, title, width) in [("selected", "Run", 45.0), ("category", "Difference", 160.0), ("path", "Relative Path", 650.0)] {
@@ -594,7 +606,14 @@ private final class UtilitySyncResultsWindowController: NSWindowController, NSTa
             case "Right only": symbol = "→"
             default: symbol = "≠"
             }
-            label = NSTextField(labelWithString: "\(symbol) \(categoryName)")
+            let title: String
+            switch categoryName {
+            case "Equal": title = String(localized: "Equal", comment: "Synchronization category for identical items.")
+            case "Left only": title = String(localized: "Left only", comment: "Synchronization category for items present only in the left pane.")
+            case "Right only": title = String(localized: "Right only", comment: "Synchronization category for items present only in the right pane.")
+            default: title = String(localized: "Different", comment: "Synchronization category for differing items.")
+            }
+            label = NSTextField(labelWithString: String.localizedStringWithFormat(String(localized: "%1$@ %2$@", comment: "A directory synchronization symbol followed by its category."), symbol, title))
             switch categoryName {
             case "Equal": label.textColor = .secondaryLabelColor
             case "Left only": label.textColor = .systemOrange
@@ -629,8 +648,8 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
     private let left: URL
     private let right: URL
     private let table = NSTableView()
-    private let ignoreCase = NSButton(checkboxWithTitle: "Ignore case", target: nil, action: nil)
-    private let ignoreWhitespace = NSButton(checkboxWithTitle: "Ignore whitespace", target: nil, action: nil)
+    private let ignoreCase = NSButton(checkboxWithTitle: String(localized: "Ignore case", comment: "Ignore capitalization in text comparison."), target: nil, action: nil)
+    private let ignoreWhitespace = NSButton(checkboxWithTitle: String(localized: "Ignore whitespace", comment: "Ignore whitespace in text comparison."), target: nil, action: nil)
     private let status = NSTextField(labelWithString: "")
     private var lines: [TextDiffLine]
     private var differences: [Int] = []
@@ -652,7 +671,7 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
     init(left: URL, right: URL, lines: [TextDiffLine]) {
         self.left = left; self.right = right; self.lines = lines
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 650), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Compare by Content"
+        window.title = String(localized: "Compare by Content", comment: "Text comparison window title.")
         super.init(window: window)
         window.delegate = self
         configure()
@@ -684,7 +703,7 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
     }
     private func updateDifferences() {
         differences = lines.indices.filter { lines[$0].kind != .equal }; differenceCursor = differences.isEmpty ? -1 : 0
-        status.stringValue = "\(differences.count) differences"
+        status.stringValue = String(localized: "\(differences.count) difference(s)", comment: "Number of differing lines in text comparison.")
         table.reloadData()
         if let row = differences.first { table.scrollRowToVisible(row) }
     }
@@ -705,7 +724,7 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
         guard !differences.isEmpty else { return }
         differenceCursor = (differenceCursor + direction + differences.count) % differences.count
         let row = differences[differenceCursor]; table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false); table.scrollRowToVisible(row)
-        status.stringValue = "Difference \(differenceCursor + 1) of \(differences.count)"
+        status.stringValue = String(localized: "Difference \(differenceCursor + 1) of \(differences.count)", comment: "Current differing line and total differences.")
     }
     @objc private func optionsChanged(_ sender: Any?) {
         comparisonTask?.cancel()
@@ -775,7 +794,7 @@ private final class UtilityDuplicateResultsWindowController: NSWindowController,
         self.applicationLauncher = applicationLauncher
         self.selectURLsInPane = selectURLsInPane
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 560), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Duplicate Files"
+        window.title = String(localized: "Duplicate Files", comment: "Duplicate file results window title.")
         super.init(window: window)
         window.delegate = self
         configure()
@@ -784,19 +803,19 @@ private final class UtilityDuplicateResultsWindowController: NSWindowController,
     private func configure() {
         guard let window else { return }
         let root = NSStackView(); root.orientation = .vertical; root.spacing = 8; root.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
-        let reveal = NSButton(title: "Reveal Selected", target: self, action: #selector(revealSelected(_:))); reveal.bezelStyle = .rounded
-        let select = NSButton(title: "Select in Pane", target: self, action: #selector(selectInPane(_:))); select.bezelStyle = .rounded
+        let reveal = NSButton(title: String(localized: "Reveal Selected", comment: "Reveal selected duplicate files in the file manager."), target: self, action: #selector(revealSelected(_:))); reveal.bezelStyle = .rounded
+        let select = NSButton(title: String(localized: "Select in Pane", comment: "Select duplicate files in the active pane."), target: self, action: #selector(selectInPane(_:))); select.bezelStyle = .rounded
         select.setAccessibilityIdentifier("utility-duplicate-select-in-pane")
-        let trash = NSButton(title: "Move to Trash…", target: self, action: #selector(moveToTrash(_:))); trash.bezelStyle = .rounded; trash.setAccessibilityIdentifier("utility-duplicate-trash")
+        let trash = NSButton(title: String(localized: "Move to Trash…", comment: "Move selected duplicate files to the Trash."), target: self, action: #selector(moveToTrash(_:))); trash.bezelStyle = .rounded; trash.setAccessibilityIdentifier("utility-duplicate-trash")
         let toolbar = NSStackView(); toolbar.orientation = .horizontal; toolbar.addArrangedSubview(summary); toolbar.addArrangedSubview(reveal); toolbar.addArrangedSubview(select); toolbar.addArrangedSubview(trash)
-        for (identifier, title, width) in [("group", "Group / Wasted", 170.0), ("name", "Name", 180.0), ("size", "Size", 100.0), ("path", "Location", 330.0)] {
+        for (identifier, title, width) in [("group", String(localized: "Group / Wasted", comment: "Duplicate results table column for group and wasted space."), 170.0), ("name", String(localized: "Name", comment: "Duplicate results table column for item name."), 180.0), ("size", String(localized: "Size", comment: "Duplicate results table column for item size."), 100.0), ("path", String(localized: "Location", comment: "Duplicate results table column for item location."), 330.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier)); column.title = title; column.width = CGFloat(width); table.addTableColumn(column)
         }
         table.delegate = self; table.dataSource = self; table.allowsMultipleSelection = true
         table.setAccessibilityIdentifier("utility-duplicate-results-table")
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
         root.addArrangedSubview(toolbar); root.addArrangedSubview(scroll); window.contentView = root; window.center()
-        if !result.inaccessible.isEmpty { summary.toolTip = "Inaccessible: " + result.inaccessible.joined(separator: "\n") }
+        if !result.inaccessible.isEmpty { summary.toolTip = String(localized: "Inaccessible: \(result.inaccessible.joined(separator: "\n"))", comment: "Tooltip listing inaccessible duplicate-search paths.") }
         reload()
     }
     private func reload() {
@@ -822,17 +841,17 @@ private final class UtilityDuplicateResultsWindowController: NSWindowController,
         let urls = selectedURLs()
         guard !urls.isEmpty else { return }
         let result = selectURLsInPane(urls)
-        summary.stringValue = "Selected \(result.selectedCount) in active pane · \(result.missingNames.count) unavailable"
-        summary.toolTip = result.missingNames.isEmpty ? nil : "Not in the active pane: " + result.missingNames.joined(separator: "\n")
+        summary.stringValue = String(localized: "Selected \(result.selectedCount) in active pane · \(result.missingNames.count) unavailable", comment: "Selected duplicate count and unavailable duplicate count in the active pane.")
+        summary.toolTip = result.missingNames.isEmpty ? nil : String(localized: "Not in the active pane: \(result.missingNames.joined(separator: "\n"))", comment: "Tooltip listing duplicate paths missing from the active pane.")
     }
     @objc private func moveToTrash(_ sender: Any?) {
         let urls = selectedURLs()
         guard !urls.isEmpty, let window else { return }
         let confirmation = NSAlert(); confirmation.alertStyle = .warning
-        confirmation.messageText = "Move \(urls.count) duplicate file(s) to the Trash?"
-        confirmation.informativeText = "Files can be restored from the Trash until it is emptied."
-        let moveButton = confirmation.addButton(withTitle: "Move to Trash"); moveButton.setAccessibilityIdentifier("utility-duplicate-trash-confirm")
-        confirmation.addButton(withTitle: "Cancel")
+        confirmation.messageText = String(localized: "Move \(urls.count) duplicate file(s) to the Trash?", comment: "Confirmation before moving selected duplicate files to the Trash.")
+        confirmation.informativeText = String(localized: "Files can be restored from the Trash until it is emptied.", comment: "Information about restoring files from the Trash.")
+        let moveButton = confirmation.addButton(withTitle: String(localized: "Move to Trash", comment: "Confirm moving selected duplicate files to the Trash.")); moveButton.setAccessibilityIdentifier("utility-duplicate-trash-confirm")
+        confirmation.addButton(withTitle: String(localized: "Cancel", comment: "Cancel moving duplicate files to the Trash."))
         confirmation.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn, let self else { return }
             self.trashURLs(urls) { [weak self] in self?.refreshAfterTrash(urls) }
@@ -905,11 +924,11 @@ private final class UtilityChecksumResultsWindowController: NSWindowController, 
     init(_ verification: ChecksumVerification) {
         rows = verification.entries.map(Row.entry) + verification.malformedLines.map(Row.malformed)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 460), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "Verify Checksums"
+        window.title = String(localized: "Verify Checksums", comment: "Checksum verification results window title.")
         super.init(window: window); window.delegate = self
         let root = NSStackView(); root.orientation = .vertical; root.spacing = 8; root.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
-        let summary = NSTextField(labelWithString: "\(verification.entries.filter { $0.status == .ok }.count) OK · \(verification.entries.filter { $0.status == .mismatch }.count) mismatch · \(verification.entries.filter { $0.status == .missing }.count) missing · \(verification.entries.filter { $0.status == .unreadable }.count) unreadable · \(verification.malformedLines.count) malformed")
-        for (identifier, title, width) in [("name", "File / Line", 470.0), ("status", "Result", 180.0)] {
+        let summary = NSTextField(labelWithString: String(localized: "OK: \(verification.entries.filter { $0.status == .ok }.count) · mismatches: \(verification.entries.filter { $0.status == .mismatch }.count) · missing: \(verification.entries.filter { $0.status == .missing }.count) · unreadable: \(verification.entries.filter { $0.status == .unreadable }.count) · malformed: \(verification.malformedLines.count)", comment: "Summary counts for each checksum verification result."))
+        for (identifier, title, width) in [("name", String(localized: "File / Line", comment: "Checksum verification table column for file or line."), 470.0), ("status", String(localized: "Result", comment: "Checksum verification table result column."), 180.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier)); column.title = title; column.width = CGFloat(width); table.addTableColumn(column)
         }
         table.dataSource = self; table.delegate = self

@@ -10,11 +10,11 @@ public enum BranchListingError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .rootIsNotDirectory(let path):
-            return "The branch listing root is not a regular directory: \(path)"
+            return String(localized: "The branch listing root is not a regular directory: \(path)", bundle: .main, comment: "Branch listing error when the root is not a regular directory.")
         case .invalidEntryLimit:
-            return "The branch listing entry limit must be greater than zero."
+            return String(localized: "The branch listing entry limit must be greater than zero.", bundle: .main, comment: "Branch listing error for a nonpositive entry limit.")
         case .invalidBatchSize:
-            return "The branch listing batch size must be greater than zero."
+            return String(localized: "The branch listing batch size must be greater than zero.", bundle: .main, comment: "Branch listing error for a nonpositive batch size.")
         }
     }
 }

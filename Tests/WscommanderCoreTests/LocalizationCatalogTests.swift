@@ -1,0 +1,152 @@
+import Foundation
+import XCTest
+
+final class LocalizationCatalogTests: XCTestCase {
+    func testEveryCatalogEntryHasTranslatedCroatianAndMatchingFormatSpecifiers() throws {
+        for name in ["Localizable.xcstrings", "InfoPlist.xcstrings"] {
+            let url = URL(fileURLWithPath: #filePath)
+                .deletingLastPathComponent()
+                .appendingPathComponent("../../Sources/WscommanderApp/\(name)")
+                .standardizedFileURL
+            let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+            let strings = catalog["strings"] as! [String: Any]
+            for (key, rawEntry) in strings {
+                let entry = rawEntry as! [String: Any]
+                let localizations = entry["localizations"] as? [String: Any]
+                let hr = try XCTUnwrap(localizations?["hr"] as? [String: Any], "Missing Croatian for \(name): \(key)")
+                try assertTranslated(hr, key: key)
+                let en = localizations?["en"] as? [String: Any]
+                let expected = en.flatMap { localizedValues($0).first }.map(formatSpecifiers) ?? formatSpecifiers(key)
+                for value in localizedValues(hr) {
+                    XCTAssertEqual(expected, formatSpecifiers(value), "Format specifiers differ for \(key)")
+                }
+                if containsPluralVariation(entry) || key.contains("(s)") || key.contains("count: %") {
+                    XCTAssertTrue(hasPluralCategories(hr, required: ["one", "few", "other"]), "Croatian plural categories are incomplete for \(key)")
+                }
+            }
+        }
+    }
+
+    func testOwnedWindowUIConstructorsDoNotContainRawStringLiterals() throws {
+        let appDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/WscommanderApp")
+            .standardizedFileURL
+        let files = [
+            "SettingsWindowController.swift", "KeyboardSettingsWindowController.swift", "CommandPaletteWindowController.swift",
+            "SearchWindowController.swift", "FileInspectorWindowController.swift", "BatchRenameWindowController.swift",
+            "CommanderUtilityMenus.swift", "HotlistControllers.swift", "NetworkConnectionWindowController.swift",
+            "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift", "CommandLineBarViewController.swift",
+            "UserCommandBarViewController.swift", "ExternalOpenHandling.swift"
+        ]
+        let patterns = [
+            #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
+            #"NSTextField\((?:labelWithString|wrappingLabelWithString|string):\s*\"[^\"]+\""#,
+            #"(?:window|panel)\.title\s*=\s*\"[^\"]+\""#,
+            #"(?:column|title)\.title\s*=\s*\"[^\"]+\""#,
+            #"(?:messageText|informativeText|placeholderString|toolTip|status\.stringValue)\s*=\s*\"[^\"]+\""#,
+            #"setAccessibility(?:Label|Description)\(\"[^\"]+\""#,
+            #"addButton\(withTitle:\s*\"[^\"]+\""#
+        ]
+        let regexes = try patterns.map { try NSRegularExpression(pattern: $0) }
+        for file in files {
+            let contents = try String(contentsOf: appDirectory.appendingPathComponent(file), encoding: .utf8)
+            for (number, line) in contents.components(separatedBy: .newlines).enumerated() {
+                // These fixed numeric/date input examples are formats, not translatable prose.
+                if file == "SettingsWindowController.swift", line.contains(#"field.placeholderString = "\(Int(min))–\(Int(max))""#) { continue }
+                if file == "SearchWindowController.swift",
+                   (line.contains(#"placeholderString = "YYYY-MM-DD""#) || line.contains(#"placeholderString = "N""#)) { continue }
+                if file == "BatchRenameWindowController.swift",
+                   line.contains(#"NSTextField(string: "1")"#) || line.contains(#"NSTextField(string: "3")"#) { continue }
+                // SF Symbol editor starts with the built-in play glyph identifier, not user-facing text.
+                if file == "UserCommandBarViewController.swift", line.contains(#"NSTextField(string: "play.fill")"#) { continue }
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                for regex in regexes {
+                    XCTAssertNil(regex.firstMatch(in: line, range: range), "\(file):\(number + 1) contains an unlocalized UI string: \(line)")
+                }
+            }
+        }
+    }
+
+    func testLiteralLocalizationCallsitesHaveCatalogEntries() throws {
+        let testDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let appDirectory = testDirectory.appendingPathComponent("../../Sources/WscommanderApp").standardizedFileURL
+        let coreDirectory = testDirectory.appendingPathComponent("../../Sources/WscommanderCore").standardizedFileURL
+        let appFiles = [
+            "SettingsWindowController.swift", "KeyboardSettingsWindowController.swift", "CommandPaletteWindowController.swift",
+            "CommandDispatcher.swift", "CommandMenuBuilder.swift", "SearchWindowController.swift", "FileInspectorWindowController.swift",
+            "BatchRenameWindowController.swift", "CommanderUtilityMenus.swift", "HotlistControllers.swift",
+            "NetworkConnectionWindowController.swift", "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift",
+            "CommandLineBarViewController.swift", "UserCommandBarViewController.swift", "ExternalOpenHandling.swift"
+        ]
+        let coreFiles = [
+            "ArchiveFormat.swift", "BranchListing.swift", "Checksums.swift", "CommandRegistry.swift", "Core.swift",
+            "DirectoryHotlist.swift", "DirectorySearching.swift", "DirectoryTree.swift", "DirectoryWatching.swift",
+            "DuplicateFinder.swift", "FileInspector.swift"
+        ]
+        let catalogURL = appDirectory.appendingPathComponent("Localizable.xcstrings")
+        let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
+        let strings = catalog["strings"] as! [String: Any]
+        let keys = Set(strings.keys)
+        let regex = try NSRegularExpression(pattern: #"String\(localized:\s*"((?:\\.|[^"\\])*)""#)
+        for (directory, files) in [(appDirectory, appFiles), (coreDirectory, coreFiles)] {
+            for file in files {
+                let source = try String(contentsOf: directory.appendingPathComponent(file), encoding: .utf8)
+                for (lineNumber, line) in source.components(separatedBy: .newlines).enumerated() {
+                    let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                    for match in regex.matches(in: line, range: range) {
+                        guard let captureRange = Range(match.range(at: 1), in: line) else { continue }
+                        let key = String(line[captureRange])
+                        // Interpolated and escaped literals compile to formatted keys; these use the shared format-specifier test.
+                        guard !key.contains(#"\("#), !key.contains("\\") else { continue }
+                        XCTAssertTrue(keys.contains(key), "\(file):\(lineNumber + 1) localization key missing from Localizable.xcstrings: \(key)")
+                    }
+                }
+            }
+        }
+        XCTAssertTrue(keys.contains("Exit status: %1$lld%2$@%3$@"), "Missing formatted command status key.")
+        XCTAssertTrue(keys.contains("Visited entry count: %1$lld"), "Missing visited-entry count key.")
+        XCTAssertTrue(keys.contains("Result count: %1$lld"), "Missing search result count key.")
+    }
+
+
+    private func assertTranslated(_ localization: [String: Any], key: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        if let unit = localization["stringUnit"] as? [String: Any] {
+            XCTAssertEqual(unit["state"] as? String, "translated", "Untranslated entry: \(key)", file: file, line: line)
+            XCTAssertNotNil(unit["value"] as? String, "Missing translation value: \(key)", file: file, line: line)
+        } else {
+            for (category, rawVariation) in localization {
+                guard let variation = rawVariation as? [String: Any] else { continue }
+                try assertTranslated(variation, key: "\(key) [\(category)]", file: file, line: line)
+            }
+        }
+    }
+
+    private func localizedValues(_ object: Any) -> [String] {
+        if let unit = object as? [String: Any], let value = unit["value"] as? String { return [value] }
+        if let dictionary = object as? [String: Any] { return dictionary.values.flatMap(localizedValues) }
+        if let array = object as? [Any] { return array.flatMap(localizedValues) }
+        return []
+    }
+
+    private func formatSpecifiers(_ string: String) -> [String] {
+        let pattern = #"%(?:[0-9]+\$)?(?:[-+#0 ]*)?(?:[0-9]+|\*)?(?:\.[0-9]+|\.\*)?(?:hh|h|ll|l|z|t|j)?[@diuoxXfFeEgGaAcsp]"#
+        let regex = try! NSRegularExpression(pattern: pattern)
+        let range = NSRange(string.startIndex..<string.endIndex, in: string)
+        return regex.matches(in: string, range: range).compactMap { Range($0.range, in: string).map { String(string[$0]) } }
+            .map { $0.replacingOccurrences(of: #"^%[0-9]+\$"#, with: "%", options: .regularExpression) }
+            .sorted()
+    }
+
+    private func containsPluralVariation(_ entry: [String: Any]) -> Bool {
+        guard let localizations = entry["localizations"] as? [String: Any],
+              let en = localizations["en"] as? [String: Any] else { return false }
+        return hasPluralCategories(en, required: ["one", "other"])
+    }
+
+    private func hasPluralCategories(_ localization: [String: Any], required categories: Set<String>) -> Bool {
+        guard let variations = localization["variations"] as? [String: Any],
+              let plural = variations["plural"] as? [String: Any] else { return false }
+        return categories.isSubset(of: Set(plural.keys))
+    }
+}

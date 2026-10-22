@@ -55,9 +55,9 @@ public enum FileInspectionError: Error, Equatable, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .notRegularFile: return "Inspection is available for regular files only; directories and symbolic links are not followed."
-        case .invalidPrefixLimit: return "The inspection prefix must be between 0 and the configured maximum."
-        case .fileChangedDuringOpen: return "The file changed while the inspection was opening it."
+        case .notRegularFile: return String(localized: "Inspection is available for regular files only; directories and symbolic links are not followed.", bundle: .main, comment: "Inspection error for a non-regular file.")
+        case .invalidPrefixLimit: return String(localized: "The inspection prefix must be between 0 and the configured maximum.", bundle: .main, comment: "Inspection error for an invalid prefix size.")
+        case .fileChangedDuringOpen: return String(localized: "The file changed while the inspection was opening it.", bundle: .main, comment: "Inspection error when the file changes during opening.")
         case .ioFailure(let code): return String(cString: strerror(code))
         }
     }

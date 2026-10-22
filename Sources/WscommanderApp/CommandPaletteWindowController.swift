@@ -8,7 +8,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
     private let settings: SettingsCoordinator
     private let searchField = NSSearchField()
     private let table = CommandPaletteTableView()
-    private let status = NSTextField(labelWithString: "Type to filter commands")
+    private let status = NSTextField(labelWithString: String(localized: "Type to filter commands", comment: "Command palette prompt shown below the search field."))
     private var commands: [CommandDefinition] = []
 
     init(registry: CommandRegistry, dispatcher: CommandDispatcher, settings: SettingsCoordinator) {
@@ -18,7 +18,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 460),
                               styleMask: [.titled, .closable, .miniaturizable],
                               backing: .buffered, defer: false)
-        window.title = "Command Palette"
+        window.title = String(localized: "Command Palette", comment: "Command palette window title.")
         window.isReleasedWhenClosed = false
         super.init(window: window)
         buildInterface()
@@ -37,7 +37,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
         }
         window?.makeFirstResponder(searchField)
         searchField.selectText(nil)
-        status.stringValue = "Type to filter commands"
+        status.stringValue = String(localized: "Type to filter commands", comment: "Command palette prompt shown below the search field.")
     }
 
     func closePalette() { window?.close() }
@@ -52,18 +52,18 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
     func windowDidBecomeKey(_ notification: Notification) { refreshCommands() }
 
     private func buildInterface() {
-        searchField.placeholderString = "Search commands"
+        searchField.placeholderString = String(localized: "Search commands", comment: "Placeholder in command palette search field.")
         searchField.target = self
         searchField.action = #selector(searchChanged(_:))
         searchField.delegate = self
-        searchField.setAccessibilityLabel("Search commands")
+        searchField.setAccessibilityLabel(String(localized: "Search commands", comment: "Accessibility label for command palette search field."))
         searchField.setAccessibilityIdentifier("command-palette-search")
 
         let title = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("command"))
-        title.title = "Command"
+        title.title = String(localized: "Command", comment: "Command palette results column heading.")
         title.width = 480
         let shortcut = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("shortcut"))
-        shortcut.title = "Shortcut"
+        shortcut.title = String(localized: "Shortcut", comment: "Command palette keyboard shortcut column heading.")
         shortcut.width = 120
         table.addTableColumn(title)
         table.addTableColumn(shortcut)
@@ -109,7 +109,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
         }
         let matching = commands.filter { definition in
             guard !query.isEmpty else { return true }
-            let title = String(localized: String.LocalizationValue(definition.titleKey))
+            let title = String(localized: String.LocalizationValue(definition.titleKey), comment: "Built-in command title shown in command search results.")
             return title.localizedCaseInsensitiveContains(query)
                 || definition.id.rawValue.localizedCaseInsensitiveContains(query)
                 || definition.category.rawValue.localizedCaseInsensitiveContains(query)
@@ -144,7 +144,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
         let definition = filteredCommands[row]
         let value: String
         if column.identifier.rawValue == "command" {
-            value = String(localized: String.LocalizationValue(definition.titleKey))
+            value = String(localized: String.LocalizationValue(definition.titleKey), comment: "Built-in command title shown in command search results.")
         } else {
             value = dispatcher.effectiveBindings(for: definition.id).first.map(bindingTitle) ?? ""
         }
@@ -176,25 +176,25 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
         switch binding.key {
         case .character(let value): result += value.uppercased()
         case .function(let number): result += "F\(number)"
-        case .keypadDigit(let number): result += "Keypad \(number)"
-        case .keypadPlus: result += "Keypad +"
-        case .keypadMinus: result += "Keypad −"
-        case .keypadMultiply: result += "Keypad ×"
-        case .insert: result += "Insert"
-        case .help: result += "Help"
-        case .returnKey: result += "Return"
-        case .keypadEnter: result += "Keypad Enter"
-        case .deleteBackward: result += "Delete"
-        case .forwardDelete: result += "Forward Delete"
-        case .space: result += "Space"
-        case .tab: result += "Tab"
-        case .escape: result += "Escape"
+        case .keypadDigit(let number): result += String(localized: "Keypad \(number)", comment: "Number key on the numeric keypad.")
+        case .keypadPlus: result += String(localized: "Keypad +", comment: "Plus key on the numeric keypad.")
+        case .keypadMinus: result += String(localized: "Keypad −", comment: "Minus key on the numeric keypad.")
+        case .keypadMultiply: result += String(localized: "Keypad ×", comment: "Multiply key on the numeric keypad.")
+        case .insert: result += String(localized: "Insert", comment: "Insert key name in a keyboard shortcut.")
+        case .help: result += String(localized: "Help", comment: "Help key name in a keyboard shortcut.")
+        case .returnKey: result += String(localized: "Return", comment: "Return key name in a keyboard shortcut.")
+        case .keypadEnter: result += String(localized: "Keypad Enter", comment: "Enter key name on the numeric keypad.")
+        case .deleteBackward: result += String(localized: "Delete", comment: "Delete key name in a keyboard shortcut.")
+        case .forwardDelete: result += String(localized: "Forward Delete", comment: "Forward Delete key name in a keyboard shortcut.")
+        case .space: result += String(localized: "Space", comment: "Space bar key name in a keyboard shortcut.")
+        case .tab: result += String(localized: "Tab", comment: "Tab key name in a keyboard shortcut.")
+        case .escape: result += String(localized: "Escape", comment: "Escape key name in a keyboard shortcut.")
         case .arrow(.left): result += "←"
         case .arrow(.right): result += "→"
         case .arrow(.up): result += "↑"
         case .arrow(.down): result += "↓"
-        case .pageUp: result += "Page Up"
-        case .pageDown: result += "Page Down"
+        case .pageUp: result += String(localized: "Page Up", comment: "Page Up key name in a keyboard shortcut.")
+        case .pageDown: result += String(localized: "Page Down", comment: "Page Down key name in a keyboard shortcut.")
         }
         return result
     }
@@ -202,7 +202,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
     @objc private func searchChanged(_ sender: Any?) {
         table.reloadData()
         if !filteredCommands.isEmpty { table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
-        status.stringValue = "\(filteredCommands.count) command(s)"
+        status.stringValue = String(localized: "\(filteredCommands.count) command(s)", comment: "Command palette result count.")
     }
 
     @objc private func runSelected(_ sender: Any?) { runSelectedCommand() }

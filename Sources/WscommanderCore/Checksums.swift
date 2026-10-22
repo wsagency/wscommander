@@ -19,9 +19,9 @@ public enum ChecksumError: Error, Equatable, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidExpectedHex:
-            return "Expected SHA-256 must be exactly 64 hexadecimal characters."
+            return String(localized: "Expected SHA-256 must be exactly 64 hexadecimal characters.", bundle: .main, comment: "Checksum validation error for an incorrectly formatted expected SHA-256 digest.")
         case .notRegularFile:
-            return "The checksum input is not a regular file."
+            return String(localized: "The checksum input is not a regular file.", bundle: .main, comment: "Checksum error when the input is not a regular file.")
         }
     }
 }

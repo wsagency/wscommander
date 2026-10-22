@@ -1,6 +1,9 @@
 import AppKit
 import WscommanderCore
 
+private final class SettingsDocumentView: NSView {
+    override var isFlipped: Bool { true }
+}
 @MainActor
 final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private let settings: SettingsCoordinator
@@ -8,7 +11,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private let tabs = NSTabView()
     private let searchField = NSSearchField()
     private var controls: [String: NSControl] = [:]
-    private let status = NSTextField(wrappingLabelWithString: "Changes are saved immediately.")
+    private let status = NSTextField(wrappingLabelWithString: String(localized: "Changes are saved immediately.", comment: "Settings saved status."))
     private let keyboardController: KeyboardSettingsWindowController
 
     init(settings: SettingsCoordinator, registry: CommandRegistry) {
@@ -18,7 +21,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
-        window.title = "Settings"
+        window.title = String(localized: "Settings", comment: "Settings window title.")
         window.minSize = NSSize(width: 700, height: 500)
         super.init(window: window)
         buildInterface()
@@ -33,49 +36,49 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private func buildInterface() {
         tabs.setAccessibilityIdentifier("settings-tabs")
         tabs.translatesAutoresizingMaskIntoConstraints = false
-        addTab("General", id: "general", controls: [
-            textRow("Startup left location", id: "general.startupLeft", value: locationString(settings.settings.general.startupLeft), placeholder: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path"),
-            textRow("Startup right location", id: "general.startupRight", value: locationString(settings.settings.general.startupRight), placeholder: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path"),
-            checkbox("Show hidden files", id: "general.showHiddenFiles", value: settings.settings.general.showHiddenFiles),
-            checkbox("Confirm destructive operations", id: "general.confirmDestructiveOperations", value: settings.settings.general.confirmDestructiveOperations),
-            choiceRow("Quick search", id: "general.quickSearchMode", titles: ["Type to filter", "Type to select"], selected: settings.settings.general.quickSearchMode == .typeToFilter ? 0 : 1)
+        addTab(String(localized: "General", comment: "Settings tab title."), id: "general", controls: [
+            textRow(String(localized: "Startup left location", comment: "Settings label for the initial left pane location."), id: "general.startupLeft", value: locationString(settings.settings.general.startupLeft), placeholder: String(localized: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path", comment: "Placeholder describing supported startup location formats.")),
+            textRow(String(localized: "Startup right location", comment: "Settings label for the initial right pane location."), id: "general.startupRight", value: locationString(settings.settings.general.startupRight), placeholder: String(localized: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path", comment: "Placeholder describing supported startup location formats.")),
+            checkbox(String(localized: "Show hidden files", comment: "Settings option to show hidden files."), id: "general.showHiddenFiles", value: settings.settings.general.showHiddenFiles),
+            checkbox(String(localized: "Confirm destructive operations", comment: "Settings option to confirm destructive file operations."), id: "general.confirmDestructiveOperations", value: settings.settings.general.confirmDestructiveOperations),
+            choiceRow(String(localized: "Quick search", comment: "Settings label for quick-search behavior."), id: "general.quickSearchMode", titles: [String(localized: "Type to filter", comment: "Quick-search mode."), String(localized: "Type to select", comment: "Quick-search mode.")], selected: settings.settings.general.quickSearchMode == .typeToFilter ? 0 : 1)
         ])
-        addTab("Panels", id: "panels", controls: [
-            textRow("Font family (system or installed PostScript name)", id: "panels.fontName", value: settings.settings.panels.fontName, placeholder: "system"),
-            numberRow("Font size", id: "panels.fontSize", value: settings.settings.panels.fontSize, min: 8, max: 32),
-            choiceRow("Row density", id: "panels.rowDensity", titles: ["Compact", "Regular", "Comfortable"], selected: densityIndex(settings.settings.panels.rowDensity)),
-            choiceRow("Date format", id: "panels.dateFormat", titles: ["Locale", "ISO 8601"], selected: settings.settings.panels.dateFormat == .locale ? 0 : 1),
-            choiceRow("File-size format", id: "panels.sizeFormat", titles: ["Bytes", "Kilobytes", "Megabytes", "Dynamic"], selected: sizeIndex(settings.settings.panels.sizeFormat)),
-            checkbox("Show file icons", id: "panels.iconsEnabled", value: settings.settings.panels.iconsEnabled),
-            checkbox("Directories first", id: "panels.directoriesFirst", value: settings.settings.panels.directoriesFirst),
-            checkbox("Case-sensitive sorting", id: "panels.sortCaseSensitive", value: settings.settings.panels.sortCaseSensitive),
-            buttonRow("Choose left-pane columns…", action: #selector(chooseLeftColumns(_:)), identifier: "settings-left-columns"),
-            buttonRow("Choose right-pane columns…", action: #selector(chooseRightColumns(_:)), identifier: "settings-right-columns")
+        addTab(String(localized: "Panels", comment: "Settings tab title."), id: "panels", controls: [
+            textRow(String(localized: "Font family (system or installed PostScript name)", comment: "Settings label for pane font family."), id: "panels.fontName", value: settings.settings.panels.fontName, placeholder: "system"),
+            numberRow(String(localized: "Font size", comment: "Settings label for pane font size."), id: "panels.fontSize", value: settings.settings.panels.fontSize, min: 8, max: 32),
+            choiceRow(String(localized: "Row density", comment: "Settings label for pane row density."), id: "panels.rowDensity", titles: [String(localized: "Compact", comment: "Pane row density."), String(localized: "Regular", comment: "Pane row density."), String(localized: "Comfortable", comment: "Pane row density.")], selected: densityIndex(settings.settings.panels.rowDensity)),
+            choiceRow(String(localized: "Date format", comment: "Settings label for date formatting."), id: "panels.dateFormat", titles: [String(localized: "Locale", comment: "Date format option."), String(localized: "ISO 8601", comment: "International date and time format.")], selected: settings.settings.panels.dateFormat == .locale ? 0 : 1),
+            choiceRow(String(localized: "File-size format", comment: "Settings label for file size formatting."), id: "panels.sizeFormat", titles: [String(localized: "Bytes", comment: "File-size unit."), String(localized: "Kilobytes", comment: "File-size unit."), String(localized: "Megabytes", comment: "File-size unit."), String(localized: "Dynamic", comment: "File size format option using suitable units.")], selected: sizeIndex(settings.settings.panels.sizeFormat)),
+            checkbox(String(localized: "Show file icons", comment: "Settings option to display file icons."), id: "panels.iconsEnabled", value: settings.settings.panels.iconsEnabled),
+            checkbox(String(localized: "Directories first", comment: "Settings option to sort directories before files."), id: "panels.directoriesFirst", value: settings.settings.panels.directoriesFirst),
+            checkbox(String(localized: "Case-sensitive sorting", comment: "Settings option for case-sensitive sorting."), id: "panels.sortCaseSensitive", value: settings.settings.panels.sortCaseSensitive),
+            buttonRow(String(localized: "Choose left-pane columns…", comment: "Button to configure columns in the left pane."), action: #selector(chooseLeftColumns(_:)), identifier: "settings-left-columns"),
+            buttonRow(String(localized: "Choose right-pane columns…", comment: "Button to configure columns in the right pane."), action: #selector(chooseRightColumns(_:)), identifier: "settings-right-columns")
         ])
-        addTab("Operations", id: "operations", controls: [
-            checkbox("Verify copied files with SHA-256", id: "operations.verifyCopiesWithChecksum", value: settings.settings.operations.verifyCopiesWithChecksum),
-            checkbox("Use APFS clone optimization", id: "operations.cloneEnabled", value: settings.settings.operations.cloneEnabled),
-            choiceRow("Delete behavior", id: "operations.deleteBehavior", titles: ["Move to Trash", "Permanently delete"], selected: settings.settings.operations.deleteBehavior == .trash ? 0 : 1),
-            checkbox("Confirm permanent deletion", id: "operations.confirmPermanentDelete", value: settings.settings.operations.confirmPermanentDelete)
+        addTab(String(localized: "Operations", comment: "Settings tab title."), id: "operations", controls: [
+            checkbox(String(localized: "Verify copied files with SHA-256", comment: "Settings option to verify copies using a SHA-256 checksum."), id: "operations.verifyCopiesWithChecksum", value: settings.settings.operations.verifyCopiesWithChecksum),
+            checkbox(String(localized: "Use APFS clone optimization", comment: "Settings option to use APFS file cloning when copying."), id: "operations.cloneEnabled", value: settings.settings.operations.cloneEnabled),
+            choiceRow(String(localized: "Delete behavior", comment: "Settings label for deletion behavior."), id: "operations.deleteBehavior", titles: [String(localized: "Move to Trash", comment: "Deletion behavior option."), String(localized: "Permanently delete", comment: "Deletion behavior option.")], selected: settings.settings.operations.deleteBehavior == .trash ? 0 : 1),
+            checkbox(String(localized: "Confirm permanent deletion", comment: "Settings option to confirm permanent deletion."), id: "operations.confirmPermanentDelete", value: settings.settings.operations.confirmPermanentDelete)
         ])
-        addTab("Viewer, Editor & Terminal", id: "viewer-editor-terminal", controls: [
-            choiceRow("F3 viewer", id: "viewer.inspectorBehavior", titles: ["Internal Lister", "External application"], selected: settings.settings.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1),
-            textRow("External viewer bundle ID", id: "viewer.externalViewerBundleIdentifier", value: settings.settings.viewerEditorTerminal.externalViewerBundleIdentifier ?? "", placeholder: "com.example.Viewer"),
-            textRow("F4 editor bundle ID", id: "viewer.editorBundleIdentifier", value: settings.settings.viewerEditorTerminal.editorBundleIdentifier ?? "", placeholder: "Use the file's default application"),
-            textRow("Terminal bundle ID", id: "viewer.terminalBundleIdentifier", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal")
+        addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: [
+            choiceRow(String(localized: "F3 viewer", comment: "Settings label for the F3 viewer."), id: "viewer.inspectorBehavior", titles: [String(localized: "Internal Lister", comment: "Viewer option using the built-in Lister."), String(localized: "External application", comment: "Viewer option using an external application.")], selected: settings.settings.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1),
+            textRow(String(localized: "External viewer bundle ID", comment: "Settings label for the external viewer bundle identifier."), id: "viewer.externalViewerBundleIdentifier", value: settings.settings.viewerEditorTerminal.externalViewerBundleIdentifier ?? "", placeholder: "com.example.Viewer"),
+            textRow(String(localized: "F4 editor bundle ID", comment: "Settings label for the F4 editor bundle identifier."), id: "viewer.editorBundleIdentifier", value: settings.settings.viewerEditorTerminal.editorBundleIdentifier ?? "", placeholder: String(localized: "Use the file's default application", comment: "Placeholder for using the default application as editor.")),
+            textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal")
         ])
-        addTab("Keyboard", id: "keyboard", controller: keyboardController)
-        addTab("Remote", id: "remote", controls: [
-            choiceRow("New FTP connection default", id: "remote.tlsDefault", titles: ["Explicit TLS", "Plain FTP"], selected: settings.settings.remote.tlsDefault == .tls ? 0 : 1),
-            numberRow("Connect timeout (seconds)", id: "remote.connectTimeout", value: settings.settings.remote.connectTimeout, min: 1, max: 600),
-            numberRow("Read timeout (seconds)", id: "remote.readTimeout", value: settings.settings.remote.readTimeout, min: 1, max: 3600),
-            numberRow("Write timeout (seconds)", id: "remote.writeTimeout", value: settings.settings.remote.writeTimeout, min: 1, max: 3600)
+        addTab(String(localized: "Keyboard", comment: "Settings tab title."), id: "keyboard", controller: keyboardController)
+        addTab(String(localized: "Remote", comment: "Settings tab title for remote connection preferences."), id: "remote", controls: [
+            choiceRow(String(localized: "New FTP connection default", comment: "Settings label for the default security mode of new FTP connections."), id: "remote.tlsDefault", titles: [String(localized: "Explicit TLS", comment: "FTP security mode."), String(localized: "Plain FTP", comment: "FTP security mode without encryption.")], selected: settings.settings.remote.tlsDefault == .tls ? 0 : 1),
+            numberRow(String(localized: "Connect timeout (seconds)", comment: "Settings label for remote connection timeout."), id: "remote.connectTimeout", value: settings.settings.remote.connectTimeout, min: 1, max: 600),
+            numberRow(String(localized: "Read timeout (seconds)", comment: "Settings label for remote read timeout."), id: "remote.readTimeout", value: settings.settings.remote.readTimeout, min: 1, max: 3600),
+            numberRow(String(localized: "Write timeout (seconds)", comment: "Settings label for remote write timeout."), id: "remote.writeTimeout", value: settings.settings.remote.writeTimeout, min: 1, max: 3600)
         ])
-        addTab("Advanced", id: "advanced", controls: [
-            choiceRow("Logging level", id: "advanced.logLevel", titles: ["Errors", "Warnings", "Information", "Debug"], selected: logIndex(settings.settings.advanced.logLevel)),
-            buttonRow("Reset all settings…", action: #selector(confirmResetAll(_:)), identifier: "settings-reset-all")
+        addTab(String(localized: "Advanced", comment: "Settings tab title."), id: "advanced", controls: [
+            choiceRow(String(localized: "Logging level", comment: "Settings label for logging verbosity."), id: "advanced.logLevel", titles: [String(localized: "Errors", comment: "Logging level."), String(localized: "Warnings", comment: "Logging level."), String(localized: "Information", comment: "Logging level."), String(localized: "Debug", comment: "Logging level.")], selected: logIndex(settings.settings.advanced.logLevel)),
+            buttonRow(String(localized: "Reset all settings…", comment: "Button to reset all application settings."), action: #selector(confirmResetAll(_:)), identifier: "settings-reset-all")
         ])
-        searchField.placeholderString = "Search settings"
+        searchField.placeholderString = String(localized: "Search settings", comment: "Placeholder for filtering settings tabs.")
         searchField.sendsSearchStringImmediately = true
         searchField.target = self
         searchField.action = #selector(searchSettings(_:))
@@ -106,14 +109,26 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     }
 
     private func addTab(_ title: String, id: String, controls rows: [NSView]) {
+        let document = SettingsDocumentView()
+        document.translatesAutoresizingMaskIntoConstraints = false
         let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 14
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: document.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: document.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: document.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: document.bottomAnchor)
+        ])
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
-        scroll.documentView = stack
+        scroll.hasHorizontalScroller = false
+        scroll.documentView = document
+        document.widthAnchor.constraint(equalTo: scroll.contentView.widthAnchor).isActive = true
         scroll.setAccessibilityIdentifier("settings-pane-\(id)")
         let item = NSTabViewItem(identifier: id)
         item.label = title
@@ -132,7 +147,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     @objc private func searchSettings(_ sender: NSSearchField) {
         let query = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
-            status.stringValue = "Changes are saved immediately."
+            status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
             return
         }
         let terms: [String: String] = [
@@ -150,9 +165,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
                 || (terms[id]?.localizedCaseInsensitiveContains(query) ?? false)
         }) {
             tabs.selectTabViewItem(item)
-            status.stringValue = "Changes are saved immediately."
+            status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
         } else {
-            status.stringValue = "No settings pane matches “\(query)”."
+            status.stringValue = String(localized: "No settings pane matches “\(query)”.", comment: "Settings search status when no tab matches the query.")
         }
     }
     private func textRow(_ title: String, id: String, value: String, placeholder: String) -> NSView {
@@ -225,18 +240,17 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             choices.append((column, button))
         }
         let alert = NSAlert()
-        alert.messageText = "Choose \(paneID)-pane columns"
-        alert.informativeText = "Name is always shown. Column order can be changed by dragging headers."
+        alert.messageText = String(localized: "Choose \(paneID)-pane columns", comment: "Alert title for selecting columns in a pane.")
+        alert.informativeText = String(localized: "Name is always shown. Column order can be changed by dragging headers.", comment: "Instructions for configuring pane columns.")
         alert.accessoryView = stack
-        alert.addButton(withTitle: "Save")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: String(localized: "Save", comment: "Save selected pane columns."))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let columns = PanelSettings.normalized(choices.filter { $0.1.state == .on }.map(\.0))
         var updated = settings.settings
         if paneID == "left" { updated.panels.leftColumns = columns } else { updated.panels.rightColumns = columns }
         do {
             _ = try settings.replace(with: updated, changedKeys: [.panels])
-            status.stringValue = "Changes are saved immediately."
+            status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
         } catch { showError(error.localizedDescription) }
     }
 
@@ -244,7 +258,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         let label = NSTextField(labelWithString: title)
         label.setContentHuggingPriority(.required, for: .horizontal)
         label.widthAnchor.constraint(equalToConstant: 300).isActive = true
-        control.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        control.widthAnchor.constraint(equalToConstant: 380).isActive = true
         let row = NSStackView(views: [label, control])
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -269,7 +283,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "general.startupLeft":
             let raw = (sender as? NSTextField)?.stringValue ?? ""
             guard raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || paneLocation(raw) != nil else {
-                showError("Enter a local path, archive:/path.zip!/inner, or remote:<profile-id>:/path.")
+                showError(String(localized: "Enter a local path, archive:/path.zip!/inner, or remote:<profile-id>:/path.", comment: "Validation error for an invalid startup location."))
                 return
             }
             updated.general.startupLeft = paneLocation(raw)
@@ -277,7 +291,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "general.startupRight":
             let raw = (sender as? NSTextField)?.stringValue ?? ""
             guard raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || paneLocation(raw) != nil else {
-                showError("Enter a local path, archive:/path.zip!/inner, or remote:<profile-id>:/path.")
+                showError(String(localized: "Enter a local path, archive:/path.zip!/inner, or remote:<profile-id>:/path.", comment: "Validation error for an invalid startup location."))
                 return
             }
             updated.general.startupRight = paneLocation(raw)
@@ -294,7 +308,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "panels.fontName":
             let fontName = normalizedFontName((sender as? NSTextField)?.stringValue ?? "system")
             guard fontName == "system" || NSFont(name: fontName, size: CGFloat(updated.panels.fontSize)) != nil else {
-                showError("Enter an installed font's PostScript name or “system”.")
+                showError(String(localized: "Enter an installed font's PostScript name or “system”.", comment: "Validation error for an unavailable pane font."))
                 return
             }
             updated.panels.fontName = fontName
@@ -344,7 +358,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             changed = [.viewerEditorTerminal]
         case "viewer.terminalBundleIdentifier":
             let value = (sender as? NSTextField)?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard !value.isEmpty else { showError("Terminal bundle ID cannot be empty."); return }
+            guard !value.isEmpty else { showError(String(localized: "Terminal bundle ID cannot be empty.", comment: "Validation error for an empty terminal bundle identifier.")); return }
             updated.viewerEditorTerminal.terminalBundleIdentifier = value
             changed = [.viewerEditorTerminal]
         case "remote.tlsDefault":
@@ -353,7 +367,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "remote.connectTimeout", "remote.readTimeout", "remote.writeTimeout":
             let range: ClosedRange<Double> = id == "remote.connectTimeout" ? 1...600 : 1...3600
             guard let value = doubleValue(sender), range.contains(value) else {
-                showError("Remote timeout is outside the supported range.")
+                showError(String(localized: "Remote timeout is outside the supported range.", comment: "Validation error for remote timeout values."))
                 return
             }
             switch id {
@@ -370,14 +384,14 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         }
         do {
             _ = try settings.replace(with: updated, changedKeys: changed)
-            status.stringValue = "Changes are saved immediately."
+            status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
         } catch { showError(error.localizedDescription) }
     }
 
     @objc private func settingsDidChange(_ notification: Notification) {
         refreshControls()
         keyboardController.refresh()
-        status.stringValue = "Changes are saved immediately."
+        status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
     }
 
     private func refreshControls() {
@@ -417,20 +431,20 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     @objc private func confirmResetAll(_ sender: Any?) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Reset all application settings?"
-        alert.informativeText = "This restores application preferences and keyboard bindings to their defaults. Workspace locations, the hotlist, and user-command buttons are not changed."
-        alert.addButton(withTitle: "Reset Settings")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = String(localized: "Reset all application settings?", comment: "Confirmation alert title for resetting all settings.")
+        alert.informativeText = String(localized: "This restores application preferences and keyboard bindings to their defaults. Workspace locations, the hotlist, and user-command buttons are not changed.", comment: "Explanation of which preferences are affected by reset.")
+        alert.addButton(withTitle: String(localized: "Reset Settings", comment: "Confirm resetting application settings."))
+        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel resetting application settings."))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         do {
             _ = try settings.resetToDefaults()
-            status.stringValue = "Settings were reset to defaults."
+            status.stringValue = String(localized: "Settings were reset to defaults.", comment: "Status after resetting application settings.")
             window?.close()
         } catch { showError(error.localizedDescription) }
     }
 
     private func showError(_ message: String) {
-        status.stringValue = "Could not save settings: \(message)"
+        status.stringValue = String(localized: "Could not save settings: \(message)", comment: "Settings error status with localized reason.")
     }
 
     private func paneLocation(_ rawLocation: String) -> PaneLocation? {

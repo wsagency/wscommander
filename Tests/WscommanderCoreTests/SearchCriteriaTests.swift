@@ -291,8 +291,8 @@ final class SearchCriteriaTests: XCTestCase {
                 }
             }
         }
+        cancellationSignal.install(worker)
         await fulfillment(of: [started], timeout: 5)
-        worker.cancel()
         do {
             _ = try await worker.value
             XCTFail("Archive search ignored cancellation.")
@@ -385,17 +385,29 @@ private final class SearchProgressRecorder: @unchecked Sendable {
 private final class SearchArchiveCancellationSignal: @unchecked Sendable {
     private let lock = NSLock()
     private let expectation: XCTestExpectation
+    private var task: Task<SearchWalkReport, Error>?
     private var didSignal = false
 
     init(expectation: XCTestExpectation) {
         self.expectation = expectation
     }
 
+    func install(_ task: Task<SearchWalkReport, Error>) {
+        lock.lock()
+        self.task = task
+        let shouldCancel = didSignal
+        lock.unlock()
+        if shouldCancel { task.cancel() }
+    }
+
     func signal() {
         lock.lock()
-        let shouldFulfill = !didSignal
+        let shouldSignal = !didSignal
         didSignal = true
+        let task = self.task
         lock.unlock()
-        if shouldFulfill { expectation.fulfill() }
+        guard shouldSignal else { return }
+        task?.cancel()
+        expectation.fulfill()
     }
 }

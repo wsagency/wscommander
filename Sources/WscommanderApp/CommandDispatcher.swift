@@ -28,7 +28,7 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
     var commandRegistry: CommandRegistry { registry }
     func localizedTitle(for id: CommandID) -> String? {
         guard let definition = registry.command(id: id) else { return nil }
-        return String(localized: String.LocalizationValue(definition.titleKey))
+        return String(localized: String.LocalizationValue(definition.titleKey), comment: "Built-in command title shown in command labels.")
     }
 
     func register(_ id: CommandID, handler: @escaping Handler,

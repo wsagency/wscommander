@@ -9,15 +9,20 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var orderedFileURLs: [URL]
     private var siblingIndex: Int
     private let inspector = LocalFileInspector()
-    private let modeChoice = NSSegmentedControl(labels: ["Text", "Hex", "Image", "Preview"], trackingMode: .selectOne, target: nil, action: nil)
+    private let modeChoice = NSSegmentedControl(labels: [
+        String(localized: "Text", comment: "Lister display mode for text."),
+        String(localized: "Hex", comment: "Lister display mode for hexadecimal bytes."),
+        String(localized: "Image", comment: "Lister display mode for images."),
+        String(localized: "Preview", comment: "Lister display mode using Quick Look.")
+    ], trackingMode: .selectOne, target: nil, action: nil)
     private let prefixChoice = NSPopUpButton()
     private let fallbackChoice = NSPopUpButton()
-    private let fileInfo = NSTextField(wrappingLabelWithString: "Reading a bounded file prefix…")
+    private let fileInfo = NSTextField(wrappingLabelWithString: String(localized: "Reading a bounded file prefix…", comment: "Lister status while reading the start of a file."))
     private let textView = NSTextView()
     private let expectedHashField = NSTextField()
-    private let computeButton = NSButton(title: "Compute SHA-256", target: nil, action: nil)
-    private let verifyButton = NSButton(title: "Verify", target: nil, action: nil)
-    private let digestStatus = NSTextField(wrappingLabelWithString: "SHA-256 has not been computed.")
+    private let computeButton = NSButton(title: String(localized: "Compute SHA-256", comment: "Button to compute the selected file's SHA-256 checksum."), target: nil, action: nil)
+    private let verifyButton = NSButton(title: String(localized: "Verify", comment: "Button to verify a checksum."), target: nil, action: nil)
+    private let digestStatus = NSTextField(wrappingLabelWithString: String(localized: "SHA-256 has not been computed.", comment: "Initial status before computing a checksum."))
     private let hashProgress = NSProgressIndicator()
     private let imageView = NSImageView()
     private var imageZoom: CGFloat = 1
@@ -51,7 +56,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         if let index = orderedFileURLs.firstIndex(where: { $0.standardizedFileURL == url.standardizedFileURL }) { siblingIndex = index }
         else { self.orderedFileURLs = [url.standardizedFileURL] + orderedFileURLs.map(\.standardizedFileURL); siblingIndex = 0 }
         let window = ListerWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "File Inspector"
+        window.title = String(localized: "File Inspector", comment: "Lister window title.")
         window.minSize = NSSize(width: 680, height: 460)
         super.init(window: window)
         (window as? ListerWindow)?.onKeyDown = { [weak self] event in
@@ -86,8 +91,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         inspection = nil
         inspectionError = nil
         self.url = standardized
-        window?.title = "File Inspector — \(standardized.lastPathComponent)"
-        digestStatus.stringValue = "SHA-256 has not been computed."
+        window?.title = String(localized: "File Inspector — \(standardized.lastPathComponent)", comment: "Lister window title with the current file name.")
+        digestStatus.stringValue = String(localized: "SHA-256 has not been computed.", comment: "Initial status before computing a checksum.")
         loadPreview()
     }
     func inspect(_ url: URL, orderedFileURLs: [URL]) {
@@ -117,6 +122,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     private func buildInterface() {
         modeChoice.selectedSegment = 0
+        modeChoice.setWidth(60, forSegment: 0)
+        modeChoice.setWidth(125, forSegment: 1)
+        modeChoice.setWidth(60, forSegment: 2)
+        modeChoice.setWidth(75, forSegment: 3)
         modeChoice.target = self
         modeChoice.action = #selector(modeChanged(_:))
         modeChoice.setAccessibilityIdentifier("inspector-mode")
@@ -130,8 +139,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         prefixChoice.action = #selector(prefixChanged(_:))
 
         let encodings: [(String, InspectorTextEncoding?)] = [
-            ("Auto", nil), ("UTF-8", .utf8), ("UTF-16 LE", .utf16LittleEndian),
-            ("UTF-16 BE", .utf16BigEndian), ("ISO Latin-1", .isoLatin1),
+            (String(localized: "Auto", comment: "Automatic text encoding selection."), nil), ("UTF-8", .utf8), ("UTF-16 LE", .utf16LittleEndian),
+            ("UTF-16 BE", .utf16BigEndian), (String(localized: "ISO Latin-1", comment: "Text encoding option."), .isoLatin1),
             ("Windows-1250", .windowsCP1250), ("Windows-1252", .windowsCP1252),
             ("MacRoman", .macRoman)
         ]
@@ -170,7 +179,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         fileInfo.setAccessibilityIdentifier("inspector-prefix-status")
         fileInfo.lineBreakMode = .byTruncatingMiddle
         fileInfo.maximumNumberOfLines = 2
-        expectedHashField.placeholderString = "Expected SHA-256 (64 hex characters)"
+        expectedHashField.placeholderString = String(localized: "Expected SHA-256 (64 hex characters)", comment: "Placeholder for the expected SHA-256 value.")
         expectedHashField.setAccessibilityIdentifier("inspector-expected-hash")
         computeButton.target = self
         computeButton.action = #selector(computeHash(_:))
@@ -187,7 +196,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         hashProgress.controlSize = .small
         hashProgress.isDisplayedWhenStopped = false
 
-        let modeRow = NSStackView(views: [modeChoice, labeled("Prefix", prefixChoice), labeled("UTF-8 first; fallback", fallbackChoice)])
+        let modeRow = NSStackView(views: [modeChoice, labeled(String(localized: "Prefix", comment: "Label for the number of bytes read for a preview."), prefixChoice), labeled(String(localized: "UTF-8 first; fallback", comment: "Label for the preferred and fallback text encoding."), fallbackChoice)])
         modeRow.orientation = .horizontal
         modeRow.spacing = 14
         modeRow.alignment = .centerY
@@ -210,12 +219,12 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             fileInfo.heightAnchor.constraint(equalToConstant: 34),
             hashRow.heightAnchor.constraint(equalToConstant: 32),
             digestStatus.heightAnchor.constraint(equalToConstant: 34),
-            modeChoice.widthAnchor.constraint(equalToConstant: 140),
+            modeChoice.widthAnchor.constraint(equalToConstant: 320),
             computeButton.widthAnchor.constraint(equalToConstant: 142),
             verifyButton.widthAnchor.constraint(equalToConstant: 74),
             hashProgress.widthAnchor.constraint(equalToConstant: 32)
         ])
-        window?.title = "File Inspector — \(url.lastPathComponent)"
+        window?.title = String(localized: "File Inspector — \(url.lastPathComponent)", comment: "Lister window title with the current file name.")
     }
 
     private func labeled(_ title: String, _ control: NSView) -> NSStackView {
@@ -242,7 +251,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let selectedEncoding = fallbackChoice.selectedItem?.representedObject as? String
         let fallback = selectedEncoding.flatMap(InspectorTextEncoding.init(rawValue:))
         let request = FileInspectionRequest(url: url, prefixLimit: limit, fallbackEncoding: fallback)
-        fileSummary = "Reading at most \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file))…"
+        fileSummary = String(localized: "Reading at most \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file))…", comment: "Lister status while reading a file prefix up to the byte limit.")
         fileInfo.stringValue = fileSummary
         textView.string = ""
         updateHashControls()
@@ -256,15 +265,15 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: result.fileSize), countStyle: .file)
                 let read = ByteCountFormatter.string(fromByteCount: Int64(result.bytesRead), countStyle: .file)
                 self.fileSummary = result.isTruncated
-                    ? "PREFIX TRUNCATED — showing first \(read) of \(size)"
-                    : "Complete preview — \(size) (\(read) read)"
+                    ? String(localized: "PREFIX TRUNCATED — showing first \(read) of \(size)", comment: "Lister status indicating the file preview prefix was truncated.")
+                    : String(localized: "Complete preview — \(size) (\(read) read)", comment: "Lister status with the full file size and number of bytes read.")
                 self.renderInspection()
                 self.updateHashControls()
                 self.inspectionTask = nil
             } catch {
                 guard self.inspectionGeneration == generation else { return }
                 self.inspectionError = error
-                self.fileSummary = "Inspection failed: \(error.localizedDescription)"
+                self.fileSummary = String(localized: "Inspection failed: \(error.localizedDescription)", comment: "Lister error status with the inspection failure reason.")
                 self.fileInfo.stringValue = fileSummary
                 self.textView.string = ""
                 self.updateHashControls()
@@ -298,7 +307,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 contentScroll.documentView = quickLookView
             } else {
                 contentScroll.documentView = textView
-                textView.string = "Quick Look is unavailable for this system."
+                textView.string = String(localized: "Quick Look is unavailable for this system.", comment: "Message shown when Quick Look is unavailable.")
             }
         } else if modeChoice.selectedSegment == 1 {
             contentScroll.documentView = hexTable
@@ -309,7 +318,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             if let encoding = inspection.textEncodingUsed { fileInfo.stringValue += " · Text: \(encoding.displayName)" }
         } else {
             contentScroll.documentView = textView
-            textView.string = "The prefix is not valid text. Select an encoding or switch to Hex."
+            textView.string = String(localized: "The prefix is not valid text. Select an encoding or switch to Hex.", comment: "Lister message for a file prefix that cannot be decoded as text.")
         }
     }
     func numberOfRows(in tableView: NSTableView) -> Int {
@@ -395,17 +404,17 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     private func promptFind() {
         let alert = NSAlert()
-        alert.messageText = "Find"
+        alert.messageText = String(localized: "Find", comment: "Find alert title in the Lister.")
         let field = NSTextField(string: searchText)
-        let caseButton = NSButton(checkboxWithTitle: "Case sensitive", target: nil, action: nil)
+        let caseButton = NSButton(checkboxWithTitle: String(localized: "Case sensitive", comment: "Find option to match letter case."), target: nil, action: nil)
         caseButton.state = caseSensitive ? .on : .off
-        let hexButton = NSButton(checkboxWithTitle: "Search hexadecimal bytes", target: nil, action: nil)
+        let hexButton = NSButton(checkboxWithTitle: String(localized: "Search hexadecimal bytes", comment: "Find option to search for hexadecimal byte values."), target: nil, action: nil)
         hexButton.state = hexSearch ? .on : .off
         let options = NSStackView(views: [field, caseButton, hexButton])
         options.orientation = .vertical
         alert.accessoryView = options
-        alert.addButton(withTitle: "Find Next")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: String(localized: "Find Next", comment: "Find the next match in the Lister."))
+        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel finding text in the Lister."))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         searchText = field.stringValue
         caseSensitive = caseButton.state == .on
@@ -415,12 +424,12 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
     private func promptGoTo() {
         let alert = NSAlert()
-        alert.messageText = "Go to line or offset"
+        alert.messageText = String(localized: "Go to line or offset", comment: "Go to location alert title in the Lister.")
         let field = NSTextField(string: "")
-        field.placeholderString = "line:123 or offset:0x1000"
+        field.placeholderString = String(localized: "line:123 or offset:0x1000", comment: "Example of line number or byte offset syntax.")
         alert.accessoryView = field
-        alert.addButton(withTitle: "Go")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: String(localized: "Go", comment: "Navigate to the requested line or file offset."))
+        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel navigation in the Lister."))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let value = field.stringValue
         let generation = inspectionGeneration
@@ -500,7 +509,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     @objc private func computeHash(_ sender: Any?) {
         guard inspection != nil, checksumTask == nil, verificationTask == nil else { return }
-        startHashWork(status: "Computing SHA-256…")
+        startHashWork(status: String(localized: "Computing SHA-256…", comment: "Lister status while computing a SHA-256 checksum."))
         let generation = checksumGeneration
         let url = self.url
         let task = Task.detached(priority: .utility) { try Checksums.sha256(of: url) }
@@ -510,11 +519,11 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 let result = try await task.value
                 guard let self, self.checksumGeneration == generation else { return }
                 self.checksumResult = result
-                self.digestStatus.stringValue = "SHA-256: \(result.sha256.lowercased()) · \(result.bytesRead) bytes read"
+                self.digestStatus.stringValue = String(localized: "SHA-256: \(result.sha256.lowercased()) · \(result.bytesRead) bytes read", comment: "Lister checksum result with digest and number of bytes read.")
                 self.finishHashWork()
             } catch {
                 guard let self, self.checksumGeneration == generation else { return }
-                self.digestStatus.stringValue = "SHA-256 failed: \(error.localizedDescription)"
+                self.digestStatus.stringValue = String(localized: "SHA-256 failed: \(error.localizedDescription)", comment: "Lister checksum error status with its reason.")
                 self.finishHashWork()
             }
         }
@@ -522,7 +531,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     @objc private func verifyHash(_ sender: Any?) {
         guard inspection != nil, checksumTask == nil, verificationTask == nil else { return }
-        startHashWork(status: "Verifying SHA-256…")
+        startHashWork(status: String(localized: "Verifying SHA-256…", comment: "Lister status while verifying a SHA-256 checksum."))
         let url = self.url
         let generation = checksumGeneration
         let expected = expectedHashField.stringValue
@@ -532,8 +541,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             do {
                 let matches = try await task.value
                 guard let self, self.checksumGeneration == generation else { return }
-                let result = matches ? "SHA-256 matches the expected digest." : "SHA-256 does not match the expected digest."
-                let computed = self.checksumResult.map { " Last computed: \($0.sha256.lowercased()) (\($0.bytesRead) bytes)." } ?? ""
+                let result = matches
+                    ? String(localized: "SHA-256 matches the expected digest.", comment: "Checksum verification result when the expected digest matches.")
+                    : String(localized: "SHA-256 does not match the expected digest.", comment: "Checksum verification result when the expected digest does not match.")
+                let computed = self.checksumResult.map { String(localized: " Last computed: \($0.sha256.lowercased()) (\($0.bytesRead) bytes).", comment: "Optional checksum result appended to verification status.") } ?? ""
                 self.digestStatus.stringValue = result + computed
                 self.finishHashWork()
             } catch {

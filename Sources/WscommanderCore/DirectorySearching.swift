@@ -70,8 +70,8 @@ public enum DirectorySearchError: Error, Equatable, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .notAFileURL: return "Search requires a local filesystem directory."
-        case .emptyQuery: return "Enter a search term."
+        case .notAFileURL: return String(localized: "Search requires a local filesystem directory.", bundle: .main, comment: "Search validation error for an unsupported search root.")
+        case .emptyQuery: return String(localized: "Enter a search term.", bundle: .main, comment: "Search validation error for an empty query.")
         }
     }
 }

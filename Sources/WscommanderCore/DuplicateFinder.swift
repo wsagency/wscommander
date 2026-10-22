@@ -201,7 +201,7 @@ public enum DuplicateFinderError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .noRoots: return "At least one duplicate-search root is required."
+        case .noRoots: return String(localized: "At least one duplicate-search root is required.", bundle: .main, comment: "Duplicate search error for a request with no roots.")
         }
     }
 }

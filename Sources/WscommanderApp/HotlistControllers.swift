@@ -121,7 +121,7 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
     public init(storeURL: URL = HotlistMenuController.defaultStoreURL, initialDirectory: URL? = nil) {
         self.store = DirectoryHotlistStore(url: storeURL)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 690, height: 390), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.title = "Directory Hotlist"
+        window.title = String(localized: "Directory Hotlist", comment: "Directory hotlist window title.")
         super.init(window: window)
         buildUI()
         load(initialDirectory: initialDirectory)
@@ -135,12 +135,17 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
 
     private func buildUI() {
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.documentView = table
-        for (key, title, width) in [("name", "Name", 180.0), ("path", "Path", 270.0), ("group", "Group", 110.0), ("shortcut", "Shortcut", 75.0)] {
+        for (key, title, width) in [
+            ("name", String(localized: "Name", comment: "Hotlist name column heading."), 180.0),
+            ("path", String(localized: "Path", comment: "Hotlist path column heading."), 270.0),
+            ("group", String(localized: "Group", comment: "Hotlist group column heading."), 110.0),
+            ("shortcut", String(localized: "Shortcut", comment: "Hotlist shortcut column heading."), 75.0)
+        ] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(key)); column.title = title; column.width = width; column.isEditable = true; table.addTableColumn(column)
         }
-        table.dataSource = self; table.delegate = self; table.allowsMultipleSelection = false; table.registerForDraggedTypes([.string]); table.setAccessibilityLabel("Directory hotlist entries")
-        let add = button("Add", #selector(addEntry)); let remove = button("Remove", #selector(removeEntry))
-        let rename = button("Rename", #selector(renameEntry)); let done = button("Done", #selector(closeWindow))
+        table.dataSource = self; table.delegate = self; table.allowsMultipleSelection = false; table.registerForDraggedTypes([.string]); table.setAccessibilityLabel(String(localized: "Directory hotlist entries", comment: "Accessibility label for saved directory hotlist entries."))
+        let add = button(String(localized: "Add", comment: "Add an entry to the directory hotlist."), #selector(addEntry)); let remove = button(String(localized: "Remove", comment: "Remove the selected hotlist entry."), #selector(removeEntry))
+        let rename = button(String(localized: "Rename", comment: "Rename the selected hotlist entry."), #selector(renameEntry)); let done = button(String(localized: "Done", comment: "Close the directory hotlist window."), #selector(closeWindow))
         let bar = NSStackView(views: [add, remove, rename, done]); bar.orientation = .horizontal; bar.distribution = .fill; bar.spacing = 8
         let root = NSStackView(views: [scroll, bar]); root.orientation = .vertical; root.spacing = 10; root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 250).isActive = true
@@ -204,7 +209,7 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
     @objc private func removeEntry() { let row = table.selectedRow; guard entries.indices.contains(row) else { return }; entries.remove(at: row); table.reloadData(); persist() }
     @objc private func renameEntry() {
         let row = table.selectedRow; guard entries.indices.contains(row) else { return }
-        let alert = NSAlert(); alert.messageText = "Rename Hotlist Entry"; alert.addButton(withTitle: "Rename"); alert.addButton(withTitle: "Cancel")
+        let alert = NSAlert(); alert.messageText = String(localized: "Rename Hotlist Entry", comment: "Alert title for renaming a directory hotlist entry."); alert.addButton(withTitle: String(localized: "Rename", comment: "Apply the hotlist entry name change.")); alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel renaming a hotlist entry."))
         let field = NSTextField(string: entries[row].name); field.frame = NSRect(x: 0, y: 0, width: 260, height: 24); alert.accessoryView = field
         alert.beginSheetModal(for: window!) { [weak self] response in guard response == .alertFirstButtonReturn, let self else { return }; self.entries[row].name = field.stringValue; self.table.reloadData(); self.persist() }
     }

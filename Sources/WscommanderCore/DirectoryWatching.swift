@@ -86,9 +86,9 @@ public enum DirectoryWatchError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .notALocalDirectory: return "Only local file directories can be watched."
-        case .streamCreationFailed(let path): return "Could not create a filesystem event stream for \(path)."
-        case .streamStartFailed(let path): return "Could not start a filesystem event stream for \(path)."
+        case .notALocalDirectory: return String(localized: "Only local file directories can be watched.", bundle: .main, comment: "Directory watch error for a nonlocal location.")
+        case .streamCreationFailed(let path): return String(localized: "Could not create a filesystem event stream for \(path).", bundle: .main, comment: "Directory watch error when creating an event stream.")
+        case .streamStartFailed(let path): return String(localized: "Could not start a filesystem event stream for \(path).", bundle: .main, comment: "Directory watch error when starting an event stream.")
         }
     }
 }

@@ -141,8 +141,8 @@ public enum CommandRegistryError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .duplicateIdentifier(let id): "Duplicate command identifier: \(id.rawValue)"
-        case .emptyIdentifier: "Command identifiers cannot be empty."
+        case .duplicateIdentifier(let id): String(localized: "Duplicate command identifier: \(id.rawValue)", bundle: .main, comment: "Error raised when a command identifier is duplicated.")
+        case .emptyIdentifier: String(localized: "Command identifiers cannot be empty.", bundle: .main, comment: "Error raised when a command identifier is empty.")
         }
     }
 }

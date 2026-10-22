@@ -10,8 +10,8 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     let normalizedAddress = NSTextField(labelWithString: "")
     let validationMessage = NSTextField(wrappingLabelWithString: "")
     let progressIndicator = NSProgressIndicator()
-    let connectButton = NSButton(title: "Connect", target: nil, action: nil)
-    let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    let connectButton = NSButton(title: String(localized: "Connect", comment: "Connect to the selected network server."), target: nil, action: nil)
+    let cancelButton = NSButton(title: String(localized: "Cancel", comment: "Cancel connecting to a network server."), target: nil, action: nil)
     private let recentStore: RecentServersStore
     private let mountOperation: MountOperation
     private let progressRow = NSStackView()
@@ -24,7 +24,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         self.mountOperation = mountOperation
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 245),
                               styleMask: [.titled], backing: .buffered, defer: false)
-        window.title = "Connect to Server"
+        window.title = String(localized: "Connect to Server", comment: "Network server connection window title.")
         super.init(window: window)
         buildContent()
         reloadRecentServers()
@@ -44,7 +44,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         recentServers.setAccessibilityIdentifier("network-recent-servers")
         recentServers.target = self
         recentServers.action = #selector(selectRecentServer(_:))
-        addressField.placeholderString = "Server, server/share, or smb://user@server/share"
+        addressField.placeholderString = String(localized: "Server, server/share, or smb://user@server/share", comment: "Example formats for a network server address.")
         addressField.setAccessibilityIdentifier("network-server-address")
         addressField.delegate = self
         addressField.target = self
@@ -63,14 +63,14 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         cancelButton.target = self
         cancelButton.action = #selector(cancelClicked(_:))
 
-        addRow("Recent servers", recentServers, to: form)
-        addRow("Server address", addressField, to: form)
+        addRow(String(localized: "Recent servers", comment: "Label for the saved recent network server selector."), recentServers, to: form)
+        addRow(String(localized: "Server address", comment: "Label for entering the network server address."), addressField, to: form)
         form.addArrangedSubview(normalizedAddress)
         form.addArrangedSubview(validationMessage)
         progressRow.orientation = .horizontal
         progressRow.spacing = 8
         progressRow.addArrangedSubview(progressIndicator)
-        progressRow.addArrangedSubview(NSTextField(labelWithString: "Connecting…"))
+        progressRow.addArrangedSubview(NSTextField(labelWithString: String(localized: "Connecting…", comment: "Progress status while connecting to a network server.")))
         progressRow.isHidden = true
         form.addArrangedSubview(progressRow)
         let buttons = NSStackView(views: [cancelButton, connectButton])
@@ -111,9 +111,9 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         do {
             let address = try NetworkServerAddress(addressField.stringValue)
             parsedAddress = address
-            normalizedAddress.stringValue = "Connect to \(address.url.absoluteString)"
+            normalizedAddress.stringValue = String(localized: "Connect to \(address.url.absoluteString)", comment: "Summary of the normalized server address.")
             validationMessage.stringValue = address.passwordWasIgnored
-                ? "Passwords in server addresses are ignored; macOS will request credentials securely."
+                ? String(localized: "Passwords in server addresses are ignored; macOS will request credentials securely.", comment: "Security notice that embedded server passwords are ignored.")
                 : ""
             validationMessage.textColor = address.passwordWasIgnored ? .secondaryLabelColor : .systemRed
             connectButton.isEnabled = mountTask == nil
@@ -128,7 +128,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
 
     private func reloadRecentServers() {
         recentServers.removeAllItems()
-        recentServers.addItem(withTitle: "Choose a recent server…")
+        recentServers.addItem(withTitle: String(localized: "Choose a recent server…", comment: "Placeholder in the recent server list."))
         recentServers.item(at: 0)?.isEnabled = false
         do {
             for address in try recentStore.load() {
@@ -137,7 +137,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
                 recentServers.menu?.addItem(item)
             }
         } catch {
-            validationMessage.stringValue = "Could not load recent servers: \(error.localizedDescription)"
+            validationMessage.stringValue = String(localized: "Could not load recent servers: \(error.localizedDescription)", comment: "Error status when recent network servers cannot be loaded.")
             validationMessage.textColor = .systemRed
         }
     }
@@ -167,7 +167,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             do {
                 let mountedURLs = try await mountOperation(address, true)
                 guard let mountedURL = mountedURLs.first else {
-                    validationMessage.stringValue = "The server connected but returned no mounted volumes."
+                    validationMessage.stringValue = String(localized: "The server connected but returned no mounted volumes.", comment: "Error status when the server connection has no mounted volume.")
                     validationMessage.textColor = .systemRed
                     return
                 }
@@ -176,7 +176,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
                     try recentStore.record(address)
                     finishSheet()
                 } catch {
-                    validationMessage.stringValue = "Connected, but could not save this server to recents: \(error.localizedDescription)"
+                    validationMessage.stringValue = String(localized: "Connected, but could not save this server to recents: \(error.localizedDescription)", comment: "Error status when a connected server cannot be saved to recents.")
                     validationMessage.textColor = .systemRed
                 }
             } catch {

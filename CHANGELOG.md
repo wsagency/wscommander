@@ -6,6 +6,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Extracted pure pane filtering, sorting, row statistics, and status summaries into Core; moved metadata and volume-capacity request/cache ownership behind AppKit adapters.
 - Reduced full AppKit smoke runtime by reusing in-memory large-list fixtures, shrinking unnecessary generated data, and cleaning phase-local files; added per-phase and teardown measurements.
 - Moved Full-mode table configuration and cell rendering behind `FullPanePresentationAdapter`, retaining the pane façade’s navigation and selection callbacks.
+- Added English and Croatian String Catalog resources and localized secondary windows, file utilities, directory tree, command line, and user command controls. Main-window and pane strings remain scheduled for phase 2.
 - Added CRC-32 SFV and SHA-384 checksum creation and verification, including space-containing SFV filenames and ignored SFV comments.
 - Added SFTP password authentication through a one-shot same-user askpass socket and explicit SHA256 host-key confirmation, retaining strict known_hosts checking and refusing changed keys.
 - Added Find Files archive search: supported magic-detected archives are traversed as directories, archive entries honor name/size/date and content criteria, one nested level is searched, oversized content entries and archive issues are summarized, and Go to File navigates to the archive parent and selects the entry.
