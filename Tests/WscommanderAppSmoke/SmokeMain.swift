@@ -1767,7 +1767,8 @@ private final class AppKitSmoke {
             let fixtureExists = FileManager.default.fileExists(atPath: fixtureURL.path)
             let fixtureUnchanged = (try? Data(contentsOf: fixtureURL)) == Data("target fixture".utf8)
             guard digestMatches, fixtureExists, fixtureUnchanged else { return }
-            if !didRunListerSearchSmoke, !isRunningListerSearchSmoke {
+            if isRunningListerSearchSmoke { return }
+            if !didRunListerSearchSmoke {
                 isRunningListerSearchSmoke = true
                 do {
                     try runListerSearchNavigationSmoke(appDelegate: appDelegate,
