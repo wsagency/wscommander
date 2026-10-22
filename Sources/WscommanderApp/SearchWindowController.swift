@@ -200,6 +200,8 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         ])
         rootChoice.item(at: 1)?.isEnabled = false
         contentField.setAccessibilityIdentifier("search-content-field")
+        contentEnabledButton.setAccessibilityIdentifier("search-content-enabled-checkbox")
+        notContainingButton.setAccessibilityIdentifier("search-content-not-containing-checkbox")
         searchArchivesButton.setAccessibilityIdentifier("search-archives-checkbox")
         encodingChoice.addItems(withTitles: ["UTF-8", "UTF-16 LE", "UTF-16 BE", String(localized: "Latin-1", comment: "Text encoding option."), "Windows-1252"])
         sizeUnitChoice.addItems(withTitles: [String(localized: "Bytes", comment: "File size unit."), "KiB", "MiB", "GiB"])

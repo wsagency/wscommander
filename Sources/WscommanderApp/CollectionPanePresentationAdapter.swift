@@ -1,0 +1,318 @@
+import AppKit
+import ImageIO
+import QuickLookThumbnailing
+import UniformTypeIdentifiers
+import WscommanderCore
+
+@MainActor
+final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter,
+                                                NSCollectionViewDataSource, NSCollectionViewDelegate {
+    private let collectionView = CommanderPaneCollectionView()
+    private let layout = NSCollectionViewFlowLayout()
+    let scrollView = NSScrollView()
+    let thumbnailControls = NSStackView()
+    let thumbnailSizeSlider = NSSlider(value: 96, minValue: 64, maxValue: 192, target: nil, action: nil)
+    let thumbnailSizeLabel = NSTextField(labelWithString: "96 px")
+    var onSelectionChanged: ((IndexSet) -> Void)?
+    var onThumbnailSizeChanged: (() -> Void)?
+    var onActivate: (() -> Void)?
+    var onForwardKey: ((NSEvent) -> Void)?
+    var rowsPerColumn: Int {
+        max(1, Int(collectionView.bounds.height / max(layout.itemSize.height, 1)))
+    }
+
+    private var snapshot: PanePresentationSnapshot?
+    private var thumbnailCache = ThumbnailLRUCache(maximumEntries: 256)
+    private var thumbnailRequests: [PaneEntryID: ThumbnailRequest] = [:]
+
+    override init() {
+        super.init()
+        collectionView.onActivate = { [weak self] in self?.onActivate?() }
+        collectionView.onForwardKey = { [weak self] event in self?.onForwardKey?(event) }
+        collectionView.collectionViewLayout = layout
+        collectionView.dataSource = self
+        collectionView.delegate = self
+        collectionView.isSelectable = true
+        collectionView.allowsMultipleSelection = true
+        collectionView.register(PaneCollectionViewItem.self,
+                                forItemWithIdentifier: PaneCollectionViewItem.reuseIdentifier)
+        scrollView.documentView = collectionView
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        layout.scrollDirection = .vertical
+        layout.minimumLineSpacing = 8
+        layout.minimumInteritemSpacing = 8
+        layout.itemSize = NSSize(width: 180, height: 20)
+        thumbnailControls.orientation = .horizontal
+        thumbnailControls.alignment = .centerY
+        thumbnailControls.spacing = 8
+        thumbnailSizeSlider.controlSize = .small
+        thumbnailSizeSlider.isContinuous = true
+        thumbnailSizeSlider.target = self
+        thumbnailSizeSlider.action = #selector(thumbnailSizeChanged(_:))
+        thumbnailControls.addArrangedSubview(NSTextField(labelWithString: "Thumbnail size"))
+        thumbnailControls.addArrangedSubview(thumbnailSizeSlider)
+        thumbnailControls.addArrangedSubview(thumbnailSizeLabel)
+        thumbnailControls.isHidden = true
+    }
+
+    var rootView: NSView { scrollView }
+    var focusView: NSView { collectionView }
+    var cursorID: PaneEntryID? {
+        guard let snapshot, let row = collectionView.selectionIndexPaths.map(\.item).min(),
+              snapshot.entries.indices.contains(row) else { return nil }
+        return snapshot.entries[row].id
+    }
+
+    func render(_ snapshot: PanePresentationSnapshot) {
+        self.snapshot = snapshot
+        collectionView.setAccessibilityIdentifier("pane-\(snapshot.paneID)-collection-view")
+        collectionView.mode = snapshot.mode
+        let brief = snapshot.mode == .brief && !snapshot.isBranchView
+        layout.scrollDirection = brief ? .horizontal : .vertical
+        if brief {
+            layout.itemSize = NSSize(width: 180, height: snapshot.rowHeight)
+        } else {
+            let size = CGFloat(thumbnailSizeSlider.doubleValue)
+            layout.itemSize = NSSize(width: size + 16, height: size + 48)
+        }
+        scrollView.hasVerticalScroller = !brief
+        scrollView.hasHorizontalScroller = brief
+        if case .local = snapshot.location {
+            thumbnailSizeSlider.isEnabled = true
+            thumbnailSizeLabel.stringValue = "\(Int(thumbnailSizeSlider.doubleValue)) px"
+        } else {
+            thumbnailSizeSlider.isEnabled = false
+            thumbnailSizeLabel.stringValue = "Icons only"
+        }
+        layout.invalidateLayout()
+        collectionView.reloadData()
+    }
+
+    var selectedIndexes: IndexSet {
+        IndexSet(collectionView.selectionIndexPaths.compactMap { $0.section == 0 ? $0.item : nil })
+    }
+
+    func applySelection(_ selection: Set<PaneEntryID>) {
+        guard let snapshot else { return }
+        let matching = IndexSet(snapshot.entries.indices.filter { selection.contains(snapshot.entries[$0].id) })
+        let indexes = matching.isEmpty && !snapshot.entries.isEmpty ? IndexSet(integer: 0) : matching
+        applySelection(indexes)
+    }
+
+    func applySelection(_ indexes: IndexSet) {
+        collectionView.selectionIndexPaths = Set(indexes.map { IndexPath(item: $0, section: 0) })
+    }
+
+    func scrollToItem(at row: Int) {
+        let position: NSCollectionView.ScrollPosition = snapshot?.mode == .brief
+            ? .centeredHorizontally : .nearestVerticalEdge
+        collectionView.scrollToItems(at: [IndexPath(item: row, section: 0)], scrollPosition: position)
+    }
+
+    func setNextFocusView(_ view: NSView?) {
+        collectionView.nextKeyView = view
+    }
+
+    func cancelAll() {
+        for request in thumbnailRequests.values { QLThumbnailGenerator.shared.cancel(request.request) }
+        thumbnailRequests.removeAll()
+    }
+
+    func cancelThumbnail(for id: PaneEntryID) {
+        guard let pending = thumbnailRequests.removeValue(forKey: id) else { return }
+        QLThumbnailGenerator.shared.cancel(pending.request)
+    }
+
+    func numberOfSections(in collectionView: NSCollectionView) -> Int { 1 }
+
+    func collectionView(_ collectionView: NSCollectionView, numberOfItemsInSection section: Int) -> Int {
+        snapshot?.entries.count ?? 0
+    }
+
+    func collectionView(_ collectionView: NSCollectionView,
+                        itemForRepresentedObjectAt indexPath: IndexPath) -> NSCollectionViewItem {
+        let item = collectionView.makeItem(withIdentifier: PaneCollectionViewItem.reuseIdentifier,
+                                           for: indexPath) as! PaneCollectionViewItem
+        guard let snapshot, snapshot.entries.indices.contains(indexPath.item) else { return item }
+        item.configure(entry: snapshot.entries[indexPath.item], mode: snapshot.mode,
+                       thumbnailSize: CGFloat(thumbnailSizeSlider.doubleValue), paneID: snapshot.paneID)
+        return item
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, willDisplay item: NSCollectionViewItem,
+                        forRepresentedObjectAt indexPath: IndexPath) {
+        guard let snapshot, snapshot.mode == .thumbnails, !snapshot.isBranchView,
+              snapshot.entries.indices.contains(indexPath.item),
+              let item = item as? PaneCollectionViewItem else { return }
+        requestThumbnail(for: snapshot.entries[indexPath.item], row: indexPath.item, in: item,
+                         paneID: snapshot.paneID)
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didEndDisplaying item: NSCollectionViewItem,
+                        forRepresentedObjectAt indexPath: IndexPath) {
+        guard let item = item as? PaneCollectionViewItem, let id = item.entryID else { return }
+        cancelThumbnail(for: id)
+    }
+
+    func collectionViewSelectionDidChange(_ notification: Notification) {
+        onSelectionChanged?(IndexSet(collectionView.selectionIndexPaths.compactMap {
+            $0.section == 0 ? $0.item : nil
+        }))
+    }
+
+    @objc private func thumbnailSizeChanged(_ sender: NSSlider) {
+        cancelAll()
+        onThumbnailSizeChanged?()
+    }
+
+    private func requestThumbnail(for entry: PaneEntry, row: Int, in item: PaneCollectionViewItem, paneID: String) {
+        guard case .local(let url) = entry.reference else { return }
+        let key = ThumbnailCacheKey(url: url, modifiedAt: entry.modifiedAt, size: entry.size)
+        if let cached = thumbnailCache.value(for: key), let image = NSImage(data: cached) {
+            item.showThumbnail(image, paneID: paneID)
+            return
+        }
+        guard thumbnailRequests[entry.id] == nil else { return }
+        let size = CGFloat(thumbnailSizeSlider.doubleValue)
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: size, height: size),
+            scale: collectionView.window?.backingScaleFactor ?? 1,
+            representationTypes: [.thumbnail]
+        )
+        let requestID = UUID()
+        thumbnailRequests[entry.id] = ThumbnailRequest(id: requestID, request: request)
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { [weak self] thumbnail, _ in
+            guard let imageData = thumbnail.flatMap({ pngData(from: $0.cgImage) }) else {
+                Task { @MainActor [weak self] in
+                    guard let self, self.thumbnailRequests[entry.id]?.id == requestID else { return }
+                    self.thumbnailRequests.removeValue(forKey: entry.id)
+                }
+                return
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.thumbnailRequests[entry.id]?.id == requestID else { return }
+                self.thumbnailRequests.removeValue(forKey: entry.id)
+                self.thumbnailCache.insert(imageData, for: key)
+                guard let snapshot = self.snapshot, snapshot.mode == .thumbnails, !snapshot.isBranchView,
+                      snapshot.entries.indices.contains(row), snapshot.entries[row].id == entry.id,
+                      let visibleItem = self.collectionView.item(at: IndexPath(item: row, section: 0)) as? PaneCollectionViewItem,
+                      let image = NSImage(data: imageData) else { return }
+                visibleItem.showThumbnail(image, paneID: snapshot.paneID)
+            }
+        }
+    }
+}
+
+@MainActor
+final class CommanderPaneCollectionView: NSCollectionView {
+    var mode: PaneViewMode = .full
+    var onActivate: (() -> Void)?
+    var onForwardKey: ((NSEvent) -> Void)?
+    override var acceptsFirstResponder: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        onActivate?()
+        super.mouseDown(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        onActivate?()
+        let isArrow = AppKitKeyBindingAdapter.binding(for: event, scope: .pane).map {
+            if case .arrow = $0.key { true } else { false }
+        } ?? false
+        if mode == .thumbnails, isArrow {
+            super.keyDown(with: event)
+        } else if let onForwardKey {
+            onForwardKey(event)
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+}
+
+@MainActor
+private final class PaneCollectionViewItem: NSCollectionViewItem {
+    static let reuseIdentifier = NSUserInterfaceItemIdentifier("pane-entry-collection-item")
+    private let stack = NSStackView()
+    private let thumbnailImageView = NSImageView()
+    private let titleLabel = NSTextField(labelWithString: "")
+    private var paneID = ""
+    private var entryName = ""
+    var entryID: PaneEntryID?
+    private var thumbnailWidthConstraint: NSLayoutConstraint?
+    private var thumbnailHeightConstraint: NSLayoutConstraint?
+
+    override func loadView() {
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 4
+        thumbnailImageView.imageScaling = .scaleProportionallyDown
+        titleLabel.lineBreakMode = .byTruncatingTail
+        let width = thumbnailImageView.widthAnchor.constraint(equalToConstant: 96)
+        let height = thumbnailImageView.heightAnchor.constraint(equalToConstant: 96)
+        NSLayoutConstraint.activate([width, height])
+        thumbnailWidthConstraint = width
+        thumbnailHeightConstraint = height
+        titleLabel.maximumNumberOfLines = 2
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        stack.addArrangedSubview(thumbnailImageView)
+        stack.addArrangedSubview(titleLabel)
+        view = stack
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        entryID = nil
+        thumbnailImageView.image = nil
+        thumbnailImageView.isHidden = false
+    }
+
+    func configure(entry: PaneEntry, mode: PaneViewMode, thumbnailSize: CGFloat, paneID: String) {
+        self.entryID = entry.id
+        self.paneID = paneID
+        entryName = entry.name
+        titleLabel.stringValue = entry.name
+        stack.orientation = mode == .thumbnails ? .vertical : .horizontal
+        stack.alignment = mode == .thumbnails ? .centerX : .centerY
+        stack.spacing = mode == .thumbnails ? 6 : 4
+        thumbnailImageView.isHidden = mode == .brief
+        titleLabel.maximumNumberOfLines = mode == .brief ? 1 : 2
+        titleLabel.alignment = mode == .thumbnails ? .center : .left
+        titleLabel.setAccessibilityLabel(entry.name)
+        thumbnailImageView.setAccessibilityLabel("Icon for \(entry.name)")
+        thumbnailImageView.setAccessibilityIdentifier("thumbnail-icon-\(paneID)-\(entry.name)")
+        let icon: String
+        switch entry.reference {
+        case .local:
+            icon = entry.isDirectory ? "folder" : "doc"
+        case .archive:
+            icon = "archivebox"
+        case .remote:
+            icon = "network"
+        }
+        thumbnailImageView.image = NSImage(systemSymbolName: icon, accessibilityDescription: "Icon for \(entry.name)")
+        thumbnailWidthConstraint?.constant = thumbnailSize
+        thumbnailHeightConstraint?.constant = thumbnailSize
+        view.setAccessibilityIdentifier("pane-\(paneID)-item-\(entry.name)")
+    }
+
+    func showThumbnail(_ image: NSImage, paneID: String) {
+        thumbnailImageView.image = image
+        thumbnailImageView.setAccessibilityIdentifier("thumbnail-real-\(paneID)-\(entryName)")
+    }
+}
+
+private struct ThumbnailRequest {
+    let id: UUID
+    let request: QLThumbnailGenerator.Request
+}
+
+private func pngData(from image: CGImage) -> Data? {
+    let mutableData = NSMutableData()
+    guard let destination = CGImageDestinationCreateWithData(mutableData, UTType.png.identifier as CFString, 1, nil) else { return nil }
+    CGImageDestinationAddImage(destination, image, nil)
+    guard CGImageDestinationFinalize(destination) else { return nil }
+    return mutableData as Data
+}

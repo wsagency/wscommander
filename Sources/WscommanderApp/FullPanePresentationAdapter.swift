@@ -12,6 +12,7 @@ struct PanePresentationSnapshot {
     let branchPaths: [PaneEntryID: String]
     let cutEntryIDs: Set<PaneEntryID>
     let settings: PanelSettings
+    let mode: PaneViewMode
     let isBranchView: Bool
     let rowHeight: CGFloat
     let metadataValue: (PaneEntry, PaneColumn) -> String
@@ -199,7 +200,8 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
                                                  entries: snapshot.entries, selectedIDs: snapshot.selectedIDs,
                                                  cursorID: snapshot.cursorID, recursiveSizes: snapshot.recursiveSizes,
                                                  branchPaths: snapshot.branchPaths, cutEntryIDs: snapshot.cutEntryIDs,
-                                                 settings: settings, isBranchView: snapshot.isBranchView,
+                                                 settings: settings, mode: snapshot.mode,
+                                                 isBranchView: snapshot.isBranchView,
                                                  rowHeight: snapshot.rowHeight, metadataValue: snapshot.metadataValue)
         configureColumns(self.snapshot!)
         tableView.reloadData()
