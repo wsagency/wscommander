@@ -13,6 +13,7 @@ private enum SmokePhase: String {
     case paneStatus = "pane-status"
     case paneInteractions = "pane-interactions"
     case appIntents = "app-intents"
+    case settings = "settings"
 }
 
 private struct OwnedSmokeHome {
@@ -144,7 +145,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs|app-intents]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs|app-intents|settings]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -271,7 +272,7 @@ enum WscommanderAppSmoke {
                     defaultLocation: .local(leftLocation)
                 )
             }
-            try runSecondaryAccessibilityAuditSmoke(home: home)
+            try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
             guard hasNoNewCommandFiles() else {
                 fputs("SMOKE FAIL: a wscommander-command-*.command file was created in the temporary directory.\n", stderr)
                 return 1
@@ -521,6 +522,7 @@ private final class AppKitSmoke {
     private var paneStatusGeneration: UInt64 = 0
     private var paneStatusStartedAt: Date?
     private var paneInteractionsStartedAt: Date?
+    private var settingsPhaseStartedAt: Date?
     private var didOpenBatchRename = false
     private var didSetBatchPrefix = false
     private var didRepeatBatchOpen = false
@@ -775,6 +777,40 @@ private final class AppKitSmoke {
     }
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
+        if requestedPhase == .settings {
+            recordSmokePhase("settings")
+            let started = settingsPhaseStartedAt ?? Date()
+            settingsPhaseStartedAt = started
+            guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+                  let content = mainWindow.contentView,
+                  let leftPane = appDelegate.leftPane, let rightPane = appDelegate.rightPane,
+                  let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self) else {
+                if Date().timeIntervalSince(started) > 30 {
+                    fail("Settings phase did not expose the main window and both panes within 30 seconds.", timer: timer)
+                }
+                return
+            }
+            guard leftPane.listingSnapshot.generation > 0, rightPane.listingSnapshot.generation > 0,
+                  !leftPane.isListingInProgress, !rightPane.isListingInProgress,
+                  rowIndex(named: "left-marker.txt", in: leftTable) != nil else {
+                if Date().timeIntervalSince(started) > 30 {
+                    fail("Settings phase timed out waiting for the left-pane deletion fixture.", timer: timer)
+                }
+                return
+            }
+            if let failure = verifySettingsWindowSmoke(window: mainWindow, panes: [leftPane, rightPane]) {
+                fail(failure, timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: settings behavior and permanent-delete confirmation")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
+            return
+        }
         if requestedPhase == .paneInteractions {
             recordSmokePhase("pane-interactions")
             let started = paneInteractionsStartedAt ?? Date()
@@ -855,7 +891,7 @@ private final class AppKitSmoke {
             }
             let pane = appDelegate.leftPane!
             let status = findView(pane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing"
-            let expectedSummary = "0 B / 43 B in 0 / 2 files, 0 / 1 folders"
+            let expectedSummary = "in 0 files / 2 files in 0 folders / 1 folders"
             if pane.listingSnapshot.generation > paneStatusGeneration && !pane.isListingInProgress {
                 pane.updateStatus()
             }
@@ -1078,7 +1114,7 @@ private final class AppKitSmoke {
                 }
                 if richPaneStatusDeadline == nil { richPaneStatusDeadline = Date().addingTimeInterval(10) }
                 panes[0].updateStatus()
-                let expectedSummary = "0 B / 43 B in 0 / 2 files, 0 / 1 folders"
+                let expectedSummary = "in 0 files / 2 files in 0 folders / 1 folders"
                 guard status.stringValue.contains(expectedSummary),
                       !status.stringValue.contains("Zero KB") else {
                     if let richPaneStatusDeadline, Date() >= richPaneStatusDeadline {
@@ -1151,7 +1187,7 @@ private final class AppKitSmoke {
             let missingExtendedNames = panes[0].selectEntries(named: ["notes.md", "absent.txt"], extendSelection: true)
             guard missingExtendedNames == ["absent.txt"],
                   panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"],
-                  findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.contains("in 2 / 2 files") == true else {
+                  findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.contains("2 files / 2 files") == true else {
                 fail("Extended exact-name selection did not add the visible match or update status.", timer: timer)
                 return
             }
@@ -2119,7 +2155,7 @@ private final class AppKitSmoke {
             }) ?? true
             if didRequestArchiveEntryDelete,
                let content = window.attachedSheet?.contentView,
-               let delete = findButton(content, title: "Permanently Delete") {
+               let delete = findButton(content, title: String(localized: "Permanently delete")) {
                 delete.performClick(nil)
                 return
             }
@@ -2286,7 +2322,7 @@ private final class AppKitSmoke {
             advance(25)
         case 25:
             guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
-                  let delete = findButton(sheetContent, title: "Permanently Delete") else { return }
+                  let delete = findButton(sheetContent, title: String(localized: "Permanently delete")) else { return }
             delete.performClick(nil)
             advance(26)
         case 26:
@@ -2870,10 +2906,10 @@ private final class AppKitSmoke {
             let refreshDeadline = Date().addingTimeInterval(2)
             while Date() < refreshDeadline &&
                 (pane.navigation.location.localStandardizedURL?.path != "/tmp/new" ||
-                 !status.stringValue.contains("in 0 / 2 files")) {
+                 !status.stringValue.contains("in 0 files / 2 files")) {
                 try? await Task.sleep(nanoseconds: 10_000_000)
             }
-            guard status.stringValue.contains("in 0 / 2 files"),
+            guard status.stringValue.contains("in 0 files / 2 files"),
                   pane.navigation.location.localStandardizedURL?.path == "/tmp/new" else {
                 fail("Refreshing during a pending navigation discarded the requested destination: location=\(pane.navigation.location), snapshot=\(pane.listingSnapshot.location), generation=\(pane.listingSnapshot.generation), loading=\(pane.isListingInProgress), status=\(status.stringValue).", timer: timer)
                 return
@@ -4432,10 +4468,16 @@ private extension AppKitSmoke {
         let toggleStatusStarted = processCPUSeconds()
         pane.updateStatus()
         let toggleStatusDuration = processCPUSeconds() - toggleStatusStarted
+        let countFormatter = NumberFormatter()
+        countFormatter.numberStyle = .decimal
+        countFormatter.maximumFractionDigits = 0
+        let selectedCount = countFormatter.string(from: 99_999) ?? "99999"
+        let visibleCount = countFormatter.string(from: 100_000) ?? "100000"
         guard selectAllDuration < 0.250, toggleDuration < 0.050,
               selectAllStatusDuration < 0.050, toggleStatusDuration < 0.050,
               table.selectedRowIndexes.count == 100_000,
-              status.stringValue.contains("99999 / 100000 files") else {
+              status.stringValue.contains(selectedCount),
+              status.stringValue.contains(visibleCount) else {
             fail("The 100k-entry selection/status hot path exceeded its bound or reported incorrect counts: select-all \(selectAllDuration), toggle \(toggleDuration), status \(max(selectAllStatusDuration, toggleStatusDuration)); \(status.stringValue).", timer: timer)
             panePerformanceStage = -1
             return false
@@ -4661,13 +4703,21 @@ private extension AppKitSmoke {
                 }
                 return false
             }
-            guard table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden == false,
-                  let row = rowIndex(named: "nested-copy.txt", in: table),
-                  let pathIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "path" }),
-                  let pathCell = table.view(atColumn: pathIndex, row: row, makeIfNecessary: true) as? NSTableCellView,
-                  pathCell.textField?.stringValue == "nested" else {
+            let nestedRow = rowIndex(named: "nested-copy.txt", in: table)
+            let pathColumnIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "path" })
+            let pathCell: NSTableCellView?
+            if let nestedRow, let pathColumnIndex {
+                pathCell = table.view(atColumn: pathColumnIndex, row: nestedRow, makeIfNecessary: true) as? NSTableCellView
+            } else {
+                pathCell = nil
+            }
+            let pathCellText = pathCell?.textField?.stringValue
+            let pathColumnHidden = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden
+            guard pathColumnHidden == false,
+                  nestedRow != nil, pathColumnIndex != nil,
+                  pathCellText == "nested" else {
                 if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
-                    fail("Branch view did not expose the expected nested Path cell.", timer: timer)
+                    fail("Branch view did not expose the expected nested Path cell (rows=\(table.numberOfRows), row=\(String(describing: nestedRow)), pathColumn=\(String(describing: pathColumnIndex)), hidden=\(String(describing: pathColumnHidden)), cellText=\(String(describing: pathCellText)), status=\(leftPane.currentStatusText)).", timer: timer)
                     paneViewsStage = -1
                 }
                 return false
@@ -6461,10 +6511,14 @@ private extension AppKitSmoke {
         let deleteHandled = appDelegate.commandDispatcher.invoke("file.trash")
         let deleteSheet = window.attachedSheet
         let deleteSettings = appDelegate.settingsCoordinator.settings
-        let permanentButton = deleteSheet.flatMap { findButton($0.contentView ?? NSView(), title: "Permanently Delete") } != nil
-        let trashButton = deleteSheet.flatMap { findButton($0.contentView ?? NSView(), title: "Move to Trash") } != nil
+        let permanentButton = deleteSheet.flatMap {
+            findButton($0.contentView ?? NSView(), title: String(localized: "Permanently delete"))
+        } != nil
+        let trashButton = deleteSheet.flatMap {
+            findButton($0.contentView ?? NSView(), title: String(localized: "Move to Trash"))
+        } != nil
         guard deleteHandled, let sheet = deleteSheet, permanentButton,
-              let cancel = findButton(sheet.contentView ?? NSView(), title: "Cancel") else {
+              let cancel = findButton(sheet.contentView ?? NSView(), title: String(localized: "Cancel")) else {
             settingsWindow.close()
             return "Permanent deletion did not require explicit confirmation (handled=\(deleteHandled), behavior=\(deleteSettings.operations.deleteBehavior.rawValue), generalConfirm=\(deleteSettings.general.confirmDestructiveOperations), permanentConfirm=\(deleteSettings.operations.confirmPermanentDelete), selected=\(pane.selectedEntries.map(\.name)), sheet=\(deleteSheet?.title ?? "none"), permanentButton=\(permanentButton), trashButton=\(trashButton))."
         }
@@ -7379,7 +7433,7 @@ done
 }
 
 @MainActor
-private func runSecondaryAccessibilityAuditSmoke(home: URL) throws {
+private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) throws {
     let auditRoot = home.appendingPathComponent("AccessibilityAudit", isDirectory: true)
     try FileManager.default.createDirectory(at: auditRoot, withIntermediateDirectories: true)
     let fixture = auditRoot.appendingPathComponent("accessible-result.txt")
@@ -7457,7 +7511,16 @@ private func runSecondaryAccessibilityAuditSmoke(home: URL) throws {
         RunLoop.current.run(until: Date().addingTimeInterval(0.1))
     }
 
+    let mainWindow = appDelegate.window!
+    mainWindow.makeKeyAndOrderFront(nil)
+    mainWindow.contentView?.layoutSubtreeIfNeeded()
+    _ = appDelegate.commandDispatcher.invoke("window.showOperations")
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    let operationsWindow = NSApplication.shared.windows.first { $0.title == String(localized: "Operations") }
+    mainWindow.contentView?.layoutSubtreeIfNeeded()
+    operationsWindow?.contentView?.layoutSubtreeIfNeeded()
     var auditWindows = controllers.compactMap(\.window) + [treeWindow, commandLineWindow, userBarWindow]
+    if let operationsWindow { auditWindows.append(operationsWindow) }
     if let sheet = userBarWindow.attachedSheet { auditWindows.append(sheet) }
     var violationLines: [String] = []
     if let renameWindow = controllers[4].window, let content = renameWindow.contentView,

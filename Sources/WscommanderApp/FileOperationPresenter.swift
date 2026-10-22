@@ -350,9 +350,13 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             guard let snapshot = await paneQueue.paneSnapshot(),
                   let operation = snapshot.operations.first(where: { $0.id == id }) else { return }
             if let index = rows.firstIndex(where: { $0.id == id }) {
+                let wasRunning = rows[index].state == .running
                 rows[index].progress = operation.progress
                 rows[index].state = operation.state
                 if operation.state == .running || operation.state == .paused { activeOperationID = id }
+                if operation.state == .running && !wasRunning {
+                    announce(String(localized: "Operation started: \(rows[index].title)"))
+                }
             }
             aggregateProgress = snapshot.progress
             updateQueueUI()
@@ -366,6 +370,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                     publishTerminal(rows[index])
                 }
                 if activeOperationID == id { activeOperationID = nil }
+                let failed = report.items.contains { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }
+                let announcement = failed
+                    ? String(localized: "Operation failed")
+                    : (report.wasCancelled ? String(localized: "Operation cancelled") : String(localized: "Operation finished"))
+                announce(announcement, priority: failed ? .high : .medium)
                 let completion = paneCompletions.removeValue(forKey: id)
                 updateQueueUI()
                 completion?(report)
@@ -453,9 +462,13 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         text.setAccessibilityIdentifier("operation-queue-cell-\(identifier.rawValue)-\(row)")
         switch identifier.rawValue {
         case "operation-state":
-            text.stringValue = item.cancelRequested && item.hasUnfinishedWork ? "Cancelling…" : Self.stateTitle(item.state)
+            text.stringValue = item.cancelRequested && item.hasUnfinishedWork ? String(localized: "Cancelling…") : Self.stateTitle(item.state)
         case "operation-progress":
-            text.stringValue = "\(item.progress.completedItems)/\(item.progress.totalItems) · \(ByteCountFormatter.string(fromByteCount: item.progress.bytesCopied, countStyle: .file))"
+            text.stringValue = String.localizedStringWithFormat(
+                String(localized: "%1$lld of %2$lld items · %3$@"),
+                Int64(item.progress.completedItems), Int64(item.progress.totalItems),
+                ByteCountFormatter.string(fromByteCount: item.progress.bytesCopied, countStyle: .file)
+            )
         default: text.stringValue = item.title
         }
         return text
@@ -503,9 +516,17 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     private func operationStarted(_ id: UUID) {
         activeOperationID = id
-        if let index = rows.firstIndex(where: { $0.id == id }) { rows[index].state = isQueuePaused ? .paused : .running }
+        if let index = rows.firstIndex(where: { $0.id == id }) {
+            rows[index].state = isQueuePaused ? .paused : .running
+            announce(String(localized: "Operation started: \(rows[index].title)"))
+        }
         updateQueueUI()
         Task { [weak self] in await self?.refreshQueueSnapshot() }
+    }
+    private func announce(_ message: String, priority: NSAccessibilityPriorityLevel = .medium) {
+        guard let ownerWindow else { return }
+        NSAccessibility.post(element: ownerWindow, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: priority.rawValue])
     }
 
 
@@ -525,6 +546,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows[index].state = Self.state(for: report)
         publishTerminal(rows[index])
         if activeOperationID == id { activeOperationID = nil }
+        let failed = report.items.contains { if case .failed = $0.outcome { true } else { false } }
+        let announcement = failed
+            ? String(localized: "Operation failed")
+            : (report.wasCancelled ? String(localized: "Operation cancelled") : String(localized: "Operation finished"))
+        announce(announcement, priority: failed ? .high : .medium)
         let completion = completions.removeValue(forKey: id)
         updateQueueUI()
         completion?(report)
@@ -592,26 +618,33 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private func ensureOperationsPanel() {
         guard operationsPanel == nil else { return }
         let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 720, height: 350), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        panel.title = "Operations"
+        panel.title = String(localized: "Operations")
         panel.isReleasedWhenClosed = false
         panel.delegate = self
 
-        let pause = NSButton(title: "Pause", target: self, action: #selector(pauseQueue(_:)))
+        let pause = NSButton(title: String(localized: "Pause"), target: self, action: #selector(pauseQueue(_:)))
         pause.bezelStyle = .rounded
         pause.setAccessibilityIdentifier("operation-queue-pause")
-        let resume = NSButton(title: "Resume", target: self, action: #selector(resumeQueue(_:)))
+        pause.setAccessibilityLabel(pause.title)
+        pause.setAccessibilityHelp(String(localized: "Pause queued file operations"))
+        let resume = NSButton(title: String(localized: "Resume"), target: self, action: #selector(resumeQueue(_:)))
         resume.bezelStyle = .rounded
         resume.setAccessibilityIdentifier("operation-queue-resume")
-        let cancel = NSButton(title: "Cancel Active", target: self, action: #selector(cancelActive(_:)))
+        resume.setAccessibilityLabel(resume.title)
+        resume.setAccessibilityHelp(String(localized: "Resume queued file operations"))
+        let cancel = NSButton(title: String(localized: "Cancel Active"), target: self, action: #selector(cancelActive(_:)))
         cancel.bezelStyle = .rounded
         cancel.setAccessibilityIdentifier("operation-queue-cancel-active")
+        cancel.setAccessibilityLabel(cancel.title)
+        cancel.setAccessibilityHelp(String(localized: "Cancel the active file operation"))
         let controls = NSStackView(views: [pause, resume, cancel])
         controls.orientation = .horizontal
         controls.spacing = 8
         controls.alignment = .centerY
 
-        let aggregate = NSTextField(labelWithString: "Aggregate progress: 0 of 0 items · 0 bytes")
+        let aggregate = NSTextField(labelWithString: String(localized: "Aggregate operation progress"))
         aggregate.setAccessibilityIdentifier("operation-queue-aggregate")
+        aggregate.setAccessibilityLabel(String(localized: "Aggregate operation progress"))
         let indicator = NSProgressIndicator()
         indicator.isIndeterminate = false
         indicator.minValue = 0
@@ -621,11 +654,16 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
         let table = NSTableView()
         table.setAccessibilityIdentifier("operation-queue-table")
+        table.setAccessibilityLabel(String(localized: "Operation queue"))
         table.usesAlternatingRowBackgroundColors = true
         table.rowHeight = 22
         table.dataSource = self
         table.delegate = self
-        for (identifier, title, width) in [("operation-name", "Operation", 340.0), ("operation-state", "State", 120.0), ("operation-progress", "Progress", 190.0)] {
+        for (identifier, title, width) in [
+            ("operation-name", String(localized: "Operation"), 340.0),
+            ("operation-state", String(localized: "State"), 120.0),
+            ("operation-progress", String(localized: "Progress"), 190.0)
+        ] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
             column.title = title
             column.width = width
@@ -642,6 +680,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
         panel.contentView?.addSubview(stack)
+        panel.initialFirstResponder = table
+        table.nextKeyView = pause
+        pause.nextKeyView = resume
+        resume.nextKeyView = cancel
+        cancel.nextKeyView = table
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: panel.contentView!.trailingAnchor),
@@ -668,7 +711,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         operationsTable?.reloadData()
         let progress = aggregateProgress
         let byteText = ByteCountFormatter.string(fromByteCount: progress.bytesCopied, countStyle: .file)
-        aggregateLabel?.stringValue = "Aggregate progress: \(progress.completedItems) of \(progress.totalItems) items · \(byteText)"
+        aggregateLabel?.stringValue = String.localizedStringWithFormat(
+            String(localized: "%1$lld of %2$lld items completed · %3$@"),
+            Int64(progress.completedItems), Int64(progress.totalItems), byteText
+        )
         aggregateIndicator?.doubleValue = progress.totalItems > 0 ? Double(progress.completedItems) / Double(progress.totalItems) : 0
         pauseButton?.isEnabled = !isQueuePaused
         resumeButton?.isEnabled = isQueuePaused
@@ -690,11 +736,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 }
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                alert.messageText = "An item already exists"
-                alert.informativeText = "\(conflict.destination.lastPathComponent) already exists at the destination. Choose whether to replace it, skip this item, or cancel the remaining operation."
-                alert.addButton(withTitle: "Replace")
-                alert.addButton(withTitle: "Skip")
-                alert.addButton(withTitle: "Cancel Remaining")
+                alert.messageText = String(localized: "An item already exists")
+                alert.informativeText = String.localizedStringWithFormat(
+                    String(localized: "%1$@ already exists at the destination. Choose whether to replace it, skip this item, or cancel the remaining operation."),
+                    conflict.destination.lastPathComponent
+                )
+                alert.addButton(withTitle: String(localized: "Replace"))
+                alert.addButton(withTitle: String(localized: "Skip"))
+                alert.addButton(withTitle: String(localized: "Cancel Remaining"))
                 pendingConflict = PendingConflict(token: token, alert: alert, window: ownerWindow, continuation: continuation)
                 alert.beginSheetModal(for: ownerWindow) { [weak self] response in
                     guard let self, let pending = self.pendingConflict, pending.token == token else { return }
@@ -725,11 +774,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 }
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                alert.messageText = "An item already exists"
-                alert.informativeText = "\(target) already exists at the destination. Choose whether to replace it, skip this item, or cancel the remaining operation."
-                alert.addButton(withTitle: "Replace")
-                alert.addButton(withTitle: "Skip")
-                alert.addButton(withTitle: "Cancel Remaining")
+                alert.messageText = String(localized: "An item already exists")
+                alert.informativeText = String.localizedStringWithFormat(
+                    String(localized: "%1$@ already exists at the destination. Choose whether to replace it, skip this item, or cancel the remaining operation."),
+                    target
+                )
+                alert.addButton(withTitle: String(localized: "Replace"))
+                alert.addButton(withTitle: String(localized: "Skip"))
+                alert.addButton(withTitle: String(localized: "Cancel Remaining"))
                 pendingConflict = PendingConflict(token: token, alert: alert, window: ownerWindow, continuation: continuation)
                 alert.beginSheetModal(for: ownerWindow) { [weak self] response in
                     guard let self, let pending = self.pendingConflict, pending.token == token else { return }
@@ -772,17 +824,22 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     private static func title(for operation: FileOperation) -> String {
         switch operation {
-        case .copy(let sources, let destination): return "Copy \(sources.first?.lastPathComponent ?? "items") → \(destination.lastPathComponent)"
-        case .move(let sources, let destination): return "Move \(sources.first?.lastPathComponent ?? "items") → \(destination.lastPathComponent)"
-        case .rename(let source, let destination): return "Rename \(source.lastPathComponent) → \(destination.lastPathComponent)"
-        case .createDirectory(let location): return "Create Folder \(location.lastPathComponent)"
-        case .trash(let sources): return "Move \(sources.first?.lastPathComponent ?? "items") to Trash"
+        case .copy(let sources, let destination):
+            return "\(String(localized: "Copy")) \(sources.first?.lastPathComponent ?? "") → \(destination.lastPathComponent)"
+        case .move(let sources, let destination):
+            return "\(String(localized: "Move")) \(sources.first?.lastPathComponent ?? "") → \(destination.lastPathComponent)"
+        case .rename(let source, let destination):
+            return "\(String(localized: "Rename")) \(source.lastPathComponent) → \(destination.lastPathComponent)"
+        case .createDirectory(let location):
+            return "\(String(localized: "Create folder")) \(location.lastPathComponent)"
+        case .trash(let sources):
+            return "\(String(localized: "Move to Trash")): \(sources.first?.lastPathComponent ?? "")"
         }
     }
 
     private static func state(for report: FileOperationReport) -> FileOperationQueueState {
         if report.wasCancelled || report.items.contains(where: { if case .cancelled = $0.outcome { return true }; return false }) { return .cancelled }
-        if report.items.contains(where: { if case .failed = $0.outcome { return true }; if case .partialOutput = $0.outcome { return true }; return false }) { return .failed("Operation failed") }
+        if report.items.contains(where: { if case .failed = $0.outcome { return true }; if case .partialOutput = $0.outcome { return true }; return false } ) { return .failed(String(localized: "Operation failed")) }
         return .completed
     }
 
@@ -792,33 +849,33 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             case .local(let url): url.lastPathComponent
             case .archive(_, let path), .remote(_, let path): (path as NSString).lastPathComponent
             }
-        } ?? "items"
+        } ?? ""
         let destination = operation.destination?.displayString ?? ""
         switch operation.kind {
-        case .copy: return "Copy \(source) → \(destination)"
-        case .move: return "Move \(source) → \(destination)"
-        case .rename: return "Rename \(source)"
-        case .createDirectory: return "Create Folder \(operation.name ?? "")"
-        case .delete: return "Delete \(source)"
-        case .extractFromArchive: return "Extract \(source) → \(destination)"
-        case .pack: return "Pack Archive \(operation.name ?? "") → \(destination)"
+        case .copy: return "\(String(localized: "Copy")) \(source) → \(destination)"
+        case .move: return "\(String(localized: "Move")) \(source) → \(destination)"
+        case .rename: return "\(String(localized: "Rename")) \(source)"
+        case .createDirectory: return "\(String(localized: "Create folder")) \(operation.name ?? "")"
+        case .delete: return "\(String(localized: "Delete")) \(source)"
+        case .extractFromArchive: return "\(String(localized: "Extract")) \(source) → \(destination)"
+        case .pack: return "\(String(localized: "Pack Archive")) \(operation.name ?? "") → \(destination)"
         }
     }
     private static func state(for report: PaneOperationReport) -> FileOperationQueueState {
         if report.wasCancelled || report.items.contains(where: { $0.outcome == .cancelled }) { return .cancelled }
         if report.items.contains(where: { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }) {
-            return .failed("Operation failed")
+            return .failed(String(localized: "Operation failed"))
         }
         return .completed
     }
     private static func stateTitle(_ state: FileOperationQueueState) -> String {
         switch state {
-        case .queued: return "Queued"
-        case .running: return "Running"
-        case .paused: return "Paused"
-        case .completed: return "Completed"
-        case .failed(let message): return message
-        case .cancelled: return "Cancelled"
+        case .queued: return String(localized: "Queued")
+        case .running: return String(localized: "Running")
+        case .paused: return String(localized: "Paused")
+        case .completed: return String(localized: "Completed")
+        case .failed(let message): return String(localized: String.LocalizationValue(message))
+        case .cancelled: return String(localized: "Cancelled")
         }
     }
 }

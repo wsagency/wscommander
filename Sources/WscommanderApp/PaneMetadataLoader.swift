@@ -174,6 +174,8 @@ private func loadPaneMetadata(url: URL, columns: Set<PaneColumn>) -> PaneMetadat
 
 private func metadataDate(_ date: Date) -> String {
     let formatter = DateFormatter()
+    formatter.locale = .current
+    formatter.timeZone = .current
     formatter.dateStyle = .short
     formatter.timeStyle = .short
     return formatter.string(from: date)
@@ -206,10 +208,10 @@ private func ubiquitousStatus(_ resources: URLResourceValues?) -> String {
         hasUnresolvedConflicts: resources?.ubiquitousItemHasUnresolvedConflicts == true)
     return switch status {
     case .notUbiquitous: "—"
-    case .notDownloaded: "Not downloaded"
-    case .downloading: "Downloading"
-    case .downloaded: "Downloaded"
-    case .uploading: "Uploading"
-    case .conflict: "Conflict"
+    case .notDownloaded: String(localized: "Not downloaded")
+    case .downloading: String(localized: "Downloading")
+    case .downloaded: String(localized: "Downloaded")
+    case .uploading: String(localized: "Uploading")
+    case .conflict: String(localized: "Conflict")
     }
 }

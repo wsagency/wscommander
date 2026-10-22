@@ -66,6 +66,30 @@ final class KeyBindingTests: XCTestCase {
                            "Connect to Server has a conflicting binding in \(preset)")
         }
     }
+    func testMainWindowKeyboardCommandsAreAvailableAndConflictFreeInBothPresets() throws {
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        let expected: [(CommandID, KeyBinding)] = [
+            ("pane.focusTabs", KeyBinding(key: .character("t"), modifiers: [.control, .shift], scope: .pane)),
+            ("commandLine.focus", KeyBinding(key: .character("l"), modifiers: [.control], scope: .pane)),
+            ("window.showOperations", KeyBinding(key: .character("o"), modifiers: [.command, .shift], scope: .pane))
+        ]
+
+        for (id, binding) in expected {
+            let command = try XCTUnwrap(registry.command(id: id))
+            XCTAssertTrue(command.surfaces.contains(.menu), "\(id) must appear in a menu")
+            XCTAssertTrue(command.surfaces.contains(.palette), "\(id) must appear in the command palette")
+            for preset in KeyBindingPreset.allCases {
+                XCTAssertEqual(command.bindings(for: preset), [binding], "\(id) binding in \(preset)")
+                let bindings = Dictionary(uniqueKeysWithValues: registry.commands.map { ($0.id, $0.bindings(for: preset)) })
+                XCTAssertFalse(
+                    KeyBindingAnalyzer.conflicts(in: bindings).contains {
+                        $0.firstCommand == id || $0.secondCommand == id
+                    },
+                    "\(id) conflicts in \(preset)"
+                )
+            }
+        }
+    }
 }
 
 final class CommandRegistryTests: XCTestCase {

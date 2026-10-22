@@ -51,6 +51,7 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         field.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         field.placeholderString = String(localized: "Enter command", comment: "Placeholder for the command line input.")
         field.setAccessibilityLabel(String(localized: "Command line", comment: "Accessibility label for the command line input."))
+        field.setAccessibilityHelp(String(localized: "Enter command", comment: "Help for entering a shell or internal command."))
         field.setAccessibilityIdentifier("command-line-input")
         field.delegate = self
         terminalButton.setAccessibilityLabel(String(localized: "Run shell command in Terminal", comment: "Accessibility label for running a shell command in Terminal."))

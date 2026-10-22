@@ -605,18 +605,24 @@ final class ThumbnailCacheTests: XCTestCase {
 final class PaneStatusModelTests: XCTestCase {
     private func local(_ path: String) -> PaneLocation { .local(URL(fileURLWithPath: path, isDirectory: true)) }
 
-    func testSizeFormattingAndStatusSummaryPreserveRequestedFormat() {
+    func testSizeFormattingUsesInjectedLocaleAndStatusSummaryUsesRequestedFormat() {
         let file = PaneEntry(id: .local("/tmp/file"), reference: .local(URL(fileURLWithPath: "/tmp/file")),
                              name: "file", kind: .file, size: 5_120, modifiedAt: nil)
         let stats = PaneEntryStatistics(entries: [file])
-        XCTAssertEqual(PaneStatusModel.formatSize(5_120, format: .bytes), "5120 B")
-        XCTAssertEqual(PaneStatusModel.formatSize(-1, format: .bytes), "0 B")
+        let english = Locale(identifier: "en_US")
+        let croatian = Locale(identifier: "hr_HR")
+        XCTAssertEqual(PaneStatusModel.formatSize(5_120, format: .bytes, locale: english), "5,120 bytes")
+        XCTAssertEqual(PaneStatusModel.formatSize(-1, format: .bytes, locale: english), "0 bytes")
+        XCTAssertEqual(PaneStatusModel.formatSize(5_120, format: .bytes, locale: croatian), "5.120 bajtova")
+        XCTAssertEqual(PaneStatusModel.formatSize(1, format: .bytes, locale: croatian), "1 bajt")
+        XCTAssertEqual(PaneStatusModel.formatSize(2, format: .bytes, locale: croatian), "2 bajta")
+        XCTAssertEqual(PaneStatusModel.formatSize(5, format: .bytes, locale: croatian), "5 bajtova")
 
         let summary = PaneStatusModel.summary(visible: stats, selected: stats, location: local("/tmp"),
                                               connectionMessage: "", sizeFormat: .bytes,
                                               capacityText: "100 B free of 200 B", showOnlySelected: true,
-                                              watcherWarning: "permission denied", branch: nil)
-        XCTAssertEqual(summary.text, "5120 B / 5120 B in 1 / 1 files, 0 / 0 folders · 100 B free of 200 B · Showing selected only · Watching unavailable: permission denied")
+                                              watcherWarning: "permission denied", branch: nil, locale: english)
+        XCTAssertEqual(summary.text, "5,120 bytes / 5,120 bytes in 1 files / 1 files in 0 folders / 0 folders · 100 B free of 200 B · Showing selected only · Watching unavailable: permission denied")
     }
 
     func testBranchStatusSummaryIncludesProgressAndUnavailablePaths() {

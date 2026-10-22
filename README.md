@@ -93,7 +93,7 @@ SFTP supports SSH key/agent authentication and password authentication. Password
 
 ## Accessibility
 
-Secondary windows expose localized labels for controls and result tables, logical key-view loops, and announcements for meaningful search, rename-preview, and command-operation results. The in-process AppKit smoke audits the secondary-window hierarchies through AppKit accessibility protocol methods and checks enabled controls, icon-only buttons, tables, and key-view loops without requesting Accessibility/TCC permissions. This is structural automation only: no live VoiceOver session or manual VoiceOver workflow was observed. Main-window and pane accessibility remain phase 2.
+Secondary windows expose localized labels for controls and result tables, logical key-view loops, and announcements for meaningful search, rename-preview, and command-operation results. In the main workspace, pane tables identify their side and location, the active pane is announced on switches, rows expose name/kind/marked state alongside size/date cells, and tabs expose selection state. The function-key bar, toolbar, volume selector, command line, and operations panel expose accessibility labels/help. Tab switches panes; Control-L focuses the command line, Control-Shift-T focuses the active pane's tab strip, and Command-Shift-O opens the operations panel. Marking, pane-location, and operation transitions are announced. No live VoiceOver session or manual VoiceOver workflow has been observed.
 
 ## Build
 

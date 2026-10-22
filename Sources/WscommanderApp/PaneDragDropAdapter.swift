@@ -52,7 +52,7 @@ final class PaneDragDropAdapter {
             pasteboard.setString(entries.map(\.name).joined(separator: "\n"), forType: .string)
             return true
         } catch {
-            callbacks.setStatus("Could not prepare drag: \(error.localizedDescription)")
+            callbacks.setStatus(String(localized: "Could not prepare drag: \(error.localizedDescription)"))
             return false
         }
     }

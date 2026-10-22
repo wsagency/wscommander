@@ -151,24 +151,24 @@ public enum PaneColumn: String, Codable, Sendable, CaseIterable, Hashable {
 
     public var title: String {
         switch self {
-        case .name: "Name"
-        case .extension: "Ext"
-        case .size: "Size"
-        case .modified: "Modified"
-        case .created: "Created"
-        case .accessed: "Accessed"
-        case .dateAdded: "Date Added"
-        case .kind: "Kind"
-        case .attributes: "Attributes"
-        case .permissions: "Permissions"
-        case .owner: "Owner"
-        case .group: "Group"
-        case .finderTags: "Finder Tags"
-        case .dimensions: "Dimensions"
-        case .duration: "Duration"
-        case .version: "Version"
-        case .itemCount: "Item count"
-        case .iCloudStatus: "iCloud"
+        case .name: String(localized: "Name")
+        case .extension: String(localized: "Extension")
+        case .size: String(localized: "Size")
+        case .modified: String(localized: "Date modified")
+        case .created: String(localized: "Date created")
+        case .accessed: String(localized: "Date accessed")
+        case .dateAdded: String(localized: "Date added")
+        case .kind: String(localized: "Kind")
+        case .attributes: String(localized: "Attributes")
+        case .permissions: String(localized: "Permissions")
+        case .owner: String(localized: "Owner")
+        case .group: String(localized: "Group")
+        case .finderTags: String(localized: "Finder Tags")
+        case .dimensions: String(localized: "Dimensions")
+        case .duration: String(localized: "Duration")
+        case .version: String(localized: "Version")
+        case .itemCount: String(localized: "Item count")
+        case .iCloudStatus: String(localized: "iCloud Status")
         }
     }
 

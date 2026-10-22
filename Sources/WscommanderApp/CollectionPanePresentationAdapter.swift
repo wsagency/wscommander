@@ -48,9 +48,11 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         thumbnailControls.spacing = 8
         thumbnailSizeSlider.controlSize = .small
         thumbnailSizeSlider.isContinuous = true
+        thumbnailSizeSlider.setAccessibilityLabel(String(localized: "Thumbnail size"))
+        thumbnailSizeSlider.setAccessibilityHelp(String(localized: "Adjust the thumbnail size"))
         thumbnailSizeSlider.target = self
         thumbnailSizeSlider.action = #selector(thumbnailSizeChanged(_:))
-        thumbnailControls.addArrangedSubview(NSTextField(labelWithString: "Thumbnail size"))
+        thumbnailControls.addArrangedSubview(NSTextField(labelWithString: String(localized: "Thumbnail size")))
         thumbnailControls.addArrangedSubview(thumbnailSizeSlider)
         thumbnailControls.addArrangedSubview(thumbnailSizeLabel)
         thumbnailControls.isHidden = true
@@ -281,7 +283,7 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
         titleLabel.maximumNumberOfLines = mode == .brief ? 1 : 2
         titleLabel.alignment = mode == .thumbnails ? .center : .left
         titleLabel.setAccessibilityLabel(entry.name)
-        thumbnailImageView.setAccessibilityLabel("Icon for \(entry.name)")
+        thumbnailImageView.setAccessibilityLabel(String(localized: "Icon for \(entry.name)"))
         thumbnailImageView.setAccessibilityIdentifier("thumbnail-icon-\(paneID)-\(entry.name)")
         let icon: String
         switch entry.reference {

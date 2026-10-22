@@ -157,7 +157,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             tableView.addTableColumn(column)
         }
         let pathColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("path"))
-        pathColumn.title = "Path"
+        pathColumn.title = String(localized: "Path")
         pathColumn.width = 180
         pathColumn.minWidth = 100
         pathColumn.isHidden = !snapshot.isBranchView
@@ -172,7 +172,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     private func buildColumnMenu(_ snapshot: PanePresentationSnapshot) -> NSMenu {
-        let menu = NSMenu(title: "Columns")
+        let menu = NSMenu(title: String(localized: "Columns"))
         let available = PaneColumn.available(in: snapshot.location)
         for paneColumn in PaneColumn.allCases {
             let item = NSMenuItem(title: paneColumn.title, action: #selector(toggleColumn(_:)), keyEquivalent: "")
@@ -180,7 +180,9 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             item.representedObject = paneColumn.rawValue
             item.state = snapshot.settings.columns(forPaneID: snapshot.paneID).contains(paneColumn) ? .on : .off
             item.isEnabled = available.contains(paneColumn)
-            if !available.contains(paneColumn) { item.toolTip = "\(paneColumn.title) is unavailable in this location." }
+            if !available.contains(paneColumn) {
+                item.toolTip = String(localized: "\(paneColumn.title) is unavailable in this location.")
+            }
             menu.addItem(item)
         }
         return menu
@@ -304,10 +306,10 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             cell.textField?.stringValue = entry.name
             cell.textField?.font = regularRowFont
             if snapshot.settings.iconsEnabled {
-                if entry.name == ".." { cell.imageView?.image = NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: "Parent folder") }
+                if entry.name == ".." { cell.imageView?.image = NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: String(localized: "Parent folder")) }
                 else if case .local(let url) = entry.reference { cell.imageView?.image = NSWorkspace.shared.icon(forFile: url.path) }
-                else if case .archive = entry.reference { cell.imageView?.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: "Archive entry") }
-                else { cell.imageView?.image = NSImage(systemSymbolName: "network", accessibilityDescription: "Remote entry") }
+                else if case .archive = entry.reference { cell.imageView?.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: String(localized: "Archive entry")) }
+                else { cell.imageView?.image = NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Remote entry")) }
             } else {
                 cell.imageView?.image = nil
             }
@@ -346,6 +348,14 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             cell.textField?.attributedStringValue = finderTagText(cell.textField?.stringValue ?? "")
         } else {
             cell.textField?.textColor = snapshot.cutEntryIDs.contains(entry.id) ? .secondaryLabelColor : .labelColor
+        }
+        if columnID.rawValue == "name" {
+            let kind = String(localized: entry.isDirectory ? "Folder" : "File")
+            let marked = String(localized: snapshot.selectedIDs.contains(entry.id) ? "Marked" : "Not marked")
+            cell.setAccessibilityLabel("\(entry.name), \(kind), \(marked)")
+        } else {
+            let columnTitle = tableColumn?.title ?? columnID.rawValue
+            cell.setAccessibilityLabel("\(columnTitle): \(cell.textField?.stringValue ?? "")")
         }
         return cell
     }

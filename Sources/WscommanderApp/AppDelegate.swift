@@ -181,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         workspaceController = CommanderWorkspaceViewController(splitController: splitController, functionBar: makeFunctionBar(), commandLineBar: commandLineBar, buttonBar: userCommandBar)
         workspaceController.setButtonBarVisible(UserDefaults.standard.bool(forKey: "WscommanderShowUserCommandBar") || userCommandBar.hasCommands)
         window.contentViewController = workspaceController
+        window.initialFirstResponder = leftPane.focusView
         let toolbar = NSToolbar(identifier: "Wscommander.Toolbar")
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
@@ -589,6 +590,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard let self, self.activePaneIndex != index else { return }
             self.setActivePane(index)
         }
+        pane.onSwitchPane = { [weak self] in self?.switchPane() }
         pane.onRouteCommand = { [weak self, weak pane] event in
             guard let self, let pane else { return false }
             return self.commandDispatcher.route(event, scope: pane.commandBindingScope)
@@ -631,6 +633,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         syncPaneViewModeToolbar()
         leftPane?.setActive(index == 0)
         rightPane?.setActive(index == 1)
+        NSAccessibility.post(element: activePane.view, notification: .announcementRequested,
+                             userInfo: [.announcement: String(localized: "Active pane"),
+                                        .priority: NSAccessibilityPriorityLevel.medium.rawValue])
         refreshAdvancedBars()
         if tree != nil, case .local = activePane.navigation.location {
             insertTreePanel()
@@ -854,7 +859,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let bar = NSStackView()
         functionBarView = bar
         bar.setAccessibilityIdentifier("commander-function-key-bar")
-        bar.orientation = .horizontal
+        bar.setAccessibilityLabel(String(localized: "Function key commands"))
         bar.distribution = .fillEqually
         bar.spacing = 8
         for id in BuiltInCommands.functionBarOrder {
@@ -871,6 +876,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             button.setAccessibilityIdentifier("commander-\(identifier)-button")
             button.setAccessibilityLabel(button.title)
             button.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
+            button.setAccessibilityHelp(button.toolTip)
             button.isEnabled = commandDispatcher.isAvailable(id)
             bar.addArrangedSubview(button)
         }
@@ -1605,12 +1611,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard requiresConfirmation else { performDelete(); return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = usesTrash ? "Move \(selected.count) item(s) to Trash?" : "Permanently delete \(selected.count) item(s)?"
+        alert.messageText = usesTrash
+            ? String.localizedStringWithFormat(String(localized: "Move %1$lld items to Trash?"), Int64(selected.count))
+            : String.localizedStringWithFormat(String(localized: "Permanently delete %1$lld items?"), Int64(selected.count))
         alert.informativeText = usesTrash
-            ? "Items can be restored from Trash."
-            : "This cannot be undone."
-        alert.addButton(withTitle: usesTrash ? "Move to Trash" : "Permanently Delete")
-        alert.addButton(withTitle: "Cancel")
+            ? String(localized: "Items can be restored from Trash.")
+            : String(localized: "This cannot be undone.")
+        alert.addButton(withTitle: usesTrash ? String(localized: "Move to Trash") : String(localized: "Permanently delete"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
         alert.beginSheetModal(for: window) { response in
             if response == .alertFirstButtonReturn { performDelete() }
         }
@@ -1815,11 +1823,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 @MainActor
 private final class QuickViewPaneViewController: NSViewController {
     private let previewView = QLPreviewView(frame: .zero, style: .normal)
-    private let message = NSTextField(wrappingLabelWithString: "Select a local file to preview.")
+    private let message = NSTextField(wrappingLabelWithString: String(localized: "Select a local file to preview."))
 
     override func loadView() {
         let root = AppearanceAwareBackgroundView()
         message.setAccessibilityIdentifier("quick-view-message")
+        message.setAccessibilityLabel(String(localized: "Quick View status"))
         message.translatesAutoresizingMaskIntoConstraints = false
         message.alignment = .center
         root.addSubview(message)
@@ -1832,6 +1841,7 @@ private final class QuickViewPaneViewController: NSViewController {
         if let previewView {
             previewView.translatesAutoresizingMaskIntoConstraints = false
             previewView.setAccessibilityIdentifier("quick-view-preview")
+            previewView.setAccessibilityLabel(String(localized: "Quick Look preview"))
             previewView.isHidden = true
             root.addSubview(previewView)
             constraints.append(contentsOf: [
@@ -1841,7 +1851,7 @@ private final class QuickViewPaneViewController: NSViewController {
                 previewView.bottomAnchor.constraint(equalTo: root.bottomAnchor)
             ])
         } else {
-            message.stringValue = "Quick Look preview is unavailable."
+            message.stringValue = String(localized: "Quick Look preview is unavailable.")
         }
         NSLayoutConstraint.activate(constraints)
         view = root
@@ -1850,21 +1860,21 @@ private final class QuickViewPaneViewController: NSViewController {
     func show(_ entry: PaneEntry?) {
         if !isViewLoaded { _ = view }
         guard let previewView else {
-            message.stringValue = "Quick Look preview is unavailable."
+            message.stringValue = String(localized: "Quick Look preview is unavailable.")
             message.isHidden = false
             return
         }
         guard let entry else {
             previewView.previewItem = nil
             previewView.isHidden = true
-            message.stringValue = "Select a local file to preview."
+            message.stringValue = String(localized: "Select a local file to preview.")
             message.isHidden = false
             return
         }
         guard case .local(let url) = entry.reference, !entry.isDirectory else {
             previewView.previewItem = nil
             previewView.isHidden = true
-            message.stringValue = "Preview requires a local file."
+            message.stringValue = String(localized: "Preview requires a local file.")
             message.isHidden = false
             return
         }

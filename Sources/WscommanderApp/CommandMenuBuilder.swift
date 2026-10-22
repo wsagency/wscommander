@@ -39,9 +39,20 @@ final class CommandMenuBuilder {
     }
 
     func functionKeyLabel(for id: CommandID, fallback: String) -> String {
-        guard let binding = dispatcher.effectiveBindings(for: id).first(where: { $0.scope == .pane || $0.scope == .application }),
-              let menu = AppKitKeyBindingAdapter.menuEquivalent(for: binding) else { return fallback }
-        return "\(Self.displayModifiers(menu.modifiers))\(Self.displayKey(binding.key)) \(fallback)"
+        let titleKey: String
+        switch id.rawValue {
+        case "file.inspect": titleKey = "F3 View"
+        case "file.edit": titleKey = "F4 Edit"
+        case "file.copy": titleKey = "F5 Copy"
+        case "file.move": titleKey = "F6 Move"
+        case "file.createFolder": titleKey = "F7 New Folder"
+        case "file.trash": titleKey = "F8 Delete"
+        default:
+            guard let binding = dispatcher.effectiveBindings(for: id).first(where: { $0.scope == .pane || $0.scope == .application }),
+                  let menu = AppKitKeyBindingAdapter.menuEquivalent(for: binding) else { return fallback }
+            return "\(Self.displayModifiers(menu.modifiers))\(Self.displayKey(binding.key)) \(fallback)"
+        }
+        return String(localized: String.LocalizationValue(titleKey))
     }
 
     func menuTooltip(for id: CommandID, title: String) -> String {

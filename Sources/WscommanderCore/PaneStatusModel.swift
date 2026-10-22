@@ -30,46 +30,65 @@ public struct PaneStatusSummary: Sendable {
 }
 
 public enum PaneStatusModel {
-    private static let fileByteFormatter: ByteCountFormatter = {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        formatter.allowsNonnumericFormatting = false
-        return formatter
-    }()
-
-    public static func formatSize(_ value: Int64, format: FileSizeFormat) -> String {
-        let bytes = max(value, 0)
+    private static func formatSizeUsingLocale(_ value: Int64, format: FileSizeFormat, locale: Locale) -> String {
+        let allowedUnits: ByteCountFormatStyle.Units
         switch format {
-        case .bytes: return "\(bytes) B"
-        case .kilobytes: return String(format: "%.1f KB", Double(bytes) / 1_000)
-        case .megabytes: return String(format: "%.1f MB", Double(bytes) / 1_000_000)
-        case .dynamic:
-            guard bytes >= 1_024 else { return "\(bytes) B" }
-            return fileByteFormatter.string(fromByteCount: bytes)
+        case .bytes: allowedUnits = .bytes
+        case .kilobytes: allowedUnits = .kb
+        case .megabytes: allowedUnits = .mb
+        case .dynamic: allowedUnits = .all
         }
+        return max(value, 0).formatted(
+            .byteCount(style: .file, allowedUnits: allowedUnits, spellsOutZero: false,
+                      includesActualByteCount: false).locale(locale)
+        )
+    }
+
+    public static func formatSize(_ value: Int64, format: FileSizeFormat, locale: Locale = .current) -> String {
+        formatSizeUsingLocale(value, format: format, locale: locale)
     }
 
     public static func summary(visible: PaneEntryStatistics, selected: PaneEntryStatistics,
                                location: PaneLocation, connectionMessage: String,
                                sizeFormat: FileSizeFormat, capacityText: String,
                                showOnlySelected: Bool, watcherWarning: String?,
-                               branch: PaneBranchStatus?) -> PaneStatusSummary {
+                               branch: PaneBranchStatus?, locale: Locale = .current) -> PaneStatusSummary {
         if let branch {
-            let label = branch.selectedOnly ? "Selected branch view" : "Branch view"
-            let loading = branch.isLoading ? " scanned…" : (branch.cancelled ? " cancelled" : "")
-            let truncated = branch.truncated ? " · Truncated at 100,000 entries" : ""
+            let label = String(localized: branch.selectedOnly ? "Selected branch view" : "Branch view")
+            let count = String.localizedStringWithFormat(String(localized: "%1$lld entries"), Int64(branch.entryCount))
+            let loading = branch.isLoading ? String(localized: " scanned…") : (branch.cancelled ? String(localized: " cancelled") : "")
+            let truncated = branch.truncated ? String(localized: " · Truncated at 100,000 entries") : ""
             let inaccessible = branch.inaccessiblePaths.isEmpty ? "" :
-                " · \(branch.inaccessiblePaths.count) inaccessible directories"
-            return PaneStatusSummary(text: "\(label): \(branch.entryCount) entries\(loading)\(truncated)\(inaccessible)",
-                                     toolTip: branch.inaccessiblePaths.joined(separator: "\n"))
+                String.localizedStringWithFormat(String(localized: " · %1$lld inaccessible directories"), Int64(branch.inaccessiblePaths.count))
+            let text = String.localizedStringWithFormat(
+                String(localized: "%1$@: %2$@%3$@%4$@%5$@"), label, count, loading, truncated, inaccessible
+            )
+            return PaneStatusSummary(text: text, toolTip: branch.inaccessiblePaths.joined(separator: "\n"))
         }
-        let capacity = capacityText.isEmpty ? "" : " · \(capacityText)"
-        var suffix = ""
-        if case .archive = location { suffix = " · read-only archive" }
-        if case .remote = location { suffix = " · \(connectionMessage)" }
-        let message = "\(formatSize(selected.totalSize, format: sizeFormat)) / \(formatSize(visible.totalSize, format: sizeFormat)) in \(selected.fileCount) / \(visible.fileCount) files, \(selected.folderCount) / \(visible.folderCount) folders\(capacity)\(suffix)"
-        let filterText = showOnlySelected ? " · Showing selected only" : ""
-        return PaneStatusSummary(text: watcherWarning.map { "\(message)\(filterText) · Watching unavailable: \($0)" } ?? "\(message)\(filterText)",
-                                 toolTip: "")
+        let selectedFiles = String.localizedStringWithFormat(String(localized: "%1$lld files"), Int64(selected.fileCount))
+        let visibleFiles = String.localizedStringWithFormat(String(localized: "%1$lld files"), Int64(visible.fileCount))
+        let selectedFolders = String.localizedStringWithFormat(String(localized: "%1$lld folders"), Int64(selected.folderCount))
+        let visibleFolders = String.localizedStringWithFormat(String(localized: "%1$lld folders"), Int64(visible.folderCount))
+        let counts = String.localizedStringWithFormat(
+            String(localized: "%1$@ / %2$@ in %3$@ / %4$@"),
+            selectedFiles, visibleFiles, selectedFolders, visibleFolders
+        )
+        let sizes = String.localizedStringWithFormat(
+            String(localized: "%1$@ / %2$@ in %3$@"),
+            formatSize(selected.totalSize, format: sizeFormat, locale: locale),
+            formatSize(visible.totalSize, format: sizeFormat, locale: locale), counts
+        )
+        let capacity = capacityText.isEmpty ? "" :
+            String.localizedStringWithFormat(String(localized: " · %1$@"), capacityText)
+        let suffix: String
+        if case .archive = location { suffix = String(localized: " · read-only archive") }
+        else if case .remote = location { suffix = String.localizedStringWithFormat(String(localized: " · %1$@"), connectionMessage) }
+        else { suffix = "" }
+        let filterText = showOnlySelected ? String(localized: " · Showing selected only") : ""
+        let message = "\(sizes)\(capacity)\(suffix)\(filterText)"
+        let text = watcherWarning.map {
+            String.localizedStringWithFormat(String(localized: "%1$@ · Watching unavailable: %2$@"), message, $0)
+        } ?? message
+        return PaneStatusSummary(text: text, toolTip: "")
     }
 }

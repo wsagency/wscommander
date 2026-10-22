@@ -26,7 +26,7 @@ final class PaneBranchViewAdapter: NSObject {
         let inaccessibleDirectories: [URL]
     }
 
-    let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
+    let cancelButton = NSButton(title: String(localized: "Cancel"), target: nil, action: nil)
     private(set) var paths: [PaneEntryID: String] = [:]
     private(set) var status: PaneBranchStatus?
     private(set) var isActive = false
@@ -60,7 +60,7 @@ final class PaneBranchViewAdapter: NSObject {
         super.init()
         cancelButton.bezelStyle = .rounded
         cancelButton.setAccessibilityIdentifier("pane-\(paneID)-branch-cancel")
-        cancelButton.setAccessibilityLabel("Cancel branch listing")
+        cancelButton.setAccessibilityLabel(String(localized: "Cancel Branch Listing"))
         cancelButton.target = self
         cancelButton.action = #selector(cancelFromButton(_:))
         cancelButton.isHidden = true

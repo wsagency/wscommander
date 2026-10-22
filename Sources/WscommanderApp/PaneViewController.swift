@@ -104,6 +104,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         return visibleEntries.indices.contains(index) ? visibleEntries[index] : nil
     }
     var showHiddenFiles: Bool
+    var onSwitchPane: (() -> Void)?
     var onActivate: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
@@ -169,7 +170,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             self.updateStatus()
         }
         branchViewAdapter.onStateChange = { [weak self] in self?.updateStatus() }
-        branchViewAdapter.onFailure = { [weak self] error in self?.setStatus("Branch view failed: \(error.localizedDescription)") }
+        branchViewAdapter.onFailure = { [weak self] error in self?.setStatus(String(localized: "Branch view failed: \(error.localizedDescription)")) }
         locationMenuAdapter.onSelectLocation = { [weak self] in self?.navigate(.openLocation($0)) }
         tabStripAdapter.onCreateTab = { [weak self] in self?.createTab() }
         tabStripAdapter.onCloseActiveTab = { [weak self] in self?.closeTab() }
@@ -283,7 +284,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         header.orientation = .horizontal
         header.spacing = 6
         pathField.setAccessibilityIdentifier("pane-\(paneID)-path")
-        pathField.placeholderString = "Path"
+        pathField.setAccessibilityLabel(String(localized: "Pane path"))
+        pathField.setAccessibilityHelp(String(localized: "Enter a folder path and press Return"))
+        pathField.placeholderString = String(localized: "Path")
         pathField.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
         pathField.cell?.lineBreakMode = .byTruncatingHead
         pathField.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -291,7 +294,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         pathField.delegate = self
         pathField.target = self
         pathField.action = #selector(commitPath(_:))
-        filterField.placeholderString = "Filter"
+        filterField.placeholderString = String(localized: "Filter")
+        filterField.setAccessibilityLabel(String(localized: "Filter"))
+        filterField.setAccessibilityHelp(String(localized: "Filter the current pane's items"))
         filterField.sendsSearchStringImmediately = true
         filterField.delegate = self
         filterField.target = self
@@ -300,7 +305,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         header.addArrangedSubview(pathField)
         header.addArrangedSubview(filterField)
         header.addArrangedSubview(branchViewAdapter.cancelButton)
+        table.onSwitchPane = { [weak self] in self?.onSwitchPane?() }
         status.setAccessibilityIdentifier("pane-\(paneID)-status")
+        status.setAccessibilityLabel(String(localized: "Pane status"))
+        table.setAccessibilityLabel(accessibilityPaneLabel)
+        table.setAccessibilityIdentifier("pane-\(paneID)-table")
         table.onActivate = { [weak self] in self?.onActivate?() }
         table.onRouteCommand = { [weak self] event in self?.onRouteCommand?(event) ?? false }
         table.onQuickSearch = { [weak self] event in self?.handleQuickSearch(event) ?? false }
@@ -447,7 +456,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             return
         }
         guard case .local(let rootURL) = navigation.location else {
-            setStatus("Branch view is available only for local locations.")
+            setStatus(String(localized: "Branch view is available only for local locations."))
             return
         }
         let roots: [PaneBranchRoot]
@@ -455,7 +464,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             let selectedDirectories = selectedEntries.filter { $0.isDirectory && $0.name != ".." }
             roots = selectedDirectories.compactMap { PaneBranchViewAdapter.root(for: $0, under: rootURL) }
             guard !roots.isEmpty else {
-                setStatus("Select one or more local directories for selected-only branch view.")
+                setStatus(String(localized: "Select one or more local directories for selected-only branch view."))
                 return
             }
         } else {
@@ -533,10 +542,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func setActive(_ active: Bool) {
         isActive = active
         (view as? PaneRootView)?.isActivePane = active
-        view.setAccessibilityLabel(active ? "Active pane" : "Inactive pane")
+        view.setAccessibilityLabel(String(localized: active ? "Active pane" : "Inactive pane"))
     }
 
     func focusTable() { view.window?.makeFirstResponder(focusView) }
+    func focusTabStrip() { tabStripAdapter.focusActiveTab() }
     var terminalLocation: PaneLocation {
         guard let selected = selectedEntries.first, selected.isDirectory,
               let child = router.childLocation(for: selected, in: navigation.location) else { return navigation.location }
@@ -549,10 +559,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func showQuickLook() {
         let selected = selectedEntries
-        guard !selected.isEmpty else { setStatus("Select one or more items to preview."); return }
+        guard !selected.isEmpty else { setStatus(String(localized: "Select one or more items to preview.")); return }
         let urls = localURLs(for: selected)
         guard urls.count == selected.count else {
-            setStatus("Quick Look is available only for local files.")
+            setStatus(String(localized: "Quick Look is available only for local files."))
             return
         }
         quickLookAdapter.show(urls)
@@ -569,13 +579,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func calculateRecursiveSize(of entry: PaneEntry) {
         guard case .local(let url) = entry.reference else {
-            setStatus("Recursive size is available only for local directories.")
+            setStatus(String(localized: "Recursive size is available only for local directories."))
             return
         }
         recursiveSizeTask?.cancel()
         let request = UUID()
         recursiveSizeRequest = request
-        setStatus("Calculating size of \(entry.name)…")
+        setStatus(String(localized: "Calculating size of \(entry.name)…"))
         let worker = Task.detached(priority: .utility) { () -> Int64 in
             let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
             guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: []) else { return 0 }
@@ -599,12 +609,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func presentSharePicker() {
         let urls = localURLs(for: selectedEntries)
-        guard !urls.isEmpty else { setStatus("Sharing is available only for local files."); return }
+        guard !urls.isEmpty else { setStatus(String(localized: "Sharing is available only for local files.")); return }
         let picker = NSSharingServicePicker(items: urls)
         picker.show(relativeTo: table.bounds, of: table, preferredEdge: .minY)
     }
     func focusPathField() { view.window?.makeFirstResponder(pathField); pathField.selectText(nil) }
-    func setStatus(_ message: String) { status.stringValue = message }
+    func setStatus(_ message: String) { status.stringValue = String(localized: String.LocalizationValue(message)) }
     func toggleCurrentMarkAndAdvance() {
         let row = currentCursorIndex >= 0 ? currentCursorIndex : 0
         guard visibleEntries.indices.contains(row) else { return }
@@ -614,6 +624,17 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         if row + 1 < visibleEntries.count {
             setSelectedRows(IndexSet(integer: row + 1), extending: true)
         }
+        announceMarkedSelection()
+    }
+    private func announceMarkedSelection() {
+        let count = Int64(selectedStatistics.entryCount)
+        let size = PaneStatusModel.formatSize(selectedStatistics.totalSize, format: panelSettings.sizeFormat)
+        let announcement = String.localizedStringWithFormat(
+            String(localized: "%1$lld marked items · %2$@"), count, size
+        )
+        NSAccessibility.post(element: table, notification: .announcementRequested,
+                             userInfo: [.announcement: announcement,
+                                        .priority: NSAccessibilityPriorityLevel.medium.rawValue])
     }
     func tableView(_ tableView: NSTableView, didClick tableColumn: NSTableColumn) {
         fullPresentation.sortByClickedColumn(tableColumn)
@@ -713,12 +734,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         if entry.name == ".." { goUp(); return }
         if entry.isDirectory {
             if let child = router.childLocation(for: entry, in: navigation.location) { navigate(.openLocation(child)) }
-            else { setStatus("Cannot open this entry in its current location.") }
+            else { setStatus(String(localized: "Cannot open this entry in its current location.")) }
             return
         }
         if case .archive(let archiveURL, let path) = entry.reference,
            ArchiveFormat.isArchiveFilename(URL(fileURLWithPath: entry.name)) {
-            setStatus("Opening nested archive \(entry.name)…")
+            setStatus(String(localized: "Opening nested archive \(entry.name)…"))
             Task { [weak self] in
                 do {
                     let nestedURL = try await NestedArchiveCache.shared.openNestedArchive(
@@ -733,15 +754,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             return
         }
         guard case .local(let url) = entry.reference else {
-            setStatus("Use F3 to inspect or materialize remote/archive files.")
+            setStatus(String(localized: "Use F3 to inspect or materialize remote/archive files."))
             return
         }
         if ArchiveFormat.isArchiveFilename(url) {
             navigate(.openLocation(.archive(archiveURL: url, innerPath: "")))
         } else if applicationLauncher.open(url) {
-            setStatus("Opened \(entry.name)")
+            setStatus(String(localized: "Opened \(entry.name)"))
         } else {
-            setStatus("Could not open \(entry.name)")
+            setStatus(String(localized: "Could not open \(entry.name)"))
         }
     }
 
@@ -955,7 +976,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         if !branchViewAdapter.isActive && (sourceEntries.count >= 1_000 || PaneVisibleRows.metadataSortColumn(for: sort) != nil) {
             let task = Task.detached(priority: .userInitiated) { PaneVisibleRows.prepare(input) }
             visibleRowsTask = task
-            status.stringValue = "Preparing view…"
+            status.stringValue = String(localized: "Preparing view…")
             Task { @MainActor [weak self] in
                 let prepared = await task.value
                 guard let self, self.visibleRowsRequestID == requestID else { return }
@@ -1045,6 +1066,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
         setSelectedRows(indexes)
         updateStatus()
+        announceMarkedSelection()
     }
     @discardableResult
     func selectEntries(named names: Set<String>, extendSelection: Bool = false) -> [String] {
@@ -1061,11 +1083,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         if let firstRow, usesCollectionPresentation {
             collectionPresentation.scrollToItem(at: firstRow)
         }
+        announceMarkedSelection()
         return names.subtracting(foundNames).sorted()
     }
 
     func selectAllVisibleEntries() {
         setSelectedRows(IndexSet(visibleEntries.indices.filter { visibleEntries[$0].name != ".." }))
+        announceMarkedSelection()
     }
     func invertSelection() {
         let selected = currentSelectedIndexes
@@ -1073,6 +1097,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         for row in visibleEntries.indices where visibleEntries[row].name != ".." && !selected.contains(row) { indexes.insert(row) }
         setSelectedRows(indexes)
         updateStatus()
+        announceMarkedSelection()
     }
     private func navigationSelectionName(for plan: NavigationPlan, from origin: PaneLocation) -> String {
         guard router.parent(of: origin) == plan.destination else { return ".." }
@@ -1092,15 +1117,27 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         do {
             let origin = navigation.location
             guard let plan = try navigation.prepare(action) else { return }
+            if origin != plan.destination {
+                let location = router.displayString(for: plan.destination)
+                NSAccessibility.post(element: table, notification: .announcementRequested,
+                                     userInfo: [.announcement: String(localized: "Location changed to \(location)"),
+                                                .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            }
             loadDirectory(using: plan, selecting: navigationSelectionName(for: plan, from: origin))
         } catch {
             setStatus(error.localizedDescription)
         }
     }
 
+    private var accessibilityPaneLabel: String {
+        let side = String(localized: paneID == "left" ? "Left pane" : "Right pane")
+        return "\(side), \(router.displayString(for: navigation.location))"
+    }
     private func updatePathDisplay() {
         guard isViewLoaded else { return }
         pathField.stringValue = router.displayString(for: navigation.location)
+        pathField.setAccessibilityValue(pathField.stringValue)
+        table.setAccessibilityLabel(accessibilityPaneLabel)
         let router = self.router
         locationMenuAdapter.render(location: navigation.location,
                                    recentLocations: navigation.recentLocations,
@@ -1270,7 +1307,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 self.listingRequest = nil
                 if case .remote = destination { connectionState = .failed(error.localizedDescription) }
                 pathField.stringValue = router.displayString(for: navigation.location)
-                setStatus("\(router.displayString(for: destination)): \(error.localizedDescription)")
+                setStatus(String.localizedStringWithFormat(
+                    String(localized: "%1$@: %2$@"), router.displayString(for: destination), error.localizedDescription
+                ))
                 if watchToken == nil { startWatching(navigation.location) }
             }
         }

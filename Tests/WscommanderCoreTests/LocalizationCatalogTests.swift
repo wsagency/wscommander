@@ -132,14 +132,22 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommandDispatcher.swift", "CommandMenuBuilder.swift", "SearchWindowController.swift", "FileInspectorWindowController.swift",
             "BatchRenameWindowController.swift", "CommanderUtilityMenus.swift", "HotlistControllers.swift",
             "NetworkConnectionWindowController.swift", "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift",
-            "CommandLineBarViewController.swift", "UserCommandBarViewController.swift", "ExternalOpenHandling.swift"
+            "CommandLineBarViewController.swift", "UserCommandBarViewController.swift", "ExternalOpenHandling.swift",
+            "AppDelegate.swift", "PaneViewController.swift", "FileOperationPresenter.swift", "CommanderWorkspaceViewController.swift",
+            "ApplicationCommandRegistrar.swift", "ConnectionCommandRegistrar.swift", "FileOperationCommandRegistrar.swift",
+            "PaneCommandRegistrar.swift", "UtilityCommandRegistrar.swift", "ViewCommandRegistrar.swift",
+            "FullPanePresentationAdapter.swift", "CollectionPanePresentationAdapter.swift", "PaneBranchViewAdapter.swift",
+            "PaneDragDropAdapter.swift", "PaneLocationMenuAdapter.swift", "PaneQuickLookPreviewAdapter.swift",
+            "PaneTabStripAdapter.swift", "PaneVolumeStatusAdapter.swift", "PaneMetadataLoader.swift",
+            "CommanderTableView.swift", "OperationPresentationCoordinator.swift"
         ]
         let coreFiles = [
             "ArchiveFormat.swift", "ArchiveBackend.swift", "ExternalArchiveBackend.swift",
             "ExternalArchiverDefinition.swift", "ArchiveBackendRegistry.swift", "BranchListing.swift", "Checksums.swift", "CommandLineInterpreter.swift",
             "CommandRegistry.swift", "Core.swift", "DirectoryHotlist.swift", "DirectorySearching.swift",
             "DirectoryTree.swift", "DirectoryWatching.swift", "DuplicateFinder.swift", "FileComparison.swift",
-            "FileEncoding.swift", "FileInspector.swift", "FileOperations.swift", "FileUtilities.swift", "LinkCreation.swift"
+            "FileEncoding.swift", "FileInspector.swift", "FileOperations.swift", "FileUtilities.swift", "LinkCreation.swift",
+            "KeyBindings.swift", "Settings.swift", "PaneStatusModel.swift"
         ]
         let catalogURL = appDirectory.appendingPathComponent("Localizable.xcstrings")
         let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]

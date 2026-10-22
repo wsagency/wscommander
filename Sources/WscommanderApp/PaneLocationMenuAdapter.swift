@@ -17,7 +17,8 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
 
     init(paneID: String) {
         super.init()
-        control.setAccessibilityLabel("Current volume and recent locations")
+        control.setAccessibilityLabel(String(localized: "Current volume and recent locations"))
+        control.setAccessibilityHelp(String(localized: "Choose a volume or recent location"))
         control.cell?.wraps = false
         control.cell?.lineBreakMode = .byTruncatingTail
         control.setAccessibilityIdentifier("pane-\(paneID)-volume-menu")
@@ -102,7 +103,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         current.toolTip = currentNetworkVolume?.serverURL?.absoluteString
         control.menu?.addItem(current)
         control.menu?.addItem(.separator())
-        let recentHeader = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
+        let recentHeader = NSMenuItem(title: String(localized: "Recent"), action: nil, keyEquivalent: "")
         recentHeader.isEnabled = false
         control.menu?.addItem(recentHeader)
         for recent in recentLocations.reversed() {
@@ -113,7 +114,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         }
         if case .local = location {
             control.menu?.addItem(.separator())
-            addMenuItem(title: "Home", location: .local(FileManager.default.homeDirectoryForCurrentUser))
+            addMenuItem(title: String(localized: "Home"), location: .local(FileManager.default.homeDirectoryForCurrentUser))
             let networkPaths = Set(mountedNetworkVolumes.map { $0.url.standardizedFileURL.path })
             let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
             for volume in volumes where !networkPaths.contains(volume.standardizedFileURL.path) {
@@ -124,12 +125,12 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             }
             if !mountedNetworkVolumes.isEmpty {
                 control.menu?.addItem(.separator())
-                let networkHeader = NSMenuItem(title: "Network Volumes", action: nil, keyEquivalent: "")
+                let networkHeader = NSMenuItem(title: String(localized: "Network Volumes"), action: nil, keyEquivalent: "")
                 networkHeader.isEnabled = false
                 control.menu?.addItem(networkHeader)
                 for volume in mountedNetworkVolumes {
                     let item = addMenuItem(title: volume.name, location: .local(volume.url))
-                    item.image = NSImage(systemSymbolName: "network", accessibilityDescription: "Network volume")
+                    item.image = NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Network volume"))
                     item.toolTip = volume.serverURL?.absoluteString ?? volume.url.path
                 }
             }

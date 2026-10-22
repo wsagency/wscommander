@@ -3,6 +3,7 @@ import AppKit
 @MainActor
 final class CommanderTableView: NSTableView {
     var onActivate: (() -> Void)?
+    var onSwitchPane: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onQuickSearch: ((NSEvent) -> Bool)?
     override var acceptsFirstResponder: Bool { true }
@@ -13,6 +14,10 @@ final class CommanderTableView: NSTableView {
 
     override func keyDown(with event: NSEvent) {
         onActivate?()
+        if event.keyCode == 48, event.modifierFlags.intersection(.deviceIndependentFlagsMask).isEmpty {
+            onSwitchPane?()
+            return
+        }
         if onRouteCommand?(event) == true { return }
         if onQuickSearch?(event) == true { return }
         super.keyDown(with: event)

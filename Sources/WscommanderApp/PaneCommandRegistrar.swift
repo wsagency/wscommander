@@ -6,11 +6,13 @@ extension AppDelegate {
     func registerPaneCommandFamily() {
         let dispatcher = commandDispatcher!
         dispatcher.register("pane.newTab") { [weak self] _ in self?.createPaneTab(nil) }
+        dispatcher.register("pane.focusTabs") { [weak self] _ in self?.activePane.focusTabStrip() }
         dispatcher.register("pane.closeTab") { [weak self] _ in self?.closeActiveTab(nil) }
         dispatcher.register("window.close") { [weak self] _ in self?.window.performClose(nil) }
         dispatcher.register("commandLine.historyPrevious") { [weak self] _ in self?.commandLineBar.goToPreviousCommand() }
         dispatcher.register("commandLine.historyNext") { [weak self] _ in self?.commandLineBar.goToNextCommand() }
         dispatcher.register("commandLine.execute") { [weak self] _ in self?.commandLineBar.executeCommandLine() }
+        dispatcher.register("commandLine.focus") { [weak self] _ in self?.commandLineBar.focusCommandLine() }
         dispatcher.register("commandLine.cancel") { [weak self] _ in self?.commandLineBar.cancelCommandLine() }
         dispatcher.register("commandLine.insertCurrentName") { [weak self] _ in self?.commandLineBar.insertCurrentFileName() }
         dispatcher.register("commandLine.insertCurrentPath") { [weak self] _ in self?.commandLineBar.insertCurrentFilePath() }

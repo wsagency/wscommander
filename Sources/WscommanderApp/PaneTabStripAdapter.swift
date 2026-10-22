@@ -28,12 +28,14 @@ final class PaneTabStripAdapter: NSObject {
         tabStrip.addArrangedSubview(spacer)
         let addButton = NSButton(title: "+", target: nil, action: nil)
         addButton.bezelStyle = .texturedRounded
-        addButton.setAccessibilityLabel("New tab")
+        addButton.setAccessibilityLabel(String(localized: "New Tab"))
+        addButton.setAccessibilityHelp(String(localized: "Opens a new tab"))
         addButton.setAccessibilityIdentifier("pane-\(paneID)-new-tab")
         tabStrip.addArrangedSubview(addButton)
         closeButton = NSButton(title: "×", target: nil, action: nil)
         closeButton.bezelStyle = .texturedRounded
-        closeButton.setAccessibilityLabel("Close active tab")
+        closeButton.setAccessibilityLabel(String(localized: "Close Tab"))
+        closeButton.setAccessibilityHelp(String(localized: "Closes the active tab"))
         closeButton.setAccessibilityIdentifier("pane-\(paneID)-close-tab")
         tabStrip.addArrangedSubview(closeButton)
         super.init()
@@ -42,6 +44,8 @@ final class PaneTabStripAdapter: NSObject {
         tabStrip.spacing = 4
         tabStrip.alignment = .centerY
         tabStrip.setAccessibilityIdentifier("pane-\(paneID)-tabs")
+        tabStrip.setAccessibilityLabel(String(localized: paneID == "left" ? "Left pane tabs" : "Right pane tabs"))
+        tabStrip.setAccessibilityHelp(String(localized: "Control-Shift-T focuses this tab strip"))
         tabStrip.onDoubleClickEmpty = { [weak self] in self?.onCreateTab?() }
         tabStrip.onReorder = { [weak self] from, to in self?.onReorderTab?(from, to) }
         addButton.target = self
@@ -72,8 +76,11 @@ final class PaneTabStripAdapter: NSObject {
             button.onClose = { [weak self] in self?.onCloseTab?(index) }
             button.onReorder = { [weak self] source, point in self?.tabStrip.moveTab(from: source, toward: point) }
             button.setAccessibilityIdentifier("pane-\(paneID)-tab-\(index)")
-            button.setAccessibilityLabel("Tab \(index + 1): \(path)")
-            button.setAccessibilityValue(index == activeIndex ? "Active" : "Inactive")
+            button.setAccessibilityLabel(String.localizedStringWithFormat(
+                String(localized: "Tab %1$lld: %2$@"), Int64(index + 1), path
+            ))
+            button.setAccessibilityValue(String(localized: index == activeIndex ? "Selected" : "Not selected"))
+            button.setAccessibilityHelp(path)
             button.toolTip = path
             tabStrip.insertArrangedSubview(button, at: index)
             tabButtons.append(button)
@@ -86,6 +93,10 @@ final class PaneTabStripAdapter: NSObject {
     @objc private func selectTab(_ sender: NSButton) {
         guard sender.tag != activeIndex else { sender.state = .on; return }
         onSelectTab?(sender.tag)
+    }
+    func focusActiveTab() {
+        guard tabButtons.indices.contains(activeIndex) else { return }
+        view.window?.makeFirstResponder(tabButtons[activeIndex])
     }
 }
 
