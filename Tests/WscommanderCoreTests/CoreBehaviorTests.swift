@@ -451,6 +451,21 @@ final class WorkspacePersistenceTests: XCTestCase {
         XCTAssertNil(document["rightPath"])
         XCTAssertNil(document["recentPaths"])
     }
+    func testMissingWorkspaceUsesProvidedDefaultLocation() throws {
+        let fileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString)
+            .appendingPathComponent("workspace.json")
+        let defaultLocation = local("/tmp/workspace-default")
+
+        let state = try WorkspaceStore(fileURL: fileURL).load(defaultLocation: defaultLocation)
+
+        XCTAssertEqual(state.leftLocation, defaultLocation)
+        XCTAssertEqual(state.rightLocation, defaultLocation)
+        XCTAssertEqual(state.leftTabLocations, [defaultLocation])
+        XCTAssertEqual(state.rightTabLocations, [defaultLocation])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fileURL.path))
+    }
+
     func testVersionSixWorkspaceMigratesEveryTabToFullView() throws {
         let fileURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("workspace.json")
         defer { try? FileManager.default.removeItem(at: fileURL.deletingLastPathComponent()) }

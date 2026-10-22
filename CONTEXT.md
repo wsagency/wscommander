@@ -26,6 +26,10 @@
 - **Quick-search mode** — The pane's choice between filtering entries as characters are typed and using native type-to-select behavior.
 - **Row density** — A pane presentation preference that controls the height and spacing of file-list rows.
 - **Operation settings snapshot** — The immutable copy/clone/delete preferences captured when a pane operation is enqueued; later preference changes affect only future operations.
+- **Workspace state** — Saved pane-tab locations and modes, sort orders, recent locations, hidden-file preference, and window geometry; distinct from application settings and remote credentials.
+- **Workspace snapshot** — A value-only copy of pane and window state that can be persisted without exposing AppKit controllers to the persistence layer.
+- **Workspace persistence coordinator** — The AppKit-side owner of WorkspaceStore restore, debounced snapshot saves, and window-close flushes; AppDelegate supplies snapshots and applies settings startup overrides.
+- **Operation presentation coordinator** — The AppKit owner of file and pane summary ordering and sheet sequencing; FileOperationPresenter remains responsible for operation execution and progress.
 - **Remote defaults** — Application-level TLS and timeout preferences for newly created remote profiles or connections; saved profile security settings remain authoritative.
 - **Key binding** — A key plus an exact modifier set and the focus context in which the key invokes a command.
 - **Keyboard preset** — A named default key-binding profile that can be supplemented by user-assigned bindings.

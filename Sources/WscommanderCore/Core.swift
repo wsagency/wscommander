@@ -576,9 +576,12 @@ public struct WorkspaceStore: Sendable {
     private let currentVersion = 7
     public init(fileURL: URL) { self.fileURL = fileURL }
     public func load() throws -> WorkspaceState {
+        let home = URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.path, isDirectory: true)
+        return try load(defaultLocation: .local(home))
+    }
+    public func load(defaultLocation: PaneLocation) throws -> WorkspaceState {
         guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            let home = URL(fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.path, isDirectory: true)
-            return WorkspaceState(leftLocation: .local(home), rightLocation: .local(home))
+            return WorkspaceState(leftLocation: defaultLocation, rightLocation: defaultLocation)
         }
         let data = try Data(contentsOf: fileURL)
         guard let dictionary = try JSONSerialization.jsonObject(with: data) as? [String: Any],

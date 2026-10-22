@@ -31,7 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var commandMenuBuilder: CommandMenuBuilder!
     private var pendingSettingsDiagnostic: String?
     private var didPresentSettingsDiagnostic = false
-    private var store: WorkspaceStore!
+    private var workspacePersistenceCoordinator: WorkspacePersistenceCoordinator!
     private var remoteProfileStore: RemoteProfileStore!
     private var pendingRemoteProfileStoreError: String?
     private var didPresentRemoteProfileStoreError = false
@@ -39,8 +39,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private let remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     private var operationPresenter = FileOperationPresenter()
+    private var operationPresentationCoordinator = OperationPresentationCoordinator()
     var showHiddenFiles = false
-    private var persistenceWorkItem: DispatchWorkItem?
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
     private var settingsWindowController: SettingsWindowController?
@@ -52,10 +52,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     var fileInspectorWindowController: FileInspectorWindowController?
     private var inspectorStagingURL: URL?
     private var inspectorStagingRoots: Set<URL> = []
-    private var operationSummaries: [FileOperationReport] = []
-    private var paneOperationSummaries: [PaneOperationReport] = []
-    private var folderSelectionAfterSummary: (url: URL, pane: PaneViewController, name: String)?
-    private var isShowingOperationSummary = false
     private var isTerminating = false
     private var clipboardCutReferences: [PaneEntryReference] = []
     private var filePromiseDelegates: [UUID: PaneFilePromiseDelegate] = [:]
@@ -87,10 +83,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             self?.pendingSettingsDiagnostic = "Could not save settings: \(error.localizedDescription)"
             self?.presentPendingSettingsDiagnostic()
         }
-        store = WorkspaceStore(fileURL: support.appendingPathComponent("workspace.json"))
-        remoteProfileStore = RemoteProfileStore(fileURL: support.appendingPathComponent("remote-profiles.json"))
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
-        let saved = (try? store.load()) ?? WorkspaceState(leftLocation: .local(home), rightLocation: .local(home))
+        workspacePersistenceCoordinator = WorkspacePersistenceCoordinator(
+            store: WorkspaceStore(fileURL: support.appendingPathComponent("workspace.json"))
+        )
+        remoteProfileStore = RemoteProfileStore(fileURL: support.appendingPathComponent("remote-profiles.json"))
+        let saved = (try? workspacePersistenceCoordinator.restore(defaultLocation: .local(home)))
+            ?? WorkspaceState(leftLocation: .local(home), rightLocation: .local(home))
         if settingsLoad.wasMissing, saved.showHiddenFiles {
             var importedSettings = settingsCoordinator.settings
             importedSettings.general.showHiddenFiles = true
@@ -247,6 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return .terminateNow
         }
         isTerminating = true
+        operationPresentationCoordinator.stopPresentation()
         operationPresenter.cancelOperationsForTermination {
             NestedArchiveCache.cleanupSession()
             NSApplication.shared.reply(toApplicationShouldTerminate: true)
@@ -256,8 +256,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === window else { return }
-        persistenceWorkItem?.cancel()
         persistWorkspace()
+    }
+    func windowDidEndSheet(_ notification: Notification) {
+        guard notification.object as? NSWindow === window else { return }
+        operationPresentationCoordinator.presentNext(in: window)
     }
 
     func windowDidMove(_ notification: Notification) { schedulePersistence() }
@@ -1645,49 +1648,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 return
             }
             activePane.setStatus(cancelled ? "Operation cancelled." : (failures > 0 ? firstIssue ?? "Operation finished with issues." : "Operation complete."))
-            if !isTerminating { showPaneOperationSummary(report) }
+            if !isTerminating {
+                operationPresentationCoordinator.accept(.pane(report), context: OperationContext())
+                operationPresentationCoordinator.presentNext(in: window)
+            }
         }
     }
 
-    private func showPaneOperationSummary(_ report: PaneOperationReport) {
-        paneOperationSummaries.append(report)
-        presentNextPaneOperationSummary()
-    }
-    private func presentNextPaneOperationSummary() {
-        guard !isTerminating, window.attachedSheet == nil, !isShowingOperationSummary,
-              let report = paneOperationSummaries.first else { return }
-        paneOperationSummaries.removeFirst()
-        let lines = report.items.map { item -> String in
-            let name: String
-            switch item.source ?? item.destination {
-            case .local(let url): name = url.lastPathComponent
-            case .archive(_, let path), .remote(_, let path): name = (path as NSString).lastPathComponent
-            case nil: name = "Folder"
-            }
-            switch item.outcome {
-            case .completed: return "\(name) — Completed"
-            case .skipped: return "\(name) — Skipped"
-            case .cancelled: return "\(name) — Cancelled"
-            case .failed(let message), .unsupported(let message): return "\(name) — \(message)"
-            }
-        }
-        let hasFailure = report.items.contains { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }
-        let alert = NSAlert()
-        alert.alertStyle = hasFailure ? .warning : (report.wasCancelled ? .warning : .informational)
-        alert.messageText = report.wasCancelled ? "Operation cancelled" : (hasFailure ? "Operation finished with issues" : "Operation complete")
-        alert.informativeText = lines.isEmpty ? "No items were selected." : lines.joined(separator: "\n")
-        let button = alert.addButton(withTitle: "OK")
-        button.setAccessibilityIdentifier("operation-summary-acknowledge")
-        isShowingOperationSummary = true
-        alert.beginSheetModal(for: window) { [weak self] _ in
-            guard let self else { return }
-            isShowingOperationSummary = false
-            DispatchQueue.main.async { [weak self] in
-                self?.presentNextPaneOperationSummary()
-                self?.presentNextOperationSummary()
-            }
-        }
-    }
 
     func run(_ operation: FileOperation, afterRefresh: (() -> Void)? = nil) {
         operationPresenter.run(operation, in: window) { [weak self] report in
@@ -1695,55 +1662,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             leftPane.refresh()
             rightPane.refresh()
             afterRefresh?()
-            if !isTerminating { showOperationSummary(report) }
+            if !isTerminating {
+                operationPresentationCoordinator.accept(.file(report), context: OperationContext())
+                operationPresentationCoordinator.presentNext(in: window)
+            }
         }
     }
 
-    private func showOperationSummary(_ report: FileOperationReport) {
-        operationSummaries.append(report)
-        presentNextOperationSummary()
-    }
-
-    private func presentNextOperationSummary() {
-        guard !isTerminating, window.attachedSheet == nil,
-              !operationSummaries.isEmpty else { return }
-        let report = operationSummaries.removeFirst()
-        let lines = report.items.map { result -> String in
-            let name = result.source?.lastPathComponent ?? result.destination?.lastPathComponent ?? "Folder"
-            switch result.outcome {
-            case .completed: return "\(name) — Completed"
-            case .skipped: return "\(name) — Skipped"
-            case .cancelled: return "\(name) — Cancelled"
-            case .failed(let reason): return "\(name) — Failed: \(reason)"
-            case .partialOutput(let path, let reason): return "\(name) — Partial at \(path?.path ?? "unknown location"): \(reason)"
-            }
-        }
-        let hasFailures = report.items.contains { result in
-            if case .failed = result.outcome { return true }
-            if case .partialOutput = result.outcome { return true }
-            return false
-        }
-        let alert = NSAlert()
-        alert.alertStyle = hasFailures ? .warning : .informational
-        alert.messageText = report.wasCancelled ? "Operation cancelled" : (hasFailures ? "Operation finished with issues" : "Operation complete")
-        alert.informativeText = lines.isEmpty ? "No items were selected." : lines.joined(separator: "\n")
-        let dismissButton = alert.addButton(withTitle: "OK")
-        dismissButton.setAccessibilityIdentifier("operation-summary-acknowledge")
-        isShowingOperationSummary = true
-        alert.beginSheetModal(for: window) { [weak self] _ in
-            guard let self else { return }
-            isShowingOperationSummary = false
-            if let selection = folderSelectionAfterSummary,
-               FileManager.default.fileExists(atPath: selection.url.path) {
-                selection.pane.selectEntry(named: selection.name)
-                folderSelectionAfterSummary = nil
-            }
-            DispatchQueue.main.async { [weak self] in self?.presentNextOperationSummary() }
-        }
-    }
 
     func persistWorkspace() {
-        guard let window, let leftPane, let rightPane, let store else { return }
+        guard let coordinator = workspacePersistenceCoordinator,
+              let snapshot = workspaceSnapshot() else { return }
+        try? coordinator.flush(snapshot: snapshot)
+    }
+
+    private func workspaceSnapshot() -> WorkspaceSnapshot? {
+        guard let window, let leftPane, let rightPane else { return nil }
         let recent = Array((leftPane.recentLocations + rightPane.recentLocations).reduce(into: [PaneLocation]()) { result, location in
             if !result.contains(location) { result.append(location) }
         }.suffix(20))
@@ -1765,14 +1699,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             leftActiveTabIndex: leftPane.tabs.activeIndex,
             rightActiveTabIndex: rightPane.tabs.activeIndex
         )
-        try? store.save(state)
+        return WorkspaceSnapshot(state: state)
     }
 
     private func schedulePersistence() {
-        persistenceWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in self?.persistWorkspace() }
-        persistenceWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3, execute: work)
+        guard let coordinator = workspacePersistenceCoordinator,
+              let snapshot = workspaceSnapshot() else { return }
+        coordinator.schedule(snapshot: snapshot)
     }
 
     func toolbarDefaultItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {

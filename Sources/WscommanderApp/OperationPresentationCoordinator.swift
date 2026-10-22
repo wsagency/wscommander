@@ -1,0 +1,166 @@
+import AppKit
+import WscommanderCore
+
+@MainActor
+struct OperationSummary {
+    let alertStyle: NSAlert.Style
+    let messageText: String
+    let informativeText: String
+}
+
+enum OperationReport {
+    case file(FileOperationReport)
+    case pane(PaneOperationReport)
+}
+
+@MainActor
+struct OperationContext {
+    let afterDismissal: (@MainActor () -> Void)?
+
+    init(afterDismissal: (@MainActor () -> Void)? = nil) {
+        self.afterDismissal = afterDismissal
+    }
+}
+
+@MainActor
+protocol OperationSummaryPresenting {
+    func present(
+        _ summary: OperationSummary,
+        in window: NSWindow,
+        completion: @escaping @MainActor () -> Void
+    )
+}
+
+@MainActor
+private final class AppKitOperationSummaryPresenter: OperationSummaryPresenting {
+    func present(
+        _ summary: OperationSummary,
+        in window: NSWindow,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.alertStyle = summary.alertStyle
+        alert.messageText = summary.messageText
+        alert.informativeText = summary.informativeText
+        alert.addButton(withTitle: "OK").setAccessibilityIdentifier("operation-summary-acknowledge")
+        alert.beginSheetModal(for: window) { _ in completion() }
+    }
+}
+
+@MainActor
+final class OperationPresentationCoordinator {
+    private struct PendingReport {
+        let report: OperationReport
+        let context: OperationContext
+    }
+
+    private let presenter: any OperationSummaryPresenting
+    private var fileReports: [PendingReport] = []
+    private var paneReports: [PendingReport] = []
+    private var isStopped = false
+    private var presentingSheet = false
+
+    var isPresenting: Bool { presentingSheet }
+
+    init() {
+        presenter = AppKitOperationSummaryPresenter()
+    }
+
+    init(presenter: any OperationSummaryPresenting) {
+        self.presenter = presenter
+    }
+
+    func accept(_ report: OperationReport, context: OperationContext) {
+        guard !isStopped else { return }
+        let pending = PendingReport(report: report, context: context)
+        switch report {
+        case .file:
+            fileReports.append(pending)
+        case .pane:
+            paneReports.append(pending)
+        }
+    }
+
+    func presentNext(in window: NSWindow) {
+        guard !isStopped, !presentingSheet, window.attachedSheet == nil else { return }
+        let pending: PendingReport
+        if !paneReports.isEmpty {
+            pending = paneReports.removeFirst()
+        } else if !fileReports.isEmpty {
+            pending = fileReports.removeFirst()
+        } else {
+            return
+        }
+
+        presentingSheet = true
+        presenter.present(Self.summary(for: pending.report), in: window) { [weak self, weak window] in
+            guard let self else { return }
+            self.presentingSheet = false
+            pending.context.afterDismissal?()
+            guard !self.isStopped, let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window else { return }
+                self.presentNext(in: window)
+            }
+        }
+    }
+
+    func stopPresentation() {
+        isStopped = true
+        paneReports.removeAll()
+        fileReports.removeAll()
+    }
+
+    private static func summary(for report: OperationReport) -> OperationSummary {
+        switch report {
+        case .file(let report):
+            let lines = report.items.map { result -> String in
+                let name = result.source?.lastPathComponent ?? result.destination?.lastPathComponent ?? "Folder"
+                switch result.outcome {
+                case .completed: return "\(name) — Completed"
+                case .skipped: return "\(name) — Skipped"
+                case .cancelled: return "\(name) — Cancelled"
+                case .failed(let reason): return "\(name) — Failed: \(reason)"
+                case .partialOutput(let path, let reason):
+                    return "\(name) — Partial at \(path?.path ?? "unknown location"): \(reason)"
+                }
+            }
+            let hasFailures = report.items.contains { result in
+                if case .failed = result.outcome { return true }
+                if case .partialOutput = result.outcome { return true }
+                return false
+            }
+            return OperationSummary(
+                alertStyle: hasFailures ? .warning : .informational,
+                messageText: report.wasCancelled ? "Operation cancelled" : (hasFailures ? "Operation finished with issues" : "Operation complete"),
+                informativeText: lines.isEmpty ? "No items were selected." : lines.joined(separator: "\n")
+            )
+        case .pane(let report):
+            let lines = report.items.map { item -> String in
+                let name: String
+                switch item.source ?? item.destination {
+                case .local(let url): name = url.lastPathComponent
+                case .archive(_, let path), .remote(_, let path): name = (path as NSString).lastPathComponent
+                case nil: name = "Folder"
+                }
+                switch item.outcome {
+                case .completed: return "\(name) — Completed"
+                case .skipped: return "\(name) — Skipped"
+                case .cancelled: return "\(name) — Cancelled"
+                case .failed(let message), .unsupported(let message): return "\(name) — \(message)"
+                }
+            }
+            let hasFailure = report.items.contains { item in
+                switch item.outcome {
+                case .failed, .unsupported: true
+                default: false
+                }
+            }
+            return OperationSummary(
+                alertStyle: hasFailure || report.wasCancelled ? .warning : .informational,
+                messageText: report.wasCancelled ? "Operation cancelled" : (hasFailure ? "Operation finished with issues" : "Operation complete"),
+                informativeText: lines.isEmpty ? "No items were selected." : lines.joined(separator: "\n")
+            )
+        }
+    }
+}

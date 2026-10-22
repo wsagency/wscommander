@@ -187,6 +187,11 @@ enum WscommanderAppSmoke {
             setupPhaseStartedAt = Date()
             try runSearchCriteriaSmoke(home: home)
             print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            setupPhaseStartedAt = Date()
+            try runWorkspacePersistenceCoordinatorSmoke(home: home)
+            try runOperationPresentationCoordinatorSmoke()
+            print("SMOKE_SETUP_PHASE_DURATION name=coordinators seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+
             fflush(stdout)
             let archiveSource = home.appendingPathComponent("archive-source", isDirectory: true)
             try FileManager.default.createDirectory(at: archiveSource, withIntermediateDirectories: false)
@@ -257,6 +262,13 @@ enum WscommanderAppSmoke {
             print("SMOKE_APPKIT_DURATION seconds=\(String(format: "%.3f", Date().timeIntervalSince(appKitStartedAt)))")
             print("SMOKE_RUNTIME_BEFORE_TEARDOWN seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
             fflush(stdout)
+            if smoke.succeeded {
+                try verifyWorkspacePersistenceAfterClose(
+                    appDelegate: appDelegate,
+                    store: workspace,
+                    defaultLocation: .local(leftLocation)
+                )
+            }
             try runSecondaryAccessibilityAuditSmoke(home: home)
             guard hasNoNewCommandFiles() else {
                 fputs("SMOKE FAIL: a wscommander-command-*.command file was created in the temporary directory.\n", stderr)
@@ -5823,6 +5835,174 @@ private func runSearchCriteriaSmoke(home: URL) throws {
     try store.saveLast(SearchCriteria())
     try FileManager.default.removeItem(at: stopRoot)
     try FileManager.default.removeItem(at: root)
+}
+
+@MainActor
+private func verifyWorkspacePersistenceAfterClose(
+    appDelegate: AppDelegate,
+    store: WorkspaceStore,
+    defaultLocation: PaneLocation
+) throws {
+    guard let window = appDelegate.window,
+          let leftPane = appDelegate.leftPane,
+          let rightPane = appDelegate.rightPane else {
+        throw smokeError("Workspace persistence close test could not access the main window and panes.")
+    }
+    appDelegate.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+    let state = try store.load(defaultLocation: defaultLocation)
+    guard state.leftTabLocations.count == leftPane.tabs.navigations.count,
+          state.rightTabLocations.count == rightPane.tabs.navigations.count,
+          state.leftTabViewModes == leftPane.tabs.viewModes,
+          state.rightTabViewModes == rightPane.tabs.viewModes,
+          state.leftActiveTabIndex == leftPane.tabs.activeIndex,
+          state.rightActiveTabIndex == rightPane.tabs.activeIndex,
+          state.leftSort == leftPane.sort,
+          state.rightSort == rightPane.sort,
+          state.windowX == Double(window.frame.minX),
+          state.windowY == Double(window.frame.minY),
+          state.windowWidth == Double(window.frame.width),
+          state.windowHeight == Double(window.frame.height),
+          state.showHiddenFiles == appDelegate.showHiddenFiles else {
+        throw smokeError("Closing the main window did not flush the current workspace snapshot.")
+    }
+}
+
+@MainActor
+private func runWorkspacePersistenceCoordinatorSmoke(home: URL) throws {
+    let root = home.appendingPathComponent("workspace-persistence-smoke", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let defaultLocation = PaneLocation.local(root.appendingPathComponent("default", isDirectory: true))
+    let store = WorkspaceStore(fileURL: root.appendingPathComponent("workspace.json"))
+    let coordinator = WorkspacePersistenceCoordinator(store: store)
+    let restored = try coordinator.restore(defaultLocation: defaultLocation)
+    guard restored.leftLocation == defaultLocation, restored.rightLocation == defaultLocation else {
+        throw smokeError("Workspace restore did not use the caller's default location.")
+    }
+
+    let first = WorkspaceState(
+        leftLocation: .local(root.appendingPathComponent("first-left", isDirectory: true)),
+        rightLocation: .local(root.appendingPathComponent("first-right", isDirectory: true))
+    )
+    let leftTabs: [PaneLocation] = [
+        .local(root.appendingPathComponent("left-one", isDirectory: true)),
+        .local(root.appendingPathComponent("left-two", isDirectory: true))
+    ]
+    let rightTabs: [PaneLocation] = [.remote(profileID: "workspace-smoke", path: "/remote")]
+    let second = WorkspaceState(
+        leftLocation: leftTabs[1],
+        rightLocation: rightTabs[0],
+        leftTabLocations: leftTabs,
+        rightTabLocations: rightTabs,
+        leftTabViewModes: [.brief, .thumbnails],
+        rightTabViewModes: [.full],
+        leftSort: .sizeDescending,
+        rightSort: .dateDescending,
+        windowX: 23,
+        windowY: 41,
+        windowWidth: 1180,
+        windowHeight: 720,
+        showHiddenFiles: true,
+        recentLocations: [leftTabs[1], rightTabs[0]],
+        leftActiveTabIndex: 1,
+        rightActiveTabIndex: 0
+    )
+    coordinator.schedule(snapshot: WorkspaceSnapshot(state: first))
+    coordinator.schedule(snapshot: WorkspaceSnapshot(state: second))
+    let saveDeadline = Date().addingTimeInterval(2)
+    while Date() < saveDeadline {
+        if let saved = try? store.load(defaultLocation: defaultLocation), saved == second { break }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    guard try store.load(defaultLocation: defaultLocation) == second else {
+        throw smokeError("Workspace debounce did not save the latest snapshot.")
+    }
+
+    coordinator.schedule(snapshot: WorkspaceSnapshot(state: first))
+    try coordinator.flush(snapshot: WorkspaceSnapshot(state: second))
+    let flushDeadline = Date().addingTimeInterval(0.35)
+    while Date() < flushDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    guard try store.load(defaultLocation: defaultLocation) == second else {
+        throw smokeError("Workspace flush did not supersede a pending debounced save.")
+    }
+}
+
+@MainActor
+private func runOperationPresentationCoordinatorSmoke() throws {
+    let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 360, height: 240),
+        styleMask: [.titled],
+        backing: .buffered,
+        defer: true
+    )
+    let presenter = RecordingOperationSummaryPresenter()
+    let coordinator = OperationPresentationCoordinator(presenter: presenter)
+    let fileReport = FileOperationReport(
+        items: [FileOperationItemResult(
+            source: URL(fileURLWithPath: "/tmp/file-copy.txt"),
+            destination: nil,
+            outcome: .completed
+        )],
+        wasCancelled: false
+    )
+    let paneReport = PaneOperationReport(
+        items: [PaneOperationItemResult(
+            source: .local(URL(fileURLWithPath: "/tmp/pane-copy.txt")),
+            destination: nil,
+            outcome: .completed
+        )],
+        wasCancelled: false
+    )
+    var dismissedFileReports = 0
+    coordinator.accept(.file(fileReport), context: OperationContext(afterDismissal: { dismissedFileReports += 1 }))
+    coordinator.presentNext(in: window)
+    guard coordinator.isPresenting,
+          presenter.summaries.first?.informativeText.contains("file-copy.txt") == true else {
+        throw smokeError("The first local operation summary was not presented.")
+    }
+
+    coordinator.accept(.pane(paneReport), context: OperationContext())
+    coordinator.presentNext(in: window)
+    guard presenter.summaries.count == 1 else {
+        throw smokeError("Operation summaries were presented concurrently.")
+    }
+    presenter.dismissCurrent()
+    let paneSummaryDeadline = Date().addingTimeInterval(1)
+    while presenter.summaries.count < 2 && Date() < paneSummaryDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    guard presenter.summaries.count == 2,
+          presenter.summaries[1].informativeText.contains("pane-copy.txt"),
+          dismissedFileReports == 1 else {
+        throw smokeError("Pane and local summaries did not serialize through sheet dismissal.")
+    }
+    presenter.dismissCurrent()
+    guard !coordinator.isPresenting else {
+        throw smokeError("Operation summary presentation remained active after chained dismissal.")
+    }
+}
+
+@MainActor
+private final class RecordingOperationSummaryPresenter: OperationSummaryPresenting {
+    private(set) var summaries: [OperationSummary] = []
+    private var dismissal: (@MainActor () -> Void)?
+
+    func present(
+        _ summary: OperationSummary,
+        in window: NSWindow,
+        completion: @escaping @MainActor () -> Void
+    ) {
+        summaries.append(summary)
+        dismissal = completion
+    }
+
+    func dismissCurrent() {
+        let completion = dismissal
+        dismissal = nil
+        completion?()
+    }
 }
 
 @MainActor
