@@ -7815,6 +7815,8 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
 @MainActor
 private func findSmokeView(_ identifier: String, in root: NSView) -> NSView? {
     if root.accessibilityIdentifier() == identifier { return root }
+    if let scroll = root as? NSScrollView, let documentView = scroll.documentView,
+       let found = findSmokeView(identifier, in: documentView) { return found }
     for child in root.subviews {
         if let found = findSmokeView(identifier, in: child) { return found }
     }
