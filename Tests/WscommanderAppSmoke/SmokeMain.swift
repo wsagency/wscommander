@@ -6858,6 +6858,7 @@ done
         throw smokeError("A read-only external archive accepted a delete mutation.")
     }
     print("SMOKE_EXTERNAL_ARCHIVER_PASS")
+}
 
 @MainActor
 private func runSecondaryAccessibilityAuditSmoke(home: URL) throws {
