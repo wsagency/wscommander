@@ -15,6 +15,7 @@ private enum SmokePhase: String {
     case paneViewModes = "pane-view-modes"
     case appIntents = "app-intents"
     case settings = "settings"
+    case listerSearch = "lister-search"
 }
 
 private struct OwnedSmokeHome {
@@ -146,7 +147,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|pane-view-modes|search|utility-dialogs|app-intents|settings]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|pane-view-modes|search|utility-dialogs|app-intents|settings|lister-search]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -685,7 +686,7 @@ private final class AppKitSmoke {
         didCompleteSupersededFailureRegression = true
         if requestedPhase == .utilityDialogs {
             didCompletePaneSourcesSmoke = true
-        } else if requestedPhase == .search || requestedPhase == .paneStatus || requestedPhase == .paneInteractions {
+        } else if requestedPhase == .search || requestedPhase == .paneStatus || requestedPhase == .paneInteractions || requestedPhase == .listerSearch {
             didCompletePaneSourcesSmoke = true
         }
 
@@ -783,6 +784,25 @@ private final class AppKitSmoke {
     }
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
+        if requestedPhase == .listerSearch {
+            recordSmokePhase("lister-search")
+            guard appDelegate.commandDispatcher != nil else { return }
+            do {
+                try runListerSearchNavigationSmoke(appDelegate: appDelegate,
+                    fixture: targetPath.appendingPathComponent("lister-search-smoke.txt"))
+            } catch {
+                fail("Lister search/navigation smoke failed: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: lister-search")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
+            return
+        }
         if requestedPhase == .settings {
             recordSmokePhase("settings")
             let started = settingsPhaseStartedAt ?? Date()
