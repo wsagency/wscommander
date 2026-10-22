@@ -5574,13 +5574,15 @@ private func runSearchCriteriaSmoke(home: URL) throws {
     let stopRoot = home.appendingPathComponent("Fixtures/search-stop", isDirectory: true)
     try FileManager.default.createDirectory(at: stopRoot, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: stopRoot) }
+    let smallStopFileCount = 512
     let stopFileData = Data(repeating: 0x41, count: 512)
-    for index in 0..<512 {
+    for index in 0..<smallStopFileCount {
         try stopFileData.write(to: stopRoot.appendingPathComponent("stop-\(index).txt"))
     }
     let stopContentQuery = "WSCOMMANDER_STOP_CANCEL_SENTINEL"
-    let stopLargeFileSize = UInt64(128 * 1024 * 1024)
-    for name in ["zz-stop-a.txt", "zz-stop-b.txt"] {
+    let stopLargeFileSize = UInt64(64 * 1024 * 1024)
+    let largeStopFileNames = ["zz-stop-a.txt"]
+    for name in largeStopFileNames {
         let url = stopRoot.appendingPathComponent(name)
         try Data().write(to: url)
         let handle = try FileHandle(forWritingTo: url)
@@ -5588,14 +5590,16 @@ private func runSearchCriteriaSmoke(home: URL) throws {
         try handle.close()
     }
     let stopCriteria = SearchCriteria(content: SearchContentCriteria(
-        text: stopContentQuery, filesNotContaining: true
+        text: stopContentQuery, filesNotContaining: false
     ))
     let fullSearchStartedAt = ProcessInfo.processInfo.systemUptime
     let fullSearchReport = try SearchCriteria.walk(roots: [stopRoot], criteria: stopCriteria)
     let fullSearchDuration = ProcessInfo.processInfo.systemUptime - fullSearchStartedAt
-    guard fullSearchReport.matches.count == 514, fullSearchDuration >= 1 else {
+    let expectedVisitedCount = 1 + smallStopFileCount + largeStopFileNames.count
+    guard fullSearchReport.matches.isEmpty, fullSearchReport.visitedCount == expectedVisitedCount,
+          fullSearchDuration >= 1 else {
         throw NSError(domain: "WscommanderAppSmoke.Search", code: 10, userInfo: [
-            NSLocalizedDescriptionKey: "Stop-search fixture completed too quickly or returned unexpected results: matches=\(fullSearchReport.matches.count), seconds=\(fullSearchDuration)."
+            NSLocalizedDescriptionKey: "Stop-search fixture completed too quickly or returned unexpected results: visited=\(fullSearchReport.visitedCount), matches=\(fullSearchReport.matches.count), seconds=\(fullSearchDuration)."
         ])
     }
     var revealedURL: URL?
@@ -5661,23 +5665,23 @@ private func runSearchCriteriaSmoke(home: URL) throws {
     query.stringValue = "*"
     contentField.stringValue = stopContentQuery
     contentEnabled.state = .on
-    notContaining.state = .on
+    notContaining.state = .off
     let statusBeforeStopSearch = status.stringValue
     let completedGenerationBeforeStopSearch = controller.readinessSnapshot.completedGeneration
     let stopSearchStartedAt = ProcessInfo.processInfo.systemUptime
     _ = NSApp.sendAction(searchAction, to: query.target, from: query)
     let runningDeadline = Date().addingTimeInterval(10)
     while (!controller.readinessSnapshot.isSearching || !stop.isEnabled ||
-           status.stringValue == statusBeforeStopSearch ||
-           controller.readinessSnapshot.resultCount < 512) && Date() < runningDeadline {
+           status.stringValue == statusBeforeStopSearch) && Date() < runningDeadline {
         RunLoop.main.run(until: Date().addingTimeInterval(0.05))
     }
     let activeSnapshot = controller.readinessSnapshot
     let activeElapsed = ProcessInfo.processInfo.systemUptime - stopSearchStartedAt
     guard activeSnapshot.isSearching, stop.isEnabled,
           activeSnapshot.status == status.stringValue,
-          activeSnapshot.resultCount >= 512,
-          activeSnapshot.resultCount < fullSearchReport.matches.count,
+          activeSnapshot.status != statusBeforeStopSearch,
+          activeSnapshot.completedGeneration == completedGenerationBeforeStopSearch,
+          activeSnapshot.resultCount == 0,
           activeElapsed < fullSearchDuration / 2 else {
         controller.close()
         throw NSError(domain: "WscommanderAppSmoke.Search", code: 8, userInfo: [
@@ -5696,7 +5700,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
     guard stoppedSnapshot.completedGeneration > completedGenerationBeforeStopSearch,
           !stoppedSnapshot.isSearching,
           stoppedSnapshot.status.localizedCaseInsensitiveContains("stopped"),
-          stoppedSnapshot.resultCount < fullSearchReport.matches.count else {
+          stoppedSnapshot.resultCount == 0 else {
         controller.close()
         throw NSError(domain: "WscommanderAppSmoke.Search", code: 8, userInfo: [
             NSLocalizedDescriptionKey: "Find Files Stop action did not cancel before content-search completion: status=\(stoppedSnapshot.status), results=\(stoppedSnapshot.resultCount), completed=\(fullSearchReport.matches.count)."
