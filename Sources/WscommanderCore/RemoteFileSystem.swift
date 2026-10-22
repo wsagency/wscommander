@@ -191,6 +191,7 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
     case notFound(String)
     case permissionDenied(String)
     case connectionLost(String)
+    case processLaunchFailed(String)
     case certificateRejected(String)
     case hostKeyRejected(String)
     case hostKeyChanged(String)
@@ -210,6 +211,8 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
             return "Permission denied for remote path: \(path)"
         case .connectionLost(let reason):
             return "Remote connection lost: \(reason)"
+        case .processLaunchFailed(let reason):
+            return "Could not start the SSH/SFTP process: \(reason)"
         case .certificateRejected(let reason):
             return "Remote TLS certificate rejected: \(reason)"
         case .hostKeyRejected(let reason):

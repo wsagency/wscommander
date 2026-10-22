@@ -2229,10 +2229,19 @@ private final class AppKitSmoke {
                   status.localizedCaseInsensitiveContains("disconnected") else { return }
             panes[0].closeTab()
             panes[1].closeTab()
+            if panes[0].navigation.location.localStandardizedURL != leftPath.standardizedFileURL {
+                panes[0].goToLocation(.local(leftPath))
+            }
+            if panes[1].navigation.location.localStandardizedURL != rightPath.standardizedFileURL {
+                panes[1].goToLocation(.local(rightPath))
+            }
             advance(28)
         case 28:
             guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
-                  panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL else { return }
+                  panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL,
+                  panes[0].listingSnapshot.location.localStandardizedURL == leftPath.standardizedFileURL,
+                  panes[1].listingSnapshot.location.localStandardizedURL == rightPath.standardizedFileURL,
+                  !panes[0].isListingInProgress, !panes[1].isListingInProgress else { return }
             panes[0].goToLocation(.local(packCancellationSource.deletingLastPathComponent()))
             panes[1].goToLocation(.local(smokeOutput))
             advance(29)
@@ -5324,6 +5333,10 @@ private final class SmokeSFTPTransport: SFTPByteTransport, @unchecked Sendable {
     private let output = Pipe()
     private let lock = NSLock()
     private var started = false
+    private var inputReaderClosed = false
+    private var inputWriterClosed = false
+    private var outputReaderClosed = false
+    private var outputWriterClosed = false
 
     init(root: URL) {
         process.executableURL = URL(fileURLWithPath: "/usr/libexec/sftp-server")
@@ -5334,11 +5347,20 @@ private final class SmokeSFTPTransport: SFTPByteTransport, @unchecked Sendable {
     }
     var stderrText: String { "" }
     func start() async throws {
+        try startProcessIfNeeded()
+    }
+    private func startProcessIfNeeded() throws {
         lock.lock()
         defer { lock.unlock() }
         guard !started else { return }
-        try process.run()
-        started = true
+        do {
+            try process.run()
+            closeChildPipeEnds()
+            started = true
+        } catch {
+            closeAllPipeEnds()
+            throw error
+        }
     }
     func writePacket(_ packet: Data) async throws {
         let handle = input.fileHandleForWriting
@@ -5361,16 +5383,54 @@ private final class SmokeSFTPTransport: SFTPByteTransport, @unchecked Sendable {
         }.value
     }
     func close() async {
-        lock.lock()
-        let running = started && process.isRunning
-        started = false
-        lock.unlock()
-        try? input.fileHandleForWriting.close()
-        if running {
+        let state = detachPipeEndsForClose()
+        if state.closeInputWriter { try? input.fileHandleForWriting.close() }
+        if state.closeInputReader { try? input.fileHandleForReading.close() }
+        if state.closeOutputWriter { try? output.fileHandleForWriting.close() }
+        if state.running {
             process.terminate()
             process.waitUntilExit()
         }
-        try? output.fileHandleForReading.close()
+        if state.closeOutputReader { try? output.fileHandleForReading.close() }
+    }
+    private func detachPipeEndsForClose() -> (
+        running: Bool, closeInputWriter: Bool, closeInputReader: Bool,
+        closeOutputWriter: Bool, closeOutputReader: Bool
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let running = started && process.isRunning
+        started = false
+        let closeInputWriter = !inputWriterClosed
+        let closeInputReader = !inputReaderClosed
+        let closeOutputWriter = !outputWriterClosed
+        let closeOutputReader = !outputReaderClosed
+        inputWriterClosed = true
+        inputReaderClosed = true
+        outputWriterClosed = true
+        outputReaderClosed = true
+        return (running, closeInputWriter, closeInputReader, closeOutputWriter, closeOutputReader)
+    }
+    private func closeChildPipeEnds() {
+        if !inputReaderClosed {
+            try? input.fileHandleForReading.close()
+            inputReaderClosed = true
+        }
+        if !outputWriterClosed {
+            try? output.fileHandleForWriting.close()
+            outputWriterClosed = true
+        }
+    }
+    private func closeAllPipeEnds() {
+        closeChildPipeEnds()
+        if !inputWriterClosed {
+            try? input.fileHandleForWriting.close()
+            inputWriterClosed = true
+        }
+        if !outputReaderClosed {
+            try? output.fileHandleForReading.close()
+            outputReaderClosed = true
+        }
     }
     private static func readExactly(_ handle: FileHandle, count: Int) throws -> Data {
         var result = Data()
@@ -5527,7 +5587,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
         minimumSize: SearchSizeLimit(value: 1, unit: .kibibytes),
         content: SearchContentCriteria(text: "forbidden", filesNotContaining: true)
     )
-    let report = try SearchCriteria.walk(roots: [root], criteria: criteria)
+    let report = try walkSearchCriteriaResponsively(roots: [root], criteria: criteria)
     guard report.matches.map(\.url) == [matching] else {
         throw NSError(domain: "WscommanderAppSmoke.Search", code: 1, userInfo: [
             NSLocalizedDescriptionKey: "Search criteria smoke returned unexpected matches: \(report.matches.map(\.url.path))"
@@ -5597,7 +5657,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
         text: stopContentQuery, filesNotContaining: false
     ))
     let fullSearchStartedAt = ProcessInfo.processInfo.systemUptime
-    let fullSearchReport = try SearchCriteria.walk(roots: [stopRoot], criteria: stopCriteria)
+    let fullSearchReport = try walkSearchCriteriaResponsively(roots: [stopRoot], criteria: stopCriteria)
     let fullSearchDuration = ProcessInfo.processInfo.systemUptime - fullSearchStartedAt
     let expectedVisitedCount = 1 + smallStopFileCount + largeStopFileNames.count
     guard fullSearchReport.matches.isEmpty, fullSearchReport.visitedCount == expectedVisitedCount,
@@ -5808,6 +5868,54 @@ private final class SearchStartGate: @unchecked Sendable {
         continuation?.resume()
     }
 }
+private final class SearchWalkResultBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<SearchWalkReport, Error>?
+
+    func store(_ result: Result<SearchWalkReport, Error>) {
+        lock.lock()
+        self.result = result
+        lock.unlock()
+    }
+
+    func load() -> Result<SearchWalkReport, Error>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return result
+    }
+}
+
+@MainActor
+private func walkSearchCriteriaResponsively(
+    roots: [URL],
+    criteria: SearchCriteria,
+    timeout: TimeInterval = 120
+) throws -> SearchWalkReport {
+    let resultBox = SearchWalkResultBox()
+    let finished = DispatchSemaphore(value: 0)
+    let worker = Task.detached(priority: .utility) {
+        let result = Result { try SearchCriteria.walk(roots: roots, criteria: criteria) }
+        resultBox.store(result)
+        finished.signal()
+    }
+    let deadline = Date().addingTimeInterval(timeout)
+    while finished.wait(timeout: .now()) == .timedOut {
+        guard Date() < deadline else {
+            worker.cancel()
+            throw NSError(domain: "WscommanderAppSmoke.Search", code: 11, userInfo: [
+                NSLocalizedDescriptionKey: "Background search criteria baseline exceeded its \(timeout)-second limit."
+            ])
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    guard let result = resultBox.load() else {
+        throw NSError(domain: "WscommanderAppSmoke.Search", code: 12, userInfo: [
+            NSLocalizedDescriptionKey: "Background search criteria baseline finished without a result."
+        ])
+    }
+    return try result.get()
+}
+
 @MainActor
 private extension AppKitSmoke {
     func verifyCommandSurfaceRegistryCoverage(window: NSWindow, workspace: CommanderWorkspaceViewController,

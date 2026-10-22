@@ -16,6 +16,9 @@ public enum ProcessGroupRunnerError: Error, LocalizedError, Sendable {
         }
     }
 }
+private func posixLaunchReason(_ code: Int32) -> String {
+    "\(String(cString: strerror(code))) (errno \(code))"
+}
 
 struct ProcessGroupRunnerResult: Sendable {
     let standardOutput: Data
@@ -85,7 +88,7 @@ enum ProcessGroupRunner {
     ) throws -> ProcessGroupRunnerResult {
         try Task.checkCancellation()
         let stdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
-        guard stdin >= 0 else { throw ProcessGroupRunnerError.launch(String(cString: strerror(errno))) }
+        guard stdin >= 0 else { throw ProcessGroupRunnerError.launch(posixLaunchReason(errno)) }
         defer { _ = close(stdin) }
         let stdout = outputURL == nil ? try makePipe() : nil
         let stdoutFile: Int32
@@ -172,14 +175,14 @@ enum ProcessGroupRunner {
         var actions: posix_spawn_file_actions_t? = nil
         let actionsStatus = posix_spawn_file_actions_init(&actions)
         guard actionsStatus == 0 else {
-            throw ProcessGroupRunnerError.launch(String(cString: strerror(actionsStatus)))
+            throw ProcessGroupRunnerError.launch(posixLaunchReason(actionsStatus))
         }
         defer { posix_spawn_file_actions_destroy(&actions) }
 
         var attributes: posix_spawnattr_t? = nil
         let attributesStatus = posix_spawnattr_init(&attributes)
         guard attributesStatus == 0 else {
-            throw ProcessGroupRunnerError.launch(String(cString: strerror(attributesStatus)))
+            throw ProcessGroupRunnerError.launch(posixLaunchReason(attributesStatus))
         }
         defer { posix_spawnattr_destroy(&attributes) }
 
@@ -199,7 +202,7 @@ enum ProcessGroupRunner {
             })
         }
         if let status = setup.first(where: { $0 != 0 }) {
-            throw ProcessGroupRunnerError.launch(String(cString: strerror(status)))
+            throw ProcessGroupRunnerError.launch(posixLaunchReason(status))
         }
 
         let argumentPointers = ([executable] + arguments).map { strdup($0)! }
@@ -226,7 +229,7 @@ enum ProcessGroupRunner {
             }
         }
         guard status == 0 else {
-            throw ProcessGroupRunnerError.launch(String(cString: strerror(status)))
+            throw ProcessGroupRunnerError.launch(posixLaunchReason(status))
         }
         return processID
     }
@@ -276,7 +279,7 @@ enum ProcessGroupRunner {
     private static func makePipe() throws -> (readDescriptor: Int32, writeDescriptor: Int32) {
         var descriptors: [Int32] = [0, 0]
         guard Darwin.pipe(&descriptors) == 0 else {
-            throw ProcessGroupRunnerError.launch(String(cString: strerror(errno)))
+            throw ProcessGroupRunnerError.launch(posixLaunchReason(errno))
         }
         for descriptor in descriptors {
             let flags = fcntl(descriptor, F_GETFD, 0)

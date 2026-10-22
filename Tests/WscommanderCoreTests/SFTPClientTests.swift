@@ -313,20 +313,42 @@ final class SFTPClientTests: XCTestCase {
         } catch RemoteFileSystemError.connectionLost {
         }
     }
-    func testCocoaProcessLaunchErrorIsNotTreatedAsAProcessExitCode() async throws {
+    func testInjectedProcessSpawnerFailureReleasesAskpassAndTransport() async throws {
         let root = try temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
-        let processError = NSError(domain: NSCocoaErrorDomain, code: 3587)
-        let transport = FailingSFTPTransport(startError: processError)
+        let posixError = NSError(domain: NSPOSIXErrorDomain, code: Int(EAGAIN),
+                                 userInfo: [NSLocalizedDescriptionKey: String(cString: strerror(EAGAIN))])
+        let processError = NSError(domain: NSCocoaErrorDomain,
+                                   code: CocoaError.Code.executableLoad.rawValue,
+                                   userInfo: [NSUnderlyingErrorKey: posixError])
+        let askpassPath = AskpassSocketPathProbe()
+        let transport = SFTPProcessTransport(
+            executableURL: URL(fileURLWithPath: "/usr/libexec/sftp-server"),
+            arguments: ["BatchMode=no"],
+            password: "injected-test-password",
+            processSpawner: { _, _, _, _, _, _, environment in
+                askpassPath.record(environment[SSHAskpassChannel.pathEnvironmentKey])
+                throw processError
+            }
+        )
         let client = SFTPClient(profile: makeProfile(root: root), transport: transport)
 
         do {
             _ = try await client.stat(path: ".")
-            XCTFail("Expected the Cocoa process-launch failure to be reported.")
-        } catch RemoteFileSystemError.connectionLost(let reason) {
-            XCTAssertTrue(reason.contains("3587"), reason)
-            XCTAssertTrue(reason.localizedCaseInsensitiveContains("cocoa"), reason)
+            XCTFail("Expected the injected SSH process launch failure to be reported.")
+        } catch RemoteFileSystemError.processLaunchFailed(let reason) {
+            XCTAssertTrue(reason.localizedCaseInsensitiveContains(posixError.localizedDescription), reason)
+            XCTAssertTrue(reason.contains(String(EAGAIN)), reason)
         }
+        XCTAssertTrue(transport.isTerminated, "A failed launch must release the SFTP transport.")
+        guard let socketPath = askpassPath.value() else {
+            await client.disconnect()
+            XCTFail("The injected launcher did not receive the askpass socket path.")
+            return
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: socketPath))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: URL(fileURLWithPath: socketPath).deletingLastPathComponent().path))
+        await client.disconnect()
     }
 
 
@@ -398,14 +420,22 @@ final class SFTPClientTests: XCTestCase {
     }
 }
 
-private struct FailingSFTPTransport: SFTPByteTransport {
-    let startError: NSError
-    var stderrText: String { "" }
 
-    func start() async throws { throw startError }
-    func writePacket(_ packet: Data) async throws { throw startError }
-    func readPacket() async throws -> SFTPPacket { throw startError }
-    func close() async {}
+private final class AskpassSocketPathProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var socketPath: String?
+
+    func record(_ socketPath: String?) {
+        lock.lock()
+        self.socketPath = socketPath
+        lock.unlock()
+    }
+
+    func value() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return socketPath
+    }
 }
 
 private actor AsyncSignal {

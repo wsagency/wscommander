@@ -775,6 +775,9 @@ public actor SFTPClient: RemoteFileSystem {
         if error is CancellationError {
             return error
         }
+        if let reason = processLaunchFailureReason(error) {
+            return RemoteFileSystemError.processLaunchFailed(reason)
+        }
         let reason: String
         if let remoteError = error as? RemoteFileSystemError {
             if case .connectionLost(let message) = remoteError {
@@ -796,6 +799,25 @@ public actor SFTPClient: RemoteFileSystem {
             return RemoteFileSystemError.authenticationFailed
         }
         return RemoteFileSystemError.connectionLost(reason.isEmpty ? path : reason)
+    }
+
+    fileprivate static func processLaunchFailureReason(_ error: Error) -> String? {
+        if let remoteError = error as? RemoteFileSystemError,
+           case .processLaunchFailed(let reason) = remoteError {
+            return reason
+        }
+        if let runnerError = error as? ProcessGroupRunnerError,
+           case .launch(let reason) = runnerError {
+            return reason
+        }
+        let cocoaError = error as NSError
+        guard cocoaError.domain == NSCocoaErrorDomain,
+              cocoaError.code == CocoaError.Code.executableLoad.rawValue else { return nil }
+        guard let underlying = cocoaError.userInfo[NSUnderlyingErrorKey] as? NSError else {
+            return cocoaError.localizedDescription
+        }
+        let errno = underlying.domain == NSPOSIXErrorDomain ? " (errno \(underlying.code))" : ""
+        return "\(cocoaError.localizedDescription): \(underlying.localizedDescription)\(errno)"
     }
 
     private static func openRegularFile(_ url: URL) throws -> Int32 {
@@ -959,6 +981,9 @@ public protocol SFTPByteTransport: Sendable {
 /// Pipe-backed process transport. The process owns a process group so cancellation
 /// cannot leave an ssh or sftp-server child running.
 final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
+    typealias ProcessSpawner = @Sendable (
+        String, [String], Int32, Int32, Int32, [Int32], [String: String]
+    ) throws -> pid_t
     private let executableURL: URL
     private let askpassExecutableURL: URL
     private let arguments: [String]
@@ -967,6 +992,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     private let password: String?
     private let profileID: String
     private let credentials: any RemoteCredentialStore
+    private let processSpawner: ProcessSpawner
     private var askpassChannel: SSHAskpassChannel?
     private let lock = NSLock()
     private let writeLock = NSLock()
@@ -978,10 +1004,27 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
     private var stderrData = Data()
     private var isClosed = false
 
-    init(executableURL: URL, askpassExecutableURL: URL? = nil, arguments: [String],
-         readTimeout: TimeInterval = 60, writeTimeout: TimeInterval = 60,
-         password: String? = nil, profileID: String = "",
-         credentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()) {
+    init(
+        executableURL: URL,
+        askpassExecutableURL: URL? = nil,
+        arguments: [String],
+        readTimeout: TimeInterval = 60,
+        writeTimeout: TimeInterval = 60,
+        password: String? = nil,
+        profileID: String = "",
+        credentials: any RemoteCredentialStore = KeychainRemoteCredentialStore(),
+        processSpawner: @escaping ProcessSpawner = { executable, arguments, stdin, stdout, stderr, closeInChild, environment in
+            try ProcessGroupRunner.spawnProcess(
+                executable: executable,
+                arguments: arguments,
+                stdinDescriptor: stdin,
+                stdoutDescriptor: stdout,
+                stderrDescriptor: stderr,
+                closeInChild: closeInChild,
+                environment: environment
+            )
+        }
+    ) {
         self.executableURL = executableURL
         self.askpassExecutableURL = askpassExecutableURL ?? Bundle.main.executableURL
             ?? URL(fileURLWithPath: CommandLine.arguments[0])
@@ -991,6 +1034,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         self.password = password
         self.profileID = profileID
         self.credentials = credentials
+        self.processSpawner = processSpawner
     }
     deinit {
         terminateProcessGroup()
@@ -1021,7 +1065,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
                 throw RemoteFileSystemError.authenticationFailed
             }
             let channel = try SSHAskpassChannel(password: password)
-            askpassChannel = channel
+            setAskpassChannel(channel)
             environment = channel.environment.merging([
                 "SSH_ASKPASS": askpassExecutableURL.path,
                 "SSH_ASKPASS_REQUIRE": "force"
@@ -1033,6 +1077,12 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         } else {
             try spawnProcess(environment: environment)
         }
+    }
+
+    private func setAskpassChannel(_ channel: SSHAskpassChannel?) {
+        lock.lock()
+        askpassChannel = channel
+        lock.unlock()
     }
 
     private func prepareStart() -> Bool {
@@ -1095,15 +1145,18 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         var outputPipe: [Int32] = [0, 0]
         var errorPipe: [Int32] = [0, 0]
         guard Darwin.pipe(&inputPipe) == 0 else {
-            throw RemoteFileSystemError.connectionLost(String(cString: strerror(errno)))
+            let code = errno
+            throw RemoteFileSystemError.processLaunchFailed("Could not create SSH stdin pipe: \(String(cString: strerror(code))) (errno \(code))")
         }
         guard Darwin.pipe(&outputPipe) == 0 else {
+            let code = errno
             Self.closeDescriptors(inputPipe)
-            throw RemoteFileSystemError.connectionLost(String(cString: strerror(errno)))
+            throw RemoteFileSystemError.processLaunchFailed("Could not create SSH stdout pipe: \(String(cString: strerror(code))) (errno \(code))")
         }
         guard Darwin.pipe(&errorPipe) == 0 else {
+            let code = errno
             Self.closeDescriptors(inputPipe + outputPipe)
-            throw RemoteFileSystemError.connectionLost(String(cString: strerror(errno)))
+            throw RemoteFileSystemError.processLaunchFailed("Could not create SSH stderr pipe: \(String(cString: strerror(code))) (errno \(code))")
         }
         for descriptor in inputPipe + outputPipe + errorPipe {
             let flags = fcntl(descriptor, F_GETFD, 0)
@@ -1116,23 +1169,24 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
               fcntl(inputPipe[1], F_SETFL, inputFlags | O_NONBLOCK) == 0 else {
             let code = errno
             Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
-            throw RemoteFileSystemError.connectionLost(String(cString: strerror(code)))
+            throw RemoteFileSystemError.processLaunchFailed("Could not configure SSH stdin pipe: \(String(cString: strerror(code))) (errno \(code))")
         }
 
         let childID: pid_t
         do {
-            childID = try ProcessGroupRunner.spawnProcess(
-                executable: executableURL.path,
-                arguments: arguments,
-                stdinDescriptor: inputPipe[0],
-                stdoutDescriptor: outputPipe[1],
-                stderrDescriptor: errorPipe[1],
-                closeInChild: inputPipe + outputPipe + errorPipe,
-                environment: environment
+            childID = try processSpawner(
+                executableURL.path,
+                arguments,
+                inputPipe[0],
+                outputPipe[1],
+                errorPipe[1],
+                inputPipe + outputPipe + errorPipe,
+                environment
             )
         } catch {
             Self.closeDescriptors(inputPipe + outputPipe + errorPipe)
-            throw RemoteFileSystemError.connectionLost(error.localizedDescription)
+            let reason = SFTPClient.processLaunchFailureReason(error) ?? error.localizedDescription
+            throw RemoteFileSystemError.processLaunchFailed(reason)
         }
 
         _ = Darwin.close(inputPipe[0])
@@ -1302,6 +1356,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         stderrDescriptor = -1
         let source = stderrSource
         stderrSource = nil
+        askpassChannel = nil
         lock.unlock()
 
         source?.cancel()
