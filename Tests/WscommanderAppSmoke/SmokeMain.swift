@@ -7134,6 +7134,7 @@ private extension AppKitSmoke {
         Task { @MainActor in
             do {
                 let root = targetPath.appendingPathComponent("commander-intents-smoke", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: root) }
                 let opened = root.appendingPathComponent("opened", isDirectory: true)
                 let searchRoot = root.appendingPathComponent("search", isDirectory: true)
                 let nested = searchRoot.appendingPathComponent("nested", isDirectory: true)
