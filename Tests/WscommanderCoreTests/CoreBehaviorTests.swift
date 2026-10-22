@@ -586,3 +586,32 @@ final class ThumbnailCacheTests: XCTestCase {
         XCTAssertEqual(cache.count, 2)
     }
 }
+
+final class PaneStatusModelTests: XCTestCase {
+    private func local(_ path: String) -> PaneLocation { .local(URL(fileURLWithPath: path, isDirectory: true)) }
+
+    func testSizeFormattingAndStatusSummaryPreserveRequestedFormat() {
+        let file = PaneEntry(id: .local("/tmp/file"), reference: .local(URL(fileURLWithPath: "/tmp/file")),
+                             name: "file", kind: .file, size: 5_120, modifiedAt: nil)
+        let stats = PaneEntryStatistics(entries: [file])
+        XCTAssertEqual(PaneStatusModel.formatSize(5_120, format: .bytes), "5120 B")
+        XCTAssertEqual(PaneStatusModel.formatSize(-1, format: .bytes), "0 B")
+
+        let summary = PaneStatusModel.summary(visible: stats, selected: stats, location: local("/tmp"),
+                                              connectionMessage: "", sizeFormat: .bytes,
+                                              capacityText: "100 B free of 200 B", showOnlySelected: true,
+                                              watcherWarning: "permission denied", branch: nil)
+        XCTAssertEqual(summary.text, "5120 B / 5120 B in 1 / 1 files, 0 / 0 folders · 100 B free of 200 B · Showing selected only · Watching unavailable: permission denied")
+    }
+
+    func testBranchStatusSummaryIncludesProgressAndUnavailablePaths() {
+        let branch = PaneBranchStatus(selectedOnly: false, entryCount: 42, isLoading: true,
+                                      cancelled: false, truncated: true, inaccessiblePaths: ["/tmp/private"])
+        let summary = PaneStatusModel.summary(visible: PaneEntryStatistics(), selected: PaneEntryStatistics(),
+                                              location: local("/tmp"), connectionMessage: "",
+                                              sizeFormat: .dynamic, capacityText: "", showOnlySelected: false,
+                                              watcherWarning: nil, branch: branch)
+        XCTAssertEqual(summary.text, "Branch view: 42 entries scanned… · Truncated at 100,000 entries · 1 inaccessible directories")
+        XCTAssertEqual(summary.toolTip, "/tmp/private")
+    }
+}

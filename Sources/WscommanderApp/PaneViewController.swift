@@ -18,11 +18,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var trackedSelectedRows = IndexSet()
     private var visibleRowsRequestID = UUID()
     private var visibleRowsTask: Task<PaneVisibleRowsResult, Never>?
-    private var volumeCapacityText = ""
-    private var volumeCapacityURL: URL?
-    private var volumeCapacityUpdatedAt: Date?
-    private var volumeCapacityRequestID = UUID()
-    private var volumeCapacityRefreshWork: DispatchWorkItem?
+    private let volumeStatusAdapter = PaneVolumeStatusAdapter()
     private var listingModel: PaneListingModel!
     private var listingRequest: PaneListingRequest?
     private var isListing = false
@@ -93,22 +89,8 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     private var monospacedRowFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
     private var monospacedDigitRowFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
     private let modifiedDateFormatter = DateFormatter()
-    private static let fileByteFormatter: ByteCountFormatter = {
-        let formatter = ByteCountFormatter()
-        formatter.countStyle = .file
-        formatter.allowsNonnumericFormatting = false
-        return formatter
-    }()
     private func displayBytes(_ value: Int64) -> String {
-        let bytes = max(value, 0)
-        switch panelSettings.sizeFormat {
-        case .bytes: return "\(bytes) B"
-        case .kilobytes: return String(format: "%.1f KB", Double(bytes) / 1_000)
-        case .megabytes: return String(format: "%.1f MB", Double(bytes) / 1_000_000)
-        case .dynamic:
-            guard bytes >= 1_024 else { return "\(bytes) B" }
-            return Self.fileByteFormatter.string(fromByteCount: bytes)
-        }
+        PaneStatusModel.formatSize(value, format: panelSettings.sizeFormat)
     }
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
     private var previewURLs: [URL] = []
@@ -190,6 +172,7 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
         self.router = router
         self.applicationLauncher = applicationLauncher ?? WorkspaceApplicationLauncher()
         super.init(nibName: nil, bundle: nil)
+        volumeStatusAdapter.onChange = { [weak self] in self?.updateStatus() }
         tabs.restoreRecentLocations(recents)
         listingModel = PaneListingModel(navigation: tabs.activeNavigation)
         metadataLoader = PaneMetadataLoader()
@@ -1653,72 +1636,26 @@ final class PaneViewController: NSViewController, @preconcurrency NSTableViewDat
     }
 
     private func refreshVolumeCapacity(for location: PaneLocation? = nil, force: Bool = false) {
-        let location = location ?? navigation.location
-        guard case .local(let url) = location else {
-            if location == navigation.location {
-                volumeCapacityRequestID = UUID()
-                volumeCapacityRefreshWork?.cancel()
-                volumeCapacityRefreshWork = nil
-                volumeCapacityURL = nil
-                volumeCapacityUpdatedAt = nil
-                volumeCapacityText = ""
-            }
-            return
-        }
-        let standardizedURL = url.standardizedFileURL
-        if !force, volumeCapacityURL == standardizedURL,
-           let volumeCapacityUpdatedAt,
-           Date().timeIntervalSince(volumeCapacityUpdatedAt) < 60 {
-            return
-        }
-        let requestID = UUID()
-        volumeCapacityRequestID = requestID
-        let task = Task.detached(priority: .utility) {
-            let values = try? standardizedURL.resourceValues(forKeys: [.volumeAvailableCapacityKey, .volumeTotalCapacityKey])
-            return (values?.volumeAvailableCapacity.map { Int64($0) },
-                    values?.volumeTotalCapacity.map { Int64($0) })
-        }
-        Task { @MainActor [weak self] in
-            let (available, total) = await task.value
-            let freeText = available.map { displayBytes($0) } ?? "?"
-            let totalText = total.map { displayBytes($0) } ?? "?"
-            let text = "\(freeText) free of \(totalText)"
-            guard let self, self.volumeCapacityRequestID == requestID,
-                  self.navigation.location == location else { return }
-            self.volumeCapacityURL = standardizedURL
-            self.volumeCapacityUpdatedAt = Date()
-            self.volumeCapacityText = text
-            self.updateStatus()
-            let work = DispatchWorkItem { [weak self] in self?.refreshVolumeCapacity(force: true) }
-            self.volumeCapacityRefreshWork?.cancel()
-            self.volumeCapacityRefreshWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: work)
-        }
+        volumeStatusAdapter.refresh(for: location ?? navigation.location,
+                                    activeLocation: navigation.location,
+                                    force: force)
     }
     func updateStatus() {
-        if let branchState {
-            let label = branchState.selectedOnly ? "Selected branch view" : "Branch view"
-            let loading = branchState.isLoading ? " scanned…" : (branchState.cancelled ? " cancelled" : "")
-            let truncated = branchState.truncated ? " · Truncated at 100,000 entries" : ""
-            let inaccessible = branchState.inaccessibleDirectories.isEmpty ? "" :
-                " · \(branchState.inaccessibleDirectories.count) inaccessible directories"
-            status.stringValue = "\(label): \(branchState.entryCount) entries\(loading)\(truncated)\(inaccessible)"
-            status.toolTip = branchState.inaccessibleDirectories.map(\.path).joined(separator: "\n")
-            return
+        let branch = branchState.map {
+            PaneBranchStatus(selectedOnly: $0.selectedOnly, entryCount: $0.entryCount,
+                             isLoading: $0.isLoading, cancelled: $0.cancelled,
+                             truncated: $0.truncated,
+                             inaccessiblePaths: $0.inaccessibleDirectories.map(\.path))
         }
-        let selectedSize = selectedStatistics.totalSize
-        let totalSize = visibleStatistics.totalSize
-        let selectedFileCount = selectedStatistics.fileCount
-        let selectedFolderCount = selectedStatistics.folderCount
-        let fileCount = visibleStatistics.fileCount
-        let folderCount = visibleStatistics.folderCount
-        let capacityText = volumeCapacityText.isEmpty ? "" : " · \(volumeCapacityText)"
-        var suffix = ""
-        if case .archive = navigation.location { suffix = " · read-only archive" }
-        if case .remote = navigation.location { suffix = " · \(connectionState.message)" }
-        let message = "\(displayBytes(selectedSize)) / \(displayBytes(totalSize)) in \(selectedFileCount) / \(fileCount) files, \(selectedFolderCount) / \(folderCount) folders\(capacityText)\(suffix)"
-        let filterText = showOnlySelected ? " · Showing selected only" : ""
-        status.stringValue = watcherWarning.map { "\(message)\(filterText) · Watching unavailable: \($0)" } ?? "\(message)\(filterText)"
+        let summary = PaneStatusModel.summary(visible: visibleStatistics, selected: selectedStatistics,
+                                              location: navigation.location,
+                                              connectionMessage: connectionState.message,
+                                              sizeFormat: panelSettings.sizeFormat,
+                                              capacityText: volumeStatusAdapter.capacityText(sizeFormat: panelSettings.sizeFormat),
+                                              showOnlySelected: showOnlySelected,
+                                              watcherWarning: watcherWarning, branch: branch)
+        status.stringValue = summary.text
+        status.toolTip = summary.toolTip
     }
 
     func selectGroup(pattern: String, selecting: Bool) {

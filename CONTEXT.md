@@ -11,6 +11,8 @@
 - **Directory listing** — The set of filesystem entries presented for one location.
 - **Pane listing generation** — A monotonically increasing pane-local revision that advances only when the current listing request commits successfully; it lets observers distinguish committed results from pending or stale work.
 - **Pane selection model** — The ID-based state for marked entries and cursor identity, independent of row position and view mode; the synthetic `..` parent entry is never a marked entry.
+- **Pane status summary** — A projection of visible and selected entry counts and sizes, with location, branch, watcher, and volume-capacity context.
+- **Visible pane rows** — The entries remaining after hidden-file, selection, and name-query filters, ordered by the active pane sort.
 - **Entry** — A file, directory, package, or other filesystem object represented in a listing.
 - **File operation** — An action that changes, transfers, inspects, or derives information from one or more filesystem entries.
 - **Location** — A filesystem or supported provider address at which a pane or operation is positioned.
