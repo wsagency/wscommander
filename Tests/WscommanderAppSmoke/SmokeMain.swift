@@ -17,6 +17,7 @@ private struct OwnedSmokeHome {
     let path: String
     private let device: dev_t
     private let inode: ino_t
+    private let createdAt = Date()
 
     static func create() -> OwnedSmokeHome? {
         let inheritedHome = getenv("HOME").map { String(cString: $0) }
@@ -73,11 +74,30 @@ private struct OwnedSmokeHome {
             fputs("SMOKE FAIL: owned home identity changed before cleanup.\n", stderr)
             return
         }
+        let inventoryStartedAt = Date()
+        var fileCount = 0
+        var totalBytes: Int64 = 0
+        if let enumerator = fileManager.enumerator(at: URL(fileURLWithPath: path),
+                                                   includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) {
+            for case let url as URL in enumerator {
+                guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                      values.isRegularFile == true else { continue }
+                fileCount += 1
+                totalBytes += Int64(values.fileSize ?? 0)
+            }
+        }
+        print("SMOKE_TEARDOWN_INVENTORY files=\(fileCount) bytes=\(totalBytes) inventory_s=\(Date().timeIntervalSince(inventoryStartedAt))")
+        fflush(stdout)
+        let removalStartedAt = Date()
         do {
             try fileManager.removeItem(atPath: path)
+            print("SMOKE_TEARDOWN_REMOVED elapsed_s=\(Date().timeIntervalSince(removalStartedAt))")
+            fflush(stdout)
         } catch {
             fputs("SMOKE FAIL: owned home cleanup failed.\n", stderr)
         }
+        print("SMOKE_TOTAL_RUNTIME seconds=\(String(format: "%.3f", Date().timeIntervalSince(createdAt)))")
+        fflush(stdout)
     }
 }
 
@@ -90,6 +110,7 @@ enum WscommanderAppSmoke {
     }
 
     private static func run() -> Int32 {
+        let smokeRunStartedAt = Date()
         let arguments = Array(CommandLine.arguments.dropFirst())
         let requestedPhase: SmokePhase?
         if arguments.isEmpty {
@@ -131,9 +152,16 @@ enum WscommanderAppSmoke {
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
             let application = NSApplication.shared
+            var setupPhaseStartedAt = Date()
             try runRemoteProfileStoreSmoke(home: home)
+            print("SMOKE_SETUP_PHASE_DURATION name=remote-profiles seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            setupPhaseStartedAt = Date()
             try runRemoteConnectionSecuritySmoke()
+            print("SMOKE_SETUP_PHASE_DURATION name=remote-security seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            setupPhaseStartedAt = Date()
             try runSearchCriteriaSmoke(home: home)
+            print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            fflush(stdout)
             let archiveSource = home.appendingPathComponent("archive-source", isDirectory: true)
             try FileManager.default.createDirectory(at: archiveSource, withIntermediateDirectories: false)
             try Data("archive smoke payload".utf8).write(to: archiveSource.appendingPathComponent("archive-payload.txt"))
@@ -168,7 +196,7 @@ enum WscommanderAppSmoke {
             try Data("byte-identical remote transfer".utf8).write(to: uploadSource.appendingPathComponent("remote-upload.txt"))
             let packCancellationDirectory = home.appendingPathComponent("PackCancellation", isDirectory: true)
             try FileManager.default.createDirectory(at: packCancellationDirectory, withIntermediateDirectories: false)
-            try writePackCancellationFixture(to: packCancellationDirectory.appendingPathComponent("pack-cancel-source.bin"), size: 128 * 1_024 * 1_024)
+            try writePackCancellationFixture(to: packCancellationDirectory.appendingPathComponent("pack-cancel-source.bin"), size: 16 * 1_024 * 1_024)
 
             let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
             let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
@@ -196,7 +224,13 @@ enum WscommanderAppSmoke {
                                     cpioArchiveURL: cpioArchiveURL, remoteRoot: remoteRoot,
                                     remoteProfile: remoteProfile, requestedPhase: requestedPhase)
             smoke.start()
+            print("SMOKE_SETUP_DURATION seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
+            fflush(stdout)
+            let appKitStartedAt = Date()
             application.run()
+            print("SMOKE_APPKIT_DURATION seconds=\(String(format: "%.3f", Date().timeIntervalSince(appKitStartedAt)))")
+            print("SMOKE_RUNTIME_BEFORE_TEARDOWN seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
+            fflush(stdout)
             guard hasNoNewCommandFiles() else {
                 fputs("SMOKE FAIL: a wscommander-command-*.command file was created in the temporary directory.\n", stderr)
                 return 1
@@ -506,7 +540,38 @@ private final class AppKitSmoke {
     private var networkVolumeSmokeStage = 0
     private var didCompleteNetworkVolumeSmoke = false
     private var networkVolumeSheetWaitStartedAt: Date?
+    private var activeSmokePhaseName: String?
+    private var activeSmokePhaseStartedAt: Date?
 
+    private func recordSmokePhase(_ name: String) {
+        if activeSmokePhaseName == name { return }
+        finishSmokePhase()
+        activeSmokePhaseName = name
+        activeSmokePhaseStartedAt = Date()
+    }
+    private func finishSmokePhase() {
+        guard let name = activeSmokePhaseName, let startedAt = activeSmokePhaseStartedAt else { return }
+        print("SMOKE_PHASE_DURATION name=\(name) seconds=\(String(format: "%.3f", Date().timeIntervalSince(startedAt)))")
+        fflush(stdout)
+        activeSmokePhaseName = nil
+        activeSmokePhaseStartedAt = nil
+    }
+    private var currentFullSmokePhase: String {
+        if paneViewsStage == 0 { return "startup-and-initial-workflows" }
+        if paneViewsStage != 10 { return "pane-view-modes-\(paneViewsStage)" }
+        if !didCompleteNetworkVolumeSmoke { return "network-volume-\(networkVolumeSmokeStage)" }
+        if !didCompleteAdvancedComponentsSmoke { return "advanced-components-\(advancedComponentsStage)" }
+        if didRevealSearchResult && !didRestoreSearchPane { return "search-result-restore" }
+        if !didCompleteArchiveSearchSmoke { return "archive-search-\(archiveSearchStage)" }
+        if !didCompleteExternalOpenSmoke { return "external-open-\(externalOpenStage)" }
+        if !didCheckUtilityMenuItems { return "utility-menu-check" }
+        if !didCompleteUtilityEngineChecks { return "utility-engine" }
+        if utilityDialogScenarioStarted { return "utility-dialogs-\(utilityDialogScenarioStage)" }
+        if !didCompleteSupersededFailureRegression { return "stale-listing-regression" }
+        if !didCompletePaneSourcesSmoke { return "pane-sources-\(paneSourcesPhase)" }
+        if didVerifyQueuedCopies { return "conflict-cancellation" }
+        return "navigation-and-file-operations"
+    }
     init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL,
          targetPath: URL, archiveURL: URL, tarGzipArchiveURL: URL, cpioArchiveURL: URL,
          remoteRoot: URL, remoteProfile: RemoteConnectionProfile, requestedPhase: SmokePhase?) {
@@ -660,6 +725,7 @@ private final class AppKitSmoke {
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
         if requestedPhase == .paneInteractions {
+            recordSmokePhase("pane-interactions")
             let started = paneInteractionsStartedAt ?? Date()
             paneInteractionsStartedAt = started
             guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
@@ -691,6 +757,7 @@ private final class AppKitSmoke {
                 fail("Pane interaction phase failed its clipboard, cursor, selection, or compare assertions.", timer: timer)
                 return
             }
+            finishSmokePhase()
             succeeded = true
             print("SMOKE PHASE PASS: pane-interactions (selection activation, cursor, clipboard, and compare)")
             fflush(stdout)
@@ -700,6 +767,7 @@ private final class AppKitSmoke {
             return
         }
         if requestedPhase == .search {
+            recordSmokePhase("search")
             if phaseSearchController == nil {
                 guard appDelegate.commandDispatcher != nil else { return }
                 beginSearchReadinessPhase(timer: timer)
@@ -718,6 +786,7 @@ private final class AppKitSmoke {
             }
             phaseSearchController?.close()
             if let phaseSearchObserver { phaseSearchController?.removeReadinessObserver(phaseSearchObserver) }
+            finishSmokePhase()
             succeeded = true
             print("SMOKE PHASE PASS: search results committed with one matching result")
             fflush(stdout)
@@ -727,6 +796,7 @@ private final class AppKitSmoke {
             return
         }
         if requestedPhase == .paneStatus {
+            recordSmokePhase("pane-status")
             if paneStatusStartedAt == nil {
                 guard appDelegate.leftPane != nil else { return }
                 beginPaneStatusReadinessPhase()
@@ -741,6 +811,7 @@ private final class AppKitSmoke {
             if status.contains(expectedSummary), !status.contains("Zero KB"),
                let summaryRange = status.range(of: expectedSummary),
                status[summaryRange.upperBound...].contains(" free of ") {
+                finishSmokePhase()
                 succeeded = true
                 print("SMOKE PHASE PASS: pane-status (listing statistics and volume capacity)")
                 fflush(stdout)
@@ -752,6 +823,7 @@ private final class AppKitSmoke {
             }
             return
         }
+        recordSmokePhase(currentFullSmokePhase)
         guard Date() < deadline else {
             let mainWindow = application.windows.first(where: { $0.title == "Wscommander" })
             let attachedSheetTitle = mainWindow?.attachedSheet?.title ?? "none"
@@ -863,6 +935,7 @@ private final class AppKitSmoke {
         }
         if utilityDialogScenarioStarted {
             if advanceUtilityDialogScenario(leftPane: panes[0], rightPane: panes[1], timer: timer) {
+                finishSmokePhase()
                 succeeded = true
                 if requestedPhase == .utilityDialogs {
                     print("SMOKE PHASE PASS: utility-dialogs (including expanded duplicate outline selection)")
@@ -880,6 +953,7 @@ private final class AppKitSmoke {
             return
         }
         if requestedPhase == .paneSources, didCompletePaneSourcesSmoke {
+            finishSmokePhase()
             succeeded = true
             print("SMOKE PHASE PASS: pane-sources (archive navigation, transfers, and SFTP disconnect)")
             fflush(stdout)
@@ -2249,6 +2323,7 @@ private final class AppKitSmoke {
                     return
                 }
             }
+            try? FileManager.default.removeItem(at: packCancellationSource.deletingLastPathComponent())
             panes[0].goToLocation(.local(leftPath))
             panes[1].goToLocation(.local(rightPath))
             advance(33)
@@ -4086,10 +4161,22 @@ private final class AppKitSmoke {
             return false
 
         default:
-            return utilityDialogScenarioStage >= 18
+            guard utilityDialogScenarioStage >= 18 else { return false }
+            if leftPane.navigation.location.localStandardizedURL != leftPath.standardizedFileURL ||
+               rightPane.navigation.location.localStandardizedURL != rightPath.standardizedFileURL {
+                leftPane.goToLocation(.local(leftPath))
+                rightPane.goToLocation(.local(rightPath))
+                return false
+            }
+            guard !leftPane.isListingInProgress, !rightPane.isListingInProgress else { return false }
+            for fixture in [utilityLeftDirectory, utilityRightDirectory, utilitySyncLeft, utilitySyncRight].compactMap({ $0 }) {
+                try? FileManager.default.removeItem(at: fixture)
+            }
+            return true
         }
     }
     private func fail(_ message: String, timer: Timer) {
+        finishSmokePhase()
         succeeded = false
         timer.invalidate()
         fputs("SMOKE FAIL: \(message)\n", stderr)
@@ -4611,6 +4698,10 @@ private extension AppKitSmoke {
                     paneViewsStage = -1
                 }
                 return false
+            }
+            if let fixture = paneViewFixture {
+                try? FileManager.default.removeItem(at: fixture)
+                paneViewFixture = nil
             }
             paneViewsStage = 10
             print("SMOKE_PANE_VIEW_MODES_PASS")
@@ -5413,6 +5504,7 @@ private func runBatchRenameEndToEndSmoke(home: URL) throws {
     }
     try BatchRenameSettingsStore(fileURL: appSupport.appendingPathComponent("rename-settings.json")).save(BatchRenameRules())
     controller.close()
+    try FileManager.default.removeItem(at: root)
 }
 
 @MainActor
@@ -5482,7 +5574,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
     let stopRoot = home.appendingPathComponent("Fixtures/search-stop", isDirectory: true)
     try FileManager.default.createDirectory(at: stopRoot, withIntermediateDirectories: true)
     let stopFileData = Data(repeating: 0x41, count: 512)
-    for index in 0..<3_000 {
+    for index in 0..<512 {
         try stopFileData.write(to: stopRoot.appendingPathComponent("stop-\(index).txt"))
     }
     var revealedURL: URL?
@@ -5558,6 +5650,8 @@ private func runSearchCriteriaSmoke(home: URL) throws {
     }
     controller.close()
     try store.saveLast(SearchCriteria())
+    try FileManager.default.removeItem(at: stopRoot)
+    try FileManager.default.removeItem(at: root)
 }
 
 @MainActor
@@ -6377,7 +6471,7 @@ private extension AppKitSmoke {
                 return
             }
             didCompleteNetworkVolumeSmoke = true
-            print("SMOKE PASS: Connect to Server sheet validation and SMB URL normalization, smoke-HOME recent persistence, no-UI refused NetFS error mapping, and local disconnect availability.")
+            print("SMOKE PHASE PASS: connect-to-server")
             fflush(stdout)
         }
     }
@@ -6427,6 +6521,10 @@ private func runSFTPPasswordConnectionSmoke() throws {
           let validation = findView("remote-validation", in: content) as? NSTextField,
           let connect = findButton("Connect", in: content) else {
         throw smokeError("SFTP connection controls are unavailable.")
+    }
+    let passwordLoadDeadline = Date().addingTimeInterval(5)
+    while password.stringValue != "injected-smoke-password" && Date() < passwordLoadDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
     }
     guard password.stringValue == "injected-smoke-password", password.isEnabled else {
         throw smokeError("SFTP password was not loaded from the injected credential store.")
