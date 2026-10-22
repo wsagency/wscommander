@@ -39,6 +39,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         filterField.target = self
         filterField.action = #selector(filterChanged(_:))
         filterField.setAccessibilityIdentifier("keyboard-command-filter")
+        filterField.setAccessibilityLabel(String(localized: "Filter commands", comment: "Accessibility label for filtering keyboard commands."))
 
         let commandColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("command"))
         commandColumn.title = String(localized: "Command", comment: "Keyboard settings command column heading.")
@@ -57,6 +58,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         table.delegate = self
         table.rowHeight = 34
         table.setAccessibilityIdentifier("keyboard-command-bindings")
+        table.setAccessibilityLabel(String(localized: "Keyboard shortcuts", comment: "Accessibility label for the keyboard shortcuts table."))
 
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -89,6 +91,9 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
             status.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
         ])
         view = root
+        presetChoice.nextKeyView = filterField
+        filterField.nextKeyView = table
+        table.nextKeyView = presetChoice
     }
 
     private var filteredCommands: [CommandDefinition] {
@@ -177,6 +182,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
     private func textCell(identifier: String, text: String) -> NSTableCellView {
         let cell = NSTableCellView()
         cell.identifier = NSUserInterfaceItemIdentifier(identifier)
+        cell.setAccessibilityLabel(text)
         let label = NSTextField(labelWithString: text)
         label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false

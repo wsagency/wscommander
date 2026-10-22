@@ -234,6 +234,7 @@ enum WscommanderAppSmoke {
             print("SMOKE_APPKIT_DURATION seconds=\(String(format: "%.3f", Date().timeIntervalSince(appKitStartedAt)))")
             print("SMOKE_RUNTIME_BEFORE_TEARDOWN seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
             fflush(stdout)
+            try runSecondaryAccessibilityAuditSmoke(home: home)
             guard hasNoNewCommandFiles() else {
                 fputs("SMOKE FAIL: a wscommander-command-*.command file was created in the temporary directory.\n", stderr)
                 return 1
@@ -6857,4 +6858,229 @@ done
         throw smokeError("A read-only external archive accepted a delete mutation.")
     }
     print("SMOKE_EXTERNAL_ARCHIVER_PASS")
+
+@MainActor
+private func runSecondaryAccessibilityAuditSmoke(home: URL) throws {
+    let auditRoot = home.appendingPathComponent("AccessibilityAudit", isDirectory: true)
+    try FileManager.default.createDirectory(at: auditRoot, withIntermediateDirectories: true)
+    let fixture = auditRoot.appendingPathComponent("accessible-result.txt")
+    try Data("accessibility fixture".utf8).write(to: fixture)
+    let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+    let settings = SettingsCoordinator(url: auditRoot.appendingPathComponent("settings.json"))
+    let dispatcher = CommandDispatcher(registry: registry, settings: settings) { CommandAvailabilityContext() }
+    let launcher = RecordingApplicationLauncher()
+    let controllers: [NSWindowController] = [
+        SettingsWindowController(settings: settings, registry: registry),
+        CommandPaletteWindowController(registry: registry, dispatcher: dispatcher, settings: settings),
+        SearchWindowController(root: auditRoot, commandDispatcher: dispatcher),
+        FileInspectorWindowController(url: fixture, orderedFileURLs: [fixture], commandDispatcher: dispatcher),
+        BatchRenameWindowController(selection: [fixture], undoDirectoryURL: auditRoot.appendingPathComponent("undo", isDirectory: true),
+                                    presetFileURL: auditRoot.appendingPathComponent("presets.json"),
+                                    lastSettingsFileURL: auditRoot.appendingPathComponent("rename.json")),
+        NetworkConnectionWindowController(recentStore: RecentServersStore(fileURL: auditRoot.appendingPathComponent("recent.json")),
+                                          mountOperation: { _, _ in [] }),
+        RemoteConnectionWindowController(profiles: []),
+        HotlistEditorWindowController(storeURL: auditRoot.appendingPathComponent("hotlist.json")),
+        UtilitySyncResultsWindowController(
+            preview: UtilitySyncPreview(
+                comparisons: [SyncComparison(relativePath: "accessible-result.txt", difference: .leftOnly,
+                                              leftURL: fixture, rightURL: nil, isDirectory: false)],
+                plan: SyncPlan(comparisons: [], actions: []), inaccessible: []
+            ), onExecute: { _ in }
+        ),
+        UtilityTextDiffWindowController(
+            left: fixture, right: fixture,
+            lines: [TextDiffLine(kind: .changed, left: "old accessible value", right: "new accessible value")]
+        ),
+        UtilityDuplicateResultsWindowController(
+            result: UtilityDuplicateResult(
+                groups: [DuplicateGroup(files: [
+                    DuplicateFile(url: fixture, name: fixture.lastPathComponent, size: 24, sha256: "smoke"),
+                    DuplicateFile(url: fixture, name: fixture.lastPathComponent, size: 24, sha256: "smoke")
+                ], wastedBytes: 24)], scannedFiles: 2, inaccessible: []
+            ), trashURLs: { _, completion in completion() }, applicationLauncher: launcher,
+            selectURLsInPane: { _ in (selectedCount: 0, missingNames: []) }
+        ),
+        UtilityChecksumResultsWindowController(
+            ChecksumVerification(entries: [ChecksumEntryResult(name: fixture.lastPathComponent, status: .ok)], malformedLines: [])
+        )
+    ]
+    for controller in controllers { controller.showWindow(nil) }
+    if let palette = controllers[1] as? CommandPaletteWindowController { palette.showPalette() }
+
+    let tree = try DirectoryTreeViewController(root: auditRoot)
+    let treeWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 460),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    treeWindow.title = String(localized: "Directory Tree", comment: "Directory tree window title used in the accessibility smoke audit.")
+    treeWindow.contentView = tree.view
+    treeWindow.initialFirstResponder = findSmokeView("directory-tree-filter", in: tree.view)
+    treeWindow.makeKeyAndOrderFront(nil)
+
+    let commandLine = CommandLineBarViewController(directory: auditRoot, applicationLauncher: launcher)
+    let commandLineWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 90),
+                                     styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    commandLineWindow.title = String(localized: "Command Line", comment: "Command line window title used in the accessibility smoke audit.")
+    commandLineWindow.contentView = commandLine.view
+    commandLineWindow.initialFirstResponder = commandLine.focusField
+    commandLineWindow.makeKeyAndOrderFront(nil)
+
+    let userBar = UserCommandBarViewController(storeURL: auditRoot.appendingPathComponent("user-commands.json"),
+                                               commandDispatcher: dispatcher, applicationLauncher: launcher)
+    let userBarWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 90),
+                                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
+    userBarWindow.title = String(localized: "User Command Bar", comment: "User command bar window title used in the accessibility smoke audit.")
+    userBarWindow.contentView = userBar.view
+    userBarWindow.initialFirstResponder = findSmokeView("edit-user-command-buttons", in: userBar.view)
+    userBarWindow.makeKeyAndOrderFront(nil)
+    RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+    if let editButton = findSmokeView("edit-user-command-buttons", in: userBarWindow.contentView!) as? NSButton {
+        editButton.performClick(nil)
+        RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+    }
+
+    var auditWindows = controllers.compactMap(\.window) + [treeWindow, commandLineWindow, userBarWindow]
+    if let sheet = userBarWindow.attachedSheet { auditWindows.append(sheet) }
+    var violationLines: [String] = []
+    if let renameWindow = controllers[4].window, let content = renameWindow.contentView,
+       let counterField = findSmokeView("batch-rename-counter-width", in: content) as? NSTextField,
+       let counterLabel = counterField.superview?.subviews.compactMap({ $0 as? NSTextField }).first,
+       let applyButton = findSmokeView("batch-rename-apply", in: content) as? NSButton,
+       let rootStack = content.subviews.first(where: { $0 is NSStackView }) as? NSStackView,
+       rootStack.arrangedSubviews.count >= 11 {
+        let statusRow = rootStack.arrangedSubviews[9]
+        let actionRow = rootStack.arrangedSubviews[10]
+        let applyFrame = applyButton.convert(applyButton.bounds, to: content)
+        let rightMargin = content.bounds.maxX - applyFrame.maxX
+        if counterLabel.frame.width + 0.5 < counterLabel.fittingSize.width {
+            violationLines.append("Batch Rename: counter width label is narrower than its intrinsic width")
+        }
+        if statusRow.frame.intersects(actionRow.frame) || statusRow.frame.height < 36 {
+            violationLines.append("Batch Rename: wrapped status does not have its own row above the actions")
+        }
+        if rightMargin < 19.5 {
+            violationLines.append("Batch Rename: Apply button has only \(rightMargin) pt trailing margin")
+        }
+    } else {
+        violationLines.append("Batch Rename: layout controls required by the geometry audit are missing")
+    }
+    for window in auditWindows where window.contentView != nil {
+        var controlCount = 0
+        let violationStart = violationLines.count
+        func isEffectivelyHidden(_ view: NSView) -> Bool {
+            var node: NSView? = view
+            while let current = node {
+                if current.isHidden { return true }
+                node = current.superview
+            }
+            return false
+        }
+        func visit(_ view: NSView, path: String) {
+            let identity = view.identifier?.rawValue ?? String(describing: type(of: view))
+            let currentPath = "\(path)/\(identity)"
+            let isNativeDisclosureControl = (view.identifier?.rawValue ?? "").contains("NSOutlineViewDisclosureButton")
+                || String(describing: type(of: view)).contains("NSOutlineViewDisclosureButton")
+            let isNativeScroller = view is NSScroller
+            if let control = view as? NSControl, control.isEnabled, !isEffectivelyHidden(control),
+               !isNativeDisclosureControl, !isNativeScroller {
+                controlCount += 1
+                let label = control.accessibilityLabel()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let buttonTitle = (control as? NSButton)?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let fieldTitle = (control as? NSTextField).flatMap { $0.isEditable ? nil : $0.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
+                let title = buttonTitle.isEmpty ? fieldTitle : buttonTitle
+                let imageDescription = (control as? NSButton)?.image?.accessibilityDescription ?? ""
+                let isBlankTableCell = (control as? NSTextField).map { field in
+                    guard field.stringValue.isEmpty else { return false }
+                    var ancestor = field.superview
+                    while let view = ancestor {
+                        if view is NSTableView || view is NSOutlineView { return true }
+                        ancestor = view.superview
+                    }
+                    return false
+                } ?? false
+                if label.isEmpty && title.isEmpty && imageDescription.isEmpty && !isBlankTableCell {
+                    violationLines.append("\(window.title): \(currentPath) enabled control has no label or title")
+                }
+                if let button = control as? NSButton, !isNativeDisclosureControl, button.title.isEmpty, button.image != nil, label.isEmpty, imageDescription.isEmpty {
+                    violationLines.append("\(window.title): \(currentPath) icon-only button has no accessibility label")
+                }
+            }
+            if view is NSTableView || view is NSOutlineView {
+                let label = view.accessibilityLabel()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let columns = (view as? NSTableView)?.tableColumns ?? []
+                let headers = columns.map(\.title).joined(separator: ", ")
+                if label.isEmpty && headers.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    violationLines.append("\(window.title): \(currentPath) table has no accessible label or column headers")
+                }
+                if !columns.isEmpty && columns.contains(where: { $0.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                    violationLines.append("\(window.title): \(currentPath) has a column without an exposed header")
+                }
+            }
+            let isCustomAccessibilityElement = type(of: view) == NSView.self && view.isAccessibilityElement()
+            if isCustomAccessibilityElement {
+                let label = view.accessibilityLabel()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if label.isEmpty {
+                    violationLines.append("\(window.title): \(currentPath) accessibility element has no label")
+                }
+            }
+            if (view is NSControl && !isNativeDisclosureControl && !isNativeScroller)
+                || view is NSTableView || view is NSOutlineView || isCustomAccessibilityElement,
+               view.accessibilityRole() == nil {
+                violationLines.append("\(window.title): \(currentPath) accessibility element has no role")
+            }
+            _ = view.accessibilityRole()
+            _ = view.accessibilityChildren()
+            for (index, child) in view.subviews.enumerated() { visit(child, path: "\(currentPath)[\(index)]") }
+        }
+        visit(window.contentView!, path: window.title)
+
+        var focusable: [NSView] = []
+        func collectFocusable(_ node: NSView) {
+            let isNativeOutlineDisclosure = String(describing: type(of: node)).contains("NSOutlineViewDisclosureButton")
+            if let control = node as? NSControl, control.isEnabled, !isEffectivelyHidden(control), control.acceptsFirstResponder,
+               !(control is NSScroller), !isNativeOutlineDisclosure,
+               !(node.identifier?.rawValue.contains("NSOutlineViewDisclosureButton") ?? false) {
+                focusable.append(control)
+            } else if node is NSTextView,
+                      ["inspector-text-view", "command-output-text"].contains(node.identifier?.rawValue ?? ""),
+                      node.acceptsFirstResponder, !isEffectivelyHidden(node) {
+                focusable.append(node)
+            }
+            for child in node.subviews { collectFocusable(child) }
+        }
+        for child in window.contentView!.subviews { collectFocusable(child) }
+        if window === userBarWindow {
+            // The user-command bar is embedded in the main pane window; its standalone audit host is synthetic.
+        } else if let first = window.initialFirstResponder as? NSView, !focusable.isEmpty {
+            var visited = Set<ObjectIdentifier>()
+            var current: NSView? = first
+            while let view = current, visited.insert(ObjectIdentifier(view)).inserted {
+                current = view.nextKeyView
+            }
+            let missing = focusable.filter { !visited.contains(ObjectIdentifier($0)) }
+            if !missing.isEmpty || current !== first {
+                for view in missing {
+                    violationLines.append("\(window.title): key-view loop misses \(view.identifier?.rawValue ?? String(describing: type(of: view)))")
+                }
+                if current !== first { violationLines.append("\(window.title): key-view loop does not return to its first responder") }
+            }
+        } else if !focusable.isEmpty {
+            violationLines.append("\(window.title): no initial first responder for \(focusable.count) focusable controls")
+        }
+        print("ACCESSIBILITY AUDIT: \(window.title): \(controlCount) enabled controls, \(violationLines.count - violationStart) violation(s)")
+    }
+    for window in auditWindows { window.close() }
+    guard violationLines.isEmpty else {
+        throw NSError(domain: "WscommanderAccessibilityAudit", code: violationLines.count,
+                      userInfo: [NSLocalizedDescriptionKey: violationLines.joined(separator: "\n")])
+    }
+    print("ACCESSIBILITY AUDIT: secondary windows passed in-process AX and key-view checks")
+}
+
+@MainActor
+private func findSmokeView(_ identifier: String, in root: NSView) -> NSView? {
+    if root.accessibilityIdentifier() == identifier { return root }
+    for child in root.subviews {
+        if let found = findSmokeView(identifier, in: child) { return found }
+    }
+    return nil
 }

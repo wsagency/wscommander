@@ -90,6 +90,10 @@ Example definition:
 Viewer extensions use Quick Look (already used by Lister and Thumbnails); content extensions are planned as Spotlight-attribute columns. Filesystem plug-ins are not loaded in-process; use mounted volumes or File Provider.
 SFTP supports SSH key/agent authentication and password authentication. Passwords are held in the Keychain only when “Remember password in Keychain” is selected; otherwise a one-shot same-user Unix-domain socket transports them from the app's SSH_ASKPASS helper to OpenSSH without putting them in arguments, environment variables, logs, or files. The app executable detects askpass mode before starting `NSApplication`. SFTP always uses `StrictHostKeyChecking=yes` with the user's `~/.ssh/known_hosts`; an unknown host key is scanned and its SHA256 fingerprint is shown for explicit Trust and Connect / Cancel confirmation before a non-overwriting append. Changed host keys are refused and must be investigated manually. A first connection requires checking the displayed fingerprint against a trusted source.
 
+## Accessibility
+
+Secondary windows expose localized labels for controls and result tables, logical key-view loops, and announcements for meaningful search, rename-preview, and command-operation results. The in-process AppKit smoke audits the secondary-window hierarchies through AppKit accessibility protocol methods and checks enabled controls, icon-only buttons, tables, and key-view loops without requesting Accessibility/TCC permissions. This is structural automation only: no live VoiceOver session or manual VoiceOver workflow was observed. Main-window and pane accessibility remain phase 2.
+
 ## Build
 
 Requires Xcode with the macOS SDK. From the repository root:

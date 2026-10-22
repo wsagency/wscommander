@@ -59,6 +59,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
         searchField.setAccessibilityLabel(String(localized: "Search commands", comment: "Accessibility label for command palette search field."))
         searchField.setAccessibilityIdentifier("command-palette-search")
 
+        status.setAccessibilityLabel(String(localized: "Command palette status", comment: "Accessibility label for command palette instructions and result count."))
         let title = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("command"))
         title.title = String(localized: "Command", comment: "Command palette results column heading.")
         title.width = 480
@@ -67,7 +68,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
         shortcut.width = 120
         table.addTableColumn(title)
         table.addTableColumn(shortcut)
-        table.headerView = nil
+        table.headerView = NSTableHeaderView()
         table.rowHeight = 28
         table.dataSource = self
         table.delegate = self
@@ -77,6 +78,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
             dispatcher?.route(event, scope: .palette) ?? false
         }
         table.setAccessibilityIdentifier("command-palette-results")
+        table.setAccessibilityLabel(String(localized: "Available commands", comment: "Accessibility label for the command palette results table."))
 
         let scroll = NSScrollView()
         scroll.documentView = table
@@ -98,7 +100,10 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
             searchField.heightAnchor.constraint(equalToConstant: 28)
         ])
         window?.contentView = root
+        window?.initialFirstResponder = searchField
         window?.delegate = self
+        searchField.nextKeyView = table
+        table.nextKeyView = searchField
     }
 
     private var filteredCommands: [CommandDefinition] {
@@ -154,6 +159,7 @@ final class CommandPaletteWindowController: NSWindowController, NSTableViewDataS
         label.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(label)
         cell.textField = label
+        cell.setAccessibilityLabel(column.identifier.rawValue == "command" ? String(localized: "Command: \(value)", comment: "Command palette row command title.") : String(localized: "Shortcut: \(value)", comment: "Command palette row shortcut."))
         NSLayoutConstraint.activate([
             label.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 5),
             label.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -5),

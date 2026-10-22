@@ -27,6 +27,45 @@ final class LocalizationCatalogTests: XCTestCase {
         }
     }
 
+    func testSecondaryAccessibilityLabelsHaveTranslatedCroatianCatalogEntries() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/WscommanderApp/Localizable.xcstrings")
+            .standardizedFileURL
+        let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+        let strings = catalog["strings"] as! [String: Any]
+        let accessibilityKeys = [
+            "Settings panes", "Settings status", "Keyboard shortcuts", "Available commands",
+            "Command palette status", "Command: %1$@", "Shortcut: %1$@", "%1$@: %2$@",
+            "Search criteria tabs", "Search mode", "Search location", "Name patterns",
+            "Search results", "Search result", "Search status", "Search progress", "Search started.",
+            "Filename regular expression", "Content text encoding", "Maximum search depth",
+            "Minimum file size", "Maximum file size", "File size unit", "Modified after date", "Modified before date",
+            "Maximum file age", "File age unit", "Rename preview", "Rename result", "Rename status",
+            "Command output panel", "Command status", "Utility operation progress",
+            "Directory synchronization preview", "Synchronization summary", "Synchronize %1$@",
+            "Text differences", "Comparison status", "Removed: %1$@", "Added: %1$@", "Changed: %1$@",
+            "Hotlist entry name", "Lister display mode", "Preview prefix size", "Text encoding",
+            "File text preview", "Offset and hexadecimal bytes", "Hexadecimal file contents",
+            "File information", "Expected SHA-256", "SHA-256 result", "Computing SHA-256", "Image preview",
+            "Recent servers", "Server address", "Normalized server address", "Address validation",
+            "Connection status", "Connecting to server", "Connecting to server.", "Connection validation",
+            "Cancel Connection", "Run shell command", "Open selection in application",
+            "Run internal command %1$@", "Duplicate search summary", "Duplicate search results",
+            "%1$lld duplicate group(s) · %2$lld bytes wasted · %3$lld files scanned",
+            "Group %1$lld · %2$@ wasted", "%1$lld duplicate copies", "Checksum verification summary",
+            "Checksum verification results", "Mismatch", "Missing", "Malformed", "File or line: %1$@",
+            "Result: %1$@", "Line %1$lld"
+        ]
+        for key in accessibilityKeys {
+            let entry = try XCTUnwrap(strings[key] as? [String: Any], "Missing accessibility catalog key: \(key)")
+            let hr = try XCTUnwrap((entry["localizations"] as? [String: Any])?["hr"] as? [String: Any], "Missing Croatian accessibility label: \(key)")
+            try assertTranslated(hr, key: key)
+            let value = try XCTUnwrap(localizedValues(hr).first)
+            XCTAssertEqual(formatSpecifiers(key), formatSpecifiers(value), "Accessibility label format specifiers differ for \(key)")
+        }
+    }
+
     func testOwnedWindowUIConstructorsDoNotContainRawStringLiterals() throws {
         let appDirectory = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

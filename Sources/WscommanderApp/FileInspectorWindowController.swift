@@ -129,6 +129,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         modeChoice.target = self
         modeChoice.action = #selector(modeChanged(_:))
         modeChoice.setAccessibilityIdentifier("inspector-mode")
+        modeChoice.setAccessibilityLabel(String(localized: "Lister display mode", comment: "Accessibility label for selecting the Lister display mode."))
 
         prefixChoice.addItems(withTitles: ["64 KiB", "256 KiB", "1 MiB"])
         prefixChoice.item(at: 0)?.representedObject = 64 * 1024
@@ -152,6 +153,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         fallbackChoice.target = self
         fallbackChoice.action = #selector(fallbackChanged(_:))
         fallbackChoice.setAccessibilityIdentifier("inspector-fallback-encoding")
+        prefixChoice.setAccessibilityLabel(String(localized: "Preview prefix size", comment: "Accessibility label for selecting the Lister preview prefix size."))
+        fallbackChoice.setAccessibilityLabel(String(localized: "Text encoding", comment: "Accessibility label for selecting the Lister text encoding."))
 
         textView.isEditable = false
         textView.isSelectable = true
@@ -159,6 +162,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         textView.textContainer?.widthTracksTextView = wordWrap
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.setAccessibilityIdentifier("inspector-text-view")
+        textView.setAccessibilityLabel(String(localized: "File text preview", comment: "Accessibility label for the Lister text preview."))
         let scroll = contentScroll
         scroll.setAccessibilityIdentifier("inspector-content-scroll")
         scroll.documentView = textView
@@ -169,18 +173,21 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         column.title = ""
         column.width = 920
         hexTable.addTableColumn(column)
-        hexTable.headerView = nil
+        column.title = String(localized: "Offset and hexadecimal bytes", comment: "Lister hexadecimal table column heading.")
         hexTable.rowHeight = 18
         hexTable.gridStyleMask = [.solidHorizontalGridLineMask]
         hexTable.dataSource = self
         hexTable.delegate = self
         hexTable.setAccessibilityIdentifier("inspector-hex-table")
+        hexTable.setAccessibilityLabel(String(localized: "Hexadecimal file contents", comment: "Accessibility label for the Lister hexadecimal table."))
 
         fileInfo.setAccessibilityIdentifier("inspector-prefix-status")
+        fileInfo.setAccessibilityLabel(String(localized: "File information", comment: "Accessibility label for Lister file metadata and preview status."))
         fileInfo.lineBreakMode = .byTruncatingMiddle
         fileInfo.maximumNumberOfLines = 2
         expectedHashField.placeholderString = String(localized: "Expected SHA-256 (64 hex characters)", comment: "Placeholder for the expected SHA-256 value.")
         expectedHashField.setAccessibilityIdentifier("inspector-expected-hash")
+        expectedHashField.setAccessibilityLabel(String(localized: "Expected SHA-256", comment: "Accessibility label for the expected file checksum field."))
         computeButton.target = self
         computeButton.action = #selector(computeHash(_:))
         computeButton.setAccessibilityIdentifier("inspector-compute-hash")
@@ -190,6 +197,9 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         verifyButton.isEnabled = false
         computeButton.isEnabled = false
         digestStatus.setAccessibilityIdentifier("inspector-digest-result")
+        digestStatus.setAccessibilityLabel(String(localized: "SHA-256 result", comment: "Accessibility label for checksum verification results."))
+        hashProgress.setAccessibilityLabel(String(localized: "Computing SHA-256", comment: "Accessibility label for checksum progress."))
+        imageView.setAccessibilityLabel(String(localized: "Image preview", comment: "Accessibility label for the Lister image preview."))
         digestStatus.lineBreakMode = .byTruncatingMiddle
         digestStatus.maximumNumberOfLines = 2
         hashProgress.isIndeterminate = true
@@ -225,9 +235,19 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             hashProgress.widthAnchor.constraint(equalToConstant: 32)
         ])
         window?.title = String(localized: "File Inspector — \(url.lastPathComponent)", comment: "Lister window title with the current file name.")
+        window?.initialFirstResponder = modeChoice
+        modeChoice.nextKeyView = prefixChoice
+        prefixChoice.nextKeyView = fallbackChoice
+        fallbackChoice.nextKeyView = expectedHashField
+        expectedHashField.nextKeyView = computeButton
+        computeButton.nextKeyView = verifyButton
+        verifyButton.nextKeyView = textView
+        textView.nextKeyView = hexTable
+        hexTable.nextKeyView = modeChoice
     }
 
     private func labeled(_ title: String, _ control: NSView) -> NSStackView {
+        control.setAccessibilityLabel(title)
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 11)
         let group = NSStackView(views: [label, control])

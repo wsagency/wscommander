@@ -42,24 +42,36 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         form.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 14, right: 18)
 
         recentServers.setAccessibilityIdentifier("network-recent-servers")
+        recentServers.setAccessibilityLabel(String(localized: "Recent servers", comment: "Accessibility label for recent network servers."))
         recentServers.target = self
         recentServers.action = #selector(selectRecentServer(_:))
         addressField.placeholderString = String(localized: "Server, server/share, or smb://user@server/share", comment: "Example formats for a network server address.")
         addressField.setAccessibilityIdentifier("network-server-address")
+        addressField.setAccessibilityLabel(String(localized: "Server address", comment: "Accessibility label for network server address."))
+        recentServers.nextKeyView = addressField
+        addressField.nextKeyView = cancelButton
+        cancelButton.nextKeyView = connectButton
+        connectButton.nextKeyView = recentServers
         addressField.delegate = self
         addressField.target = self
         addressField.action = #selector(addressSubmitted(_:))
         normalizedAddress.textColor = .secondaryLabelColor
         normalizedAddress.setAccessibilityIdentifier("network-normalized-address")
+        normalizedAddress.setAccessibilityLabel(String(localized: "Normalized server address", comment: "Accessibility label for the normalized network server address."))
         validationMessage.textColor = .systemRed
         validationMessage.setAccessibilityIdentifier("network-validation-message")
+        validationMessage.setAccessibilityLabel(String(localized: "Address validation", comment: "Accessibility label for network address validation feedback."))
         progressIndicator.style = .spinning
         progressIndicator.isDisplayedWhenStopped = false
         progressIndicator.setAccessibilityIdentifier("network-mount-progress")
+        progressIndicator.setAccessibilityLabel(String(localized: "Connecting to server", comment: "Accessibility label for network mount progress."))
         connectButton.setAccessibilityIdentifier("network-connect")
         connectButton.target = self
         connectButton.action = #selector(connectClicked(_:))
         cancelButton.setAccessibilityIdentifier("network-cancel")
+        window?.initialFirstResponder = addressField
+        window?.defaultButtonCell = connectButton.cell as? NSButtonCell
+        cancelButton.keyEquivalent = "\u{1b}"
         cancelButton.target = self
         cancelButton.action = #selector(cancelClicked(_:))
 
@@ -70,7 +82,9 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         progressRow.orientation = .horizontal
         progressRow.spacing = 8
         progressRow.addArrangedSubview(progressIndicator)
-        progressRow.addArrangedSubview(NSTextField(labelWithString: String(localized: "Connecting…", comment: "Progress status while connecting to a network server.")))
+        let progressLabel = NSTextField(labelWithString: String(localized: "Connecting…", comment: "Progress status while connecting to a network server."))
+        progressLabel.setAccessibilityLabel(String(localized: "Connection status", comment: "Accessibility label for network connection progress status."))
+        progressRow.addArrangedSubview(progressLabel)
         progressRow.isHidden = true
         form.addArrangedSubview(progressRow)
         let buttons = NSStackView(views: [cancelButton, connectButton])
@@ -91,6 +105,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     }
 
     private func addRow(_ title: String, _ control: NSView, to stack: NSStackView) {
+        control.setAccessibilityLabel(title)
         let row = NSStackView()
         row.orientation = .horizontal
         row.alignment = .centerY
@@ -188,8 +203,10 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
 
     private func setMounting(_ mounting: Bool) {
         progressRow.isHidden = !mounting
-        if mounting { progressIndicator.startAnimation(nil) }
-        else { progressIndicator.stopAnimation(nil) }
+        if mounting {
+            progressIndicator.startAnimation(nil)
+            NSAccessibility.post(element: validationMessage, notification: .announcementRequested, userInfo: [.announcement: String(localized: "Connecting to server.", comment: "Announcement when connecting to a network server."), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        } else { progressIndicator.stopAnimation(nil) }
         addressField.isEnabled = !mounting
         recentServers.isEnabled = !mounting
         connectButton.isEnabled = !mounting && parsedAddress != nil

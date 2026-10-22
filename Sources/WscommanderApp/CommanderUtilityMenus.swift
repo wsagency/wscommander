@@ -108,9 +108,11 @@ final class CommanderUtilityMenus: NSObject {
     private func prompt(_ title: String, message: String, value: String = "") -> String? {
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = message; alert.alertStyle = .informational
         let field = NSTextField(string: value); field.frame = NSRect(x: 0, y: 0, width: 320, height: 24)
-        field.setAccessibilityIdentifier("utility-prompt-field"); alert.accessoryView = field
+        field.setAccessibilityIdentifier("utility-prompt-field"); field.setAccessibilityLabel(title); alert.accessoryView = field
         let accept = alert.addButton(withTitle: String(localized: "OK", comment: "Confirm a utility prompt.")); accept.setAccessibilityIdentifier("utility-prompt-accept")
+        alert.window.defaultButtonCell = accept.cell as? NSButtonCell
         let cancel = alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel a utility prompt.")); cancel.setAccessibilityIdentifier("utility-prompt-cancel")
+        cancel.keyEquivalent = "\u{1b}"
         guard alert.runModal() == .alertFirstButtonReturn else { return nil }; return field.stringValue
     }
     private func chooseSyncDirection() -> SyncDirection? {
@@ -138,6 +140,7 @@ final class CommanderUtilityMenus: NSObject {
             return
         }
         let progress = NSProgressIndicator(); progress.style = .bar; progress.isIndeterminate = true; progress.startAnimation(nil)
+        progress.setAccessibilityLabel(String(localized: "Utility operation progress", comment: "Accessibility label for progress while a utility operation is running."))
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = String(localized: "Working…", comment: "Progress alert status while a utility operation is running."); alert.accessoryView = progress
         let cancelButton = alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel a running utility operation.")); cancelButton.setAccessibilityIdentifier("utility-work-cancel")
         let closeButton = alert.addButton(withTitle: String(localized: "Close", comment: "Close the completed utility operation alert.")); closeButton.setAccessibilityIdentifier("utility-work-close")
@@ -159,8 +162,8 @@ final class CommanderUtilityMenus: NSObject {
     }
     private func completed(_ result: Result<String, Error>) {
         switch result {
-        case .success(let text): alert(String(localized: "Complete", comment: "Alert title for a completed utility operation."), text)
-        case .failure(let error) where error is CancellationError: alert(String(localized: "Cancelled", comment: "Alert title for a cancelled utility operation."), String(localized: "The operation was cancelled.", comment: "Message shown when a utility operation is cancelled."))
+        case .success(let text): NSAccessibility.post(element: NSApp!, notification: .announcementRequested, userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue]); alert(String(localized: "Complete", comment: "Alert title for a completed utility operation."), text)
+        case .failure(let error) where error is CancellationError: NSAccessibility.post(element: NSApp!, notification: .announcementRequested, userInfo: [.announcement: String(localized: "The operation was cancelled.", comment: "Message shown when a utility operation is cancelled."), .priority: NSAccessibilityPriorityLevel.medium.rawValue]); alert(String(localized: "Cancelled", comment: "Alert title for a cancelled utility operation."), String(localized: "The operation was cancelled.", comment: "Message shown when a utility operation is cancelled."))
         case .failure(let error): showError(error)
         }
     }
@@ -522,18 +525,20 @@ private func readCurrentDirectoryEntries(at localDirectory: URL) throws -> [File
             )
         }
 }
-private struct UtilitySyncPreview: Sendable {
+struct UtilitySyncPreview: Sendable {
     let comparisons: [SyncComparison]
     let plan: SyncPlan
     let inaccessible: [String]
 }
 @MainActor
-private final class UtilitySyncResultsWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+final class UtilitySyncResultsWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     private static var retainedControllers: [UtilitySyncResultsWindowController] = []
     private let preview: UtilitySyncPreview
     private let onExecute: ([SyncComparison]) -> Void
     private let table = NSTableView()
     private var filters: [String: NSButton] = [:]
+    private var executeButton: NSButton?
+    private var cancelButton: NSButton?
     private var selectedRows: Set<Int>
     private var visibleRows: [Int] = []
 
@@ -565,13 +570,21 @@ private final class UtilitySyncResultsWindowController: NSWindowController, NSTa
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier)); column.title = title; column.width = CGFloat(width); table.addTableColumn(column)
         }
         table.dataSource = self; table.delegate = self; table.setAccessibilityIdentifier("utility-sync-results-table")
+        table.setAccessibilityLabel(String(localized: "Directory synchronization preview", comment: "Accessibility label for planned directory synchronization changes."))
+        summary.setAccessibilityLabel(String(localized: "Synchronization summary", comment: "Accessibility label for directory synchronization plan summary."))
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
         let buttons = NSStackView(); buttons.orientation = .horizontal; buttons.spacing = 8
         let executeButton = button("Synchronize", #selector(execute(_:))); executeButton.setAccessibilityIdentifier("utility-sync-execute")
+        let cancelButton = button("Cancel", #selector(cancel(_:)))
+        self.executeButton = executeButton
+        self.cancelButton = cancelButton
         buttons.addArrangedSubview(executeButton)
-        buttons.addArrangedSubview(button("Cancel", #selector(cancel(_:))))
+        buttons.addArrangedSubview(cancelButton)
         root.addArrangedSubview(summary); root.addArrangedSubview(filtersRow); root.addArrangedSubview(scroll); root.addArrangedSubview(buttons)
         window.contentView = root; window.center(); reloadVisibleRows()
+        window.initialFirstResponder = filters["Equal"]
+        window.defaultButtonCell = executeButton.cell as? NSButtonCell
+        refreshKeyViewLoop()
     }
     private func button(_ title: String, _ selector: Selector) -> NSButton { NSButton(title: title, target: self, action: selector) }
     private func category(_ difference: SyncDifference) -> String {
@@ -587,13 +600,23 @@ private final class UtilitySyncResultsWindowController: NSWindowController, NSTa
             filters[category(preview.comparisons[index].difference)]?.state == .on
         }
         table.reloadData()
+        refreshKeyViewLoop()
     }
+    private func refreshKeyViewLoop() {
+        let filterOrder = ["Equal", "Different", "Left only", "Right only"].compactMap { filters[$0] }
+        let rowCheckBoxes = visibleRows.compactMap { table.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSButton }
+        let focusOrder: [NSView] = filterOrder + [table] + rowCheckBoxes + [executeButton, cancelButton].compactMap { $0 }
+        for (current, next) in zip(focusOrder, focusOrder.dropFirst()) { current.nextKeyView = next }
+        focusOrder.last?.nextKeyView = focusOrder.first
+    }
+    func windowDidBecomeKey(_ notification: Notification) { refreshKeyViewLoop() }
     func numberOfRows(in tableView: NSTableView) -> Int { visibleRows.count }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard visibleRows.indices.contains(row), let column = tableColumn?.identifier.rawValue else { return nil }
         let index = visibleRows[row]; let item = preview.comparisons[index]
         if column == "selected" {
             let check = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleRow(_:))); check.tag = index; check.state = selectedRows.contains(index) ? .on : .off
+            check.setAccessibilityLabel(String(localized: "Synchronize \(item.relativePath)", comment: "Accessibility label for including a relative path in synchronization."))
             return check
         }
         let label: NSTextField
@@ -643,7 +666,7 @@ private enum UtilityComparison: Sendable {
 }
 
 @MainActor
-private final class UtilityTextDiffWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+final class UtilityTextDiffWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     private static var retainedControllers: [UtilityTextDiffWindowController] = []
     private let left: URL
     private let right: URL
@@ -692,10 +715,18 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
         let rightColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("right")); rightColumn.title = right.lastPathComponent; rightColumn.width = 480
         table.addTableColumn(leftColumn); table.addTableColumn(rightColumn); table.rowHeight = 21; table.usesAlternatingRowBackgroundColors = true; table.delegate = self; table.dataSource = self
         table.setAccessibilityIdentifier("utility-diff-table")
+        table.setAccessibilityLabel(String(localized: "Text differences", comment: "Accessibility label for the side-by-side text comparison table."))
+        status.setAccessibilityLabel(String(localized: "Comparison status", comment: "Accessibility label for text comparison progress and difference count."))
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = true
         root.addArrangedSubview(controls); root.addArrangedSubview(scroll)
         window.contentView = root
         window.center()
+        window.initialFirstResponder = ignoreCase
+        ignoreCase.nextKeyView = ignoreWhitespace
+        ignoreWhitespace.nextKeyView = controls.arrangedSubviews[2]
+        controls.arrangedSubviews[2].nextKeyView = controls.arrangedSubviews[3]
+        controls.arrangedSubviews[3].nextKeyView = table
+        table.nextKeyView = ignoreCase
         updateDifferences()
     }
     private func button(_ title: String, _ action: Selector) -> NSButton {
@@ -713,9 +744,16 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
         let line = lines[row]
         let label = NSTextField(labelWithString: identifier.rawValue == "left" ? (line.left ?? "") : (line.right ?? ""))
         label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-        if line.kind == .deleted && identifier.rawValue == "left" { label.textColor = .systemRed }
-        if line.kind == .inserted && identifier.rawValue == "right" { label.textColor = .systemGreen }
-        if line.kind == .changed { label.textColor = identifier.rawValue == "left" ? .systemRed : .systemGreen }
+        if line.kind == .deleted && identifier.rawValue == "left" {
+            label.textColor = .systemRed
+            label.stringValue = String(localized: "Removed: \(label.stringValue)", comment: "Text comparison row showing removed content; the text marker also conveys state without color.")
+        } else if line.kind == .inserted && identifier.rawValue == "right" {
+            label.textColor = .systemGreen
+            label.stringValue = String(localized: "Added: \(label.stringValue)", comment: "Text comparison row showing added content; the text marker also conveys state without color.")
+        } else if line.kind == .changed {
+            label.textColor = identifier.rawValue == "left" ? .systemRed : .systemGreen
+            label.stringValue = String(localized: "Changed: \(label.stringValue)", comment: "Text comparison row showing changed content; the text marker also conveys state without color.")
+        }
         return label
     }
     @objc private func nextDifference(_ sender: Any?) { moveDifference(1) }
@@ -725,6 +763,7 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
         differenceCursor = (differenceCursor + direction + differences.count) % differences.count
         let row = differences[differenceCursor]; table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false); table.scrollRowToVisible(row)
         status.stringValue = String(localized: "Difference \(differenceCursor + 1) of \(differences.count)", comment: "Current differing line and total differences.")
+        NSAccessibility.post(element: status, notification: .announcementRequested, userInfo: [.announcement: status.stringValue, .priority: NSAccessibilityPriorityLevel.low.rawValue])
     }
     @objc private func optionsChanged(_ sender: Any?) {
         comparisonTask?.cancel()
@@ -754,14 +793,14 @@ private final class UtilityTextDiffWindowController: NSWindowController, NSTable
         }
     }
 }
-private struct UtilityDuplicateResult: Sendable {
+struct UtilityDuplicateResult: Sendable {
     let groups: [DuplicateGroup]
     let scannedFiles: Int
     let inaccessible: [String]
 }
 
 @MainActor
-private final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSWindowDelegate {
+final class UtilityDuplicateResultsWindowController: NSWindowController, NSOutlineViewDataSource, NSOutlineViewDelegate, NSWindowDelegate {
     private static var retainedControllers: [UtilityDuplicateResultsWindowController] = []
     private final class Item: NSObject {
         let groupIndex: Int
@@ -804,24 +843,37 @@ private final class UtilityDuplicateResultsWindowController: NSWindowController,
         guard let window else { return }
         let root = NSStackView(); root.orientation = .vertical; root.spacing = 8; root.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         let reveal = NSButton(title: String(localized: "Reveal Selected", comment: "Reveal selected duplicate files in the file manager."), target: self, action: #selector(revealSelected(_:))); reveal.bezelStyle = .rounded
+        reveal.setAccessibilityLabel(reveal.title)
         let select = NSButton(title: String(localized: "Select in Pane", comment: "Select duplicate files in the active pane."), target: self, action: #selector(selectInPane(_:))); select.bezelStyle = .rounded
+        select.setAccessibilityLabel(select.title)
         select.setAccessibilityIdentifier("utility-duplicate-select-in-pane")
         let trash = NSButton(title: String(localized: "Move to Trash…", comment: "Move selected duplicate files to the Trash."), target: self, action: #selector(moveToTrash(_:))); trash.bezelStyle = .rounded; trash.setAccessibilityIdentifier("utility-duplicate-trash")
+        trash.setAccessibilityLabel(trash.title)
+        summary.setAccessibilityLabel(String(localized: "Duplicate search summary", comment: "Accessibility label for duplicate search group and wasted-space summary."))
         let toolbar = NSStackView(); toolbar.orientation = .horizontal; toolbar.addArrangedSubview(summary); toolbar.addArrangedSubview(reveal); toolbar.addArrangedSubview(select); toolbar.addArrangedSubview(trash)
         for (identifier, title, width) in [("group", String(localized: "Group / Wasted", comment: "Duplicate results table column for group and wasted space."), 170.0), ("name", String(localized: "Name", comment: "Duplicate results table column for item name."), 180.0), ("size", String(localized: "Size", comment: "Duplicate results table column for item size."), 100.0), ("path", String(localized: "Location", comment: "Duplicate results table column for item location."), 330.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier)); column.title = title; column.width = CGFloat(width); table.addTableColumn(column)
         }
         table.delegate = self; table.dataSource = self; table.allowsMultipleSelection = true
         table.setAccessibilityIdentifier("utility-duplicate-results-table")
+        table.setAccessibilityLabel(String(localized: "Duplicate search results", comment: "Accessibility label for the duplicate files outline table."))
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
         root.addArrangedSubview(toolbar); root.addArrangedSubview(scroll); window.contentView = root; window.center()
+        window.initialFirstResponder = table
+        table.nextKeyView = reveal
+        reveal.nextKeyView = select
+        select.nextKeyView = trash
+        trash.nextKeyView = table
         if !result.inaccessible.isEmpty { summary.toolTip = String(localized: "Inaccessible: \(result.inaccessible.joined(separator: "\n"))", comment: "Tooltip listing inaccessible duplicate-search paths.") }
         reload()
     }
     private func reload() {
         groupItems = result.groups.indices.map { Item(groupIndex: $0) }
         let wasted = result.groups.reduce(UInt64(0)) { $0 + $1.wastedBytes }
-        summary.stringValue = "\(result.groups.count) duplicate groups · \(wasted) bytes wasted · \(result.scannedFiles) files scanned"
+        summary.stringValue = String.localizedStringWithFormat(
+            String(localized: "%1$lld duplicate group(s) · %2$lld bytes wasted · %3$lld files scanned", comment: "Duplicate search summary with group, wasted-byte and scanned-file counts."),
+            Int64(result.groups.count), Int64(clamping: wasted), Int64(result.scannedFiles)
+        )
         table.reloadData()
         for item in groupItems { table.expandItem(item, expandChildren: true) }
     }
@@ -894,13 +946,21 @@ private final class UtilityDuplicateResultsWindowController: NSWindowController,
         } else {
             let group = result.groups[item.groupIndex]
             switch identifier {
-            case "group": value = "Group \(item.groupIndex + 1) · \(ByteCountFormatter.string(fromByteCount: Int64(clamping: group.wastedBytes), countStyle: .file)) wasted"
-            case "name": value = "\(group.files.count) duplicate copies"
+            case "group": value = String.localizedStringWithFormat(
+                String(localized: "Group %1$lld · %2$@ wasted", comment: "Duplicate group row and wasted-space amount."),
+                Int64(item.groupIndex + 1), ByteCountFormatter.string(fromByteCount: Int64(clamping: group.wastedBytes), countStyle: .file)
+            )
+            case "name": value = String.localizedStringWithFormat(
+                String(localized: "%1$lld duplicate copies", comment: "Number of identical copies within a duplicate group."),
+                Int64(group.files.count)
+            )
             default: value = ""
             }
         }
         let label = NSTextField(labelWithString: value)
+        label.setAccessibilityLabel(value)
         if item.fileIndex == nil { label.font = .boldSystemFont(ofSize: NSFont.systemFontSize) }
+        guard !value.isEmpty else { return nil }
         return label
     }
     @objc private func revealSelected(_ sender: Any?) {
@@ -910,7 +970,7 @@ private final class UtilityDuplicateResultsWindowController: NSWindowController,
     }
 }
 @MainActor
-private final class UtilityChecksumResultsWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
+final class UtilityChecksumResultsWindowController: NSWindowController, NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     private static var retainedControllers: [UtilityChecksumResultsWindowController] = []
     private enum Row { case entry(ChecksumEntryResult); case malformed(Int) }
     private let rows: [Row]
@@ -928,13 +988,17 @@ private final class UtilityChecksumResultsWindowController: NSWindowController, 
         super.init(window: window); window.delegate = self
         let root = NSStackView(); root.orientation = .vertical; root.spacing = 8; root.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
         let summary = NSTextField(labelWithString: String(localized: "OK: \(verification.entries.filter { $0.status == .ok }.count) · mismatches: \(verification.entries.filter { $0.status == .mismatch }.count) · missing: \(verification.entries.filter { $0.status == .missing }.count) · unreadable: \(verification.entries.filter { $0.status == .unreadable }.count) · malformed: \(verification.malformedLines.count)", comment: "Summary counts for each checksum verification result."))
+        summary.setAccessibilityLabel(String(localized: "Checksum verification summary", comment: "Accessibility label for checksum verification result counts."))
         for (identifier, title, width) in [("name", String(localized: "File / Line", comment: "Checksum verification table column for file or line."), 470.0), ("status", String(localized: "Result", comment: "Checksum verification table result column."), 180.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier)); column.title = title; column.width = CGFloat(width); table.addTableColumn(column)
         }
         table.dataSource = self; table.delegate = self
         table.setAccessibilityIdentifier("utility-checksum-results-table")
+        table.setAccessibilityLabel(String(localized: "Checksum verification results", comment: "Accessibility label for checksum verification table."))
         let scroll = NSScrollView(); scroll.documentView = table; scroll.hasVerticalScroller = true
         root.addArrangedSubview(summary); root.addArrangedSubview(scroll); window.contentView = root; window.center()
+        window.initialFirstResponder = table
+        table.nextKeyView = table
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
@@ -943,12 +1007,21 @@ private final class UtilityChecksumResultsWindowController: NSWindowController, 
         let name: String; let status: String; let color: NSColor
         switch rows[row] {
         case .entry(let entry):
-            name = entry.name; status = String(describing: entry.status)
-            switch entry.status { case .ok: color = .systemGreen; case .mismatch, .unreadable: color = .systemRed; case .missing: color = .systemOrange }
+            name = entry.name
+            switch entry.status {
+            case .ok: status = String(localized: "OK", comment: "Checksum verification result when a file matches its digest."); color = .systemGreen
+            case .mismatch: status = String(localized: "Mismatch", comment: "Checksum verification result when a file digest differs."); color = .systemRed
+            case .missing: status = String(localized: "Missing", comment: "Checksum verification result when a file is missing."); color = .systemOrange
+            case .unreadable: status = String(localized: "Unreadable", comment: "Checksum verification result when a file cannot be read."); color = .systemRed
+            }
         case .malformed(let line):
-            name = "Line \(line)"; status = "malformed"; color = .systemOrange
+            name = String.localizedStringWithFormat(
+                String(localized: "Line %1$lld", comment: "Malformed checksum manifest line number."), Int64(line)
+            )
+            status = String(localized: "Malformed", comment: "Checksum verification result for an invalid manifest line."); color = .systemOrange
         }
         let label = NSTextField(labelWithString: column == "name" ? name : status)
+        label.setAccessibilityLabel(column == "name" ? String(localized: "File or line: \(name)", comment: "Checksum result row file or line label.") : String(localized: "Result: \(status)", comment: "Checksum result row status label."))
         if column == "status" { label.textColor = color }
         return label
     }

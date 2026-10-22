@@ -34,6 +34,9 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
         filterField.delegate = self
         filterField.setAccessibilityLabel(String(localized: "Filter directories", comment: "Accessibility label for the directory tree filter."))
         filterField.setAccessibilityIdentifier("directory-tree-filter")
+        filterField.nextKeyView = showHiddenButton
+        showHiddenButton.nextKeyView = outline
+        outline.nextKeyView = filterField
         showHiddenButton.state = tree.showsHiddenDirectories ? .on : .off
         showHiddenButton.target = self
         showHiddenButton.action = #selector(toggleHidden)
@@ -44,7 +47,7 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
         outline.outlineTableColumn = column
         outline.dataSource = self
         outline.delegate = self
-        outline.headerView = nil
+        outline.headerView = NSTableHeaderView()
         outline.rowHeight = 22
         outline.setAccessibilityLabel(String(localized: "Directory tree", comment: "Accessibility label for the directory tree."))
         outline.setAccessibilityIdentifier("directory-tree-outline")
@@ -225,6 +228,12 @@ private final class DirectoryTreeChooserWindowController: NSWindowController, Di
             tree.onSelectDirectory = { [weak self] in self?.selected = $0 }
             let ok = NSButton(title: String(localized: "Choose", comment: "Confirm the directory tree selection."), target: self, action: #selector(dispatchChoose))
             let cancel = NSButton(title: String(localized: "Cancel", comment: "Cancel the directory tree chooser."), target: self, action: #selector(dispatchCancel))
+            window.initialFirstResponder = tree.view.subviews.first(where: { $0.identifier?.rawValue == "directory-tree-filter" }) ?? tree.view
+            window.defaultButtonCell = ok.cell as? NSButtonCell
+            cancel.keyEquivalent = "\u{1b}"
+            tree.view.nextKeyView = cancel
+            cancel.nextKeyView = ok
+            ok.nextKeyView = tree.view
 
             let buttons = NSStackView(views: [NSView(), cancel, ok]); buttons.orientation = .horizontal; buttons.spacing = 8
             let stack = NSStackView(views: [tree.view, buttons]); stack.orientation = .vertical; stack.spacing = 8; stack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10); window.contentView = stack

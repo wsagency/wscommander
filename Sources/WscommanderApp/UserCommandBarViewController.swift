@@ -73,6 +73,7 @@ public final class UserCommandBarViewController: NSViewController {
         for command in commands.entries {
             let image = NSImage(systemSymbolName: command.symbolName.isEmpty ? "play.fill" : command.symbolName, accessibilityDescription: command.title)
             let button = NSButton(image: image ?? NSImage(), target: self, action: #selector(runCommand(_:)))
+            button.setAccessibilityRole(.button)
             button.identifier = NSUserInterfaceItemIdentifier("user-command-\(command.id.uuidString)"); button.setAccessibilityIdentifier("user-command-\(command.id.uuidString)")
             button.bezelStyle = .texturedRounded; button.toolTip = command.title; button.setAccessibilityLabel(command.title); button.setAccessibilityHelp(Self.accessibilityDescription(for: command.kind))
             stack.addArrangedSubview(button)
@@ -156,7 +157,11 @@ public final class UserCommandBarViewController: NSViewController {
         }
     }
     private static func accessibilityDescription(for kind: UserCommandKind) -> String {
-        switch kind { case .shell: return "Run shell command"; case .openApplication: return "Open selection in application"; case .internalCommand(let identifier): return "Run internal command \(identifier)" }
+        switch kind {
+        case .shell: return String(localized: "Run shell command", comment: "Accessibility help for a shell user command button.")
+        case .openApplication: return String(localized: "Open selection in application", comment: "Accessibility help for an application user command button.")
+        case .internalCommand(let identifier): return String(localized: "Run internal command \(identifier)", comment: "Accessibility help for an internal user command button.")
+        }
     }
 }
 
@@ -192,6 +197,14 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
         let add = button(String(localized: "Add", comment: "Add a user command."), #selector(addCommand)), edit = button(String(localized: "Edit…", comment: "Edit the selected user command."), #selector(editCommand)), remove = button(String(localized: "Remove", comment: "Remove the selected user command."), #selector(removeCommand)), up = button(String(localized: "Move Up", comment: "Move the selected user command earlier."), #selector(moveCommandUp)), down = button(String(localized: "Move Down", comment: "Move the selected user command later."), #selector(moveCommandDown)), done = button(String(localized: "Done", comment: "Close the user command editor."), #selector(closeWindow))
         let bar = NSStackView(views: [add, edit, remove, up, down, NSView(), done]); bar.orientation = .horizontal; bar.spacing = 7
         let root = NSStackView(views: [scroll, bar]); root.orientation = .vertical; root.spacing = 9; root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12); window?.contentView = root
+        window?.initialFirstResponder = table
+        table.nextKeyView = add
+        add.nextKeyView = edit
+        edit.nextKeyView = remove
+        remove.nextKeyView = up
+        up.nextKeyView = down
+        down.nextKeyView = done
+        done.nextKeyView = table
     }
     private func button(_ title: String, _ action: Selector) -> NSButton { let b = NSButton(title: title, target: self, action: action); b.bezelStyle = .rounded; return b }
     private func load() { let store = self.store; DispatchQueue.global(qos: .utility).async { [weak self] in let loaded = (try? store.load())?.entries ?? []; DispatchQueue.main.async { guard let self else { return }; self.entries = loaded; self.loading = false; self.table.reloadData() } } }
@@ -262,6 +275,7 @@ private final class UserCommandEditWindowController: NSWindowController, UserCom
     private func buildUI() {
         kind.addItems(withTitles: [String(localized: "Shell command", comment: "User command action that runs a shell command."), String(localized: "Open application", comment: "User command action that opens an application."), String(localized: "Internal command", comment: "User command action that invokes an application command.")])
         let fields: [(String, NSView)] = [(String(localized: "Title", comment: "Label for the user command title field."), titleField), (String(localized: "SF Symbol", comment: "Label for the SF Symbol field."), symbolField), (String(localized: "Action", comment: "Label for the user command action type."), kind), (String(localized: "Command / path / identifier", comment: "Label for the command or application path field."), commandField), (String(localized: "Parameter template", comment: "Label for the parameter template field."), parametersField), (String(localized: "Start in path (optional)", comment: "Label for the optional working directory field."), startPathField)]
+        for (label, control) in fields { control.setAccessibilityLabel(label) }
         let grid = NSGridView(views: fields.map { [NSTextField(labelWithString: $0.0), $0.1] }); grid.rowSpacing = 9; grid.columnSpacing = 10
         let save = NSButton(title: String(localized: "Save", comment: "Save a user command."), target: self, action: #selector(dispatchSave))
         let cancel = NSButton(title: String(localized: "Cancel", comment: "Cancel editing a user command."), target: self, action: #selector(dispatchCancel))
@@ -269,6 +283,17 @@ private final class UserCommandEditWindowController: NSWindowController, UserCom
         applyShortcut(for: "userCommandEditor.cancel", to: cancel)
         let buttons = NSStackView(views: [NSView(), cancel, save]); buttons.orientation = .horizontal; buttons.spacing = 8
         let root = NSStackView(views: [grid, buttons]); root.orientation = .vertical; root.spacing = 12; root.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14); window?.contentView = root
+        window?.initialFirstResponder = titleField
+        titleField.nextKeyView = symbolField
+        symbolField.nextKeyView = kind
+        kind.nextKeyView = commandField
+        commandField.nextKeyView = parametersField
+        parametersField.nextKeyView = startPathField
+        startPathField.nextKeyView = cancel
+        cancel.nextKeyView = save
+        save.nextKeyView = titleField
+        window?.defaultButtonCell = save.cell as? NSButtonCell
+        cancel.keyEquivalent = "\u{1b}"
     }
     private func applyShortcut(for id: CommandID, to button: NSButton) {
         guard let binding = commandDispatcher.effectiveBindings(for: id).first(where: { $0.scope == .textEditing }),

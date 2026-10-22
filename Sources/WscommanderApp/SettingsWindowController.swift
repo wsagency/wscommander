@@ -35,6 +35,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
 
     private func buildInterface() {
         tabs.setAccessibilityIdentifier("settings-tabs")
+        tabs.setAccessibilityLabel(String(localized: "Settings panes", comment: "Accessibility label for the settings tabs."))
         tabs.translatesAutoresizingMaskIntoConstraints = false
         addTab(String(localized: "General", comment: "Settings tab title."), id: "general", controls: [
             textRow(String(localized: "Startup left location", comment: "Settings label for the initial left pane location."), id: "general.startupLeft", value: locationString(settings.settings.general.startupLeft), placeholder: String(localized: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path", comment: "Placeholder describing supported startup location formats.")),
@@ -78,16 +79,21 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             choiceRow(String(localized: "Logging level", comment: "Settings label for logging verbosity."), id: "advanced.logLevel", titles: [String(localized: "Errors", comment: "Logging level."), String(localized: "Warnings", comment: "Logging level."), String(localized: "Information", comment: "Logging level."), String(localized: "Debug", comment: "Logging level.")], selected: logIndex(settings.settings.advanced.logLevel)),
             buttonRow(String(localized: "Reset all settings…", comment: "Button to reset all application settings."), action: #selector(confirmResetAll(_:)), identifier: "settings-reset-all")
         ])
+        for tabControl in tabs.subviews.compactMap({ $0 as? NSSegmentedControl }) {
+            tabControl.setAccessibilityLabel(String(localized: "Settings panes", comment: "Accessibility label for the settings tabs."))
+        }
         searchField.placeholderString = String(localized: "Search settings", comment: "Placeholder for filtering settings tabs.")
         searchField.sendsSearchStringImmediately = true
         searchField.target = self
         searchField.action = #selector(searchSettings(_:))
         searchField.setAccessibilityIdentifier("settings-search")
+        searchField.setAccessibilityLabel(String(localized: "Search settings", comment: "Accessibility label for settings search."))
         searchField.translatesAutoresizingMaskIntoConstraints = false
         tabs.setAccessibilityIdentifier("settings-tabs")
         tabs.translatesAutoresizingMaskIntoConstraints = false
         status.maximumNumberOfLines = 2
         status.setAccessibilityIdentifier("settings-status")
+        status.setAccessibilityLabel(String(localized: "Settings status", comment: "Accessibility label for settings save and search status."))
         status.translatesAutoresizingMaskIntoConstraints = false
         let root = NSView()
         root.addSubview(searchField)
@@ -106,6 +112,11 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             status.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
         ])
         window?.contentView = root
+        window?.initialFirstResponder = searchField
+        let tabStrips = tabs.subviews.compactMap { $0 as? NSSegmentedControl }
+        let focusOrder: [NSView] = [searchField] + tabStrips + controls.keys.sorted().compactMap { controls[$0] }
+        for (current, next) in zip(focusOrder, focusOrder.dropFirst()) { current.nextKeyView = next }
+        focusOrder.last?.nextKeyView = searchField
     }
 
     private func addTab(_ title: String, id: String, controls rows: [NSView]) {
@@ -256,6 +267,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
 
     private func row(_ title: String, control: NSControl) -> NSView {
         let label = NSTextField(labelWithString: title)
+        control.setAccessibilityLabel(title)
         label.setContentHuggingPriority(.required, for: .horizontal)
         label.widthAnchor.constraint(equalToConstant: 300).isActive = true
         control.widthAnchor.constraint(equalToConstant: 380).isActive = true

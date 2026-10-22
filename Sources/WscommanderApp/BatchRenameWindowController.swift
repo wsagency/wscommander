@@ -65,9 +65,9 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         self.undoStore = RenameUndoStore(directoryURL: undoDirectoryURL ?? base.appendingPathComponent("rename-undo", isDirectory: true))
         self.presetStore = BatchRenamePresetStore(fileURL: presetFileURL ?? base.appendingPathComponent("rename-presets.json"))
         self.lastSettingsStore = BatchRenameSettingsStore(fileURL: lastSettingsFileURL ?? base.appendingPathComponent("rename-settings.json"))
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 620), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = String(localized: "Batch Rename", comment: "Batch rename window title.")
-        window.minSize = NSSize(width: 1000, height: 500)
+        window.minSize = NSSize(width: 1000, height: 600)
         super.init(window: window)
         window.delegate = self
         buildInterface()
@@ -194,6 +194,8 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         }
         let highlighted = validationIssues.contains { $0.pairIndices.isEmpty || $0.pairIndices.contains(row) }
         cell.textField?.textColor = highlighted ? .systemRed : .labelColor
+        let columnTitle = tableColumn?.title ?? String(localized: "Rename result", comment: "Fallback rename preview column title.")
+        cell.setAccessibilityLabel(String(localized: "\(columnTitle): \(cell.textField?.stringValue ?? "")", comment: "Rename preview cell label combining column and value."))
         return cell
     }
 
@@ -221,6 +223,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         counterStartField.setAccessibilityIdentifier("batch-rename-counter-start")
         counterStepField.placeholderString = String(localized: "Step", comment: "Placeholder for the counter increment.")
         counterWidthField.placeholderString = String(localized: "Width", comment: "Placeholder for the counter's zero-padding width.")
+        counterWidthField.setAccessibilityIdentifier("batch-rename-counter-width")
 
         for choice in [basenameChoice, extensionChoice] {
             choice.addItems(withTitles: [
@@ -276,6 +279,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         table.dataSource = self
         table.delegate = self
         table.setAccessibilityIdentifier("batch-rename-preview-table")
+        table.setAccessibilityLabel(String(localized: "Rename preview", comment: "Accessibility label for the batch rename preview table."))
 
         let findRow = NSStackView(views: [fieldGroup(String(localized: "Find", comment: "Find-text control label in batch rename."), findField), fieldGroup(String(localized: "Replace", comment: "Replacement-text control label in batch rename."), replaceField)])
         let replaceOptionsRow = NSStackView(views: [regexToggle, caseSensitiveToggle, firstOnlyToggle, includeExtensionToggle])
@@ -302,6 +306,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         progress.isDisplayedWhenStopped = false
         status.lineBreakMode = .byWordWrapping
         status.setAccessibilityIdentifier("batch-rename-status")
+        status.setAccessibilityLabel(String(localized: "Rename status", comment: "Accessibility label for batch rename status and preview results."))
         status.maximumNumberOfLines = 2
         applyButton.target = self
         applyButton.action = #selector(applyRename(_:))
@@ -311,15 +316,52 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         cancelButton.action = #selector(cancelRename(_:))
         cancelButton.isEnabled = false
 
-        let buttonRow = NSStackView(views: [progress, status, cancelButton, applyButton])
+        status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let statusRow = NSStackView(views: [progress, status])
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.spacing = 10
+        let buttonSpacer = NSView()
+        buttonSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        let buttonRow = NSStackView(views: [buttonSpacer, cancelButton, applyButton])
         buttonRow.orientation = .horizontal
+        buttonRow.alignment = .centerY
         buttonRow.spacing = 10
-        let stack = NSStackView(views: [presetRow, findRow, replaceOptionsRow, maskRow, affixRow, transformRow, counterRow, previewRow, scroll, buttonRow])
+        let stack = NSStackView(views: [presetRow, findRow, replaceOptionsRow, maskRow, affixRow, transformRow, counterRow, previewRow, scroll, statusRow, buttonRow])
         stack.orientation = .vertical
         stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
         window?.contentView?.addSubview(stack)
+        window?.initialFirstResponder = findField
+        window?.defaultButtonCell = applyButton.cell as? NSButtonCell
+        cancelButton.keyEquivalent = "\u{1b}"
+        findField.nextKeyView = replaceField
+        replaceField.nextKeyView = regexToggle
+        regexToggle.nextKeyView = caseSensitiveToggle
+        caseSensitiveToggle.nextKeyView = firstOnlyToggle
+        firstOnlyToggle.nextKeyView = includeExtensionToggle
+        includeExtensionToggle.nextKeyView = nameMaskField
+        nameMaskField.nextKeyView = extensionMaskField
+        extensionMaskField.nextKeyView = prefixField
+        prefixField.nextKeyView = suffixField
+        suffixField.nextKeyView = basenameChoice
+        basenameChoice.nextKeyView = extensionChoice
+        extensionChoice.nextKeyView = presetChoice
+        presetChoice.nextKeyView = presetNameField
+        presetNameField.nextKeyView = savePresetButton
+        savePresetButton.nextKeyView = deletePresetButton
+        deletePresetButton.nextKeyView = counterToggle
+        counterToggle.nextKeyView = counterStartField
+        counterStartField.nextKeyView = counterStepField
+        counterStepField.nextKeyView = counterWidthField
+        counterWidthField.nextKeyView = counterResetToggle
+        counterResetToggle.nextKeyView = previewOrderChoice
+        previewOrderChoice.nextKeyView = editNamesButton
+        editNamesButton.nextKeyView = table
+        table.nextKeyView = cancelButton
+        cancelButton.nextKeyView = applyButton
+        applyButton.nextKeyView = findField
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: window!.contentView!.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: window!.contentView!.trailingAnchor),
@@ -332,6 +374,8 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
             transformRow.heightAnchor.constraint(equalToConstant: 36),
             counterRow.heightAnchor.constraint(equalToConstant: 36),
             previewRow.heightAnchor.constraint(equalToConstant: 36),
+            statusRow.heightAnchor.constraint(equalToConstant: 38),
+            status.heightAnchor.constraint(greaterThanOrEqualToConstant: 32),
             buttonRow.heightAnchor.constraint(equalToConstant: 38),
             progress.widthAnchor.constraint(equalToConstant: 100),
             cancelButton.widthAnchor.constraint(equalToConstant: 110),
@@ -339,16 +383,16 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
             counterStartField.widthAnchor.constraint(equalToConstant: 64),
             counterStepField.widthAnchor.constraint(equalToConstant: 64),
             counterWidthField.widthAnchor.constraint(equalToConstant: 64),
-            findField.widthAnchor.constraint(equalToConstant: 400),
-            replaceField.widthAnchor.constraint(equalToConstant: 400),
-            nameMaskField.widthAnchor.constraint(equalToConstant: 250),
-            extensionMaskField.widthAnchor.constraint(equalToConstant: 250),
-            prefixField.widthAnchor.constraint(equalToConstant: 180),
-            suffixField.widthAnchor.constraint(equalToConstant: 180),
+            findField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
+            replaceField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
+            presetNameField.widthAnchor.constraint(greaterThanOrEqualToConstant: 180),
+            nameMaskField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
+            extensionMaskField.widthAnchor.constraint(greaterThanOrEqualToConstant: 200),
+            prefixField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            suffixField.widthAnchor.constraint(greaterThanOrEqualToConstant: 120),
             basenameChoice.widthAnchor.constraint(equalToConstant: 180),
             extensionChoice.widthAnchor.constraint(equalToConstant: 180),
             presetChoice.widthAnchor.constraint(equalToConstant: 180),
-            presetNameField.widthAnchor.constraint(equalToConstant: 220),
             savePresetButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
             deletePresetButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 160),
             previewOrderChoice.widthAnchor.constraint(equalToConstant: 160),
@@ -357,10 +401,11 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     }
 
     private func fieldGroup(_ title: String, _ control: NSView) -> NSStackView {
+        control.setAccessibilityLabel(title)
         let label = NSTextField(labelWithString: title)
         label.font = .systemFont(ofSize: 11)
         label.setContentHuggingPriority(.required, for: .horizontal)
-        label.widthAnchor.constraint(equalToConstant: 100).isActive = true
+        label.setContentCompressionResistancePriority(.required, for: .horizontal)
         control.setContentCompressionResistancePriority(.required, for: .horizontal)
         let group = NSStackView(views: [label, control])
         group.orientation = .horizontal
@@ -505,6 +550,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
             self.status.stringValue = (issues.isEmpty
                 ? String.localizedStringWithFormat(String(localized: "%1$lld preview item(s) ready. No changes made. Apply stages siblings; rollback is best-effort and not atomic.", comment: "Batch rename preview status with item count and rollback limitations."), plan.pairs.count)
                 : issues.map(\.message).joined(separator: "  ")) + settingsWarning
+            NSAccessibility.post(element: self.status, notification: .announcementRequested, userInfo: [.announcement: self.status.stringValue, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
             self.validationTask = nil
         }
     }
@@ -612,6 +658,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         let summary = String(localized: "Batch rename finished: \(completed) completed, \(failed) failed, \(partial) partial, \(cancelled) cancelled. Atomicity is not guaranteed; see each row for rollback results.", comment: "Batch rename completion summary with outcome counts and rollback warning.")
         let undoStatus = persistUndoLog(from: report) ?? ""
         status.stringValue = (report.validationIssues.isEmpty ? summary : summary + "  " + report.validationIssues.map(\.message).joined(separator: "  ")) + undoStatus
+        NSAccessibility.post(element: status, notification: .announcementRequested, userInfo: [.announcement: status.stringValue, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         setRuleControlsEnabled(true)
         applyButton.isEnabled = false
         onDidApply?()

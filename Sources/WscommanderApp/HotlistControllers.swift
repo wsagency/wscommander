@@ -150,6 +150,12 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
         let root = NSStackView(views: [scroll, bar]); root.orientation = .vertical; root.spacing = 10; root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
         scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 250).isActive = true
         window?.contentView = root
+        window?.initialFirstResponder = table
+        table.nextKeyView = add
+        add.nextKeyView = remove
+        remove.nextKeyView = rename
+        rename.nextKeyView = done
+        done.nextKeyView = table
     }
 
     private func button(_ title: String, _ action: Selector) -> NSButton { let b = NSButton(title: title, target: self, action: action); b.bezelStyle = .rounded; b.setAccessibilityLabel(title); return b }
@@ -210,7 +216,7 @@ public final class HotlistEditorWindowController: NSWindowController, NSTableVie
     @objc private func renameEntry() {
         let row = table.selectedRow; guard entries.indices.contains(row) else { return }
         let alert = NSAlert(); alert.messageText = String(localized: "Rename Hotlist Entry", comment: "Alert title for renaming a directory hotlist entry."); alert.addButton(withTitle: String(localized: "Rename", comment: "Apply the hotlist entry name change.")); alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel renaming a hotlist entry."))
-        let field = NSTextField(string: entries[row].name); field.frame = NSRect(x: 0, y: 0, width: 260, height: 24); alert.accessoryView = field
+        let field = NSTextField(string: entries[row].name); field.frame = NSRect(x: 0, y: 0, width: 260, height: 24); field.setAccessibilityLabel(String(localized: "Hotlist entry name", comment: "Accessibility label for the directory hotlist entry rename field.")); alert.accessoryView = field
         alert.beginSheetModal(for: window!) { [weak self] response in guard response == .alertFirstButtonReturn, let self else { return }; self.entries[row].name = field.stringValue; self.table.reloadData(); self.persist() }
     }
     @objc private func closeWindow() { window?.close() }

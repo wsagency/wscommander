@@ -58,12 +58,19 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         protocolPicker.addItems(withTitles: ["FTP", "SFTP"])
         protocolPicker.selectItem(at: 0)
         saved.setAccessibilityIdentifier("remote-profile-picker")
+        saved.setAccessibilityLabel(String(localized: "Saved profile", comment: "Accessibility label for selecting a saved remote profile."))
         protocolPicker.setAccessibilityIdentifier("remote-protocol-picker")
+        protocolPicker.setAccessibilityLabel(String(localized: "Protocol", comment: "Accessibility label for selecting FTP or SFTP."))
         host.setAccessibilityIdentifier("remote-host")
+        host.setAccessibilityLabel(String(localized: "Host", comment: "Accessibility label for the remote server host name."))
         port.setAccessibilityIdentifier("remote-port")
+        port.setAccessibilityLabel(String(localized: "Port", comment: "Accessibility label for the remote server port."))
         username.setAccessibilityIdentifier("remote-username")
+        username.setAccessibilityLabel(String(localized: "Username", comment: "Accessibility label for the remote account username."))
         path.setAccessibilityIdentifier("remote-initial-path")
+        path.setAccessibilityLabel(String(localized: "Initial path", comment: "Accessibility label for the initial directory on the remote server."))
         password.setAccessibilityIdentifier("remote-password")
+        password.setAccessibilityLabel(String(localized: "Password", comment: "Accessibility label for the remote server password."))
         host.delegate = self
         port.delegate = self
         username.delegate = self
@@ -92,6 +99,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         sftpNote.isHidden = true
         validation.textColor = .systemRed
         validation.setAccessibilityIdentifier("remote-validation")
+        validation.setAccessibilityLabel(String(localized: "Connection validation", comment: "Accessibility label for remote connection validation feedback."))
         let form = NSStackView()
         form.orientation = .vertical
         form.alignment = .leading
@@ -124,6 +132,23 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         buttons.addArrangedSubview(disconnect); buttons.addArrangedSubview(saveButton); buttons.addArrangedSubview(connect)
         form.addArrangedSubview(buttons)
         form.translatesAutoresizingMaskIntoConstraints = false
+        window.initialFirstResponder = host
+        window.defaultButtonCell = connect.cell as? NSButtonCell
+        saved.nextKeyView = protocolPicker
+        protocolPicker.nextKeyView = host
+        host.nextKeyView = port
+        port.nextKeyView = username
+        username.nextKeyView = path
+        path.nextKeyView = passive
+        passive.nextKeyView = tls
+        tls.nextKeyView = insecureFTPConfirmation
+        insecureFTPConfirmation.nextKeyView = sftpAuthentication
+        sftpAuthentication.nextKeyView = password
+        password.nextKeyView = rememberPassword
+        rememberPassword.nextKeyView = disconnect
+        disconnect.nextKeyView = saveButton
+        saveButton.nextKeyView = connect
+        connect.nextKeyView = saved
         content.addSubview(form)
         NSLayoutConstraint.activate([
             form.leadingAnchor.constraint(equalTo: content.leadingAnchor),
@@ -136,6 +161,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
 
     @discardableResult
     private func addRow(_ title: String, _ control: NSView, to stack: NSStackView) -> NSStackView {
+        control.setAccessibilityLabel(title)
         let row = NSStackView(views: [NSTextField(labelWithString: title), control])
         row.orientation = .horizontal; row.alignment = .centerY; row.spacing = 12
         row.subviews.first?.widthAnchor.constraint(equalToConstant: 170).isActive = true

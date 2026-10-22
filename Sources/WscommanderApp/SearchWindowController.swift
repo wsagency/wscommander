@@ -179,6 +179,8 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         default:
             cell.textField?.stringValue = ""
         }
+        let columnTitle = tableColumn?.title ?? String(localized: "Search result", comment: "Fallback search result column title.")
+        cell.setAccessibilityLabel(String(localized: "\(columnTitle): \(cell.textField?.stringValue ?? "")", comment: "Search result cell label combining column and value."))
         return cell
     }
 
@@ -186,13 +188,16 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         queryField.placeholderString = String(localized: "Name patterns (include | exclude)", comment: "Search field placeholder describing include and exclude filename patterns.")
         queryField.stringValue = "*"
         queryField.setAccessibilityIdentifier("search-query-field")
+        queryField.setAccessibilityLabel(String(localized: "Name patterns", comment: "Accessibility label for filename search patterns."))
         queryField.target = self
         queryField.action = #selector(startSearch(_:))
         modeChoice.selectedSegment = 0
         modeChoice.setAccessibilityIdentifier("search-mode-choice")
+        modeChoice.setAccessibilityLabel(String(localized: "Search mode", comment: "Accessibility label for selecting complete or indexed search."))
         modeChoice.target = self
         modeChoice.action = #selector(modeChanged(_:))
         rootChoice.setAccessibilityIdentifier("search-root-choice")
+        rootChoice.setAccessibilityLabel(String(localized: "Search location", comment: "Accessibility label for selecting the search root."))
         rootChoice.addItems(withTitles: [
             String(localized: "Active pane", comment: "Search root selection."),
             String(localized: "Selected directories", comment: "Search root selection."),
@@ -202,6 +207,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         contentField.setAccessibilityIdentifier("search-content-field")
         contentEnabledButton.setAccessibilityIdentifier("search-content-enabled-checkbox")
         notContainingButton.setAccessibilityIdentifier("search-content-not-containing-checkbox")
+        contentField.setAccessibilityLabel(String(localized: "Text to find", comment: "Accessibility label for search content query."))
         searchArchivesButton.setAccessibilityIdentifier("search-archives-checkbox")
         encodingChoice.addItems(withTitles: ["UTF-8", "UTF-16 LE", "UTF-16 BE", String(localized: "Latin-1", comment: "Text encoding option."), "Windows-1252"])
         sizeUnitChoice.addItems(withTitles: [String(localized: "Bytes", comment: "File size unit."), "KiB", "MiB", "GiB"])
@@ -230,6 +236,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         table.doubleAction = #selector(openSelected(_:))
         table.target = self
         table.setAccessibilityIdentifier("search-results-table")
+        table.setAccessibilityLabel(String(localized: "Search results", comment: "Accessibility label for the search results table."))
 
         searchButton.target = self
         searchButton.action = #selector(startSearch(_:))
@@ -282,6 +289,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         indexedStack.orientation = .vertical
         let tabs = NSTabView()
         tabs.setAccessibilityIdentifier("search-tabs")
+        tabs.setAccessibilityLabel(String(localized: "Search criteria tabs", comment: "Accessibility label for the search criteria tabs."))
         for (name, view) in [
             (String(localized: "General", comment: "Search tab title."), generalStack),
             (String(localized: "Advanced", comment: "Search tab title."), advancedStack),
@@ -292,8 +300,13 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             item.view = view
             tabs.addTabViewItem(item)
         }
+        for tabControl in tabs.subviews.compactMap({ $0 as? NSSegmentedControl }) {
+            tabControl.setAccessibilityLabel(String(localized: "Search criteria tabs", comment: "Accessibility label for the search criteria tabs."))
+        }
         status.lineBreakMode = .byTruncatingMiddle
         status.setAccessibilityIdentifier("search-status-label")
+        status.setAccessibilityLabel(String(localized: "Search status", comment: "Accessibility label for search progress and results."))
+        progress.setAccessibilityLabel(String(localized: "Search progress", comment: "Accessibility label for search activity progress."))
         let scroll = NSScrollView()
         scroll.documentView = table
         scroll.hasVerticalScroller = true
@@ -304,6 +317,12 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 14, bottom: 14, right: 14)
         window?.contentView?.addSubview(stack)
+        window?.defaultButtonCell = searchButton.cell as? NSButtonCell
+        window?.initialFirstResponder = queryField
+        let tabStrips = tabs.subviews.compactMap { $0 as? NSSegmentedControl }
+        let keyControls: [NSView] = [queryField] + tabStrips + [rootChoice, regexNameButton, contentEnabledButton, contentField, notContainingButton, nameRegexField, caseSensitiveButton, wholeWordsButton, contentRegexButton, encodingChoice, searchButton, modeChoice, depthField, minimumSizeField, maximumSizeField, sizeUnitChoice, modifiedAfterField, modifiedBeforeField, notOlderField, ageUnitChoice, hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton, searchArchivesButton, templateButton, loadTemplateButton, table, cancelButton, revealButton]
+        for (current, next) in zip(keyControls, keyControls.dropFirst()) { current.nextKeyView = next }
+        keyControls.last?.nextKeyView = queryField
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: window!.contentView!.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: window!.contentView!.trailingAnchor),
@@ -320,6 +339,16 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             nameRegexField.widthAnchor.constraint(equalToConstant: 240)
         ])
         contentField.placeholderString = String(localized: "Text to find", comment: "Search field placeholder for text content.")
+        nameRegexField.setAccessibilityLabel(String(localized: "Filename regular expression", comment: "Accessibility label for the filename regular expression field."))
+        encodingChoice.setAccessibilityLabel(String(localized: "Content text encoding", comment: "Accessibility label for content search text encoding."))
+        depthField.setAccessibilityLabel(String(localized: "Maximum search depth", comment: "Accessibility label for maximum search depth."))
+        minimumSizeField.setAccessibilityLabel(String(localized: "Minimum file size", comment: "Accessibility label for minimum file size."))
+        maximumSizeField.setAccessibilityLabel(String(localized: "Maximum file size", comment: "Accessibility label for maximum file size."))
+        sizeUnitChoice.setAccessibilityLabel(String(localized: "File size unit", comment: "Accessibility label for the search file size unit."))
+        modifiedAfterField.setAccessibilityLabel(String(localized: "Modified after date", comment: "Accessibility label for the search lower modification date."))
+        modifiedBeforeField.setAccessibilityLabel(String(localized: "Modified before date", comment: "Accessibility label for the search upper modification date."))
+        notOlderField.setAccessibilityLabel(String(localized: "Maximum file age", comment: "Accessibility label for filtering by file age."))
+        ageUnitChoice.setAccessibilityLabel(String(localized: "File age unit", comment: "Accessibility label for the search file age unit."))
         nameRegexField.placeholderString = String(localized: "Filename regex", comment: "Search field placeholder for a filename regular expression.")
         depthField.placeholderString = String(localized: "Unlimited", comment: "Search depth placeholder indicating no limit.")
         minimumSizeField.placeholderString = String(localized: "Any", comment: "Search size placeholder indicating no minimum.")
@@ -356,7 +385,12 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         searchArchivesButton.isEnabled = !searching && modeChoice.selectedSegment == 0
         searchButton.isEnabled = !searching
         cancelButton.isEnabled = searching
-        if searching { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
+        if searching {
+            progress.startAnimation(nil)
+            announce(String(localized: "Search started.", comment: "Announcement when a file search begins."))
+        } else {
+            progress.stopAnimation(nil)
+        }
     }
 
     @objc private func startSearch(_ sender: Any?) {
@@ -473,6 +507,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                     (skippedArchiveEntries > 0 ? String(localized: " · \(skippedArchiveEntries) large archive entries skipped (>16 MiB)", comment: "Search status with number of skipped large archive entries.") : "") +
                     issueSummary
                 status.toolTip = report.issues.map { "\($0.url.path): \($0.message)" }.joined(separator: "\n")
+                announce(status.stringValue)
                 searchTask = nil
                 completedSearchGeneration &+= 1
                 publishReadiness()
@@ -481,6 +516,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 progressRelay.finish()
                 setSearching(false)
                 status.stringValue = String(localized: "Search stopped.", comment: "Status after stopping a search.")
+                announce(status.stringValue)
                 searchTask = nil
                 completedSearchGeneration &+= 1
                 publishReadiness()
@@ -489,11 +525,16 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                 progressRelay.finish()
                 setSearching(false)
                 status.stringValue = String(localized: "Search failed: \(error.localizedDescription)", comment: "Search failure status with its reason.")
+                announce(status.stringValue)
                 searchTask = nil
                 completedSearchGeneration &+= 1
                 publishReadiness()
             }
         }
+    }
+
+    private func announce(_ message: String) {
+        NSAccessibility.post(element: status, notification: .announcementRequested, userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
     }
 
     private func selectedSearchRoots() -> [URL] {
