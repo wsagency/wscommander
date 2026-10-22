@@ -15,6 +15,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Improved accessibility in secondary windows with localized control and table labels, keyboard focus order, and announcements for search, rename previews, and operation results; added a no-TCC in-process AppKit hierarchy and key-view audit. No live VoiceOver session was observed; main-window and pane work remains phase 2.
 - Extracted branch listing, Quick Look panel lifecycle, drag/drop, tab-strip controls, and location popup behavior into pane adapters.
 - Added English and Croatian String Catalog resources and localized secondary windows, file utilities, directory tree, command line, and user command controls. Main-window and pane strings remain scheduled for phase 2.
+- Removed the obsolete pane table-configuration wrapper now that `FullPanePresentationAdapter` owns table rendering and column updates.
 - Localized Core file comparison, file encoding, and shell execution errors in English and Croatian.
 - Localized Core file-operation, file utility, and link-creation errors in English and Croatian.
 - Removed duplicate keys from the localization catalog.

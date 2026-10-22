@@ -264,10 +264,6 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private func refreshCollectionPresentation() {
         collectionPresentation.render(presentationSnapshot())
     }
-    private func configureTableColumns() {
-        guard isViewLoaded else { return }
-        refreshFullPresentation()
-    }
 
     deinit {
         listingTask?.cancel()
@@ -904,7 +900,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         cancelBranchView()
         cancelThumbnailRequests()
         metadataLoader.invalidateRequests()
-        configureTableColumns()
+        refreshFullPresentation()
         listingTask?.cancel()
         stopWatching()
         listingModel.setNavigation(tabs.activeNavigation)
@@ -1244,7 +1240,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 let didChangeLocation = listingModel.navigation.location != tabs.activeNavigation.location
                 tabs.activeNavigation = listingModel.navigation
                 if didChangeLocation {
-                    configureTableColumns()
+                    refreshFullPresentation()
                     refreshVolumeCapacity(for: navigation.location)
                     updatePathDisplay()
                     updateTabStrip()
