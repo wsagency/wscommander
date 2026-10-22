@@ -2,7 +2,24 @@
   "sourceLanguage" : "en",
   "strings" : {
     "Open in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori u Wscommanderu" } } } },
-    "Reveal in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u Wscommanderu" } } } }
+    "Reveal in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u Wscommanderu" } } } },
+    "NSLocalNetworkUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Find nearby file servers advertised on your local network."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pronađite obližnje datotečne poslužitelje oglašene na lokalnoj mreži."
+          }
+        }
+      }
+    }
   },
   "version" : "1.0"
 }

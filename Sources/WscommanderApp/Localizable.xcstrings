@@ -1073,6 +1073,261 @@
     "%1$@ free of %2$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "slobodno %1$@ od %2$@" } } } },
     "%1$@ · %2$@ · %3$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ · %2$@ · %3$@" } } } },
     "Archive.zip" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Arhiva.zip" } } } }
+    "Nearby": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nearby"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obližnji"
+          }
+        }
+      }
+    },
+    "Browse": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Browse"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pretraži"
+          }
+        }
+      }
+    },
+    "Nearby servers": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nearby servers"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obližnji poslužitelji"
+          }
+        }
+      }
+    },
+    "Searching the local network…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Searching the local network…"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pretraživanje lokalne mreže…"
+          }
+        }
+      }
+    },
+    "No nearby servers found. Check that your server is advertising Bonjour services.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No nearby servers found. Check that your server is advertising Bonjour services."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nisu pronađeni obližnji poslužitelji. Provjerite oglašava li vaš poslužitelj Bonjour usluge."
+          }
+        }
+      }
+    },
+    "Select a nearby server to connect.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Select a nearby server to connect."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odaberite obližnji poslužitelj za povezivanje."
+          }
+        }
+      }
+    },
+    "Resolving nearby server…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Resolving nearby server…"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Razrješavanje obližnjeg poslužitelja…"
+          }
+        }
+      }
+    },
+    "This nearby server is no longer available. Browse again and select a current result.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This nearby server is no longer available. Browse again and select a current result."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ovaj obližnji poslužitelj više nije dostupan. Ponovno pretražite i odaberite aktualni rezultat."
+          }
+        }
+      }
+    },
+    "Could not resolve this nearby server in time. Check that it is online and try Browse again.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Could not resolve this nearby server in time. Check that it is online and try Browse again."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obližnji poslužitelj nije razriješen na vrijeme. Provjerite je li dostupan i ponovno pokrenite pretraživanje."
+          }
+        }
+      }
+    },
+    "The nearby server did not provide a usable host address. Try connecting by entering its address.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The nearby server did not provide a usable host address. Try connecting by entering its address."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obližnji poslužitelj nije dao valjanu adresu. Pokušajte se povezati ručnim unosom adrese."
+          }
+        }
+      }
+    },
+    "Nearby service entry: %@ · %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nearby service entry: %@ · %@"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Obližnja usluga: %@ · %@"
+          }
+        }
+      }
+    },
+    "Nearby service details for %@: %@": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nearby service details for %@: %@"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pojedinosti obližnje usluge za %@: %@"
+          }
+        }
+      }
+    },
+    "Choose a service type to connect.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a service type to connect."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odaberite vrstu usluge za povezivanje."
+          }
+        }
+      }
+    },
+    "Choose a service…": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Choose a service…"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Odaberite uslugu…"
+          }
+        }
+      }
+    },
+    "Service type": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Service type"
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vrsta usluge"
+          }
+        }
+      }
+    }
   },
   "version" : "1.0"
 }

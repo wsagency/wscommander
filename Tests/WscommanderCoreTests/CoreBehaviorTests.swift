@@ -673,3 +673,47 @@ final class PaneStatusModelTests: XCTestCase {
         XCTAssertEqual(summary.toolTip, "/tmp/private")
     }
 }
+
+final class BonjourDiscoveryModelTests: XCTestCase {
+    private struct FakeBrowser {
+        mutating func publish(_ additions: [BonjourServiceRecord], removing removals: [BonjourServiceRecord] = [], to state: inout NearbyServersState) {
+            state.apply(additions, removing: removals)
+        }
+    }
+
+    func testBonjourTypeSchemeAndURLFormatting() throws {
+        XCTAssertEqual(BonjourServerProtocol.smb.displayScheme, "smb")
+        XCTAssertEqual(BonjourServerProtocol.afp.displayScheme, "afp")
+        XCTAssertEqual(BonjourServerProtocol.webdav.displayScheme, "http")
+        XCTAssertEqual(BonjourServerProtocol.webdavs.displayScheme, "https")
+        XCTAssertEqual(BonjourServerProtocol.sftp.displayScheme, "sftp")
+        XCTAssertEqual(BonjourServerProtocol.ssh.displayScheme, "sftp")
+        XCTAssertEqual(BonjourServerProtocol.ftp.displayScheme, "ftp")
+        XCTAssertEqual(BonjourAddressFormatter.url(for: .smb, host: "nas.local", port: 445)?.absoluteString, "smb://nas.local/")
+        XCTAssertEqual(BonjourAddressFormatter.url(for: .smb, host: "nas.local", port: 1445)?.absoluteString, "smb://nas.local:1445/")
+        XCTAssertEqual(BonjourAddressFormatter.url(for: .afp, host: "nas.local", port: 548)?.absoluteString, "afp://nas.local/")
+        XCTAssertEqual(BonjourAddressFormatter.url(for: .webdav, host: "nas.local", port: 8080)?.absoluteString, "http://nas.local:8080/")
+        XCTAssertEqual(BonjourAddressFormatter.url(for: .webdavs, host: "nas.local", port: 443)?.absoluteString, "https://nas.local/")
+        XCTAssertEqual(BonjourAddressFormatter.url(for: .smb, host: "fe80::1", port: 445)?.absoluteString, "smb://[fe80::1]/")
+        XCTAssertEqual(BonjourAddressFormatter.url(for: .smb, host: "File server Ω.local", port: 445)?.absoluteString, "smb://File%20server%20%CE%A9.local/")
+    }
+
+    func testNearbyServerGroupingAndLiveAddRemoveUpdateState() throws {
+        let smb = BonjourServiceRecord(name: "NAS", domain: "local.", type: .smb)
+        let webdav = BonjourServiceRecord(name: "NAS", domain: "local.", type: .webdav)
+        let other = BonjourServiceRecord(name: "Backup", domain: "local.", type: .sftp)
+        var state = NearbyServersState()
+        var browser = FakeBrowser()
+        browser.publish([smb, other], to: &state)
+        XCTAssertEqual(state.servers.count, 2)
+        browser.publish([webdav], to: &state)
+        let nas = try XCTUnwrap(state.servers.first { $0.name == "NAS" })
+        XCTAssertEqual(nas.services, [.smb, .webdav])
+        browser.publish([], removing: [smb], to: &state)
+        XCTAssertEqual(try XCTUnwrap(state.servers.first { $0.name == "NAS" }).services, [.webdav])
+        browser.publish([], removing: [webdav], to: &state)
+        XCTAssertEqual(state.servers.map(\.name), ["Backup"])
+        browser.publish([BonjourServiceRecord(name: "NAS", domain: "local.", type: .smb)], to: &state)
+        XCTAssertEqual(state.servers.count, 2)
+    }
+}

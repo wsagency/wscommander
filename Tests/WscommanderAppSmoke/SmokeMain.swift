@@ -246,6 +246,7 @@ enum WscommanderAppSmoke {
 
 
             let appDelegate = AppDelegate()
+            appDelegate.networkNearbyBrowserFactory = { FakeNearbyServiceBrowser() }
             appDelegate.applicationLauncher = RecordingApplicationLauncher()
             appDelegate.remoteFileSystemFactory = { profile in
                 SFTPClient(profile: profile, transport: SmokeSFTPTransport(root: remoteRoot))
@@ -253,6 +254,7 @@ enum WscommanderAppSmoke {
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
             if requestedPhase == nil { try runBatchRenameEndToEndSmoke(home: home) }
+            try runNetworkNearbySmoke()
             let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation,
                                     rightPath: rightLocation, targetPath: targetLocation,
                                     archiveURL: archiveURL, tarGzipArchiveURL: tarGzipArchiveURL,
@@ -7466,7 +7468,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
                                     presetFileURL: auditRoot.appendingPathComponent("presets.json"),
                                     lastSettingsFileURL: auditRoot.appendingPathComponent("rename.json")),
         NetworkConnectionWindowController(recentStore: RecentServersStore(fileURL: auditRoot.appendingPathComponent("recent.json")),
-                                          mountOperation: { _, _ in [] }),
+                                          mountOperation: { _, _ in [] }, nearbyBrowser: FakeNearbyServiceBrowser()),
         RemoteConnectionWindowController(profiles: []),
         HotlistEditorWindowController(storeURL: auditRoot.appendingPathComponent("hotlist.json")),
         UtilitySyncResultsWindowController(
@@ -7733,4 +7735,95 @@ private func findSmokeView(_ identifier: String, in root: NSView) -> NSView? {
         if let found = findSmokeView(identifier, in: child) { return found }
     }
     return nil
+}
+
+@MainActor
+private final class FakeNearbyServiceBrowser: NearbyServiceBrowsing {
+    let records = [
+        BonjourServiceRecord(name: "SMB Server", domain: "local.", type: .smb),
+        BonjourServiceRecord(name: "SSH Server", domain: "local.", type: .sftp)
+    ]
+    private(set) var stopped = false
+    private(set) var startCount = 0
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) { startCount += 1; update(records) }
+    func stop() { stopped = true }
+    func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService {
+        ResolvedNearbyService(host: record.type == .smb ? "smb.example.local" : "sftp.example.local",
+                              port: record.type == .smb ? 445 : 2222)
+    }
+}
+
+@MainActor
+private func runNetworkNearbySmoke() throws {
+    guard let executableURL = Bundle.main.executableURL,
+          let appBundle = Bundle(url: executableURL.deletingLastPathComponent().appendingPathComponent("Wscommander.app")),
+          let info = appBundle.infoDictionary,
+          info["NSLocalNetworkUsageDescription"] as? String != nil,
+          (info["NSBonjourServices"] as? [String]) == BonjourServerProtocol.allCases.map(\.rawValue) else {
+        throw NSError(domain: "WscommanderNearbySmoke", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "The app bundle is missing local-network privacy keys or Bonjour service declarations."])
+    }
+    let fake = FakeNearbyServiceBrowser()
+    let controller = NetworkConnectionWindowController(
+        recentStore: RecentServersStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)),
+        mountOperation: { _, _ in [] }, nearbyBrowser: fake
+    )
+    let sheetParent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 280),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+    sheetParent.makeKeyAndOrderFront(nil)
+    defer { sheetParent.close() }
+    controller.present(asSheetFor: sheetParent)
+    guard let content = controller.window?.contentView,
+          let browse = findSmokeView("network-browse-nearby", in: content) as? NSButton,
+          let table = findSmokeView("network-nearby-servers", in: content) as? NSTableView else {
+        throw NSError(domain: "WscommanderNearbySmoke", code: 2,
+                      userInfo: [NSLocalizedDescriptionKey: "Connect to Server did not expose the injected Nearby controls."])
+    }
+    browse.performClick(nil)
+    let deadline = Date().addingTimeInterval(5)
+    while table.numberOfRows != 2 && Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    guard table.numberOfRows == 2 else {
+        throw NSError(domain: "WscommanderNearbySmoke", code: 3,
+                      userInfo: [NSLocalizedDescriptionKey: "The fake Bonjour browser results were not published into the Nearby list."])
+    }
+    table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+    let smbDeadline = Date().addingTimeInterval(5)
+    while controller.addressField.stringValue.isEmpty && Date() < smbDeadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    guard controller.addressField.stringValue == "smb://smb.example.local/" else {
+        throw NSError(domain: "WscommanderNearbySmoke", code: 4,
+                      userInfo: [NSLocalizedDescriptionKey: "Selecting the fake SMB result did not fill its resolved URL."])
+    }
+    var remoteController: RemoteConnectionWindowController?
+    controller.onRemoteServiceSelected = { type, resolved in
+        let remote = RemoteConnectionWindowController(profiles: [])
+        remote.prefillNearbyServer(host: resolved.host, port: resolved.port, protocolKind: type)
+        remoteController = remote
+        remote.showWindow(nil)
+    }
+    table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+    let sftpDeadline = Date().addingTimeInterval(5)
+    while remoteController == nil && Date() < sftpDeadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    guard let remoteController, let remoteContent = remoteController.window?.contentView,
+          (findSmokeView("remote-host", in: remoteContent) as? NSTextField)?.stringValue == "sftp.example.local",
+          (findSmokeView("remote-port", in: remoteContent) as? NSTextField)?.stringValue == "2222" else {
+        throw NSError(domain: "WscommanderNearbySmoke", code: 5,
+                      userInfo: [NSLocalizedDescriptionKey: "Selecting the fake SFTP result did not open a prefilled remote connection window."])
+    }
+    remoteController.close()
+    controller.cancelButton.performClick(nil)
+    let dismissalDeadline = Date().addingTimeInterval(5)
+    while sheetParent.attachedSheet != nil && Date() < dismissalDeadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    guard sheetParent.attachedSheet == nil, fake.startCount == 1, fake.stopped else {
+        throw NSError(domain: "WscommanderNearbySmoke", code: 6,
+                      userInfo: [NSLocalizedDescriptionKey: "Closing Connect to Server did not stop Bonjour browsing."])
+    }
+    print("SMOKE PASS: Bonjour nearby discovery used the injected fake browser and prefilled SMB/SFTP routes")
 }

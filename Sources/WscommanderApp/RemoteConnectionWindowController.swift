@@ -50,6 +50,16 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
+    func prefillNearbyServer(host: String, port: UInt16, protocolKind: BonjourServerProtocol) {
+        saved.selectItem(at: 0)
+        selectSavedProfile(nil)
+        protocolPicker.selectItem(at: protocolKind == .ftp ? 0 : 1)
+        protocolChanged(nil)
+        self.host.stringValue = host
+        self.port.stringValue = String(port)
+        window?.makeFirstResponder(self.host)
+    }
+
     private func buildContent() {
         guard let window, let content = window.contentView else { return }
         saved.addItem(withTitle: String(localized: "New Connection", comment: "Start creating a new remote connection profile."))

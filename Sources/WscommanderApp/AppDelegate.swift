@@ -7,6 +7,7 @@ import Darwin
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSToolbarDelegate, UserCommandContextProvider {
     var applicationLauncher: any ExternalApplicationLaunching = WorkspaceApplicationLauncher()
+    var networkNearbyBrowserFactory: () -> any NearbyServiceBrowsing = { BonjourNearbyServiceBrowser() }
     var networkVolumeMountOperation: NetworkConnectionWindowController.MountOperation = { address, allowUserInteraction in
         try await NetworkVolumeMounter().mount(address, allowUserInteraction: allowUserInteraction)
     }
@@ -490,8 +491,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let recentURL = networkRecentServersFileURL ?? support.appendingPathComponent("recent-network-servers.json")
         let controller = NetworkConnectionWindowController(
             recentStore: RecentServersStore(fileURL: recentURL),
-            mountOperation: networkVolumeMountOperation
+            mountOperation: networkVolumeMountOperation, nearbyBrowser: networkNearbyBrowserFactory()
         )
+        controller.onRemoteServiceSelected = { [weak self] type, resolved in
+            guard let self else { return }
+            self.showRemoteConnectionWindow()
+            self.remoteConnectionWindowController?.prefillNearbyServer(
+                host: resolved.host, port: resolved.port, protocolKind: type
+            )
+        }
         controller.onMounted = { [weak self] mountURL in
             guard let self else { return }
             activePane.goToLocation(.local(mountURL))

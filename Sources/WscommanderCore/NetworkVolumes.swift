@@ -201,3 +201,106 @@ public struct RecentServersStore {
         try data.write(to: fileURL, options: .atomic)
     }
 }
+
+public enum BonjourServerProtocol: String, CaseIterable, Sendable {
+    case smb = "_smb._tcp"
+    case afp = "_afpovertcp._tcp"
+    case webdav = "_webdav._tcp"
+    case webdavs = "_webdavs._tcp"
+    case sftp = "_sftp-ssh._tcp"
+    case ssh = "_ssh._tcp"
+    case ftp = "_ftp._tcp"
+
+    public var displayScheme: String {
+        switch self {
+        case .smb: "smb"
+        case .afp: "afp"
+        case .webdav: "http"
+        case .webdavs: "https"
+        case .sftp, .ssh: "sftp"
+        case .ftp: "ftp"
+        }
+    }
+
+    public var defaultPort: UInt16 {
+        switch self {
+        case .smb: 445
+        case .afp: 548
+        case .webdav: 80
+        case .webdavs: 443
+        case .sftp, .ssh: 22
+        case .ftp: 21
+        }
+    }
+
+    public var usesRemoteConnectionWindow: Bool { self == .sftp || self == .ssh || self == .ftp }
+}
+
+public struct BonjourServiceRecord: Hashable, Sendable {
+    public let name: String
+    public let domain: String
+    public let type: BonjourServerProtocol
+
+    public init(name: String, domain: String = "local.", type: BonjourServerProtocol) {
+        self.name = name
+        self.domain = domain
+        self.type = type
+    }
+
+    public var identity: String { "\(name.lowercased()).\(domain.lowercased())" }
+}
+
+public struct NearbyServer: Hashable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let domain: String
+    public let services: Set<BonjourServerProtocol>
+
+    fileprivate init(record: BonjourServiceRecord, services: Set<BonjourServerProtocol>) {
+        id = record.identity
+        name = record.name
+        domain = record.domain
+        self.services = services
+    }
+}
+
+public struct NearbyServersState: Sendable {
+    private var records: [String: Set<BonjourServerProtocol>] = [:]
+    private var representatives: [String: BonjourServiceRecord] = [:]
+
+    public init() {}
+
+    public mutating func apply(_ changes: [BonjourServiceRecord], removing removed: [BonjourServiceRecord] = []) {
+        for record in removed {
+            let key = record.identity
+            records[key]?.remove(record.type)
+            if records[key]?.isEmpty == true {
+                records.removeValue(forKey: key)
+                representatives.removeValue(forKey: key)
+            }
+        }
+        for record in changes {
+            let key = record.identity
+            records[key, default: []].insert(record.type)
+            representatives[key] = record
+        }
+    }
+
+    public var servers: [NearbyServer] {
+        records.compactMap { key, services in
+            guard let record = representatives[key] else { return nil }
+            return NearbyServer(record: record, services: services)
+        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+}
+
+public enum BonjourAddressFormatter {
+    public static func url(for type: BonjourServerProtocol, host: String, port: UInt16) -> URL? {
+        let host = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let authorityHost = host.contains(":") ? "[\(host)]" : host.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed)
+        guard let authorityHost else { return nil }
+        let portSuffix = port == type.defaultPort ? "" : ":\(port)"
+        let path = type.usesRemoteConnectionWindow ? "" : "/"
+        return URL(string: "\(type.displayScheme)://\(authorityHost)\(portSuffix)\(path)")
+    }
+}
