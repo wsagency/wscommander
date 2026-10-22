@@ -86,29 +86,33 @@ public struct BLAKE3: Sendable {
     private var chunk = [UInt8]()
     private var chunkCounter: UInt64 = 0
     private var stack = [[UInt32]]()
-    public init() { chunk.reserveCapacity(1024) }
+    public init() { chunk.reserveCapacity(4096) }
 
     public mutating func update(_ input: UnsafeRawBufferPointer) {
         let bytes = input.bindMemory(to: UInt8.self)
         var offset = 0
         while offset < bytes.count {
-            if chunk.count == 1024 { pushChunk() }
-            let amount = min(1024 - chunk.count, bytes.count - offset)
-            chunk.append(contentsOf: bytes[offset..<(offset+amount)])
+            if chunk.count == 4096 { processChunks(4) }
+            let amount = min(4096 - chunk.count, bytes.count - offset)
+            chunk.append(contentsOf: bytes[offset..<(offset + amount)])
             offset += amount
         }
     }
     public mutating func update(_ data: Data) { data.withUnsafeBytes { update($0) } }
 
     public mutating func finalize() -> [UInt8] {
+        while chunk.count > 1024 {
+            let completedChunks = min(4, (chunk.count - 1) / 1024)
+            processChunks(completedChunks)
+        }
         var output = chunkOutput(chunk, counter: chunkCounter)
         var parents = stack
         while let left = parents.popLast() { output = parentOutput(left, output.chainingValue) }
         return output.rootBytes(32)
     }
 
-    private mutating func pushChunk() {
-        var cv = chunkOutput(chunk, counter: chunkCounter).chainingValue
+    private mutating func pushCV(_ input: [UInt32]) {
+        var cv = input
         chunkCounter += 1
         var total = chunkCounter
         while total & 1 == 0 {
@@ -116,7 +120,45 @@ public struct BLAKE3: Sendable {
             total >>= 1
         }
         stack.append(cv)
-        chunk.removeAll(keepingCapacity: true)
+    }
+
+    private mutating func processChunks(_ count: Int) {
+        precondition((1...4).contains(count) && chunk.count >= count * 1024)
+        let iv = Self.iv
+        var cv = (0..<8).map { SIMD4<UInt32>(repeating: iv[$0]) }
+        var state = [SIMD4<UInt32>](repeating: SIMD4<UInt32>(repeating: 0), count: 16)
+        var message = [SIMD4<UInt32>](repeating: SIMD4<UInt32>(repeating: 0), count: 16)
+        var countersLow = SIMD4<UInt32>(repeating: 0)
+        var countersHigh = SIMD4<UInt32>(repeating: 0)
+        for lane in 0..<count {
+            let value = chunkCounter + UInt64(lane)
+            countersLow[lane] = UInt32(truncatingIfNeeded: value)
+            countersHigh[lane] = UInt32(truncatingIfNeeded: value >> 32)
+        }
+        for blockIndex in 0..<16 {
+            for wordIndex in 0..<16 {
+                var word = SIMD4<UInt32>(repeating: 0)
+                for lane in 0..<count {
+                    let offset = lane * 1024 + blockIndex * 64 + wordIndex * 4
+                    word[lane] = UInt32(chunk[offset]) | UInt32(chunk[offset + 1]) << 8 | UInt32(chunk[offset + 2]) << 16 | UInt32(chunk[offset + 3]) << 24
+                }
+                message[wordIndex] = word
+            }
+            Self.compressFourChunks(
+                chainingValues: &cv,
+                state: &state,
+                message: message,
+                countersLow: countersLow,
+                countersHigh: countersHigh,
+                flags: (blockIndex == 0 ? 1 : 0) | (blockIndex == 15 ? 2 : 0)
+            )
+        }
+        for lane in 0..<count {
+            var scalarCV = [UInt32](repeating: 0, count: 8)
+            for word in 0..<8 { scalarCV[word] = cv[word][lane] }
+            pushCV(scalarCV)
+        }
+        chunk.removeSubrange(0..<(count * 1024))
     }
 
     private struct Output {
@@ -170,37 +212,557 @@ public struct BLAKE3: Sendable {
         return result
     }
     private static let iv: [UInt32] = [0x6A09E667,0xBB67AE85,0x3C6EF372,0xA54FF53A,0x510E527F,0x9B05688C,0x1F83D9AB,0x5BE0CD19]
-    private static func compress(_ cv: [UInt32], _ block: SIMD16<UInt32>, _ counter: UInt64, _ blockLen: UInt32, _ flags: UInt32) -> SIMD16<UInt32> {
-        var s = SIMD16<UInt32>(repeating: 0)
-        for i in 0..<8 { s[i] = cv[i] }
-        s[8] = iv[0]; s[9] = iv[1]; s[10] = iv[2]; s[11] = iv[3]
-        s[12] = UInt32(truncatingIfNeeded: counter)
-        s[13] = UInt32(truncatingIfNeeded: counter >> 32)
-        s[14] = blockLen
-        s[15] = flags
-        let m = block
-        func g(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ x: UInt32, _ y: UInt32, _ s: inout SIMD16<UInt32>) {
-            s[a] = s[a] &+ s[b] &+ x; s[d] = (s[d] ^ s[a]).rotateRight(16)
-            s[c] = s[c] &+ s[d]; s[b] = (s[b] ^ s[c]).rotateRight(12)
-            s[a] = s[a] &+ s[b] &+ y; s[d] = (s[d] ^ s[a]).rotateRight(8)
-            s[c] = s[c] &+ s[d]; s[b] = (s[b] ^ s[c]).rotateRight(7)
+    private static let messageSchedule: [[Int]] = [[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],[2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8],[3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1],[10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6],[12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4],[9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7],[11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13]]
+
+    private static func rotateRight(_ value: SIMD4<UInt32>, _ amount: UInt32) -> SIMD4<UInt32> {
+        (value &>> SIMD4<UInt32>(repeating: amount)) | (value &<< SIMD4<UInt32>(repeating: 32 - amount))
+    }
+
+    @inline(__always) private static func mix(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ x: SIMD4<UInt32>, _ y: SIMD4<UInt32>, _ state: inout [SIMD4<UInt32>]) {
+        state[a] = state[a] &+ state[b] &+ x
+        state[d] = rotateRight(state[d] ^ state[a], 16)
+        state[c] = state[c] &+ state[d]
+        state[b] = rotateRight(state[b] ^ state[c], 12)
+        state[a] = state[a] &+ state[b] &+ y
+        state[d] = rotateRight(state[d] ^ state[a], 8)
+        state[c] = state[c] &+ state[d]
+        state[b] = rotateRight(state[b] ^ state[c], 7)
+    }
+
+    private static func compressFourChunks(
+        chainingValues: inout [SIMD4<UInt32>],
+        state: inout [SIMD4<UInt32>],
+        message: [SIMD4<UInt32>],
+        countersLow: SIMD4<UInt32>,
+        countersHigh: SIMD4<UInt32>,
+        flags: UInt32
+    ) {
+        for i in 0..<8 { state[i] = chainingValues[i] }
+        let iv = Self.iv
+        state[8] = SIMD4(repeating: iv[0]); state[9] = SIMD4(repeating: iv[1])
+        state[10] = SIMD4(repeating: iv[2]); state[11] = SIMD4(repeating: iv[3])
+        state[12] = countersLow; state[13] = countersHigh
+        state[14] = SIMD4(repeating: 64); state[15] = SIMD4(repeating: flags)
+        for round in 0..<7 {
+            let p = Self.messageSchedule[round]
+            mix(0,4,8,12,message[p[0]],message[p[1]],&state)
+            mix(1,5,9,13,message[p[2]],message[p[3]],&state)
+            mix(2,6,10,14,message[p[4]],message[p[5]],&state)
+            mix(3,7,11,15,message[p[6]],message[p[7]],&state)
+            mix(0,5,10,15,message[p[8]],message[p[9]],&state)
+            mix(1,6,11,12,message[p[10]],message[p[11]],&state)
+            mix(2,7,8,13,message[p[12]],message[p[13]],&state)
+            mix(3,4,9,14,message[p[14]],message[p[15]],&state)
         }
-g(0,4,8,12,m[0],m[1],&s); g(1,5,9,13,m[2],m[3],&s); g(2,6,10,14,m[4],m[5],&s); g(3,7,11,15,m[6],m[7],&s); g(0,5,10,15,m[8],m[9],&s); g(1,6,11,12,m[10],m[11],&s); g(2,7,8,13,m[12],m[13],&s); g(3,4,9,14,m[14],m[15],&s)
-        g(0,4,8,12,m[2],m[6],&s); g(1,5,9,13,m[3],m[10],&s); g(2,6,10,14,m[7],m[0],&s); g(3,7,11,15,m[4],m[13],&s); g(0,5,10,15,m[1],m[11],&s); g(1,6,11,12,m[12],m[5],&s); g(2,7,8,13,m[9],m[14],&s); g(3,4,9,14,m[15],m[8],&s)
-        g(0,4,8,12,m[3],m[4],&s); g(1,5,9,13,m[10],m[12],&s); g(2,6,10,14,m[13],m[2],&s); g(3,7,11,15,m[7],m[14],&s); g(0,5,10,15,m[6],m[5],&s); g(1,6,11,12,m[9],m[0],&s); g(2,7,8,13,m[11],m[15],&s); g(3,4,9,14,m[8],m[1],&s)
-        g(0,4,8,12,m[10],m[7],&s); g(1,5,9,13,m[12],m[9],&s); g(2,6,10,14,m[14],m[3],&s); g(3,7,11,15,m[13],m[15],&s); g(0,5,10,15,m[4],m[0],&s); g(1,6,11,12,m[11],m[2],&s); g(2,7,8,13,m[5],m[8],&s); g(3,4,9,14,m[1],m[6],&s)
-        g(0,4,8,12,m[12],m[13],&s); g(1,5,9,13,m[9],m[11],&s); g(2,6,10,14,m[15],m[10],&s); g(3,7,11,15,m[14],m[8],&s); g(0,5,10,15,m[7],m[2],&s); g(1,6,11,12,m[5],m[3],&s); g(2,7,8,13,m[0],m[1],&s); g(3,4,9,14,m[6],m[4],&s)
-        g(0,4,8,12,m[9],m[14],&s); g(1,5,9,13,m[11],m[5],&s); g(2,6,10,14,m[8],m[12],&s); g(3,7,11,15,m[15],m[1],&s); g(0,5,10,15,m[13],m[3],&s); g(1,6,11,12,m[0],m[10],&s); g(2,7,8,13,m[2],m[6],&s); g(3,4,9,14,m[4],m[7],&s)
-        g(0,4,8,12,m[11],m[15],&s); g(1,5,9,13,m[5],m[0],&s); g(2,6,10,14,m[1],m[9],&s); g(3,7,11,15,m[8],m[6],&s); g(0,5,10,15,m[14],m[10],&s); g(1,6,11,12,m[2],m[12],&s); g(2,7,8,13,m[3],m[4],&s); g(3,4,9,14,m[7],m[13],&s)
-        for i in 0..<8 { s[i] ^= s[i+8] }
-        for i in 8..<16 { s[i] ^= cv[i-8] }
-        return s
+        for i in 0..<8 { chainingValues[i] = state[i] ^ state[i+8] }
+    }
+
+    private static func compress(_ cv: [UInt32], _ block: SIMD16<UInt32>, _ counter: UInt64, _ blockLen: UInt32, _ flags: UInt32) -> SIMD16<UInt32> {
+        let iv = Self.iv
+        var v0 = cv[0]
+        var v1 = cv[1]
+        var v2 = cv[2]
+        var v3 = cv[3]
+        var v4 = cv[4]
+        var v5 = cv[5]
+        var v6 = cv[6]
+        var v7 = cv[7]
+        var v8 = iv[0]
+        var v9 = iv[1]
+        var v10 = iv[2]
+        var v11 = iv[3]
+        var v12 = UInt32(truncatingIfNeeded: counter)
+        var v13 = UInt32(truncatingIfNeeded: counter >> 32)
+        var v14 = blockLen
+        var v15 = flags
+        let m0 = block[0]
+        let m1 = block[1]
+        let m2 = block[2]
+        let m3 = block[3]
+        let m4 = block[4]
+        let m5 = block[5]
+        let m6 = block[6]
+        let m7 = block[7]
+        let m8 = block[8]
+        let m9 = block[9]
+        let m10 = block[10]
+        let m11 = block[11]
+        let m12 = block[12]
+        let m13 = block[13]
+        let m14 = block[14]
+        let m15 = block[15]
+        v0 = v0 &+ v4 &+ m0
+        v12 = (v12 ^ v0).rotateRight(16)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(12)
+        v0 = v0 &+ v4 &+ m1
+        v12 = (v12 ^ v0).rotateRight(8)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(7)
+        v1 = v1 &+ v5 &+ m2
+        v13 = (v13 ^ v1).rotateRight(16)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(12)
+        v1 = v1 &+ v5 &+ m3
+        v13 = (v13 ^ v1).rotateRight(8)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(7)
+        v2 = v2 &+ v6 &+ m4
+        v14 = (v14 ^ v2).rotateRight(16)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(12)
+        v2 = v2 &+ v6 &+ m5
+        v14 = (v14 ^ v2).rotateRight(8)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(7)
+        v3 = v3 &+ v7 &+ m6
+        v15 = (v15 ^ v3).rotateRight(16)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(12)
+        v3 = v3 &+ v7 &+ m7
+        v15 = (v15 ^ v3).rotateRight(8)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(7)
+        v0 = v0 &+ v5 &+ m8
+        v15 = (v15 ^ v0).rotateRight(16)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(12)
+        v0 = v0 &+ v5 &+ m9
+        v15 = (v15 ^ v0).rotateRight(8)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(7)
+        v1 = v1 &+ v6 &+ m10
+        v12 = (v12 ^ v1).rotateRight(16)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(12)
+        v1 = v1 &+ v6 &+ m11
+        v12 = (v12 ^ v1).rotateRight(8)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(7)
+        v2 = v2 &+ v7 &+ m12
+        v13 = (v13 ^ v2).rotateRight(16)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(12)
+        v2 = v2 &+ v7 &+ m13
+        v13 = (v13 ^ v2).rotateRight(8)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(7)
+        v3 = v3 &+ v4 &+ m14
+        v14 = (v14 ^ v3).rotateRight(16)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(12)
+        v3 = v3 &+ v4 &+ m15
+        v14 = (v14 ^ v3).rotateRight(8)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(7)
+        v0 = v0 &+ v4 &+ m2
+        v12 = (v12 ^ v0).rotateRight(16)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(12)
+        v0 = v0 &+ v4 &+ m6
+        v12 = (v12 ^ v0).rotateRight(8)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(7)
+        v1 = v1 &+ v5 &+ m3
+        v13 = (v13 ^ v1).rotateRight(16)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(12)
+        v1 = v1 &+ v5 &+ m10
+        v13 = (v13 ^ v1).rotateRight(8)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(7)
+        v2 = v2 &+ v6 &+ m7
+        v14 = (v14 ^ v2).rotateRight(16)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(12)
+        v2 = v2 &+ v6 &+ m0
+        v14 = (v14 ^ v2).rotateRight(8)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(7)
+        v3 = v3 &+ v7 &+ m4
+        v15 = (v15 ^ v3).rotateRight(16)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(12)
+        v3 = v3 &+ v7 &+ m13
+        v15 = (v15 ^ v3).rotateRight(8)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(7)
+        v0 = v0 &+ v5 &+ m1
+        v15 = (v15 ^ v0).rotateRight(16)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(12)
+        v0 = v0 &+ v5 &+ m11
+        v15 = (v15 ^ v0).rotateRight(8)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(7)
+        v1 = v1 &+ v6 &+ m12
+        v12 = (v12 ^ v1).rotateRight(16)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(12)
+        v1 = v1 &+ v6 &+ m5
+        v12 = (v12 ^ v1).rotateRight(8)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(7)
+        v2 = v2 &+ v7 &+ m9
+        v13 = (v13 ^ v2).rotateRight(16)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(12)
+        v2 = v2 &+ v7 &+ m14
+        v13 = (v13 ^ v2).rotateRight(8)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(7)
+        v3 = v3 &+ v4 &+ m15
+        v14 = (v14 ^ v3).rotateRight(16)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(12)
+        v3 = v3 &+ v4 &+ m8
+        v14 = (v14 ^ v3).rotateRight(8)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(7)
+        v0 = v0 &+ v4 &+ m3
+        v12 = (v12 ^ v0).rotateRight(16)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(12)
+        v0 = v0 &+ v4 &+ m4
+        v12 = (v12 ^ v0).rotateRight(8)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(7)
+        v1 = v1 &+ v5 &+ m10
+        v13 = (v13 ^ v1).rotateRight(16)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(12)
+        v1 = v1 &+ v5 &+ m12
+        v13 = (v13 ^ v1).rotateRight(8)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(7)
+        v2 = v2 &+ v6 &+ m13
+        v14 = (v14 ^ v2).rotateRight(16)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(12)
+        v2 = v2 &+ v6 &+ m2
+        v14 = (v14 ^ v2).rotateRight(8)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(7)
+        v3 = v3 &+ v7 &+ m7
+        v15 = (v15 ^ v3).rotateRight(16)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(12)
+        v3 = v3 &+ v7 &+ m14
+        v15 = (v15 ^ v3).rotateRight(8)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(7)
+        v0 = v0 &+ v5 &+ m6
+        v15 = (v15 ^ v0).rotateRight(16)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(12)
+        v0 = v0 &+ v5 &+ m5
+        v15 = (v15 ^ v0).rotateRight(8)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(7)
+        v1 = v1 &+ v6 &+ m9
+        v12 = (v12 ^ v1).rotateRight(16)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(12)
+        v1 = v1 &+ v6 &+ m0
+        v12 = (v12 ^ v1).rotateRight(8)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(7)
+        v2 = v2 &+ v7 &+ m11
+        v13 = (v13 ^ v2).rotateRight(16)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(12)
+        v2 = v2 &+ v7 &+ m15
+        v13 = (v13 ^ v2).rotateRight(8)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(7)
+        v3 = v3 &+ v4 &+ m8
+        v14 = (v14 ^ v3).rotateRight(16)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(12)
+        v3 = v3 &+ v4 &+ m1
+        v14 = (v14 ^ v3).rotateRight(8)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(7)
+        v0 = v0 &+ v4 &+ m10
+        v12 = (v12 ^ v0).rotateRight(16)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(12)
+        v0 = v0 &+ v4 &+ m7
+        v12 = (v12 ^ v0).rotateRight(8)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(7)
+        v1 = v1 &+ v5 &+ m12
+        v13 = (v13 ^ v1).rotateRight(16)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(12)
+        v1 = v1 &+ v5 &+ m9
+        v13 = (v13 ^ v1).rotateRight(8)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(7)
+        v2 = v2 &+ v6 &+ m14
+        v14 = (v14 ^ v2).rotateRight(16)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(12)
+        v2 = v2 &+ v6 &+ m3
+        v14 = (v14 ^ v2).rotateRight(8)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(7)
+        v3 = v3 &+ v7 &+ m13
+        v15 = (v15 ^ v3).rotateRight(16)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(12)
+        v3 = v3 &+ v7 &+ m15
+        v15 = (v15 ^ v3).rotateRight(8)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(7)
+        v0 = v0 &+ v5 &+ m4
+        v15 = (v15 ^ v0).rotateRight(16)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(12)
+        v0 = v0 &+ v5 &+ m0
+        v15 = (v15 ^ v0).rotateRight(8)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(7)
+        v1 = v1 &+ v6 &+ m11
+        v12 = (v12 ^ v1).rotateRight(16)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(12)
+        v1 = v1 &+ v6 &+ m2
+        v12 = (v12 ^ v1).rotateRight(8)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(7)
+        v2 = v2 &+ v7 &+ m5
+        v13 = (v13 ^ v2).rotateRight(16)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(12)
+        v2 = v2 &+ v7 &+ m8
+        v13 = (v13 ^ v2).rotateRight(8)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(7)
+        v3 = v3 &+ v4 &+ m1
+        v14 = (v14 ^ v3).rotateRight(16)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(12)
+        v3 = v3 &+ v4 &+ m6
+        v14 = (v14 ^ v3).rotateRight(8)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(7)
+        v0 = v0 &+ v4 &+ m12
+        v12 = (v12 ^ v0).rotateRight(16)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(12)
+        v0 = v0 &+ v4 &+ m13
+        v12 = (v12 ^ v0).rotateRight(8)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(7)
+        v1 = v1 &+ v5 &+ m9
+        v13 = (v13 ^ v1).rotateRight(16)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(12)
+        v1 = v1 &+ v5 &+ m11
+        v13 = (v13 ^ v1).rotateRight(8)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(7)
+        v2 = v2 &+ v6 &+ m15
+        v14 = (v14 ^ v2).rotateRight(16)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(12)
+        v2 = v2 &+ v6 &+ m10
+        v14 = (v14 ^ v2).rotateRight(8)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(7)
+        v3 = v3 &+ v7 &+ m14
+        v15 = (v15 ^ v3).rotateRight(16)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(12)
+        v3 = v3 &+ v7 &+ m8
+        v15 = (v15 ^ v3).rotateRight(8)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(7)
+        v0 = v0 &+ v5 &+ m7
+        v15 = (v15 ^ v0).rotateRight(16)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(12)
+        v0 = v0 &+ v5 &+ m2
+        v15 = (v15 ^ v0).rotateRight(8)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(7)
+        v1 = v1 &+ v6 &+ m5
+        v12 = (v12 ^ v1).rotateRight(16)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(12)
+        v1 = v1 &+ v6 &+ m3
+        v12 = (v12 ^ v1).rotateRight(8)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(7)
+        v2 = v2 &+ v7 &+ m0
+        v13 = (v13 ^ v2).rotateRight(16)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(12)
+        v2 = v2 &+ v7 &+ m1
+        v13 = (v13 ^ v2).rotateRight(8)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(7)
+        v3 = v3 &+ v4 &+ m6
+        v14 = (v14 ^ v3).rotateRight(16)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(12)
+        v3 = v3 &+ v4 &+ m4
+        v14 = (v14 ^ v3).rotateRight(8)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(7)
+        v0 = v0 &+ v4 &+ m9
+        v12 = (v12 ^ v0).rotateRight(16)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(12)
+        v0 = v0 &+ v4 &+ m14
+        v12 = (v12 ^ v0).rotateRight(8)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(7)
+        v1 = v1 &+ v5 &+ m11
+        v13 = (v13 ^ v1).rotateRight(16)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(12)
+        v1 = v1 &+ v5 &+ m5
+        v13 = (v13 ^ v1).rotateRight(8)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(7)
+        v2 = v2 &+ v6 &+ m8
+        v14 = (v14 ^ v2).rotateRight(16)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(12)
+        v2 = v2 &+ v6 &+ m12
+        v14 = (v14 ^ v2).rotateRight(8)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(7)
+        v3 = v3 &+ v7 &+ m15
+        v15 = (v15 ^ v3).rotateRight(16)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(12)
+        v3 = v3 &+ v7 &+ m1
+        v15 = (v15 ^ v3).rotateRight(8)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(7)
+        v0 = v0 &+ v5 &+ m13
+        v15 = (v15 ^ v0).rotateRight(16)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(12)
+        v0 = v0 &+ v5 &+ m3
+        v15 = (v15 ^ v0).rotateRight(8)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(7)
+        v1 = v1 &+ v6 &+ m0
+        v12 = (v12 ^ v1).rotateRight(16)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(12)
+        v1 = v1 &+ v6 &+ m10
+        v12 = (v12 ^ v1).rotateRight(8)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(7)
+        v2 = v2 &+ v7 &+ m2
+        v13 = (v13 ^ v2).rotateRight(16)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(12)
+        v2 = v2 &+ v7 &+ m6
+        v13 = (v13 ^ v2).rotateRight(8)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(7)
+        v3 = v3 &+ v4 &+ m4
+        v14 = (v14 ^ v3).rotateRight(16)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(12)
+        v3 = v3 &+ v4 &+ m7
+        v14 = (v14 ^ v3).rotateRight(8)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(7)
+        v0 = v0 &+ v4 &+ m11
+        v12 = (v12 ^ v0).rotateRight(16)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(12)
+        v0 = v0 &+ v4 &+ m15
+        v12 = (v12 ^ v0).rotateRight(8)
+        v8 = v8 &+ v12
+        v4 = (v4 ^ v8).rotateRight(7)
+        v1 = v1 &+ v5 &+ m5
+        v13 = (v13 ^ v1).rotateRight(16)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(12)
+        v1 = v1 &+ v5 &+ m0
+        v13 = (v13 ^ v1).rotateRight(8)
+        v9 = v9 &+ v13
+        v5 = (v5 ^ v9).rotateRight(7)
+        v2 = v2 &+ v6 &+ m1
+        v14 = (v14 ^ v2).rotateRight(16)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(12)
+        v2 = v2 &+ v6 &+ m9
+        v14 = (v14 ^ v2).rotateRight(8)
+        v10 = v10 &+ v14
+        v6 = (v6 ^ v10).rotateRight(7)
+        v3 = v3 &+ v7 &+ m8
+        v15 = (v15 ^ v3).rotateRight(16)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(12)
+        v3 = v3 &+ v7 &+ m6
+        v15 = (v15 ^ v3).rotateRight(8)
+        v11 = v11 &+ v15
+        v7 = (v7 ^ v11).rotateRight(7)
+        v0 = v0 &+ v5 &+ m14
+        v15 = (v15 ^ v0).rotateRight(16)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(12)
+        v0 = v0 &+ v5 &+ m10
+        v15 = (v15 ^ v0).rotateRight(8)
+        v10 = v10 &+ v15
+        v5 = (v5 ^ v10).rotateRight(7)
+        v1 = v1 &+ v6 &+ m2
+        v12 = (v12 ^ v1).rotateRight(16)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(12)
+        v1 = v1 &+ v6 &+ m12
+        v12 = (v12 ^ v1).rotateRight(8)
+        v11 = v11 &+ v12
+        v6 = (v6 ^ v11).rotateRight(7)
+        v2 = v2 &+ v7 &+ m3
+        v13 = (v13 ^ v2).rotateRight(16)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(12)
+        v2 = v2 &+ v7 &+ m4
+        v13 = (v13 ^ v2).rotateRight(8)
+        v8 = v8 &+ v13
+        v7 = (v7 ^ v8).rotateRight(7)
+        v3 = v3 &+ v4 &+ m7
+        v14 = (v14 ^ v3).rotateRight(16)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(12)
+        v3 = v3 &+ v4 &+ m13
+        v14 = (v14 ^ v3).rotateRight(8)
+        v9 = v9 &+ v14
+        v4 = (v4 ^ v9).rotateRight(7)
+        var result = SIMD16<UInt32>(repeating: 0)
+        result[0] = v0 ^ v8
+        result[1] = v1 ^ v9
+        result[2] = v2 ^ v10
+        result[3] = v3 ^ v11
+        result[4] = v4 ^ v12
+        result[5] = v5 ^ v13
+        result[6] = v6 ^ v14
+        result[7] = v7 ^ v15
+        result[8] = v8 ^ cv[0]
+        result[9] = v9 ^ cv[1]
+        result[10] = v10 ^ cv[2]
+        result[11] = v11 ^ cv[3]
+        result[12] = v12 ^ cv[4]
+        result[13] = v13 ^ cv[5]
+        result[14] = v14 ^ cv[6]
+        result[15] = v15 ^ cv[7]
+        return result
     }
 
 }
 
 private extension UInt32 {
-    func rotateRight(_ n: UInt32) -> UInt32 { (self >> n) | (self << (32-n)) }
+    @inline(__always) func rotateRight(_ n: UInt32) -> UInt32 { (self >> n) | (self << (32-n)) }
 }
 
 public extension ChecksumResult {
