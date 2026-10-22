@@ -254,7 +254,6 @@ enum WscommanderAppSmoke {
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
             if requestedPhase == nil { try runBatchRenameEndToEndSmoke(home: home) }
-            try runNetworkNearbySmoke()
             let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation,
                                     rightPath: rightLocation, targetPath: targetLocation,
                                     archiveURL: archiveURL, tarGzipArchiveURL: tarGzipArchiveURL,
@@ -268,6 +267,7 @@ enum WscommanderAppSmoke {
             print("SMOKE_APPKIT_DURATION seconds=\(String(format: "%.3f", Date().timeIntervalSince(appKitStartedAt)))")
             print("SMOKE_RUNTIME_BEFORE_TEARDOWN seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
             fflush(stdout)
+            try runNetworkNearbySmoke()
             if smoke.succeeded {
                 try verifyWorkspacePersistenceAfterClose(
                     appDelegate: appDelegate,
