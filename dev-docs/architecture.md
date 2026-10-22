@@ -10,7 +10,7 @@ Wscommander is a Swift macOS application with a native AppKit front end and a Fo
 
 `PaneMetadataLoader` owns the AppKit-side metadata cache, deduplicated provider requests, and publication guards while Spotlight, QuickTime, and filesystem reads stay off-main. Core `PaneVisibleRows` performs hidden/selected/query filtering, sorting, and visible statistics. `PaneStatusModel` formats size and branch/listing summaries without AppKit; `PaneVolumeStatusAdapter` owns the local capacity lookup, cache, and stale-result guard while the pane projects the resulting text.
 
-`FullPanePresentationAdapter` owns the Full-mode table, column layout, adaptive visibility, and cell rendering. `CollectionPanePresentationAdapter` owns Brief/Thumbnails collection layout, item rendering, Quick Look thumbnail requests/cache, and collection selection; `PaneViewController` supplies listing snapshots and coordinates navigation, selection, and command callbacks across both adapters.
+`FullPanePresentationAdapter` owns the Full-mode table, column layout, adaptive visibility, and cell rendering. `CollectionPanePresentationAdapter` owns Brief/Thumbnails collection layout, item rendering, Quick Look thumbnail requests/cache, and collection selection. `PaneBranchViewAdapter` owns recursive listing, cancellation, and relative-path batching; `PaneQuickLookPreviewAdapter` owns the shared preview-panel data source and delegate lifecycle; `PaneDragDropAdapter` owns pasteboard/file-promise transfer and spring-load behavior. `PaneTabStripAdapter` and `PaneLocationMenuAdapter` own their AppKit controls and menu rendering. `PaneViewController` remains the stable integration point for listing state, navigation, selection, status, and callbacks.
 
 ### Commands and application settings
 

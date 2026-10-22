@@ -1,0 +1,150 @@
+import AppKit
+import WscommanderCore
+
+@MainActor
+final class PaneTabStripAdapter: NSObject {
+    let view: NSView
+    var onCreateTab: (() -> Void)?
+    var onCloseActiveTab: (() -> Void)?
+    var onSelectTab: ((Int) -> Void)?
+    var onCloseTab: ((Int) -> Void)?
+    var onReorderTab: ((Int, Int) -> Void)?
+
+    private let tabStrip: PaneTabStripView
+    private let closeButton: NSButton
+    private var tabButtons: [PaneTabButton] = []
+    private var activeIndex = -1
+    private let paneID: String
+
+    init(paneID: String) {
+        self.paneID = paneID
+        let tabStrip = PaneTabStripView()
+        self.tabStrip = tabStrip
+        view = tabStrip
+        let spacer = NSView()
+        spacer.identifier = NSUserInterfaceItemIdentifier("tabSpacer")
+        spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        tabStrip.addArrangedSubview(spacer)
+        let addButton = NSButton(title: "+", target: nil, action: nil)
+        addButton.bezelStyle = .texturedRounded
+        addButton.setAccessibilityLabel("New tab")
+        addButton.setAccessibilityIdentifier("pane-\(paneID)-new-tab")
+        tabStrip.addArrangedSubview(addButton)
+        closeButton = NSButton(title: "×", target: nil, action: nil)
+        closeButton.bezelStyle = .texturedRounded
+        closeButton.setAccessibilityLabel("Close active tab")
+        closeButton.setAccessibilityIdentifier("pane-\(paneID)-close-tab")
+        tabStrip.addArrangedSubview(closeButton)
+        super.init()
+        tabStrip.orientation = .horizontal
+        tabStrip.distribution = .fill
+        tabStrip.spacing = 4
+        tabStrip.alignment = .centerY
+        tabStrip.setAccessibilityIdentifier("pane-\(paneID)-tabs")
+        tabStrip.onDoubleClickEmpty = { [weak self] in self?.onCreateTab?() }
+        tabStrip.onReorder = { [weak self] from, to in self?.onReorderTab?(from, to) }
+        addButton.target = self
+        addButton.action = #selector(createTab(_:))
+        closeButton.target = self
+        closeButton.action = #selector(closeActiveTab(_:))
+    }
+
+    func render(navigations: [PaneNavigation], activeIndex: Int,
+                displayString: (PaneLocation) -> String) {
+        self.activeIndex = activeIndex
+        for button in tabButtons {
+            tabStrip.removeArrangedSubview(button)
+            button.removeFromSuperview()
+        }
+        tabButtons.removeAll(keepingCapacity: true)
+        for (index, navigation) in navigations.enumerated() {
+            let path = displayString(navigation.location)
+            let button = PaneTabButton(title: navigation.location.displayTitle,
+                                       target: self, action: #selector(selectTab(_:)))
+            button.tag = index
+            button.bezelStyle = .texturedRounded
+            button.setButtonType(.pushOnPushOff)
+            button.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            button.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
+            button.cell?.lineBreakMode = .byTruncatingTail
+            button.state = index == activeIndex ? .on : .off
+            button.onClose = { [weak self] in self?.onCloseTab?(index) }
+            button.onReorder = { [weak self] source, point in self?.tabStrip.moveTab(from: source, toward: point) }
+            button.setAccessibilityIdentifier("pane-\(paneID)-tab-\(index)")
+            button.setAccessibilityLabel("Tab \(index + 1): \(path)")
+            button.setAccessibilityValue(index == activeIndex ? "Active" : "Inactive")
+            button.toolTip = path
+            tabStrip.insertArrangedSubview(button, at: index)
+            tabButtons.append(button)
+        }
+        closeButton.isEnabled = navigations.count > 1
+    }
+
+    @objc private func createTab(_ sender: Any?) { onCreateTab?() }
+    @objc private func closeActiveTab(_ sender: Any?) { onCloseActiveTab?() }
+    @objc private func selectTab(_ sender: NSButton) {
+        guard sender.tag != activeIndex else { sender.state = .on; return }
+        onSelectTab?(sender.tag)
+    }
+}
+
+@MainActor
+private final class PaneTabStripView: NSStackView {
+    var onDoubleClickEmpty: (() -> Void)?
+    var onReorder: ((Int, Int) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard event.clickCount > 1 else { super.mouseDown(with: event); return }
+        let point = convert(event.locationInWindow, from: nil)
+        let hit = hitTest(point)
+        if hit === self || hit?.identifier?.rawValue == "tabSpacer" {
+            onDoubleClickEmpty?()
+            return
+        }
+        super.mouseDown(with: event)
+    }
+
+    func moveTab(from source: Int, toward pointInWindow: NSPoint) {
+        let point = convert(pointInWindow, from: nil)
+        let target = arrangedSubviews.compactMap { $0 as? PaneTabButton }.first { $0.frame.contains(point) }
+        guard let target else { return }
+        onReorder?(source, target.tag)
+    }
+}
+
+@MainActor
+private final class PaneTabButton: NSButton {
+    var onClose: (() -> Void)?
+    var onReorder: ((Int, NSPoint) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        if event.buttonNumber == 2 || event.modifierFlags.contains(.option) {
+            onClose?()
+            return
+        }
+        var dragged = false
+        while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
+                                          inMode: .eventTracking, dequeue: true) {
+            if next.type == .leftMouseDragged {
+                dragged = true
+            } else {
+                if dragged { onReorder?(tag, next.locationInWindow) }
+                else { performClick(nil) }
+                return
+            }
+        }
+    }
+}
+extension PaneLocation {
+    var displayTitle: String {
+        switch self {
+        case .local(let url): return url.lastPathComponent.isEmpty ? url.path : url.lastPathComponent
+        case .archive(let url, let path):
+            let component = (path as NSString).lastPathComponent
+            return component.isEmpty ? "\(url.lastPathComponent)!/" : "\(url.lastPathComponent)!/\(component)"
+        case .remote(let profileID, let path):
+            return (path as NSString).lastPathComponent.isEmpty ? profileID : (path as NSString).lastPathComponent
+        }
+    }
+}

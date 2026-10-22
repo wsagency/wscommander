@@ -14,6 +14,7 @@
 - **Pane status summary** — A projection of visible and selected entry counts and sizes, with location, branch, watcher, and volume-capacity context.
 - **Visible pane rows** — The entries remaining after hidden-file, selection, and name-query filters, ordered by the active pane sort.
 - **Pane presentation adapter** — An AppKit adapter that owns one file-list mode’s view and renders the pane’s current listing snapshot while the façade coordinates commands and navigation.
+- **Pane interaction adapter** — An AppKit adapter that owns one pane interaction cluster—branch listing, preview panel, drag/drop, tab strip, or location popup—while the pane façade delegates through callbacks.
 - **Entry** — A file, directory, package, or other filesystem object represented in a listing.
 - **File operation** — An action that changes, transfers, inspects, or derives information from one or more filesystem entries.
 - **Location** — A filesystem or supported provider address at which a pane or operation is positioned.

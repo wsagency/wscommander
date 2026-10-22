@@ -12,6 +12,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Fixed external archiver placeholder expansion, staged-output validation, and built-in unar/unrar/7-Zip listing and extraction templates; added structured metadata parsing for lsar JSON, unrar technical listings, and 7-Zip technical listings. The built-ins are covered by recorded-format/fake-executable tests, not live tools on this host.
 - Preserved whole-archive path and symlink validation when selected extraction falls back to an extract-all command; detect unrar technical-listing encryption from its `Flags: encrypted` field.
 - Improved accessibility in secondary windows with localized control and table labels, keyboard focus order, and announcements for search, rename previews, and operation results; added a no-TCC in-process AppKit hierarchy and key-view audit. No live VoiceOver session was observed; main-window and pane work remains phase 2.
+- Extracted branch listing, Quick Look panel lifecycle, drag/drop, tab-strip controls, and location popup behavior into pane adapters.
 - Added English and Croatian String Catalog resources and localized secondary windows, file utilities, directory tree, command line, and user command controls. Main-window and pane strings remain scheduled for phase 2.
 - Localized Core file comparison, file encoding, and shell execution errors in English and Croatian.
 - Localized Core file-operation, file utility, and link-creation errors in English and Croatian.
