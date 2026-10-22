@@ -445,6 +445,20 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         collectionPresentation.cancelAll()
     }
     private func cancelBranchView() { branchViewAdapter.cancelView() }
+    private func cancelPendingDirectoryListingForBranchView() {
+        visibleRowsTask?.cancel()
+        visibleRowsTask = nil
+        visibleRowsRequestID = UUID()
+        listingTask?.cancel()
+        listingTask = nil
+        if let listingRequest {
+            listingModel.cancel(listingRequest)
+            self.listingRequest = nil
+        }
+        generation = UUID()
+        isListing = false
+        pendingListingPublication = false
+    }
     func toggleBranchView(selectedOnly: Bool) {
         if branchViewAdapter.isActive {
             cancelBranchView()
@@ -470,6 +484,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         } else {
             roots = [PaneBranchRoot(url: rootURL.standardizedFileURL, relativePrefix: "")]
         }
+        cancelPendingDirectoryListingForBranchView()
         branchViewAdapter.start(selectedOnly: selectedOnly, roots: roots)
     }
     private func restartBranchView() { branchViewAdapter.restart() }

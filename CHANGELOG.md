@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Prevented stale directory-listing results from replacing branch-view rows, and made the branch-view smoke wait for completed listings and the rendered, visible Path cell.
 - Guarded pane-returning App Intents until both panes are initialized, bounded Find Files traversal at its result limit, and staged external-archive replacements with backup restoration on failure.
 - Added accessible pane side/location labels, marked-row summaries, and announcements for pane switches, navigation, and operation lifecycle changes.
 - Added registry commands for focusing pane tabs and the command line, with menu/palette entries and bindings in both keyboard presets; Tab now switches panes.

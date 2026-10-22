@@ -12,6 +12,7 @@ private enum SmokePhase: String {
     case search = "search"
     case paneStatus = "pane-status"
     case paneInteractions = "pane-interactions"
+    case paneViewModes = "pane-view-modes"
     case appIntents = "app-intents"
     case settings = "settings"
 }
@@ -145,7 +146,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|search|utility-dialogs|app-intents|settings]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|pane-view-modes|search|utility-dialogs|app-intents|settings]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -670,7 +671,7 @@ private final class AppKitSmoke {
             startSupersededFailureRegression()
             return
         }
-        paneViewsStage = 10
+        if requestedPhase != .paneViewModes { paneViewsStage = 10 }
         didCompleteNetworkVolumeSmoke = true
         didCompleteAdvancedComponentsSmoke = true
         didCompleteExternalOpenSmoke = true
@@ -4705,19 +4706,24 @@ private extension AppKitSmoke {
             }
             let nestedRow = rowIndex(named: "nested-copy.txt", in: table)
             let pathColumnIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "path" })
-            let pathCell: NSTableCellView?
-            if let nestedRow, let pathColumnIndex {
-                pathCell = table.view(atColumn: pathColumnIndex, row: nestedRow, makeIfNecessary: true) as? NSTableCellView
-            } else {
-                pathCell = nil
-            }
-            let pathCellText = pathCell?.textField?.stringValue
             let pathColumnHidden = table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("path"))?.isHidden
-            guard pathColumnHidden == false,
-                  nestedRow != nil, pathColumnIndex != nil,
-                  pathCellText == "nested" else {
+            guard !leftPane.canCancelBranchListing, !leftPane.isListingInProgress,
+                  pathColumnHidden == false,
+                  let nestedRow, let pathColumnIndex else {
                 if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
-                    fail("Branch view did not expose the expected nested Path cell (rows=\(table.numberOfRows), row=\(String(describing: nestedRow)), pathColumn=\(String(describing: pathColumnIndex)), hidden=\(String(describing: pathColumnHidden)), cellText=\(String(describing: pathCellText)), status=\(leftPane.currentStatusText)).", timer: timer)
+                    fail("Branch listing did not finish with the expected nested row: branchLoading=\(leftPane.canCancelBranchListing), paneLoading=\(leftPane.isListingInProgress), rows=\(table.numberOfRows), row=\(String(describing: nestedRow)), pathColumn=\(String(describing: pathColumnIndex)), hidden=\(String(describing: pathColumnHidden)), status=\(leftPane.currentStatusText).", timer: timer)
+                    paneViewsStage = -1
+                }
+                return false
+            }
+            table.scrollRowToVisible(nestedRow)
+            table.layoutSubtreeIfNeeded()
+            window.contentView?.layoutSubtreeIfNeeded()
+            let pathCell = table.view(atColumn: pathColumnIndex, row: nestedRow, makeIfNecessary: true) as? NSTableCellView
+            let pathCellText = pathCell?.textField?.stringValue
+            guard pathCellText == "nested" else {
+                if let started = paneViewStageStartedAt, Date().timeIntervalSince(started) > 30 {
+                    fail("Branch view did not render the nested Path cell after listing completion and row visibility (row=\(nestedRow), pathColumn=\(pathColumnIndex), hidden=\(String(describing: pathColumnHidden)), cellText=\(String(describing: pathCellText)), status=\(leftPane.currentStatusText)).", timer: timer)
                     paneViewsStage = -1
                 }
                 return false
@@ -4851,6 +4857,15 @@ private extension AppKitSmoke {
             }
             paneViewsStage = 10
             print("SMOKE_PANE_VIEW_MODES_PASS")
+            if requestedPhase == .paneViewModes {
+                finishSmokePhase()
+                succeeded = true
+                print("SMOKE PHASE PASS: pane-view-modes")
+                fflush(stdout)
+                timer.invalidate()
+                utilityModalAutomationTimer?.invalidate()
+                stopApplication()
+            }
             return true
         default:
             return false
