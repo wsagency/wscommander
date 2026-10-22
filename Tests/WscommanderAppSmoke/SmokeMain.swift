@@ -7815,8 +7815,6 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
 @MainActor
 private func findSmokeView(_ identifier: String, in root: NSView) -> NSView? {
     if root.accessibilityIdentifier() == identifier { return root }
-    if let scroll = root as? NSScrollView, let documentView = scroll.documentView,
-       let found = findSmokeView(identifier, in: documentView) { return found }
     for child in root.subviews {
         if let found = findSmokeView(identifier, in: child) { return found }
     }
@@ -7927,11 +7925,20 @@ private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: U
     let controller = FileInspectorWindowController(url: fixture, commandDispatcher: appDelegate.commandDispatcher)
     defer { controller.closeInspector() }
     controller.showWindow(nil)
-    guard let content = controller.window?.contentView,
-          let textView = findSmokeView("inspector-text-view", in: content) as? NSTextView,
-          let status = findSmokeView("inspector-prefix-status", in: content) as? NSTextField,
-          let hexTable = findSmokeView("inspector-hex-table", in: content) as? NSTableView else {
-        throw smokeError("Lister search smoke could not find the text, status, or hex views.")
+    func findListerView(_ identifier: String, in root: NSView) -> NSView? {
+        if root.accessibilityIdentifier() == identifier { return root }
+        if let scroll = root as? NSScrollView, let documentView = scroll.documentView,
+           let found = findListerView(identifier, in: documentView) { return found }
+        for child in root.subviews {
+            if let found = findListerView(identifier, in: child) { return found }
+        }
+        return nil
+    }
+    guard let window = controller.window,
+          let content = window.contentView,
+          let textView = findListerView("inspector-text-view", in: content) as? NSTextView,
+          let status = findListerView("inspector-prefix-status", in: content) as? NSTextField else {
+        throw smokeError("Lister search smoke could not find the text or status view.")
     }
     func waitFor(_ predicate: () -> Bool) -> Bool {
         let deadline = Date().addingTimeInterval(5)
@@ -7959,6 +7966,9 @@ private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: U
         throw smokeError("Lister Find Previous did not return to byte 0.")
     }
     controller.setInspectorMode(1)
+    guard let hexTable = findListerView("inspector-hex-table", in: content) as? NSTableView else {
+        throw smokeError("Lister search smoke could not find the hexadecimal view.")
+    }
     controller.performInspectorSearch("74", mode: .hexadecimal)
     guard waitFor({ matchStatus(at: 0) && hexTable.selectedRow == 0 }) else {
         throw smokeError("Lister hexadecimal Find did not select the matching byte row.")
