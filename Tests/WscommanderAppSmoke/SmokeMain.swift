@@ -159,6 +159,9 @@ enum WscommanderAppSmoke {
             try runRemoteConnectionSecuritySmoke()
             print("SMOKE_SETUP_PHASE_DURATION name=remote-security seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
             setupPhaseStartedAt = Date()
+            try runExternalArchiverPaneSmoke(home: home)
+            print("SMOKE_SETUP_PHASE_DURATION name=external-archiver seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            setupPhaseStartedAt = Date()
             try runSearchCriteriaSmoke(home: home)
             print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
             fflush(stdout)
@@ -1898,7 +1901,7 @@ private final class AppKitSmoke {
             leftTable.keyDown(with: f5Event(for: window))
             advance(4)
         case 4:
-            let extracted = smokeOutput.appendingPathComponent("archive-source/archive-payload.txt")
+            let extracted = smokeOutput.appendingPathComponent("archive-payload.txt")
             guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8),
                   operationState(named: "archive-payload.txt", in: operationsTable) == "Completed" else { return }
             if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
@@ -2357,7 +2360,7 @@ private final class AppKitSmoke {
             leftTable.keyDown(with: f5Event(for: window))
             advance(37)
         case 37:
-            let extracted = tarGzipOutput.appendingPathComponent("archive-source/archive-payload.txt")
+            let extracted = tarGzipOutput.appendingPathComponent("archive-payload.txt")
             guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8) else { return }
             let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
             let operationsTable = operationsWindow?.contentView.flatMap {
@@ -2393,7 +2396,7 @@ private final class AppKitSmoke {
             leftTable.keyDown(with: f5Event(for: window))
             advance(41)
         case 41:
-            let extracted = downloadTarget.appendingPathComponent("archive-source/archive-payload.txt")
+            let extracted = downloadTarget.appendingPathComponent("archive-payload.txt")
             guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8) else { return }
             let operationsWindow = application.windows.first(where: { $0.title == "Operations" })
             let operationsTable = operationsWindow?.contentView.flatMap {
@@ -6738,4 +6741,120 @@ private extension AppKitSmoke {
             fail("Archive-search smoke reached an unexpected stage.", timer: timer)
         }
     }
+}
+
+@MainActor
+private func runExternalArchiverPaneSmoke(home: URL) throws {
+    let smokeRoot = home.appendingPathComponent("external-archiver-smoke", isDirectory: true)
+    try FileManager.default.createDirectory(at: smokeRoot, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: smokeRoot) }
+    let executable = smokeRoot.appendingPathComponent("fake-archiver")
+    let script = #"""
+#!/bin/sh
+if [ "$1" = "list" ]; then
+  printf '%s' '{"lsarContents":[{"XADFileName":"nested","XADIsDirectory":true},{"XADFileName":"nested/archive payload.txt","XADFileSize":22}]}'
+  exit 0
+fi
+shift
+destination="$1"
+shift
+archive="$1"
+shift
+if [ "$1" = "--" ]; then shift; fi
+for name in "$@"; do
+  mkdir -p "$destination/$(dirname "$name")"
+  printf 'smoke fake archive bytes' > "$destination/$name"
+done
+"""#
+    try Data(script.utf8).write(to: executable)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+    let archiveURL = smokeRoot.appendingPathComponent("fixture.smokearc")
+    try Data("fake archive".utf8).write(to: archiveURL)
+
+    let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
+    let store = ExternalArchiverStore(url: appSupport.appendingPathComponent("archivers.json"))
+    let definition = ExternalArchiverDefinition(
+        id: "smoke-fake-archiver", displayName: "Smoke fake archiver", extensions: ["smokearc"],
+        executable: executable.path,
+        templates: .init(list: ["list", "{archive}"],
+                         extractAll: ["extract", "{destination}", "{archive}", "--", "{entries}"],
+                         extractEntries: ["extract", "{destination}", "{archive}", "--", "{entries}"]),
+        listParser: .init(kind: .lsarJSON)
+    )
+    try store.save([definition])
+    let loaded = try store.load()
+    let registry = ArchiveBackendRegistry(definitions: loaded.definitions)
+    let remote = RemotePaneLocationProvider(profiles: [])
+    let router = PaneLocationRouter(
+        archive: ArchivePaneLocationProvider(cache: ArchiveDirectoryCache(backendRegistry: registry)),
+        remote: remote
+    )
+    let sourcePane = PaneViewController(
+        paneID: "external-archive-smoke-source", tabLocations: [.local(smokeRoot)],
+        activeTabIndex: 0, sort: .nameAscending, showHidden: false, recents: [], router: router
+    )
+    let destination = smokeRoot.appendingPathComponent("other-pane", isDirectory: true)
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+    let destinationPane = PaneViewController(
+        paneID: "external-archive-smoke-destination", tabLocations: [.local(destination)],
+        activeTabIndex: 0, sort: .nameAscending, showHidden: false, recents: [], router: router
+    )
+    _ = sourcePane.view
+    _ = destinationPane.view
+
+    func waitUntil(_ condition: () -> Bool, _ message: String) throws {
+        let deadline = Date().addingTimeInterval(8)
+        while !condition(), Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        guard condition() else { throw smokeError(message) }
+    }
+    func open(_ location: PaneLocation, in pane: PaneViewController) throws {
+        let generation = pane.listingSnapshot.generation
+        pane.goToLocation(location)
+        try waitUntil({
+            pane.listingSnapshot.location == location
+                && pane.listingSnapshot.generation > generation
+                && !pane.isListingInProgress
+        }, "The external archive pane did not finish navigation to \(location.displayString).")
+    }
+
+    try open(.archive(archiveURL: archiveURL, innerPath: ""), in: sourcePane)
+    guard let nested = sourcePane.listingSnapshot.entries.first(where: { $0.name == "nested" && $0.kind == .directory }),
+          let nestedLocation = sourcePane.router.childLocation(for: nested, in: sourcePane.navigation.location) else {
+        throw smokeError("The fake archiver's nested directory was not browsable in a pane.")
+    }
+    try open(nestedLocation, in: sourcePane)
+    guard let entry = sourcePane.listingSnapshot.entries.first(where: { $0.name == "archive payload.txt" }) else {
+        throw smokeError("The nested external archive entry did not appear in the source pane.")
+    }
+
+    let operations = PaneFileOperations(remote: remote)
+    var copyReport: PaneOperationReport?
+    Task { @MainActor in
+        copyReport = await operations.perform(.copy([entry.reference], to: .local(destination)))
+    }
+    try waitUntil({ copyReport != nil }, "F5-style extraction from the external archive did not finish.")
+    guard copyReport?.succeeded == true,
+          try Data(contentsOf: destination.appendingPathComponent(entry.name)) == Data("smoke fake archive bytes".utf8) else {
+        throw smokeError("The external archive entry extracted to the other pane with incorrect bytes.")
+    }
+
+    var deleteReport: PaneOperationReport?
+    Task { @MainActor in
+        deleteReport = await operations.perform(.delete([entry.reference]))
+    }
+    try waitUntil({ deleteReport != nil }, "The external archive read-only delete check did not finish.")
+    guard let outcome = deleteReport?.items.first?.outcome else {
+        throw smokeError("The external archive delete check returned no operation result.")
+    }
+    switch outcome {
+    case .failed(let message), .unsupported(let message):
+        guard message.localizedCaseInsensitiveContains("read-only") else {
+            throw smokeError("The external archive mutation error did not explain that the archive is read-only.")
+        }
+    default:
+        throw smokeError("A read-only external archive accepted a delete mutation.")
+    }
+    print("SMOKE_EXTERNAL_ARCHIVER_PASS")
 }

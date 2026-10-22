@@ -35,4 +35,22 @@ final class ProcessGroupRunnerTests: XCTestCase {
         )
         XCTAssertTrue(timed.timedOut)
     }
+
+    func testProgressResetsTheProcessDeadlineAndSilenceTimesOut() throws {
+        let progressing = try ProcessGroupRunner.runCaptured(
+            executable: "/bin/sh",
+            arguments: ["-c", "printf a; sleep 0.2; printf b; sleep 0.2; printf c; sleep 0.2; printf d"],
+            progressResetTimeout: 0.5
+        )
+        XCTAssertFalse(progressing.timedOut)
+        XCTAssertEqual(String(decoding: progressing.standardOutput, as: UTF8.self), "abcd")
+
+        let silent = try ProcessGroupRunner.runCaptured(
+            executable: "/bin/sleep",
+            arguments: ["30"],
+            progressResetTimeout: 0.1,
+            terminationGracePeriod: 0.1
+        )
+        XCTAssertTrue(silent.timedOut)
+    }
 }

@@ -347,10 +347,15 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
             }
             let mode = info.st_mode & S_IFMT
             let archiveCandidate = mode == S_IFREG && criteria.searchArchives && !isLink
-                && (ArchiveFormat.isArchiveFilename(url) || info.st_size >= 32_774)
+                && (ArchiveFormat.hasBuiltInArchiveFilename(url) || ArchiveBackendRegistry.shared.matchesFilename(url)
+                    || ArchiveBackendRegistry.shared.matchesMagic(at: url) || info.st_size >= 32_774)
             let detectedArchiveFormat: ArchiveFormat?
             if archiveCandidate {
-                do { detectedArchiveFormat = try ArchiveFormat.detect(at: url) }
+                do {
+                    let detected = try ArchiveFormat.detect(at: url)
+                    let externalDefinition = try ArchiveBackendRegistry.shared.definition(for: url)
+                    detectedArchiveFormat = detected ?? (externalDefinition != nil ? .sevenZip : nil)
+                }
                 catch {
                     issues.append(SearchWalkIssue(url: url, message: error.localizedDescription))
                     detectedArchiveFormat = nil
@@ -444,7 +449,9 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                             defer { try? FileManager.default.removeItem(at: temporary) }
                             try archive.extract(entry.path, temporary)
                             let nestedURL = temporary.appendingPathComponent(entryPath)
-                            if let nestedFormat = try ArchiveFormat.detect(at: nestedURL) {
+                            let detected = try ArchiveFormat.detect(at: nestedURL)
+                            let hasExternalDefinition = try ArchiveBackendRegistry.shared.definition(for: nestedURL) != nil
+                            if let nestedFormat = detected ?? (hasExternalDefinition ? .sevenZip : nil) {
                                 try visitArchive(
                                     nestedURL,
                                     format: nestedFormat,
@@ -843,26 +850,7 @@ private struct SearchDirectoryIdentity: Hashable {
 }
 
 private func makeSearchArchiveView(url: URL, format: ArchiveFormat) throws -> SearchArchiveView? {
-    switch format {
-    case .zip:
-        let reader = try ZipArchive(url: url)
-        return SearchArchiveView(entries: reader.entries.map {
-            SearchArchiveEntry(path: $0.path, size: $0.uncompressedSize, modifiedAt: $0.modificationDate,
-                               isDirectory: $0.isDirectory, isSymbolicLink: $0.isSymlink, isEncrypted: $0.isEncrypted)
-        }, extract: { path, destination in
-            guard let entry = reader.entries.first(where: { $0.path == path }) else { return }
-            _ = try reader.extract([entry], to: destination, conflict: .fail, progress: nil)
-        })
-    case .tar:
-        let reader = try TarArchive(url: url)
-        return SearchArchiveView(entries: reader.entries.map {
-            SearchArchiveEntry(path: $0.path, size: $0.size, modifiedAt: $0.modificationDate,
-                               isDirectory: $0.isDirectory, isSymbolicLink: $0.isSymlink, isEncrypted: false)
-        }, extract: { path, destination in
-            guard let entry = reader.entries.first(where: { $0.path == path }) else { return }
-            _ = try reader.extract([entry], to: destination, conflict: .fail, progress: nil)
-        })
-    case .gzip, .xz, .bzip2:
+    if [.gzip, .xz, .bzip2].contains(format) {
         let reader = try CompressedStreamArchiveReader(url: url, format: format)
         return SearchArchiveView(entries: reader.entries.map {
             SearchArchiveEntry(path: $0.path, size: $0.size, modifiedAt: $0.modificationDate,
@@ -871,17 +859,15 @@ private func makeSearchArchiveView(url: URL, format: ArchiveFormat) throws -> Se
             guard let entry = reader.entries.first(where: { $0.path == path }) else { return }
             _ = try reader.extract([entry], to: destination, conflict: .fail, progress: nil)
         })
-    default:
-        guard BsdtarArchiveReader.isProcessBacked(format) else { return nil }
-        let reader = try BsdtarArchiveReader(url: url, format: format)
-        return SearchArchiveView(entries: reader.entries.map {
-            SearchArchiveEntry(path: $0.path, size: $0.size, modifiedAt: $0.modificationDate,
-                               isDirectory: $0.isDirectory, isSymbolicLink: $0.isSymlink, isEncrypted: $0.isEncrypted)
-        }, extract: { path, destination in
-            guard let entry = reader.entries.first(where: { $0.path == path }) else { return }
-            _ = try reader.extract([entry], to: destination, conflict: .fail, progress: nil)
-        })
     }
+    let registry = ArchiveBackendRegistry.shared
+    guard let reader = try registry.backend(at: url) else { return nil }
+    return SearchArchiveView(entries: reader.entries.map {
+        SearchArchiveEntry(path: $0.path, size: $0.size, modifiedAt: $0.modificationDate,
+                           isDirectory: $0.isDirectory, isSymbolicLink: $0.isSymlink, isEncrypted: $0.isEncrypted)
+    }, extract: { path, destination in
+        _ = try reader.extract(paths: [path], to: destination, conflict: .fail, progress: nil)
+    })
 }
 private extension Character {
     var isSearchWordCharacter: Bool {

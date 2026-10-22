@@ -103,10 +103,7 @@ public struct PaneFileOperations: Sendable {
                     try await remoteFileSystem(id).makeDirectory(path: target)
                     createdDestination = .remote(profileID: id, path: target)
                 case .archive(let archiveURL, let innerPath):
-                    guard let format = try await ArchiveDirectoryCache().format(at: archiveURL),
-                          format.isModifiable else {
-                        return unsupported(operation, "This archive format is read-only.")
-                    }
+                    let format = try await writableArchiveFormat(at: archiveURL)
                     let path = try archiveChildPath(innerPath, name)
                     let existing = try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil
                     var plan = ArchiveMutationPlan()
@@ -141,10 +138,7 @@ public struct PaneFileOperations: Sendable {
                     try await remoteFileSystem(id).rename(from: path, to: target)
                     results.append(.init(source: source, destination: .remote(profileID: id, path: target), outcome: .completed))
                 case .archive(let archiveURL, let sourcePath):
-                    guard let format = try await ArchiveDirectoryCache().format(at: archiveURL),
-                          format.isModifiable else {
-                        return unsupported(operation, "This archive format is read-only.")
-                    }
+                    let format = try await writableArchiveFormat(at: archiveURL)
                     let entries = try archiveMutationEntryMap(at: archiveURL, format: format)
                     guard entries[sourcePath] != nil else {
                         throw ArchiveError.invalidArchive("archive entry not found: \(sourcePath)")
@@ -188,10 +182,7 @@ public struct PaneFileOperations: Sendable {
                         let entry = try await remoteFileSystem(id).list(path: parent).first { $0.name == name }
                         try await remoteFileSystem(id).delete(path: path, isDirectory: entry?.isDirectory ?? false)
                     case .archive(let archiveURL, let path):
-                        guard let format = try await ArchiveDirectoryCache().format(at: archiveURL),
-                              format.isModifiable else {
-                            return unsupported(operation, "This archive format is read-only.")
-                        }
+                        let format = try await writableArchiveFormat(at: archiveURL)
                         guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil else {
                             throw ArchiveError.invalidArchive("archive entry not found: \(path)")
                         }
@@ -379,15 +370,12 @@ public struct PaneFileOperations: Sendable {
         }
     }
 
-    private func verifyArchive(at url: URL, format: ArchiveFormat) throws {
-        guard try ArchiveFormat.detect(at: url) == format else {
+    private func verifyArchive(at url: URL, format: ArchiveFormat?) throws {
+        if let format, try ArchiveFormat.detect(at: url) != format {
             throw ArchiveError.invalidArchive("created output does not match \(format.rawValue)")
         }
-        switch format {
-        case .zip: _ = try ZipArchive(url: url)
-        case .tar: _ = try TarArchive(url: url)
-        case .gzip, .xz, .bzip2: _ = try CompressedStreamArchiveReader(url: url, format: format)
-        default: _ = try BsdtarArchiveReader(url: url, format: format)
+        guard try ArchiveBackendRegistry.shared.backend(at: url) != nil else {
+            throw ArchiveError.invalidArchive("created output could not be read by its selected archive backend")
         }
     }
     private func unpackDestination(for archiveURL: URL, in destination: PaneLocation) async throws -> PaneLocation {
@@ -447,29 +435,22 @@ public struct PaneFileOperations: Sendable {
         let isSymlink: Bool
     }
 
-    private func archiveMutationEntries(at url: URL, format: ArchiveFormat) throws -> [ArchiveMutationEntry] {
-        switch format {
-        case .zip:
-            return try ZipArchive(url: url).entries.map {
-                ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink)
-            }
-        case .tar:
-            return try TarArchive(url: url).entries.map {
-                ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink)
-            }
-        case let format where format == .gzip || format == .xz || format == .bzip2:
+    private func archiveMutationEntries(at url: URL, format: ArchiveFormat?) throws -> [ArchiveMutationEntry] {
+        if let format, [.gzip, .xz, .bzip2].contains(format) {
             return try CompressedStreamArchiveReader(url: url, format: format).entries.map {
                 ArchiveMutationEntry(path: $0.path, isDirectory: false, isSymlink: false)
             }
-        default:
-            return try BsdtarArchiveReader(url: url, format: format).entries.map {
-                ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink)
-            }
+        }
+        guard let backend = try ArchiveBackendRegistry.shared.backend(at: url) else {
+            throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
+        }
+        return backend.entries.map {
+            ArchiveMutationEntry(path: $0.path, isDirectory: $0.isDirectory, isSymlink: $0.isSymlink)
         }
     }
     private func archiveMutationEntryMap(
         at url: URL,
-        format: ArchiveFormat
+        format: ArchiveFormat?
     ) throws -> [String: ArchiveMutationEntry] {
         var result: [String: ArchiveMutationEntry] = [:]
         for entry in try archiveMutationEntries(at: url, format: format) {
@@ -520,6 +501,18 @@ public struct PaneFileOperations: Sendable {
         return base.isEmpty ? name : base + "/" + name
     }
 
+    private func writableArchiveFormat(at archiveURL: URL) async throws -> ArchiveFormat? {
+        let cache = ArchiveDirectoryCache()
+        let format = try await cache.format(at: archiveURL)
+        guard let backend = try await cache.writableBackend(at: archiveURL), backend.isWritable else {
+            guard let definition = try ArchiveBackendRegistry.shared.definition(for: archiveURL) else {
+                throw PaneOperationFailure.unsupported("This archive format is read-only.")
+            }
+            throw ExternalArchiveError.readOnly(definition.displayName)
+        }
+        return format
+    }
+
     private func addToArchive(
         _ sourceURL: URL,
         archiveURL: URL,
@@ -527,9 +520,7 @@ public struct PaneFileOperations: Sendable {
         conflict: @escaping ConflictResolver,
         progress: @escaping @Sendable (UInt64) -> Void
     ) async throws -> CopyResult {
-        guard let format = try await ArchiveDirectoryCache().format(at: archiveURL), format.isModifiable else {
-            throw PaneOperationFailure.unsupported("This archive format is read-only.")
-        }
+        let format = try await writableArchiveFormat(at: archiveURL)
         let destinationPath = try archiveChildPath(innerPath, sourceURL.lastPathComponent)
         let candidates = try archiveAdditionPaths(from: sourceURL, destinationPath: destinationPath)
         guard !candidates.isEmpty else { return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath), skipped: true) }
@@ -580,19 +571,21 @@ public struct PaneFileOperations: Sendable {
 
     private func modifyArchive(
         _ archiveURL: URL,
-        format: ArchiveFormat,
+        format: ArchiveFormat?,
         plan: ArchiveMutationPlan,
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void = { _, _, _ in }
     ) async throws -> ArchiveCreationResult {
-        guard format.isModifiable else {
-            throw PaneOperationFailure.unsupported("This archive format is read-only.")
+        guard let backend = try await ArchiveDirectoryCache().writableBackend(at: archiveURL), backend.isWritable else {
+            throw ExternalArchiveError.readOnly(archiveURL.lastPathComponent)
         }
+        let suffix = format?.filenameExtension ?? archiveURL.pathExtension
+        let extensionPart = suffix.isEmpty ? "" : ".\(suffix)"
         let stagedURL = archiveURL.deletingLastPathComponent()
-            .appendingPathComponent(".wscommander-modify-\(UUID().uuidString).\(format.filenameExtension)")
+            .appendingPathComponent(".wscommander-modify-\(UUID().uuidString)\(extensionPart)")
         defer { try? FileManager.default.removeItem(at: stagedURL) }
         let rewriteTask = Task.detached(priority: .userInitiated) {
-            try ArchiveMutator.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
-                                       plan: plan, progress: progress)
+            try backend.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
+                                plan: plan, progress: progress)
         }
         let result = try await withTaskCancellationHandler {
             try await rewriteTask.value
@@ -668,16 +661,18 @@ public struct PaneFileOperations: Sendable {
                 progress(amount)
             }
             let stagedSources: [URL]
+            let target: URL
             if path.isEmpty {
-                stagedSources = try FileManager.default.contentsOfDirectory(
-                    at: staging, includingPropertiesForKeys: nil
-                )
+                stagedSources = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
+                target = folder
             } else {
-                let archiveRoot = path.split(separator: "/").first.map(String.init) ?? path
-                stagedSources = [staging.appendingPathComponent(archiveRoot)]
+                let selected = staging.appendingPathComponent(path)
+                guard FileManager.default.fileExists(atPath: selected.path) else {
+                    throw ArchiveError.invalidArchive("archive entry not found: \(path)")
+                }
+                stagedSources = [selected]
+                target = folder.appendingPathComponent(selected.lastPathComponent)
             }
-            let archiveRoot = path.split(separator: "/").first.map(String.init)
-            let target = archiveRoot.map { folder.appendingPathComponent($0) } ?? folder
             let report = await localOperations.perform(.copy(sources: stagedSources, destinationDirectory: folder),
                                              resolveConflict: { fileConflict in
                 let sourceReference = fileConflict.source.map(PaneEntryReference.local)
@@ -761,9 +756,7 @@ public struct PaneFileOperations: Sendable {
             let item = try await remoteFileSystem(id).list(path: parent).first { $0.name == name }
             try await remoteFileSystem(id).delete(path: path, isDirectory: item?.isDirectory ?? false)
         case .archive(let archiveURL, let path):
-            guard let format = try await ArchiveDirectoryCache().format(at: archiveURL), format.isModifiable else {
-                throw PaneOperationFailure.unsupported("This archive format is read-only.")
-            }
+            let format = try await writableArchiveFormat(at: archiveURL)
             guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil else {
                 throw ArchiveError.invalidArchive("archive entry not found: \(path)")
             }
@@ -797,43 +790,6 @@ private extension PaneFileOperations {
         let cache = ArchiveDirectoryCache()
         let format = try await cache.format(at: archiveURL)
         switch format {
-        case .zip:
-            let archive = try await cache.archive(at: archiveURL)
-            let selected = selectArchiveEntries(
-                archive.entries, path: path, mask: options.fileMask,
-                entryPath: { $0.path }, isDirectory: { $0.isDirectory }
-            )
-            guard !selected.isEmpty else {
-                throw ArchiveError.invalidArchive("archive entry not found: \(path)")
-            }
-            _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
-        case .tar:
-            let archive = try await cache.tarArchive(at: archiveURL)
-            if archive.entries.contains(where: { $0.path.contains("\u{fffd}") }) {
-                let reader = try await cache.bsdtarArchive(at: archiveURL, format: .tar)
-                let selected = selectArchiveEntries(
-                    reader.entries, path: path, mask: options.fileMask,
-                    entryPath: { $0.path }, isDirectory: { $0.isDirectory }
-                )
-                guard !selected.isEmpty else {
-                    throw TarArchiveError.invalidArchive("archive entry not found: \(path)")
-                }
-                let mask = options.fileMask.trimmingCharacters(in: .whitespacesAndNewlines)
-                if path.isEmpty && (mask.isEmpty || mask == "*") {
-                    _ = try reader.extract(nil, to: staging, conflict: .fail, progress: progress)
-                } else {
-                    _ = try reader.extract(selected, to: staging, conflict: .fail, progress: progress)
-                }
-            } else {
-                let selected = selectArchiveEntries(
-                    archive.entries, path: path, mask: options.fileMask,
-                    entryPath: { $0.path }, isDirectory: { $0.isDirectory }
-                )
-                guard !selected.isEmpty else {
-                    throw TarArchiveError.invalidArchive("archive entry not found: \(path)")
-                }
-                _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
-            }
         case let format? where format == .gzip || format == .xz || format == .bzip2:
             let archive = try await cache.streamArchive(at: archiveURL, format: format)
             let selected = selectArchiveEntries(
@@ -844,18 +800,20 @@ private extension PaneFileOperations {
                 throw ProcessGroupRunnerError.failed("Compressed stream entry not found: \(path)")
             }
             _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
-        case let format? where BsdtarArchiveReader.isProcessBacked(format):
-            let archive = try await cache.bsdtarArchive(at: archiveURL, format: format)
+        default:
+            guard let archive = try await cache.backend(at: archiveURL) else {
+                throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
+            }
             let selected = selectArchiveEntries(
                 archive.entries, path: path, mask: options.fileMask,
                 entryPath: { $0.path }, isDirectory: { $0.isDirectory }
             )
-            guard !selected.isEmpty else {
+            let mask = options.fileMask.trimmingCharacters(in: .whitespacesAndNewlines)
+            let paths = path.isEmpty && (mask.isEmpty || mask == "*") ? nil : selected.map(\.path)
+            guard paths == nil || !selected.isEmpty else {
                 throw ProcessGroupRunnerError.failed("Archive entry not found: \(path)")
             }
-            _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
-        default:
-            throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
+            _ = try archive.extract(paths: paths, to: staging, conflict: .fail, progress: progress)
         }
     }
     private func remoteFileDigest(_ path: String, fileSystem: any RemoteFileSystem) async throws -> String {

@@ -7,6 +7,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Reduced full AppKit smoke runtime by reusing in-memory large-list fixtures, shrinking unnecessary generated data, and cleaning phase-local files; added per-phase and teardown measurements.
 - Moved Full-mode table configuration and cell rendering behind `FullPanePresentationAdapter`, retaining the pane façade’s navigation and selection callbacks.
 - Moved Brief/Thumbnails collection layout, item rendering, thumbnail lifecycle, and collection data-source/delegate behavior behind `CollectionPanePresentationAdapter`.
+- Added declarative external archiver definitions with fixed executable resolution, process-group execution, staged path-safe extraction, archive browsing/search/extraction routing, and explicitly read-only archives unless add/delete templates are supplied; documented Quick Look, Spotlight-column, and File Provider extension routes.
 - Added English and Croatian String Catalog resources and localized secondary windows, file utilities, directory tree, command line, and user command controls. Main-window and pane strings remain scheduled for phase 2.
 - Localized Core file comparison, file encoding, and shell execution errors in English and Croatian.
 - Localized Core file-operation, file utility, and link-creation errors in English and Croatian.

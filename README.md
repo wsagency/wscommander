@@ -39,8 +39,55 @@ Wscommander is a native macOS dual-pane file manager for local, ZIP and TAR-fami
 
 Cancellation is cooperative. Cancel Active also dismisses an outstanding conflict sheet and cancels that operation; choosing Replace or Skip retains its existing behavior when cancellation is not requested. Application termination cancels and dismisses any conflict decision before waiting for queued operations to settle. An incomplete regular-file copy is removed; completed earlier items remain. A cancelled recursive directory copy retains its partially created destination tree and reports the location. A cross-volume move keeps its source until copying has completed; a source-removal failure is reported separately from the completed destination copy. Delete-to-Trash uses the macOS Trash and returns the resulting location. Choosing Replace explicitly removes the existing destination before starting the replacement, so cancellation or a later error can leave that destination absent or partial.
 
-The AppKit UI supports ZIP, plain TAR, TAR.GZ, TAR.XZ, TAR.BZ2, standalone gzip/xz/bzip2 streams, and bsdtar-backed formats when the host reader supports them. Pack/Unpack options run through the queue; creation is runtime-gated for ZIP, TAR, compressed TAR, and 7z. In-place mutation supports ZIP and the TAR family, with Core coverage for ZIP, plain TAR, TAR.GZ, TAR.XZ, and TAR.BZ2. Debug and Release smoke covers ZIP browse/extract/pack/unpack, ZIP F5-add/F8-delete, nested ZIP navigation, and TAR.GZ/CPIO Return/F5 extraction. Core tests also verify 7z selected/all extraction, XAR and ISO9660 extraction, and gzip/xz/bzip2 stream extraction. Non-UTF-8 bsdtar member names display with a Latin-1 fallback; individual extraction is rejected with an explanation, while extract-all works. RAR/RAR5 remain read-only; RAR/RAR5/CAB/LZH host fixtures and support remain unverified. FTP and SFTP profiles support connection, listing, queued upload/download, remote folder creation, rename, delete, and disconnect; remote-to-remote operations remain unsupported. The smoke uses an injected in-process SFTP transport backed by `/usr/libexec/sftp-server`; it does not establish behavior against arbitrary external servers. FTP/TLS behavior and live server interoperability remain unobserved. Plugins remain out of scope.
+The AppKit UI supports ZIP, plain TAR, TAR.GZ, TAR.XZ, TAR.BZ2, standalone gzip/xz/bzip2 streams, and bsdtar-backed formats when the host reader supports them. Pack/Unpack options run through the queue; creation is runtime-gated for ZIP, TAR, compressed TAR, and 7z. In-place mutation supports ZIP and the TAR family, with Core coverage for ZIP, plain TAR, TAR.GZ, TAR.XZ, and TAR.BZ2. Debug and Release smoke covers ZIP browse/extract/pack/unpack, ZIP F5-add/F8-delete, nested ZIP navigation, and TAR.GZ/CPIO Return/F5 extraction. Core tests also verify 7z selected/all extraction, XAR and ISO9660 extraction, and gzip/xz/bzip2 stream extraction. Non-UTF-8 bsdtar member names display with a Latin-1 fallback; individual extraction is rejected with an explanation, while extract-all works. External definitions provide RAR/RAR5/CAB/LZH and other formats when their tools resolve; real installed-tool behavior is recorded with verification evidence, not assumed. FTP and SFTP profiles support connection, listing, queued upload/download, remote folder creation, rename, delete, and disconnect; remote-to-remote operations remain unsupported. The smoke uses an injected in-process SFTP transport backed by `/usr/libexec/sftp-server`; it does not establish behavior against arbitrary external servers. FTP/TLS behavior and live server interoperability remain unobserved. In-process plug-ins remain out of scope; extension routes are documented below.
 
+
+### Archive format matrix and external definitions
+
+| Backend | Formats | Availability and observed behavior |
+|---|---|---|
+| Native ZIP/TAR readers | ZIP, plain TAR | Built in; browse and safely extract. ZIP and TAR support staged in-place mutation. |
+| System bsdtar | TAR.GZ, TAR.XZ, TAR.BZ2, CPIO, AR, XAR, ISO9660, 7z and other supported formats | Verified on this host: TAR.GZ/TAR.XZ/TAR.BZ2, CPIO, AR, XAR, ISO9660, and 7z listing/extraction. In-place mutation is available only for the writable TAR family. Other formats depend on the `/usr/bin/tar` build. |
+| External definitions | RAR, CAB, LZH/LHA, ARJ, ACE, SIT/SITX, 7z and formats supplied by user definitions | The Unarchiver CLI, `unrar`, `7zz` or `7z` is used only when the executable resolves from an absolute path or `/opt/homebrew/bin`, `/usr/local/bin`, `/usr/bin`. Definitions with both add and delete templates may mutate; otherwise they are read-only. |
+| Compression streams | standalone gzip, xz, and bzip2 | Single-entry virtual files; extraction is supported. |
+
+Native ZIP/TAR and bsdtar are selected before an external definition when they can read the archive. External extraction runs out of process into a private directory. Absolute/traversal paths and symlink entries are rejected before staged output is committed. Tool failures include bounded stderr; missing tools produce an installation hint. Availability is runtime-dependent; Core tests use a fake executable so they do not require an external package.
+
+Verification on 2026-10-22 found none of `lsar`, `unar`, `unrar`, `7zz`, or `7z` on the fixed executable search paths. External archives were therefore verified with the fake archiver; this host supplied no real-tool fixture result.
+
+The Debug and Release home-safety AppKit smokes install a fake definition through `ExternalArchiverStore`, open its archive in a pane, enter a nested folder, copy one entry to the other pane and verify its bytes, then confirm that deleting the read-only entry is rejected.
+
+User definitions are stored in `~/Library/Application Support/Wscommander/archivers.json` as a versioned JSON document; restart Wscommander after editing this file to reload definitions. They replace built-ins with the same `id`; an invalid definition is skipped and reported with its id and validation reason. Corrupt documents are preserved as backups. Definitions contain argument arrays, not shell commands. Each template item becomes one argv element; `{entries}` expands to separate elements and `{archive}`, `{destination}`, and `{sourceDirectory}` are substituted inside the respective element. Put `--` before filenames for tools that support it. Executables are never resolved through the shell or inherited `PATH`.
+
+Example definition:
+
+```json
+{
+  "schemaVersion": 1,
+  "definitions": [
+    {
+      "schemaVersion": 1,
+      "id": "my-archive-tool",
+      "displayName": "My Archive Tool",
+      "extensions": ["arc", "multi.part.arc"],
+      "magic": { "offset": 0, "hexBytes": "41524331" },
+      "executable": "/opt/homebrew/bin/my-archiver",
+      "templates": {
+        "list": ["list", "--json", "{archive}"],
+        "extractAll": ["extract", "--output", "{destination}", "{archive}"],
+        "extractEntries": ["extract", "--output", "{destination}", "{archive}", "--", "{entries}"],
+        "test": ["test", "{archive}"],
+        "add": ["add", "{archive}", "{entries}"],
+        "delete": ["delete", "{archive}", "{entries}"]
+      },
+      "password": ["--password", "{password}"],
+      "listParser": { "kind": "lsarJSON" }
+    }
+  ]
+}
+```
+
+`listParser` is either `{"kind":"lsarJSON"}` for The Unarchiver's `lsar -j` shape or `{"kind":"regex","pattern":"...","dateFormat":"...","skipMarkers":["..."]}`. Regexes are applied one line at a time and use named groups `name`, `size`, `date`, and `isDirectory`. The optional password template describes a tool's argv password flag, but Wscommander has no interactive external-password provider yet; encrypted entries fail closed. Do not store fixed secrets in definitions. If a future caller passes a password to a tool that requires argv, the operating system may expose it to same-user process inspection; Wscommander never logs password values. Viewer extensions use Quick Look (already used by Lister and Thumbnails); content extensions are planned as Spotlight-attribute columns. Filesystem plug-ins are not loaded in-process; use mounted volumes or File Provider.
 SFTP supports SSH key/agent authentication and password authentication. Passwords are held in the Keychain only when “Remember password in Keychain” is selected; otherwise a one-shot same-user Unix-domain socket transports them from the app's SSH_ASKPASS helper to OpenSSH without putting them in arguments, environment variables, logs, or files. The app executable detects askpass mode before starting `NSApplication`. SFTP always uses `StrictHostKeyChecking=yes` with the user's `~/.ssh/known_hosts`; an unknown host key is scanned and its SHA256 fingerprint is shown for explicit Trust and Connect / Cancel confirmation before a non-overwriting append. Changed host keys are refused and must be investigated manually. A first connection requires checking the displayed fingerprint against a trusted source.
 
 ## Build

@@ -27,28 +27,19 @@ public actor NestedArchiveCache {
         try ArchiveStagingDirectory.prepare(stage)
         defer { try? FileManager.default.removeItem(at: stage) }
         let formatCache = ArchiveDirectoryCache()
-        guard let format = try await formatCache.format(at: outerURL) else {
-            throw ArchiveProviderError.unsupportedFormat("unknown")
-        }
+        let format = try await formatCache.format(at: outerURL)
         let prefix = entryPath.hasSuffix("/") ? entryPath : entryPath + "/"
-        switch format {
-        case .zip:
-            let archive = try await formatCache.archive(at: outerURL)
+        if let format, [.gzip, .xz, .bzip2].contains(format) {
+            let archive = try await formatCache.streamArchive(at: outerURL, format: format)
             let selected = archive.entries.filter { $0.path == entryPath || $0.path.hasPrefix(prefix) }
             guard !selected.isEmpty else { throw ArchiveError.invalidArchive("archive entry not found: \(entryPath)") }
             _ = try archive.extract(selected, to: stage, conflict: .fail, progress: nil)
-        case .tar:
-            let archive = try await formatCache.tarArchive(at: outerURL)
+        } else if let archive = try await formatCache.backend(at: outerURL) {
             let selected = archive.entries.filter { $0.path == entryPath || $0.path.hasPrefix(prefix) }
-            guard !selected.isEmpty else { throw TarArchiveError.invalidArchive("archive entry not found: \(entryPath)") }
-            _ = try archive.extract(selected, to: stage, conflict: .fail, progress: nil)
-        case let processFormat where BsdtarArchiveReader.isProcessBacked(processFormat):
-            let archive = try await formatCache.bsdtarArchive(at: outerURL, format: processFormat)
-            let selected = archive.entries.filter { $0.path == entryPath || $0.path.hasPrefix(prefix) }
-            guard !selected.isEmpty else { throw TarArchiveError.invalidArchive("archive entry not found: \(entryPath)") }
-            _ = try archive.extract(selected, to: stage, conflict: .fail, progress: nil)
-        default:
-            throw ArchiveProviderError.unsupportedFormat(format.rawValue)
+            guard !selected.isEmpty else { throw ArchiveError.invalidArchive("archive entry not found: \(entryPath)") }
+            _ = try archive.extract(paths: selected.map(\.path), to: stage, conflict: .fail, progress: nil)
+        } else {
+            throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
         }
 
         let extractedURL = stage.appendingPathComponent(entryPath)
@@ -56,14 +47,10 @@ public actor NestedArchiveCache {
         guard FileManager.default.fileExists(atPath: extractedURL.path, isDirectory: &info), !info.boolValue else {
             throw ProcessGroupRunnerError.failed("The nested archive entry is not a regular file.")
         }
-        guard let nestedFormat = try ArchiveFormat.detect(at: extractedURL) else {
+        let nestedFormat = try ArchiveFormat.detect(at: extractedURL)
+        let externalBackend = try ArchiveBackendRegistry.shared.backend(at: extractedURL)
+        guard nestedFormat != nil || externalBackend != nil else {
             throw ArchiveProviderError.unsupportedFormat("unknown nested file")
-        }
-        guard nestedFormat == .zip || nestedFormat == .tar || nestedFormat == .tarGzip
-            || nestedFormat == .tarXZ || nestedFormat == .tarBzip2
-            || nestedFormat == .gzip || nestedFormat == .xz || nestedFormat == .bzip2
-            || BsdtarArchiveReader.isProcessBacked(nestedFormat) else {
-            throw ArchiveProviderError.unsupportedFormat(nestedFormat.rawValue)
         }
         let attributes = try FileManager.default.attributesOfItem(atPath: extractedURL.path)
         let archiveSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0

@@ -125,8 +125,8 @@ final class PaneLocationTests: XCTestCase {
         await queue.waitUntilFinished(operationID)
         let snapshot = await queue.paneSnapshot()
         XCTAssertEqual(snapshot?.operations.first(where: { $0.id == operationID })?.state, .completed)
-        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source/item.txt")), payload)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["source"])
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("item.txt")), payload)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["item.txt"])
     }
 
     func testSingleFileGzipStreamIsPresentedAndExtractedAsVirtualFile() async throws {

@@ -38,7 +38,7 @@ enum ProcessGroupRunner {
     ) throws -> Data {
         let result = try runCaptured(executable: executable, arguments: arguments,
                                      workingDirectory: workingDirectory, timeout: timeout,
-                                     terminationGracePeriod: terminationGracePeriod,
+                                     progressResetTimeout: nil, terminationGracePeriod: terminationGracePeriod,
                                      outputLimit: outputLimit, errorLimit: errorLimit)
         if result.outputTruncated { throw ProcessGroupRunnerError.outputTooLarge }
         return result.standardOutput
@@ -49,12 +49,14 @@ enum ProcessGroupRunner {
         arguments: [String],
         workingDirectory: URL? = nil,
         timeout: TimeInterval? = nil,
+        progressResetTimeout: TimeInterval? = nil,
         terminationGracePeriod: TimeInterval = 0.5,
         outputLimit: Int = 1024 * 1024,
         errorLimit: Int = 1024 * 1024
     ) throws -> ProcessGroupRunnerResult {
         try execute(executable: executable, arguments: arguments, workingDirectory: workingDirectory,
-                    timeout: timeout, terminationGracePeriod: terminationGracePeriod,
+                    timeout: timeout, progressResetTimeout: progressResetTimeout,
+                    terminationGracePeriod: terminationGracePeriod,
                     outputLimit: outputLimit, errorLimit: errorLimit, outputURL: nil)
     }
 
@@ -65,7 +67,7 @@ enum ProcessGroupRunner {
         errorLimit: Int = 64 * 1024
     ) throws {
         let result = try execute(executable: executable, arguments: arguments, workingDirectory: nil,
-                                 timeout: nil, terminationGracePeriod: 0.5,
+                                 timeout: nil, progressResetTimeout: nil, terminationGracePeriod: 0.5,
                                  outputLimit: 0, errorLimit: errorLimit, outputURL: outputURL)
         try check(result)
     }
@@ -75,6 +77,7 @@ enum ProcessGroupRunner {
         arguments: [String],
         workingDirectory: URL?,
         timeout: TimeInterval?,
+        progressResetTimeout: TimeInterval?,
         terminationGracePeriod: TimeInterval,
         outputLimit: Int,
         errorLimit: Int,
@@ -118,13 +121,17 @@ enum ProcessGroupRunner {
 
         var status: Int32 = 0
         var timedOut = false
-        let deadline = timeout.map { Date().addingTimeInterval($0) }
+        let startedAt = Date()
+        let deadline = timeout.map { startedAt.addingTimeInterval($0) }
         while true {
             if Task.isCancelled {
                 _ = terminateAndWait(processID, gracePeriod: terminationGracePeriod)
                 throw CancellationError()
             }
-            if let deadline, Date() >= deadline {
+            let now = Date()
+            let mostRecentOutput = max(stdoutCapture?.lastActivity ?? startedAt, stderrCapture.lastActivity)
+            let resetDeadlineReached = progressResetTimeout.map { now.timeIntervalSince(mostRecentOutput) >= $0 } ?? false
+            if (deadline.map { now >= $0 } ?? false) || resetDeadlineReached {
                 timedOut = true
                 status = terminateAndWait(processID, gracePeriod: terminationGracePeriod)
                 break
@@ -297,7 +304,7 @@ private final class BoundedPipeCapture: @unchecked Sendable {
     private let finished = DispatchSemaphore(value: 0)
     private var captured = Data()
     private var didExceed = false
-
+    private var lastActivityAt = Date()
     init(descriptor: Int32, limit: Int) {
         self.descriptor = descriptor
         self.limit = max(0, limit)
@@ -314,6 +321,11 @@ private final class BoundedPipeCapture: @unchecked Sendable {
         defer { lock.unlock() }
         return didExceed
     }
+    var lastActivity: Date {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastActivityAt
+    }
 
     func readToEnd() {
         defer {
@@ -329,6 +341,7 @@ private final class BoundedPipeCapture: @unchecked Sendable {
                 return
             }
             lock.lock()
+            lastActivityAt = Date()
             let available = max(0, limit - captured.count)
             if count > available { didExceed = true }
             if available > 0 {

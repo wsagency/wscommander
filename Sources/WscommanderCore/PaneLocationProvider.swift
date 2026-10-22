@@ -132,45 +132,8 @@ public struct ArchivePaneLocationProvider: PaneLocationProvider {
         }
         let format = try await cache.format(at: url)
         let entries: [PaneEntry]
+        var archiveWritable = format?.isModifiable == true
         switch format {
-        case .zip:
-            let archive = try await cache.archive(at: url)
-            entries = archive.children(of: inner).map { item in
-                let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
-                let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
-                return PaneEntry(id: .archive(url.standardizedFileURL.path, path),
-                                 reference: .archive(archiveURL: url, path: path),
-                                 name: path.split(separator: "/").last.map(String.init) ?? path,
-                                 kind: kind, size: item.uncompressedSize, modifiedAt: item.modificationDate,
-                                 attributes: nil)
-            }
-        case .tar:
-            let archive = try await cache.tarArchive(at: url)
-            if archive.entries.contains(where: { $0.path.contains("\u{fffd}") }) {
-                let bsdtar = try await cache.bsdtarArchive(at: url, format: .tar)
-                entries = bsdtar.children(of: inner).map { item in
-                    let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
-                    let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
-                    return PaneEntry(
-                        id: .archive(url.standardizedFileURL.path, path),
-                        reference: .archive(archiveURL: url, path: path),
-                        name: path.split(separator: "/").last.map(String.init) ?? path,
-                        kind: kind, size: item.size, modifiedAt: item.modificationDate,
-                        attributes: item.isLatin1FallbackName
-                            ? "Latin-1 fallback; individual extraction unavailable" : nil
-                    )
-                }
-            } else {
-                entries = archive.children(of: inner).map { item in
-                    let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
-                    let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
-                    return PaneEntry(id: .archive(url.standardizedFileURL.path, path),
-                                     reference: .archive(archiveURL: url, path: path),
-                                     name: path.split(separator: "/").last.map(String.init) ?? path,
-                                     kind: kind, size: item.size, modifiedAt: item.modificationDate,
-                                     attributes: nil)
-                }
-            }
         case let format? where format == .gzip || format == .xz || format == .bzip2:
             let archive = try await cache.streamArchive(at: url, format: format)
             entries = archive.children(of: inner).map { item in
@@ -181,8 +144,11 @@ public struct ArchivePaneLocationProvider: PaneLocationProvider {
                                  kind: .file, size: item.size, modifiedAt: item.modificationDate,
                                  attributes: nil)
             }
-        case let format? where BsdtarArchiveReader.isProcessBacked(format):
-            let archive = try await cache.bsdtarArchive(at: url, format: format)
+        default:
+            guard let archive = try await cache.backend(at: url) else {
+                throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
+            }
+            archiveWritable = archive.isWritable
             entries = archive.children(of: inner).map { item in
                 let path = item.path.hasSuffix("/") ? String(item.path.dropLast()) : item.path
                 let kind: PaneEntryKind = item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file)
@@ -193,10 +159,8 @@ public struct ArchivePaneLocationProvider: PaneLocationProvider {
                                  attributes: item.isLatin1FallbackName
                                     ? "Latin-1 fallback; individual extraction unavailable" : nil)
             }
-        default:
-            throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
         }
-        return PaneListing(entries: entries, capabilities: format?.isModifiable == true ? .localWritable : [])
+        return PaneListing(entries: entries, capabilities: archiveWritable ? .localWritable : [])
     }
 
     public func parent(of location: PaneLocation) -> PaneLocation? {
@@ -227,6 +191,7 @@ public actor ArchiveDirectoryCache {
         case tar(TarArchive)
         case bsdtar(BsdtarArchiveReader)
         case stream(CompressedStreamArchiveReader)
+        case backend(any ArchiveBackend)
     }
 
     private struct CachedValue {
@@ -235,11 +200,13 @@ public actor ArchiveDirectoryCache {
     }
 
     private let maximumEntries: Int
+    private let backendRegistry: ArchiveBackendRegistry
     private var values: [String: CachedValue] = [:]
     private var leastRecentlyUsed: [String] = []
 
-    public init(maximumEntries: Int = 64) {
+    public init(maximumEntries: Int = 64, backendRegistry: ArchiveBackendRegistry? = nil) {
         self.maximumEntries = max(1, maximumEntries)
+        self.backendRegistry = backendRegistry ?? ArchiveBackendRegistry.shared
     }
 
     public func format(at url: URL) throws -> ArchiveFormat? {
@@ -255,6 +222,20 @@ public actor ArchiveDirectoryCache {
         let archive = try ZipArchive(url: url)
         store(archive: .zip(archive), for: key)
         return archive
+    }
+
+    func backend(at url: URL) throws -> (any ArchiveBackend)? {
+        let key = try cacheKey(for: url)
+        if let cached = values[key.path], cached.key == key, case .backend(let backend) = cached.archive {
+            touch(key.path)
+            return backend
+        }
+        guard let backend = try backendRegistry.backend(at: url) else { return nil }
+        store(archive: .backend(backend), for: key)
+        return backend
+    }
+    func writableBackend(at url: URL) throws -> (any ArchiveBackend)? {
+        try backendRegistry.writableBackend(at: url)
     }
 
     public func tarArchive(at url: URL) throws -> TarArchive {

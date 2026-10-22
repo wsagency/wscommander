@@ -84,12 +84,16 @@ public enum ArchiveFormat: String, Sendable, CaseIterable, Hashable {
         return detect(data: prefix, fileExtension: extensionHint)
     }
 
-    public static func isArchiveFilename(_ url: URL) -> Bool {
+    public static func hasBuiltInArchiveFilename(_ url: URL) -> Bool {
         let name = url.lastPathComponent.lowercased()
         return [".zip", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2",
                 ".tbz", ".tbz2", ".gz", ".xz", ".bz2", ".7z", ".rar", ".iso", ".cab",
-                ".lzh", ".lha", ".xar", ".cpio", ".ar"]
-            .contains(where: name.hasSuffix)
+                ".lzh", ".lha", ".xar", ".cpio", ".ar"].contains(where: name.hasSuffix)
+    }
+
+    public static func isArchiveFilename(_ url: URL) -> Bool {
+        hasBuiltInArchiveFilename(url) || ArchiveBackendRegistry.shared.matchesFilename(url)
+            || ((try? ArchiveBackendRegistry.shared.definition(for: url)) != nil)
     }
     public var filenameExtension: String {
         switch self {
