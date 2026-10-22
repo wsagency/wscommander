@@ -8,7 +8,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Prevented stale directory-listing results from replacing branch-view rows, and made the branch-view smoke wait for completed listings and the rendered, visible Path cell.
 - Guarded pane-returning App Intents until both panes are initialized, bounded Find Files traversal at its result limit, and staged external-archive replacements with backup restoration on failure.
 - Rephrased pane status summaries with Croatian genitive plural forms; localized capacity, command-line, placeholder, tooltip, and operation-summary text; expanded owned-file scanning and command-title catalog coverage.
-- Extended the in-process accessibility audit to the main window's panes, tabs, function-key bar, toolbar, and status, reporting view paths and zero violations.
+- Extended the in-process accessibility audit to the main window's panes, tabs, function-key bar, toolbar, and status, reporting view paths and zero violations; corrected default pane centering to account for the divider width.
 - Added accessible pane side/location labels, marked-row summaries, and announcements for pane switches, navigation, and operation lifecycle changes.
 - Added registry commands for focusing pane tabs and the command line, with menu/palette entries and bindings in both keyboard presets; Tab now switches panes.
 - Localized additional pane, operation-panel, and Quick View strings; pane summaries now use Croatian-aware plural forms and locale-aware byte/date formatting.

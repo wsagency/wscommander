@@ -7529,6 +7529,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     }
 
     let mainWindow = appDelegate.window!
+    mainWindow.initialFirstResponder = appDelegate.leftPane.focusView
     mainWindow.makeKeyAndOrderFront(nil)
     mainWindow.contentView?.layoutSubtreeIfNeeded()
     _ = appDelegate.commandDispatcher.invoke("window.showOperations")
