@@ -15,6 +15,7 @@ Viewer plugins map to macOS Quick Look extensions. Lister and Thumbnails already
 - Native ZIP/TAR readers and system bsdtar retain precedence for formats they support; external definitions fill unsupported-format gaps, including RAR/CAB/LZH when a supported tool is installed.
 - The extension point is declarative and out of process. A definition cannot load code into the app, and unavailable tools produce an actionable installation error.
 - External archives are read-only unless both add and delete templates are present. Filesystem and content-plugin execution is explicitly outside this decision.
+- Built-in external archiver protocols are exercised with recorded `lsar -j`, `unrar lt`, and `7z l -slt` fixtures and fake executables that enforce command-line semantics; live tool behavior remains unverified where those utilities are not installed.
 - Quick Look and Spotlight retain their existing system extension surfaces; Wscommander does not invent a parallel plug-in ABI.
 
 ## Alternatives considered

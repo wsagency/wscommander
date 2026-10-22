@@ -1,0 +1,66 @@
+UNRAR 7.10 freeware      Copyright (c) 1993-2025 Alexander Roshal
+
+Archive: fixture.rar
+Details: RAR 5
+
+Name: nested
+Type: Directory
+Size: 0
+Packed size: 0
+Ratio: 0%
+mtime: 2026-10-22 12:34:56
+Attributes: ..D....
+CRC32: 00000000
+Host OS: Unix
+
+Name: nested/deeper
+Type: Directory
+Size: 0
+Packed size: 0
+Ratio: 0%
+mtime: 2026-10-22 12:34:56
+Attributes: ..D....
+CRC32: 00000000
+Host OS: Unix
+
+Name: nested/deeper/space name.txt
+Type: File
+Size: 42
+Packed size: 19
+Ratio: 45%
+mtime: 2026-10-22 12:34:56
+Attributes: ....A..
+CRC32: 352441C2
+Host OS: Unix
+
+Name: 目录/é.txt
+Type: File
+Size: 7
+Packed size: 7
+Ratio: 100%
+mtime: 2026-10-22 12:34:56
+Attributes: ....A..
+CRC32: 00000000
+Host OS: Unix
+
+Name: protected.bin
+Type: File
+Size: 3
+Packed size: 8
+Ratio: 266%
+mtime: 2026-10-22 12:34:56
+Attributes: ....A..
+Encrypted: +
+CRC32: 00000000
+Host OS: Unix
+
+Name: link
+Type: File
+Size: 0
+Packed size: 0
+Ratio: 0%
+mtime: 2026-10-22 12:34:56
+Attributes: L....A.
+CRC32: 00000000
+Host OS: Unix
+

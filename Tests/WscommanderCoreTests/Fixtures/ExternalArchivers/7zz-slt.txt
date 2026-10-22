@@ -1,0 +1,59 @@
+7-Zip (z) 24.09 (x64) : Copyright (c) 1999-2024 Igor Pavlov : 2024-11-29
+
+Scanning the drive for archives:
+1 file, 1234 bytes (2 KiB)
+
+Listing archive: fixture.7z
+
+--
+Path = fixture.7z
+Type = 7z
+Physical Size = 1234
+Headers Size = 456
+Method = LZMA2:16
+Solid = +
+Blocks = 1
+
+----------
+Path = nested
+Folder = +
+Size = 0
+Modified = 2026-10-22 12:34:56
+Attributes = D_ drwxr-xr-x
+
+Path = nested/deeper
+Folder = +
+Size = 0
+Modified = 2026-10-22 12:34:56
+Attributes = D_ drwxr-xr-x
+
+Path = nested/deeper/space name.txt
+Size = 42
+Modified = 2026-10-22 12:34:56
+Attributes = A_ -rw-r--r--
+CRC = 352441C2
+Method = LZMA2:16
+Block = 0
+
+Path = 目录/é.txt
+Size = 7
+Modified = 2026-10-22 12:34:56
+Attributes = A_ -rw-r--r--
+CRC = 00000000
+Method = LZMA2:16
+Block = 0
+
+Path = protected.bin
+Size = 3
+Modified = 2026-10-22 12:34:56
+Attributes = A_ -rw-r--r--
+Encrypted = +
+Method = LZMA2:16
+Block = 0
+
+Path = link
+Size = 0
+Modified = 2026-10-22 12:34:56
+Attributes = AL lrwxrwxrwx
+Symbolic Link = target
+

@@ -15,6 +15,144 @@ final class ExternalArchiverTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("目录/é.txt"), encoding: .utf8), "fixture-bytes")
     }
 
+    func testLsarModificationDateIsParsed() throws {
+        let json = #"{"lsarContents":[{"XADFileName":"dated.txt","XADFileSize":3,"XADLastModificationDate":"2026-10-22 12:34:56 +0000"}]}"#
+        let (root, executable, archive, definition) = try fixture(listingJSON: json)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let backend = try ExternalArchiveBackend(archiveURL: archive, definition: definition, executablePath: executable.path)
+        XCTAssertNotNil(backend.entries.first?.modificationDate)
+    }
+
+    func testBuiltInUnarNoDirectoryExtractionSemantics() throws {
+        guard let builtin = ExternalArchiverDefinition.builtIns.first(where: { $0.id == "unar" }) else {
+            XCTFail("Missing unar built-in")
+            return
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let archive = root.appendingPathComponent("fixture.rar")
+        try Data("archive".utf8).write(to: archive)
+        let executable = root.appendingPathComponent("fake-unar")
+        let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/ExternalArchivers/lsar.json")
+        let script = #"""
+#!/bin/sh
+if [ "$1" = "-j" ]; then
+  /bin/cat '\#(fixtureURL.path)'
+  exit 0
+fi
+if [ "$1" != "-D" ] || [ "$2" != "-q" ] || [ "$3" != "-o" ] || [ "$5" != "--" ] || [ "$6" != '\#(archive.path)' ]; then exit 21; fi
+destination="$4"
+entry="$7"
+mkdir -p "$destination/$(dirname "$entry")"
+printf 'unar-fixture' > "$destination/$entry"
+"""#
+        try Data(script.utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let templates = ExternalArchiverDefinition.Templates(list: builtin.templates.list,
+            extractAll: builtin.templates.extractAll, extractEntries: builtin.templates.extractEntries,
+            listExecutable: executable.path)
+        let definition = ExternalArchiverDefinition(id: builtin.id, displayName: builtin.displayName,
+            extensions: builtin.extensions, executable: executable.path, templates: templates, listParser: builtin.listParser)
+        let backend = try ExternalArchiveBackend(archiveURL: archive, definition: definition, executablePath: executable.path)
+        XCTAssertEqual(backend.children(of: "nested").map(\.path), ["nested/deeper/"])
+        let destination = root.appendingPathComponent("out", isDirectory: true)
+        let entry = "nested/deeper/space name.txt"
+        let result = try backend.extract(paths: [entry], to: destination, conflict: .fail, progress: nil)
+        XCTAssertEqual(result.extracted, [entry])
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent(entry), encoding: .utf8), "unar-fixture")
+    }
+    func testArchivePathWithPlaceholderLiteralsIsNotRescanned() throws {
+        let (root, executable, archive, definition) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let literalArchive = root.appendingPathComponent("archive-{destination}-{password}.fake")
+        try FileManager.default.copyItem(at: archive, to: literalArchive)
+        let backend = try ExternalArchiveBackend(archiveURL: literalArchive, definition: definition,
+                                                 executablePath: executable.path)
+        let destination = root.appendingPathComponent("out-{archive}-{password}", isDirectory: true)
+        let result = try backend.extract(paths: ["目录/é.txt"], to: destination, conflict: .fail, progress: nil)
+        XCTAssertEqual(result.extracted, ["目录/é.txt"])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destination.appendingPathComponent("目录/é.txt").path))
+    }
+
+    func testRequestedEntryMissingFromStagingFailsByName() throws {
+        let (root, executable, archive, definition) = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let omission = ExternalArchiverDefinition(id: definition.id, displayName: definition.displayName,
+            extensions: definition.extensions, executable: definition.executable,
+            templates: .init(list: definition.templates.list, extractAll: ["omit"],
+                             extractEntries: ["omit"]), listParser: definition.listParser)
+        let backend = try ExternalArchiveBackend(archiveURL: archive, definition: omission, executablePath: executable.path)
+        XCTAssertThrowsError(try backend.extract(paths: ["目录/é.txt"], to: root.appendingPathComponent("out"),
+                                                 conflict: .fail, progress: nil)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("目录/é.txt"))
+        }
+    }
+
+    func testRecordedUnrarAndSevenZipListingsExposeStructuredMetadataAndChildren() throws {
+        for (tool, fixtureName, builtInID, firstArgument, secondArgument) in [
+            ("unrar", "unrar-lt.txt", "unrar", "lt", "--"),
+            ("7zz", "7zz-slt.txt", "7zz", "l", "-slt")
+        ] {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: root) }
+            let archive = root.appendingPathComponent("fixture")
+            try Data("archive".utf8).write(to: archive)
+            let fixtureURL = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("Fixtures/ExternalArchivers/\(fixtureName)")
+            let executable = root.appendingPathComponent("fake-\(tool)")
+            let script = #"""
+#!/bin/sh
+if [ "$1" = "x" ]; then
+  if [ '\#(tool)' = "unrar" ]; then
+    if [ "$2" != "-y" ] || [ "$3" != "-p-" ] || [ "$4" != "--" ] || [ "$5" != '\#(archive.path)' ]; then exit 10; fi
+    entry="$6"
+    destination="$7"
+    case "$destination" in */) ;; *) exit 11 ;; esac
+  else
+    if [ "$2" != "-y" ] || [ "$4" != '\#(archive.path)' ] || [ "$5" != "--" ]; then exit 12; fi
+    case "$3" in -o*) destination="${3#-o}" ;; *) exit 13 ;; esac
+    entry="$6"
+  fi
+  mkdir -p "$destination/$(dirname "$entry")"
+  printf 'recorded-fixture' > "$destination/$entry"
+  exit 0
+fi
+if [ "$1" != '\#(firstArgument)' ] || [ "$2" != '\#(secondArgument)' ]; then exit 8; fi
+if [ '\#(tool)' = "unrar" ]; then
+  if [ "$3" != '\#(archive.path)' ]; then exit 9; fi
+else
+  if [ "$3" != "--" ] || [ "$4" != '\#(archive.path)' ]; then exit 9; fi
+fi
+/bin/cat '\#(fixtureURL.path)'
+"""#
+            try Data(script.utf8).write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+            guard let builtin = ExternalArchiverDefinition.builtIns.first(where: { $0.id == builtInID }) else {
+                XCTFail("Missing built-in \(builtInID)")
+                continue
+            }
+            let definition = ExternalArchiverDefinition(id: builtin.id, displayName: builtin.displayName,
+                extensions: builtin.extensions, executable: executable.path, templates: builtin.templates,
+                listParser: builtin.listParser)
+            let backend = try ExternalArchiveBackend(archiveURL: archive, definition: definition, executablePath: executable.path)
+            XCTAssertTrue(backend.entries.contains(where: { $0.path == "nested/deeper" && $0.isDirectory }))
+            XCTAssertEqual(backend.children(of: "nested").first?.path, "nested/deeper")
+            XCTAssertEqual(backend.entries.first(where: { $0.path == "nested/deeper/space name.txt" })?.size, 42)
+            XCTAssertNotNil(backend.entries.first(where: { $0.path == "nested/deeper/space name.txt" })?.modificationDate)
+            XCTAssertTrue(backend.entries.first(where: { $0.path == "protected.bin" })?.isEncrypted ?? false)
+            XCTAssertTrue(backend.entries.first(where: { $0.path == "link" })?.isSymlink ?? false)
+            let destination = root.appendingPathComponent("out", isDirectory: true)
+            let extracted = try backend.extract(paths: ["nested/deeper/space name.txt"], to: destination,
+                                                conflict: .fail, progress: nil)
+            XCTAssertEqual(extracted.extracted, ["nested/deeper/space name.txt"])
+            XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("nested/deeper/space name.txt"),
+                                       encoding: .utf8), "recorded-fixture")
+        }
+    }
+
     func testStoreMergesByIDAndReportsInvalidDefinitions() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -41,6 +179,10 @@ final class ExternalArchiverTests: XCTestCase {
             listParser: .init(kind: .regex, pattern: "(?<name>.+)"))
         XCTAssertEqual(definition.validationError(), "add and delete templates must be provided together")
         XCTAssertFalse(definition.isWritable)
+        let unknown = ExternalArchiverDefinition(id: "unknown", displayName: "Unknown", extensions: ["u"],
+            executable: "/usr/bin/true", templates: .init(list: ["{archive}", "{surprise}"], extractAll: ["-x"]),
+            listParser: .init(kind: .lsarJSON))
+        XCTAssertEqual(unknown.validationError(), "template contains an unknown placeholder")
     }
 
     func testUnavailableExecutableNamesTheRequiredTool() throws {
@@ -197,6 +339,7 @@ if [ "$1" = "list" ]; then
   printf '%s' '\#(listingJSON)'
   exit 0
 fi
+if [ "$1" = "omit" ]; then exit 0; fi
 if [ "$1" = "mutate" ]; then
   printf 'mutated' > "$2"
   exit 0

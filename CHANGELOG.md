@@ -8,6 +8,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Moved Full-mode table configuration and cell rendering behind `FullPanePresentationAdapter`, retaining the pane façade’s navigation and selection callbacks.
 - Moved Brief/Thumbnails collection layout, item rendering, thumbnail lifecycle, and collection data-source/delegate behavior behind `CollectionPanePresentationAdapter`.
 - Added declarative external archiver definitions with fixed executable resolution, process-group execution, staged path-safe extraction, archive browsing/search/extraction routing, and explicitly read-only archives unless add/delete templates are supplied; documented Quick Look, Spotlight-column, and File Provider extension routes.
+- Fixed external archiver placeholder expansion, staged-output validation, and built-in unar/unrar/7-Zip listing and extraction templates; added structured metadata parsing for lsar JSON, unrar technical listings, and 7-Zip technical listings. The built-ins are covered by recorded-format/fake-executable tests, not live tools on this host.
 - Added English and Croatian String Catalog resources and localized secondary windows, file utilities, directory tree, command line, and user command controls. Main-window and pane strings remain scheduled for phase 2.
 - Localized Core file comparison, file encoding, and shell execution errors in English and Croatian.
 - Localized Core file-operation, file utility, and link-creation errors in English and Croatian.

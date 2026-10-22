@@ -21,6 +21,7 @@ public enum ExternalArchiveError: Error, LocalizedError, Sendable {
     case processFailed(String)
     case outputTooLarge
     case unsafePath(String)
+    case missingExtractedEntry(String)
     case unsupportedPasswordDelivery(String)
     case timedOut
 
@@ -32,6 +33,7 @@ public enum ExternalArchiveError: Error, LocalizedError, Sendable {
         case .processFailed(let message): String(localized: "External archiver failed: \(message)", comment: "External archiver process failure with captured diagnostic.")
         case .outputTooLarge: String(localized: "External archiver output exceeded the safety limit.", comment: "External archiver output exceeded its bounded capture limit.")
         case .unsafePath(let path): String(localized: "The archiver produced an unsafe path and extraction was stopped: \(path)", comment: "Unsafe path rejected during external archive extraction.")
+        case .missingExtractedEntry(let path): String(localized: "The external archiver did not extract the requested entry: \(path)", comment: "Requested archive entry was absent from the extraction staging directory.")
         case .unsupportedPasswordDelivery(let name): String(localized: "The archiver \(name) requires password delivery that Wscommander does not support.", comment: "Password mode not supported for external archiver.")
         case .timedOut: String(localized: "The external archiver exceeded its progress-reset time limit.", comment: "Archive operation timed out after making no progress.")
         }
@@ -80,14 +82,16 @@ struct ExternalArchiveBackend: ArchiveBackend {
     func extract(paths: [String]?, to destination: URL, conflict: ArchiveConflictPolicy,
                  progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws -> ArchiveExtractionResult {
         let selected = paths.map { Array(Set($0.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 })).sorted() }
-        guard entries.allSatisfy({ Self.safeRelativePath($0.path) && !$0.isSymlink }),
-              (selected ?? []).allSatisfy(Self.safeRelativePath) else {
-            throw ExternalArchiveError.unsafePath(entries.first(where: { !Self.safeRelativePath($0.path) || $0.isSymlink })?.path ?? "selected path")
+        guard (selected ?? []).allSatisfy(Self.safeRelativePath) else {
+            throw ExternalArchiveError.unsafePath("selected path")
         }
         let template = selected == nil ? definition.templates.extractAll : (definition.templates.extractEntries ?? definition.templates.extractAll)
         let entriesToExtract = entries.filter { entry in
             guard let selected else { return true }
             return selected.contains { $0 == entry.path || entry.path.hasPrefix($0 + "/") }
+        }
+        guard entriesToExtract.allSatisfy({ Self.safeRelativePath($0.path) && !$0.isSymlink }) else {
+            throw ExternalArchiveError.unsafePath(entriesToExtract.first(where: { !Self.safeRelativePath($0.path) || $0.isSymlink })?.path ?? "selected path")
         }
         if let encrypted = entriesToExtract.first(where: \.isEncrypted) {
             if definition.password != nil {
@@ -117,7 +121,11 @@ struct ExternalArchiveBackend: ArchiveBackend {
             extracted = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: [.isSymbolicLinkKey], options: [])
         }
         var moved: [String] = []
-        for item in extracted where FileManager.default.fileExists(atPath: item.path) {
+        for item in extracted {
+            guard FileManager.default.fileExists(atPath: item.path) else {
+                let relative = String(item.path.dropFirst(staging.path.count + 1))
+                throw ExternalArchiveError.missingExtractedEntry(relative)
+            }
             try Self.moveExtractedItem(item, from: staging, to: destination, conflict: conflict, moved: &moved)
         }
         return ArchiveExtractionResult(extracted: moved, skipped: [])
@@ -225,6 +233,7 @@ struct ExternalArchiveBackend: ArchiveBackend {
             guard let array = dict?["lsarContents"] as? [[String: Any]] ?? dict?["contents"] as? [[String: Any]] else {
                 throw ArchiveError.invalidArchive("external archiver JSON did not contain a contents array")
             }
+            let formatter = Self.dateFormatter("yyyy-MM-dd HH:mm:ss Z")
             return try array.map { item in
                 guard let name = item["XADFileName"] as? String ?? item["name"] as? String else {
                     throw ArchiveError.invalidArchive("external archiver JSON entry did not contain a name")
@@ -233,13 +242,15 @@ struct ExternalArchiveBackend: ArchiveBackend {
                 let size = (item["XADFileSize"] as? NSNumber)?.uint64Value ?? (item["size"] as? NSNumber)?.uint64Value ?? 0
                 let symlink = (item["XADIsSymbolicLink"] as? Bool) ?? ((item["XADFileType"] as? String)?.localizedCaseInsensitiveContains("symbolic link") ?? false)
                 let encrypted = (item["XADIsEncrypted"] as? Bool) ?? (item["isEncrypted"] as? Bool) ?? false
-                return ExternalArchiveEntry(path: name, size: size, modificationDate: nil, isDirectory: directory,
+                let date = (item["XADLastModificationDate"] as? String).flatMap(formatter.date(from:))
+                return ExternalArchiveEntry(path: name, size: size, modificationDate: date, isDirectory: directory,
                                             isSymlink: symlink, isEncrypted: encrypted)
             }
         case .regex:
             guard let pattern = definition.listParser.pattern else { throw ExternalArchiveError.invalidDefinition(definition.id, "regex pattern is missing") }
             let regex = try NSRegularExpression(pattern: pattern)
             let text = String(decoding: result.standardOutput, as: UTF8.self)
+            let formatter = definition.listParser.dateFormat.map(Self.dateFormatter)
             return text.components(separatedBy: .newlines).compactMap { line in
                 guard !definition.listParser.skipMarkers.contains(where: line.contains) else { return nil }
                 let range = NSRange(line.startIndex..., in: line)
@@ -247,30 +258,97 @@ struct ExternalArchiveBackend: ArchiveBackend {
                 let name = String(line[nameRange])
                 let size = Range(match.range(withName: "size"), in: line).flatMap { UInt64(line[$0]) } ?? 0
                 let dir = Range(match.range(withName: "isDirectory"), in: line).map { ["true", "dir", "directory"].contains(line[$0].lowercased()) } ?? name.hasSuffix("/")
-                let date = Range(match.range(withName: "date"), in: line).flatMap { dateRange -> Date? in
-                    guard let format = definition.listParser.dateFormat else { return nil }
-                    let formatter = DateFormatter()
-                    formatter.locale = Locale(identifier: "en_US_POSIX")
-                    formatter.dateFormat = format
-                    return formatter.date(from: String(line[dateRange]))
-                }
+                let date = Range(match.range(withName: "date"), in: line).flatMap { formatter?.date(from: String(line[$0])) }
                 return ExternalArchiveEntry(path: name, size: size, modificationDate: date, isDirectory: dir)
             }
+        case .unrarTechnical:
+            return Self.parseTechnicalBlocks(String(decoding: result.standardOutput, as: UTF8.self), separator: "Name:", kind: .unrarTechnical)
+        case .sevenZipTechnical:
+            let text = String(decoding: result.standardOutput, as: UTF8.self)
+            guard let separator = text.range(of: "----------") else { return [] }
+            return Self.parseTechnicalBlocks(String(text[separator.upperBound...]), separator: "Path =", kind: .sevenZipTechnical)
+        }
+    }
+
+    private static func dateFormatter(_ format: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        formatter.dateFormat = format
+        return formatter
+    }
+
+    private static func parseTechnicalBlocks(_ text: String, separator: String,
+                                             kind: ExternalArchiverDefinition.ListParser.Kind) -> [ExternalArchiveEntry] {
+        let formatters = ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm:ss Z"].map(dateFormatter)
+        var records: [[String: String]] = []
+        var record: [String: String] = [:]
+        for line in text.components(separatedBy: .newlines) {
+            if line.isEmpty {
+                if !record.isEmpty { records.append(record); record = [:] }
+                continue
+            }
+            let delimiter = kind == .unrarTechnical ? ":" : "="
+            guard let range = line.range(of: delimiter) else { continue }
+            let key = line[..<range.lowerBound].trimmingCharacters(in: .whitespaces)
+            let value = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+            if key == separator { record["Name"] = value } else { record[key] = value }
+        }
+        if !record.isEmpty { records.append(record) }
+        return records.compactMap { fields in
+            guard let name = fields["Name"] ?? fields["Path"], !name.isEmpty else { return nil }
+            let directory: Bool
+            let symlink: Bool
+            if kind == .unrarTechnical {
+                directory = fields["Type"]?.caseInsensitiveCompare("Directory") == .orderedSame
+                let attributes = fields["Attributes"] ?? ""
+                symlink = (fields["Type"]?.localizedCaseInsensitiveContains("symbolic") ?? false) || attributes.hasPrefix("L")
+            } else {
+                let attributes = fields["Attributes"] ?? ""
+                directory = fields["Folder"] == "+" || attributes.hasPrefix("D")
+                symlink = attributes.localizedCaseInsensitiveContains("L") && !directory
+            }
+            let size = UInt64(fields["Size"] ?? "") ?? 0
+            let dateText = fields["mtime"] ?? fields["Modified"] ?? ""
+            let date = formatters.lazy.compactMap { $0.date(from: dateText) }.first
+            let encrypted = fields["Encrypted"] == "+" || fields["Encrypted"]?.lowercased() == "true"
+            return ExternalArchiveEntry(path: name, size: size, modificationDate: date, isDirectory: directory,
+                                        isSymlink: symlink, isEncrypted: encrypted)
         }
     }
 
     private static func expand(_ template: [String], archive: URL, destination: URL?, entries: [String],
                                password: String?, sourceDirectory: URL? = nil) throws -> [String] {
         var result: [String] = []
+        let values: [String: String] = [
+            "archive": archive.path,
+            "destination": destination?.path ?? "",
+            "sourceDirectory": sourceDirectory?.path ?? "",
+            "password": password ?? ""
+        ]
+        let pattern = try NSRegularExpression(pattern: #"\{([A-Za-z]+)\}"#)
         for part in template {
             if part == "{entries}" { result.append(contentsOf: entries); continue }
-            var value = part.replacingOccurrences(of: "{archive}", with: archive.path)
-            if let destination { value = value.replacingOccurrences(of: "{destination}", with: destination.path) }
-            if let sourceDirectory { value = value.replacingOccurrences(of: "{sourceDirectory}", with: sourceDirectory.path) }
-            if value.contains("{password}") {
-                guard let password else { throw ExternalArchiveError.unsupportedPasswordDelivery("external archiver") }
-                value = value.replacingOccurrences(of: "{password}", with: password)
+            let nsPart = part as NSString
+            let matches = pattern.matches(in: part, range: NSRange(location: 0, length: nsPart.length))
+            var value = ""
+            var cursor = 0
+            for match in matches {
+                value += nsPart.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+                let name = nsPart.substring(with: match.range(at: 1))
+                guard let replacement = values[name] else {
+                    throw ExternalArchiveError.invalidDefinition("external archiver", "template contains an unknown placeholder")
+                }
+                if name == "password", password == nil {
+                    throw ExternalArchiveError.unsupportedPasswordDelivery("external archiver")
+                }
+                if (name == "destination" && destination == nil) || (name == "sourceDirectory" && sourceDirectory == nil) {
+                    throw ExternalArchiveError.invalidDefinition("external archiver", "template requires an unavailable placeholder")
+                }
+                value += replacement
+                cursor = match.range.location + match.range.length
             }
+            value += nsPart.substring(from: cursor)
             result.append(value)
         }
         return result

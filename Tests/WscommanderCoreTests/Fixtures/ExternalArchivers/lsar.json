@@ -1,0 +1,10 @@
+{
+  "lsarContents": [
+    { "XADFileName": "nested/", "XADIsDirectory": true, "XADFileSize": 0, "XADLastModificationDate": "2026-10-22 12:34:56 +0000" },
+    { "XADFileName": "nested/deeper/", "XADIsDirectory": true, "XADFileSize": 0 },
+    { "XADFileName": "nested/deeper/space name.txt", "XADFileSize": 42, "XADLastModificationDate": "2026-10-22 12:34:56 +0000" },
+    { "XADFileName": "目录/é.txt", "XADFileSize": 7 },
+    { "XADFileName": "protected.bin", "XADFileSize": 3, "XADIsEncrypted": true },
+    { "XADFileName": "link", "XADFileType": "Symbolic Link" }
+  ]
+}

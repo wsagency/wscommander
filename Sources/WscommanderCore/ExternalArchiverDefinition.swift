@@ -110,7 +110,7 @@ public struct ExternalArchiverDefinition: Codable, Sendable, Equatable, Identifi
     }
 
     public struct ListParser: Codable, Sendable, Equatable {
-        public enum Kind: String, Codable, Sendable { case lsarJSON, regex }
+        public enum Kind: String, Codable, Sendable { case lsarJSON, regex, unrarTechnical, sevenZipTechnical }
         public let kind: Kind
         public let pattern: String?
         public let dateFormat: String?
@@ -206,23 +206,23 @@ extension ExternalArchiverDefinition {
         ExternalArchiverDefinition(id: "unar", displayName: "The Unarchiver CLI",
             extensions: ["rar", "rar5", "cab", "lzh", "lha", "arj", "ace", "sit", "sitx"],
             executable: "unar",
-            templates: .init(list: ["-j", "--", "{archive}"], extractAll: ["-o", "{destination}", "--", "{archive}"],
-                             extractEntries: ["-o", "{destination}", "--", "{archive}", "{entries}"], listExecutable: "lsar"),
+            templates: .init(list: ["-j", "--", "{archive}"], extractAll: ["-D", "-q", "-o", "{destination}", "--", "{archive}"],
+                             extractEntries: ["-D", "-q", "-o", "{destination}", "--", "{archive}", "{entries}"], listExecutable: "lsar"),
             listParser: .init(kind: .lsarJSON)),
         ExternalArchiverDefinition(id: "unrar", displayName: "unrar", extensions: ["rar", "rar5"],
             executable: "unrar",
-            templates: .init(list: ["lb", "--", "{archive}"], extractAll: ["x", "{archive}", "{destination}"],
-                             extractEntries: ["x", "{archive}", "--", "{entries}", "{destination}"], test: ["t", "{archive}"]),
-            listParser: .init(kind: .regex, pattern: "^(?<name>.+)$")),
+            templates: .init(list: ["lt", "--", "{archive}"], extractAll: ["x", "-y", "-p-", "--", "{archive}", "{destination}/"],
+                             extractEntries: ["x", "-y", "-p-", "--", "{archive}", "{entries}", "{destination}/"], test: ["t", "-p-", "{archive}"]),
+            listParser: .init(kind: .unrarTechnical)),
         ExternalArchiverDefinition(id: "7zz", displayName: "7-Zip", extensions: ["7z", "rar", "cab", "lzh", "arj", "ace", "sit", "sitx"],
             executable: "7zz",
             templates: .init(list: ["l", "-slt", "--", "{archive}"], extractAll: ["x", "-y", "-o{destination}", "{archive}"],
                              extractEntries: ["x", "-y", "-o{destination}", "{archive}", "--", "{entries}"], test: ["t", "{archive}"]),
-            listParser: .init(kind: .regex, pattern: "^Path = (?<name>.+)$", skipMarkers: ["----------"])),
+            listParser: .init(kind: .sevenZipTechnical)),
         ExternalArchiverDefinition(id: "7z", displayName: "7-Zip", extensions: ["7z", "rar", "cab", "lzh", "arj", "ace", "sit", "sitx"],
             executable: "7z",
             templates: .init(list: ["l", "-slt", "--", "{archive}"], extractAll: ["x", "-y", "-o{destination}", "{archive}"],
                              extractEntries: ["x", "-y", "-o{destination}", "{archive}", "--", "{entries}"], test: ["t", "{archive}"]),
-            listParser: .init(kind: .regex, pattern: "^Path = (?<name>.+)$", skipMarkers: ["----------"]))
+            listParser: .init(kind: .sevenZipTechnical))
     ]
 }
