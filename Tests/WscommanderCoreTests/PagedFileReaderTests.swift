@@ -67,6 +67,59 @@ final class PagedFileReaderTests: XCTestCase {
         }
     }
 
+    func testCaseSensitiveByteSearchMatchesAcrossSupportedEncodings() throws {
+        let fixtures: [(InspectorTextEncoding, String.Encoding, String)] = [
+            (.utf8, .utf8, "café"),
+            (.windowsCP1252, .windowsCP1252, "café"),
+            (.isoLatin1, .isoLatin1, "café"),
+            (.windowsCP1250, .windowsCP1250, "čćž"),
+            (.macRoman, .macOSRoman, "café"),
+            (.utf16LittleEndian, .utf16LittleEndian, "café"),
+            (.utf16BigEndian, .utf16BigEndian, "café")
+        ]
+        for (encoding, foundationEncoding, query) in fixtures {
+            let url = temporaryFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let prefix = "pre-"
+            let source = prefix + query + "-post"
+            let data = try XCTUnwrap(source.data(using: foundationEncoding))
+            try data.write(to: url)
+            let reader = try PagedFileReader(url: url)
+            let offset = UInt64(try XCTUnwrap(prefix.data(using: foundationEncoding)).count)
+            let chunkSize = encoding == .utf16LittleEndian || encoding == .utf16BigEndian ? 6 : 3
+            let fastOptions = InspectorSearchOptions(encoding: encoding, caseSensitive: true, chunkSize: chunkSize)
+            let slowOptions = InspectorSearchOptions(encoding: encoding, caseSensitive: true, regularExpression: true, chunkSize: chunkSize)
+            let fast = try reader.search(query, options: fastOptions)
+            let slow = try reader.search(query, options: slowOptions)
+            XCTAssertEqual(fast, slow, "encoding=\(encoding)")
+            XCTAssertEqual(fast?.byteRange, offset..<(offset + UInt64(try XCTUnwrap(query.data(using: foundationEncoding)).count)))
+            XCTAssertEqual(try reader.search(query, from: reader.fileSize, backwards: true, options: fastOptions), slow)
+        }
+    }
+
+    func testASCIICaseInsensitiveByteSearchAcrossCompatibleEncodings() throws {
+        let fixtures: [(InspectorTextEncoding, String.Encoding)] = [
+            (.utf8, .utf8),
+            (.windowsCP1252, .windowsCP1252),
+            (.isoLatin1, .isoLatin1),
+            (.windowsCP1250, .windowsCP1250),
+            (.macRoman, .macOSRoman)
+        ]
+        for (encoding, foundationEncoding) in fixtures {
+            let url = temporaryFile()
+            defer { try? FileManager.default.removeItem(at: url) }
+            let source = "pre-NeEdLe-post"
+            try XCTUnwrap(source.data(using: foundationEncoding)).write(to: url)
+            let reader = try PagedFileReader(url: url)
+            let fastOptions = InspectorSearchOptions(encoding: encoding, caseSensitive: false, chunkSize: 3)
+            let slowOptions = InspectorSearchOptions(encoding: encoding, caseSensitive: false, regularExpression: true, chunkSize: 3)
+            let expected = InspectorSearchMatch(byteRange: 4..<10)
+            XCTAssertEqual(try reader.search("needle", options: fastOptions), expected, "encoding=\(encoding)")
+            XCTAssertEqual(try reader.search("needle", options: fastOptions), try reader.search("needle", options: slowOptions), "decoded encoding=\(encoding)")
+            XCTAssertEqual(try reader.search("needle", from: reader.fileSize, backwards: true, options: fastOptions), expected, "backward encoding=\(encoding)")
+        }
+    }
+
     func testFindsMarkerNearEndOfSparseFileLargerThanFourGiB() throws {
         let url = temporaryFile()
         defer { try? FileManager.default.removeItem(at: url) }
@@ -93,6 +146,41 @@ final class PagedFileReaderTests: XCTestCase {
         XCTAssertEqual(wholeWord.byteRange, 17..<20)
         let regex = try XCTUnwrap(reader.search("c.t", options: InspectorSearchOptions(encoding: .utf8, regularExpression: true, chunkSize: 4)))
         XCTAssertEqual(regex.byteRange, 1..<4)
+    }
+
+    func testByteSearchMatchesDecodedSearchAcrossRandomizedUTF8Chunks() throws {
+        let url = temporaryFile()
+        defer { try? FileManager.default.removeItem(at: url) }
+        var state: UInt64 = 0x9e3779b97f4a7c15
+        func nextByte() -> UInt8 {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            return UInt8((state >> 32) % 26) + 97
+        }
+        for iteration in 0..<40 {
+            var prefix = Data((0..<28).map { _ in nextByte() })
+            prefix.append(contentsOf: "é".utf8)
+            XCTAssertEqual(prefix.count, 30)
+            var bytes = prefix
+            bytes.append(contentsOf: Array("NeEdLe".utf8))
+            bytes.append(contentsOf: "界".utf8)
+            bytes.append(contentsOf: (0..<80).map { _ in nextByte() })
+            try bytes.write(to: url)
+            let reader = try PagedFileReader(url: url)
+            let expectedOffset = UInt64(prefix.count)
+            for caseSensitive in [true, false] {
+                let query = caseSensitive ? "NeEdLe" : "needle"
+                let fastOptions = InspectorSearchOptions(encoding: .utf8, caseSensitive: caseSensitive, chunkSize: 32)
+                let slowOptions = InspectorSearchOptions(encoding: .utf8, caseSensitive: caseSensitive, regularExpression: true, chunkSize: 32)
+                let fast = try reader.search(query, options: fastOptions)
+                let slow = try reader.search(query, options: slowOptions)
+                XCTAssertEqual(fast, slow, "iteration=\(iteration), caseSensitive=\(caseSensitive)")
+                XCTAssertEqual(fast?.byteRange, expectedOffset..<(expectedOffset + 6))
+                let fastBackwards = try reader.search(query, from: reader.fileSize, backwards: true, options: fastOptions)
+                let slowBackwards = try reader.search(query, from: reader.fileSize, backwards: true, options: slowOptions)
+                XCTAssertEqual(fastBackwards, slowBackwards, "backward iteration=\(iteration), caseSensitive=\(caseSensitive)")
+                XCTAssertEqual(fastBackwards?.byteRange, expectedOffset..<(expectedOffset + 6))
+            }
+        }
     }
 
     func testSearchReportsMonotonicProgress() throws {

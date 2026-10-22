@@ -153,3 +153,17 @@ The normal APFS directory clone path remains unchanged. Regression tests cover s
 `Benchmarks/run-listing-benchmark.sh` was also rerun on the same host after these Core changes. It validated exact counts/unique names and measured 10 warm repetitions: 0.003372/0.005496 s (1,000 entries), 0.036112/0.053140 s (10,000), and 0.316715/0.324464 s (100,000) p50/p95. The 100k warm p50 remained below 0.36 s. First-call attempts are not verified cold-cache timings.
 
 Post-rebase verification: the requested `xcodebuild build-for-testing` completed and `xcrun xctest` passed 366 Core tests with 2 optional SFTP integration tests skipped and 0 failures. Debug and Release app builds and smoke-executable builds succeeded; the separate locked Debug/Release `verify-home-safety.sh` invocations both returned status 0 and reported HOME safety pass. The 100k warm listing p50 was 0.316715 s, below the 0.36 s target.\n
+
+## Lister search byte fast paths
+
+`Benchmarks/run-search-benchmark.sh` compiles the production Core sources and `SearchBenchmark.swift` with `swiftc -O`, creates a temporary 1 GiB ASCII fixture, and removes it on exit. The fixture contains only `a` bytes; each scenario scans for the absent ASCII query `not-a-present-marker` with 4 MiB chunks, so every run measures a complete scan without an early hit. It prints `sysctl -n vm.loadavg` before building. Three consecutive runs per scenario use the same fixture; throughput is decimal MB/s (`1,073,741,824 bytes / seconds / 1,000,000`). The filesystem cache was warm from fixture generation and repeat reads, but this is a cache benchmark, not a cold-storage claim.
+
+The baseline executable was built from `fde4768` with the same `swiftc -O` harness and fixture. Its 10-second `/usr/bin/sample` capture counted 7,079 active benchmark-thread samples: 6,527 (92.2%) were under `NSRegularExpression`/ICU matching, while only 38 appeared in `String.init` and 479 in the `PagedFileReader.read` path. The observed bottleneck was per-chunk regular-expression evaluation and its String/Foundation access, not just text decoding.
+
+| Scenario | Baseline runs (MB/s) | Baseline p50 | Optimized runs (MB/s) | Optimized p50 | Target |
+|---|---|---:|---|---:|---:|
+| Case-sensitive ASCII | 209.8, 219.8, 235.0 | 219.8 | 1,456.7, 2,075.6, 2,046.5 | 2,046.5 | ≥ 1,000 |
+| ASCII case-insensitive UTF-8 | 237.9, 245.6, 247.7 | 245.6 | 1,675.0, 1,721.2, 1,784.5 | 1,721.2 | ≥ 600 |
+| Decoded whole-word fallback | 245.0, 247.6, 244.2 | 245.0 | 236.2, 237.3, 236.9 | 236.9 | Report only |
+
+The optimized run printed start load average `{ 4.13 5.65 5.84 }`; the host was macOS 26.1, Mac17,2, arm64. The byte paths use one encoded needle, a reusable `pread` buffer, overlap of query-length minus one, and a Boyer–Moore–Horspool scan; ASCII-insensitive comparisons use a 256-byte folding table. Regex, whole-word, non-ASCII case-insensitive, and UTF-16 case-insensitive queries remain decoded. The decoded whole-word result is reported without a target because Foundation regular-expression scanning remains the dominant slow-path cost. Results are one host/cache state; the earlier user-reported 138 MB/s baseline was not independently reproduced by this fixture, whose baseline p50 was 219.8 MB/s.
