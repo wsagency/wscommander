@@ -7536,7 +7536,11 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     let operationsWindow = NSApplication.shared.windows.first { $0.title == String(localized: "Operations") }
     mainWindow.contentView?.layoutSubtreeIfNeeded()
     operationsWindow?.contentView?.layoutSubtreeIfNeeded()
-    var auditWindows = controllers.compactMap(\.window) + [treeWindow, commandLineWindow, userBarWindow]
+    mainWindow.recalculateKeyViewLoop()
+    let mainToolbarItems = mainWindow.toolbar?.items.filter {
+        $0.itemIdentifier != .flexibleSpace && $0.itemIdentifier != .space
+    } ?? []
+    var auditWindows = controllers.compactMap(\.window) + [treeWindow, commandLineWindow, userBarWindow, mainWindow]
     if let operationsWindow { auditWindows.append(operationsWindow) }
     if let sheet = userBarWindow.attachedSheet { auditWindows.append(sheet) }
     var violationLines: [String] = []
@@ -7618,10 +7622,44 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     for window in auditWindows where window.contentView != nil {
         var controlCount = 0
         let violationStart = violationLines.count
+        if window === mainWindow {
+            for identifier in [
+                "left-pane-table", "right-pane-table", "pane-left-tabs", "pane-right-tabs",
+                "pane-left-status", "pane-right-status", "commander-function-key-bar"
+            ] {
+                let path = "\(window.title)/\(identifier)"
+                if findSmokeView(identifier, in: window.contentView!) == nil {
+                    violationLines.append("\(path): required main-window surface is missing")
+                } else {
+                    print("ACCESSIBILITY AUDIT PATH: \(path)")
+                }
+            }
+            if mainToolbarItems.isEmpty {
+                violationLines.append("\(window.title)/toolbar: no toolbar items are exposed")
+            }
+            for item in mainToolbarItems {
+                let path = "\(window.title)/toolbar/\(item.itemIdentifier.rawValue)"
+                let labels = [item.label, item.paletteLabel, item.toolTip ?? "",
+                              item.image?.accessibilityDescription ?? ""]
+                if labels.allSatisfy({ $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                    violationLines.append("\(path): toolbar item has no accessible label, tooltip, or image description")
+                } else {
+                    print("ACCESSIBILITY AUDIT PATH: \(path)")
+                }
+            }
+        }
         func isEffectivelyHidden(_ view: NSView) -> Bool {
             var node: NSView? = view
             while let current = node {
                 if current.isHidden { return true }
+                node = current.superview
+            }
+            return false
+        }
+        func isInsideTable(_ view: NSView) -> Bool {
+            var node = view.superview
+            while let current = node {
+                if current is NSTableView || current is NSOutlineView { return true }
                 node = current.superview
             }
             return false
@@ -7632,22 +7670,18 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
             let isNativeDisclosureControl = (view.identifier?.rawValue ?? "").contains("NSOutlineViewDisclosureButton")
                 || String(describing: type(of: view)).contains("NSOutlineViewDisclosureButton")
             let isNativeScroller = view is NSScroller
+            // File-type images repeat the accessible table row and column text rather than act as controls.
+            let isDecorativeTableImage = view is NSImageView && isInsideTable(view)
             if let control = view as? NSControl, control.isEnabled, !isEffectivelyHidden(control),
-               !isNativeDisclosureControl, !isNativeScroller {
+               !isNativeDisclosureControl, !isNativeScroller, !isDecorativeTableImage {
                 controlCount += 1
                 let label = control.accessibilityLabel()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let buttonTitle = (control as? NSButton)?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let fieldTitle = (control as? NSTextField).flatMap { $0.isEditable ? nil : $0.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
                 let title = buttonTitle.isEmpty ? fieldTitle : buttonTitle
                 let imageDescription = (control as? NSButton)?.image?.accessibilityDescription ?? ""
-                let isBlankTableCell = (control as? NSTextField).map { field in
-                    guard field.stringValue.isEmpty else { return false }
-                    var ancestor = field.superview
-                    while let view = ancestor {
-                        if view is NSTableView || view is NSOutlineView { return true }
-                        ancestor = view.superview
-                    }
-                    return false
+                let isBlankTableCell = (control as? NSTextField).map {
+                    $0.stringValue.isEmpty && isInsideTable($0)
                 } ?? false
                 if label.isEmpty && title.isEmpty && imageDescription.isEmpty && !isBlankTableCell {
                     violationLines.append("\(window.title): \(currentPath) enabled control has no label or title")
@@ -7674,7 +7708,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
                     violationLines.append("\(window.title): \(currentPath) accessibility element has no label")
                 }
             }
-            if (view is NSControl && !isNativeDisclosureControl && !isNativeScroller)
+            if (view is NSControl && !isNativeDisclosureControl && !isNativeScroller && !isDecorativeTableImage)
                 || view is NSTableView || view is NSOutlineView || isCustomAccessibilityElement,
                view.accessibilityRole() == nil {
                 violationLines.append("\(window.title): \(currentPath) accessibility element has no role")
@@ -7684,12 +7718,20 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
             for (index, child) in view.subviews.enumerated() { visit(child, path: "\(currentPath)[\(index)]") }
         }
         visit(window.contentView!, path: window.title)
+        if window === mainWindow {
+            for item in mainToolbarItems {
+                if let itemView = item.view {
+                    visit(itemView, path: "\(window.title)/toolbar/\(item.itemIdentifier.rawValue)")
+                }
+            }
+        }
 
         var focusable: [NSView] = []
         func collectFocusable(_ node: NSView) {
             let isNativeOutlineDisclosure = String(describing: type(of: node)).contains("NSOutlineViewDisclosureButton")
+            let isDecorativeTableImage = node is NSImageView && isInsideTable(node)
             if let control = node as? NSControl, control.isEnabled, !isEffectivelyHidden(control), control.acceptsFirstResponder,
-               !(control is NSScroller), !isNativeOutlineDisclosure,
+               !(control is NSScroller), !isNativeOutlineDisclosure, !isDecorativeTableImage,
                !(node.identifier?.rawValue.contains("NSOutlineViewDisclosureButton") ?? false) {
                 focusable.append(control)
             } else if node is NSTextView,
@@ -7702,7 +7744,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         for child in window.contentView!.subviews { collectFocusable(child) }
         if window === userBarWindow {
             // The user-command bar is embedded in the main pane window; its standalone audit host is synthetic.
-        } else if let first = window.initialFirstResponder as? NSView, !focusable.isEmpty {
+        } else if let first = window.initialFirstResponder, !focusable.isEmpty {
             var visited = Set<ObjectIdentifier>()
             var current: NSView? = first
             while let view = current, visited.insert(ObjectIdentifier(view)).inserted {
@@ -7725,7 +7767,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         throw NSError(domain: "WscommanderAccessibilityAudit", code: violationLines.count,
                       userInfo: [NSLocalizedDescriptionKey: violationLines.joined(separator: "\n")])
     }
-    print("ACCESSIBILITY AUDIT: secondary windows passed in-process AX and key-view checks")
+    print("ACCESSIBILITY AUDIT: main and secondary windows passed in-process AX and key-view checks")
 }
 
 @MainActor
