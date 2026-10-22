@@ -14,6 +14,8 @@ All notable changes are recorded here. This file has no release or version claim
 - Preserved whole-archive path and symlink validation when selected extraction falls back to an extract-all command; detect unrar technical-listing encryption from its `Flags: encrypted` field.
 - Improved accessibility in secondary windows with localized control and table labels, keyboard focus order, and announcements for search, rename previews, and operation results; added a no-TCC in-process AppKit hierarchy and key-view audit. No live VoiceOver session was observed; main-window and pane work remains phase 2.
 - Extracted branch listing, Quick Look panel lifecycle, drag/drop, tab-strip controls, and location popup behavior into pane adapters.
+- Added six App Intents for opening/revealing folders and files, returning pane folders/selections, calculating checksums, and finding files, with localized Shortcuts phrases and in-process smoke coverage. Shortcuts, Spotlight, and Siri invocation remains unobserved.
+- Added `tab=new` to the `wscommander://open` URL grammar and new-tab routing through the shared external-open handler.
 - Added English and Croatian String Catalog resources and localized secondary windows, file utilities, directory tree, command line, and user command controls. Main-window and pane strings remain scheduled for phase 2.
 - Removed the obsolete pane table-configuration wrapper now that `FullPanePresentationAdapter` owns table rendering and column updates.
 - Localized Core file comparison, file encoding, and shell execution errors in English and Croatian.

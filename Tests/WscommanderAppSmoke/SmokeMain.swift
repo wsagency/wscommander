@@ -1,5 +1,6 @@
 import Darwin
 import AppKit
+import AppIntents
 import QuickLookUI
 import Foundation
 import WscommanderCore
@@ -581,6 +582,8 @@ private final class AppKitSmoke {
     private var externalOpenStage = 0
     private var externalOpenStartedAt: Date?
     private var didCompleteExternalOpenSmoke = false
+    private var appIntentsSmokeStarted = false
+    private var appIntentsSmokeCompleted = false
     private var externalURLBeforePaths: [String?]?
     private var cancelSummaryDismissedAt: Date?
     private var networkVolumeSmokeStage = 0
@@ -6653,7 +6656,7 @@ private extension AppKitSmoke {
                 fail("Could not construct the documented Wscommander URL.", timer: timer)
                 return
             }
-            guard ExternalOpenRequest(url: url)?.action == .open(path: firstFolder.path, pane: .left) else {
+            guard ExternalOpenRequest(url: url)?.action == .open(path: firstFolder.path, pane: .left, newTab: false) else {
                 fail("The generated URL was not accepted by the documented URL parser: \(url.absoluteString).", timer: timer)
                 return
             }
@@ -6688,7 +6691,24 @@ private extension AppKitSmoke {
             externalOpenStage = 5
         case 5:
             guard appDelegate.activePane.navigation.location.localStandardizedURL?.path == secondFolder.path,
-                  appDelegate.activePane.view.window?.isVisible == true else { return }
+                  appDelegate.activePane.view.window?.isVisible == true,
+                  panes[0].tabs.navigations.count == 1,
+                  panes[1].tabs.navigations.count == 1 else { return }
+            let tabURL = URL(string: "wscommander://open?path=\(firstFolder.path.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "")&pane=left&tab=new")!
+            guard let tabRequest = ExternalOpenRequest(url: tabURL),
+                  tabRequest.action == .open(path: firstFolder.path, pane: .left, newTab: true) else {
+                fail("The tab=new URL was not accepted by the documented URL parser.", timer: timer)
+                return
+            }
+            appDelegate.handle(tabRequest)
+            externalOpenStage = 8
+        case 8:
+            guard panes[0].tabs.navigations.count == 2,
+                  panes[0].navigation.location.localStandardizedURL?.path == firstFolder.path,
+                  panes[1].tabs.navigations.count == 1,
+                  panes[1].navigation.location.localStandardizedURL?.path == secondFolder.path else { return }
+            panes[0].closeTab()
+            guard panes[0].tabs.navigations.count == 1 else { return }
             let revealPasteboard = NSPasteboard(name: NSPasteboard.Name("WscommanderExternalRevealSmoke"))
             revealPasteboard.clearContents()
             guard revealPasteboard.writeObjects([firstFolder as NSURL]) else {
@@ -6717,8 +6737,13 @@ private extension AppKitSmoke {
                   let urlTypes = plist["CFBundleURLTypes"] as? [[String: Any]],
                   urlTypes.contains(where: { ($0["CFBundleURLSchemes"] as? [String])?.contains("wscommander") == true }),
                   let documentTypes = plist["CFBundleDocumentTypes"] as? [[String: Any]],
-                  documentTypes.contains(where: { ($0["LSItemContentTypes"] as? [String])?.contains("public.folder") == true }) else {
-                fail("The built app Info.plist lacks Services, URL scheme, or folder document declarations.", timer: timer)
+                  documentTypes.contains(where: { ($0["LSItemContentTypes"] as? [String])?.contains("public.folder") == true }),
+                  FileManager.default.fileExists(atPath: appURL.appendingPathComponent("Contents/Resources/Metadata.appintents").path),
+                  let intentMetadata = try? Data(contentsOf: appURL.appendingPathComponent("Contents/Resources/Metadata.appintents/extract.actionsdata")),
+                  let intentMetadataText = String(data: intentMetadata, encoding: .utf8),
+                  ["OpenFolderInWscommanderIntent", "RevealInWscommanderIntent", "GetCurrentFolderIntent",
+                   "GetSelectedFilesIntent", "CalculateChecksumIntent", "FindFilesIntent"].allSatisfy(intentMetadataText.contains) else {
+                fail("The built app bundle lacks Services, URL scheme, folder declarations, or App Intents metadata.", timer: timer)
                 return
             }
             do {
@@ -6734,6 +6759,10 @@ private extension AppKitSmoke {
             guard panes[0].navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
                   panes[1].navigation.location.localStandardizedURL == rightPath.standardizedFileURL,
                   leftTable.numberOfRows == 4, rightTable.numberOfRows == 2 else { return }
+            guard appIntentsSmokeCompleted else {
+                runCommanderIntentsSmoke(timer: timer)
+                return
+            }
             didCompleteExternalOpenSmoke = true
         default:
             fail("External-open smoke reached an unexpected stage.", timer: timer)
@@ -7063,6 +7092,129 @@ private extension AppKitSmoke {
             print("SMOKE_ARCHIVE_SEARCH_PASS")
         default:
             fail("Archive-search smoke reached an unexpected stage.", timer: timer)
+        }
+    }
+
+    func runCommanderIntentsSmoke(timer: Timer) {
+        guard !appIntentsSmokeStarted else { return }
+        appIntentsSmokeStarted = true
+        Task { @MainActor in
+            do {
+                let root = targetPath.appendingPathComponent("commander-intents-smoke", isDirectory: true)
+                let opened = root.appendingPathComponent("opened", isDirectory: true)
+                let searchRoot = root.appendingPathComponent("search", isDirectory: true)
+                let nested = searchRoot.appendingPathComponent("nested", isDirectory: true)
+                let cursorOnlyRoot = root.appendingPathComponent("cursor-only", isDirectory: true)
+                try FileManager.default.createDirectory(at: opened, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(at: cursorOnlyRoot, withIntermediateDirectories: true)
+                try Data("cursor".utf8).write(to: cursorOnlyRoot.appendingPathComponent("cursor.txt"))
+                let alpha = searchRoot.appendingPathComponent("alpha.txt")
+                let beta = nested.appendingPathComponent("beta.txt")
+                try Data("abc".utf8).write(to: alpha)
+                try Data("needle".utf8).write(to: beta)
+                @MainActor func waitForLocalFolder(_ pane: PaneViewController, _ folder: URL) async throws {
+                    for _ in 0..<200 {
+                        if pane.navigation.location.localStandardizedURL == folder.standardizedFileURL,
+                           !pane.isListingInProgress { return }
+                        try await Task.sleep(for: .milliseconds(50))
+                    }
+                    throw NSError(domain: "CommanderIntentsSmoke", code: 20, userInfo: [NSLocalizedDescriptionKey: "Pane did not reach the expected intent folder: \(folder.path)"])
+                }
+                let left = appDelegate.leftPane!
+                let right = appDelegate.rightPane!
+                let otherLocation = right.navigation.location
+                let oldTabCount = left.tabs.navigations.count
+                let openIntent = OpenFolderInWscommanderIntent()
+                openIntent.folder = IntentFile(fileURL: opened)
+                openIntent.targetPane = .left
+                openIntent.newTab = false
+                _ = try await openIntent.perform()
+                try await waitForLocalFolder(left, opened)
+                guard left.navigation.location.localStandardizedURL == opened.standardizedFileURL,
+                      right.navigation.location == otherLocation else { throw NSError(domain: "CommanderIntentsSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: "Open Folder changed the wrong pane."]) }
+                openIntent.newTab = true
+                openIntent.folder = IntentFile(fileURL: searchRoot)
+                _ = try await openIntent.perform()
+                try await waitForLocalFolder(left, searchRoot)
+                guard left.tabs.navigations.count == oldTabCount + 1,
+                      left.navigation.location.localStandardizedURL == searchRoot.standardizedFileURL,
+                      right.navigation.location == otherLocation else { throw NSError(domain: "CommanderIntentsSmoke", code: 2, userInfo: [NSLocalizedDescriptionKey: "Open Folder in a new tab changed the wrong tab or pane."]) }
+                left.onActivate?()
+                let reveal = RevealInWscommanderIntent()
+                reveal.file = IntentFile(fileURL: alpha)
+                _ = try await reveal.perform()
+                for _ in 0..<200 {
+                    if left.navigation.location.localStandardizedURL == searchRoot.standardizedFileURL,
+                       !left.isListingInProgress,
+                       left.selectedEntries.contains(where: { $0.name == "alpha.txt" }) { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                guard left.navigation.location.localStandardizedURL == searchRoot.standardizedFileURL,
+                      left.cursorEntry?.name == "alpha.txt",
+                      left.selectedEntries.contains(where: { $0.name == "alpha.txt" }) else { throw NSError(domain: "CommanderIntentsSmoke", code: 3, userInfo: [NSLocalizedDescriptionKey: "Reveal did not open the parent and put the cursor on the file."]) }
+                var current = GetCurrentFolderIntent()
+                current.targetPane = .left
+                guard let currentResult = try await current.perform().value,
+                      currentResult.fileURL?.standardizedFileURL == searchRoot.standardizedFileURL else { throw NSError(domain: "CommanderIntentsSmoke", code: 4, userInfo: [NSLocalizedDescriptionKey: "Get Current Folder returned the wrong URL."]) }
+                left.markEntries(named: ["alpha.txt", ".."])
+                let selected = GetSelectedFilesIntent()
+                selected.targetPane = .left
+                guard let selectedResult = try await selected.perform().value,
+                      selectedResult.compactMap({ $0.fileURL?.standardizedFileURL }) == [alpha.standardizedFileURL] else { throw NSError(domain: "CommanderIntentsSmoke", code: 5, userInfo: [NSLocalizedDescriptionKey: "Get Selected Files returned an incorrect marked selection."]) }
+                left.createTab(at: .local(cursorOnlyRoot))
+                try await waitForLocalFolder(left, cursorOnlyRoot)
+                left.selectEntries(named: [".."])
+                guard let parentResult = try await selected.perform().value, parentResult.isEmpty else { throw NSError(domain: "CommanderIntentsSmoke", code: 17, userInfo: [NSLocalizedDescriptionKey: "Get Selected Files returned the parent navigation entry."]) }
+                left.selectEntries(named: ["cursor.txt"])
+                guard let cursorResult = try await selected.perform().value,
+                      cursorResult.compactMap({ $0.fileURL?.standardizedFileURL }) == [cursorOnlyRoot.appendingPathComponent("cursor.txt").standardizedFileURL] else { throw NSError(domain: "CommanderIntentsSmoke", code: 6, userInfo: [NSLocalizedDescriptionKey: "Get Selected Files did not return the cursor item when nothing was marked."]) }
+                let checksum = CalculateChecksumIntent()
+                checksum.file = IntentFile(fileURL: alpha)
+                checksum.algorithm = .sha256
+                let checksumValue = try await checksum.perform().value
+                guard checksumValue == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" else { throw NSError(domain: "CommanderIntentsSmoke", code: 7, userInfo: [NSLocalizedDescriptionKey: "Calculate Checksum returned an incorrect SHA-256 vector."]) }
+                let find = FindFilesIntent()
+                find.folder = IntentFile(fileURL: searchRoot)
+                find.namePattern = "*.txt"
+                find.containingText = nil
+                find.includeSubfolders = true
+                find.resultLimit = 200
+                guard let foundFiles = try await find.perform().value else { throw NSError(domain: "CommanderIntentsSmoke", code: 16, userInfo: [NSLocalizedDescriptionKey: "Find Files did not return a result value."]) }
+                let found = foundFiles.compactMap { $0.fileURL?.standardizedFileURL }
+                guard found.count == 2, Set(found) == Set([alpha.standardizedFileURL, beta.standardizedFileURL]) else { throw NSError(domain: "CommanderIntentsSmoke", code: 8, userInfo: [NSLocalizedDescriptionKey: "Find Files returned unexpected fixture matches."]) }
+                find.resultLimit = 1
+                guard let limited = try await find.perform().value, limited.count == 1 else { throw NSError(domain: "CommanderIntentsSmoke", code: 9, userInfo: [NSLocalizedDescriptionKey: "Find Files ignored its result limit."]) }
+                let archiveURL = root.appendingPathComponent("intent-fixture.zip")
+                do { _ = try ZipArchiveWriter.create(from: [searchRoot], at: archiveURL) }
+                catch { throw NSError(domain: "CommanderIntentsSmoke", code: 10, userInfo: [NSLocalizedDescriptionKey: "Could not build the archive-pane fixture: \(error.localizedDescription)"]) }
+                left.goToLocation(.archive(archiveURL: archiveURL, innerPath: ""))
+                for _ in 0..<200 {
+                    if case .archive = left.navigation.location { break }
+                    try await Task.sleep(for: .milliseconds(50))
+                }
+                guard case .archive = left.navigation.location else { throw NSError(domain: "CommanderIntentsSmoke", code: 13, userInfo: [NSLocalizedDescriptionKey: "The archive fixture did not load into the pane."]) }
+                current.targetPane = .left
+                do {
+                    _ = try await current.perform()
+                    throw NSError(domain: "CommanderIntentsSmoke", code: 11, userInfo: [NSLocalizedDescriptionKey: "Get Current Folder accepted an archive pane."])
+                } catch let error as NSError where error.domain == "CommanderIntentsSmoke" { throw error }
+                catch { guard error.localizedDescription.contains("local folder") else { throw NSError(domain: "CommanderIntentsSmoke", code: 12, userInfo: [NSLocalizedDescriptionKey: "Archive-pane error was not actionable."]) } }
+                do {
+                    _ = try await selected.perform()
+                    throw NSError(domain: "CommanderIntentsSmoke", code: 14, userInfo: [NSLocalizedDescriptionKey: "Get Selected Files accepted an archive pane."])
+                } catch let error as NSError where error.domain == "CommanderIntentsSmoke" { throw error }
+                catch { guard error.localizedDescription.contains("local folder") else { throw NSError(domain: "CommanderIntentsSmoke", code: 15, userInfo: [NSLocalizedDescriptionKey: "Selected-files archive error was not actionable."]) } }
+                while left.tabs.navigations.count > oldTabCount { left.closeTab() }
+                left.goToLocation(.local(leftPath))
+                right.goToLocation(.local(rightPath))
+                try await waitForLocalFolder(left, leftPath)
+                try await waitForLocalFolder(right, rightPath)
+                appIntentsSmokeCompleted = true
+                print("SMOKE_APP_INTENTS_PASS")
+            } catch {
+                fail("App Intents smoke failed: \(error.localizedDescription)", timer: timer)
+            }
         }
     }
 }

@@ -66,6 +66,22 @@ final class LocalizationCatalogTests: XCTestCase {
         }
     }
 
+    func testAppShortcutPhrasesHaveEnglishAndCroatianStrings() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/WscommanderApp").standardizedFileURL
+        let expectedKeys: Set<String> = ["Open folder in %@", "Get selected files from %@"]
+        for locale in ["en", "hr"] {
+            let url = root.appendingPathComponent("\(locale).lproj/AppShortcuts.strings")
+            let data = try Data(contentsOf: url)
+            let strings = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])
+            XCTAssertEqual(Set(strings.keys), expectedKeys)
+            for (key, value) in strings {
+                XCTAssertEqual(formatSpecifiers(key), formatSpecifiers(value), "App Shortcuts format specifiers differ for \(locale): \(key)")
+                XCTAssertTrue(value.contains("%@"), "App Shortcuts phrase must retain the application-name placeholder: \(locale) / \(key)")
+            }
+        }
+    }
+
     func testOwnedWindowUIConstructorsDoNotContainRawStringLiterals() throws {
         let appDirectory = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

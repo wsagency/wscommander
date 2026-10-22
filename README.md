@@ -183,6 +183,10 @@ Credential-free recent network servers use versioned JSON at `~/Library/Applicat
 
 Wscommander accepts folders and files opened from Finder or dropped onto the Dock icon. Use `open -a Wscommander /path/to/folder` from Terminal to open a folder in the active pane; a file is revealed and selected. Multiple selected locations are routed to the active pane and then the other pane.
 
-The registered `wscommander` URL scheme accepts `wscommander://open?path=<percent-encoded-absolute-path>&pane=active|left|right` and `wscommander://reveal?path=<percent-encoded-absolute-path>`. The `pane` parameter is optional for `open` and defaults to `active`. Only absolute local file paths and these two actions are accepted.
+The registered `wscommander` URL scheme accepts `wscommander://open?path=<percent-encoded-absolute-path>&pane=active|left|right&tab=new` and `wscommander://reveal?path=<percent-encoded-absolute-path>`. The `pane` and `tab` parameters are optional for `open`; `pane` defaults to `active`, and `tab=new` opens the folder in a new tab. `tab=new` is accepted but ignored for `reveal`. Only absolute local file paths and these two actions are accepted.
 
 Finder Services are declared for **Open in Wscommander** and **Reveal in Wscommander** for files and folders. The smoke exercises the services-provider callbacks and bundle declarations, but Finder's actual Services-menu appearance and Dock drops are not observed.
+
+## Shortcuts and App Intents
+
+Wscommander provides these App Intents for Shortcuts automation: **Open Folder in Wscommander**, **Reveal in Wscommander**, **Get Current Folder**, **Get Selected Files**, **Calculate Checksum**, and **Find Files**. The open/reveal actions route through the same `ExternalOpenRequest` handler used by `wscommander://` links; checksum and find actions use the Core checksum and search engines without opening the app. The App Intents have been exercised in-process by the AppKit smoke. Invocation from the Shortcuts app, Spotlight, or Siri has not been observed.

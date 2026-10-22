@@ -2,7 +2,7 @@ import Foundation
 
 public struct ExternalOpenRequest: Equatable, Sendable {
     public enum Action: Equatable, Sendable {
-        case open(path: String, pane: Pane)
+        case open(path: String, pane: Pane, newTab: Bool)
         case reveal(path: String)
     }
 
@@ -12,6 +12,10 @@ public struct ExternalOpenRequest: Equatable, Sendable {
 
     public let action: Action
 
+    public init(action: Action) {
+        self.action = action
+    }
+
     public init?(url: URL) {
         guard url.scheme == "wscommander", url.user == nil, url.password == nil,
               url.port == nil, url.fragment == nil,
@@ -20,8 +24,8 @@ public struct ExternalOpenRequest: Equatable, Sendable {
               let queryItems = components.queryItems else { return nil }
         let allowed: Set<String>
         switch host {
-        case "open": allowed = ["path", "pane"]
-        case "reveal": allowed = ["path"]
+        case "open": allowed = ["path", "pane", "tab"]
+        case "reveal": allowed = ["path", "tab"]
         default: return nil
         }
         guard queryItems.allSatisfy({ allowed.contains($0.name) }),
@@ -30,6 +34,8 @@ public struct ExternalOpenRequest: Equatable, Sendable {
               !queryItems.contains(where: { $0.value == nil }),
               encodedPath.hasPrefix("/"), !encodedPath.contains("\0") else { return nil }
         let path = URL(fileURLWithPath: encodedPath).standardizedFileURL.path
+        let tabs = queryItems.filter { $0.name == "tab" }
+        guard tabs.count <= 1, tabs.first?.value == nil || tabs.first?.value == "new" else { return nil }
         if host == "open" {
             let panes = queryItems.filter { $0.name == "pane" }
             guard panes.count <= 1 else { return nil }
@@ -40,7 +46,14 @@ public struct ExternalOpenRequest: Equatable, Sendable {
             } else {
                 pane = .active
             }
-            action = .open(path: path, pane: pane)
+            let newTab: Bool
+            if let value = tabs.first?.value {
+                guard value == "new" else { return nil }
+                newTab = true
+            } else {
+                newTab = false
+            }
+            action = .open(path: path, pane: pane, newTab: newTab)
         } else {
             action = .reveal(path: path)
         }

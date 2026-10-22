@@ -45,16 +45,21 @@ extension AppDelegate {
         pane.reveal(url)
     }
 
-    private func handle(_ request: ExternalOpenRequest) {
+    func handle(_ request: ExternalOpenRequest) {
         switch request.action {
-        case let .open(path, destination):
+        case let .open(path, destination, newTab):
             let pane: PaneViewController
             switch destination {
             case .active: pane = activePane
             case .left: pane = leftPane
             case .right: pane = rightPane
             }
-            routeFileURL(URL(fileURLWithPath: path), to: pane)
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            if newTab {
+                pane.createTab(at: .local(url))
+            } else {
+                routeFileURL(url, to: pane)
+            }
         case let .reveal(path):
             revealExternalURL(URL(fileURLWithPath: path), to: activePane)
         }
