@@ -784,7 +784,7 @@ private final class AppKitSmoke {
         }
     }
     private func advance(_ timer: Timer) {
-        guard !isRunningPaneInteractionSmoke else { return }
+        guard !isRunningPaneInteractionSmoke, !isRunningListerSearchSmoke else { return }
         if requestedPhase == .listerSearch {
             recordSmokePhase("lister-search")
             guard appDelegate.commandDispatcher != nil, !isRunningListerSearchSmoke else { return }
