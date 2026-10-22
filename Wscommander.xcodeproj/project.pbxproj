@@ -183,8 +183,8 @@ K10000000000000000000004 /* OperationPresentationCoordinator.swift in Smoke Sour
 D20000000000000000000001 /* PaneVolumeStatusAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneVolumeStatusAdapter.swift; sourceTree = "<group>"; };
 E20000000000000000000001 /* FullPanePresentationAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FullPanePresentationAdapter.swift; sourceTree = "<group>"; };
 H20000000000000000000001 /* CollectionPanePresentationAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CollectionPanePresentationAdapter.swift; sourceTree = "<group>"; };
-		A20000000000000000000058 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Sources/WscommanderApp/Localizable.xcstrings; sourceTree = "<group>"; };
-		A20000000000000000000059 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Sources/WscommanderApp/InfoPlist.xcstrings; sourceTree = "<group>"; };
+		A20000000000000000000058 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		A20000000000000000000059 /* InfoPlist.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = InfoPlist.xcstrings; sourceTree = "<group>"; };
 J20000000000000000000001 /* PaneBranchViewAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneBranchViewAdapter.swift; sourceTree = "<group>"; };
 J20000000000000000000002 /* PaneQuickLookPreviewAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneQuickLookPreviewAdapter.swift; sourceTree = "<group>"; };
 J20000000000000000000003 /* PaneDragDropAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PaneDragDropAdapter.swift; sourceTree = "<group>"; };
