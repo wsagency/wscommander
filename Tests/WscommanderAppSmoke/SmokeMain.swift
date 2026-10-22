@@ -7911,6 +7911,7 @@ private func runNetworkNearbySmoke() throws {
     }
     print("SMOKE PASS: Bonjour nearby discovery used the injected fake browser and prefilled SMB/SFTP routes")
 }
+@MainActor
 private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: URL) throws {
     let expected = Data("tA tB tA-0123456789abcdef".utf8)
     guard (try? Data(contentsOf: fixture)) == expected else {
