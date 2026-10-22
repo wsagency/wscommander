@@ -10,3 +10,10 @@ Pane row preparation now lives in Core `PaneVisibleRows`, with metadata cache/re
 Full-mode table presentation is owned by `FullPanePresentationAdapter`; Brief/Thumbnails collection presentation is owned by `CollectionPanePresentationAdapter`. `PaneBranchViewAdapter`, `PaneQuickLookPreviewAdapter`, `PaneDragDropAdapter`, `PaneTabStripAdapter`, and `PaneLocationMenuAdapter` own the branch-listing lifecycle, Quick Look panel, pasteboard/file-promise handling, tab-strip controls, and location popup respectively. These AppKit modules receive pane state and return events through small callbacks; `PaneViewController` preserves the existing public pane-entry methods and remains the integration point for navigation, selection, and operation routing.
 
 Revisit the module split if Core models must take on AppKit types or duplicate active-tab/navigation state. Do not merge settings and workspace persistence: they have separate stores and compatibility contracts. Do not change provider, file-operation, or smoke-home safety behavior as part of these extractions.
+
+Implementation status after Steps 8, 11, and 12: `PaneViewController.swift` is 1,324 lines and `AppDelegate.swift` is 1,904 lines. The decomposition targets of ≤ ~600 and ≤ ~800 lines, respectively, were not reached. Remaining large responsibilities, ranked by approximate current source size:
+
+- `PaneViewController`: listing/provider completion and watcher reconciliation (~350 lines, 928–1279); selection/cursor/visible-row and presentation coordination (~340, 369–708); state, adapter wiring, and AppKit view construction (~360, 1–368); navigation and tabs (~220, 709–927).
+- `AppDelegate`: file-operation workflows and completion (~500 lines, 1170–1672); main-window/pane integration, tree, command line, function bar, Inspector/Search/Quick View (~590, 576–1168); startup, settings, command availability, and remote/network workflows (~480, 66–546); toolbar/menu and embedded Quick View/file-promise support (~190, 1711–1904).
+
+These counts are approximate ranges including blank lines; they identify candidates for future decomposition, not independently extractable module sizes.

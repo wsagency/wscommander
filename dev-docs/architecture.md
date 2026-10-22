@@ -12,6 +12,24 @@ Wscommander is a Swift macOS application with a native AppKit front end and a Fo
 
 `FullPanePresentationAdapter` owns the Full-mode table, column layout, adaptive visibility, and cell rendering. `CollectionPanePresentationAdapter` owns Brief/Thumbnails collection layout, item rendering, Quick Look thumbnail requests/cache, and collection selection. `PaneBranchViewAdapter` owns recursive listing, cancellation, and relative-path batching; `PaneQuickLookPreviewAdapter` owns the shared preview-panel data source and delegate lifecycle; `PaneDragDropAdapter` owns pasteboard/file-promise transfer and spring-load behavior. `PaneTabStripAdapter` and `PaneLocationMenuAdapter` own their AppKit controls and menu rendering. `PaneViewController` remains the stable integration point for listing state, navigation, selection, status, and callbacks.
 
+### Remaining decomposition work
+
+The Step 8/11/12 pass left `PaneViewController.swift` at 1,324 lines and `AppDelegate.swift` at 1,904 lines. The earlier targets (≤ ~600 and ≤ ~800 lines, respectively) were not reached; both files remain substantially above them.
+
+Remaining large `PaneViewController` responsibilities, ranked approximately by current source size:
+1. Listing/provider completion, directory-watch lifecycle and reconciliation, and listing publication/status integration — ~350 lines (928–1279).
+2. Selection/cursor, visible-row projection, and presentation-state coordination — ~340 lines (369–708).
+3. Pane state, adapter callback wiring, AppKit view construction, and initial presentation setup — ~360 lines (1–368).
+4. Navigation, open/reveal, tabs, and active-tab transitions — ~220 lines (709–927).
+
+Remaining large `AppDelegate` responsibilities, ranked approximately:
+1. File-operation workflows: copy/move/clipboard/drop, archive pack/unpack, rename/create/delete, iCloud downloads, and operation completion — ~500 lines (1170–1672).
+2. Main-window/pane integration: pane wiring, tree panel, command line/user commands, function bar, Inspector/Search/Quick View — ~590 lines (576–1168).
+3. Startup composition, command availability, settings flow, and remote/network connection workflows — ~480 lines (66–546).
+4. Toolbar/menu integration plus embedded Quick View and file-promise support — ~190 lines (1711–1904).
+
+These are approximate current source ranges, including blank lines, to guide future decomposition; they are not independent module sizes.
+
 ### Commands and application settings
 
 `CommandRegistry` in Core is the catalog for stable command IDs, titles, surfaces, availability rules, menu paths, function-bar metadata, and per-preset defaults. `CommandDispatcher` is the AppKit runtime: it owns command handlers, evaluates availability, applies user overrides, and resolves exact key/modifier/scope tuples. `AppKitKeyBindingAdapter` translates AppKit events and menu equivalents at that boundary. Pane tables, Brief-view navigation, command-line input, search results, the Lister window, the directory chooser, and the command palette route keyboard events through the dispatcher; menus, toolbar items, function-bar buttons, utility menus, hotlist actions, and internal button-bar commands invoke the same registry IDs.
