@@ -186,13 +186,13 @@ public enum ArchiveError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .encrypted(let path):
-            "Encrypted archive content is not supported: \(path)"
+            String(localized: "Encrypted archive content is not supported: \(path)", bundle: .main, comment: "Archive error for unsupported encrypted content.")
         case .invalidArchive(let message):
-            "Invalid archive: \(message)"
+            String(localized: "Invalid archive: \(message)", bundle: .main, comment: "Archive error for invalid or unreadable content.")
         case .conflict(let path):
-            "Archive output already exists: \(path)"
+            String(localized: "Archive output already exists: \(path)", bundle: .main, comment: "Archive error when the output file already exists.")
         case .unsupportedEntry(let message):
-            "Cannot extract archive entry: \(message)"
+            String(localized: "Cannot extract archive entry: \(message)", bundle: .main, comment: "Archive error for an unsupported archive entry.")
         }
     }
 }

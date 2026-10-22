@@ -41,7 +41,7 @@ public enum DirectoryTreeError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .rootIsNotDirectory(let path): return "The tree root is not a directory: \(path)"
+        case .rootIsNotDirectory(let path): return String(localized: "The tree root is not a directory: \(path)", bundle: .main, comment: "Directory tree error when the selected root is not a directory.")
         }
     }
 }

@@ -723,8 +723,8 @@ public enum NavigationError: Error, Equatable, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .notAFileURL: return "Only local file locations can be opened."
-        case .stalePlan: return "This navigation request was superseded by a newer location."
+        case .notAFileURL: return String(localized: "Only local file locations can be opened.", bundle: .main, comment: "Error shown when attempting to open a non-file URL as a pane location.")
+        case .stalePlan: return String(localized: "This navigation request was superseded by a newer location.", bundle: .main, comment: "Error shown when a navigation request is superseded.")
         }
     }
 }

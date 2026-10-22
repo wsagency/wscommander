@@ -5,9 +5,9 @@ import WscommanderCore
 public final class CommandLineBarViewController: NSViewController, NSTextFieldDelegate {
     private let field = NSTextField(frame: .zero)
     private let prompt = NSTextField(labelWithString: "")
-    private let terminalButton = NSButton(checkboxWithTitle: "Run in Terminal", target: nil, action: nil)
-    private let stopButton = NSButton(title: "Stop", target: nil, action: nil)
-    private let closeOutputButton = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close command output") ?? NSImage(), target: nil, action: nil)
+    private let terminalButton = NSButton(checkboxWithTitle: String(localized: "Run in Terminal", comment: "Run the command in the selected terminal application."), target: nil, action: nil)
+    private let stopButton = NSButton(title: String(localized: "Stop", comment: "Stop a running command."), target: nil, action: nil)
+    private let closeOutputButton = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: String(localized: "Close command output", comment: "Accessibility description for closing command output.")) ?? NSImage(), target: nil, action: nil)
     private let outputView = NSTextView(frame: .zero)
     private let outputScroll = NSScrollView()
     private let outputStatus = NSTextField(labelWithString: "")
@@ -46,27 +46,27 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     public override func loadView() {
         let root = NSView()
         prompt.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        prompt.setAccessibilityLabel("Current directory")
+        prompt.setAccessibilityLabel(String(localized: "Current directory", comment: "Accessibility label for the current directory path."))
         prompt.cell?.lineBreakMode = .byTruncatingHead
         field.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
-        field.placeholderString = "Enter command"
-        field.setAccessibilityLabel("Command line")
+        field.placeholderString = String(localized: "Enter command", comment: "Placeholder for the command line input.")
+        field.setAccessibilityLabel(String(localized: "Command line", comment: "Accessibility label for the command line input."))
         field.setAccessibilityIdentifier("command-line-input")
         field.delegate = self
-        terminalButton.setAccessibilityLabel("Run shell command in Terminal")
+        terminalButton.setAccessibilityLabel(String(localized: "Run shell command in Terminal", comment: "Accessibility label for running a shell command in Terminal."))
         terminalButton.setAccessibilityIdentifier("command-line-terminal-toggle")
         stopButton.target = self
         stopButton.action = #selector(stopExecution)
         stopButton.isHidden = true
-        stopButton.setAccessibilityLabel("Stop command")
+        stopButton.setAccessibilityLabel(String(localized: "Stop command", comment: "Accessibility label for stopping a running command."))
         closeOutputButton.target = self
         closeOutputButton.action = #selector(closeOutput)
         closeOutputButton.bezelStyle = .toolbar
-        closeOutputButton.setAccessibilityLabel("Close command output")
+        closeOutputButton.setAccessibilityLabel(String(localized: "Close command output", comment: "Accessibility label for closing the command output panel."))
         outputView.isEditable = false
         outputView.isSelectable = true
         outputView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        outputView.setAccessibilityLabel("Command output")
+        outputView.setAccessibilityLabel(String(localized: "Command output", comment: "Accessibility label for command output."))
         outputView.setAccessibilityIdentifier("command-output-text")
         outputScroll.documentView = outputView
         outputScroll.hasVerticalScroller = true
@@ -209,7 +209,7 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         stopButton.isHidden = false
         outputStatus.stringValue = ""
         outputStatus.isHidden = true
-        outputView.textStorage?.setAttributedString(NSAttributedString(string: "Running…\n", attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
+        outputView.textStorage?.setAttributedString(NSAttributedString(string: String(localized: "Running…\n", comment: "Status shown while a command is running."), attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
         setOutputDrawerVisible(true)
         shellTask = Task { [weak self] in
             do {
@@ -217,12 +217,12 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
                 guard let self, self.executionGeneration == generation else { return }
                 self.appendOutput(result.standardOutput, color: .labelColor)
                 self.appendOutput(result.standardError, color: .systemRed)
-                self.outputStatus.stringValue = "Exit status: \(result.exitStatus)\(result.timedOut ? " (timed out)" : "")\(result.outputTruncated ? " — output truncated" : "")"
+                self.outputStatus.stringValue = String(localized: "Exit status: \(result.exitStatus)\(result.timedOut ? " (timed out)" : "")\(result.outputTruncated ? " — output truncated" : "")", comment: "Command result status, including the exit code and optional timeout or output truncation.")
                 self.outputStatus.isHidden = false; self.stopButton.isHidden = true; self.shellTask = nil
             } catch is CancellationError {
-                guard let self, self.executionGeneration == generation else { return }; self.outputStatus.stringValue = "Stopped"; self.outputStatus.isHidden = false; self.stopButton.isHidden = true; self.shellTask = nil
+                guard let self, self.executionGeneration == generation else { return }; self.outputStatus.stringValue = String(localized: "Stopped", comment: "Status shown after a command is stopped."); self.outputStatus.isHidden = false; self.stopButton.isHidden = true; self.shellTask = nil
             } catch {
-                guard let self, self.executionGeneration == generation else { return }; self.appendOutput(error.localizedDescription, color: .systemRed); self.outputStatus.stringValue = "Command failed"; self.outputStatus.isHidden = false; self.stopButton.isHidden = true; self.shellTask = nil
+                guard let self, self.executionGeneration == generation else { return }; self.appendOutput(error.localizedDescription, color: .systemRed); self.outputStatus.stringValue = String(localized: "Command failed", comment: "Status shown when a command fails."); self.outputStatus.isHidden = false; self.stopButton.isHidden = true; self.shellTask = nil
             }
         }
     }
@@ -231,19 +231,19 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         let addition = NSAttributedString(string: text + (text.hasSuffix("\n") ? "" : "\n"), attributes: [.foregroundColor: color])
         outputView.textStorage?.append(addition); outputView.scrollToEndOfDocument(nil)
     }
-    @objc private func stopExecution() { shellTask?.cancel(); outputStatus.stringValue = "Stopping…"; outputStatus.isHidden = false }
+    @objc private func stopExecution() { shellTask?.cancel(); outputStatus.stringValue = String(localized: "Stopping…", comment: "Status shown while a command is stopping."); outputStatus.isHidden = false }
     private func openInTerminal(_ directory: URL, command: String) {
         guard let bundleIdentifier = terminalBundleIdentifierProvider?(), !bundleIdentifier.isEmpty else {
-            presentUnavailableShell("Choose a terminal application in Settings.")
+            presentUnavailableShell(String(localized: "Choose a terminal application in Settings.", comment: "Instruction shown when no terminal application is configured."))
             return
         }
         applicationLauncher.openTerminalCommand(directory: directory, command: command,
                                                 bundleIdentifier: bundleIdentifier) { [weak self] error in
             guard let error else { return }
-            DispatchQueue.main.async { self?.presentUnavailableShell("Could not open terminal: \(error.localizedDescription)") }
+            DispatchQueue.main.async { self?.presentUnavailableShell(String(localized: "Could not open terminal: \(error.localizedDescription)", comment: "Error shown when opening the selected terminal application fails.")) }
         }
 
-        outputStatus.stringValue = "Sent command to Terminal."
+        outputStatus.stringValue = String(localized: "Sent command to Terminal.", comment: "Status shown after sending a command to Terminal.")
         outputStatus.isHidden = false
         setOutputDrawerVisible(true)
     }

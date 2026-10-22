@@ -8,7 +8,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
     private let presetChoice = NSPopUpButton()
     private let filterField = NSSearchField()
     private let table = NSTableView()
-    private let status = NSTextField(wrappingLabelWithString: "Changes are saved immediately.")
+    private let status = NSTextField(wrappingLabelWithString: String(localized: "Changes are saved immediately.", comment: "Keyboard settings saved status."))
     private var commands: [CommandDefinition] = []
 
     init(settings: SettingsCoordinator, registry: CommandRegistry) {
@@ -27,24 +27,27 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
     }
 
     private func buildInterface() {
-        presetChoice.addItems(withTitles: ["Total Commander", "macOS Standard"])
+        presetChoice.addItems(withTitles: [
+            String(localized: "Total Commander", comment: "Keyboard shortcut preset name."),
+            String(localized: "macOS Standard", comment: "Keyboard shortcut preset name.")
+        ])
         presetChoice.target = self
         presetChoice.action = #selector(presetChanged(_:))
-        presetChoice.setAccessibilityLabel("Keyboard preset")
+        presetChoice.setAccessibilityLabel(String(localized: "Keyboard preset", comment: "Accessibility label for keyboard shortcut preset selector."))
         presetChoice.setAccessibilityIdentifier("keyboard-preset-choice")
-        filterField.placeholderString = "Filter commands"
+        filterField.placeholderString = String(localized: "Filter commands", comment: "Placeholder for filtering keyboard commands.")
         filterField.target = self
         filterField.action = #selector(filterChanged(_:))
         filterField.setAccessibilityIdentifier("keyboard-command-filter")
 
         let commandColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("command"))
-        commandColumn.title = "Command"
+        commandColumn.title = String(localized: "Command", comment: "Keyboard settings command column heading.")
         commandColumn.width = 280
         let bindingColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("binding"))
-        bindingColumn.title = "Shortcut"
+        bindingColumn.title = String(localized: "Shortcut", comment: "Keyboard settings shortcut column heading.")
         bindingColumn.width = 320
         let categoryColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("category"))
-        categoryColumn.title = "Category"
+        categoryColumn.title = String(localized: "Category", comment: "Keyboard settings category column heading.")
         categoryColumn.width = 120
         table.addTableColumn(commandColumn)
         table.addTableColumn(bindingColumn)
@@ -113,9 +116,9 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         switch column.identifier.rawValue {
         case "command":
             return textCell(identifier: "keyboard-command-cell",
-                            text: String(localized: String.LocalizationValue(definition.titleKey)))
+                            text: String(localized: String.LocalizationValue(definition.titleKey), comment: "Built-in command title shown in keyboard settings."))
         case "category":
-            return textCell(identifier: "keyboard-category-cell", text: definition.category.rawValue.capitalized)
+            return textCell(identifier: "keyboard-category-cell", text: localizedCategoryTitle(definition.category))
         case "binding":
             let cell = NSTableCellView()
             cell.identifier = NSUserInterfaceItemIdentifier("keyboard-binding-cell")
@@ -126,17 +129,17 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
             let recorder = KeyBindingRecorderField()
             recorder.isEditable = false
             recorder.isSelectable = false
-            recorder.setAccessibilityLabel("Shortcut for \(String(localized: String.LocalizationValue(definition.titleKey)))")
+            recorder.setAccessibilityLabel(String(localized: "Shortcut for \(String(localized: String.LocalizationValue(definition.titleKey)))", comment: "Accessibility label for recording the shortcut for a command."))
             recorder.onCapture = { [weak self] binding in self?.setBinding(binding, for: definition.id) }
             recorder.scope = captureScope(for: definition)
             recorder.stringValue = bindingText(for: definition)
             recorder.setAccessibilityIdentifier("keyboard-binding-\(definition.id.rawValue)")
-            let clear = NSButton(title: "Clear", target: self, action: #selector(clearBinding(_:)))
+            let clear = NSButton(title: String(localized: "Clear", comment: "Clear a command's custom keyboard shortcut."), target: self, action: #selector(clearBinding(_:)))
             clear.identifier = NSUserInterfaceItemIdentifier(definition.id.rawValue)
-            clear.setAccessibilityLabel("Clear shortcut for \(definition.id.rawValue)")
-            let reset = NSButton(title: "Reset", target: self, action: #selector(resetBinding(_:)))
+            clear.setAccessibilityLabel(String(localized: "Clear shortcut for \(definition.id.rawValue)", comment: "Accessibility label for clearing a command's keyboard shortcut."))
+            let reset = NSButton(title: String(localized: "Reset", comment: "Reset a command's keyboard shortcut to the selected preset."), target: self, action: #selector(resetBinding(_:)))
             reset.identifier = NSUserInterfaceItemIdentifier(definition.id.rawValue)
-            reset.setAccessibilityLabel("Reset shortcut for \(definition.id.rawValue)")
+            reset.setAccessibilityLabel(String(localized: "Reset shortcut for \(definition.id.rawValue)", comment: "Accessibility label for resetting a command's keyboard shortcut."))
             stack.addArrangedSubview(recorder)
             stack.addArrangedSubview(clear)
             stack.addArrangedSubview(reset)
@@ -150,6 +153,24 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
             return cell
         default:
             return nil
+        }
+    }
+
+    private func localizedCategoryTitle(_ category: CommandCategory) -> String {
+        switch category {
+        case .file: String(localized: "Files", comment: "Keyboard command category.")
+        case .edit: String(localized: "Edit", comment: "Keyboard command category.")
+        case .navigation: String(localized: "Navigation", comment: "Keyboard command category.")
+        case .pane: String(localized: "Panes", comment: "Keyboard command category.")
+        case .view: String(localized: "View", comment: "Keyboard command category.")
+        case .mark: String(localized: "Mark", comment: "Keyboard command category.")
+        case .search: String(localized: "Search", comment: "Keyboard command category.")
+        case .remote: String(localized: "Remote", comment: "Keyboard command category.")
+        case .operations: String(localized: "Operations", comment: "Keyboard command category.")
+        case .utilities: String(localized: "Utilities", comment: "Keyboard command category.")
+        case .settings: String(localized: "Settings", comment: "Keyboard command category.")
+        case .window: String(localized: "Window", comment: "Keyboard command category.")
+        case .lister: String(localized: "Lister", comment: "Keyboard command category.")
         }
     }
 
@@ -267,15 +288,15 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         }
         let conflicts = KeyBindingAnalyzer.conflicts(in: effective)
         status.stringValue = conflicts.isEmpty
-            ? "Changes are saved immediately."
-            : "\(conflicts.count) shortcut conflict(s) detected. Conflicts are resolved by registry order; choose distinct shortcuts."
+            ? String(localized: "Changes are saved immediately.", comment: "Keyboard settings saved status.")
+            : String(localized: "\(conflicts.count) shortcut conflict(s) detected. Conflicts are resolved by registry order; choose distinct shortcuts.", comment: "Keyboard settings status describing the number of conflicting shortcuts.")
     }
 
     private func present(_ error: Error) {
         let alert = NSAlert()
-        alert.messageText = "Keyboard settings could not be saved"
+        alert.messageText = String(localized: "Keyboard settings could not be saved", comment: "Alert title when shortcut settings cannot be persisted.")
         alert.informativeText = error.localizedDescription
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: String(localized: "OK", comment: "Dismiss an alert."))
         guard let window = view.window else { return }
         alert.beginSheetModal(for: window)
     }

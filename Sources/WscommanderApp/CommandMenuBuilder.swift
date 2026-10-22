@@ -21,7 +21,7 @@ final class CommandMenuBuilder {
         let mainMenu = NSMenu()
         for title in BuiltInCommands.menuOrder {
             let rootItem = NSMenuItem()
-            let submenu = NSMenu(title: title)
+            let submenu = NSMenu(title: Self.localizedMenuTitle(title))
             rootItem.submenu = submenu
             mainMenu.addItem(rootItem)
             addCommands(in: submenu, menuPath: [title])
@@ -67,7 +67,7 @@ final class CommandMenuBuilder {
                 item.submenu = submenu
                 menu.addItem(item)
                 menuItems[definition.id, default: []].append(item)
-                addCommands(in: submenu, menuPath: definition.menuPath + [Self.localizedTitle(definition)])
+                addCommands(in: submenu, menuPath: definition.menuPath + [definition.titleKey])
             } else {
                 item = NSMenuItem(title: Self.localizedTitle(definition), action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
                 item.target = dispatcher
@@ -97,7 +97,22 @@ final class CommandMenuBuilder {
     }
 
     private static func localizedTitle(_ definition: CommandDefinition) -> String {
-        String(localized: String.LocalizationValue(definition.titleKey))
+        String(localized: String.LocalizationValue(definition.titleKey), comment: "Built-in command title shown in menus and command search.")
+    }
+
+    private static func localizedMenuTitle(_ key: String) -> String {
+        switch key {
+        case "App": String(localized: "App", comment: "Application menu title.")
+        case "File": String(localized: "File", comment: "File menu title.")
+        case "Edit": String(localized: "Edit", comment: "Edit menu title.")
+        case "Navigate": String(localized: "Navigate", comment: "Navigation menu title.")
+        case "View": String(localized: "View", comment: "View menu title.")
+        case "Files": String(localized: "Files", comment: "Files menu title.")
+        case "Commands": String(localized: "Commands", comment: "Commands menu title.")
+        case "Mark": String(localized: "Mark", comment: "Mark menu title.")
+        case "Window": String(localized: "Window", comment: "Window menu title.")
+        default: key
+        }
     }
 
     private static func displayModifiers(_ modifiers: NSEvent.ModifierFlags) -> String {

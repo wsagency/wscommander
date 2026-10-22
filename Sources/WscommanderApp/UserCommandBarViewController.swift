@@ -40,9 +40,9 @@ public final class UserCommandBarViewController: NSViewController {
         stack.alignment = .centerY
         stack.distribution = .gravityAreas
         stack.spacing = 8
-        let configure = NSButton(title: "Edit buttons…", target: self, action: #selector(configureCommands))
+        let configure = NSButton(title: String(localized: "Edit buttons…", comment: "Open the user command button editor."), target: self, action: #selector(configureCommands))
         configure.bezelStyle = .rounded
-        configure.setAccessibilityLabel("Edit user command buttons")
+        configure.setAccessibilityLabel(String(localized: "Edit user command buttons", comment: "Accessibility label for editing user command buttons."))
         configure.setAccessibilityIdentifier("edit-user-command-buttons")
         let row = NSStackView(views: [stack, configure])
         row.orientation = .horizontal
@@ -177,7 +177,7 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
         self.commandDispatcher = commandDispatcher
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 390),
                               styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
-        window.title = "Button Bar Commands"
+        window.title = String(localized: "Button Bar Commands", comment: "User command button editor window title.")
         super.init(window: window)
         buildUI()
         load()
@@ -185,11 +185,11 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     private func buildUI() {
         let scroll = NSScrollView(); scroll.hasVerticalScroller = true; scroll.documentView = table
-        for (id, title, width) in [("title", "Title", 150.0), ("symbol", "SF Symbol", 130.0), ("kind", "Action", 320.0)] {
+        for (id, title, width) in [("title", String(localized: "Title", comment: "User command table column."), 150.0), ("symbol", String(localized: "SF Symbol", comment: "User command table column for the SF Symbol name."), 130.0), ("kind", String(localized: "Action", comment: "User command table column for action type."), 320.0)] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(id)); column.title = title; column.width = width; table.addTableColumn(column)
         }
-        table.dataSource = self; table.delegate = self; table.allowsMultipleSelection = false; table.setAccessibilityLabel("Button bar commands")
-        let add = button("Add", #selector(addCommand)), edit = button("Edit…", #selector(editCommand)), remove = button("Remove", #selector(removeCommand)), up = button("Move Up", #selector(moveCommandUp)), down = button("Move Down", #selector(moveCommandDown)), done = button("Done", #selector(closeWindow))
+        table.dataSource = self; table.delegate = self; table.allowsMultipleSelection = false; table.setAccessibilityLabel(String(localized: "Button bar commands", comment: "Accessibility label for the user command table."))
+        let add = button(String(localized: "Add", comment: "Add a user command."), #selector(addCommand)), edit = button(String(localized: "Edit…", comment: "Edit the selected user command."), #selector(editCommand)), remove = button(String(localized: "Remove", comment: "Remove the selected user command."), #selector(removeCommand)), up = button(String(localized: "Move Up", comment: "Move the selected user command earlier."), #selector(moveCommandUp)), down = button(String(localized: "Move Down", comment: "Move the selected user command later."), #selector(moveCommandDown)), done = button(String(localized: "Done", comment: "Close the user command editor."), #selector(closeWindow))
         let bar = NSStackView(views: [add, edit, remove, up, down, NSView(), done]); bar.orientation = .horizontal; bar.spacing = 7
         let root = NSStackView(views: [scroll, bar]); root.orientation = .vertical; root.spacing = 9; root.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12); window?.contentView = root
     }
@@ -198,7 +198,7 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
     func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
     func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
         guard entries.indices.contains(row), let id = tableColumn?.identifier.rawValue else { return nil }; let entry = entries[row]
-        switch id { case "title": return entry.title; case "symbol": return entry.symbolName; case "kind": switch entry.kind { case .shell(let command): return "Shell: \(command)"; case .openApplication(let path): return "Application: \(path)"; case .internalCommand(let name): return "Internal: \(name)" }; default: return nil }
+        switch id { case "title": return entry.title; case "symbol": return entry.symbolName; case "kind": switch entry.kind { case .shell(let command): return String(localized: "Shell: \(command)", comment: "User command row displaying the configured shell command."); case .openApplication(let path): return String(localized: "Application: \(path)", comment: "User command row displaying the application path."); case .internalCommand(let name): return String(localized: "Internal: \(name)", comment: "User command row displaying the internal command identifier.") }; default: return nil }
     }
     @objc private func addCommand() { edit(nil) }
     @objc private func editCommand() { guard entries.indices.contains(table.selectedRow) else { return }; edit(table.selectedRow) }
@@ -253,18 +253,18 @@ private final class UserCommandEditWindowController: NSWindowController, UserCom
         self.completion = completion
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 330),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = entry == nil ? "Add Button Command" : "Edit Button Command"
+        window.title = entry == nil ? String(localized: "Add Button Command", comment: "Window title for creating a user command button.") : String(localized: "Edit Button Command", comment: "Window title for editing a user command button.")
         super.init(window: window)
         buildUI()
         populate(entry)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     private func buildUI() {
-        kind.addItems(withTitles: ["Shell command", "Open application", "Internal command"])
-        let fields: [(String, NSView)] = [("Title", titleField), ("SF Symbol", symbolField), ("Action", kind), ("Command / path / identifier", commandField), ("Parameter template", parametersField), ("Start in path (optional)", startPathField)]
+        kind.addItems(withTitles: [String(localized: "Shell command", comment: "User command action that runs a shell command."), String(localized: "Open application", comment: "User command action that opens an application."), String(localized: "Internal command", comment: "User command action that invokes an application command.")])
+        let fields: [(String, NSView)] = [(String(localized: "Title", comment: "Label for the user command title field."), titleField), (String(localized: "SF Symbol", comment: "Label for the SF Symbol field."), symbolField), (String(localized: "Action", comment: "Label for the user command action type."), kind), (String(localized: "Command / path / identifier", comment: "Label for the command or application path field."), commandField), (String(localized: "Parameter template", comment: "Label for the parameter template field."), parametersField), (String(localized: "Start in path (optional)", comment: "Label for the optional working directory field."), startPathField)]
         let grid = NSGridView(views: fields.map { [NSTextField(labelWithString: $0.0), $0.1] }); grid.rowSpacing = 9; grid.columnSpacing = 10
-        let save = NSButton(title: "Save", target: self, action: #selector(dispatchSave))
-        let cancel = NSButton(title: "Cancel", target: self, action: #selector(dispatchCancel))
+        let save = NSButton(title: String(localized: "Save", comment: "Save a user command."), target: self, action: #selector(dispatchSave))
+        let cancel = NSButton(title: String(localized: "Cancel", comment: "Cancel editing a user command."), target: self, action: #selector(dispatchCancel))
         applyShortcut(for: "userCommandEditor.save", to: save)
         applyShortcut(for: "userCommandEditor.cancel", to: cancel)
         let buttons = NSStackView(views: [NSView(), cancel, save]); buttons.orientation = .horizontal; buttons.spacing = 8

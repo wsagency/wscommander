@@ -8,7 +8,7 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
     private let outline = NSOutlineView()
     private let scroll = NSScrollView()
     private let filterField = NSSearchField()
-    private let showHiddenButton = NSButton(checkboxWithTitle: "Show hidden folders", target: nil, action: nil)
+    private let showHiddenButton = NSButton(checkboxWithTitle: String(localized: "Show hidden folders", comment: "Toggle visibility of hidden folders in the directory tree."), target: nil, action: nil)
     private let worker = DispatchQueue(label: "io.wsagency.Wscommander.directory-tree", qos: .userInitiated)
     private let backgroundState: DirectoryTreeWorkerState
     private var generation = 0
@@ -30,23 +30,23 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
         root.material = .sidebar
         root.blendingMode = .behindWindow
         root.state = .followsWindowActiveState
-        filterField.placeholderString = "Filter folders"
+        filterField.placeholderString = String(localized: "Filter folders", comment: "Directory tree filter placeholder.")
         filterField.delegate = self
-        filterField.setAccessibilityLabel("Filter directories")
+        filterField.setAccessibilityLabel(String(localized: "Filter directories", comment: "Accessibility label for the directory tree filter."))
         filterField.setAccessibilityIdentifier("directory-tree-filter")
         showHiddenButton.state = tree.showsHiddenDirectories ? .on : .off
         showHiddenButton.target = self
         showHiddenButton.action = #selector(toggleHidden)
-        showHiddenButton.setAccessibilityLabel("Show hidden folders")
+        showHiddenButton.setAccessibilityLabel(String(localized: "Show hidden folders", comment: "Accessibility label for showing hidden folders."))
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("directory"))
-        column.title = "Directories"
+        column.title = String(localized: "Directories", comment: "Directory tree table column title.")
         outline.addTableColumn(column)
         outline.outlineTableColumn = column
         outline.dataSource = self
         outline.delegate = self
         outline.headerView = nil
         outline.rowHeight = 22
-        outline.setAccessibilityLabel("Directory tree")
+        outline.setAccessibilityLabel(String(localized: "Directory tree", comment: "Accessibility label for the directory tree."))
         outline.setAccessibilityIdentifier("directory-tree-outline")
         outline.doubleAction = #selector(activateSelection)
         outline.target = self
@@ -129,11 +129,11 @@ public final class DirectoryTreeViewController: NSViewController, NSOutlineViewD
     public func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         guard let node = node(for: item) else { return nil }
         let cell = NSTableCellView()
-        let image = NSImageView(); image.image = NSImage(systemSymbolName: node.isSymlink ? "folder.badge.arrowtriangle.2.circlepath" : (node.isUnreadable ? "folder.badge.questionmark" : "folder"), accessibilityDescription: "Folder")
-        let text = NSTextField(labelWithString: node.name + (node.isUnreadable ? " (Unreadable)" : "")); text.lineBreakMode = .byTruncatingTail
+        let image = NSImageView(); image.image = NSImage(systemSymbolName: node.isSymlink ? "folder.badge.arrowtriangle.2.circlepath" : (node.isUnreadable ? "folder.badge.questionmark" : "folder"), accessibilityDescription: String(localized: "Folder", comment: "Accessibility description for a folder icon."))
+        let text = NSTextField(labelWithString: node.name + (node.isUnreadable ? " (\(String(localized: "Unreadable", comment: "Status for an inaccessible directory.")))" : "")); text.lineBreakMode = .byTruncatingTail
         let stack = NSStackView(views: [image, text]); stack.orientation = .horizontal; stack.spacing = 5; stack.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(stack); NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4), stack.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor), stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor)])
-        cell.textField = text; cell.imageView = image; cell.setAccessibilityLabel(node.name + (node.isUnreadable ? ", unreadable" : "")); return cell
+        cell.textField = text; cell.imageView = image; cell.setAccessibilityLabel(node.name + (node.isUnreadable ? ", \(String(localized: "unreadable", comment: "Accessibility status for an inaccessible directory."))" : "")); return cell
     }
     public func outlineView(_ outlineView: NSOutlineView, shouldExpandItem item: Any) -> Bool {
         guard let node = node(for: item), node.canExpand else { return false }
@@ -213,7 +213,7 @@ private final class DirectoryTreeChooserWindowController: NSWindowController, Di
         self.commandDispatcher = commandDispatcher
         let window = DirectoryTreeChooserWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 520),
                                                 styleMask: [.titled, .closable], backing: .buffered, defer: false)
-        window.title = "Choose Directory from Tree"
+        window.title = String(localized: "Choose Directory from Tree", comment: "Directory tree chooser window title.")
         super.init(window: window)
         window.onKeyDown = { [weak self] event in
             guard let self else { return false }
@@ -223,8 +223,8 @@ private final class DirectoryTreeChooserWindowController: NSWindowController, Di
             let tree = try DirectoryTreeViewController(root: root, showsHiddenDirectories: showsHiddenDirectories)
             treeController = tree
             tree.onSelectDirectory = { [weak self] in self?.selected = $0 }
-            let ok = NSButton(title: "Choose", target: self, action: #selector(dispatchChoose))
-            let cancel = NSButton(title: "Cancel", target: self, action: #selector(dispatchCancel))
+            let ok = NSButton(title: String(localized: "Choose", comment: "Confirm the directory tree selection."), target: self, action: #selector(dispatchChoose))
+            let cancel = NSButton(title: String(localized: "Cancel", comment: "Cancel the directory tree chooser."), target: self, action: #selector(dispatchCancel))
 
             let buttons = NSStackView(views: [NSView(), cancel, ok]); buttons.orientation = .horizontal; buttons.spacing = 8
             let stack = NSStackView(views: [tree.view, buttons]); stack.orientation = .vertical; stack.spacing = 8; stack.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10); window.contentView = stack

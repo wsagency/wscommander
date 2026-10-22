@@ -12,14 +12,14 @@ extension AppDelegate {
         for (index, url) in urls.enumerated() {
             if url.scheme == "wscommander" {
                 guard let request = ExternalOpenRequest(url: url) else {
-                    activePane.setStatus("Rejected invalid Wscommander URL.")
+                    activePane.setStatus(String(localized: "Rejected invalid Wscommander URL.", comment: "Status shown when an incoming Wscommander URL is invalid."))
                     continue
                 }
                 handle(request)
             } else if url.isFileURL {
                 routeFileURL(url, to: index == 0 ? activePane : otherPane)
             } else {
-                activePane.setStatus("Only local file locations are supported.")
+                activePane.setStatus(String(localized: "Only local file locations are supported.", comment: "Status shown when an incoming location is not a local file URL."))
             }
         }
     }
@@ -27,7 +27,7 @@ extension AppDelegate {
     func routeFileURL(_ url: URL, to pane: PaneViewController) {
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
-            pane.setStatus("Location does not exist: \(url.path)")
+            pane.setStatus(String(localized: "Location does not exist: \(url.path)", comment: "Status shown when an incoming file location does not exist."))
             return
         }
         if isDirectory.boolValue {
@@ -39,7 +39,7 @@ extension AppDelegate {
 
     func revealExternalURL(_ url: URL, to pane: PaneViewController) {
         guard FileManager.default.fileExists(atPath: url.path) else {
-            pane.setStatus("Location does not exist: \(url.path)")
+            pane.setStatus(String(localized: "Location does not exist: \(url.path)", comment: "Status shown when an incoming file location does not exist."))
             return
         }
         pane.reveal(url)

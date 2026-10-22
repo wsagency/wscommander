@@ -57,6 +57,16 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO
 ```
 
+## Languages
+
+Wscommander ships in English and Croatian. macOS follows the system language by default; to choose a language for Wscommander only, open **System Settings → General → Language & Region → Applications**, add Wscommander, and select English or Croatian. For a one-off Croatian launch from Terminal, use:
+
+```sh
+open -na build/DerivedData/Build/Products/Debug/Wscommander.app --args -AppleLanguages '(hr)' -AppleLocale hr_HR
+```
+
+Strings not yet localized fall back to English.
+
 ## Run
 
 After building:

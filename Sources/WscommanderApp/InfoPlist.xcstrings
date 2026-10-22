@@ -1,0 +1,8 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "Open in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori u Wscommanderu" } } } },
+    "Reveal in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u Wscommanderu" } } } }
+  },
+  "version" : "1.0"
+}
