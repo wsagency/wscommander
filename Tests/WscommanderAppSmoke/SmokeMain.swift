@@ -538,6 +538,7 @@ private final class AppKitSmoke {
     private var didStartVerify = false
     private var didPreviewInspectorText = false
     private var didRunListerSearchSmoke = false
+    private var isRunningListerSearchSmoke = false
     private var didStartF5Copy = false
     private var didDismissOperationSummary = false
     private var waitingForOperationSummaryDismissal = false
@@ -786,14 +787,17 @@ private final class AppKitSmoke {
         guard !isRunningPaneInteractionSmoke else { return }
         if requestedPhase == .listerSearch {
             recordSmokePhase("lister-search")
-            guard appDelegate.commandDispatcher != nil else { return }
+            guard appDelegate.commandDispatcher != nil, !isRunningListerSearchSmoke else { return }
+            isRunningListerSearchSmoke = true
             do {
                 try runListerSearchNavigationSmoke(appDelegate: appDelegate,
                     fixture: targetPath.appendingPathComponent("lister-search-smoke.txt"))
             } catch {
+                isRunningListerSearchSmoke = false
                 fail("Lister search/navigation smoke failed: \(error.localizedDescription)", timer: timer)
                 return
             }
+            isRunningListerSearchSmoke = false
             finishSmokePhase()
             succeeded = true
             print("SMOKE PHASE PASS: lister-search")
@@ -1763,12 +1767,15 @@ private final class AppKitSmoke {
             let fixtureExists = FileManager.default.fileExists(atPath: fixtureURL.path)
             let fixtureUnchanged = (try? Data(contentsOf: fixtureURL)) == Data("target fixture".utf8)
             guard digestMatches, fixtureExists, fixtureUnchanged else { return }
-            if !didRunListerSearchSmoke {
+            if !didRunListerSearchSmoke, !isRunningListerSearchSmoke {
+                isRunningListerSearchSmoke = true
                 do {
                     try runListerSearchNavigationSmoke(appDelegate: appDelegate,
                         fixture: targetPath.appendingPathComponent("lister-search-smoke.txt"))
                     didRunListerSearchSmoke = true
+                    isRunningListerSearchSmoke = false
                 } catch {
+                    isRunningListerSearchSmoke = false
                     fail("Lister search/navigation smoke failed: \(error.localizedDescription)", timer: timer)
                     return
                 }
