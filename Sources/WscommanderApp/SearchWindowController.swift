@@ -423,7 +423,9 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
                                     if !batch.isEmpty {
                                         self.table.insertRows(at: IndexSet(integersIn: start..<self.results.count), withAnimation: [])
                                     }
-                                    self.status.stringValue = String(localized: "Visited \(visited) entries · \(count) results…", comment: "Filesystem search progress with visited-entry and result counts.")
+                                    let visitedStatus = String(localized: "Visited entry count: \(visited)", comment: "Search progress count of filesystem entries visited.")
+                                    let resultStatus = String(localized: "Result count: \(count)", comment: "Search progress count of matching results.")
+                                    self.status.stringValue = String.localizedStringWithFormat(String(localized: "%1$@ · %2$@…", comment: "Search progress status combining visited-entry and result counts."), visitedStatus, resultStatus)
                                 }
                             }
                         }

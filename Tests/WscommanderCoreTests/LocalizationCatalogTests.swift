@@ -20,7 +20,7 @@ final class LocalizationCatalogTests: XCTestCase {
                 for value in localizedValues(hr) {
                     XCTAssertEqual(expected, formatSpecifiers(value), "Format specifiers differ for \(key)")
                 }
-                if containsPluralVariation(entry) || key.contains("(s)") {
+                if containsPluralVariation(entry) || key.contains("(s)") || key.contains("count: %") {
                     XCTAssertTrue(hasPluralCategories(hr, required: ["one", "few", "other"]), "Croatian plural categories are incomplete for \(key)")
                 }
             }
@@ -105,6 +105,8 @@ final class LocalizationCatalogTests: XCTestCase {
             }
         }
         XCTAssertTrue(keys.contains("Exit status: %1$lld%2$@%3$@"), "Missing formatted command status key.")
+        XCTAssertTrue(keys.contains("Visited entry count: %1$lld"), "Missing visited-entry count key.")
+        XCTAssertTrue(keys.contains("Result count: %1$lld"), "Missing search result count key.")
     }
 
 
