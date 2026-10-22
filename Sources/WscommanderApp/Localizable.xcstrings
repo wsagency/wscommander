@@ -1327,7 +1327,7 @@
           }
         }
       }
-    }
+    },
     "Byte offset %1$llu" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pomak bajta %1$llu" } } } },
     "Byte offset (decimal or 0x hexadecimal)" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pomak bajta (decimalno ili heksadecimalno 0x)" } } } },
     "Go to Line" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Idi na redak" } } } },
