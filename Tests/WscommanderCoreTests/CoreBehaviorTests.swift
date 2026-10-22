@@ -605,7 +605,7 @@ final class ThumbnailCacheTests: XCTestCase {
 final class PaneStatusModelTests: XCTestCase {
     private func local(_ path: String) -> PaneLocation { .local(URL(fileURLWithPath: path, isDirectory: true)) }
 
-    func testSizeFormattingUsesInjectedLocaleAndStatusSummaryUsesRequestedFormat() {
+    func testSizeFormattingUsesInjectedLocaleAndStatusModelCountsEntries() {
         let file = PaneEntry(id: .local("/tmp/file"), reference: .local(URL(fileURLWithPath: "/tmp/file")),
                              name: "file", kind: .file, size: 5_120, modifiedAt: nil)
         let stats = PaneEntryStatistics(entries: [file])
@@ -618,21 +618,58 @@ final class PaneStatusModelTests: XCTestCase {
         XCTAssertEqual(PaneStatusModel.formatSize(2, format: .bytes, locale: croatian), "2 bajta")
         XCTAssertEqual(PaneStatusModel.formatSize(5, format: .bytes, locale: croatian), "5 bajtova")
 
-        let summary = PaneStatusModel.summary(visible: stats, selected: stats, location: local("/tmp"),
-                                              connectionMessage: "", sizeFormat: .bytes,
-                                              capacityText: "100 B free of 200 B", showOnlySelected: true,
-                                              watcherWarning: "permission denied", branch: nil, locale: english)
-        XCTAssertEqual(summary.text, "5,120 bytes / 5,120 bytes in 1 files / 1 files in 0 folders / 0 folders · 100 B free of 200 B · Showing selected only · Watching unavailable: permission denied")
+        let summary = PaneStatusModel.summary(visible: stats, selected: stats, sizeFormat: .bytes,
+                                              branch: nil, locale: english)
+        XCTAssertEqual(summary.selectedSizeText, "5,120 bytes")
+        XCTAssertEqual(summary.visibleSizeText, "5,120 bytes")
+        XCTAssertEqual(summary.selectedFileCount, 1)
+        XCTAssertEqual(summary.visibleFileCount, 1)
+        XCTAssertEqual(summary.selectedFolderCount, 0)
+        XCTAssertEqual(summary.visibleFolderCount, 0)
     }
 
-    func testBranchStatusSummaryIncludesProgressAndUnavailablePaths() {
+    func testCroatianStatusModelReportsFileAndFolderCountInputs() {
+        for count in [1, 2, 5] {
+            let entries = (0..<count).flatMap { index -> [PaneEntry] in
+                let fileURL = URL(fileURLWithPath: "/tmp/file-\(index).txt")
+                let folderURL = URL(fileURLWithPath: "/tmp/folder-\(index)", isDirectory: true)
+                return [
+                    PaneEntry(id: .local(fileURL.path), reference: .local(fileURL), name: fileURL.lastPathComponent,
+                              kind: .file, size: 12, modifiedAt: nil),
+                    PaneEntry(id: .local(folderURL.path), reference: .local(folderURL), name: folderURL.lastPathComponent,
+                              kind: .directory, size: 0, modifiedAt: nil)
+                ]
+            }
+            let summary = PaneStatusModel.summary(
+                visible: PaneEntryStatistics(entries: entries), selected: PaneEntryStatistics(),
+                sizeFormat: .bytes, branch: nil, locale: Locale(identifier: "hr_HR")
+            )
+            XCTAssertEqual(summary.selectedFileCount, 0)
+            XCTAssertEqual(summary.visibleFileCount, count)
+            XCTAssertEqual(summary.selectedFolderCount, 0)
+            XCTAssertEqual(summary.visibleFolderCount, count)
+        }
+    }
+
+    func testCroatianStatusModelFormatsSelectedAndVisibleSizes() {
+        let file = PaneEntry(id: .local("/tmp/file"), reference: .local(URL(fileURLWithPath: "/tmp/file")),
+                             name: "file", kind: .file, size: 12, modifiedAt: nil)
+        let summary = PaneStatusModel.summary(
+            visible: PaneEntryStatistics(entries: [file]), selected: PaneEntryStatistics(),
+            sizeFormat: .bytes, branch: nil, locale: Locale(identifier: "hr_HR")
+        )
+        XCTAssertEqual(summary.selectedSizeText, "0 bajtova")
+        XCTAssertEqual(summary.visibleSizeText, "12 bajtova")
+    }
+
+    func testBranchStatusSummaryPreservesProgressAndUnavailablePaths() {
         let branch = PaneBranchStatus(selectedOnly: false, entryCount: 42, isLoading: true,
                                       cancelled: false, truncated: true, inaccessiblePaths: ["/tmp/private"])
         let summary = PaneStatusModel.summary(visible: PaneEntryStatistics(), selected: PaneEntryStatistics(),
-                                              location: local("/tmp"), connectionMessage: "",
-                                              sizeFormat: .dynamic, capacityText: "", showOnlySelected: false,
-                                              watcherWarning: nil, branch: branch)
-        XCTAssertEqual(summary.text, "Branch view: 42 entries scanned… · Truncated at 100,000 entries · 1 inaccessible directories")
+                                              sizeFormat: .dynamic, branch: branch)
+        XCTAssertEqual(summary.branch?.entryCount, 42)
+        XCTAssertEqual(summary.branch?.isLoading, true)
+        XCTAssertEqual(summary.branch?.truncated, true)
         XCTAssertEqual(summary.toolTip, "/tmp/private")
     }
 }

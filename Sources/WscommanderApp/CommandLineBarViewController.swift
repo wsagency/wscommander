@@ -150,7 +150,7 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         prompt.toolTip = text
         self.shellUnavailableMessage = shellUnavailableMessage
         terminalButton.isEnabled = shellUnavailableMessage == nil
-        field.placeholderString = shellUnavailableMessage ?? "Enter command"
+        field.placeholderString = shellUnavailableMessage ?? String(localized: "Enter command", comment: "Fallback placeholder for the command line input.")
     }
     public func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         guard let event = NSApp.currentEvent else {

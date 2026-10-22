@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+import WscommanderCore
 
 final class LocalizationCatalogTests: XCTestCase {
     func testEveryCatalogEntryHasTranslatedCroatianAndMatchingFormatSpecifiers() throws {
@@ -23,6 +24,38 @@ final class LocalizationCatalogTests: XCTestCase {
                 if containsPluralVariation(entry) || key.contains("(s)") || key.contains("count: %") {
                     XCTAssertTrue(hasPluralCategories(hr, required: ["one", "few", "other"]), "Croatian plural categories are incomplete for \(key)")
                 }
+            }
+        }
+    }
+    func testStatusSummaryUsesCroatianGenitivePluralForms() throws {
+        let catalogURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/WscommanderApp/Localizable.xcstrings")
+            .standardizedFileURL
+        let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
+        let strings = catalog["strings"] as! [String: Any]
+        let expected: [String: [String: String]] = [
+            "%1$@ of %2$lld files": [
+                "one": "%1$@ od %2$lld datoteke",
+                "few": "%1$@ od %2$lld datoteke",
+                "other": "%1$@ od %2$lld datoteka"
+            ],
+            "%1$@ of %2$lld folders": [
+                "one": "%1$@ od %2$lld mape",
+                "few": "%1$@ od %2$lld mape",
+                "other": "%1$@ od %2$lld mapa"
+            ]
+        ]
+        for (key, forms) in expected {
+            let entry = try XCTUnwrap(strings[key] as? [String: Any])
+            let localizations = try XCTUnwrap(entry["localizations"] as? [String: Any])
+            let croatian = try XCTUnwrap(localizations["hr"] as? [String: Any])
+            let variations = try XCTUnwrap(croatian["variations"] as? [String: Any])
+            let plural = try XCTUnwrap(variations["plural"] as? [String: Any])
+            for (category, expectedValue) in forms {
+                let variant = try XCTUnwrap(plural[category] as? [String: Any])
+                let unit = try XCTUnwrap(variant["stringUnit"] as? [String: Any])
+                XCTAssertEqual(unit["value"] as? String, expectedValue, "\(key) / \(category)")
             }
         }
     }
@@ -123,6 +156,59 @@ final class LocalizationCatalogTests: XCTestCase {
         }
     }
 
+    func testOwnedMainWindowFilesDoNotContainBarePresentationLiterals() throws {
+        let sourceDirectory = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent("../../Sources")
+            .standardizedFileURL
+        let appDirectory = sourceDirectory.appendingPathComponent("WscommanderApp")
+        let appFiles = [
+            "AppDelegate.swift", "PaneViewController.swift", "FileOperationPresenter.swift", "CommandLineBarViewController.swift",
+            "CommanderWorkspaceViewController.swift", "CommandMenuBuilder.swift", "CommandDispatcher.swift",
+            "ApplicationCommandRegistrar.swift", "ConnectionCommandRegistrar.swift", "FileOperationCommandRegistrar.swift",
+            "PaneCommandRegistrar.swift", "UtilityCommandRegistrar.swift", "ViewCommandRegistrar.swift",
+            "FullPanePresentationAdapter.swift", "CollectionPanePresentationAdapter.swift", "PaneBranchViewAdapter.swift",
+            "PaneDragDropAdapter.swift", "PaneLocationMenuAdapter.swift", "PaneQuickLookPreviewAdapter.swift",
+            "PaneTabStripAdapter.swift", "PaneVolumeStatusAdapter.swift", "PaneMetadataLoader.swift",
+            "CommanderTableView.swift", "OperationPresentationCoordinator.swift"
+        ]
+        let patterns = [
+            #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
+            #"NSTextField\((?:labelWithString|wrappingLabelWithString):\s*\"[^\"]+\""#,
+            #"NSTextField\(string:\s*\"[^\"]+\""#,
+            #"NSMenu(?:Item)?\(title:\s*\"[^\"]+\""#,
+            #"(?:window|panel)\.title\s*=\s*\"[^\"]+\""#,
+            #"(?:button|item|column|toolbarItem)\.title\s*=\s*\"[^\"]+\""#,
+            #"(?:messageText|informativeText|placeholderString|toolTip|headerToolTip|stringValue|accessibilityHelp)\s*=\s*\"[^\"]+\""#,
+            #"(?:placeholderString|toolTip|headerToolTip|accessibilityHelp)\s*=\s*(?![^\n]*String\(localized:)[^;\n]*\"[^\"]+\""#,
+            #"(?:placeholder|placeholderString|toolTip|headerToolTip|accessibilityHelp):\s*\"[^\"]+\""#,
+            #"(?:placeholderString|toolTip|headerToolTip|accessibilityHelp)\s*=\s*[^;\n]*\?\?\s*\"[^\"]+\""#,
+            #"setStatus\(\"[^\"]+\""#,
+            #"showValidation\(\"[^\"]+\""#,
+            #"setAccessibility(?:Label|Description|Help|Value)\(\"[^\"]+\""#,
+            #"accessibilityDescription:\s*\"[^\"]+\""#,
+            #"promptForName\(title:\s*\"[^\"]+\""#,
+            #"message:\s*\"[^\"]+\""#,
+            #"initialValue:\s*\"[^\"]+\""#,
+            #"addButton\(withTitle:\s*\"[^\"]+\""#
+        ]
+        let regexes = try patterns.map { try NSRegularExpression(pattern: $0) }
+        for file in appFiles {
+            let contents = try String(contentsOf: appDirectory.appendingPathComponent(file), encoding: .utf8)
+            for (number, line) in contents.components(separatedBy: .newlines).enumerated() {
+                // The prompt is a live filesystem path, not translatable UI copy.
+                if file == "CommandLineBarViewController.swift",
+                   line.contains(#"prompt.stringValue = "\(directory.path) ›""#) { continue }
+                // The unpack mask starts with the glob wildcard syntax, not translatable copy.
+                if file == "AppDelegate.swift", line.contains(#"NSTextField(string: "*")"#) { continue }
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                for regex in regexes {
+                    XCTAssertNil(regex.firstMatch(in: line, range: range), "\(file):\(number + 1) contains a bare main-window UI literal: \(line)")
+                }
+            }
+        }
+    }
+
     func testLiteralLocalizationCallsitesHaveCatalogEntries() throws {
         let testDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
         let appDirectory = testDirectory.appendingPathComponent("../../Sources/WscommanderApp").standardizedFileURL
@@ -153,6 +239,9 @@ final class LocalizationCatalogTests: XCTestCase {
         let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
         let strings = catalog["strings"] as! [String: Any]
         let keys = Set(strings.keys)
+        for command in BuiltInCommands.definitions {
+            XCTAssertTrue(keys.contains(command.titleKey), "Missing catalog key for command title: \(command.titleKey)")
+        }
         let regex = try NSRegularExpression(pattern: #"String\(localized:\s*"((?:\\.|[^"\\])*)""#)
         for (directory, files) in [(appDirectory, appFiles), (coreDirectory, coreFiles)] {
             for file in files {

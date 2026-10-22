@@ -26,13 +26,13 @@ final class PaneTabStripAdapter: NSObject {
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tabStrip.addArrangedSubview(spacer)
-        let addButton = NSButton(title: "+", target: nil, action: nil)
+        let addButton = NSButton(title: String(localized: "+"), target: nil, action: nil)
         addButton.bezelStyle = .texturedRounded
         addButton.setAccessibilityLabel(String(localized: "New Tab"))
         addButton.setAccessibilityHelp(String(localized: "Opens a new tab"))
         addButton.setAccessibilityIdentifier("pane-\(paneID)-new-tab")
         tabStrip.addArrangedSubview(addButton)
-        closeButton = NSButton(title: "×", target: nil, action: nil)
+        closeButton = NSButton(title: String(localized: "×"), target: nil, action: nil)
         closeButton.bezelStyle = .texturedRounded
         closeButton.setAccessibilityLabel(String(localized: "Close Tab"))
         closeButton.setAccessibilityHelp(String(localized: "Closes the active tab"))

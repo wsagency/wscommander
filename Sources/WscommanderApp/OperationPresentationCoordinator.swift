@@ -42,7 +42,7 @@ private final class AppKitOperationSummaryPresenter: OperationSummaryPresenting 
         alert.alertStyle = summary.alertStyle
         alert.messageText = summary.messageText
         alert.informativeText = summary.informativeText
-        alert.addButton(withTitle: "OK").setAccessibilityIdentifier("operation-summary-acknowledge")
+        alert.addButton(withTitle: String(localized: "OK")).setAccessibilityIdentifier("operation-summary-acknowledge")
         alert.beginSheetModal(for: window) { _ in completion() }
     }
 }
@@ -117,12 +117,19 @@ final class OperationPresentationCoordinator {
             let lines = report.items.map { result -> String in
                 let name = result.source?.lastPathComponent ?? result.destination?.lastPathComponent ?? "Folder"
                 switch result.outcome {
-                case .completed: return "\(name) — Completed"
-                case .skipped: return "\(name) — Skipped"
-                case .cancelled: return "\(name) — Cancelled"
-                case .failed(let reason): return "\(name) — Failed: \(reason)"
+                case .completed:
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Completed"), name)
+                case .skipped:
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Skipped"), name)
+                case .cancelled:
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Cancelled"), name)
+                case .failed(let reason):
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Failed: %2$@"), name, reason)
                 case .partialOutput(let path, let reason):
-                    return "\(name) — Partial at \(path?.path ?? "unknown location"): \(reason)"
+                    let location = path?.path ?? String(localized: "unknown location")
+                    return String.localizedStringWithFormat(
+                        String(localized: "%1$@ — Partial at %2$@: %3$@"), name, location, reason
+                    )
                 }
             }
             let hasFailures = report.items.contains { result in
@@ -132,8 +139,9 @@ final class OperationPresentationCoordinator {
             }
             return OperationSummary(
                 alertStyle: hasFailures ? .warning : .informational,
-                messageText: report.wasCancelled ? "Operation cancelled" : (hasFailures ? "Operation finished with issues" : "Operation complete"),
-                informativeText: lines.isEmpty ? "No items were selected." : lines.joined(separator: "\n")
+                messageText: report.wasCancelled ? String(localized: "Operation cancelled")
+                    : (hasFailures ? String(localized: "Operation finished with issues") : String(localized: "Operation complete")),
+                informativeText: lines.isEmpty ? String(localized: "No items were selected.") : lines.joined(separator: "\n")
             )
         case .pane(let report):
             let lines = report.items.map { item -> String in
@@ -144,10 +152,14 @@ final class OperationPresentationCoordinator {
                 case nil: name = "Folder"
                 }
                 switch item.outcome {
-                case .completed: return "\(name) — Completed"
-                case .skipped: return "\(name) — Skipped"
-                case .cancelled: return "\(name) — Cancelled"
-                case .failed(let message), .unsupported(let message): return "\(name) — \(message)"
+                case .completed:
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Completed"), name)
+                case .skipped:
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Skipped"), name)
+                case .cancelled:
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Cancelled"), name)
+                case .failed(let message), .unsupported(let message):
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — %2$@"), name, message)
                 }
             }
             let hasFailure = report.items.contains { item in
@@ -158,8 +170,9 @@ final class OperationPresentationCoordinator {
             }
             return OperationSummary(
                 alertStyle: hasFailure || report.wasCancelled ? .warning : .informational,
-                messageText: report.wasCancelled ? "Operation cancelled" : (hasFailure ? "Operation finished with issues" : "Operation complete"),
-                informativeText: lines.isEmpty ? "No items were selected." : lines.joined(separator: "\n")
+                messageText: report.wasCancelled ? String(localized: "Operation cancelled")
+                    : (hasFailure ? String(localized: "Operation finished with issues") : String(localized: "Operation complete")),
+                informativeText: lines.isEmpty ? String(localized: "No items were selected.") : lines.joined(separator: "\n")
             )
         }
     }

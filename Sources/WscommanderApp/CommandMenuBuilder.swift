@@ -104,7 +104,10 @@ final class CommandMenuBuilder {
         }
         item.keyEquivalent = equivalent.key
         item.keyEquivalentModifierMask = equivalent.modifiers
-        item.toolTip = "\(Self.localizedTitle(definition)) (\(Self.displayModifiers(equivalent.modifiers))\(Self.displayKey(binding.key)))"
+        let shortcut = "\(Self.displayModifiers(equivalent.modifiers))\(Self.displayKey(binding.key))"
+        item.toolTip = String.localizedStringWithFormat(
+            String(localized: "%1$@ (%2$@)"), Self.localizedTitle(definition), shortcut
+        )
     }
 
     private static func localizedTitle(_ definition: CommandDefinition) -> String {

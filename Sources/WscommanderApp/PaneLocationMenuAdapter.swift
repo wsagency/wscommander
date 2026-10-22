@@ -87,7 +87,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             currentNetworkVolume = networkVolume(containing: url)
             currentImage = currentNetworkVolume == nil
                 ? NSWorkspace.shared.icon(forFile: volume.path)
-                : NSImage(systemSymbolName: "network", accessibilityDescription: "Network volume")
+                : NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Network volume"))
         } else {
             currentTitle = display
             currentNetworkVolume = nil

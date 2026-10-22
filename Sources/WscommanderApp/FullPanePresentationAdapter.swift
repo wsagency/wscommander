@@ -152,7 +152,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             default: 70
             }
             column.minWidth = paneColumn == .name ? 110 : 45
-            column.headerToolTip = supported.contains(paneColumn) ? nil : "\(paneColumn.title) is unavailable in this location."
+            column.headerToolTip = supported.contains(paneColumn) ? nil : String(localized: "\(paneColumn.title) is unavailable in this location.")
             column.isHidden = !selected.contains(paneColumn) || !supported.contains(paneColumn)
             tableView.addTableColumn(column)
         }
@@ -319,9 +319,9 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             cell.textField?.font = regularRowFont
         case "size":
             if let size = snapshot.recursiveSizes[entry.id] { cell.textField?.stringValue = PaneStatusModel.formatSize(size, format: snapshot.settings.sizeFormat) }
-            else if entry.isDirectory { cell.textField?.stringValue = "<DIR>" }
+            else if entry.isDirectory { cell.textField?.stringValue = String(localized: "Folder") }
             else if let size = entry.size { cell.textField?.stringValue = PaneStatusModel.formatSize(Int64(clamping: size), format: snapshot.settings.sizeFormat) }
-            else { cell.textField?.stringValue = "?" }
+            else { cell.textField?.stringValue = String(localized: "Unknown") }
             cell.textField?.alignment = .right
             cell.textField?.font = monospacedDigitRowFont
         case "modified":
@@ -352,10 +352,14 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         if columnID.rawValue == "name" {
             let kind = String(localized: entry.isDirectory ? "Folder" : "File")
             let marked = String(localized: snapshot.selectedIDs.contains(entry.id) ? "Marked" : "Not marked")
-            cell.setAccessibilityLabel("\(entry.name), \(kind), \(marked)")
+            cell.setAccessibilityLabel(String.localizedStringWithFormat(
+                String(localized: "%1$@, %2$@, %3$@"), entry.name, kind, marked
+            ))
         } else {
             let columnTitle = tableColumn?.title ?? columnID.rawValue
-            cell.setAccessibilityLabel("\(columnTitle): \(cell.textField?.stringValue ?? "")")
+            cell.setAccessibilityLabel(String.localizedStringWithFormat(
+                String(localized: "%1$@: %2$@"), columnTitle, cell.textField?.stringValue ?? ""
+            ))
         }
         return cell
     }

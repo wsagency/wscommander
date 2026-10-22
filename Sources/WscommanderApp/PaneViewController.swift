@@ -1060,16 +1060,52 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                     activeLocation: navigation.location,
                                     force: force)
     }
+    private func statusText(from summary: PaneStatusSummary) -> String {
+        if let branch = summary.branch {
+            let label = String(localized: branch.selectedOnly ? "Selected branch view" : "Branch view")
+            let count = String.localizedStringWithFormat(String(localized: "%1$lld entries"), Int64(branch.entryCount))
+            let loading = branch.isLoading ? String(localized: " scanned…") : (branch.cancelled ? String(localized: " cancelled") : "")
+            let truncated = branch.truncated ? String(localized: " · Truncated at 100,000 entries") : ""
+            let inaccessible = branch.inaccessiblePaths.isEmpty ? "" :
+                String.localizedStringWithFormat(String(localized: " · %1$lld inaccessible directories"), Int64(branch.inaccessiblePaths.count))
+            return String.localizedStringWithFormat(
+                String(localized: "%1$@: %2$@%3$@%4$@%5$@"), label, count, loading, truncated, inaccessible
+            )
+        }
+        let sizes = String.localizedStringWithFormat(
+            String(localized: "Selected %1$@ of %2$@"), summary.selectedSizeText, summary.visibleSizeText
+        )
+        let selectedFileCount = Int64(summary.selectedFileCount).formatted(.number.locale(.current))
+        let selectedFolderCount = Int64(summary.selectedFolderCount).formatted(.number.locale(.current))
+        let files = String.localizedStringWithFormat(
+            String(localized: "%1$@ of %2$lld files"),
+            selectedFileCount, Int64(summary.visibleFileCount)
+        )
+        let folders = String.localizedStringWithFormat(
+            String(localized: "%1$@ of %2$lld folders"),
+            selectedFolderCount, Int64(summary.visibleFolderCount)
+        )
+        let body = String.localizedStringWithFormat(String(localized: "%1$@ · %2$@ · %3$@"), sizes, files, folders)
+        let capacityText = volumeStatusAdapter.capacityText(sizeFormat: panelSettings.sizeFormat)
+        let capacity = capacityText.isEmpty ? "" : String.localizedStringWithFormat(String(localized: " · %1$@"), capacityText)
+        let suffix: String
+        if case .archive = navigation.location { suffix = String(localized: " · read-only archive") }
+        else if case .remote = navigation.location {
+            suffix = String.localizedStringWithFormat(String(localized: " · %1$@"), connectionState.message)
+        } else {
+            suffix = ""
+        }
+        let filter = showOnlySelected ? String(localized: " · Showing selected only") : ""
+        let message = "\(body)\(capacity)\(suffix)\(filter)"
+        return watcherWarning.map {
+            String.localizedStringWithFormat(String(localized: "%1$@ · Watching unavailable: %2$@"), message, $0)
+        } ?? message
+    }
+
     func updateStatus() {
-        let branch = branchViewAdapter.status
         let summary = PaneStatusModel.summary(visible: visibleStatistics, selected: selectedStatistics,
-                                              location: navigation.location,
-                                              connectionMessage: connectionState.message,
-                                              sizeFormat: panelSettings.sizeFormat,
-                                              capacityText: volumeStatusAdapter.capacityText(sizeFormat: panelSettings.sizeFormat),
-                                              showOnlySelected: showOnlySelected,
-                                              watcherWarning: watcherWarning, branch: branch)
-        status.stringValue = summary.text
+                                              sizeFormat: panelSettings.sizeFormat, branch: branchViewAdapter.status)
+        status.stringValue = statusText(from: summary)
         status.toolTip = summary.toolTip
     }
 

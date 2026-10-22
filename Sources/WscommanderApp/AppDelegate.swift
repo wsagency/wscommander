@@ -175,7 +175,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let savedFrame = NSRect(x: saved.windowX, y: saved.windowY, width: max(saved.windowWidth, 760), height: max(saved.windowHeight, 520))
         let contentRect = NSWindow.contentRect(forFrameRect: savedFrame, styleMask: styleMask)
         window = NSWindow(contentRect: contentRect, styleMask: styleMask, backing: .buffered, defer: false)
-        window.title = "Wscommander"
+        window.title = String(localized: "Wscommander")
         window.minSize = NSSize(width: 760, height: 520)
         window.delegate = self
         workspaceController = CommanderWorkspaceViewController(splitController: splitController, functionBar: makeFunctionBar(), commandLineBar: commandLineBar, buttonBar: userCommandBar)
@@ -344,10 +344,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         didPresentSettingsDiagnostic = true
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = settingsCoordinator.persistenceBlocked ? "Settings could not be safely loaded" : "Settings were recovered"
-        let backup = settingsCoordinator.backupURL.map { "\nBackup: \($0.path)" } ?? ""
+        alert.messageText = String(localized: settingsCoordinator.persistenceBlocked ? "Settings could not be safely loaded" : "Settings were recovered")
+        let backup = settingsCoordinator.backupURL.map {
+            String.localizedStringWithFormat(String(localized: "\nBackup: %1$@"), $0.path)
+        } ?? ""
         alert.informativeText = message + backup
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: String(localized: "OK"))
         alert.beginSheetModal(for: window)
     }
     private func locationRouter(sftpPassword: String? = nil) -> PaneLocationRouter {
@@ -391,9 +393,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         didPresentRemoteProfileStoreError = true
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Could not load saved remote profiles"
+        alert.messageText = String(localized: "Could not load saved remote profiles")
         alert.informativeText = message
-        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: String(localized: "OK"))
         alert.beginSheetModal(for: window)
     }
 
@@ -414,7 +416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func reconnectRemote(_ profileID: String) {
         guard loadRemoteProfiles().contains(where: { $0.id == profileID }) else {
-            activePane.setStatus("The saved remote profile is unavailable. Open Connect to choose another profile.")
+            activePane.setStatus(String(localized: "The saved remote profile is unavailable. Open Connect to choose another profile."))
             return
         }
         showRemoteConnectionWindow(profileID: profileID)
@@ -442,7 +444,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                     do {
                         let scanned = try SSHHostKeySupport.scan(host: host, port: port)
                         guard await controller?.confirmHostKey(scanned) == true else {
-                            controller?.showValidation("The SSH host key was not trusted; connection cancelled.")
+                            controller?.showValidation(String(localized: "The SSH host key was not trusted; connection cancelled."))
                             return
                         }
                         try SSHHostKeySupport.trust(scanned)
@@ -454,7 +456,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 }
                 let location = PaneLocation.remote(profileID: profile.id, path: profile.initialPath)
                 activePane.goToLocation(location)
-                activePane.setStatus("Connected to \(router.displayString(for: location))")
+                activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Connected to %1$@"), router.displayString(for: location)
+                ))
                 persistWorkspace()
             } catch {
                 ApplicationLog.record("Remote connection failed.", level: .errors)
@@ -466,7 +470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func disconnectRemote() {
         let pane = activePane
         guard case .remote(let profileID, _) = pane.navigation.location else {
-            pane.setStatus("The active pane is not remote.")
+            pane.setStatus(String(localized: "The active pane is not remote."))
             return
         }
         let sessions = remoteSessions
@@ -476,7 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                   case .remote(let currentProfileID, _) = pane.navigation.location,
                   currentProfileID == profileID else { return }
             pane.refresh()
-            pane.setStatus("Remote location disconnected.")
+            pane.setStatus(String(localized: "Remote location disconnected."))
         }
     }
     func showNetworkConnectionWindow() {
@@ -491,7 +495,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         controller.onMounted = { [weak self] mountURL in
             guard let self else { return }
             activePane.goToLocation(.local(mountURL))
-            activePane.setStatus("Connected to \(mountURL.absoluteString)")
+            activePane.setStatus(String.localizedStringWithFormat(
+                String(localized: "Connected to %1$@"), mountURL.absoluteString
+            ))
             persistWorkspace()
         }
         networkConnectionWindowController = controller
@@ -517,10 +523,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let pane = activePane
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Disconnect Network Volume"
-        alert.informativeText = "Disconnect \(volume.name) from \(volume.serverURL?.absoluteString ?? volume.url.path)?"
-        alert.addButton(withTitle: "Disconnect")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = String(localized: "Disconnect Network Volume")
+        alert.informativeText = String.localizedStringWithFormat(
+            String(localized: "Disconnect %1$@ from %2$@?"),
+            volume.name, volume.serverURL?.absoluteString ?? volume.url.path
+        )
+        alert.addButton(withTitle: String(localized: "Disconnect"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
         alert.beginSheetModal(for: window) { [weak self, weak pane] response in
             guard response == .alertFirstButtonReturn, let self, let pane else { return }
             self.networkUnmountInProgress = true
@@ -536,7 +545,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                             pane.goHome()
                         }
                     }
-                    pane.setStatus("Disconnected network volume \(volume.name).")
+                    pane.setStatus(String.localizedStringWithFormat(
+                        String(localized: "Disconnected network volume %1$@."), volume.name
+                    ))
                     self.persistWorkspace()
                 } catch {
                     pane.setStatus(error.localizedDescription)
@@ -583,7 +594,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             do {
                 _ = try self.settingsCoordinator.replace(with: updated, changedKeys: [.panels])
             } catch {
-                pane.setStatus("Could not save columns: \(error.localizedDescription)")
+                pane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Could not save columns: %1$@"), error.localizedDescription
+                ))
             }
         }
         pane.onActivate = { [weak self] in
@@ -671,7 +684,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
     @objc func toggleTreePanel(_ sender: Any?) {
         guard case .local(let location) = activePane.navigation.location else {
-            activePane.setStatus("The directory tree is available only for local locations.")
+            activePane.setStatus(String(localized: "The directory tree is available only for local locations."))
             return
         }
         if treePanelItem != nil {
@@ -683,7 +696,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if window.frame.width < 900 {
             treePanelController = nil
             (sender as? NSMenuItem)?.state = .off
-            activePane.setStatus("Widen the window to at least 900 points to show the directory tree.")
+            activePane.setStatus(String(localized: "Widen the window to at least 900 points to show the directory tree."))
             return
         }
         do {
@@ -700,16 +713,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             treePanelController?.reveal(location)
             schedulePersistence()
         } catch {
-            activePane.setStatus("Could not open directory tree: \(error.localizedDescription)")
+            activePane.setStatus(String.localizedStringWithFormat(
+                String(localized: "Could not open directory tree: %1$@"), error.localizedDescription
+            ))
         }
     }
     @objc func chooseDirectoryFromTree(_ sender: Any?) {
         guard case .local(let location) = activePane.navigation.location else {
-            activePane.setStatus("Choose Directory from Tree is available only for local locations.")
+            activePane.setStatus(String(localized: "Choose Directory from Tree is available only for local locations."))
             return
         }
         guard let tree = treePanelController ?? (try? DirectoryTreeViewController(root: URL(fileURLWithPath: "/", isDirectory: true))) else {
-            activePane.setStatus("Could not open directory tree.")
+            activePane.setStatus(String(localized: "Could not open directory tree."))
             return
         }
         treeChooserSource = tree
@@ -779,7 +794,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func openCommandLineItem(_ url: URL) {
         var isDirectory = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
-            activePane.setStatus("Command target no longer exists: \(url.path)")
+            activePane.setStatus(String.localizedStringWithFormat(
+                String(localized: "Command target no longer exists: %1$@"), url.path
+            ))
             return
         }
         if isDirectory.boolValue { activePane.goToLocation(.local(url)) }
@@ -851,7 +868,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func runInternalUserCommand(_ identifier: String) {
         guard commandDispatcher.invoke(identifier) else {
-            activePane.setStatus("Unknown or unavailable internal command: \(identifier)")
+            activePane.setStatus(String.localizedStringWithFormat(
+                String(localized: "Unknown or unavailable internal command: %1$@"), identifier
+            ))
             return
         }
     }
@@ -898,7 +917,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func openLocation(_ sender: Any?) { activePane.focusPathField() }
     @objc func find(_ sender: Any?) {
         guard case .local(let root) = activePane.navigation.location else {
-            activePane.setStatus("Find Files is available only for local locations.")
+            activePane.setStatus(String(localized: "Find Files is available only for local locations."))
             return
         }
         let selectedDirectories = activePane.selectedEntries.filter(\.isDirectory)
@@ -933,7 +952,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let selected = activePane.selectedEntries
         let selection = activePane.localURLs(for: selected)
         guard !selection.isEmpty, selection.count == selected.count else {
-            activePane.setStatus("Batch Rename is available only for selected local files.")
+            activePane.setStatus(String(localized: "Batch Rename is available only for selected local files."))
             return
         }
         if let controller = batchRenameWindowController {
@@ -956,35 +975,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let restored = report.execution?.items.filter { $0.outcome == .completed }.count ?? 0
             let itemIssues = report.execution?.validationIssues.map(\.message) ?? []
             let conflicts = report.conflicts.map { "\($0.entry.newName): \($0.reason)" } + itemIssues
-            activePane.setStatus("Undo restored \(restored) item(s)." + (conflicts.isEmpty ? "" : " Conflicts: " + conflicts.joined(separator: "  ")))
+            let restoredStatus = String.localizedStringWithFormat(
+                String(localized: "Undo restored %1$lld item(s)."), Int64(restored)
+            )
+            let conflictStatus = conflicts.isEmpty ? "" :
+                String.localizedStringWithFormat(String(localized: " Conflicts: %1$@"), conflicts.joined(separator: "  "))
+            activePane.setStatus(restoredStatus + conflictStatus)
             if restored > 0 {
                 leftPane.refresh()
                 rightPane.refresh()
             }
         } catch {
-            activePane.setStatus("Could not undo the last multi-rename: \(error.localizedDescription)")
+            activePane.setStatus(String.localizedStringWithFormat(
+                String(localized: "Could not undo the last multi-rename: %1$@"), error.localizedDescription
+            ))
         }
     }
     @objc func inspectSelectedFile(_ sender: Any?) {
         let selected = activePane.selectedEntries
         guard selected.count == 1, let entry = selected.first, !entry.isDirectory else {
-            activePane.setStatus("Select one file to inspect.")
+            activePane.setStatus(String(localized: "Select one file to inspect."))
             return
         }
         let viewerSettings = settingsCoordinator.settings.viewerEditorTerminal
         if viewerSettings.inspectorBehavior == .externalApplication {
             guard let url = activePane.localURLs(for: [entry]).first else {
-                activePane.setStatus("External viewers are available only for local files. Select Internal Lister to inspect archive or remote entries.")
+                activePane.setStatus(String(localized: "External viewers are available only for local files. Select Internal Lister to inspect archive or remote entries."))
                 return
             }
             guard let bundleID = viewerSettings.externalViewerBundleIdentifier,
                   let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-                activePane.setStatus("Choose an installed external viewer bundle ID in Settings.")
+                activePane.setStatus(String(localized: "Choose an installed external viewer bundle ID in Settings."))
                 return
             }
             applicationLauncher.open([url], withApplicationAt: applicationURL) { [weak self] error in
                 guard let error else { return }
-                Task { @MainActor [weak self] in self?.activePane.setStatus("Could not open external viewer: \(error.localizedDescription)") }
+                Task { @MainActor [weak self] in
+                    self?.activePane.setStatus(String.localizedStringWithFormat(
+                        String(localized: "Could not open external viewer: %1$@"), error.localizedDescription
+                    ))
+                }
             }
             return
         }
@@ -994,7 +1024,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-inspect-\(UUID().uuidString)", isDirectory: true)
         do { try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false) }
-        catch { activePane.setStatus("Could not prepare inspection: \(error.localizedDescription)"); return }
+        catch {
+            activePane.setStatus(String.localizedStringWithFormat(
+                String(localized: "Could not prepare inspection: %1$@"), error.localizedDescription
+            ))
+            return
+        }
         run(PaneOperation.copy([entry.reference], to: .local(staging))) { [weak self] report in
             guard let self else { try? FileManager.default.removeItem(at: staging); return }
             guard report.succeeded else { try? FileManager.default.removeItem(at: staging); return }
@@ -1030,22 +1065,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc func editSelectedFile(_ sender: Any?) {
         guard let entry = activePane.selectedEntries.first, !entry.isDirectory,
               let url = activePane.localURLs(for: [entry]).first else {
-            activePane.setStatus("Edit is available only for local text files.")
+            activePane.setStatus(String(localized: "Edit is available only for local text files."))
             return
         }
         let type = UTType(filenameExtension: url.pathExtension)
         guard type?.conforms(to: .text) == true else {
-            activePane.setStatus("The selected file is not recognized as plain text.")
+            activePane.setStatus(String(localized: "The selected file is not recognized as plain text."))
             return
         }
         if let bundleID = settingsCoordinator.settings.viewerEditorTerminal.editorBundleIdentifier {
             guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-                activePane.setStatus("The configured editor application is not installed.")
+                activePane.setStatus(String(localized: "The configured editor application is not installed."))
                 return
             }
             applicationLauncher.open([url], withApplicationAt: applicationURL) { [weak self] error in
                 guard let error else { return }
-                Task { @MainActor [weak self] in self?.activePane.setStatus("Could not open editor: \(error.localizedDescription)") }
+                Task { @MainActor [weak self] in
+                    self?.activePane.setStatus(String.localizedStringWithFormat(
+                        String(localized: "Could not open editor: %1$@"), error.localizedDescription
+                    ))
+                }
             }
         } else {
             _ = applicationLauncher.open(url)
@@ -1053,25 +1092,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     @objc func createTextFile(_ sender: Any?) {
-        promptForName(title: "New Text File", message: "Enter a file name.", initialValue: "New Text File.txt") { [weak self] value in
+        promptForName(title: String(localized: "New Text File"),
+                      message: String(localized: "Enter a file name."),
+                      initialValue: String(localized: "New Text File.txt")) { [weak self] value in
             guard let self, let name = self.validName(value, in: self.activePane) else { return }
             guard case .local(let directory) = self.activePane.navigation.location else {
-                self.activePane.setStatus("New text files can only be created in local folders.")
+                self.activePane.setStatus(String(localized: "New text files can only be created in local folders."))
                 return
             }
             let url = directory.appendingPathComponent(name)
             let descriptor = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH))
             guard descriptor >= 0 else {
-                self.activePane.setStatus("Could not create \(name); an item with that name may already exist.")
+                self.activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Could not create %1$@; an item with that name may already exist."), name
+                ))
                 return
             }
             guard Darwin.close(descriptor) == 0 else {
-                self.activePane.setStatus("Could not finish creating \(name).")
+                self.activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Could not finish creating %1$@."), name
+                ))
                 return
             }
             self.activePane.refresh()
             if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true { _ = self.applicationLauncher.open(url) }
-            else { self.activePane.setStatus("Created \(name); choose a text-file extension to edit it.") }
+            else {
+                self.activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Created %1$@; choose a text-file extension to edit it."), name
+                ))
+            }
         }
     }
 
@@ -1132,23 +1181,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let urls: [URL]
         if selected.count == activePane.selectedEntries.count && !selected.isEmpty { urls = selected }
         else if case .local(let url) = activePane.navigation.location { urls = [url] }
-        else { activePane.setStatus("Finder reveal is available only for local locations."); return }
+        else { activePane.setStatus(String(localized: "Finder reveal is available only for local locations.")); return }
         applicationLauncher.revealInFinder(urls)
     }
 
     @objc func openInTerminal(_ sender: Any?) {
         guard case .local(let location) = activePane.terminalLocation else {
-            activePane.setStatus("Terminal is available only for local locations.")
+            activePane.setStatus(String(localized: "Terminal is available only for local locations."))
             return
         }
         let bundleID = settingsCoordinator.settings.viewerEditorTerminal.terminalBundleIdentifier
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-            activePane.setStatus("The configured terminal application is not installed.")
+            activePane.setStatus(String(localized: "The configured terminal application is not installed."))
             return
         }
         applicationLauncher.open([location], withApplicationAt: terminal) { [weak self] error in
             guard let error else { return }
-            Task { @MainActor [weak self] in self?.activePane.setStatus("Could not open terminal: \(error.localizedDescription)") }
+            Task { @MainActor [weak self] in
+                self?.activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Could not open terminal: %1$@"), error.localizedDescription
+                ))
+            }
         }
     }
 
@@ -1175,14 +1228,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func copySelection() {
         let selected = activePane.selectedEntries
-        guard !selected.isEmpty else { activePane.setStatus("Select one or more items to copy."); return }
+        guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to copy.")); return }
         run(PaneOperation.copy(selected.map(\.reference), to: otherPane.navigation.location))
     }
 
     func moveSelection() {
-        guard activePane.currentCapabilities.contains(.write) else { activePane.setStatus("This location is read-only."); return }
+        guard activePane.currentCapabilities.contains(.write) else { activePane.setStatus(String(localized: "This location is read-only.")); return }
         let selected = activePane.selectedEntries
-        guard !selected.isEmpty else { activePane.setStatus("Select one or more items to move."); return }
+        guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to move.")); return }
         run(PaneOperation.move(selected.map(\.reference), to: otherPane.navigation.location))
     }
     private struct ClipboardPayload: Codable {
@@ -1192,7 +1245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func writeClipboard(from pane: PaneViewController, cutting: Bool) {
         let entries = pane.selectedEntries
-        guard !entries.isEmpty else { pane.setStatus("Select one or more items first."); return }
+        guard !entries.isEmpty else { pane.setStatus(String(localized: "Select one or more items first.")); return }
         let references = entries.map(\.reference)
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
@@ -1208,9 +1261,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             pasteboard.setString(entries.map(\.name).joined(separator: "\n"), forType: .string)
             clipboardCutReferences = cutting ? references : []
             [leftPane, rightPane].forEach { $0.setCutEntries(clipboardCutReferences) }
-            pane.setStatus(cutting ? "Marked \(entries.count) item(s) for moving." : "Copied \(entries.count) item(s) to the clipboard.")
+            let status = cutting
+                ? String.localizedStringWithFormat(String(localized: "Marked %1$lld item(s) for moving."), Int64(entries.count))
+                : String.localizedStringWithFormat(String(localized: "Copied %1$lld item(s) to the clipboard."), Int64(entries.count))
+            pane.setStatus(status)
         } catch {
-            pane.setStatus("Could not copy selection: \(error.localizedDescription)")
+            pane.setStatus(String.localizedStringWithFormat(
+                String(localized: "Could not copy selection: %1$@"), error.localizedDescription
+            ))
         }
     }
 
@@ -1226,7 +1284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         } else if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] {
             references = urls.map(PaneEntryReference.local)
         }
-        guard !references.isEmpty else { pane.setStatus("The clipboard does not contain files."); return }
+        guard !references.isEmpty else { pane.setStatus(String(localized: "The clipboard does not contain files.")); return }
         let completion: ((PaneOperationReport) -> Void)? = cut ? { [weak self] report in
             guard let self, !report.wasCancelled, !report.items.isEmpty,
                   report.items.allSatisfy({ $0.outcome == .completed }),
@@ -1243,10 +1301,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                              pane: PaneViewController, afterCompletion: ((PaneOperationReport) -> Void)? = nil) {
         if case .archive(let archiveURL, _) = destination,
            (try? ArchiveFormat.detect(at: archiveURL))?.isModifiable != true {
-            pane.setStatus("This archive format is read-only; choose a writable archive, local, or remote destination.")
+            pane.setStatus(String(localized: "This archive format is read-only; choose a writable archive, local, or remote destination."))
             let alert = NSAlert()
-            alert.messageText = "Archive format is read-only"
-            alert.informativeText = "Choose a writable archive, local, or remote destination for this transfer."
+            alert.messageText = String(localized: "Archive format is read-only")
+            alert.informativeText = String(localized: "Choose a writable archive, local, or remote destination for this transfer.")
             alert.beginSheetModal(for: window, completionHandler: nil)
             return
         }
@@ -1305,20 +1363,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc func compareDirectories(_ sender: Any?) {
         guard case .local(let left) = leftPane.navigation.location,
               case .local(let right) = rightPane.navigation.location else {
-            activePane.setStatus("Compare Directories is available only for local directories.")
+            activePane.setStatus(String(localized: "Compare Directories is available only for local directories."))
             return
         }
-        let sizes = NSButton(checkboxWithTitle: "Compare file sizes", target: nil, action: nil)
-        let contents = NSButton(checkboxWithTitle: "Compare file contents when sizes match", target: nil, action: nil)
+        let sizes = NSButton(checkboxWithTitle: String(localized: "Compare file sizes"), target: nil, action: nil)
+        let contents = NSButton(checkboxWithTitle: String(localized: "Compare file contents when sizes match"), target: nil, action: nil)
         let options = NSStackView(views: [sizes, contents])
         options.orientation = .vertical
         options.alignment = .leading
         let alert = NSAlert()
-        alert.messageText = "Compare Directories"
-        alert.informativeText = "Mark unique and newer files in both panes. Directory contents are not traversed."
+        alert.messageText = String(localized: "Compare Directories")
+        alert.informativeText = String(localized: "Mark unique and newer files in both panes. Directory contents are not traversed.")
         alert.accessoryView = options
-        alert.addButton(withTitle: "Compare")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: String(localized: "Compare"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
         alert.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .alertFirstButtonReturn else { return }
             do {
@@ -1328,14 +1386,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                                   compareContents: contents.state == .on)
                 self.leftPane.markEntries(named: marks.leftNames)
                 self.rightPane.markEntries(named: marks.rightNames)
-                let summary = "Left: \(marks.leftNames.count) marked; Right: \(marks.rightNames.count) marked."
+                let summary = String.localizedStringWithFormat(
+                    String(localized: "Left marked: %1$lld; right marked: %2$lld."),
+                    Int64(marks.leftNames.count), Int64(marks.rightNames.count)
+                )
                 self.leftPane.setStatus(summary)
                 let notice = NSAlert()
-                notice.messageText = "Directory comparison complete"
+                notice.messageText = String(localized: "Directory comparison complete")
                 notice.informativeText = summary
                 notice.beginSheetModal(for: self.window)
             } catch {
-                self.activePane.setStatus("Could not compare directories: \(error.localizedDescription)")
+                self.activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Could not compare directories: %1$@"), error.localizedDescription
+                ))
             }
         }
     }
@@ -1344,7 +1407,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func packSelection() {
         let entries = activePane.selectedEntries
         guard !entries.isEmpty else {
-            activePane.setStatus("Select one or more items to pack.")
+            activePane.setStatus(String(localized: "Select one or more items to pack."))
             return
         }
         let sources = entries.compactMap { entry -> PaneEntryReference? in
@@ -1352,7 +1415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return entry.reference
         }
         guard sources.count == entries.count else {
-            activePane.setStatus("Pack is currently available for local selections.")
+            activePane.setStatus(String(localized: "Pack is currently available for local selections."))
             return
         }
         Task { [weak self] in
@@ -1377,7 +1440,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return .archive(archiveURL: url, path: "")
         }
         guard !archives.isEmpty else {
-            activePane.setStatus("Select one or more local archives to unpack.")
+            activePane.setStatus(String(localized: "Select one or more local archives to unpack."))
             return
         }
         promptForUnpackOptions { [weak self] options in
@@ -1391,11 +1454,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         completion: @escaping (String?, ArchivePackOptions) -> Void
     ) {
         let alert = NSAlert()
-        alert.messageText = "Pack Selection"
-        alert.informativeText = "Choose an archive format and packing options."
-        alert.addButton(withTitle: "Pack")
-        alert.addButton(withTitle: "Cancel")
-        let name = NSTextField(string: "Archive.zip")
+        alert.messageText = String(localized: "Pack Selection")
+        alert.informativeText = String(localized: "Choose an archive format and packing options.")
+        alert.addButton(withTitle: String(localized: "Pack"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        let name = NSTextField(string: String(localized: "Archive.zip", comment: "Suggested archive filename."))
         name.setAccessibilityIdentifier("pack-archive-name")
         let formatChoice = NSPopUpButton()
         formatChoice.setAccessibilityIdentifier("pack-format")
@@ -1414,11 +1477,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         packCompressionChoice = compression
         compression.isEnabled = (formats.first == .zip)
 
-        let move = NSButton(checkboxWithTitle: "Move to archive", target: nil, action: nil)
+        let move = NSButton(checkboxWithTitle: String(localized: "Move to archive"), target: nil, action: nil)
         move.setAccessibilityIdentifier("pack-move")
-        let separate = NSButton(checkboxWithTitle: "Create separate archive for each selected item", target: nil, action: nil)
+        let separate = NSButton(checkboxWithTitle: String(localized: "Create separate archive for each selected item"), target: nil, action: nil)
         separate.setAccessibilityIdentifier("pack-separate")
-        let includeSubdirectories = NSButton(checkboxWithTitle: "Include subdirectories", target: nil, action: nil)
+        let includeSubdirectories = NSButton(checkboxWithTitle: String(localized: "Include subdirectories"), target: nil, action: nil)
         includeSubdirectories.setAccessibilityIdentifier("pack-include-subdirectories")
         includeSubdirectories.state = .on
 
@@ -1466,15 +1529,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func promptForUnpackOptions(completion: @escaping (ArchiveUnpackOptions) -> Void) {
         let alert = NSAlert()
-        alert.messageText = "Unpack Archives"
-        alert.informativeText = "Choose where archive contents are unpacked and which names to include."
-        alert.addButton(withTitle: "Unpack")
-        alert.addButton(withTitle: "Cancel")
-        let separate = NSButton(checkboxWithTitle: "Unpack each archive to a separate subdirectory", target: nil, action: nil)
+        alert.messageText = String(localized: "Unpack Archives")
+        alert.informativeText = String(localized: "Choose where archive contents are unpacked and which names to include.")
+        alert.addButton(withTitle: String(localized: "Unpack"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        let separate = NSButton(checkboxWithTitle: String(localized: "Unpack each archive to a separate subdirectory"), target: nil, action: nil)
         separate.setAccessibilityIdentifier("unpack-separate-subdirectories")
         let fileMask = NSTextField(string: "*")
         fileMask.setAccessibilityIdentifier("unpack-file-mask")
-        fileMask.placeholderString = "File mask (for example *.txt;*.md)"
+        fileMask.placeholderString = String(localized: "File mask (for example *.txt;*.md)")
         let accessory = NSStackView(views: [separate, fileMask])
         accessory.orientation = .vertical
         accessory.spacing = 8
@@ -1490,12 +1553,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func renameSelection() {
         let selected = activePane.selectedEntries
-        guard activePane.currentCapabilities.contains(.rename) else { activePane.setStatus("This location is read-only."); return }
+        guard activePane.currentCapabilities.contains(.rename) else { activePane.setStatus(String(localized: "This location is read-only.")); return }
         guard selected.count == 1, let entry = selected.first else {
-            activePane.setStatus("Select exactly one item to rename.")
+            activePane.setStatus(String(localized: "Select exactly one item to rename."))
             return
         }
-        promptForName(title: "Rename Item", message: "Enter the new name for \(entry.name).", initialValue: entry.name) { [weak self] name in
+        promptForName(title: String(localized: "Rename Item"),
+                      message: String.localizedStringWithFormat(
+                        String(localized: "Enter the new name for %1$@."), entry.name
+                      ), initialValue: entry.name) { [weak self] name in
             guard let self, let name = self.validName(name, in: self.activePane) else { return }
             self.run(PaneOperation.rename(entry.reference, to: name))
         }
@@ -1504,17 +1570,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func selectGroupMenu(_ sender: Any?) { promptForGroupSelection(selecting: true) }
     @objc private func unselectGroupMenu(_ sender: Any?) { promptForGroupSelection(selecting: false) }
     func promptForGroupSelection(selecting: Bool) {
-        promptForName(title: selecting ? "Select Group" : "Unselect Group", message: "Enter wildcard patterns (separate multiple patterns with semicolons).", initialValue: "*.txt") { [weak self] pattern in
+        promptForName(title: String(localized: selecting ? "Select Group" : "Unselect Group"),
+                      message: String(localized: "Enter wildcard patterns (separate multiple patterns with semicolons)."),
+                      initialValue: String(localized: "*.txt")) { [weak self] pattern in
             guard let self, let pattern, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.activePane.selectGroup(pattern: pattern, selecting: selecting)
         }
     }
     func createFolder() {
         guard activePane.currentCapabilities.contains(.create) else {
-            activePane.setStatus("This location does not support creating directories.")
+            activePane.setStatus(String(localized: "This location does not support creating directories."))
             return
         }
-        promptForName(title: "New Folder", message: "Enter a name for the new folder.", initialValue: "") { [weak self] name in
+        promptForName(title: String(localized: "New Folder"),
+                      message: String(localized: "Enter a name for the new folder."),
+                      initialValue: "") { [weak self] name in
             guard let self, let name = self.validName(name, in: self.activePane) else { return }
             let pane = self.activePane
             pane.selectEntry(named: name)
@@ -1524,7 +1594,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private func validName(_ input: String?, in pane: PaneViewController) -> String? {
         guard let name = input?.trimmingCharacters(in: .whitespacesAndNewlines),
               !name.isEmpty, name != ".", name != "..", !name.contains("/"), !name.contains(":"), !name.contains("\0") else {
-            pane.setStatus("Enter a valid single-item name.")
+            pane.setStatus(String(localized: "Enter a valid single-item name."))
             return nil
         }
         return name
@@ -1534,8 +1604,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
-        alert.addButton(withTitle: "Continue")
-        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: String(localized: "Continue"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
         let field = NSTextField(string: initialValue)
         field.frame = NSRect(x: 0, y: 0, width: 330, height: 24)
         alert.accessoryView = field
@@ -1556,38 +1626,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func downloadSelectedUbiquitousItems() {
         let urls = selectedUbiquitousURLs()
-        guard !urls.isEmpty else { activePane.setStatus("Select an iCloud Drive item to download."); return }
+        guard !urls.isEmpty else { activePane.setStatus(String(localized: "Select an iCloud Drive item to download.")); return }
         for url in urls {
             do { try FileManager.default.startDownloadingUbiquitousItem(at: url) }
-            catch { activePane.setStatus("Could not download \(url.lastPathComponent): \(error.localizedDescription)"); return }
+            catch {
+                activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Could not download %1$@: %2$@"), url.lastPathComponent, error.localizedDescription
+                ))
+                return
+            }
         }
-        activePane.setStatus("Download requested for \(urls.count) item(s).")
+        activePane.setStatus(String.localizedStringWithFormat(
+            String(localized: "Download requested for %1$lld item(s)."), Int64(urls.count)
+        ))
         activePane.refresh()
     }
 
     func removeSelectedUbiquitousDownloads() {
         let urls = selectedUbiquitousURLs()
-        guard !urls.isEmpty else { activePane.setStatus("Select an iCloud Drive item to remove its download."); return }
+        guard !urls.isEmpty else { activePane.setStatus(String(localized: "Select an iCloud Drive item to remove its download.")); return }
         let alert = NSAlert()
-        alert.messageText = "Remove local downloads?"
-        alert.informativeText = "The selected items remain in iCloud Drive and may need to download again before opening."
-        alert.addButton(withTitle: "Remove Download")
-        alert.addButton(withTitle: "Cancel")
+        alert.messageText = String(localized: "Remove local downloads?")
+        alert.informativeText = String(localized: "The selected items remain in iCloud Drive and may need to download again before opening.")
+        alert.addButton(withTitle: String(localized: "Remove Download"))
+        alert.addButton(withTitle: String(localized: "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         for url in urls {
             do { try FileManager.default.evictUbiquitousItem(at: url) }
-            catch { activePane.setStatus("Could not remove download for \(url.lastPathComponent): \(error.localizedDescription)"); return }
+            catch {
+                activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Could not remove download for %1$@: %2$@"), url.lastPathComponent, error.localizedDescription
+                ))
+                return
+            }
         }
-        activePane.setStatus("Removed local downloads for \(urls.count) item(s).")
+        activePane.setStatus(String.localizedStringWithFormat(
+            String(localized: "Removed local downloads for %1$lld item(s)."), Int64(urls.count)
+        ))
         activePane.refresh()
     }
 
     func trashSelection() {
         let selected = activePane.selectedEntries
-        guard !selected.isEmpty else { activePane.setStatus("Select one or more items to delete."); return }
+        guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to delete.")); return }
         if case .archive = activePane.navigation.location,
            !activePane.currentCapabilities.contains(.delete) {
-            activePane.setStatus("Archives are read-only.")
+            activePane.setStatus(String(localized: "Archives are read-only."))
             return
         }
         let pane = activePane
@@ -1649,9 +1733,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             }).first {
                 let alert = NSAlert()
                 alert.alertStyle = .warning
-                alert.messageText = "Unsupported operation"
+                alert.messageText = String(localized: "Unsupported operation")
                 alert.informativeText = unsupported
-                alert.addButton(withTitle: "OK")
+                alert.addButton(withTitle: String(localized: "OK"))
                 alert.beginSheetModal(for: window)
                 return
             }

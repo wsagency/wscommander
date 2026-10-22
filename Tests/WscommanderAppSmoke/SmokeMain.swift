@@ -892,7 +892,7 @@ private final class AppKitSmoke {
             }
             let pane = appDelegate.leftPane!
             let status = findView(pane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing"
-            let expectedSummary = "in 0 files / 2 files in 0 folders / 1 folders"
+            let expectedSummary = "0 of 2 files · 0 of 1 folder"
             if pane.listingSnapshot.generation > paneStatusGeneration && !pane.isListingInProgress {
                 pane.updateStatus()
             }
@@ -1115,7 +1115,7 @@ private final class AppKitSmoke {
                 }
                 if richPaneStatusDeadline == nil { richPaneStatusDeadline = Date().addingTimeInterval(10) }
                 panes[0].updateStatus()
-                let expectedSummary = "in 0 files / 2 files in 0 folders / 1 folders"
+                let expectedSummary = "0 of 2 files · 0 of 1 folder"
                 guard status.stringValue.contains(expectedSummary),
                       !status.stringValue.contains("Zero KB") else {
                     if let richPaneStatusDeadline, Date() >= richPaneStatusDeadline {
@@ -1188,7 +1188,7 @@ private final class AppKitSmoke {
             let missingExtendedNames = panes[0].selectEntries(named: ["notes.md", "absent.txt"], extendSelection: true)
             guard missingExtendedNames == ["absent.txt"],
                   panes[0].selectedEntries.map(\.name) == ["left-marker.txt", "notes.md"],
-                  findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.contains("2 files / 2 files") == true else {
+                  findView(content, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.contains("2 of 2 files") == true else {
                 fail("Extended exact-name selection did not add the visible match or update status.", timer: timer)
                 return
             }
@@ -2907,10 +2907,10 @@ private final class AppKitSmoke {
             let refreshDeadline = Date().addingTimeInterval(2)
             while Date() < refreshDeadline &&
                 (pane.navigation.location.localStandardizedURL?.path != "/tmp/new" ||
-                 !status.stringValue.contains("in 0 files / 2 files")) {
+                 !status.stringValue.contains("0 of 2 files · 0 of 0 folders")) {
                 try? await Task.sleep(nanoseconds: 10_000_000)
             }
-            guard status.stringValue.contains("in 0 files / 2 files"),
+            guard status.stringValue.contains("0 of 2 files · 0 of 0 folders"),
                   pane.navigation.location.localStandardizedURL?.path == "/tmp/new" else {
                 fail("Refreshing during a pending navigation discarded the requested destination: location=\(pane.navigation.location), snapshot=\(pane.listingSnapshot.location), generation=\(pane.listingSnapshot.generation), loading=\(pane.isListingInProgress), status=\(status.stringValue).", timer: timer)
                 return

@@ -12,7 +12,7 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     let scrollView = NSScrollView()
     let thumbnailControls = NSStackView()
     let thumbnailSizeSlider = NSSlider(value: 96, minValue: 64, maxValue: 192, target: nil, action: nil)
-    let thumbnailSizeLabel = NSTextField(labelWithString: "96 px")
+    let thumbnailSizeLabel = NSTextField(labelWithString: String(localized: "96 px"))
     var onSelectionChanged: ((IndexSet) -> Void)?
     var onThumbnailSizeChanged: (() -> Void)?
     var onActivate: (() -> Void)?
@@ -82,10 +82,12 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         scrollView.hasHorizontalScroller = brief
         if case .local = snapshot.location {
             thumbnailSizeSlider.isEnabled = true
-            thumbnailSizeLabel.stringValue = "\(Int(thumbnailSizeSlider.doubleValue)) px"
+            thumbnailSizeLabel.stringValue = String.localizedStringWithFormat(
+                String(localized: "%1$lld px"), Int64(thumbnailSizeSlider.doubleValue)
+            )
         } else {
             thumbnailSizeSlider.isEnabled = false
-            thumbnailSizeLabel.stringValue = "Icons only"
+            thumbnailSizeLabel.stringValue = String(localized: "Icons only")
         }
         layout.invalidateLayout()
         collectionView.reloadData()
@@ -294,7 +296,10 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
         case .remote:
             icon = "network"
         }
-        thumbnailImageView.image = NSImage(systemSymbolName: icon, accessibilityDescription: "Icon for \(entry.name)")
+        thumbnailImageView.image = NSImage(
+            systemSymbolName: icon,
+            accessibilityDescription: String.localizedStringWithFormat(String(localized: "Icon for %1$@"), entry.name)
+        )
         thumbnailWidthConstraint?.constant = thumbnailSize
         thumbnailHeightConstraint?.constant = thumbnailSize
         view.setAccessibilityIdentifier("pane-\(paneID)-item-\(entry.name)")

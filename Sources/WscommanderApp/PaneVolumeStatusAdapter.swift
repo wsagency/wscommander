@@ -17,7 +17,7 @@ final class PaneVolumeStatusAdapter {
         guard hasSnapshot else { return "" }
         let available = availableCapacity.map { PaneStatusModel.formatSize($0, format: sizeFormat) } ?? "?"
         let total = totalCapacity.map { PaneStatusModel.formatSize($0, format: sizeFormat) } ?? "?"
-        return "\(available) free of \(total)"
+        return String.localizedStringWithFormat(String(localized: "%1$@ free of %2$@"), available, total)
     }
 
     func refresh(for location: PaneLocation, activeLocation: PaneLocation, force: Bool = false) {
