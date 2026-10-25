@@ -12,6 +12,7 @@ private enum SmokePhase: String {
     case search = "search"
     case paneStatus = "pane-status"
     case paneInteractions = "pane-interactions"
+    case quickFilter = "quick-filter"
     case paneViewModes = "pane-view-modes"
     case appIntents = "app-intents"
     case settings = "settings"
@@ -147,7 +148,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|pane-view-modes|search|utility-dialogs|app-intents|settings|lister-search]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|search|utility-dialogs|app-intents|settings|lister-search]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -255,7 +256,7 @@ enum WscommanderAppSmoke {
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
             if requestedPhase == nil { try runBatchRenameEndToEndSmoke(home: home) }
-            try runNetworkNearbySmoke()
+            if requestedPhase != .quickFilter { try runNetworkNearbySmoke() }
             let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation,
                                     rightPath: rightLocation, targetPath: targetLocation,
                                     archiveURL: archiveURL, tarGzipArchiveURL: tarGzipArchiveURL,
@@ -686,7 +687,7 @@ private final class AppKitSmoke {
         didCompleteSupersededFailureRegression = true
         if requestedPhase == .utilityDialogs {
             didCompletePaneSourcesSmoke = true
-        } else if requestedPhase == .search || requestedPhase == .paneStatus || requestedPhase == .paneInteractions || requestedPhase == .listerSearch {
+        } else if requestedPhase == .search || requestedPhase == .paneStatus || requestedPhase == .paneInteractions || requestedPhase == .quickFilter || requestedPhase == .listerSearch {
             didCompletePaneSourcesSmoke = true
         }
 
@@ -840,6 +841,134 @@ private final class AppKitSmoke {
             timer.invalidate()
             utilityModalAutomationTimer?.invalidate()
             stopApplication()
+            return
+        }
+        if requestedPhase == .quickFilter {
+            recordSmokePhase("quick-filter")
+            let started = paneInteractionsStartedAt ?? Date()
+            paneInteractionsStartedAt = started
+            guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+                  let content = mainWindow.contentView,
+                  let pane = appDelegate.leftPane,
+                  let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+                  pane.listingSnapshot.generation > 0, !pane.isListingInProgress else {
+                if Date().timeIntervalSince(started) > 30 { fail("Quick-filter phase timed out waiting for a committed left-pane listing.", timer: timer) }
+                return
+            }
+            func filterField(in view: NSView) -> NSSearchField? {
+                if let field = view as? NSSearchField, field.accessibilityLabel() == "Filter" { return field }
+                for child in view.subviews { if let found = filterField(in: child) { return found } }
+                return nil
+            }
+            guard let filter = filterField(in: content) else { fail("Quick-filter field was not exposed.", timer: timer); return }
+            let fixture = targetPath.appendingPathComponent("quick-filter-fixture", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+                for index in 0..<8 {
+                    let name = index < 2 ? "fi-\(index).txt" : "other-\(index).txt"
+                    try Data("owned quick-filter fixture".utf8).write(to: fixture.appendingPathComponent(name))
+                }
+            } catch { fail("Could not create quick-filter phase fixtures: \(error.localizedDescription)", timer: timer); return }
+            defer { try? FileManager.default.removeItem(at: fixture) }
+            func send(_ keyCode: UInt16, _ chars: String, _ ignoring: String? = nil,
+                      flags: NSEvent.ModifierFlags = []) {
+                guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: mainWindow.windowNumber,
+                    context: nil, characters: chars, charactersIgnoringModifiers: ignoring ?? chars,
+                    isARepeat: false, keyCode: keyCode) else { return }
+                mainWindow.sendEvent(event)
+            }
+            var targetView: NSView = table
+            func keyFocusIsInPane() -> Bool { mainWindow.firstResponder === targetView }
+            for mode in [PaneViewMode.full, .brief] {
+                pane.setViewMode(mode)
+                targetView = mode == .brief
+                    ? (findView(content, identifier: "pane-left-collection-view", as: NSCollectionView.self) ?? table)
+                    : table
+                let beforeNavigation = pane.listingSnapshot.generation
+                pane.goToLocation(.local(fixture))
+                guard awaitListing(pane, after: beforeNavigation, timeout: 10, matching: { $0.location == .local(fixture) }) != nil,
+                      table.numberOfRows == 9 else {
+                    fail("Quick-filter fixture listing did not settle in \(mode) mode (rows=\(table.numberOfRows)).", timer: timer); return
+                }
+                filter.stringValue = ""
+                pane.refresh()
+                let rows = table.numberOfRows
+                let arrowEvents: [(String, UInt16, String, Int)] = [
+                    ("Up", 126, "\u{F700}", 4), ("Down", 125, "\u{F701}", 4),
+                    ("Home", 115, "\u{F729}", 4), ("End", 119, "\u{F72B}", 4),
+                    ("PageDown", 121, "\u{F72D}", 0)
+                ]
+                for (name, code, chars, row) in arrowEvents {
+                    _ = pane.selectEntries(named: [pane.listingSnapshot.entries[min(row, pane.listingSnapshot.entries.count - 1)].name])
+                    let cursor = pane.cursorEntry?.name
+                    mainWindow.makeFirstResponder(targetView)
+                    send(code, chars, flags: [.function, .numericPad])
+                    guard filter.stringValue.isEmpty, table.numberOfRows == rows,
+                          pane.cursorEntry?.name != cursor else {
+                        fail("Quick-filter regression: \(name) failed to move the cursor without changing rows/filter in \(mode) mode.", timer: timer); return
+                    }
+                }
+                mainWindow.makeFirstResponder(targetView)
+                send(0, "f"); send(8, "i")
+                guard filter.stringValue == "fi", table.numberOfRows == 3 else {
+                    fail("Typing fi did not filter the owned fixture rows in \(mode) mode (filter=\(filter.stringValue.debugDescription), rows=\(table.numberOfRows)).", timer: timer); return
+                }
+                let firstFilteredCursor = pane.cursorEntry?.name
+                send(125, "\u{F701}", flags: [.function, .numericPad])
+                guard filter.stringValue == "fi", table.numberOfRows == 3,
+                      pane.cursorEntry?.name != firstFilteredCursor else {
+                    fail("Down did not move within the fi-filtered rows in \(mode) mode.", timer: timer); return
+                }
+                send(51, "\u{7F}")
+                guard filter.stringValue == "f" else { fail("Backspace did not shorten fi to f in \(mode) mode.", timer: timer); return }
+                send(51, "\u{7F}")
+                guard filter.stringValue.isEmpty, table.numberOfRows == rows else { fail("Backspace did not restore the full listing in \(mode) mode.", timer: timer); return }
+                let parentGeneration = pane.listingSnapshot.generation
+                send(51, "\u{7F}")
+                guard awaitListing(pane, after: parentGeneration, timeout: 10,
+                                   matching: { $0.location == .local(self.targetPath) }) != nil else {
+                    fail("Backspace on an empty filter did not navigate to the parent in \(mode) mode.", timer: timer); return
+                }
+                let generation = pane.listingSnapshot.generation
+                pane.goToLocation(.local(fixture))
+                guard awaitListing(pane, after: generation, timeout: 10, matching: { $0.location == .local(fixture) }) != nil else { fail("Could not restore fixture location after parent navigation.", timer: timer); return }
+                filter.stringValue = ""; pane.refresh(); mainWindow.makeFirstResponder(targetView)
+                send(0, "f"); send(53, "\u{1B}")
+                guard filter.stringValue.isEmpty, keyFocusIsInPane() else { fail("Escape did not clear the filter while returning focus to the pane in \(mode) mode.", timer: timer); return }
+                send(0, "č"); send(9, "@", "v", flags: .option)
+                guard filter.stringValue == "č@" else { fail("Croatian or Option-produced characters were not appended in \(mode) mode.", timer: timer); return }
+                send(7, "x", flags: .command); send(7, "x", flags: .control)
+                guard filter.stringValue == "č@" else { fail("Command/Control-modified keys entered the filter in \(mode) mode.", timer: timer); return }
+                filter.stringValue = ""; pane.refresh(); mainWindow.makeFirstResponder(targetView)
+                send(49, " ")
+                guard filter.stringValue.isEmpty else { fail("Space entered an empty filter in \(mode) mode.", timer: timer); return }
+                send(0, "f"); send(49, " ")
+                guard filter.stringValue == "f " else { fail("Space did not append to a nonempty filter in \(mode) mode.", timer: timer); return }
+
+                // Exercise native field-editor command forwarding after a click-equivalent focus change.
+                filter.stringValue = "f"
+                let fieldListingGeneration = pane.listingSnapshot.generation
+                pane.refresh()
+                guard awaitListing(pane, after: fieldListingGeneration, timeout: 10,
+                                   matching: { $0.location == .local(fixture) }) != nil else {
+                    fail("Filter-field fixture listing did not settle before command forwarding test.", timer: timer); return
+                }
+                _ = mainWindow.makeFirstResponder(filter)
+                let beforeFieldDown = pane.cursorEntry?.name
+                send(125, "\u{F701}", flags: [.function, .numericPad])
+                guard filter.stringValue == "f", pane.cursorEntry?.name != beforeFieldDown, keyFocusIsInPane() else {
+                    fail("Down in the filter field was not forwarded to the pane in \(mode) mode (filter=\(filter.stringValue.debugDescription), before=\(beforeFieldDown ?? "nil"), after=\(pane.cursorEntry?.name ?? "nil"), firstResponder=\(String(describing: mainWindow.firstResponder)), expectedPaneFocus=\(keyFocusIsInPane())).", timer: timer); return
+                }
+                _ = mainWindow.makeFirstResponder(filter); send(36, "\r")
+                guard filter.stringValue == "f" else { fail("Return in the filter field inserted text in \(mode) mode.", timer: timer); return }
+                _ = mainWindow.makeFirstResponder(filter); send(53, "\u{1B}")
+                guard filter.stringValue.isEmpty, keyFocusIsInPane() else { fail("Escape in the filter field did not clear and return focus in \(mode) mode.", timer: timer); return }
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: quick-filter real navigation, editing, localization, and field focus")
+            fflush(stdout); timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
             return
         }
         if requestedPhase == .paneInteractions {

@@ -117,7 +117,10 @@ enum AppKitKeyBindingAdapter {
         if modifiers.contains(.option) { normalized.insert(.option) }
         if modifiers.contains(.control) { normalized.insert(.control) }
         if modifiers.contains(.shift) { normalized.insert(.shift) }
-        if modifiers.contains(.function) { normalized.insert(.function) }
+        // Arrow events carry `.function`; the arrow identity already includes that fact.
+        let isArrow: Bool
+        if case .arrow = key { isArrow = true } else { isArrow = false }
+        if modifiers.contains(.function), !isArrow { normalized.insert(.function) }
         return KeyBinding(key: key, modifiers: normalized, scope: scope)
     }
 

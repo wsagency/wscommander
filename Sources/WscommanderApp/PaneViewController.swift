@@ -312,6 +312,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         table.setAccessibilityIdentifier("pane-\(paneID)-table")
         table.onActivate = { [weak self] in self?.onActivate?() }
         table.onRouteCommand = { [weak self] event in self?.onRouteCommand?(event) ?? false }
+        table.onPaneNavigation = { [weak self] event in self?.handlePaneNavigation(event) ?? false }
         table.onQuickSearch = { [weak self] event in self?.handleQuickSearch(event) ?? false }
         dragDropAdapter.install(on: table)
         table.doubleAction = #selector(openSelected(_:))
@@ -715,33 +716,88 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         if control === pathField && commandSelector == #selector(NSResponder.cancelOperation(_:)) { focusTable(); return true }
-        return false
+        guard control === filterField else { return false }
+        switch commandSelector {
+        case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
+            focusTable()
+            return movePaneCursor(keyCode: commandSelector == #selector(NSResponder.moveUp(_:)) ? 126 : 125)
+        case #selector(NSResponder.insertNewline(_:)):
+            focusTable()
+            openSelectedEntry()
+            return true
+        case #selector(NSResponder.insertTab(_:)):
+            focusTable()
+            onSwitchPane?()
+            return true
+        case #selector(NSResponder.cancelOperation(_:)):
+            if !filterField.stringValue.isEmpty { filterField.stringValue = ""; filterChanged(nil) }
+            focusTable()
+            return true
+        default: return false
+        }
+    }
+
+    private func movePaneCursor(keyCode: UInt16) -> Bool {
+        guard !visibleEntries.isEmpty else { return true }
+        let current = currentCursorIndex >= 0 ? currentCursorIndex : 0
+        let visibleRows = usesCollectionPresentation
+            ? max(1, collectionPresentation.rowsPerColumn)
+            : max(1, table.rows(in: table.visibleRect).length)
+        let destination: Int
+        switch keyCode {
+        case 115: destination = 0
+        case 119: destination = visibleEntries.count - 1
+        case 116: destination = max(0, current - visibleRows)
+        case 121: destination = min(visibleEntries.count - 1, current + visibleRows)
+        case 126: destination = max(0, current - 1)
+        case 125: destination = min(visibleEntries.count - 1, current + 1)
+        default: return false
+        }
+        setSelectedRows(IndexSet(integer: destination))
+        return true
+    }
+
+    private func handlePaneNavigation(_ event: NSEvent) -> Bool {
+        switch event.keyCode {
+        case 115, 119, 116, 121: return movePaneCursor(keyCode: event.keyCode)
+        case 123, 124, 125, 126 where canUseBriefNavigation:
+            guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+            let direction: KeyDirection = switch event.keyCode {
+            case 123: .left
+            case 124: .right
+            case 125: .down
+            default: .up
+            }
+            return moveBriefCursor(direction, modifiers: event.modifierFlags.contains(.shift) ? [.shift] : [])
+        default: return false
+        }
     }
 
     @objc private func filterChanged(_ sender: Any?) { updateVisibleRows() }
     private func handleQuickSearch(_ event: NSEvent) -> Bool {
-        guard quickSearchMode == .typeToFilter,
-              event.modifierFlags.intersection([.command, .control]).isEmpty else { return false }
-        if event.keyCode == 51 {
-            guard !filterField.stringValue.isEmpty else { return false }
+        guard quickSearchMode == .typeToFilter else { return false }
+        switch QuickFilterKeyClassifier.classify(
+            characters: event.characters ?? "",
+            charactersIgnoringModifiers: event.charactersIgnoringModifiers ?? "",
+            keyCode: event.keyCode,
+            modifierFlagsRawValue: event.modifierFlags.rawValue,
+            filterText: filterField.stringValue
+        ) {
+        case .append(let text):
+            filterField.stringValue.append(contentsOf: text)
+            filterChanged(nil)
+            return true
+        case .deleteLast:
             filterField.stringValue = String(filterField.stringValue.dropLast())
             filterChanged(nil)
             return true
-        }
-        if event.keyCode == 53 {
-            guard !filterField.stringValue.isEmpty else { return false }
+        case .clear:
             filterField.stringValue = ""
             filterChanged(nil)
             return true
+        case .passThrough:
+            return false
         }
-        guard let characters = event.characters, !characters.isEmpty,
-              characters.unicodeScalars.allSatisfy({
-                  !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains(Int($0.value))
-              }) else { return false }
-        if characters == " " && filterField.stringValue.isEmpty { return false }
-        filterField.stringValue.append(contentsOf: characters)
-        filterChanged(nil)
-        return true
     }
 
     @objc private func commitPath(_ sender: Any?) {
