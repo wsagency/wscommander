@@ -721,15 +721,24 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     @objc private func filterChanged(_ sender: Any?) { updateVisibleRows() }
     private func handleQuickSearch(_ event: NSEvent) -> Bool {
         guard quickSearchMode == .typeToFilter,
-              event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+              event.modifierFlags.intersection([.command, .control]).isEmpty else { return false }
         if event.keyCode == 51 {
             guard !filterField.stringValue.isEmpty else { return false }
             filterField.stringValue = String(filterField.stringValue.dropLast())
             filterChanged(nil)
             return true
         }
+        if event.keyCode == 53 {
+            guard !filterField.stringValue.isEmpty else { return false }
+            filterField.stringValue = ""
+            filterChanged(nil)
+            return true
+        }
         guard let characters = event.characters, !characters.isEmpty,
-              characters.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) }) else { return false }
+              characters.unicodeScalars.allSatisfy({
+                  !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains(Int($0.value))
+              }) else { return false }
+        if characters == " " && filterField.stringValue.isEmpty { return false }
         filterField.stringValue.append(contentsOf: characters)
         filterChanged(nil)
         return true

@@ -18,6 +18,7 @@ final class CommanderTableView: NSTableView {
             onSwitchPane?()
             return
         }
+        if (event.keyCode == 51 || event.keyCode == 53), onQuickSearch?(event) == true { return }
         if onRouteCommand?(event) == true { return }
         if onQuickSearch?(event) == true { return }
         super.keyDown(with: event)

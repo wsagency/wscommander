@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Kept navigation and function keys out of the pane quick filter, enabled Option-produced characters, and made Backspace, Escape, and Space honor filter state.
 - Fixed the initial main-window pane split so both panes remain evenly sized.
 - Added on-demand Bonjour discovery of nearby SMB, AFP, WebDAV, SFTP/SSH, and FTP servers to Connect to Server, with service grouping, address resolution, and remote connection prefill.
 - Added bounded streaming Lister search with encoded text and hex patterns, whole-word/regex options, cancellation/progress, exact byte-range selection, wrap-around, Go to Line/Offset, reload, and persisted wrap/font settings.
