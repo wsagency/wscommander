@@ -1244,74 +1244,6 @@
         }
       }
     },
-    "Nearby service entry: %@ · %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nearby service entry: %@ · %@"
-          }
-        },
-        "hr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Obližnja usluga: %@ · %@"
-          }
-        }
-      }
-    },
-    "Nearby service details for %@: %@": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Nearby service details for %@: %@"
-          }
-        },
-        "hr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Pojedinosti obližnje usluge za %@: %@"
-          }
-        }
-      }
-    },
-    "Choose a service type to connect.": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose a service type to connect."
-          }
-        },
-        "hr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Odaberite vrstu usluge za povezivanje."
-          }
-        }
-      }
-    },
-    "Choose a service…": {
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Choose a service…"
-          }
-        },
-        "hr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Odaberite uslugu…"
-          }
-        }
-      }
-    },
     "Service type": {
       "extractionState": "manual",
       "localizations": {
@@ -1325,6 +1257,40 @@
           "stringUnit": {
             "state": "translated",
             "value": "Vrsta usluge"
+          }
+        }
+      }
+    },
+    "Press Connect to open the remote connection window." : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Press Connect to open the remote connection window."
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Pritisnite Poveži se za otvaranje prozora udaljene veze."
+          }
+        }
+      }
+    },
+    "(This Mac)" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "(This Mac)"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "(ovaj Mac)"
           }
         }
       }

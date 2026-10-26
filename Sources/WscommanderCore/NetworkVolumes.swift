@@ -10,19 +10,38 @@ public struct NetworkServerAddress: Codable, Equatable, Sendable {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { throw NetworkVolumeError.invalidAddress }
         let hasScheme = trimmed.range(of: "^[A-Za-z][A-Za-z0-9+.-]*://", options: .regularExpression) != nil
-        let raw = hasScheme ? trimmed : "smb://\(trimmed)"
+        let bareHost = hasScheme ? nil : Self.bracketBareIPv6(trimmed)
+        let raw = hasScheme ? trimmed : "smb://\(bareHost ?? trimmed)"
         guard var components = URLComponents(string: raw),
               let scheme = components.scheme?.lowercased(),
-              ["smb", "afp", "nfs", "http", "https"].contains(scheme),
-              let host = components.host, !host.isEmpty else {
+              ["smb", "afp", "nfs", "http", "https", "sftp", "ftp"].contains(scheme),
+              let parsedHost = components.host, !parsedHost.isEmpty else {
             throw NetworkVolumeError.invalidAddress
         }
         let ignoredPassword = components.password != nil
         components.scheme = scheme
+        if let zoneSeparator = parsedHost.firstIndex(of: "%") {
+            let address = String(parsedHost[..<zoneSeparator])
+            if Self.isIPv4(address) {
+                components.host = address
+            }
+        }
         components.password = nil
         guard let normalized = components.url else { throw NetworkVolumeError.invalidAddress }
         self.url = normalized
         self.passwordWasIgnored = ignoredPassword
+    }
+
+    private static func isIPv4(_ host: String) -> Bool {
+        var address = in_addr()
+        return host.withCString { inet_pton(AF_INET, $0, &address) == 1 }
+    }
+
+    private static func bracketBareIPv6(_ input: String) -> String? {
+        guard input.contains(":"),
+              !input.hasPrefix("["),
+              input.range(of: "^[0-9A-Fa-f:.%]+$", options: .regularExpression) != nil else { return nil }
+        return "[\(input)]"
     }
 
     public init(url: URL) throws { try self.init(url.absoluteString) }
@@ -41,7 +60,7 @@ public enum NetworkVolumeError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidAddress: return "Enter a valid SMB, AFP, NFS, HTTP, or HTTPS server address."
+        case .invalidAddress: return "Enter a valid SMB, AFP, NFS, HTTP, HTTPS, SFTP, or FTP server address."
         case .authenticationFailed: return "The server rejected the supplied credentials."
         case .hostUnreachable: return "The network server could not be reached."
         case .notFound: return "The requested network share or resource was not found."
@@ -53,6 +72,7 @@ public enum NetworkVolumeError: Error, LocalizedError {
         }
     }
 }
+
 
 public struct NetworkVolumeInfo: Equatable, Sendable {
     public let name: String
@@ -231,6 +251,36 @@ public enum BonjourServerProtocol: String, CaseIterable, Sendable {
     case ssh = "_ssh._tcp"
     case ftp = "_ftp._tcp"
 
+    public var displayName: String {
+        switch self {
+        case .smb: "SMB"
+        case .afp: "AFP"
+        case .webdav: "WebDAV"
+        case .webdavs: "WebDAV (HTTPS)"
+        case .sftp, .ssh: "SFTP"
+        case .ftp: "FTP"
+        }
+    }
+
+    public var preferenceRank: Int {
+        switch self {
+        case .smb: 0
+        case .afp: 1
+        case .webdavs: 2
+        case .webdav: 3
+        case .sftp, .ssh: 4
+        case .ftp: 5
+        }
+    }
+
+    public static func preferredServices(in services: Set<Self>) -> [Self] {
+        var seen: Set<String> = []
+        return services.sorted {
+            if $0.preferenceRank != $1.preferenceRank { return $0.preferenceRank < $1.preferenceRank }
+            return $0.rawValue < $1.rawValue
+        }.filter { seen.insert($0.displayName).inserted }
+    }
+
     public var displayScheme: String {
         switch self {
         case .smb: "smb"
@@ -275,12 +325,14 @@ public struct NearbyServer: Hashable, Sendable, Identifiable {
     public let name: String
     public let domain: String
     public let services: Set<BonjourServerProtocol>
+    public let isLocalComputer: Bool
 
-    fileprivate init(record: BonjourServiceRecord, services: Set<BonjourServerProtocol>) {
+    fileprivate init(record: BonjourServiceRecord, services: Set<BonjourServerProtocol>, isLocalComputer: Bool = false) {
         id = record.identity
         name = record.name
         domain = record.domain
         self.services = services
+        self.isLocalComputer = isLocalComputer
     }
 }
 
@@ -306,21 +358,71 @@ public struct NearbyServersState: Sendable {
         }
     }
 
-    public var servers: [NearbyServer] {
-        records.compactMap { key, services in
+    public var servers: [NearbyServer] { servers(computerName: nil) }
+
+    public func servers(computerName: String?) -> [NearbyServer] {
+        let localKey = Self.comparisonKey(computerName ?? "")
+        return records.compactMap { key, services in
             guard let record = representatives[key] else { return nil }
-            return NearbyServer(record: record, services: services)
-        }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            let isLocal = !localKey.isEmpty && Self.comparisonKey(record.name) == localKey
+            return NearbyServer(record: record, services: services, isLocalComputer: isLocal)
+        }.sorted {
+            if $0.isLocalComputer != $1.isLocalComputer { return !$0.isLocalComputer }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+    }
+
+    private static func comparisonKey(_ name: String) -> String {
+        String(name.lowercased().filter { $0.isLetter || $0.isNumber })
     }
 }
 
 public enum BonjourAddressFormatter {
     public static func url(for type: BonjourServerProtocol, host: String, port: UInt16) -> URL? {
-        let host = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        let authorityHost = host.contains(":") ? "[\(host)]" : host.addingPercentEncoding(withAllowedCharacters: .urlHostAllowed)
-        guard let authorityHost else { return nil }
+        let trimmed = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        let hostname = trimmed.hasSuffix(".") ? String(trimmed.dropLast()) : trimmed
+        guard !hostname.isEmpty else { return nil }
+        let authorityHost: String
+        if hostname.contains(":") {
+            let parts = hostname.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+            let address = String(parts[0])
+            guard isIPv6(address) else { return nil }
+            if parts.count == 2 {
+                let addressPrefix = address.lowercased()
+                let isLinkLocal = addressPrefix.hasPrefix("fe8") || addressPrefix.hasPrefix("fe9") ||
+                    addressPrefix.hasPrefix("fea") || addressPrefix.hasPrefix("feb")
+                var zoneCharacters = CharacterSet.alphanumerics
+                zoneCharacters.formUnion(CharacterSet(charactersIn: "-._~"))
+                guard isLinkLocal, !parts[1].isEmpty,
+                      let zone = String(parts[1]).addingPercentEncoding(withAllowedCharacters: zoneCharacters) else { return nil }
+                authorityHost = "[\(address)%25\(zone)]"
+            } else {
+                authorityHost = "[\(address)]"
+            }
+        } else {
+            let parts = hostname.split(separator: "%", maxSplits: 1, omittingEmptySubsequences: false)
+            let address = String(parts[0])
+            if isIPv4(address) {
+                authorityHost = address
+            } else {
+                var hostCharacters = CharacterSet.alphanumerics
+                hostCharacters.formUnion(CharacterSet(charactersIn: "-._~"))
+                guard let encoded = hostname.addingPercentEncoding(withAllowedCharacters: hostCharacters) else { return nil }
+                authorityHost = encoded
+            }
+        }
         let portSuffix = port == type.defaultPort ? "" : ":\(port)"
         let path = type.usesRemoteConnectionWindow ? "" : "/"
         return URL(string: "\(type.displayScheme)://\(authorityHost)\(portSuffix)\(path)")
+    }
+
+    private static func isIPv4(_ host: String) -> Bool {
+        var address = in_addr()
+        return host.withCString { inet_pton(AF_INET, $0, &address) == 1 }
+    }
+
+    private static func isIPv6(_ host: String) -> Bool {
+        var address = in6_addr()
+        return host.withCString { inet_pton(AF_INET6, $0, &address) == 1 }
     }
 }

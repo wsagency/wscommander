@@ -7,6 +7,7 @@ All notable changes are recorded here. This file has no release or version claim
 - Kept navigation and function keys out of the pane quick filter, enabled Option-produced characters, and made Backspace, Escape, and Space honor filter state.
 - Fixed the initial main-window pane split so both panes remain evenly sized.
 - Added on-demand Bonjour discovery of nearby SMB, AFP, WebDAV, SFTP/SSH, and FTP servers to Connect to Server, with service grouping, address resolution, and remote connection prefill.
+- Kept nearby SMB/SFTP resolution on the advertised Bonjour host target, normalized scoped addresses safely, and made the local Mac identifiable in the friendly, preference-ordered service list.
 - Added bounded streaming Lister search with encoded text and hex patterns, whole-word/regex options, cancellation/progress, exact byte-range selection, wrap-around, Go to Line/Offset, reload, and persisted wrap/font settings.
 - Added reusable-buffer byte-level Lister search for case-sensitive encodings and ASCII case-insensitive text, retaining decoded regex/whole-word behavior for complex queries.
 - Prevented stale directory-listing results from replacing branch-view rows, and made the branch-view smoke wait for completed listings and the rendered, visible Path cell.

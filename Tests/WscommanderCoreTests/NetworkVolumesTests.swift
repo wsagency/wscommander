@@ -14,9 +14,60 @@ final class NetworkVolumesTests: XCTestCase {
         XCTAssertEqual(try NetworkServerAddress("[2001:db8::1]:445/share").url.host, "2001:db8::1")
         XCTAssertEqual(try NetworkServerAddress("smb://user:secret@server/share").url.password, nil)
         XCTAssertTrue(try NetworkServerAddress("smb://user:secret@server/share").passwordWasIgnored)
-        for input in ["", "http:///resource", "ftp://server/path", "vnc://server", "://bad"] {
+        for input in ["", "http:///resource", "vnc://server", "://bad"] {
             XCTAssertThrowsError(try NetworkServerAddress(input), "Accepted invalid input: \(input)")
         }
+        XCTAssertEqual(try NetworkServerAddress("ftp://server/path").url.scheme, "ftp")
+    }
+
+    func testBonjourAddressFormattingAndAddressParsing() throws {
+        XCTAssertEqual(
+            BonjourAddressFormatter.url(for: .smb, host: "192.168.0.128%en0", port: 445)?.absoluteString,
+            "smb://192.168.0.128/"
+        )
+        XCTAssertEqual(
+            BonjourAddressFormatter.url(for: .smb, host: "fe80::1%en0", port: 445)?.absoluteString,
+            "smb://[fe80::1%25en0]/"
+        )
+        XCTAssertEqual(
+            BonjourAddressFormatter.url(for: .smb, host: "nas920.local.", port: 445)?.absoluteString,
+            "smb://nas920.local/"
+        )
+        XCTAssertEqual(
+            BonjourAddressFormatter.url(for: .smb, host: "nas%920.local.", port: 445)?.absoluteString,
+            "smb://nas%25920.local/"
+        )
+        XCTAssertEqual(
+            BonjourAddressFormatter.url(for: .smb, host: "nas920.local.", port: 1445)?.absoluteString,
+            "smb://nas920.local:1445/"
+        )
+        XCTAssertEqual(
+            BonjourAddressFormatter.url(for: .sftp, host: "m5air.local.", port: 22)?.absoluteString,
+            "sftp://m5air.local"
+        )
+        XCTAssertEqual(try NetworkServerAddress("192.168.0.128").url.absoluteString, "smb://192.168.0.128")
+        XCTAssertEqual(try NetworkServerAddress("  nas920.local  ").url.host, "nas920.local")
+        XCTAssertEqual(try NetworkServerAddress("2001:db8::1").url.absoluteString, "smb://[2001:db8::1]")
+        XCTAssertEqual(try NetworkServerAddress("smb://192.168.0.128%25en0/").url.absoluteString,
+                       "smb://192.168.0.128/")
+    }
+
+    func testBonjourFriendlyLabelsPreferenceAndSSHDeDuplication() {
+        let services: Set<BonjourServerProtocol> = [.ftp, .ssh, .sftp, .webdav, .webdavs, .afp, .smb]
+        XCTAssertEqual(BonjourServerProtocol.preferredServices(in: services).map(\.displayName),
+                       ["SMB", "AFP", "WebDAV (HTTPS)", "WebDAV", "SFTP", "FTP"])
+    }
+
+    func testNearbyLocalComputerIsMarkedAndSortedLast() {
+        var state = NearbyServersState()
+        state.apply([
+            BonjourServiceRecord(name: "Kristijan-M5", type: .smb),
+            BonjourServiceRecord(name: "nas920", type: .smb),
+            BonjourServiceRecord(name: "m5air", type: .sftp)
+        ])
+        let servers = state.servers(computerName: "Kristijan M5")
+        XCTAssertEqual(servers.map(\.name), ["m5air", "nas920", "Kristijan-M5"])
+        XCTAssertEqual(servers.map(\.isLocalComputer), [false, false, true])
     }
 
     func testRecentServersRoundTripDedupAndCap() throws {

@@ -1,6 +1,7 @@
 import AppKit
-import Network
+import dnssd
 import WscommanderCore
+import Network
 
 @MainActor
 final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDelegate {
@@ -24,6 +25,8 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     private var nearbyServers: [NearbyServer] = []
     var onRemoteServiceSelected: ((BonjourServerProtocol, ResolvedNearbyService) -> Void)?
     private var mountTask: Task<Void, Never>?
+    private var nearbyResolutionTask: Task<Void, Never>?
+    private var nearbyResolutionGeneration = 0
     private(set) var parsedAddress: NetworkServerAddress?
     var onMounted: ((URL) -> Void)?
 
@@ -31,7 +34,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         self.recentStore = recentStore
         self.mountOperation = mountOperation
         self.nearbyBrowser = nearbyBrowser ?? BonjourNearbyServiceBrowser()
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 440),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 520),
                               styleMask: [.titled, .closable], backing: .buffered, defer: false)
         window.title = String(localized: "Connect to Server", comment: "Network server connection window title.")
         super.init(window: window)
@@ -49,8 +52,6 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         form.orientation = .vertical
         form.alignment = .leading
         form.spacing = 9
-        form.edgeInsets = NSEdgeInsets(top: 18, left: 18, bottom: 14, right: 18)
-
         recentServers.setAccessibilityIdentifier("network-recent-servers")
         recentServers.setAccessibilityLabel(String(localized: "Recent servers", comment: "Accessibility label for recent network servers."))
         recentServers.target = self
@@ -58,42 +59,30 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         addressField.placeholderString = String(localized: "Server, server/share, or smb://user@server/share", comment: "Example formats for a network server address.")
         addressField.setAccessibilityIdentifier("network-server-address")
         addressField.setAccessibilityLabel(String(localized: "Server address", comment: "Accessibility label for network server address."))
-        recentServers.nextKeyView = browseButton
-        browseButton.nextKeyView = nearbyTable
-        nearbyTable.nextKeyView = nearbyServicePicker
-        nearbyServicePicker.nextKeyView = addressField
-        addressField.nextKeyView = cancelButton
-        cancelButton.nextKeyView = connectButton
-        connectButton.nextKeyView = recentServers
         addressField.delegate = self
         addressField.target = self
         addressField.action = #selector(addressSubmitted(_:))
         normalizedAddress.textColor = .secondaryLabelColor
         normalizedAddress.setAccessibilityIdentifier("network-normalized-address")
-        normalizedAddress.setAccessibilityLabel(String(localized: "Normalized server address", comment: "Accessibility label for the normalized network server address."))
         validationMessage.textColor = .systemRed
         validationMessage.setAccessibilityIdentifier("network-validation-message")
-        validationMessage.setAccessibilityLabel(String(localized: "Address validation", comment: "Accessibility label for network address validation feedback."))
         progressIndicator.style = .spinning
         progressIndicator.isDisplayedWhenStopped = false
-        progressIndicator.setAccessibilityIdentifier("network-mount-progress")
-        progressIndicator.setAccessibilityLabel(String(localized: "Connecting to server", comment: "Accessibility label for network mount progress."))
         connectButton.setAccessibilityIdentifier("network-connect")
         connectButton.target = self
         connectButton.action = #selector(connectClicked(_:))
         cancelButton.setAccessibilityIdentifier("network-cancel")
-        window?.initialFirstResponder = addressField
-        window?.defaultButtonCell = connectButton.cell as? NSButtonCell
         cancelButton.keyEquivalent = "\u{1b}"
         cancelButton.target = self
         cancelButton.action = #selector(cancelClicked(_:))
-
+        window?.initialFirstResponder = addressField
+        window?.defaultButtonCell = connectButton.cell as? NSButtonCell
         addRow(String(localized: "Recent servers", comment: "Label for the saved recent network server selector."), recentServers, to: form)
         addRow(String(localized: "Server address", comment: "Label for entering the network server address."), addressField, to: form)
         let nearbyHeader = NSStackView()
         nearbyHeader.orientation = .horizontal
+        nearbyHeader.alignment = .centerY
         nearbyHeader.distribution = .equalSpacing
-        nearbyHeader.addArrangedSubview(NSTextField(labelWithString: String(localized: "Nearby", comment: "Heading for nearby Bonjour servers.")))
         browseButton.target = self
         browseButton.action = #selector(browseNearby(_:))
         browseButton.setAccessibilityIdentifier("network-browse-nearby")
@@ -102,43 +91,74 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         nearbyTable.headerView = nil
         nearbyTable.delegate = self
         nearbyTable.dataSource = self
+        nearbyTable.rowHeight = 32
         nearbyTable.setAccessibilityIdentifier("network-nearby-servers")
         nearbyTable.setAccessibilityLabel(String(localized: "Nearby servers", comment: "List of nearby Bonjour servers."))
         nearbyScrollView.documentView = nearbyTable
         nearbyScrollView.hasVerticalScroller = true
-        nearbyScrollView.heightAnchor.constraint(equalToConstant: 95).isActive = true
-        form.addArrangedSubview(nearbyHeader)
-        form.addArrangedSubview(nearbyScrollView)
-        addRow(String(localized: "Service type", comment: "Select a protocol advertised by the selected nearby server."), nearbyServicePicker, to: form)
+        nearbyScrollView.heightAnchor.constraint(equalToConstant: 168).isActive = true
         nearbyServicePicker.setAccessibilityIdentifier("network-nearby-services")
         nearbyServicePicker.target = self
         nearbyServicePicker.action = #selector(selectNearbyService(_:))
         nearbyServicePicker.isHidden = true
+        addRow(String(localized: "Nearby", comment: "Heading for nearby Bonjour servers."), nearbyHeader, to: form)
+        let nearbyListRow = NSStackView()
+        nearbyListRow.orientation = .horizontal
+        nearbyListRow.alignment = .centerY
+        nearbyListRow.spacing = 10
+        let nearbyLabelColumn = NSView()
+        nearbyLabelColumn.widthAnchor.constraint(equalToConstant: 120).isActive = true
+        nearbyListRow.addArrangedSubview(nearbyLabelColumn)
+        nearbyListRow.addArrangedSubview(nearbyScrollView)
+        form.addArrangedSubview(nearbyListRow)
+        addRow(String(localized: "Service type", comment: "Select a protocol advertised by the selected nearby server."), nearbyServicePicker, to: form)
+        normalizedAddress.maximumNumberOfLines = 2
+        normalizedAddress.lineBreakMode = .byWordWrapping
+        validationMessage.maximumNumberOfLines = 3
+        validationMessage.lineBreakMode = .byWordWrapping
         form.addArrangedSubview(normalizedAddress)
         form.addArrangedSubview(validationMessage)
         progressRow.orientation = .horizontal
         progressRow.spacing = 8
         progressRow.addArrangedSubview(progressIndicator)
-        let progressLabel = NSTextField(labelWithString: String(localized: "Connecting…", comment: "Progress status while connecting to a network server."))
-        progressLabel.setAccessibilityLabel(String(localized: "Connection status", comment: "Accessibility label for network connection progress status."))
-        progressRow.addArrangedSubview(progressLabel)
+        progressRow.addArrangedSubview(NSTextField(labelWithString: String(localized: "Connecting…", comment: "Progress status while connecting to a network server.")))
         progressRow.isHidden = true
         form.addArrangedSubview(progressRow)
         let buttons = NSStackView(views: [cancelButton, connectButton])
         buttons.orientation = .horizontal
-        buttons.distribution = .fillEqually
+        buttons.alignment = .centerY
         buttons.spacing = 8
-        form.addArrangedSubview(buttons)
+        buttons.setContentHuggingPriority(.required, for: .horizontal)
+        let buttonSpacer = NSView()
+        buttonSpacer.setContentHuggingPriority(.defaultLow, for: .vertical)
+        form.addArrangedSubview(buttonSpacer)
+        let buttonRow = NSStackView(views: [NSView(), buttons])
+        buttonRow.orientation = .horizontal
+        form.addArrangedSubview(buttonRow)
         form.translatesAutoresizingMaskIntoConstraints = false
         content.addSubview(form)
         NSLayoutConstraint.activate([
-            form.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            form.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            form.topAnchor.constraint(equalTo: content.topAnchor),
-            form.bottomAnchor.constraint(lessThanOrEqualTo: content.bottomAnchor),
-            addressField.widthAnchor.constraint(equalToConstant: 430),
-            recentServers.widthAnchor.constraint(equalTo: addressField.widthAnchor)
+            form.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 20),
+            form.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -20),
+            form.topAnchor.constraint(equalTo: content.topAnchor, constant: 20),
+            form.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
+            addressField.widthAnchor.constraint(equalTo: form.widthAnchor, constant: -130),
+            recentServers.widthAnchor.constraint(equalTo: addressField.widthAnchor),
+            nearbyListRow.widthAnchor.constraint(equalTo: form.widthAnchor),
+            nearbyScrollView.widthAnchor.constraint(equalTo: form.widthAnchor, constant: -130),
+            nearbyServicePicker.widthAnchor.constraint(equalTo: form.widthAnchor, constant: -130),
+            nearbyTable.widthAnchor.constraint(equalTo: nearbyScrollView.widthAnchor),
+            normalizedAddress.widthAnchor.constraint(equalTo: form.widthAnchor),
+            validationMessage.widthAnchor.constraint(equalTo: form.widthAnchor),
+            buttonRow.widthAnchor.constraint(equalTo: form.widthAnchor)
         ])
+        recentServers.nextKeyView = browseButton
+        browseButton.nextKeyView = nearbyTable
+        nearbyTable.nextKeyView = nearbyServicePicker
+        nearbyServicePicker.nextKeyView = addressField
+        addressField.nextKeyView = cancelButton
+        cancelButton.nextKeyView = connectButton
+        connectButton.nextKeyView = recentServers
     }
 
     private func addRow(_ title: String, _ control: NSView, to stack: NSStackView) {
@@ -148,7 +168,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         row.alignment = .centerY
         row.spacing = 10
         let label = NSTextField(labelWithString: title)
-        label.widthAnchor.constraint(equalToConstant: 105).isActive = true
+        label.widthAnchor.constraint(equalToConstant: 120).isActive = true
         row.addArrangedSubview(label)
         row.addArrangedSubview(control)
         stack.addArrangedSubview(row)
@@ -161,7 +181,9 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
 
     func validateAddress() {
         do {
-            let address = try NetworkServerAddress(addressField.stringValue)
+            let trimmed = addressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed != addressField.stringValue { addressField.stringValue = trimmed }
+            let address = try NetworkServerAddress(trimmed)
             parsedAddress = address
             normalizedAddress.stringValue = String(localized: "Connect to \(address.url.absoluteString)", comment: "Summary of the normalized server address.")
             validationMessage.stringValue = address.passwordWasIgnored
@@ -209,6 +231,14 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         guard mountTask == nil else { return }
         validateAddress()
         guard let address = parsedAddress else { return }
+        if address.url.scheme == "sftp" || address.url.scheme == "ftp" {
+            guard let host = address.url.host else { return }
+            let type: BonjourServerProtocol = address.url.scheme == "ftp" ? .ftp : .sftp
+            let port = UInt16(address.url.port ?? Int(type.defaultPort))
+            onRemoteServiceSelected?(type, ResolvedNearbyService(host: host, port: port))
+            finishSheet()
+            return
+        }
         setMounting(true)
         mountTask = Task { [weak self] in
             guard let self else { return }
@@ -269,10 +299,17 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     }
 
     private func finishSheet() {
+        cancelNearbyResolution()
         nearbyBrowser.stop()
         guard let window else { return }
         if let parent = window.sheetParent { parent.endSheet(window) }
         else { window.close() }
+    }
+
+    private func cancelNearbyResolution() {
+        nearbyResolutionGeneration += 1
+        nearbyResolutionTask?.cancel()
+        nearbyResolutionTask = nil
     }
 }
 
@@ -291,8 +328,7 @@ struct ResolvedNearbyService: Sendable {
 @MainActor
 final class BonjourNearbyServiceBrowser: NearbyServiceBrowsing {
     private var browsers: [NWBrowser] = []
-    private var endpoints: [BonjourServiceRecord: NWEndpoint] = [:]
-    private var current: Set<BonjourServiceRecord> = []
+    private var records: Set<BonjourServiceRecord> = []
     private var update: (([BonjourServiceRecord]) -> Void)?
 
     func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) {
@@ -311,62 +347,124 @@ final class BonjourNearbyServiceBrowser: NearbyServiceBrowsing {
     func stop() {
         browsers.forEach { $0.cancel() }
         browsers.removeAll()
-        endpoints.removeAll()
-        current.removeAll()
+        records.removeAll()
         update = nil
     }
 
     private func replaceResults(_ results: Set<NWBrowser.Result>, type: BonjourServerProtocol) {
-        let before = current.filter { $0.type == type }
-        for record in before { endpoints.removeValue(forKey: record) }
-        current.subtract(before)
+        records = records.filter { $0.type != type }
         for result in results {
             guard case let .service(name, serviceType, domain, _) = result.endpoint,
                   serviceType == type.rawValue else { continue }
-            let record = BonjourServiceRecord(name: name, domain: domain, type: type)
-            current.insert(record)
-            endpoints[record] = result.endpoint
+            records.insert(BonjourServiceRecord(name: name, domain: domain, type: type))
         }
-        update?(Array(current))
+        update?(Array(records))
     }
 
     func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService {
-        guard let endpoint = endpoints[record] else { throw NearbyResolutionError.serviceUnavailable }
-        return try await Self.connect(endpoint)
+        guard records.contains(record) else { throw NearbyResolutionError.serviceUnavailable }
+        return try await DNSServiceResolver.resolve(record)
     }
+}
 
-    nonisolated private static func connect(_ endpoint: NWEndpoint) async throws -> ResolvedNearbyService {
-        let connection = NWConnection(to: endpoint, using: .tcp)
-        return try await withCheckedThrowingContinuation { continuation in
-            let completion = NearbyResolutionCompletion(connection: connection, continuation: continuation)
-            connection.stateUpdateHandler = { [completion] state in
-                switch state {
-                case .ready:
-                    guard let endpoint = connection.currentPath?.remoteEndpoint,
-                          case let .hostPort(host, port) = endpoint else {
-                        completion.finish(.failure(NearbyResolutionError.missingAddress)); return
-                    }
-                    let hostString: String
-                    switch host {
-                    case .name(let name, _): hostString = name
-                    case .ipv4(let address): hostString = address.debugDescription
-                    case .ipv6(let address): hostString = address.debugDescription
-                    @unknown default: hostString = ""
-                    }
-                    guard !hostString.isEmpty else { completion.finish(.failure(NearbyResolutionError.missingAddress)); return }
-                    completion.finish(.success(ResolvedNearbyService(host: hostString, port: port.rawValue)))
-                case .failed(let error): completion.finish(.failure(error))
-                case .cancelled: completion.finish(.failure(NearbyResolutionError.serviceUnavailable))
-                default: break
+private enum DNSServiceResolver {
+    static func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService {
+        let operation = DNSServiceResolveOperation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                operation.start(record, continuation: continuation)
+            }
+        } onCancel: {
+            operation.cancel()
+        }
+    }
+}
+
+private final class DNSServiceResolveOperation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var serviceRef: DNSServiceRef?
+    private var continuation: CheckedContinuation<ResolvedNearbyService, Error>?
+    private var cancellationRequested = false
+
+    func start(_ record: BonjourServiceRecord, continuation: CheckedContinuation<ResolvedNearbyService, Error>) {
+        lock.lock()
+        if cancellationRequested {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+        lock.unlock()
+        var reference: DNSServiceRef?
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let status = record.name.withCString { name in
+            record.type.rawValue.withCString { type in
+                record.domain.withCString { domain in
+                    DNSServiceResolve(&reference, 0, 0, name, type, domain, bonjourResolveCallback, context)
                 }
             }
-            connection.start(queue: .global())
-            DispatchQueue.global().asyncAfter(deadline: .now() + 8) {
-                completion.finish(.failure(NearbyResolutionError.timedOut))
-            }
+        }
+        guard status == kDNSServiceErr_NoError, let reference else {
+            if let reference { DNSServiceRefDeallocate(reference) }
+            finish(.failure(NearbyResolutionError.serviceUnavailable))
+            return
+        }
+        lock.lock()
+        guard self.continuation != nil else {
+            lock.unlock()
+            DNSServiceRefDeallocate(reference)
+            return
+        }
+        serviceRef = reference
+        let dispatchStatus = DNSServiceSetDispatchQueue(reference, DispatchQueue.global(qos: .userInitiated))
+        lock.unlock()
+        guard dispatchStatus == kDNSServiceErr_NoError else {
+            finish(.failure(NearbyResolutionError.serviceUnavailable))
+            return
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
+            self?.finish(.failure(NearbyResolutionError.timedOut))
         }
     }
 
+    func cancel() {
+        lock.lock()
+        cancellationRequested = true
+        lock.unlock()
+        finish(.failure(CancellationError()))
+    }
+
+    func receive(status: DNSServiceErrorType, host: String?, port: UInt16) {
+        guard status == kDNSServiceErr_NoError, let host, !host.isEmpty else {
+            finish(.failure(NearbyResolutionError.missingAddress))
+            return
+        }
+        let normalizedHost = host.hasSuffix(".") ? String(host.dropLast()) : host
+        finish(.success(ResolvedNearbyService(host: normalizedHost, port: UInt16(bigEndian: port))))
+    }
+
+    private func finish(_ result: Result<ResolvedNearbyService, Error>) {
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        let reference = serviceRef
+        serviceRef = nil
+        lock.unlock()
+        guard let continuation else { return }
+        if let reference { DNSServiceRefDeallocate(reference) }
+        continuation.resume(with: result)
+    }
+}
+
+private func bonjourResolveCallback(
+    _ serviceRef: DNSServiceRef?, _ flags: DNSServiceFlags, _ interfaceIndex: UInt32,
+    _ errorCode: DNSServiceErrorType, _ fullName: UnsafePointer<CChar>?,
+    _ hostTarget: UnsafePointer<CChar>?, _ port: UInt16,
+    _ txtLen: UInt16, _ txtRecord: UnsafePointer<UInt8>?, _ context: UnsafeMutableRawPointer?
+) {
+    guard let context else { return }
+    let operation = Unmanaged<DNSServiceResolveOperation>.fromOpaque(context).takeUnretainedValue()
+    operation.receive(status: errorCode, host: hostTarget.map(String.init(cString:)), port: port)
 }
 
 enum NearbyResolutionError: LocalizedError {
@@ -389,33 +487,38 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard nearbyServers.indices.contains(row) else { return nil }
         let server = nearbyServers[row]
-        let services = server.services.map(\.rawValue).sorted().joined(separator: ", ")
-        let label = NSTextField(labelWithString: String(localized: "Nearby service entry: \(server.name) · \(services)", comment: "Nearby server name with its advertised protocols."))
-        label.lineBreakMode = .byTruncatingTail
-        label.setAccessibilityLabel(String(localized: "Nearby service details for \(server.name): \(services)", comment: "Accessibility description of a nearby server and its advertised protocols."))
-        return label
+        let services = BonjourServerProtocol.preferredServices(in: server.services).map(\.displayName).joined(separator: ", ")
+        let name = server.isLocalComputer
+            ? "\(server.name) \(String(localized: "(This Mac)", comment: "Suffix identifying this computer in the nearby server list."))"
+            : server.name
+        let nameLabel = NSTextField(labelWithString: name)
+        nameLabel.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        let serviceLabel = NSTextField(labelWithString: services)
+        serviceLabel.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        serviceLabel.textColor = .secondaryLabelColor
+        let cell = NSStackView(views: [nameLabel, serviceLabel])
+        cell.orientation = .vertical
+        cell.alignment = .leading
+        cell.spacing = 1
+        cell.setAccessibilityElement(true)
+        cell.setAccessibilityRole(.group)
+        cell.setAccessibilityLabel("\(server.name), \(services)")
+        return cell
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         let row = nearbyTable.selectedRow
         guard nearbyServers.indices.contains(row) else { return }
-        let services = nearbyServers[row].services.sorted { $0.rawValue < $1.rawValue }
+        let services = BonjourServerProtocol.preferredServices(in: nearbyServers[row].services)
         nearbyServicePicker.removeAllItems()
-        if services.count > 1 {
-            nearbyServicePicker.addItem(withTitle: String(localized: "Choose a service…", comment: "Placeholder in the nearby server protocol selector."))
-            nearbyServicePicker.lastItem?.isEnabled = false
-        }
         for service in services {
-            nearbyServicePicker.addItem(withTitle: service.rawValue)
+            nearbyServicePicker.addItem(withTitle: service.displayName)
             nearbyServicePicker.lastItem?.representedObject = service
         }
         nearbyServicePicker.isHidden = services.count <= 1
-        if services.count == 1 {
-            selectNearbyService(nearbyServicePicker)
-        } else {
-            validationMessage.stringValue = String(localized: "Choose a service type to connect.", comment: "Status prompting users to choose one protocol when a nearby server advertises several.")
-            validationMessage.textColor = .secondaryLabelColor
-        }
+        guard let preferred = services.first else { return }
+        nearbyServicePicker.selectItem(withTitle: preferred.displayName)
+        selectNearbyService(nearbyServicePicker)
     }
 
     @objc func selectNearbyService(_ sender: Any?) {
@@ -423,34 +526,45 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
               let type = nearbyServicePicker.selectedItem?.representedObject as? BonjourServerProtocol else { return }
         let server = nearbyServers[nearbyTable.selectedRow]
         let record = BonjourServiceRecord(name: server.name, domain: server.domain, type: type)
+        cancelNearbyResolution()
+        let generation = nearbyResolutionGeneration
         validationMessage.stringValue = String(localized: "Resolving nearby server…", comment: "Status while resolving a Bonjour service address.")
-        Task { [weak self] in
+        validationMessage.textColor = .secondaryLabelColor
+        nearbyResolutionTask = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if generation == nearbyResolutionGeneration { nearbyResolutionTask = nil }
+            }
             do {
                 let resolved = try await nearbyBrowser.resolve(record)
-                if type.usesRemoteConnectionWindow {
-                    onRemoteServiceSelected?(type, resolved)
-                } else if let url = BonjourAddressFormatter.url(for: type, host: resolved.host, port: resolved.port) {
-                    addressField.stringValue = url.absoluteString
-                    validateAddress()
-                } else {
+                guard generation == nearbyResolutionGeneration, !Task.isCancelled else { return }
+                guard let url = BonjourAddressFormatter.url(for: type, host: resolved.host, port: resolved.port) else {
                     throw NearbyResolutionError.missingAddress
                 }
+                addressField.stringValue = url.absoluteString
+                validateAddress()
+                if type.usesRemoteConnectionWindow {
+                    validationMessage.stringValue = String(localized: "Press Connect to open the remote connection window.", comment: "Instructions after selecting a nearby SFTP or FTP service.")
+                    validationMessage.textColor = .secondaryLabelColor
+                }
             } catch {
+                guard generation == nearbyResolutionGeneration, !Task.isCancelled else { return }
                 validationMessage.stringValue = error.localizedDescription
                 validationMessage.textColor = .systemRed
+                connectButton.isEnabled = mountTask == nil && parsedAddress != nil
             }
         }
     }
 
     @objc func browseNearby(_ sender: Any?) {
+        cancelNearbyResolution()
         validationMessage.stringValue = String(localized: "Searching the local network…", comment: "Status while searching for nearby Bonjour servers.")
         validationMessage.textColor = .secondaryLabelColor
         nearbyBrowser.start { [weak self] records in
             guard let self else { return }
             var state = NearbyServersState()
             state.apply(records)
-            nearbyServers = state.servers
+            nearbyServers = state.servers(computerName: Host.current().localizedName)
             nearbyTable.reloadData()
             validationMessage.stringValue = nearbyServers.isEmpty
                 ? String(localized: "No nearby servers found. Check that your server is advertising Bonjour services.", comment: "Status when Bonjour discovery returns no servers.")
@@ -458,26 +572,9 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
         }
     }
 
-    func windowWillClose(_ notification: Notification) { nearbyBrowser.stop() }
-}
-
-private final class NearbyResolutionCompletion: @unchecked Sendable {
-    private let connection: NWConnection
-    private let continuation: CheckedContinuation<ResolvedNearbyService, Error>
-    private let lock = NSLock()
-    private var completed = false
-
-    init(connection: NWConnection, continuation: CheckedContinuation<ResolvedNearbyService, Error>) {
-        self.connection = connection
-        self.continuation = continuation
-    }
-
-    func finish(_ result: Result<ResolvedNearbyService, Error>) {
-        lock.lock()
-        guard !completed else { lock.unlock(); return }
-        completed = true
-        lock.unlock()
-        connection.cancel()
-        continuation.resume(with: result)
+    func windowWillClose(_ notification: Notification) {
+        cancelNearbyResolution()
+        nearbyBrowser.stop()
     }
 }
+
