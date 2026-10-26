@@ -18,6 +18,9 @@ public struct NetworkServerAddress: Codable, Equatable, Sendable {
               let parsedHost = components.host, !parsedHost.isEmpty else {
             throw NetworkVolumeError.invalidAddress
         }
+        if let port = components.port, !(0...Int(UInt16.max)).contains(port) {
+            throw NetworkVolumeError.invalidAddress
+        }
         let ignoredPassword = components.password != nil
         components.scheme = scheme
         if let zoneSeparator = parsedHost.firstIndex(of: "%") {
@@ -60,15 +63,24 @@ public enum NetworkVolumeError: Error, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidAddress: return "Enter a valid SMB, AFP, NFS, HTTP, HTTPS, SFTP, or FTP server address."
-        case .authenticationFailed: return "The server rejected the supplied credentials."
-        case .hostUnreachable: return "The network server could not be reached."
-        case .notFound: return "The requested network share or resource was not found."
-        case .cancelled: return "Connecting to the network server was cancelled."
-        case .mountFailed(let code): return "The network volume could not be mounted (error \(code))."
-        case .unmountFailed(let error): return "The network volume could not be disconnected: \(error.localizedDescription)"
-        case .corruptRecentServers: return "The recent network servers file is malformed."
-        case .unsupportedRecentServersVersion(let version): return "The recent network servers file uses unsupported version \(version)."
+        case .invalidAddress:
+            return String(localized: "Enter a valid SMB, AFP, NFS, HTTP, HTTPS, SFTP, or FTP server address.", comment: "Network error for an invalid server URL.")
+        case .authenticationFailed:
+            return String(localized: "The server rejected the supplied credentials.", comment: "Network error when server credentials are rejected.")
+        case .hostUnreachable:
+            return String(localized: "The network server could not be reached.", comment: "Network error when the server cannot be reached.")
+        case .notFound:
+            return String(localized: "The requested network share or resource was not found.", comment: "Network error when a share or resource does not exist.")
+        case .cancelled:
+            return String(localized: "Connecting to the network server was cancelled.", comment: "Network error when connecting is cancelled.")
+        case .mountFailed(let code):
+            return String(localized: "The network volume could not be mounted (error \(code)).", comment: "Network error with the NetFS mount failure code.")
+        case .unmountFailed(let error):
+            return String(localized: "The network volume could not be disconnected: \(error.localizedDescription)", comment: "Network error when a volume cannot be unmounted.")
+        case .corruptRecentServers:
+            return String(localized: "The recent network servers file is malformed.", comment: "Network error when recent-server data is malformed.")
+        case .unsupportedRecentServersVersion(let version):
+            return String(localized: "The recent network servers file uses unsupported version \(version).", comment: "Network error for an unsupported recent-server file version.")
         }
     }
 }

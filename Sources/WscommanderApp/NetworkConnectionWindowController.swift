@@ -2,6 +2,7 @@ import AppKit
 import dnssd
 import WscommanderCore
 import Network
+import SystemConfiguration
 
 @MainActor
 final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDelegate {
@@ -27,6 +28,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     private var mountTask: Task<Void, Never>?
     private var nearbyResolutionTask: Task<Void, Never>?
     private var nearbyResolutionGeneration = 0
+    private var isReloadingNearbyResults = false
     private(set) var parsedAddress: NetworkServerAddress?
     var onMounted: ((URL) -> Void)?
 
@@ -180,9 +182,16 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     }
 
     func validateAddress() {
+        let trimmed = addressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            parsedAddress = nil
+            normalizedAddress.stringValue = ""
+            validationMessage.stringValue = ""
+            connectButton.isEnabled = false
+            return
+        }
+        if trimmed != addressField.stringValue { addressField.stringValue = trimmed }
         do {
-            let trimmed = addressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed != addressField.stringValue { addressField.stringValue = trimmed }
             let address = try NetworkServerAddress(trimmed)
             parsedAddress = address
             normalizedAddress.stringValue = String(localized: "Connect to \(address.url.absoluteString)", comment: "Summary of the normalized server address.")
@@ -234,7 +243,13 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         if address.url.scheme == "sftp" || address.url.scheme == "ftp" {
             guard let host = address.url.host else { return }
             let type: BonjourServerProtocol = address.url.scheme == "ftp" ? .ftp : .sftp
-            let port = UInt16(address.url.port ?? Int(type.defaultPort))
+            guard let port = UInt16(exactly: address.url.port ?? Int(type.defaultPort)) else {
+                parsedAddress = nil
+                connectButton.isEnabled = false
+                validationMessage.stringValue = NetworkVolumeError.invalidAddress.localizedDescription
+                validationMessage.textColor = .systemRed
+                return
+            }
             onRemoteServiceSelected?(type, ResolvedNearbyService(host: host, port: port))
             finishSheet()
             return
@@ -381,61 +396,54 @@ private enum DNSServiceResolver {
 }
 
 private final class DNSServiceResolveOperation: @unchecked Sendable {
-    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "io.wsagency.Wscommander.bonjour.resolve")
     private var serviceRef: DNSServiceRef?
     private var continuation: CheckedContinuation<ResolvedNearbyService, Error>?
-    private var cancellationRequested = false
+    private var completed = false
+    private var keepAlive: DNSServiceResolveOperation?
 
     func start(_ record: BonjourServiceRecord, continuation: CheckedContinuation<ResolvedNearbyService, Error>) {
-        lock.lock()
-        if cancellationRequested {
-            lock.unlock()
-            continuation.resume(throwing: CancellationError())
-            return
-        }
-        self.continuation = continuation
-        lock.unlock()
-        var reference: DNSServiceRef?
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        let status = record.name.withCString { name in
-            record.type.rawValue.withCString { type in
-                record.domain.withCString { domain in
-                    DNSServiceResolve(&reference, 0, 0, name, type, domain, bonjourResolveCallback, context)
+        queue.async { [self] in
+            guard !completed else {
+                continuation.resume(throwing: CancellationError())
+                return
+            }
+            self.continuation = continuation
+            keepAlive = self
+            var reference: DNSServiceRef?
+            let context = Unmanaged.passUnretained(self).toOpaque()
+            let status = record.name.withCString { name in
+                record.type.rawValue.withCString { type in
+                    record.domain.withCString { domain in
+                        DNSServiceResolve(&reference, 0, 0, name, type, domain, bonjourResolveCallback, context)
+                    }
                 }
             }
-        }
-        guard status == kDNSServiceErr_NoError, let reference else {
-            if let reference { DNSServiceRefDeallocate(reference) }
-            finish(.failure(NearbyResolutionError.serviceUnavailable))
-            return
-        }
-        lock.lock()
-        guard self.continuation != nil else {
-            lock.unlock()
-            DNSServiceRefDeallocate(reference)
-            return
-        }
-        serviceRef = reference
-        let dispatchStatus = DNSServiceSetDispatchQueue(reference, DispatchQueue.global(qos: .userInitiated))
-        lock.unlock()
-        guard dispatchStatus == kDNSServiceErr_NoError else {
-            finish(.failure(NearbyResolutionError.serviceUnavailable))
-            return
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + 5) { [weak self] in
-            self?.finish(.failure(NearbyResolutionError.timedOut))
+            guard status == kDNSServiceErr_NoError, let reference else {
+                if let reference { DNSServiceRefDeallocate(reference) }
+                finish(.failure(NearbyResolutionError.serviceUnavailable))
+                return
+            }
+            serviceRef = reference
+            guard DNSServiceSetDispatchQueue(reference, queue) == kDNSServiceErr_NoError else {
+                finish(.failure(NearbyResolutionError.serviceUnavailable))
+                return
+            }
+            queue.asyncAfter(deadline: .now() + 5) { [weak self] in
+                self?.finish(.failure(NearbyResolutionError.timedOut))
+            }
         }
     }
 
     func cancel() {
-        lock.lock()
-        cancellationRequested = true
-        lock.unlock()
-        finish(.failure(CancellationError()))
+        queue.async { [self] in
+            guard !completed else { return }
+            finish(.failure(CancellationError()))
+        }
     }
 
     func receive(status: DNSServiceErrorType, host: String?, port: UInt16) {
-        guard status == kDNSServiceErr_NoError, let host, !host.isEmpty else {
+        guard !completed, status == kDNSServiceErr_NoError, let host, !host.isEmpty else {
             finish(.failure(NearbyResolutionError.missingAddress))
             return
         }
@@ -444,15 +452,14 @@ private final class DNSServiceResolveOperation: @unchecked Sendable {
     }
 
     private func finish(_ result: Result<ResolvedNearbyService, Error>) {
-        lock.lock()
+        guard !completed else { return }
+        completed = true
+        if let serviceRef { DNSServiceRefDeallocate(serviceRef) }
+        serviceRef = nil
         let continuation = self.continuation
         self.continuation = nil
-        let reference = serviceRef
-        serviceRef = nil
-        lock.unlock()
-        guard let continuation else { return }
-        if let reference { DNSServiceRefDeallocate(reference) }
-        continuation.resume(with: result)
+        continuation?.resume(with: result)
+        keepAlive = nil
     }
 }
 
@@ -463,7 +470,7 @@ private func bonjourResolveCallback(
     _ txtLen: UInt16, _ txtRecord: UnsafePointer<UInt8>?, _ context: UnsafeMutableRawPointer?
 ) {
     guard let context else { return }
-    let operation = Unmanaged<DNSServiceResolveOperation>.fromOpaque(context).takeUnretainedValue()
+    let operation = Unmanaged<DNSServiceResolveOperation>.fromOpaque(context).retain().takeRetainedValue()
     operation.receive(status: errorCode, host: hostTarget.map(String.init(cString:)), port: port)
 }
 
@@ -502,13 +509,17 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
         cell.spacing = 1
         cell.setAccessibilityElement(true)
         cell.setAccessibilityRole(.group)
-        cell.setAccessibilityLabel("\(server.name), \(services)")
+        cell.setAccessibilityLabel(String(localized: "\(server.name), \(services)", comment: "Accessibility label for a nearby server name and its advertised services."))
         return cell
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isReloadingNearbyResults else { return }
         let row = nearbyTable.selectedRow
-        guard nearbyServers.indices.contains(row) else { return }
+        guard nearbyServers.indices.contains(row) else {
+            nearbyServicePicker.isHidden = true
+            return
+        }
         let services = BonjourServerProtocol.preferredServices(in: nearbyServers[row].services)
         nearbyServicePicker.removeAllItems()
         for service in services {
@@ -560,15 +571,34 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
         cancelNearbyResolution()
         validationMessage.stringValue = String(localized: "Searching the local network…", comment: "Status while searching for nearby Bonjour servers.")
         validationMessage.textColor = .secondaryLabelColor
+        let computerName = SCDynamicStoreCopyComputerName(nil, nil) as String?
         nearbyBrowser.start { [weak self] records in
             guard let self else { return }
+            let selectedID = nearbyServers.indices.contains(nearbyTable.selectedRow)
+                ? nearbyServers[nearbyTable.selectedRow].id
+                : nil
             var state = NearbyServersState()
             state.apply(records)
-            nearbyServers = state.servers(computerName: Host.current().localizedName)
+            nearbyServers = state.servers(computerName: computerName)
+            isReloadingNearbyResults = true
             nearbyTable.reloadData()
-            validationMessage.stringValue = nearbyServers.isEmpty
-                ? String(localized: "No nearby servers found. Check that your server is advertising Bonjour services.", comment: "Status when Bonjour discovery returns no servers.")
-                : String(localized: "Select a nearby server to connect.", comment: "Status when nearby Bonjour servers are available.")
+            if let selectedID {
+                if let row = nearbyServers.firstIndex(where: { $0.id == selectedID }) {
+                    nearbyTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                } else {
+                    nearbyTable.deselectAll(nil)
+                    nearbyServicePicker.removeAllItems()
+                    nearbyServicePicker.isHidden = true
+                }
+            }
+            isReloadingNearbyResults = false
+            let hasSelection = nearbyServers.indices.contains(nearbyTable.selectedRow)
+            let hasAddress = !addressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            if !hasSelection && !hasAddress {
+                validationMessage.stringValue = nearbyServers.isEmpty
+                    ? String(localized: "No nearby servers found. Check that your server is advertising Bonjour services.", comment: "Status when Bonjour discovery returns no servers.")
+                    : String(localized: "Select a nearby server to connect.", comment: "Status when nearby Bonjour servers are available.")
+            }
         }
     }
 

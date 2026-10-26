@@ -233,7 +233,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommandRegistry.swift", "Core.swift", "DirectoryHotlist.swift", "DirectorySearching.swift",
             "DirectoryTree.swift", "DirectoryWatching.swift", "DuplicateFinder.swift", "FileComparison.swift",
             "FileEncoding.swift", "FileInspector.swift", "FileOperations.swift", "FileUtilities.swift", "LinkCreation.swift",
-            "KeyBindings.swift", "Settings.swift", "PaneStatusModel.swift"
+            "KeyBindings.swift", "NetworkVolumes.swift", "Settings.swift", "PaneStatusModel.swift"
         ]
         let catalogURL = appDirectory.appendingPathComponent("Localizable.xcstrings")
         let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]

@@ -18,6 +18,9 @@ final class NetworkVolumesTests: XCTestCase {
             XCTAssertThrowsError(try NetworkServerAddress(input), "Accepted invalid input: \(input)")
         }
         XCTAssertEqual(try NetworkServerAddress("ftp://server/path").url.scheme, "ftp")
+        XCTAssertEqual(try NetworkServerAddress("sftp://host:65535").url.port, 65535)
+        XCTAssertThrowsError(try NetworkServerAddress("sftp://host:65536"))
+        XCTAssertThrowsError(try NetworkServerAddress("ftp://host:65536"))
     }
 
     func testBonjourAddressFormattingAndAddressParsing() throws {

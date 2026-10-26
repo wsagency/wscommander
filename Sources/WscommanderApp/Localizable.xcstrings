@@ -1244,6 +1244,32 @@
         }
       }
     },
+    "Enter a valid SMB, AFP, NFS, HTTP, HTTPS, SFTP, or FTP server address." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Unesite valjanu adresu poslužitelja SMB, AFP, NFS, HTTP, HTTPS, SFTP ili FTP." } } } },
+    "The server rejected the supplied credentials." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Poslužitelj je odbio zadane vjerodajnice." } } } },
+    "The network server could not be reached." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nije moguće pristupiti mrežnom poslužitelju." } } } },
+    "The requested network share or resource was not found." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zatraženo mrežno dijeljenje ili resurs nije pronađen." } } } },
+    "Connecting to the network server was cancelled." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Povezivanje s mrežnim poslužiteljem otkazano je." } } } },
+    "The network volume could not be mounted (error %1$lld)." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mrežni volumen nije moguće montirati (pogreška %1$lld)." } } } },
+    "The network volume could not be disconnected: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mrežni volumen nije moguće odspojiti: %1$@" } } } },
+    "The recent network servers file is malformed." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteka nedavnih mrežnih poslužitelja nije ispravna." } } } },
+    "The recent network servers file uses unsupported version %1$lld." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteka nedavnih mrežnih poslužitelja koristi nepodržanu verziju %1$lld." } } } },
+    "%1$@, %2$@" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, %2$@"
+          }
+        },
+        "hr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "%1$@, %2$@"
+          }
+        }
+      }
+    },
     "Service type": {
       "extractionState": "manual",
       "localizations": {
