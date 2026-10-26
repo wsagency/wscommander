@@ -390,7 +390,21 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     override func viewDidLayout() {
         super.viewDidLayout()
         updateResponsiveColumns()
+        activateVisibleRowWidthConstraints()
     }
+    private func activateVisibleRowWidthConstraints() {
+        if !tabStripAdapter.view.isHidden {
+            activateWidthConstraint(tabStripWidthConstraint, for: tabStripAdapter.view)
+        }
+        if !thumbnailControls.isHidden {
+            activateWidthConstraint(thumbnailControlsWidthConstraint, for: thumbnailControls)
+        }
+    }
+    private func activateWidthConstraint(_ constraint: NSLayoutConstraint?, for view: NSView) {
+        guard view.superview != nil else { return }
+        constraint?.isActive = true
+    }
+
 
     private var usesCollectionPresentation: Bool { !branchViewAdapter.isActive && tabs.activeViewMode != .full }
     private var currentSelectedIndexes: IndexSet {
@@ -456,7 +470,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         scrollView.isHidden = useCollection
         collectionScrollView.isHidden = !useCollection
         thumbnailControls.isHidden = !useCollection || tabs.activeViewMode != .thumbnails
-        if !thumbnailControls.isHidden { thumbnailControlsWidthConstraint?.isActive = true }
+        if !thumbnailControls.isHidden {
+            activateWidthConstraint(thumbnailControlsWidthConstraint, for: thumbnailControls)
+        }
         applySelectionFromIDs()
     }
     private func cancelThumbnailRequests() {
@@ -1307,7 +1323,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         tabStripAdapter.render(navigations: tabs.navigations, activeIndex: tabs.activeIndex,
                                displayString: { router.displayString(for: $0) })
         tabStripAdapter.view.isHidden = tabs.navigations.count < 2
-        if !tabStripAdapter.view.isHidden { tabStripWidthConstraint?.isActive = true }
+        if !tabStripAdapter.view.isHidden {
+            activateWidthConstraint(tabStripWidthConstraint, for: tabStripAdapter.view)
+        }
     }
     private func startWatching(_ location: PaneLocation) {
         stopWatching()
