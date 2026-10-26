@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 import NetFS
 
 public struct NetworkServerAddress: Codable, Equatable, Sendable {
@@ -105,9 +106,28 @@ public actor NetworkVolumeMounter {
     }
 
     public static func mountedNetworkVolumes() -> [NetworkVolumeInfo] {
-        let keys: [URLResourceKey] = [.volumeIsLocalKey, .volumeNameKey, .volumeURLForRemountingKey, .volumeTotalCapacityKey]
-        return (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? []).compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: Set(keys)), values.volumeIsLocal == false else { return nil }
+        let keys: [URLResourceKey] = [
+            .volumeIsLocalKey, .volumeIsBrowsableKey, .volumeIsAutomountedKey,
+            .volumeNameKey, .volumeURLForRemountingKey, .volumeTotalCapacityKey
+        ]
+        let networkFileSystems: Set<String> = [
+            "smbfs", "afpfs", "nfs", "webdav", "webdavfs", "fuse", "fusefs", "macfuse", "sshfs", "cifs"
+        ]
+        return (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? []).compactMap { url -> NetworkVolumeInfo? in
+            guard let values = try? url.resourceValues(forKeys: Set(keys)),
+                  values.volumeIsLocal == false,
+                  values.volumeIsBrowsable != false,
+                  values.volumeIsAutomounted != true else { return nil }
+            var filesystem = statfs()
+            guard statfs(url.path, &filesystem) == 0 else { return nil }
+            let filesystemNameSize = MemoryLayout.size(ofValue: filesystem.f_fstypename)
+            let filesystemType = withUnsafePointer(to: &filesystem.f_fstypename) { pointer in
+                pointer.withMemoryRebound(to: CChar.self, capacity: filesystemNameSize) {
+                    String(cString: $0)
+                }
+            }
+            guard networkFileSystems.contains(filesystemType),
+                  filesystem.f_flags & UInt32(bitPattern: MNT_AUTOMOUNTED | MNT_DONTBROWSE) == 0 else { return nil }
             return NetworkVolumeInfo(
                 name: values.volumeName ?? url.lastPathComponent,
                 url: url,

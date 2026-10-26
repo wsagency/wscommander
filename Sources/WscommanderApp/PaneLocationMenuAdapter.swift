@@ -81,7 +81,9 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         let currentNetworkVolume: NetworkVolumeInfo?
         if case .local(let url) = location {
             let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
-            let volume = mounted.first { url.path == $0.path || url.path.hasPrefix($0.path.hasSuffix("/") ? $0.path : $0.path + "/") } ?? url
+            let volume = mounted
+                .filter { isPath(url, inside: $0) }
+                .max { $0.standardizedFileURL.path.count < $1.standardizedFileURL.path.count } ?? url
             let values = try? volume.resourceValues(forKeys: [.volumeNameKey])
             currentTitle = values?.volumeName ?? volume.lastPathComponent
             currentNetworkVolume = networkVolume(containing: url)
@@ -114,14 +116,16 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         }
         if case .local = location {
             control.menu?.addItem(.separator())
-            addMenuItem(title: String(localized: "Home"), location: .local(FileManager.default.homeDirectoryForCurrentUser))
+            let home = addMenuItem(title: String(localized: "Home"), location: .local(FileManager.default.homeDirectoryForCurrentUser))
+            home.image = NSWorkspace.shared.icon(forFile: FileManager.default.homeDirectoryForCurrentUser.path)
             let networkPaths = Set(mountedNetworkVolumes.map { $0.url.standardizedFileURL.path })
             let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
             for volume in volumes where !networkPaths.contains(volume.standardizedFileURL.path) {
                 let capacity = try? volume.resourceValues(forKeys: [.volumeNameKey, .volumeAvailableCapacityKey])
                 let available = capacity?.volumeAvailableCapacity.map { PaneStatusModel.formatSize(Int64($0), format: sizeFormat) } ?? "?"
                 let name = capacity?.volumeName ?? volume.lastPathComponent
-                addMenuItem(title: "\(name) · \(available) free", location: .local(volume))
+                let item = addMenuItem(title: String(localized: "\(name) · \(available) free"), location: .local(volume))
+                item.image = NSWorkspace.shared.icon(forFile: volume.path)
             }
             if !mountedNetworkVolumes.isEmpty {
                 control.menu?.addItem(.separator())
@@ -130,7 +134,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 control.menu?.addItem(networkHeader)
                 for volume in mountedNetworkVolumes {
                     let item = addMenuItem(title: volume.name, location: .local(volume.url))
-                    item.image = NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Network volume"))
+                    item.image = NSWorkspace.shared.icon(forFile: volume.url.path)
                     item.toolTip = volume.serverURL?.absoluteString ?? volume.url.path
                 }
             }
@@ -138,11 +142,14 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     }
 
     private func networkVolume(containing url: URL) -> NetworkVolumeInfo? {
-        let path = url.standardizedFileURL.path
-        return mountedNetworkVolumes.first { volume in
-            let root = volume.url.standardizedFileURL.path
-            return path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
-        }
+        mountedNetworkVolumes
+            .filter { isPath(url, inside: $0.url) }
+            .max { $0.url.standardizedFileURL.path.count < $1.url.standardizedFileURL.path.count }
+    }
+    private func isPath(_ location: URL, inside root: URL) -> Bool {
+        let path = location.standardizedFileURL.path
+        let rootPath = root.standardizedFileURL.path
+        return path == rootPath || path.hasPrefix(rootPath == "/" ? "/" : rootPath + "/")
     }
 
     @discardableResult

@@ -921,6 +921,7 @@
     "Kind" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Vrsta" } } } },
     "Move" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Premjesti" } } } },
     "Network Volumes" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mrežni volumeni" } } } },
+    "\\(name) · \\(available) free" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "\\(name) · slobodno \\(available)" } } } },
     "Paused" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pauzirano" } } } },
     "Recent" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nedavno" } } } },
     "Skip" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Preskoči" } } } },

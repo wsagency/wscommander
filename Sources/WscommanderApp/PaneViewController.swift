@@ -236,6 +236,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         panelSettings = panels
         self.quickSearchMode = quickSearchMode
         guard isViewLoaded else { return }
+        pathField.font = .systemFont(ofSize: CGFloat(panelSettings.fontSize), weight: .regular)
         updatePresentation()
         updateVisibleRows()
     }
@@ -286,8 +287,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         pathField.setAccessibilityIdentifier("pane-\(paneID)-path")
         pathField.setAccessibilityLabel(String(localized: "Pane path"))
         pathField.setAccessibilityHelp(String(localized: "Enter a folder path and press Return"))
-        pathField.placeholderString = String(localized: "Path")
-        pathField.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        pathField.font = .systemFont(ofSize: CGFloat(panelSettings.fontSize), weight: .regular)
         pathField.cell?.lineBreakMode = .byTruncatingHead
         pathField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         pathField.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
@@ -301,6 +301,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         filterField.delegate = self
         filterField.target = self
         filterField.action = #selector(filterChanged(_:))
+        let controls = [locationMenuAdapter.control, pathField, filterField, branchViewAdapter.cancelButton]
+        controls.forEach { $0.controlSize = .regular }
+        locationMenuAdapter.control.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        locationMenuAdapter.control.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+        filterField.widthAnchor.constraint(equalToConstant: 180).isActive = true
         header.addArrangedSubview(locationMenuAdapter.control)
         header.addArrangedSubview(pathField)
         header.addArrangedSubview(filterField)
@@ -341,9 +346,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         status.textColor = .secondaryLabelColor
         status.setContentHuggingPriority(.defaultLow, for: .horizontal)
         status.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
-
         let stack = NSStackView(views: [tabStripAdapter.view, header, thumbnailControls, contentHost, status])
+
         stack.orientation = .vertical
+        stack.alignment = .leading
         stack.spacing = 7
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
@@ -354,12 +360,16 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             stack.topAnchor.constraint(equalTo: root.topAnchor),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             tabStripAdapter.view.heightAnchor.constraint(equalToConstant: 26),
+            tabStripAdapter.view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
+            header.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
             header.heightAnchor.constraint(equalToConstant: 28),
+            thumbnailControls.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
+            contentHost.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
+            status.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
             status.heightAnchor.constraint(equalToConstant: 18),
             thumbnailControls.heightAnchor.constraint(equalToConstant: 26),
-            locationMenuAdapter.control.widthAnchor.constraint(equalToConstant: 160),
-            filterField.widthAnchor.constraint(equalToConstant: 120),
-            pathField.widthAnchor.constraint(lessThanOrEqualToConstant: 120)
+            locationMenuAdapter.control.widthAnchor.constraint(greaterThanOrEqualToConstant: 110),
+            locationMenuAdapter.control.widthAnchor.constraint(lessThanOrEqualToConstant: 200)
         ])
         view = root
         updatePresentation()
@@ -709,7 +719,18 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
     }
 
-    func controlTextDidBeginEditing(_ notification: Notification) { onActivate?() }
+    func controlTextDidBeginEditing(_ notification: Notification) {
+        onActivate?()
+        if notification.object as? NSTextField === pathField {
+            if case .local(let url) = navigation.location {
+                pathField.stringValue = url.path
+                pathField.setAccessibilityValue(pathField.stringValue)
+            }
+        }
+    }
+    func controlTextDidEndEditing(_ notification: Notification) {
+        if notification.object as? NSTextField === pathField { updatePathDisplay() }
+    }
     func controlTextDidChange(_ notification: Notification) {
         if notification.object as? NSSearchField === filterField { updateVisibleRows() }
     }
@@ -760,7 +781,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private func handlePaneNavigation(_ event: NSEvent) -> Bool {
         switch event.keyCode {
         case 115, 119, 116, 121: return movePaneCursor(keyCode: event.keyCode)
-        case 123, 124, 125, 126 where canUseBriefNavigation:
+        case 123, 124, 125, 126:
+            guard canUseBriefNavigation else { return false }
             guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
             let direction: KeyDirection = switch event.keyCode {
             case 123: .left
@@ -1251,8 +1273,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     private func updatePathDisplay() {
         guard isViewLoaded else { return }
-        pathField.stringValue = router.displayString(for: navigation.location)
-        pathField.setAccessibilityValue(pathField.stringValue)
+        if pathField.currentEditor() == nil {
+            pathField.stringValue = displayedPath(for: navigation.location)
+            pathField.setAccessibilityValue(pathField.stringValue)
+        }
         table.setAccessibilityLabel(accessibilityPaneLabel)
         let router = self.router
         locationMenuAdapter.render(location: navigation.location,
@@ -1260,6 +1284,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                    sizeFormat: panelSettings.sizeFormat,
                                    displayString: { router.displayString(for: $0) })
     }
+    private func displayedPath(for location: PaneLocation) -> String {
+        guard case .local(let url) = location else { return router.displayString(for: location) }
+        let path = url.standardizedFileURL.path
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        guard path == home || path.hasPrefix(home + "/") else { return path }
+        return "~" + path.dropFirst(home.count)
+    }
+
 
 
     private func updateTabStrip() {
@@ -1267,6 +1299,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let router = self.router
         tabStripAdapter.render(navigations: tabs.navigations, activeIndex: tabs.activeIndex,
                                displayString: { router.displayString(for: $0) })
+        tabStripAdapter.view.isHidden = tabs.navigations.count < 2
     }
     private func startWatching(_ location: PaneLocation) {
         stopWatching()
