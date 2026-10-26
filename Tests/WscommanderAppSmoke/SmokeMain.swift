@@ -17,6 +17,7 @@ private enum SmokePhase: String {
     case appIntents = "app-intents"
     case settings = "settings"
     case listerSearch = "lister-search"
+    case networkConnect = "network-connect"
 }
 
 private struct OwnedSmokeHome {
@@ -148,7 +149,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|search|utility-dialogs|app-intents|settings|lister-search]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|search|utility-dialogs|app-intents|settings|lister-search|network-connect]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -168,6 +169,13 @@ enum WscommanderAppSmoke {
         defer { ownedHome.remove(using: FileManager.default) }
         do {
             let home = ownedHome.canonicalURL
+            if requestedPhase == .networkConnect {
+                let application = NSApplication.shared
+                application.setActivationPolicy(.regular)
+                try runNetworkConnectSmoke(home: home)
+                print("SMOKE PHASE PASS: network-connect")
+                return 0
+            }
             let fixture = home.appendingPathComponent("Fixtures", isDirectory: true)
             let leftLocation = fixture.appendingPathComponent("left", isDirectory: true)
             let rightLocation = fixture.appendingPathComponent("right", isDirectory: true)
@@ -256,7 +264,6 @@ enum WscommanderAppSmoke {
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
             if requestedPhase == nil { try runBatchRenameEndToEndSmoke(home: home) }
-            if requestedPhase != .quickFilter { try runNetworkNearbySmoke() }
             let smoke = AppKitSmoke(application: application, appDelegate: appDelegate, leftPath: leftLocation,
                                     rightPath: rightLocation, targetPath: targetLocation,
                                     archiveURL: archiveURL, tarGzipArchiveURL: tarGzipArchiveURL,
@@ -7981,49 +7988,75 @@ private final class FakeNearbyServiceBrowser: NearbyServiceBrowsing {
 }
 
 @MainActor
-private func runNetworkNearbySmoke() throws {
+private final class PendingNearbyServiceBrowser: NearbyServiceBrowsing {
+    let records = [
+        BonjourServiceRecord(name: "nas920", domain: "local.", type: .smb),
+        BonjourServiceRecord(name: "nas920", domain: "local.", type: .sftp)
+    ]
+    private var pending: [CheckedContinuation<ResolvedNearbyService, Error>] = []
+    private(set) var requestCount = 0
+    private(set) var completedCount = 0
+    private(set) var stopped = false
+
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) { update(records) }
+    func stop() { stopped = true }
+
+    func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService {
+        requestCount += 1
+        let resolved = try await withCheckedThrowingContinuation { pending.append($0) }
+        completedCount += 1
+        return resolved
+    }
+
+    func releaseNext(host: String, port: UInt16) throws {
+        guard !pending.isEmpty else { throw smokeError("The fake Bonjour resolver had no pending continuation to release.") }
+        pending.removeFirst().resume(returning: ResolvedNearbyService(host: host, port: port))
+    }
+}
+
+private final class SmokeMountCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedCount = 0
+
+    func recordMount() {
+        lock.lock()
+        storedCount += 1
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedCount
+    }
+}
+
+@MainActor
+private func runNetworkConnectSmoke(home: URL) throws {
     guard let executableURL = Bundle.main.executableURL,
           let appBundle = Bundle(url: executableURL.deletingLastPathComponent().appendingPathComponent("Wscommander.app")),
           let info = appBundle.infoDictionary,
           info["NSLocalNetworkUsageDescription"] as? String != nil,
           (info["NSBonjourServices"] as? [String]) == BonjourServerProtocol.allCases.map(\.rawValue) else {
-        throw NSError(domain: "WscommanderNearbySmoke", code: 1,
-                      userInfo: [NSLocalizedDescriptionKey: "The app bundle is missing local-network privacy keys or Bonjour service declarations."])
+        throw smokeError("The app bundle is missing local-network privacy keys or Bonjour service declarations.")
     }
-    let fake = FakeNearbyServiceBrowser()
+
+    let fixtureDirectory = home.appendingPathComponent("NetworkConnect", isDirectory: true)
+    try FileManager.default.createDirectory(at: fixtureDirectory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: fixtureDirectory) }
+    let recentStore = RecentServersStore(fileURL: fixtureDirectory.appendingPathComponent("recent.json"))
+    try recentStore.record(try NetworkServerAddress("smb://recent.example/"))
+
+    let fake = PendingNearbyServiceBrowser()
+    let mountCounter = SmokeMountCounter()
     let controller = NetworkConnectionWindowController(
-        recentStore: RecentServersStore(fileURL: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)),
-        mountOperation: { _, _ in [] }, nearbyBrowser: fake
+        recentStore: recentStore,
+        mountOperation: { _, _ in
+            mountCounter.recordMount()
+            return []
+        },
+        nearbyBrowser: fake
     )
-    let sheetParent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 280),
-                               styleMask: [.titled], backing: .buffered, defer: false)
-    sheetParent.makeKeyAndOrderFront(nil)
-    defer { sheetParent.close() }
-    controller.present(asSheetFor: sheetParent)
-    guard let content = controller.window?.contentView,
-          let browse = findSmokeView("network-browse-nearby", in: content) as? NSButton,
-          let table = findSmokeView("network-nearby-servers", in: content) as? NSTableView else {
-        throw NSError(domain: "WscommanderNearbySmoke", code: 2,
-                      userInfo: [NSLocalizedDescriptionKey: "Connect to Server did not expose the injected Nearby controls."])
-    }
-    browse.performClick(nil)
-    let deadline = Date().addingTimeInterval(5)
-    while table.numberOfRows != 2 && Date() < deadline {
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
-    }
-    guard table.numberOfRows == 2 else {
-        throw NSError(domain: "WscommanderNearbySmoke", code: 3,
-                      userInfo: [NSLocalizedDescriptionKey: "The fake Bonjour browser results were not published into the Nearby list."])
-    }
-    table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
-    let smbDeadline = Date().addingTimeInterval(5)
-    while controller.addressField.stringValue.isEmpty && Date() < smbDeadline {
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
-    }
-    guard controller.addressField.stringValue == "smb://smb.example.local/" else {
-        throw NSError(domain: "WscommanderNearbySmoke", code: 4,
-                      userInfo: [NSLocalizedDescriptionKey: "Selecting the fake SMB result did not fill its resolved URL."])
-    }
     var remoteController: RemoteConnectionWindowController?
     controller.onRemoteServiceSelected = { type, resolved in
         let remote = RemoteConnectionWindowController(profiles: [])
@@ -8031,28 +8064,149 @@ private func runNetworkNearbySmoke() throws {
         remoteController = remote
         remote.showWindow(nil)
     }
-    table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
-    let sftpDeadline = Date().addingTimeInterval(5)
-    while remoteController == nil && Date() < sftpDeadline {
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    let sheetParent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 620, height: 540),
+                               styleMask: [.titled], backing: .buffered, defer: false)
+    sheetParent.makeKeyAndOrderFront(nil)
+    defer {
+        remoteController?.close()
+        controller.window?.close()
+        sheetParent.close()
     }
-    guard let remoteController, let remoteContent = remoteController.window?.contentView,
-          (findSmokeView("remote-host", in: remoteContent) as? NSTextField)?.stringValue == "sftp.example.local",
-          (findSmokeView("remote-port", in: remoteContent) as? NSTextField)?.stringValue == "2222" else {
-        throw NSError(domain: "WscommanderNearbySmoke", code: 5,
-                      userInfo: [NSLocalizedDescriptionKey: "Selecting the fake SFTP result did not open a prefilled remote connection window."])
+    controller.present(asSheetFor: sheetParent)
+    guard let content = controller.window?.contentView,
+          let browse = findSmokeView("network-browse-nearby", in: content) as? NSButton,
+          let table = findSmokeView("network-nearby-servers", in: content) as? NSTableView,
+          let servicePicker = findSmokeView("network-nearby-services", in: content) as? NSPopUpButton else {
+        throw smokeError("Connect to Server did not expose the injected Nearby controls.")
+    }
+    guard controller.addressField.stringValue.isEmpty,
+          !controller.connectButton.isEnabled,
+          controller.validationMessage.stringValue.isEmpty else {
+        throw smokeError("An empty Connect to Server address did not start in a clean, disabled state.")
+    }
+
+    func waitFor(_ condition: () -> Bool, failure: String) throws {
+        let deadline = Date().addingTimeInterval(3)
+        while !condition() && Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        guard condition() else { throw smokeError(failure) }
+    }
+
+    func selectServerAndWaitForRequest(_ expectedRequestCount: Int) throws {
+        table.deselectAll(nil)
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        try waitFor({ fake.requestCount == expectedRequestCount },
+                    failure: "Selecting a nearby SMB server did not start resolution request \(expectedRequestCount).")
+    }
+
+    func releaseAndDrain(_ expectedCompletionCount: Int, host: String, port: UInt16) throws {
+        try fake.releaseNext(host: host, port: port)
+        try waitFor({ fake.completedCount >= expectedCompletionCount },
+                    failure: "Nearby resolution request \(expectedCompletionCount) did not resume.")
+        let deadline = Date().addingTimeInterval(0.05)
+        while Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+    }
+
+    browse.performClick(nil)
+    try waitFor({ table.numberOfRows == 1 }, failure: "The fake nas920 result was not published to Nearby.")
+
+    try selectServerAndWaitForRequest(1)
+    let typedAddress = "smb://typed.example/"
+    controller.addressField.stringValue = typedAddress
+    controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification,
+                                                 object: controller.addressField))
+    guard controller.parsedAddress?.url.absoluteString == typedAddress,
+          controller.connectButton.isEnabled,
+          controller.validationMessage.stringValue.isEmpty else {
+        throw smokeError("Typing a valid address did not replace the pending Nearby status.")
+    }
+    try releaseAndDrain(1, host: "stale-manual.local.", port: 445)
+    guard controller.addressField.stringValue == typedAddress,
+          controller.parsedAddress?.url.absoluteString == typedAddress,
+          controller.connectButton.isEnabled,
+          controller.validationMessage.stringValue.isEmpty else {
+        throw smokeError("A pending Nearby result overwrote the address typed by the user.")
+    }
+    print("SMOKE NETWORK ASSERT PASS: manual address survives pending resolution")
+
+    try selectServerAndWaitForRequest(2)
+    controller.recentServers.selectItem(at: 1)
+    guard let recentAction = controller.recentServers.action,
+          NSApp.sendAction(recentAction, to: controller, from: controller.recentServers) else {
+        throw smokeError("The recent-server selection action could not be delivered.")
+    }
+    let recentAddress = "smb://recent.example/"
+    guard controller.addressField.stringValue == recentAddress,
+          controller.parsedAddress?.url.absoluteString == recentAddress,
+          controller.connectButton.isEnabled,
+          controller.validationMessage.stringValue.isEmpty else {
+        throw smokeError("Selecting a recent server did not replace the pending Nearby status.")
+    }
+    try releaseAndDrain(2, host: "stale-recent.local.", port: 445)
+    guard controller.addressField.stringValue == recentAddress,
+          controller.parsedAddress?.url.absoluteString == recentAddress,
+          controller.connectButton.isEnabled,
+          controller.validationMessage.stringValue.isEmpty else {
+        throw smokeError("A pending Nearby result overwrote the selected recent server.")
+    }
+    print("SMOKE NETWORK ASSERT PASS: recent-server selection survives pending resolution")
+
+    try selectServerAndWaitForRequest(3)
+    controller.connectButton.performClick(nil)
+    try waitFor({ mountCounter.count == 1 && controller.connectButton.isEnabled },
+                failure: "Connect did not route the selected address while Nearby resolution was pending.")
+    let statusAfterConnect = controller.validationMessage.stringValue
+    guard !statusAfterConnect.isEmpty else {
+        throw smokeError("Connect did not report the injected mount result.")
+    }
+    try releaseAndDrain(3, host: "stale-connect.local.", port: 445)
+    guard controller.addressField.stringValue == recentAddress,
+          controller.parsedAddress?.url.absoluteString == recentAddress,
+          controller.validationMessage.stringValue == statusAfterConnect else {
+        throw smokeError("A pending Nearby result overwrote the address or status after Connect.")
+    }
+    print("SMOKE NETWORK ASSERT PASS: Connect cancels pending resolution before mounting")
+
+    try selectServerAndWaitForRequest(4)
+    try releaseAndDrain(4, host: "nas920.local.", port: 445)
+    guard controller.addressField.stringValue == "smb://nas920.local/",
+          controller.parsedAddress?.url.absoluteString == "smb://nas920.local/",
+          controller.connectButton.isEnabled,
+          controller.validationMessage.stringValue.isEmpty else {
+        throw smokeError("An uninterrupted nearby resolution did not fill and validate smb://nas920.local/.")
+    }
+    print("SMOKE NETWORK ASSERT PASS: uninterrupted resolution fills smb://nas920.local/")
+
+    try selectServerAndWaitForRequest(5)
+    try releaseAndDrain(5, host: "nas920.local.", port: 445)
+    servicePicker.selectItem(withTitle: "SFTP")
+    guard servicePicker.selectedItem?.title == "SFTP",
+          let serviceAction = servicePicker.action,
+          NSApp.sendAction(serviceAction, to: controller, from: servicePicker) else {
+        throw smokeError("The friendly SFTP service choice could not be selected.")
+    }
+    try waitFor({ fake.requestCount == 6 }, failure: "Selecting SFTP did not start its service resolution.")
+    try releaseAndDrain(6, host: "nas920.local.", port: 22)
+    guard controller.addressField.stringValue == "sftp://nas920.local",
+          controller.connectButton.isEnabled,
+          remoteController == nil else {
+        throw smokeError("Selecting SFTP did not fill its address without opening the remote window.")
+    }
+    controller.connectButton.performClick(nil)
+    try waitFor({ remoteController != nil && sheetParent.attachedSheet == nil },
+                failure: "Connect did not hand the resolved SFTP address to the remote connection window.")
+    guard let remoteController,
+          let remoteContent = remoteController.window?.contentView,
+          (findSmokeView("remote-host", in: remoteContent) as? NSTextField)?.stringValue == "nas920.local",
+          (findSmokeView("remote-port", in: remoteContent) as? NSTextField)?.stringValue == "22" else {
+        throw smokeError("The SFTP handoff did not prefill the host and port.")
     }
     remoteController.close()
-    controller.cancelButton.performClick(nil)
-    let dismissalDeadline = Date().addingTimeInterval(5)
-    while sheetParent.attachedSheet != nil && Date() < dismissalDeadline {
-        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
-    }
-    guard sheetParent.attachedSheet == nil, fake.startCount == 1, fake.stopped else {
-        throw NSError(domain: "WscommanderNearbySmoke", code: 6,
-                      userInfo: [NSLocalizedDescriptionKey: "Closing Connect to Server did not stop Bonjour browsing."])
-    }
-    print("SMOKE PASS: Bonjour nearby discovery used the injected fake browser and prefilled SMB/SFTP routes")
+    guard fake.stopped else { throw smokeError("Closing Connect to Server did not stop Nearby browsing.") }
+    print("SMOKE NETWORK ASSERT PASS: SFTP handoff occurs only after Connect")
 }
 @MainActor
 private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: URL) throws {

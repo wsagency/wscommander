@@ -178,6 +178,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
 
     func controlTextDidChange(_ notification: Notification) {
         guard notification.object as? NSTextField === addressField else { return }
+        cancelNearbyResolution()
         validateAddress()
     }
 
@@ -226,6 +227,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     }
 
     @objc private func selectRecentServer(_ sender: Any?) {
+        cancelNearbyResolution()
         guard let address = recentServers.selectedItem?.representedObject as? NetworkServerAddress else { return }
         addressField.stringValue = address.url.absoluteString
         validateAddress()
@@ -237,6 +239,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     }
 
     @objc private func connectClicked(_ sender: Any?) {
+        cancelNearbyResolution()
         guard mountTask == nil else { return }
         validateAddress()
         guard let address = parsedAddress else { return }
