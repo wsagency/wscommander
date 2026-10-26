@@ -124,7 +124,8 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 let capacity = try? volume.resourceValues(forKeys: [.volumeNameKey, .volumeAvailableCapacityKey])
                 let available = capacity?.volumeAvailableCapacity.map { PaneStatusModel.formatSize(Int64($0), format: sizeFormat) } ?? "?"
                 let name = capacity?.volumeName ?? volume.lastPathComponent
-                let item = addMenuItem(title: String(localized: "\(name) · \(available) free"), location: .local(volume))
+                let title = String.localizedStringWithFormat(String(localized: "%@ · %@ free"), name, available)
+                let item = addMenuItem(title: title, location: .local(volume))
                 item.image = NSWorkspace.shared.icon(forFile: volume.path)
             }
             if !mountedNetworkVolumes.isEmpty {

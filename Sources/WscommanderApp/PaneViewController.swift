@@ -56,6 +56,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private let quickLookAdapter = PaneQuickLookPreviewAdapter()
     private var locationMenuAdapter: PaneLocationMenuAdapter!
     private var tabStripAdapter: PaneTabStripAdapter!
+    private var tabStripWidthConstraint: NSLayoutConstraint?
+    private var thumbnailControlsWidthConstraint: NSLayoutConstraint?
     private var isUpdatingCollectionSelection = false
     private let status = NSTextField(labelWithString: "")
     private var scrollView: NSScrollView { fullPresentation.scrollView }
@@ -354,16 +356,20 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.edgeInsets = NSEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
         root.addSubview(stack)
+        let tabStripWidth = tabStripAdapter.view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16)
+        let thumbnailControlsWidth = thumbnailControls.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16)
+        tabStripWidthConstraint = tabStripWidth
+        thumbnailControlsWidthConstraint = thumbnailControlsWidth
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             stack.topAnchor.constraint(equalTo: root.topAnchor),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             tabStripAdapter.view.heightAnchor.constraint(equalToConstant: 26),
-            tabStripAdapter.view.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
+            tabStripWidth,
             header.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
             header.heightAnchor.constraint(equalToConstant: 28),
-            thumbnailControls.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
+            thumbnailControlsWidth,
             contentHost.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
             status.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
             status.heightAnchor.constraint(equalToConstant: 18),
@@ -450,6 +456,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         scrollView.isHidden = useCollection
         collectionScrollView.isHidden = !useCollection
         thumbnailControls.isHidden = !useCollection || tabs.activeViewMode != .thumbnails
+        if !thumbnailControls.isHidden { thumbnailControlsWidthConstraint?.isActive = true }
         applySelectionFromIDs()
     }
     private func cancelThumbnailRequests() {
@@ -1300,6 +1307,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         tabStripAdapter.render(navigations: tabs.navigations, activeIndex: tabs.activeIndex,
                                displayString: { router.displayString(for: $0) })
         tabStripAdapter.view.isHidden = tabs.navigations.count < 2
+        if !tabStripAdapter.view.isHidden { tabStripWidthConstraint?.isActive = true }
     }
     private func startWatching(_ location: PaneLocation) {
         stopWatching()
