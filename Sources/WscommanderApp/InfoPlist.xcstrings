@@ -19,6 +19,91 @@
           }
         }
       }
+    },
+    "NSDesktopFolderUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander needs access to Desktop folders so you can browse and manage their files."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander treba pristup mapama Radne površine kako biste mogli pregledavati i upravljati njihovim datotekama."
+          }
+        }
+      }
+    },
+    "NSDocumentsFolderUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander needs access to Documents folders so you can browse and manage their files."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander treba pristup mapama Dokumenti kako biste mogli pregledavati i upravljati njihovim datotekama."
+          }
+        }
+      }
+    },
+    "NSDownloadsFolderUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander needs access to Downloads folders so you can browse and manage their files."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander treba pristup mapama Preuzimanja kako biste mogli pregledavati i upravljati njihovim datotekama."
+          }
+        }
+      }
+    },
+    "NSNetworkVolumesUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander needs access to network volumes so you can browse and manage their files."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander treba pristup mrežnim volumenima kako biste mogli pregledavati i upravljati njihovim datotekama."
+          }
+        }
+      }
+    },
+    "NSRemovableVolumesUsageDescription": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander needs access to removable volumes so you can browse and manage their files."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Wscommander treba pristup uklonjivim volumenima kako biste mogli pregledavati i upravljati njihovim datotekama."
+          }
+        }
+      }
     }
   },
   "version" : "1.0"

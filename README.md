@@ -109,6 +109,27 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO
 ```
 
+## Stable local signing and file access
+
+macOS associates Files & Folders privacy grants with an app's code signature. Build with a stable signing identity to keep those grants across rebuilds. Ad-hoc builds made with `CODE_SIGNING_ALLOWED=NO` lose their grants on every rebuild because their signature is not stable.
+
+The Release build can be signed with the Developer ID identity available on this machine:
+
+```sh
+xcodebuild build \
+  -project Wscommander.xcodeproj \
+  -scheme Wscommander \
+  -configuration Release \
+  -destination 'platform=macOS' \
+  -derivedDataPath build/DerivedData \
+  CODE_SIGNING_ALLOWED=YES \
+  CODE_SIGN_STYLE=Manual \
+  'CODE_SIGN_IDENTITY=Developer ID Application: WEB rjesenja d.o.o. (5X68L55TNU)' \
+  DEVELOPMENT_TEAM=5X68L55TNU
+```
+
+For access to protected folders without per-folder prompts, grant Wscommander Full Disk Access once in **System Settings → Privacy & Security → Full Disk Access**. The app also declares localized usage descriptions for Desktop, Documents, Downloads, network volumes, and removable volumes.
+
 ## Languages
 
 Wscommander ships in English and Croatian. macOS follows the system language by default; to choose a language for Wscommander only, open **System Settings → General → Language & Region → Applications**, add Wscommander, and select English or Croatian. For a one-off Croatian launch from Terminal, use:
