@@ -111,24 +111,18 @@ xcodebuild build \
 
 ## Stable local signing and file access
 
-macOS associates Files & Folders privacy grants with an app's code signature. Build with a stable signing identity to keep those grants across rebuilds. Ad-hoc builds made with `CODE_SIGNING_ALLOWED=NO` lose their grants on every rebuild because their signature is not stable.
+macOS associates Files & Folders privacy grants with an app's code signature. A stable signature keeps grants across rebuilds; an ad-hoc build loses them on every rebuild.
 
-The Release build can be signed with the Developer ID identity available on this machine:
+Run the Release build helper from the repository root:
 
 ```sh
-xcodebuild build \
-  -project Wscommander.xcodeproj \
-  -scheme Wscommander \
-  -configuration Release \
-  -destination 'platform=macOS' \
-  -derivedDataPath build/DerivedData \
-  CODE_SIGNING_ALLOWED=YES \
-  CODE_SIGN_STYLE=Manual \
-  'CODE_SIGN_IDENTITY=Developer ID Application: WEB rjesenja d.o.o. (5X68L55TNU)' \
-  DEVELOPMENT_TEAM=5X68L55TNU
+./Scripts/build-release.sh
 ```
 
-For access to protected folders without per-folder prompts, grant Wscommander Full Disk Access once in **System Settings → Privacy & Security → Full Disk Access**. The app also declares localized usage descriptions for Desktop, Documents, Downloads, network volumes, and removable volumes.
+The script prefers an installed Apple Development identity, then a Developer ID Application identity, and accepts `--identity "<full identity name>"` to choose a specific installed identity. It prints the app path and designated code requirement. If no supported signing identity is available, it warns that the ad-hoc build will lose Files & Folders grants on each rebuild.
+
+For access to protected folders without per-folder prompts, grant Wscommander Full Disk Access once in **System Settings → Privacy & Security → Full Disk Access**. The app declares localized usage descriptions for Desktop, Documents, Downloads, network volumes, and removable volumes.
+
 
 ## Languages
 
