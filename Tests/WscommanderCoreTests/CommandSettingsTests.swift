@@ -131,6 +131,24 @@ final class KeyBindingTests: XCTestCase {
             }
         }
     }
+    func testPermanentDeleteCommandHasPresetBindingsAndNoConflicts() throws {
+        let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
+        let id = CommandID("file.deletePermanently")
+        let command = try XCTUnwrap(registry.command(id: id))
+        XCTAssertEqual(command.titleKey, "Delete Permanently…")
+        XCTAssertTrue(command.surfaces.contains(.menu))
+        XCTAssertTrue(command.surfaces.contains(.palette))
+        XCTAssertEqual(command.bindings(for: .totalCommander),
+                       [KeyBinding(key: .function(8), modifiers: [.shift], scope: .pane)])
+        XCTAssertEqual(command.bindings(for: .macOSStandard),
+                       [KeyBinding(key: .deleteBackward, modifiers: [.option, .command], scope: .pane)])
+        for preset in KeyBindingPreset.allCases {
+            let bindings = Dictionary(uniqueKeysWithValues: registry.commands.map { ($0.id, $0.bindings(for: preset)) })
+            XCTAssertFalse(KeyBindingAnalyzer.conflicts(in: bindings).contains {
+                $0.firstCommand == id || $0.secondCommand == id
+            }, "Delete Permanently conflicts in \(preset)")
+        }
+    }
 }
 
 final class CommandRegistryTests: XCTestCase {

@@ -18,6 +18,7 @@ private enum SmokePhase: String {
     case settings = "settings"
     case listerSearch = "lister-search"
     case networkConnect = "network-connect"
+    case deleteNoTrash = "delete-no-trash"
 }
 
 private struct OwnedSmokeHome {
@@ -149,7 +150,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|search|utility-dialogs|app-intents|settings|lister-search|network-connect]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|search|utility-dialogs|app-intents|settings|lister-search|network-connect|delete-no-trash]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -256,6 +257,9 @@ enum WscommanderAppSmoke {
 
 
             let appDelegate = AppDelegate()
+            appDelegate.trashCapabilityProvider = SmokeTrashCapabilityProvider(
+                noTrashRoot: targetLocation.appendingPathComponent("delete-no-trash", isDirectory: true)
+            )
             appDelegate.networkNearbyBrowserFactory = { FakeNearbyServiceBrowser() }
             appDelegate.applicationLauncher = RecordingApplicationLauncher()
             appDelegate.remoteFileSystemFactory = { profile in
@@ -284,7 +288,9 @@ enum WscommanderAppSmoke {
                     defaultLocation: .local(leftLocation)
                 )
             }
-            try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
+            if requestedPhase != .deleteNoTrash {
+                try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
+            }
             guard hasNoNewCommandFiles() else {
                 fputs("SMOKE FAIL: a wscommander-command-*.command file was created in the temporary directory.\n", stderr)
                 return 1
@@ -595,6 +601,7 @@ private final class AppKitSmoke {
     private var didRequestTermination = false
     private var terminationOperationTable: NSTableView?
     private(set) var succeeded = false
+    private var isRunningDeleteNoTrashSmoke = false
     private var utilityModalAutomationTimer: Timer?
     private var utilityPromptAnswers: [String] = []
     private var externalOpenStage = 0
@@ -699,6 +706,156 @@ private final class AppKitSmoke {
         }
 
     }
+    private func runDeleteNoTrashSmoke(timer: Timer) throws {
+        guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
+              let pane = appDelegate.leftPane,
+              let content = window.contentView,
+              let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self) else {
+            throw smokeFailure("Main window, left pane, or file table was unavailable.")
+        }
+        let noTrashDirectory = targetPath.appendingPathComponent("delete-no-trash", isDirectory: true)
+        let noTrashFile = noTrashDirectory.appendingPathComponent("fixture-no-trash.txt")
+        let normalFile = targetPath.appendingPathComponent("fixture-permanent.txt")
+        try FileManager.default.createDirectory(at: noTrashDirectory, withIntermediateDirectories: true)
+        try Data("no trash fixture".utf8).write(to: noTrashFile)
+        try Data("permanent fixture".utf8).write(to: normalFile)
+        defer {
+            try? FileManager.default.removeItem(at: noTrashDirectory)
+            try? FileManager.default.removeItem(at: normalFile)
+        }
+
+        func waitFor(_ description: String, timeout: TimeInterval = 8,
+                     condition: () -> Bool) throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if condition() { return }
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+                _ = RunLoop.main.run(mode: .modalPanel, before: Date().addingTimeInterval(0.05))
+            }
+            throw smokeFailure("Timed out waiting for \(description).")
+        }
+        func select(_ name: String, in directory: URL) throws {
+            let generation = pane.listingSnapshot.generation
+            pane.goToLocation(.local(directory))
+            guard awaitListing(pane, after: generation, timeout: 8,
+                               matching: { $0.location == .local(directory) }) != nil else {
+                throw smokeFailure("Pane did not load \(directory.lastPathComponent).")
+            }
+            guard let row = rowIndex(named: name, in: table) else {
+                throw smokeFailure("Fixture \(name) did not appear in the pane.")
+            }
+            pane.onActivate?()
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            pane.selectEntries(named: [name])
+            window.makeFirstResponder(table)
+            guard pane.selectedEntries.contains(where: { $0.name == name }) else {
+                throw smokeFailure("Fixture \(name) could not be selected.")
+            }
+        }
+        func sendF8(_ modifiers: NSEvent.ModifierFlags = []) {
+            table.keyDown(with: functionMenuEvent("\u{F70B}", keyCode: 100, modifiers: modifiers, window: window))
+        }
+        func confirmationSheet(for name: String) throws -> NSWindow {
+            try waitFor("Delete \(name) confirmation sheet") {
+                guard let sheet = window.attachedSheet, let view = sheet.contentView else { return false }
+                return containsLabel("Delete “\(name)” immediately?", in: view)
+            }
+            guard let sheet = window.attachedSheet, let view = sheet.contentView,
+                  let delete = findButton(view, title: "Delete"),
+                  let cancel = findButton(view, title: "Cancel"),
+                  delete.hasDestructiveAction,
+                  cancel.keyEquivalent == "\u{1b}" else {
+                throw smokeFailure("Delete \(name) sheet did not expose destructive Delete and Escape Cancel buttons.")
+            }
+            return sheet
+        }
+        func resultSummary(for name: String) throws -> (NSWindow, String) {
+            try waitFor("operation result for \(name)", timeout: 20) {
+                window.attachedSheet?.contentView != nil
+            }
+            guard let sheet = window.attachedSheet, let view = sheet.contentView else {
+                throw smokeFailure("Operation summary sheet disappeared before it could be inspected.")
+            }
+            func labels(in view: NSView) -> [String] {
+                let ownLabels = (view as? NSTextField).map { [$0.stringValue] } ?? []
+                return ownLabels + view.subviews.flatMap(labels(in:))
+            }
+            let text = labels(in: view).joined(separator: "\n")
+            guard containsLabel("Operation complete", in: view)
+                    || containsLabel("Operation finished with issues", in: view) else {
+                throw smokeFailure("Expected an operation result sheet for \(name); got \(text)")
+            }
+            let occurrences = text.components(separatedBy: name).count - 1
+            guard occurrences == 1 else {
+                throw smokeFailure("Result line named \(name) \(occurrences) times; expected exactly once: \(text)")
+            }
+            return (sheet, text)
+        }
+        func dismissSummary(_ sheet: NSWindow) throws {
+            guard let view = sheet.contentView,
+                  let acknowledge = findView(view, identifier: "operation-summary-acknowledge", as: NSButton.self) else {
+                throw smokeFailure("Operation summary did not expose its acknowledgement button.")
+            }
+            acknowledge.performClick(nil)
+            try waitFor("operation summary dismissal") { window.attachedSheet == nil }
+        }
+        func isInTrash(_ name: String, appropriateFor item: URL) -> Bool {
+            guard let trash = try? FileManager.default.url(for: .trashDirectory, in: .userDomainMask,
+                                                           appropriateFor: item, create: false),
+                  let enumerator = FileManager.default.enumerator(at: trash, includingPropertiesForKeys: nil) else {
+                return false
+            }
+            return enumerator.compactMap { $0 as? URL }.contains { $0.lastPathComponent == name }
+        }
+
+        try select(noTrashFile.lastPathComponent, in: noTrashDirectory)
+        sendF8()
+        let cancelledSheet = try confirmationSheet(for: noTrashFile.lastPathComponent)
+        findButton(cancelledSheet.contentView!, title: "Cancel")?.performClick(nil)
+        try waitFor("Cancel to dismiss the no-Trash confirmation") { window.attachedSheet == nil }
+        guard FileManager.default.fileExists(atPath: noTrashFile.path) else {
+            throw smokeFailure("Cancel removed the no-Trash fixture.")
+        }
+        print("SMOKE ASSERT PASS: F8 Cancel kept the no-Trash fixture.")
+
+        try select(noTrashFile.lastPathComponent, in: noTrashDirectory)
+        sendF8()
+        let noTrashSheet = try confirmationSheet(for: noTrashFile.lastPathComponent)
+        findButton(noTrashSheet.contentView!, title: "Delete")?.performClick(nil)
+        try waitFor("permanent deletion of the no-Trash fixture") {
+            !FileManager.default.fileExists(atPath: noTrashFile.path)
+        }
+        let noTrashSummary = try resultSummary(for: noTrashFile.lastPathComponent)
+        guard !isInTrash(noTrashFile.lastPathComponent, appropriateFor: noTrashFile) else {
+            throw smokeFailure("The no-Trash fixture appeared in the Trash.")
+        }
+        print("SMOKE ASSERT PASS: F8 Delete removed the no-Trash fixture permanently.")
+        print("SMOKE RESULT LINE: \(noTrashSummary.1.replacingOccurrences(of: "\n", with: " | "))")
+        try dismissSummary(noTrashSummary.0)
+
+        try select(normalFile.lastPathComponent, in: targetPath)
+        sendF8([.shift])
+        let permanentSheet = try confirmationSheet(for: normalFile.lastPathComponent)
+        findButton(permanentSheet.contentView!, title: "Delete")?.performClick(nil)
+        try waitFor("Shift+F8 permanent deletion of a normal-volume fixture") {
+            !FileManager.default.fileExists(atPath: normalFile.path)
+        }
+        let normalSummary = try resultSummary(for: normalFile.lastPathComponent)
+        guard !isInTrash(normalFile.lastPathComponent, appropriateFor: normalFile) else {
+            throw smokeFailure("Shift+F8 moved the normal-volume fixture to the Trash.")
+        }
+        print("SMOKE ASSERT PASS: Shift+F8 confirmed and deleted the normal-volume fixture permanently.")
+        print("SMOKE RESULT LINE: \(normalSummary.1.replacingOccurrences(of: "\n", with: " | "))")
+        try dismissSummary(normalSummary.0)
+
+        _ = timer
+    }
+
+    private func smokeFailure(_ message: String) -> NSError {
+        NSError(domain: "WscommanderAppSmoke.DeleteNoTrash", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: message])
+    }
+
     private func beginPaneStatusReadinessPhase() {
         let pane = appDelegate.leftPane!
         paneStatusGeneration = pane.listingSnapshot.generation
@@ -792,6 +949,24 @@ private final class AppKitSmoke {
     }
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
+        if requestedPhase == .deleteNoTrash {
+            recordSmokePhase("delete-no-trash")
+            guard !isRunningDeleteNoTrashSmoke else { return }
+            isRunningDeleteNoTrashSmoke = true
+            do {
+                try runDeleteNoTrashSmoke(timer: timer)
+                finishSmokePhase()
+                succeeded = true
+                print("SMOKE PHASE PASS: delete-no-trash confirmation, cancellation, permanent deletion, and result line")
+                fflush(stdout)
+                timer.invalidate()
+                utilityModalAutomationTimer?.invalidate()
+                stopApplication()
+            } catch {
+                fail("Delete-no-trash phase failed: \(error.localizedDescription)", timer: timer)
+            }
+            return
+        }
         if requestedPhase == .listerSearch {
             recordSmokePhase("lister-search")
             guard appDelegate.commandDispatcher != nil, !isRunningListerSearchSmoke else { return }
@@ -8283,5 +8458,17 @@ private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: U
     guard controller.navigateInspector(toOffset: "0x10"),
           waitFor({ (status.stringValue.contains("Byte offset 16") || status.stringValue.contains("Pomak bajta 16")) && hexTable.selectedRow == 1 }) else {
         throw smokeError("Lister Go to Offset did not scroll to hexadecimal offset 0x10.")
+    }
+}
+private struct SmokeTrashCapabilityProvider: TrashCapabilityProviding {
+    let noTrashRoot: URL
+
+    func trashDirectory(for itemURL: URL) throws -> URL {
+        let root = noTrashRoot.standardizedFileURL.path
+        let path = itemURL.standardizedFileURL.path
+        if path == root || path.hasPrefix(root + "/") {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+        }
+        return try SystemTrashCapabilityProvider().trashDirectory(for: itemURL)
     }
 }

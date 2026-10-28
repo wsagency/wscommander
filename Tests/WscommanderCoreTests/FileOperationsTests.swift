@@ -990,6 +990,68 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
     }
 
+    func testDeleteSelectionGroupsTrashAndImmediateItemsUsingInjectedCapabilityProvider() throws {
+        let fixture = try Fixture()
+        let trashURL = fixture.root.appendingPathComponent("trash-capable.txt")
+        let immediateURL = fixture.root.appendingPathComponent("immediate.txt")
+        let remote = PaneEntryReference.remote(profileID: "remote", path: "folder/remote.txt")
+        let groups = DeleteSelectionGrouping.group(
+            [.local(trashURL), .local(immediateURL), remote],
+            using: FixtureTrashCapabilityProvider(trashCapableNames: ["trash-capable.txt"])
+        )
+
+        XCTAssertEqual(groups.trash, [.local(trashURL)])
+        XCTAssertEqual(groups.immediate, [.local(immediateURL), remote])
+        XCTAssertFalse(groups.immediateVolumeNames.isEmpty)
+    }
+
+    func testOperationResultLineFormatsNameOnceBeforeStatusAndReason() {
+        XCTAssertEqual(
+            OperationResultLineFormatter.format(
+                name: "movie.mkv", status: "Failed", reason: "“movie.mkv” couldn't be moved to the Trash."
+            ),
+            "movie.mkv — Failed: this item couldn't be moved to the Trash."
+        )
+    }
+    func testTrashUnsupportedFailureExplainsPermanentDeleteWithoutRepeatingFilename() throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("fixture.mkv")
+        let unsupported = NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+
+        let message = try XCTUnwrap(TrashOperationFailure.noTrashMessage(for: unsupported, itemURL: source))
+
+        XCTAssertTrue(message.contains("doesn't have a Trash"))
+        XCTAssertTrue(message.contains("Delete Permanently"))
+        XCTAssertFalse(message.contains(source.lastPathComponent))
+        XCTAssertNil(TrashOperationFailure.noTrashMessage(
+            for: NSError(domain: NSCocoaErrorDomain, code: NSFileWriteNoPermissionError),
+            itemURL: source
+        ))
+    }
+
+    func testPermanentPaneDeletionReportsTheDeletedItem() async throws {
+        let fixture = try Fixture()
+        let source = fixture.root.appendingPathComponent("deleted-once.txt")
+        try Data("delete fixture".utf8).write(to: source)
+        let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: []))
+
+        let report = await operations.perform(.delete([.local(source)]))
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(report.items.count, 1)
+        XCTAssertEqual(report.items.first?.source, .local(source))
+        XCTAssertEqual(report.items.first?.outcome, .completed)
+    }
+}
+private struct FixtureTrashCapabilityProvider: TrashCapabilityProviding {
+    let trashCapableNames: Set<String>
+
+    func trashDirectory(for itemURL: URL) throws -> URL {
+        guard trashCapableNames.contains(itemURL.lastPathComponent) else {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+        }
+        return URL(fileURLWithPath: "/fixture-trash")
+    }
 }
 
 private func aclDescription(_ descriptor: Int32) -> String? {

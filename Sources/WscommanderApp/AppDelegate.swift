@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private let remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     private var operationPresenter = FileOperationPresenter()
+    var trashCapabilityProvider: any TrashCapabilityProviding = SystemTrashCapabilityProvider()
     private var operationPresentationCoordinator = OperationPresentationCoordinator()
     var showHiddenFiles = false
     private var activePaneIndex = 0
@@ -1689,44 +1690,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func trashSelection() {
+        deleteSelection(permanently: false)
+    }
+
+    func deletePermanentlySelection() {
+        deleteSelection(permanently: true)
+    }
+
+    private func deleteSelection(permanently: Bool) {
         let selected = activePane.selectedEntries
-        guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to delete.")); return }
+        guard !selected.isEmpty else {
+            activePane.setStatus(String(localized: "Select one or more items to delete."))
+            return
+        }
         if case .archive = activePane.navigation.location,
            !activePane.currentCapabilities.contains(.delete) {
             activePane.setStatus(String(localized: "Archives are read-only."))
             return
         }
-        let pane = activePane
-        let location = pane.navigation.location
+        let references = selected.map(\.reference)
         let settings = settingsCoordinator.settings
-        let isLocalLocation: Bool
-        if case .local = location { isLocalLocation = true } else { isLocalLocation = false }
-        let usesTrash = settings.operations.deleteBehavior == .trash && isLocalLocation
-        let requiresConfirmation = settings.general.confirmDestructiveOperations
-            || (!usesTrash && settings.operations.confirmPermanentDelete)
-        let performDelete = { [weak self] in
+        let localPane: Bool
+        if case .local = activePane.navigation.location { localPane = true } else { localPane = false }
+        let useTrash = !permanently && settings.operations.deleteBehavior == .trash && localPane
+        let groups = useTrash
+            ? DeleteSelectionGrouping.group(references, using: trashCapabilityProvider)
+            : DeleteSelectionGroups(trash: [], immediate: references, immediateVolumeNames: [])
+
+        let deleteImmediately = { [weak self] in
             guard let self else { return }
-            if usesTrash {
-                let urls = pane.localURLs(for: selected)
-                guard urls.count == selected.count else { return }
-                self.run(.trash(sources: urls))
-            } else {
-                self.run(PaneOperation.delete(selected.map(\.reference)))
+            if !groups.trash.isEmpty {
+                let urls = groups.trash.compactMap { reference -> URL? in
+                    guard case .local(let url) = reference else { return nil }
+                    return url
+                }
+                if urls.count == groups.trash.count { self.run(.trash(sources: urls)) }
             }
+            if !groups.immediate.isEmpty { self.run(PaneOperation.delete(groups.immediate)) }
         }
-        guard requiresConfirmation else { performDelete(); return }
+
+        if !groups.immediate.isEmpty {
+            let shouldConfirm = permanently || !groups.immediateVolumeNames.isEmpty
+                || settings.general.confirmDestructiveOperations || settings.operations.confirmPermanentDelete
+            guard shouldConfirm else { deleteImmediately(); return }
+            confirmImmediateDeletion(groups.immediate, volumeNames: groups.immediateVolumeNames,
+                                     onDelete: deleteImmediately)
+            return
+        }
+
+        let shouldConfirmTrash = settings.general.confirmDestructiveOperations
+        guard shouldConfirmTrash else { deleteImmediately(); return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = usesTrash
-            ? String.localizedStringWithFormat(String(localized: "Move %1$lld items to Trash?"), Int64(selected.count))
-            : String.localizedStringWithFormat(String(localized: "Permanently delete %1$lld items?"), Int64(selected.count))
-        alert.informativeText = usesTrash
-            ? String(localized: "Items can be restored from Trash.")
-            : String(localized: "This cannot be undone.")
-        alert.addButton(withTitle: usesTrash ? String(localized: "Move to Trash") : String(localized: "Permanently delete"))
-        alert.addButton(withTitle: String(localized: "Cancel"))
+        alert.messageText = selected.count == 1
+            ? String.localizedStringWithFormat(String(localized: "Move “%1$@” to Trash?"), selected[0].name)
+            : String.localizedStringWithFormat(String(localized: "Move %1$lld items to Trash?"), Int64(selected.count))
+        alert.informativeText = String(localized: "Items can be restored from Trash.")
+        alert.addButton(withTitle: String(localized: "Move to Trash"))
+        alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
         alert.beginSheetModal(for: window) { response in
-            if response == .alertFirstButtonReturn { performDelete() }
+            if response == .alertFirstButtonReturn { deleteImmediately() }
+        }
+    }
+
+    private func confirmImmediateDeletion(
+        _ sources: [PaneEntryReference],
+        volumeNames: [String],
+        onDelete: @escaping () -> Void
+    ) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = sources.count == 1
+            ? String.localizedStringWithFormat(
+                String(localized: "Delete “%1$@” immediately?"),
+                deleteName(sources[0])
+            )
+            : String.localizedStringWithFormat(
+                String(localized: "Delete %1$lld items immediately?"),
+                Int64(sources.count)
+            )
+        if volumeNames.count == 1 {
+            alert.informativeText = String.localizedStringWithFormat(
+                String(localized: "The volume “%1$@” doesn't have a Trash, so these items will be deleted immediately. You can't undo this action."),
+                volumeNames[0]
+            )
+        } else {
+            alert.informativeText = String(localized: "These items will be deleted immediately. You can't undo this action.")
+        }
+        let deleteButton = alert.addButton(withTitle: String(localized: "Delete"))
+        deleteButton.hasDestructiveAction = true
+        alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertFirstButtonReturn { onDelete() }
+        }
+    }
+
+    private func deleteName(_ reference: PaneEntryReference) -> String {
+        switch reference {
+        case .local(let url): url.lastPathComponent
+        case .archive(_, let path), .remote(_, let path): (path as NSString).lastPathComponent
         }
     }
     private func run(_ operation: PaneOperation, afterRefresh: ((PaneOperationReport) -> Void)? = nil) {

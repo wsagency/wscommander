@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Detect volumes without a Trash before F8 queues work and confirm immediate deletion; add Delete Permanently… (Shift+F8 / ⌥⌘⌫), clearer runtime Trash failures, and non-duplicated operation result lines.
 - Reworked pane headers and single-tab visibility; corrected volume-root matching, real network-mount filtering, and volume-menu titles and icons.
 - Kept navigation and function keys out of the pane quick filter, enabled Option-produced characters, and made Backspace, Escape, and Space honor filter state.
 - Fixed the initial main-window pane split so both panes remain evenly sized.

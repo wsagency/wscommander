@@ -17,6 +17,7 @@ extension AppDelegate {
         dispatcher.register("file.removeDownload") { [weak self] _ in self?.removeSelectedUbiquitousDownloads() }
         dispatcher.register("file.createFolder") { [weak self] _ in self?.createFolder() }
         dispatcher.register("file.trash") { [weak self] _ in self?.trashSelection() }
+        dispatcher.register("file.deletePermanently") { [weak self] _ in self?.deletePermanentlySelection() }
         dispatcher.register("file.edit") { [weak self] _ in self?.editSelectedFile(nil) }
         dispatcher.register("file.newTextFile") { [weak self] _ in self?.createTextFile(nil) }
         dispatcher.register("file.revealFinder") { [weak self] _ in self?.revealInFinder(nil) }

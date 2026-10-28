@@ -124,7 +124,8 @@ final class OperationPresentationCoordinator {
                 case .cancelled:
                     return String.localizedStringWithFormat(String(localized: "%1$@ — Cancelled"), name)
                 case .failed(let reason):
-                    return String.localizedStringWithFormat(String(localized: "%1$@ — Failed: %2$@"), name, reason)
+                    let cleanedReason = OperationResultLineFormatter.reasonWithoutRepeatedName(name, from: reason)
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Failed: %2$@"), name, cleanedReason)
                 case .partialOutput(let path, let reason):
                     let location = path?.path ?? String(localized: "unknown location")
                     return String.localizedStringWithFormat(
@@ -158,8 +159,12 @@ final class OperationPresentationCoordinator {
                     return String.localizedStringWithFormat(String(localized: "%1$@ — Skipped"), name)
                 case .cancelled:
                     return String.localizedStringWithFormat(String(localized: "%1$@ — Cancelled"), name)
-                case .failed(let message), .unsupported(let message):
-                    return String.localizedStringWithFormat(String(localized: "%1$@ — %2$@"), name, message)
+                case .failed(let message):
+                    let cleanedMessage = OperationResultLineFormatter.reasonWithoutRepeatedName(name, from: message)
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Failed: %2$@"), name, cleanedMessage)
+                case .unsupported(let message):
+                    let cleanedMessage = OperationResultLineFormatter.reasonWithoutRepeatedName(name, from: message)
+                    return String.localizedStringWithFormat(String(localized: "%1$@ — Unsupported: %2$@"), name, cleanedMessage)
                 }
             }
             let hasFailure = report.items.contains { item in

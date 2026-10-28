@@ -109,6 +109,68 @@ public struct DarwinFileSystemCapabilities: FileSystemCapabilities {
         throw CorePOSIXError(code: code, path: source.path)
     }
 }
+public protocol TrashCapabilityProviding: Sendable {
+    func trashDirectory(for itemURL: URL) throws -> URL
+}
+
+public struct SystemTrashCapabilityProvider: TrashCapabilityProviding {
+    public init() {}
+
+    public func trashDirectory(for itemURL: URL) throws -> URL {
+        try FileManager.default.url(for: .trashDirectory, in: .userDomainMask,
+                                    appropriateFor: itemURL, create: false)
+    }
+}
+
+public struct DeleteSelectionGroups: Sendable, Equatable {
+    public let trash: [PaneEntryReference]
+    public let immediate: [PaneEntryReference]
+    public let immediateVolumeNames: [String]
+
+    public init(trash: [PaneEntryReference], immediate: [PaneEntryReference], immediateVolumeNames: [String]) {
+        self.trash = trash
+        self.immediate = immediate
+        self.immediateVolumeNames = immediateVolumeNames
+    }
+}
+
+public enum DeleteSelectionGrouping {
+    public static func group(_ sources: [PaneEntryReference], using provider: any TrashCapabilityProviding) -> DeleteSelectionGroups {
+        var trash: [PaneEntryReference] = []
+        var immediate: [PaneEntryReference] = []
+        var volumeNames: [String] = []
+        for source in sources {
+            guard case .local(let url) = source else {
+                immediate.append(source)
+                continue
+            }
+            do {
+                _ = try provider.trashDirectory(for: url)
+                trash.append(source)
+            } catch {
+                immediate.append(source)
+                let volumeName = mountedVolumeName(for: url)
+                    ?? url.deletingLastPathComponent().lastPathComponent
+                if !volumeNames.contains(volumeName) { volumeNames.append(volumeName) }
+            }
+        }
+        return DeleteSelectionGroups(trash: trash, immediate: immediate, immediateVolumeNames: volumeNames)
+    }
+}
+public enum TrashOperationFailure {
+    public static func noTrashMessage(for error: Error, itemURL: URL) -> String? {
+        let error = error as NSError
+        guard error.domain == NSCocoaErrorDomain, error.code == NSFeatureUnsupportedError else { return nil }
+        let volumeName = mountedVolumeName(for: itemURL)
+            ?? itemURL.deletingLastPathComponent().lastPathComponent
+        return String.localizedStringWithFormat(
+            String(localized: "The volume “%1$@” doesn't have a Trash. Use Delete Permanently… to delete this item."),
+            volumeName
+        )
+    }
+}
+
+
 
 public enum FileOperation: Sendable {
     case copy(sources: [URL], destinationDirectory: URL)
@@ -577,7 +639,14 @@ public struct LocalFileOperations: FileOperations {
         } catch is CancellationError {
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .cancelled)
         } catch {
-            let outcome = replacementDestination.map { _ in replacementFailure(item.destination!, error: error) } ?? .failed(error.localizedDescription)
+            let message: String
+            if case .trash = item.kind, let source = item.source,
+               let noTrashMessage = TrashOperationFailure.noTrashMessage(for: error, itemURL: source) {
+                message = noTrashMessage
+            } else {
+                message = error.localizedDescription
+            }
+            let outcome = replacementDestination.map { _ in replacementFailure(item.destination!, error: error) } ?? .failed(message)
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: outcome)
         }
 
@@ -1255,6 +1324,22 @@ private enum OperationFailure: Error, LocalizedError {
         case .destinationInsideSource: return String(localized: "A directory cannot be copied, moved, or renamed into its own descendant.", bundle: .main, comment: "File operation error when a directory is targeted inside itself.")
         }
     }
+}
+
+
+private func mountedVolumeName(for url: URL) -> String? {
+    let path = url.standardizedFileURL.path
+    var bestMatch: URL?
+    for volume in FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: nil) ?? [] {
+        let volumePath = volume.standardizedFileURL.path
+        let containsPath = path == volumePath
+            || (volumePath == "/" ? path.hasPrefix("/") : path.hasPrefix(volumePath + "/"))
+        if containsPath && (bestMatch == nil || volumePath.count > bestMatch!.path.count) {
+            bestMatch = volume
+        }
+    }
+    guard let name = bestMatch?.lastPathComponent, !name.isEmpty, name != "/" else { return nil }
+    return name
 }
 
 

@@ -1,6 +1,21 @@
 import Foundation
 import Darwin
 
+public enum OperationResultLineFormatter {
+    public static func format(name: String, status: String, reason: String? = nil) -> String {
+        let result = reason.map { "\(status): \(reasonWithoutRepeatedName(name, from: $0))" } ?? status
+        return "\(name) — \(result)"
+    }
+
+    public static func reasonWithoutRepeatedName(_ name: String, from reason: String) -> String {
+        let replacement = String(localized: "this item")
+        return reason
+            .replacingOccurrences(of: "“\(name)”", with: replacement)
+            .replacingOccurrences(of: "“\(name)\"", with: replacement)
+            .replacingOccurrences(of: "\"\(name)\"", with: replacement)
+    }
+}
+
 public enum PaneOperationKind: Sendable { case copy, move, rename, createDirectory, delete, extractFromArchive, pack }
 
 public struct PaneOperation: Sendable {
@@ -191,6 +206,7 @@ public struct PaneFileOperations: Sendable {
                         _ = try await modifyArchive(archiveURL, format: format, plan: plan)
                     }
                     progress(reporter.completed(index: index + 1, path: label(source)))
+                    results.append(.init(source: source, destination: nil, outcome: .completed))
                 }
             case .pack:
                 guard let destination = operation.destination, let name = operation.name else {
