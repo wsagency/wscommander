@@ -32,7 +32,7 @@ done <<< "$identity_output"
 
 identity=""
 if [[ -n "$identity_override" ]]; then
-    for candidate in "${identities[@]}"; do
+    for candidate in ${identities[@]+"${identities[@]}"}; do
         if [[ "$candidate" == "$identity_override" ]]; then
             identity="$candidate"
             break
@@ -44,7 +44,7 @@ if [[ -n "$identity_override" ]]; then
     fi
 else
     for prefix in 'Apple Development: ' 'Developer ID Application: '; do
-        for candidate in "${identities[@]}"; do
+        for candidate in ${identities[@]+"${identities[@]}"}; do
             if [[ "$candidate" == "$prefix"* ]]; then
                 identity="$candidate"
                 break 2
