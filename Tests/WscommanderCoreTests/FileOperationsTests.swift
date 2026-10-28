@@ -990,19 +990,36 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: destination.path).isEmpty)
     }
 
-    func testDeleteSelectionGroupsTrashAndImmediateItemsUsingInjectedCapabilityProvider() throws {
+    func testOnlyUnsupportedTrashFailureGroupsForImmediateDeletion() throws {
         let fixture = try Fixture()
-        let trashURL = fixture.root.appendingPathComponent("trash-capable.txt")
-        let immediateURL = fixture.root.appendingPathComponent("immediate.txt")
+        let source = { fixture.root.appendingPathComponent($0) }
+        let supported = source("supported.txt")
+        let noTrash = source("no-trash.txt")
+        let cocoaPermission = source("cocoa-permission.txt")
+        let posixPermission = source("posix-permission.txt")
+        let missing = source("missing.txt")
+        let generic = source("generic-error.txt")
         let remote = PaneEntryReference.remote(profileID: "remote", path: "folder/remote.txt")
+        let provider = FixtureTrashCapabilityProvider(failures: [
+            "no-trash.txt": .cocoa(NSFeatureUnsupportedError),
+            "cocoa-permission.txt": .cocoa(NSFileReadNoPermissionError),
+            "posix-permission.txt": .posix(EACCES),
+            "missing.txt": .cocoa(NSFileNoSuchFileError),
+            "generic-error.txt": .custom
+        ])
+
         let groups = DeleteSelectionGrouping.group(
-            [.local(trashURL), .local(immediateURL), remote],
-            using: FixtureTrashCapabilityProvider(trashCapableNames: ["trash-capable.txt"])
+            [.local(supported), .local(noTrash), .local(cocoaPermission), .local(posixPermission),
+             .local(missing), .local(generic), remote],
+            using: provider
         )
 
-        XCTAssertEqual(groups.trash, [.local(trashURL)])
-        XCTAssertEqual(groups.immediate, [.local(immediateURL), remote])
-        XCTAssertFalse(groups.immediateVolumeNames.isEmpty)
+        XCTAssertEqual(groups.trash, [
+            .local(supported), .local(cocoaPermission), .local(posixPermission), .local(missing), .local(generic)
+        ])
+        XCTAssertEqual(groups.immediate, [.local(noTrash), remote])
+        XCTAssertEqual(groups.immediateVolumeNames.count, 1)
+        XCTAssertFalse(groups.immediateVolumeNames[0].isEmpty)
     }
 
     func testOperationResultLineFormatsNameOnceBeforeStatusAndReason() {
@@ -1044,15 +1061,29 @@ final class FileOperationsTests: XCTestCase {
     }
 }
 private struct FixtureTrashCapabilityProvider: TrashCapabilityProviding {
-    let trashCapableNames: Set<String>
+    enum Failure: Sendable {
+        case cocoa(Int)
+        case posix(Int32)
+        case custom
+    }
+
+    let failures: [String: Failure]
 
     func trashDirectory(for itemURL: URL) throws -> URL {
-        guard trashCapableNames.contains(itemURL.lastPathComponent) else {
-            throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
+        switch failures[itemURL.lastPathComponent] {
+        case .cocoa(let code):
+            throw NSError(domain: NSCocoaErrorDomain, code: code)
+        case .posix(let code):
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+        case .custom:
+            throw FixtureTrashCapabilityError()
+        case nil:
+            return URL(fileURLWithPath: "/fixture-trash")
         }
-        return URL(fileURLWithPath: "/fixture-trash")
     }
 }
+
+private struct FixtureTrashCapabilityError: Error {}
 
 private func aclDescription(_ descriptor: Int32) -> String? {
     guard let acl = Darwin.acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else { return nil }

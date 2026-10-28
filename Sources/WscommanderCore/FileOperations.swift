@@ -148,19 +148,27 @@ public enum DeleteSelectionGrouping {
                 _ = try provider.trashDirectory(for: url)
                 trash.append(source)
             } catch {
-                immediate.append(source)
-                let volumeName = mountedVolumeName(for: url)
-                    ?? url.deletingLastPathComponent().lastPathComponent
-                if !volumeNames.contains(volumeName) { volumeNames.append(volumeName) }
+                if isTrashUnavailable(error) {
+                    immediate.append(source)
+                    let volumeName = mountedVolumeName(for: url)
+                        ?? url.deletingLastPathComponent().lastPathComponent
+                    if !volumeNames.contains(volumeName) { volumeNames.append(volumeName) }
+                } else {
+                    trash.append(source)
+                }
             }
         }
         return DeleteSelectionGroups(trash: trash, immediate: immediate, immediateVolumeNames: volumeNames)
     }
 }
+private func isTrashUnavailable(_ error: Error) -> Bool {
+    let error = error as NSError
+    return error.domain == NSCocoaErrorDomain && error.code == NSFeatureUnsupportedError
+}
+
 public enum TrashOperationFailure {
     public static func noTrashMessage(for error: Error, itemURL: URL) -> String? {
-        let error = error as NSError
-        guard error.domain == NSCocoaErrorDomain, error.code == NSFeatureUnsupportedError else { return nil }
+        guard isTrashUnavailable(error) else { return nil }
         let volumeName = mountedVolumeName(for: itemURL)
             ?? itemURL.deletingLastPathComponent().lastPathComponent
         return String.localizedStringWithFormat(
