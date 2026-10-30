@@ -66,8 +66,12 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         addressField.action = #selector(addressSubmitted(_:))
         normalizedAddress.textColor = .secondaryLabelColor
         normalizedAddress.setAccessibilityIdentifier("network-normalized-address")
+        normalizedAddress.setAccessibilityLabel(String(localized: "Normalized server address", comment: "Accessibility label for the normalized connection URL."))
+        normalizedAddress.setAccessibilityHelp(String(localized: "The normalized server URL that will be used when connecting.", comment: "Help explaining the normalized connection URL."))
         validationMessage.textColor = .systemRed
         validationMessage.setAccessibilityIdentifier("network-validation-message")
+        validationMessage.setAccessibilityLabel(String(localized: "Connection status", comment: "Accessibility label for address errors and connection status."))
+        validationMessage.setAccessibilityHelp(String(localized: "Shows address validation errors and current connection status.", comment: "Help describing the connection status message."))
         progressIndicator.style = .spinning
         progressIndicator.isDisplayedWhenStopped = false
         connectButton.setAccessibilityIdentifier("network-connect")
@@ -123,7 +127,9 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         progressRow.orientation = .horizontal
         progressRow.spacing = 8
         progressRow.addArrangedSubview(progressIndicator)
-        progressRow.addArrangedSubview(NSTextField(labelWithString: String(localized: "Connecting…", comment: "Progress status while connecting to a network server.")))
+        let progressLabel = NSTextField(labelWithString: String(localized: "Connecting…", comment: "Progress status while connecting to a network server."))
+        progressLabel.setAccessibilityLabel(String(localized: "Connection status", comment: "Accessibility label for address errors and connection status."))
+        progressRow.addArrangedSubview(progressLabel)
         progressRow.isHidden = true
         form.addArrangedSubview(progressRow)
         let buttons = NSStackView(views: [cancelButton, connectButton])
