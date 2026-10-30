@@ -118,6 +118,11 @@ private final class OperationTokenRelay: @unchecked Sendable {
         return pending.removeFirst()
     }
 
+    func remove(_ id: UUID) {
+        lock.lock()
+        pending.removeAll { $0 == id }
+        lock.unlock()
+    }
     func clear() {
         lock.lock()
         pending.removeAll(keepingCapacity: false)
@@ -162,12 +167,19 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let totalItems: Int
         var state: FileOperationQueueState = .queued
         var progress: FileOperationProgress
+        var lastSpeedBytes: Int64 = 0
+        var lastSpeedTime = ProcessInfo.processInfo.systemUptime
+        var smoothedBytesPerSecond: Double?
+        var transferKind: PaneOperationKind?
+        var destination: PaneLocation?
         var queueID: UUID?
         var usesPaneQueue = false
         var countsTowardAggregate = true
         var hasUnfinishedWork = true
         var cancelRequested = false
+        var individuallyPaused = false
     }
+    var onActivityChange: (() -> Void)?
 
     private struct PendingConflict {
         let token: UUID
@@ -246,6 +258,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     })
 
     var hasPendingOperations: Bool { rows.contains(where: \.hasUnfinishedWork) }
+    var isTransferRunning: Bool {
+        rows.contains { $0.hasUnfinishedWork && $0.transferKind.map { _ in true } == true && $0.state == .running }
+    }
 
     func run(_ operation: FileOperation, in window: NSWindow, completion: @escaping (FileOperationReport) -> Void) {
         guard !isTerminating else {
@@ -297,10 +312,77 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         enqueueTailID = id
     }
     func configurePaneOperations(_ executor: PaneFileOperations) {
-        paneQueue = FileOperationQueue(paneOperations: executor, resolveConflict: { [weak self] conflict in
-            guard let self else { return .cancelRemaining }
-            return await self.resolve(conflict)
-        })
+        paneQueue = FileOperationQueue(
+            paneOperations: executor,
+            resolveConflict: { [weak self] conflict in
+                guard let self else { return .cancelRemaining }
+                return await self.resolve(conflict)
+            },
+            onOperationStarted: { [weak self] id in
+                Task { @MainActor [weak self] in self?.operationStarted(id) }
+            }
+        )
+    }
+    func paneTransferControlsState(for location: PaneLocation) -> (visible: Bool, paused: Bool) {
+        let transfers = activeTransfers(targeting: location)
+        return (!transfers.isEmpty, !transfers.isEmpty && transfers.allSatisfy { $0.state == .paused || $0.individuallyPaused })
+    }
+
+    func togglePaneTransfers(at location: PaneLocation) {
+        let transfers = activeTransfers(targeting: location)
+        guard !transfers.isEmpty else { return }
+        let shouldResume = transfers.allSatisfy { $0.state == .paused || $0.individuallyPaused }
+        for row in transfers {
+            guard let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
+            rows[index].individuallyPaused = !shouldResume
+            rows[index].state = shouldResume ? .running : .paused
+        }
+        updateQueueUI()
+        Task {
+            for row in transfers {
+                guard let queueID = row.queueID else { continue }
+                if shouldResume {
+                    if row.usesPaneQueue { _ = await paneQueue?.resume(queueID) }
+                    else { _ = await queue.resume(queueID) }
+                } else {
+                    if row.usesPaneQueue { _ = await paneQueue?.pause(queueID) }
+                    else { _ = await queue.pause(queueID) }
+                }
+            }
+            await refreshQueueSnapshot()
+        }
+    }
+
+    func cancelPaneTransfers(at location: PaneLocation) {
+        let transfers = activeTransfers(targeting: location)
+        guard !transfers.isEmpty else { return }
+        cancelOutstandingConflict()
+        for row in transfers {
+            guard let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
+            rows[index].cancelRequested = true
+            rows[index].state = .cancelled
+        }
+        updateQueueUI()
+        Task {
+            for row in transfers {
+                guard let queueID = row.queueID else { continue }
+                if row.usesPaneQueue { _ = await paneQueue?.cancel(queueID) }
+                else { _ = await queue.cancel(queueID) }
+            }
+            await refreshQueueSnapshot()
+        }
+    }
+
+    private func activeTransfers(targeting location: PaneLocation) -> [OperationRow] {
+        guard case .local(let paneURL) = location else { return [] }
+        let root = paneURL.standardizedFileURL.pathComponents
+        return rows.filter { row in
+            guard row.hasUnfinishedWork, case .some = row.transferKind,
+                  row.state == .running || row.state == .paused,
+                  case .some(.local(let destinationURL)) = row.destination else { return false }
+            let destination = destinationURL.standardizedFileURL.pathComponents
+            return destination.count >= root.count && destination.prefix(root.count).elementsEqual(root)
+        }
     }
 
     func run(_ operation: PaneOperation, in window: NSWindow, completion: @escaping (PaneOperationReport) -> Void) {
@@ -311,10 +393,15 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         ownerWindow = window
         let id = operation.id
         let totalItems = operation.itemCount
+        let transferKind: PaneOperationKind?
+        switch operation.kind {
+        case .copy, .move: transferKind = operation.kind
+        default: transferKind = nil
+        }
         rows.append(OperationRow(
             id: id, title: Self.title(for: operation), totalItems: totalItems,
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
-            queueID: id, usesPaneQueue: true
+            transferKind: transferKind, destination: operation.destination, queueID: id, usesPaneQueue: true
         ))
         paneCompletions[id] = completion
         pruneDisplayedHistory()
@@ -464,11 +551,42 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         case "operation-state":
             text.stringValue = item.cancelRequested && item.hasUnfinishedWork ? String(localized: "Cancelling…") : Self.stateTitle(item.state)
         case "operation-progress":
-            text.stringValue = String.localizedStringWithFormat(
-                String(localized: "%1$lld of %2$lld items · %3$@"),
-                Int64(item.progress.completedItems), Int64(item.progress.totalItems),
-                ByteCountFormatter.string(fromByteCount: item.progress.bytesCopied, countStyle: .file)
-            )
+            let percent = item.totalItems > 0 ? Int((Double(item.progress.completedItems) / Double(item.totalItems) * 100).rounded()) : 0
+            if item.hasUnfinishedWork {
+                let bytesPerSecond = item.smoothedBytesPerSecond ?? 0
+                let rate = String.localizedStringWithFormat(
+                    String(localized: "%@/s"),
+                    ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .file)
+                )
+                text.stringValue = String.localizedStringWithFormat(String(localized: "%1$lld%% · %2$@"), Int64(percent), rate)
+            } else {
+                text.stringValue = "\(percent)%"
+            }
+        case "operation-name": text.stringValue = item.title
+        case "operation-options":
+            let pause = NSButton(title: item.state == .paused || item.individuallyPaused ? String(localized: "Resume") : String(localized: "Pause"),
+                                 target: self, action: #selector(toggleOperationPause(_:)))
+            pause.bezelStyle = .smallSquare
+            pause.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):pause")
+            pause.setAccessibilityIdentifier("operation-\(item.id.uuidString)-pause")
+            pause.setAccessibilityLabel(pause.title)
+            pause.isEnabled = item.state == .running || item.state == .paused || item.state == .queued
+            let cancel = NSButton(title: String(localized: "Cancel"), target: self, action: #selector(cancelOperation(_:)))
+            cancel.bezelStyle = .smallSquare
+            cancel.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):cancel")
+            cancel.setAccessibilityIdentifier("operation-\(item.id.uuidString)-cancel")
+            cancel.setAccessibilityLabel(cancel.title)
+            cancel.isEnabled = item.hasUnfinishedWork
+            let remove = NSButton(title: "×", target: self, action: #selector(removeQueuedOperation(_:)))
+            remove.bezelStyle = .smallSquare
+            remove.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):remove")
+            remove.setAccessibilityIdentifier("operation-\(item.id.uuidString)-remove")
+            remove.setAccessibilityLabel(String(localized: "Remove queued operation"))
+            remove.isEnabled = item.state == .queued
+            let stack = NSStackView(views: [pause, cancel, remove])
+            stack.orientation = .horizontal
+            stack.spacing = 3
+            return stack
         default: text.stringValue = item.title
         }
         return text
@@ -513,12 +631,74 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             await refreshQueueSnapshot()
         }
     }
+    private func operationID(from sender: Any?) -> UUID? {
+        guard let button = sender as? NSButton,
+              let raw = button.identifier?.rawValue.split(separator: ":").first else { return nil }
+        return UUID(uuidString: String(raw))
+    }
+
+    @objc private func toggleOperationPause(_ sender: Any?) {
+        guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
+              let queueID = rows[index].queueID else { return }
+        let row = rows[index]
+        let shouldResume = row.state == .paused || row.individuallyPaused
+        rows[index].individuallyPaused = !shouldResume
+        if row.state != .queued { rows[index].state = shouldResume ? .running : .paused }
+        updateQueueUI()
+        Task {
+            if row.usesPaneQueue {
+                if shouldResume { _ = await paneQueue?.resume(queueID) }
+                else { _ = await paneQueue?.pause(queueID) }
+            } else {
+                if shouldResume { _ = await queue.resume(queueID) }
+                else { _ = await queue.pause(queueID) }
+            }
+            await refreshQueueSnapshot()
+        }
+    }
+
+    @objc private func cancelOperation(_ sender: Any?) {
+        guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
+              let queueID = rows[index].queueID else { return }
+        cancelOutstandingConflict()
+        if rows[index].state == .queued && !rows[index].usesPaneQueue { tokenRelay.remove(id) }
+        rows[index].cancelRequested = true
+        rows[index].state = .cancelled
+        updateQueueUI()
+        let usesPaneQueue = rows[index].usesPaneQueue
+        Task {
+            if usesPaneQueue { _ = await paneQueue?.cancel(queueID) }
+            else { _ = await queue.cancel(queueID) }
+            await refreshQueueSnapshot()
+        }
+    }
+
+    @objc private func removeQueuedOperation(_ sender: Any?) {
+        guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
+              let queueID = rows[index].queueID, rows[index].state == .queued else { return }
+        let usesPaneQueue = rows[index].usesPaneQueue
+        Task {
+            let removed: Bool
+            if usesPaneQueue { removed = await paneQueue?.removeQueued(queueID) ?? false }
+            else { removed = await queue.removeQueued(queueID) }
+            guard removed else { return }
+            await MainActor.run {
+                self.rows.removeAll { $0.id == id }
+                self.completions.removeValue(forKey: id)
+                self.tokenRelay.remove(id)
+                self.paneCompletions.removeValue(forKey: id)
+                self.progressRegistry.remove(id)
+                self.updateQueueUI()
+            }
+        }
+    }
 
     private func operationStarted(_ id: UUID) {
         activeOperationID = id
         if let index = rows.firstIndex(where: { $0.id == id }) {
+            let wasActive = rows[index].state == .running || rows[index].state == .paused
             rows[index].state = isQueuePaused ? .paused : .running
-            announce(String(localized: "Operation started: \(rows[index].title)"))
+            if !wasActive { announce(String(localized: "Operation started: \(rows[index].title)")) }
         }
         updateQueueUI()
         Task { [weak self] in await self?.refreshQueueSnapshot() }
@@ -533,8 +713,20 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private func updateProgress(_ update: FileOperationProgress, for id: UUID) {
         guard let index = rows.firstIndex(where: { $0.id == id }) else { return }
         rows[index].progress = update
+        updateSpeed(for: index)
         Task { [weak self] in await self?.refreshQueueSnapshot() }
         updateQueueUI()
+    }
+    private func updateSpeed(for index: Int) {
+        let now = ProcessInfo.processInfo.systemUptime
+        let deltaBytes = rows[index].progress.bytesCopied - rows[index].lastSpeedBytes
+        let elapsed = now - rows[index].lastSpeedTime
+        if deltaBytes > 0, elapsed > 0 {
+            let instant = Double(deltaBytes) / elapsed
+            rows[index].smoothedBytesPerSecond = rows[index].smoothedBytesPerSecond.map { $0 * 0.65 + instant * 0.35 } ?? instant
+            rows[index].lastSpeedBytes = rows[index].progress.bytesCopied
+            rows[index].lastSpeedTime = now
+        }
     }
 
     private func operationFinished(_ id: UUID, report: FileOperationReport) {
@@ -581,12 +773,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                   let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
             rows[index].state = rows[index].cancelRequested ? .cancelled : operation.state
             if let progress = operation.progress { rows[index].progress = progress }
+            rows[index].smoothedBytesPerSecond = operation.speedBytesPerSecond
         }
         for operation in pane?.operations ?? [] {
             guard let row = rows.first(where: { $0.queueID == operation.id }),
                   let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
             rows[index].state = rows[index].cancelRequested ? .cancelled : operation.state
             rows[index].progress = operation.progress
+            rows[index].smoothedBytesPerSecond = operation.speedBytesPerSecond
         }
         if let active = local.operations.first(where: { $0.state == .running || $0.state == .paused }),
            let row = rows.first(where: { $0.queueID == active.id }) { activeOperationID = row.id }
@@ -656,13 +850,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         table.setAccessibilityIdentifier("operation-queue-table")
         table.setAccessibilityLabel(String(localized: "Operation queue"))
         table.usesAlternatingRowBackgroundColors = true
-        table.rowHeight = 22
+        table.rowHeight = 28
         table.dataSource = self
         table.delegate = self
         for (identifier, title, width) in [
-            ("operation-name", String(localized: "Operation"), 340.0),
-            ("operation-state", String(localized: "State"), 120.0),
-            ("operation-progress", String(localized: "Progress"), 190.0)
+            ("operation-name", String(localized: "Operation"), 240.0),
+            ("operation-state", String(localized: "State"), 90.0),
+            ("operation-progress", String(localized: "Progress"), 150.0),
+            ("operation-options", String(localized: "Options"), 185.0)
         ] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
             column.title = title
@@ -721,6 +916,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let canCancel = activeOperationID.flatMap { id in rows.first(where: { $0.id == id }) }
             .map { !$0.cancelRequested && $0.queueID != nil } ?? false
         cancelActiveButton?.isEnabled = canCancel
+        onActivityChange?()
     }
 
     private func resolve(_ conflict: FileConflict) async -> ConflictResolution {

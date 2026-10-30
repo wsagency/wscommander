@@ -60,6 +60,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var thumbnailControlsWidthConstraint: NSLayoutConstraint?
     private var isUpdatingCollectionSelection = false
     private let status = NSTextField(labelWithString: "")
+    private let transferPauseButton = NSButton(frame: .zero)
+    private let transferCancelButton = NSButton(frame: .zero)
     private var scrollView: NSScrollView { fullPresentation.scrollView }
     private var isActive = false
     private var showOnlySelected = false
@@ -116,6 +118,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onViewModeChanged: (() -> Void)?
     var onCursorChanged: (() -> Void)?
     var onSortChanged: (() -> Void)?
+    var onTogglePaneTransfers: (() -> Void)?
+    var onCancelPaneTransfers: (() -> Void)?
     var onReconnectRemote: ((String) -> Void)?
     func setTableNextFocusView(_ view: NSView?) {
         fullPresentation.setNextFocusView(view)
@@ -315,6 +319,22 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         table.onSwitchPane = { [weak self] in self?.onSwitchPane?() }
         status.setAccessibilityIdentifier("pane-\(paneID)-status")
         status.setAccessibilityLabel(String(localized: "Pane status"))
+        transferPauseButton.bezelStyle = .inline
+        transferPauseButton.isBordered = false
+        transferPauseButton.controlSize = .small
+        transferPauseButton.setAccessibilityIdentifier("pane-\(paneID)-transfer-pause")
+        transferPauseButton.target = self
+        transferPauseButton.action = #selector(togglePaneTransfers(_:))
+        transferCancelButton.bezelStyle = .inline
+        transferCancelButton.isBordered = false
+        transferCancelButton.controlSize = .small
+        transferCancelButton.setAccessibilityIdentifier("pane-\(paneID)-transfer-cancel")
+        transferCancelButton.target = self
+        transferCancelButton.action = #selector(cancelPaneTransfers(_:))
+        let statusRow = NSStackView(views: [status, transferPauseButton, transferCancelButton])
+        statusRow.orientation = .horizontal
+        statusRow.alignment = .centerY
+        statusRow.spacing = 4
         table.setAccessibilityLabel(accessibilityPaneLabel)
         table.setAccessibilityIdentifier("pane-\(paneID)-table")
         table.onActivate = { [weak self] in self?.onActivate?() }
@@ -348,7 +368,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         status.textColor = .secondaryLabelColor
         status.setContentHuggingPriority(.defaultLow, for: .horizontal)
         status.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
-        let stack = NSStackView(views: [tabStripAdapter.view, header, thumbnailControls, contentHost, status])
+        let stack = NSStackView(views: [tabStripAdapter.view, header, thumbnailControls, contentHost, statusRow])
 
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -371,8 +391,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             header.heightAnchor.constraint(equalToConstant: 28),
             thumbnailControlsWidth,
             contentHost.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
-            status.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
-            status.heightAnchor.constraint(equalToConstant: 18),
+            statusRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
+            statusRow.heightAnchor.constraint(equalToConstant: 18),
             thumbnailControls.heightAnchor.constraint(equalToConstant: 26),
             locationMenuAdapter.control.widthAnchor.constraint(greaterThanOrEqualToConstant: 110),
             locationMenuAdapter.control.widthAnchor.constraint(lessThanOrEqualToConstant: 200)
@@ -664,6 +684,21 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     func focusPathField() { view.window?.makeFirstResponder(pathField); pathField.selectText(nil) }
     func setStatus(_ message: String) { status.stringValue = String(localized: String.LocalizationValue(message)) }
+    func setTransferControls(visible: Bool, paused: Bool) {
+        let label = String(localized: paused ? "Resume transfers to this pane" : "Pause transfers to this pane")
+        transferPauseButton.image = NSImage(systemSymbolName: paused ? "play.fill" : "pause.fill", accessibilityDescription: label)
+        transferPauseButton.setAccessibilityLabel(label)
+        transferPauseButton.toolTip = label
+        let cancelLabel = String(localized: "Cancel transfers to this pane")
+        transferCancelButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: cancelLabel)
+        transferCancelButton.setAccessibilityLabel(cancelLabel)
+        transferCancelButton.toolTip = cancelLabel
+        transferPauseButton.isHidden = !visible
+        transferCancelButton.isHidden = !visible
+    }
+
+    @objc private func togglePaneTransfers(_ sender: Any?) { onTogglePaneTransfers?() }
+    @objc private func cancelPaneTransfers(_ sender: Any?) { onCancelPaneTransfers?() }
     func toggleCurrentMarkAndAdvance() {
         let row = currentCursorIndex >= 0 ? currentCursorIndex : 0
         guard visibleEntries.indices.contains(row) else { return }

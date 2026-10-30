@@ -2,6 +2,62 @@ import Foundation
 import XCTest
 import WscommanderCore
 
+final class OperationQueueControlTests: XCTestCase {
+    func testPerOperationPauseComposesWithGlobalPause() async {
+        let operations = ControlledOperations()
+        let queue = FileOperationQueue(operations: operations)
+        let first = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/one")))
+        await waitForCount(1, operations: operations)
+        let didPause = await queue.pause(first)
+        XCTAssertTrue(didPause)
+        await queue.pause()
+        await queue.resume()
+        let stillPaused = await queue.snapshot().operations.first?.state
+        XCTAssertEqual(stillPaused, .paused)
+        let didResume = await queue.resume(first)
+        XCTAssertTrue(didResume)
+        await eventually { await queue.snapshot().operations.first?.state == .running }
+        await operations.releaseNext()
+        await eventually { await queue.snapshot().operations.first?.state == .completed }
+    }
+
+    func testRemoveQueuedRejectsActiveAndFinishedButRemovesQueuedWithoutRunningIt() async {
+        let operations = ControlledOperations()
+        let queue = FileOperationQueue(operations: operations)
+        let active = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/active")))
+        let queued = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/queued")))
+        await waitForCount(1, operations: operations)
+        let rejectedActiveRemoval = await queue.removeQueued(active)
+        XCTAssertFalse(rejectedActiveRemoval)
+        let removedQueued = await queue.removeQueued(queued)
+        XCTAssertTrue(removedQueued)
+        await operations.releaseNext()
+        await eventually { await queue.snapshot().operations.first?.state == .completed }
+        let rejectedFinishedRemoval = await queue.removeQueued(active)
+        XCTAssertFalse(rejectedFinishedRemoval)
+        let startedPaths = await operations.paths()
+        XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active")])
+    }
+
+    func testCancelSpecificQueuedOperationLeavesActiveOperationRunning() async {
+        let operations = ControlledOperations()
+        let queue = FileOperationQueue(operations: operations)
+        let active = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/active")))
+        let queued = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/queued")))
+        await waitForCount(1, operations: operations)
+        let didCancel = await queue.cancel(queued)
+        XCTAssertTrue(didCancel)
+        let activeState = await queue.snapshot().operations.first(where: { $0.id == active })?.state
+        let queuedState = await queue.snapshot().operations.first(where: { $0.id == queued })?.state
+        XCTAssertEqual(activeState, .running)
+        XCTAssertEqual(queuedState, .cancelled)
+        await operations.releaseNext()
+        await eventually { await queue.snapshot().operations.first(where: { $0.id == active })?.state == .completed }
+        let startedPaths = await operations.paths()
+        XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active")])
+    }
+}
+
 final class OperationQueueTests: XCTestCase {
     func testFIFOAndAggregateProgressIncludesQueuedTotals() async {
         let operations = ControlledOperations()
@@ -271,5 +327,38 @@ private actor ControlledOperations: FileOperations {
         guard let pending = continuation else { return }
         continuation = nil
         pending.resume(returning: FileOperationReport(items: [], wasCancelled: true))
+    }
+}
+private final class MutableTransferClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: TimeInterval
+
+    init(_ value: TimeInterval = 0) { self.value = value }
+    func now() -> TimeInterval { lock.lock(); defer { lock.unlock() }; return value }
+    func advance(to value: TimeInterval) { lock.lock(); self.value = value; lock.unlock() }
+}
+
+final class TransferSpeedEstimatorTests: XCTestCase {
+    func testCalculatesRateFromByteDeltas() {
+        let clock = MutableTransferClock()
+        var speed = TransferSpeedEstimator(clock: { clock.now() })
+        XCTAssertNil(speed.update(bytesCopied: 0))
+        clock.advance(to: 1)
+        XCTAssertNil(speed.update(bytesCopied: 1_000))
+        clock.advance(to: 2)
+        XCTAssertEqual(speed.update(bytesCopied: 3_000), 2_000)
+    }
+
+    func testUsesSlidingWindowAndEMA() {
+        let clock = MutableTransferClock()
+        var speed = TransferSpeedEstimator(window: 2, clock: { clock.now() })
+        clock.advance(to: 1)
+        _ = speed.update(bytesCopied: 1_000)
+        clock.advance(to: 2)
+        XCTAssertEqual(speed.update(bytesCopied: 3_000), 2_000)
+        clock.advance(to: 3)
+        XCTAssertEqual(speed.update(bytesCopied: 5_000), 2_000)
+        clock.advance(to: 4.5)
+        XCTAssertEqual(speed.update(bytesCopied: 7_000) ?? 0, 1_766.666_666_666_7, accuracy: 0.001)
     }
 }

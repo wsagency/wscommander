@@ -39,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private let remoteSessions = RemotePaneSessionRegistry()
     private let remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
-    private var operationPresenter = FileOperationPresenter()
+    var operationPresenter = FileOperationPresenter()
     var trashCapabilityProvider: any TrashCapabilityProviding = SystemTrashCapabilityProvider()
     private var operationPresentationCoordinator = OperationPresentationCoordinator()
     var showHiddenFiles = false
@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var quickViewActivePaneIndex: Int?
     private var quickViewUpdateWork: DispatchWorkItem?
     private weak var packCompressionChoice: NSPopUpButton?
+    private var toolbarTransferIndicators: [String: NSProgressIndicator] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -192,6 +193,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
         operationPresenter.configurePaneOperations(PaneFileOperations(remote: locationRouter().remote))
+        operationPresenter.onActivityChange = { [weak self] in
+            guard let self else { return }
+            self.refreshPaneTransferControls()
+            self.updateToolbarTransferIndicators()
+        }
+        refreshPaneTransferControls()
         window.makeKeyAndOrderFront(nil)
         window.contentView?.layoutSubtreeIfNeeded()
         splitController.view.layoutSubtreeIfNeeded()
@@ -639,6 +646,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             self.refreshAdvancedBars()
             self.refreshCommandSurfaces()
             self.scheduleQuickViewUpdate()
+            self.refreshPaneTransferControls()
+        }
+        pane.onTogglePaneTransfers = { [weak self, weak pane] in
+            guard let self, let pane else { return }
+            self.operationPresenter.togglePaneTransfers(at: pane.navigation.location)
+        }
+        pane.onCancelPaneTransfers = { [weak self, weak pane] in
+            guard let self, let pane else { return }
+            self.operationPresenter.cancelPaneTransfers(at: pane.navigation.location)
         }
         pane.onReconnectRemote = { [weak self] profileID in self?.reconnectRemote(profileID) }
         pane.onDropEntries = { [weak self, weak pane] references, destination, move in
@@ -1913,7 +1929,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             case .paneViewModes: NSToolbarItem.Identifier(rawValue: BuiltInCommands.toolbarViewModesIdentifier)
             }
         }
-        return Array(items.prefix(3)) + [.flexibleSpace] + Array(items.dropFirst(3))
+        return Array(items.prefix(3))
+            + [NSToolbarItem.Identifier(rawValue: "file.copy"), NSToolbarItem.Identifier(rawValue: "file.move"), .flexibleSpace]
+            + Array(items.dropFirst(3))
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -2002,7 +2020,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard BuiltInCommands.toolbarViewModeCommandIDs.indices.contains(index) else { return }
         _ = commandDispatcher.invoke(BuiltInCommands.toolbarViewModeCommandIDs[index], sender: sender)
     }
-
+    private func updateToolbarTransferIndicators() {
+        let isRunning = operationPresenter.isTransferRunning
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        for indicator in toolbarTransferIndicators.values {
+            indicator.isHidden = !isRunning
+            if isRunning && !reduceMotion { indicator.startAnimation(nil) }
+            else { indicator.stopAnimation(nil) }
+        }
+    }
     private func commandID(for mode: PaneViewMode) -> CommandID {
         switch mode {
         case .full: "view.modeFull"
@@ -2037,8 +2063,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let title = String(localized: String.LocalizationValue(definition.titleKey))
             item.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
             item.isEnabled = commandDispatcher.isAvailable(id)
+            if let content = item.view as? NSStackView, let button = content.views.first as? NSButton {
+                button.isEnabled = item.isEnabled
+            }
         }
         syncPaneViewModeToolbar()
+        updateToolbarTransferIndicators()
     }
 
     private func installMenus() {
@@ -2141,3 +2171,4 @@ private final class PaneFilePromiseDelegate: NSObject, NSFilePromiseProviderDele
         .main
     }
 }
+

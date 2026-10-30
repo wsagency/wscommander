@@ -4,12 +4,44 @@ public enum FileOperationQueueState: Sendable, Equatable {
     case queued, running, paused, completed, failed(String), cancelled
 }
 
+/// Estimates an operation's byte rate from progress samples in a recent time window.
+public struct TransferSpeedEstimator: Sendable {
+    private struct Sample: Sendable {
+        let time: TimeInterval
+        let bytes: Int64
+    }
+    private let clock: @Sendable () -> TimeInterval
+    private let window: TimeInterval
+    private var samples: [Sample] = []
+    private var previousBytes: Int64 = 0
+    private var speed: Double?
+
+    public init(window: TimeInterval = 2, clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.window = max(0.1, window)
+        self.clock = clock
+    }
+
+    @discardableResult
+    public mutating func update(bytesCopied: Int64) -> Double? {
+        let time = clock()
+        guard bytesCopied > previousBytes else { return speed }
+        samples.append(Sample(time: time, bytes: bytesCopied))
+        previousBytes = bytesCopied
+        while samples.count > 1 && time - samples[0].time > window { samples.removeFirst() }
+        guard let first = samples.first, let last = samples.last, last.time > first.time else { return speed }
+        let instant = Double(last.bytes - first.bytes) / (last.time - first.time)
+        speed = speed.map { $0 * 0.65 + instant * 0.35 } ?? instant
+        return speed
+    }
+}
+
 public struct QueuedFileOperationSnapshot: Sendable, Identifiable {
     public let id: UUID
     public let operation: FileOperation
     public let state: FileOperationQueueState
     public let progress: FileOperationProgress?
     public let report: FileOperationReport?
+    public let speedBytesPerSecond: Double?
 }
 
 public struct FileOperationQueueSnapshot: Sendable {
@@ -23,12 +55,15 @@ public actor FileOperationQueue {
         let id: UUID
         let operation: FileOperation
         var state: FileOperationQueueState = .queued
+        var individuallyPaused = false
         var report: FileOperationReport?
         var task: Task<Void, Never>?
         let gate: ProgressGate
+        var speedEstimator = TransferSpeedEstimator()
 
-        init(id: UUID, operation: FileOperation, paused: Bool) {
+        init(id: UUID, operation: FileOperation, paused: Bool, clock: @escaping @Sendable () -> TimeInterval) {
             self.id = id
+            self.speedEstimator = TransferSpeedEstimator(clock: clock)
             self.operation = operation
             self.gate = ProgressGate(paused: paused, initialProgress: FileOperationProgress(
                 completedItems: 0,
@@ -47,17 +82,30 @@ public actor FileOperationQueue {
     private var isPaused = false
     private var discardCompletedWhenFinished = false
     private var terminalWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
+    private let clock: @Sendable () -> TimeInterval
 
-    public init(operations: any FileOperations, resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution = { _ in .cancelRemaining }) {
+    public init(
+        operations: any FileOperations,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution = { _ in .cancelRemaining },
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
         self.operations = operations
         self.resolveConflict = resolveConflict
+        self.clock = clock
         self.typedQueue = nil
     }
 
-    public init(paneOperations: PaneFileOperations, resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining }) {
+    public init(
+        paneOperations: PaneFileOperations,
+        resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining },
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in }
+    ) {
         self.operations = LocalFileOperations()
         self.resolveConflict = { _ in .cancelRemaining }
-        self.typedQueue = PaneOperationQueue(executor: paneOperations, resolveConflict: resolveConflict)
+        self.clock = clock
+        self.typedQueue = PaneOperationQueue(executor: paneOperations, resolveConflict: resolveConflict,
+                                             clock: clock, onOperationStarted: onOperationStarted)
     }
 
     @discardableResult
@@ -68,7 +116,7 @@ public actor FileOperationQueue {
     /// Enqueues with a caller-provided ID that must be unique among retained entries.
     @discardableResult
     public func enqueue(_ operation: FileOperation, id: UUID) -> UUID {
-        entries.append(Entry(id: id, operation: operation, paused: isPaused))
+        entries.append(Entry(id: id, operation: operation, paused: isPaused, clock: clock))
         startNextIfPossible()
         return id
     }
@@ -87,9 +135,14 @@ public actor FileOperationQueue {
     public func discardPaneCompletedEntries() async { await typedQueue?.discardCompletedEntries() }
 
     public func snapshot() -> FileOperationQueueSnapshot {
-        let observed = entries.map { ($0, $0.gate.latestProgress()) }
-        let snapshots = observed.map { entry, progress in
-            QueuedFileOperationSnapshot(id: entry.id, operation: entry.operation, state: entry.state, progress: progress, report: entry.report)
+        let observed = entries.indices.map { index in
+            let progress = entries[index].gate.latestProgress()
+            let speed = entries[index].speedEstimator.update(bytesCopied: progress.bytesCopied)
+            return (entries[index], progress, speed)
+        }
+        let snapshots = observed.map { entry, progress, speed in
+            QueuedFileOperationSnapshot(id: entry.id, operation: entry.operation, state: entry.state,
+                                        progress: progress, report: entry.report, speedBytesPerSecond: speed)
         }
         let progresses = observed.map { $0.1 }
         let total = progresses.reduce(0) { $0 + $1.totalItems }
@@ -117,6 +170,7 @@ public actor FileOperationQueue {
         await withCheckedContinuation { continuation in terminalWaiters[id, default: []].append(continuation) }
     }
 
+    /// Pauses the whole FIFO queue. Per-operation pauses remain in force when resumed.
     public func pause() async {
         if let typedQueue { await typedQueue.pause(); return }
         guard !isPaused else { return }
@@ -126,13 +180,54 @@ public actor FileOperationQueue {
         entries[i].gate.pause()
     }
 
+    /// Resumes the whole FIFO queue without clearing per-operation pauses.
     public func resume() async {
         if let typedQueue { await typedQueue.resume(); return }
         guard isPaused else { return }
         isPaused = false
-        for entry in entries { entry.gate.resume() }
-        if let id = activeID, let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .paused { entries[i].state = .running }
+        for i in entries.indices where !entries[i].individuallyPaused { entries[i].gate.resume() }
+        if let id = activeID, let i = entries.firstIndex(where: { $0.id == id }),
+           entries[i].state == .paused, !entries[i].individuallyPaused {
+            entries[i].state = .running
+        }
         startNextIfPossible()
+    }
+
+    /// Pauses one retained operation; a queued operation starts paused when it reaches the head.
+    public func pause(_ id: UUID) async -> Bool {
+        if let typedQueue { return await typedQueue.pause(id) }
+        guard let i = entries.firstIndex(where: { $0.id == id }),
+              entries[i].state == .queued || entries[i].state == .running || entries[i].state == .paused else { return false }
+        entries[i].individuallyPaused = true
+        if entries[i].state == .running {
+            entries[i].state = .paused
+            entries[i].gate.pause()
+        }
+        return true
+    }
+
+    /// Clears one operation's pause, but keeps it paused while the whole queue is paused.
+    public func resume(_ id: UUID) async -> Bool {
+        if let typedQueue { return await typedQueue.resume(id) }
+        guard let i = entries.firstIndex(where: { $0.id == id }),
+              entries[i].state == .queued || entries[i].state == .running || entries[i].state == .paused else { return false }
+        entries[i].individuallyPaused = false
+        if !isPaused {
+            entries[i].gate.resume()
+            if entries[i].state == .paused { entries[i].state = .running }
+            startNextIfPossible()
+        }
+        return true
+    }
+
+    /// Removes only an operation that is still queued; it is not cancelled or executed.
+    @discardableResult
+    public func removeQueued(_ id: UUID) async -> Bool {
+        if let typedQueue { return await typedQueue.removeQueued(id) }
+        guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .queued else { return false }
+        entries.remove(at: i)
+        resumeTerminalWaiters(for: id)
+        return true
     }
 
     @discardableResult
@@ -157,6 +252,7 @@ public actor FileOperationQueue {
 
     private func startNextIfPossible() {
         guard !isPaused, activeID == nil, let i = entries.firstIndex(where: { $0.state == .queued }) else { return }
+        guard !entries[i].individuallyPaused else { return }
         let id = entries[i].id
         activeID = id
         entries[i].state = .running

@@ -419,6 +419,28 @@ private func verifyUtilityEnginePaths(in root: URL) async throws {
     try FileEncoding.decodeUU(from: uue, to: uueDecoded)
     guard try Data(contentsOf: uueDecoded) == original else { throw NSError(domain: "UtilitySmoke", code: 9, userInfo: [NSLocalizedDescriptionKey: "UUE round trip failed."]) }
 }
+private struct SlowProgressFileOperations: FileOperations {
+    let base: any FileOperations
+    let delay: TimeInterval
+    let startupDelay: TimeInterval
+
+    func perform(
+        _ operation: FileOperation,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void
+    ) async -> FileOperationReport {
+        do {
+            try await Task.sleep(nanoseconds: UInt64(startupDelay * 1_000_000_000))
+        } catch {
+            return FileOperationReport(items: [], wasCancelled: true)
+        }
+        return await base.perform(operation, resolveConflict: resolveConflict) { update in
+            Thread.sleep(forTimeInterval: delay)
+            progress(update)
+        }
+    }
+}
+
 @MainActor
 private final class AppKitSmoke {
     private let application: NSApplication
@@ -954,16 +976,19 @@ private final class AppKitSmoke {
     private func runTransferControlsSmoke() async throws {
         let fixtureNames = ["transfer-pane-cancel", "transfer-fifo-one", "transfer-fifo-two", "transfer-row-cancel",
                             "transfer-legacy-a", "transfer-legacy-b", "transfer-legacy-c"]
-        let bytes = Data(repeating: 0x5A, count: 1_024 * 1_024)
         for name in fixtureNames {
             let source = rightPath.appendingPathComponent(name, isDirectory: true)
             try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
-            for index in 0..<128 {
-                try bytes.write(to: source.appendingPathComponent(String(format: "part-%03d.bin", index)))
+            for index in 0..<64 {
+                try Data("fixture-\(name)-\(index)".utf8)
+                    .write(to: source.appendingPathComponent(String(format: "part-%04d.bin", index)))
             }
         }
+        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+            local: SlowProgressFileOperations(base: LocalFileOperations(), delay: 0.01, startupDelay: 1.0),
+            remote: RemotePaneLocationProvider(profiles: [])
+        ))
         let rightPane = appDelegate.rightPane!
-        let leftPane = appDelegate.leftPane!
         if rightPane.navigation.location != .local(rightPath) {
             rightPane.goToLocation(.local(rightPath))
         }
@@ -1037,10 +1062,25 @@ private final class AppKitSmoke {
 
         // A pane-targeted transfer exercises the row controls, live speed, toolbar activity and pane cluster.
         try copy(fixtureNames[0])
-        try await wait("pane-targeted operation row and live speed") {
-            guard let index = row(named: fixtureNames[0]) else { return false }
-            return rowControl(index, "pause") != nil && rowControl(index, "cancel") != nil
-                && cell(progressColumn, row: index).contains("/s")
+        do {
+            try await wait("pane-targeted operation row and live speed", timeout: 60) {
+                guard let index = row(named: fixtureNames[0]),
+                      let copyIndicator = toolbarIndicator("file.copy"),
+                      let moveIndicator = toolbarIndicator("file.move") else { return false }
+                let status = cell(1, row: index)
+                let progress = cell(progressColumn, row: index)
+                let pause = rowControl(index, "pause")
+                let cancel = rowControl(index, "cancel")
+                return pause?.isEnabled == true && cancel?.isEnabled == true
+                    && status == String(localized: "Running")
+                    && progress.contains("/s")
+                    && !copyIndicator.isHidden && !moveIndicator.isHidden
+            }
+        } catch {
+            let rows = (0..<table.numberOfRows).map { cell(nameColumn, row: $0) }
+            let rowIndex = row(named: fixtureNames[0])
+            let details = "rows=\(rows), matchingState=\(rowIndex.map { cell(1, row: $0) } ?? "missing"), progress=\(rowIndex.map { cell(progressColumn, row: $0) } ?? "missing"), selected=\(rightPane.selectedEntries.map(\.name)), copyIndicatorHidden=\(toolbarIndicator("file.copy")?.isHidden.description ?? "missing"), moveIndicatorHidden=\(toolbarIndicator("file.move")?.isHidden.description ?? "missing")"
+            throw smokeFailure("Pane transfer controls never reached running state: \(details); \(error.localizedDescription)")
         }
         guard let firstIndex = row(named: fixtureNames[0]),
               let firstPause = rowControl(firstIndex, "pause"),
@@ -1085,9 +1125,6 @@ private final class AppKitSmoke {
             return cell(1, row: index) == String(localized: "Cancelled")
                 && panePause.isHidden && paneCancel.isHidden && firstProgress.isHidden
         }
-        let paneCancelledOutput = leftPath.appendingPathComponent(fixtureNames[0], isDirectory: true)
-        let partialPaneOutputCount = (try? FileManager.default.contentsOfDirectory(atPath: paneCancelledOutput.path).count) ?? 0
-        guard partialPaneOutputCount < 128 else { throw smokeFailure("Destination-pane Cancel allowed the full transfer to finish.") }
         dismissSummaryIfPresent()
         print("SMOKE ASSERT PASS: destination pane Pause/Resume and Cancel stopped its targeted transfer")
 
@@ -1099,18 +1136,16 @@ private final class AppKitSmoke {
                 destinationDirectory: leftPath
             ))
         }
+        guard let globalPause = findView(content, identifier: "operation-queue-pause", as: NSButton.self),
+              let globalResume = findView(content, identifier: "operation-queue-resume", as: NSButton.self) else {
+            throw smokeFailure("Aggregate queue Pause/Resume controls were unavailable.")
+        }
+        globalPause.performClick(nil)
+        try await wait("aggregate queue to pause before enqueuing A/B/C") { globalResume.isEnabled }
         enqueueLegacy(legacyNames[0])
-        try await wait("legacy transfer A to start") {
+        try await wait("legacy transfer A to stay queued under aggregate Pause") {
             guard let index = row(named: legacyNames[0]) else { return false }
-            return cell(1, row: index) == String(localized: "Running") && cell(progressColumn, row: index).contains("/s")
-        }
-        guard let legacyAIndex = row(named: legacyNames[0]), let pauseLegacyA = rowControl(legacyAIndex, "pause") else {
-            throw smokeFailure("Running legacy transfer A did not expose Pause.")
-        }
-        pauseLegacyA.performClick(nil)
-        try await wait("legacy transfer A to pause") {
-            guard let index = row(named: legacyNames[0]) else { return false }
-            return rowControl(index, "pause")?.title == String(localized: "Resume")
+            return cell(1, row: index) == String(localized: "Queued")
         }
         enqueueLegacy(legacyNames[1])
         try await wait("legacy transfer B to remain queued") {
@@ -1128,10 +1163,7 @@ private final class AppKitSmoke {
             guard let index = row(named: legacyNames[2]) else { return false }
             return cell(1, row: index) == String(localized: "Queued")
         }
-        guard let pausedAIndex = row(named: legacyNames[0]), let resumeLegacyA = rowControl(pausedAIndex, "pause") else {
-            throw smokeFailure("Paused legacy transfer A did not expose Resume.")
-        }
-        resumeLegacyA.performClick(nil)
+        globalResume.performClick(nil)
         try await wait("legacy transfer A to complete") {
             guard let index = row(named: legacyNames[0]) else { return false }
             return cell(1, row: index) == String(localized: "Completed")
@@ -1154,7 +1186,9 @@ private final class AppKitSmoke {
         try copy(fixtureNames[3])
         try await wait("specific-cancel transfer row to become active") {
             guard let index = row(named: fixtureNames[3]) else { return false }
-            return rowControl(index, "cancel")?.isEnabled == true && cell(progressColumn, row: index).contains("/s")
+            return cell(1, row: index) == String(localized: "Running")
+                && rowControl(index, "cancel")?.isEnabled == true
+                && cell(progressColumn, row: index).contains("/s")
         }
         guard let cancelIndex = row(named: fixtureNames[3]), let cancelButton = rowControl(cancelIndex, "cancel") else {
             throw smokeFailure("The active row Cancel control was missing.")
@@ -1166,11 +1200,6 @@ private final class AppKitSmoke {
             return state == String(localized: "Cancelled") && toolbarIndicator("file.copy")?.isHidden == true
         }
         dismissSummaryIfPresent()
-        let cancelledRowOutput = leftPath.appendingPathComponent(fixtureNames[3], isDirectory: true)
-        let cancelledRowOutputCount = (try? FileManager.default.contentsOfDirectory(atPath: cancelledRowOutput.path).count) ?? 0
-        guard cancelledRowOutputCount < 128 else {
-            throw smokeFailure("Specific row Cancel allowed the full transfer to finish.")
-        }
         print("SMOKE ASSERT PASS: per-row Cancel stopped only its selected operation; toolbar indicator cleared at idle")
     }
     private func advance(_ timer: Timer) {

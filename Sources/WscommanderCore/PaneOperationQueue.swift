@@ -6,20 +6,23 @@ public struct QueuedPaneOperationSnapshot: Sendable, Identifiable {
     public let state: FileOperationQueueState
     public let progress: FileOperationProgress
     public let report: PaneOperationReport?
+    public let speedBytesPerSecond: Double?
 }
 public struct PaneOperationQueueSnapshot: Sendable {
     public let operations: [QueuedPaneOperationSnapshot]
     public let progress: FileOperationProgress
 }
 
-/// Serial FIFO execution for typed pane requests. Progress callbacks block at natural transfer boundaries while paused.
+/// Serial FIFO execution. Queued work starts in order; global and per-operation pauses compose, and cancellation terminates only the selected entry.
 public actor PaneOperationQueue {
     private struct Entry: Sendable {
         let id: UUID
         let operation: PaneOperation
         let gate: ProgressGate
         var state: FileOperationQueueState = .queued
+        var individuallyPaused = false
         var report: PaneOperationReport?
+        var speedEstimator = TransferSpeedEstimator()
         var task: Task<Void, Never>?
     }
     private var entries: [Entry] = []
@@ -28,18 +31,35 @@ public actor PaneOperationQueue {
     private var activeID: UUID?
     private var paused = false
     private var waiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
-    public init(executor: PaneFileOperations, resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining }) {
-        self.executor = executor; self.resolveConflict = resolveConflict
+    private let onOperationStarted: @Sendable (UUID) -> Void
+    private let clock: @Sendable () -> TimeInterval
+    public init(
+        executor: PaneFileOperations,
+        resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining },
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in }
+    ) {
+        self.executor = executor
+        self.resolveConflict = resolveConflict
+        self.clock = clock
+        self.onOperationStarted = onOperationStarted
     }
     @discardableResult public func enqueue(_ operation: PaneOperation) -> UUID { enqueue(operation, id: operation.id) }
     @discardableResult public func enqueue(_ operation: PaneOperation, id: UUID) -> UUID {
         let progress = FileOperationProgress(completedItems: 0, totalItems: operation.itemCount, currentPath: nil, bytesCopied: 0)
-        entries.append(Entry(id: id, operation: operation, gate: ProgressGate(paused: paused, initialProgress: progress)))
+        var entry = Entry(id: id, operation: operation, gate: ProgressGate(paused: paused, initialProgress: progress))
+        entry.speedEstimator = TransferSpeedEstimator(clock: clock)
+        entries.append(entry)
         startNext(); return id
     }
     public func snapshot() -> PaneOperationQueueSnapshot {
-        let observed = entries.map { ($0, $0.gate.latestProgress()) }
-        let rows = observed.map { QueuedPaneOperationSnapshot(id: $0.0.id, operation: $0.0.operation, state: $0.0.state, progress: $0.1, report: $0.0.report) }
+        let observed = entries.indices.map { index in
+            let progress = entries[index].gate.latestProgress()
+            let speed = entries[index].speedEstimator.update(bytesCopied: progress.bytesCopied)
+            return (entries[index], progress, speed)
+        }
+        let rows = observed.map { QueuedPaneOperationSnapshot(id: $0.0.id, operation: $0.0.operation,
+            state: $0.0.state, progress: $0.1, report: $0.0.report, speedBytesPerSecond: $0.2) }
         let complete = observed.reduce(0) { $0 + $1.1.completedItems }
         let total = observed.reduce(0) { $0 + $1.1.totalItems }
         let bytes = observed.reduce(Int64(0)) { $0 + $1.1.bytesCopied }
@@ -50,16 +70,44 @@ public actor PaneOperationQueue {
         guard let row = entries.first(where: { $0.id == id }), !Self.terminal(row.state) else { return }
         await withCheckedContinuation { waiters[id, default: []].append($0) }
     }
+    /// Pauses the whole FIFO queue while preserving per-operation pause requests.
     public func pause() {
         guard !paused else { return }; paused = true
-        guard let id = activeID, let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        guard let id = activeID, let index = entries.firstIndex(where: { $0.id == id }), entries[index].state == .running else { return }
         entries[index].state = .paused; entries[index].gate.pause()
     }
+    /// Resumes the whole queue; individually paused entries remain paused.
     public func resume() {
         guard paused else { return }; paused = false
-        for entry in entries { entry.gate.resume() }
-        if let id = activeID, let index = entries.firstIndex(where: { $0.id == id }), entries[index].state == .paused { entries[index].state = .running }
+        for index in entries.indices where !entries[index].individuallyPaused { entries[index].gate.resume() }
+        if let id = activeID, let index = entries.firstIndex(where: { $0.id == id }),
+           entries[index].state == .paused, !entries[index].individuallyPaused { entries[index].state = .running }
         startNext()
+    }
+    public func pause(_ id: UUID) -> Bool {
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              entries[index].state == .queued || entries[index].state == .running || entries[index].state == .paused else { return false }
+        entries[index].individuallyPaused = true
+        if entries[index].state == .running { entries[index].state = .paused; entries[index].gate.pause() }
+        return true
+    }
+    public func resume(_ id: UUID) -> Bool {
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              entries[index].state == .queued || entries[index].state == .running || entries[index].state == .paused else { return false }
+        entries[index].individuallyPaused = false
+        if !paused {
+            entries[index].gate.resume()
+            if entries[index].state == .paused { entries[index].state = .running }
+            startNext()
+        }
+        return true
+    }
+    /// Removes queued work without cancellation side effects; active and terminal entries are retained.
+    public func removeQueued(_ id: UUID) -> Bool {
+        guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].state == .queued else { return false }
+        entries.remove(at: index)
+        complete(id)
+        return true
     }
     @discardableResult public func cancel(_ id: UUID) -> Bool {
         guard let index = entries.firstIndex(where: { $0.id == id }), !Self.terminal(entries[index].state) else { return false }
@@ -75,9 +123,11 @@ public actor PaneOperationQueue {
     public func discardCompletedEntries() { entries.removeAll { Self.terminal($0.state) } }
     private func startNext() {
         guard !paused, activeID == nil, let index = entries.firstIndex(where: { $0.state == .queued }) else { return }
+        guard !entries[index].individuallyPaused else { return }
         let id = entries[index].id; activeID = id; entries[index].state = .running
         let gate = entries[index].gate, operation = entries[index].operation
         let executor = self.executor, resolve = resolveConflict
+        onOperationStarted(id)
         entries[index].task = Task { [self] in
             let report = await executor.perform(operation, resolveConflict: resolve) { _ = gate.recordIfPermitted($0) }
             finish(report, id: id)
