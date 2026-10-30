@@ -928,7 +928,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc func closeActiveTab(_ sender: Any?) { activePane.closeTab() }
     @objc func goToNextTab(_ sender: Any?) { activePane.selectNextTab() }
     @objc func goToPreviousTab(_ sender: Any?) { activePane.selectPreviousTab() }
-    @objc func toggleOperations(_ sender: Any?) { operationPresenter.toggleOperations(in: window) }
+    @objc func toggleOperations(_ sender: Any?) {
+        operationPresenter.toggleOperations(in: window)
+        if let panel = NSApp.windows.first(where: { $0.title == String(localized: "Operations") && $0.isVisible }) {
+            WindowCentering.center(panel, on: window)
+        }
+    }
 
     @objc func goUp(_ sender: Any?) { activePane.goUp() }
     @objc func goHome(_ sender: Any?) { activePane.goHome() }

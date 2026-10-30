@@ -907,7 +907,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func reveal(_ fileURL: URL) {
         let file = fileURL.standardizedFileURL
         pendingSelectionName = nil
-        filterField.stringValue = ""
+
         let parent = PaneLocation.local(file.deletingLastPathComponent())
         let name = file.lastPathComponent
         guard !name.isEmpty else { return }
@@ -924,7 +924,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func reveal(entryNamed name: String, in location: PaneLocation) {
         guard !name.isEmpty else { return }
         pendingSelectionName = nil
-        filterField.stringValue = ""
+
         do {
             if let plan = try navigation.prepare(.openLocation(location)) {
                 loadDirectory(using: plan, selecting: name)
@@ -962,11 +962,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func createTab() {
         onActivate?()
+        filterField.stringValue = ""
+        filterChanged(nil)
         _ = tabs.createTab(at: navigation.location)
         displayActiveTab()
     }
     func createTab(at location: PaneLocation) {
         onActivate?()
+        filterField.stringValue = ""
+        filterChanged(nil)
         _ = tabs.createTab(at: location)
         displayActiveTab()
     }
@@ -1049,6 +1053,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         refreshFullPresentation()
         listingTask?.cancel()
         stopWatching()
+        if listingModel.navigation.location != tabs.activeNavigation.location {
+            filterField.stringValue = ""
+            filterChanged(nil)
+        }
         listingModel.setNavigation(tabs.activeNavigation)
         generation = UUID()
         promptRemoteOnListing = true
@@ -1451,6 +1459,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 }
                 let didChangeLocation = listingModel.navigation.location != tabs.activeNavigation.location
                 tabs.activeNavigation = listingModel.navigation
+                if didChangeLocation { filterField.stringValue = "" }
                 if didChangeLocation {
                     refreshFullPresentation()
                     refreshVolumeCapacity(for: navigation.location)
