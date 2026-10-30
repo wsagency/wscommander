@@ -50,6 +50,8 @@ extension AppDelegate {
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
         dispatcher.register("lister.modePreview", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(3) },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
+        dispatcher.register("lister.modeWeb", handler: { [weak self] _ in self?.fileInspectorWindowController?.setInspectorMode(4) },
+                            validator: { [weak self] in self?.fileInspectorWindowController != nil })
         dispatcher.register("lister.imageActualSize", handler: { [weak self] _ in self?.fileInspectorWindowController?.showImageActualSize() },
                             validator: { [weak self] in self?.fileInspectorWindowController?.isImageMode == true })
         dispatcher.register("lister.imageFit", handler: { [weak self] _ in self?.fileInspectorWindowController?.fitInspectorImage() },

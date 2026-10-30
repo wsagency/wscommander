@@ -1,0 +1,55 @@
+import Foundation
+import UniformTypeIdentifiers
+
+public enum ListerFormat: Equatable, Sendable {
+    case text
+    case image
+    case preview
+    case web
+    case hex
+}
+
+public enum ListerFormatClassifier {
+    private static let textExtensions: Set<String> = [
+        "txt", "text", "md", "markdown", "rst", "adoc", "json", "jsonl", "ndjson", "xml", "yaml", "yml", "plist", "csv", "tsv", "log", "ini", "conf", "cfg", "sh", "bash", "zsh", "bat", "cmd", "ps1", "py", "rb", "php", "pl", "lua", "js", "jsx", "ts", "tsx", "swift", "c", "h", "m", "mm", "cc", "cpp", "cxx", "hpp", "hh", "java", "kt", "kts", "scala", "go", "rs", "cs", "fs", "sql", "r", "dart", "ex", "exs", "hs", "clj", "cljs", "cljc", "edn", "toml", "properties", "gradle", "makefile", "mk", "diff", "patch", "env", "gitignore", "dockerfile", "tex"
+    ]
+    private static let imageExtensions: Set<String> = [
+        "jpg", "jpeg", "png", "gif", "heic", "heif", "tif", "tiff", "bmp", "webp", "ico", "icns", "avif", "svg"
+    ]
+    private static let previewExtensions: Set<String> = [
+        "pdf", "mp4", "mov", "m4v", "mp3", "m4a", "wav", "aiff", "aif", "caf", "flac", "aac", "ogg", "avi", "mkv", "3gp", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "rtf", "odt", "ods", "odp", "pages", "numbers", "key"
+    ]
+    private static let webExtensions: Set<String> = ["html", "htm", "xhtml"]
+
+    public static func mode(for url: URL, prefix: Data? = nil) -> ListerFormat {
+        if let prefix {
+            if prefix.starts(with: [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) { return .image }
+            if prefix.starts(with: [0x25, 0x50, 0x44, 0x46, 0x2D]) { return .preview }
+        }
+
+        let ext = url.pathExtension.lowercased()
+        if webExtensions.contains(ext) { return .web }
+        if imageExtensions.contains(ext) { return .image }
+        if previewExtensions.contains(ext) { return .preview }
+        if textExtensions.contains(ext) { return .text }
+
+        if let type = UTType(filenameExtension: ext) {
+            if type.conforms(to: .html) { return .web }
+            if type.conforms(to: .image) { return .image }
+            if type.conforms(to: .pdf) || type.conforms(to: .audiovisualContent) || type.conforms(to: .movie) || type.conforms(to: .audio) || type.conforms(to: .presentation) || type.conforms(to: .spreadsheet) { return .preview }
+            if type.conforms(to: .text) { return .text }
+        }
+
+        if let prefix, isText(prefix) { return .text }
+        return .hex
+    }
+
+    private static func isText(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return false }
+        if data.contains(0) { return false }
+        guard let text = String(data: data, encoding: .utf8) else { return false }
+        return text.unicodeScalars.allSatisfy { scalar in
+            !CharacterSet.controlCharacters.contains(scalar) || [0x09, 0x0A, 0x0D].contains(scalar.value)
+        }
+    }
+}

@@ -2,6 +2,7 @@ import Darwin
 import AppKit
 import AppIntents
 import QuickLookUI
+import WebKit
 import Foundation
 import WscommanderCore
 import PDFKit
@@ -17,8 +18,10 @@ private enum SmokePhase: String {
     case appIntents = "app-intents"
     case settings = "settings"
     case listerSearch = "lister-search"
+    case listerFormats = "lister-formats"
     case networkConnect = "network-connect"
     case deleteNoTrash = "delete-no-trash"
+    case transferControls = "transfer-controls"
 }
 
 private struct OwnedSmokeHome {
@@ -150,7 +153,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|search|utility-dialogs|app-intents|settings|lister-search|network-connect|delete-no-trash]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -552,6 +555,7 @@ private final class AppKitSmoke {
     private var didPreviewInspectorText = false
     private var didRunListerSearchSmoke = false
     private var isRunningListerSearchSmoke = false
+    private var isRunningTransferControlsSmoke = false
     private var didStartF5Copy = false
     private var didDismissOperationSummary = false
     private var waitingForOperationSummaryDismissal = false
@@ -947,8 +951,251 @@ private final class AppKitSmoke {
             }
         }
     }
+    private func runTransferControlsSmoke() async throws {
+        let fixtureNames = ["transfer-pane-cancel", "transfer-fifo-one", "transfer-fifo-two", "transfer-row-cancel",
+                            "transfer-legacy-a", "transfer-legacy-b", "transfer-legacy-c"]
+        let bytes = Data(repeating: 0x5A, count: 1_024 * 1_024)
+        for name in fixtureNames {
+            let source = rightPath.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            for index in 0..<128 {
+                try bytes.write(to: source.appendingPathComponent(String(format: "part-%03d.bin", index)))
+            }
+        }
+        let rightPane = appDelegate.rightPane!
+        let leftPane = appDelegate.leftPane!
+        if rightPane.navigation.location != .local(rightPath) {
+            rightPane.goToLocation(.local(rightPath))
+        }
+        rightPane.refresh()
+        func wait(_ description: String, timeout: TimeInterval = 15,
+                  _ condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline && !condition() {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            guard condition() else { throw smokeFailure("Timed out waiting for \(description).") }
+        }
+        try await wait("transfer fixtures to appear in the right pane") {
+            fixtureNames.allSatisfy { name in rightPane.listingSnapshot.entries.contains { $0.name == name } }
+        }
+
+        guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }) else {
+            throw smokeFailure("The main application window was unavailable.")
+        }
+        guard let showOperations = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
+              let showAction = showOperations.action,
+              application.sendAction(showAction, to: showOperations.target, from: showOperations) else {
+            throw smokeFailure("The Operations window command could not be delivered.")
+        }
+        try await wait("Operations window to become visible") {
+            application.windows.contains { $0.title == "Operations" && $0.isVisible }
+        }
+        guard let operationsWindow = application.windows.first(where: { $0.title == "Operations" && $0.isVisible }),
+              let content = operationsWindow.contentView,
+              let table = findView(content, identifier: "operation-queue-table", as: NSTableView.self) else {
+            throw smokeFailure("The Operations table was unavailable.")
+        }
+        guard let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }),
+              let progressColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-progress" }),
+              let optionsColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-options" }) else {
+            throw smokeFailure("The Operations table is missing a required column.")
+        }
+        func row(named name: String) -> Int? {
+            (0..<table.numberOfRows).first { index in
+                (table.view(atColumn: nameColumn, row: index, makeIfNecessary: true) as? NSTextField)?
+                    .stringValue.contains(name) == true
+            }
+        }
+        func rowControl(_ index: Int, _ suffix: String) -> NSButton? {
+            guard (0..<table.numberOfRows).contains(index),
+                  let stack = table.view(atColumn: optionsColumn, row: index, makeIfNecessary: true) as? NSStackView else { return nil }
+            return stack.views.compactMap { $0 as? NSButton }
+                .first { $0.identifier?.rawValue.hasSuffix(":\(suffix)") == true }
+        }
+        func cell(_ column: Int, row index: Int) -> String {
+            (table.view(atColumn: column, row: index, makeIfNecessary: true) as? NSTextField)?.stringValue ?? ""
+        }
+        func copy(_ name: String) throws {
+            rightPane.onActivate?()
+            guard rightPane.selectEntries(named: [name]).isEmpty,
+                  rightPane.selectedEntries.contains(where: { $0.name == name }) else {
+                throw smokeFailure("Could not select transfer source \(name).")
+            }
+            appDelegate.copySelection()
+        }
+        func dismissSummaryIfPresent() {
+            guard let sheet = mainWindow.attachedSheet, let sheetContent = sheet.contentView,
+                  let acknowledge = findView(sheetContent, identifier: "operation-summary-acknowledge", as: NSButton.self) else { return }
+            acknowledge.performClick(nil)
+        }
+        func toolbarIndicator(_ command: String) -> NSProgressIndicator? {
+            guard let item = mainWindow.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == command }),
+                  let itemView = item.view else { return nil }
+            return findView(itemView, identifier: "toolbar-transfer-indicator-\(command)", as: NSProgressIndicator.self)
+        }
+
+        // A pane-targeted transfer exercises the row controls, live speed, toolbar activity and pane cluster.
+        try copy(fixtureNames[0])
+        try await wait("pane-targeted operation row and live speed") {
+            guard let index = row(named: fixtureNames[0]) else { return false }
+            return rowControl(index, "pause") != nil && rowControl(index, "cancel") != nil
+                && cell(progressColumn, row: index).contains("/s")
+        }
+        guard let firstIndex = row(named: fixtureNames[0]),
+              let firstPause = rowControl(firstIndex, "pause"),
+              let firstCancel = rowControl(firstIndex, "cancel"),
+              let firstProgress = toolbarIndicator("file.copy"),
+              let moveProgress = toolbarIndicator("file.move") else {
+            throw smokeFailure("The transfer row or toolbar indicators were unavailable.")
+        }
+        guard firstPause.isEnabled, firstCancel.isEnabled,
+              firstPause.accessibilityIdentifier().contains("-pause"),
+              firstCancel.accessibilityIdentifier().contains("-cancel"),
+              !firstProgress.isHidden, !moveProgress.isHidden else {
+            throw smokeFailure("The transfer row buttons or Copy/Move indicators were not enabled while transferring.")
+        }
+        print("SMOKE ASSERT PASS: transfer row exposes Pause and Cancel with a live /s rate; Copy and Move indicators are visible")
+        guard let panePause = findView(mainWindow.contentView!, identifier: "pane-left-transfer-pause", as: NSButton.self),
+              let paneCancel = findView(mainWindow.contentView!, identifier: "pane-left-transfer-cancel", as: NSButton.self),
+              !panePause.isHidden, !paneCancel.isHidden else {
+            throw smokeFailure("The destination pane did not expose its transfer controls.")
+        }
+        firstPause.performClick(nil)
+        try await wait("per-row Resume control after Pause") {
+            guard let index = row(named: fixtureNames[0]), let button = rowControl(index, "pause") else { return false }
+            return button.title == String(localized: "Resume")
+        }
+        rowControl(row(named: fixtureNames[0])!, "pause")?.performClick(nil)
+        try await wait("per-row Pause control after Resume") {
+            guard let index = row(named: fixtureNames[0]), let button = rowControl(index, "pause") else { return false }
+            return button.title == String(localized: "Pause")
+        }
+        panePause.performClick(nil)
+        try await wait("destination-pane Resume label after Pause") {
+            panePause.accessibilityLabel() == String(localized: "Resume transfers to this pane")
+        }
+        panePause.performClick(nil)
+        try await wait("destination-pane Pause label after Resume") {
+            panePause.accessibilityLabel() == String(localized: "Pause transfers to this pane")
+        }
+        paneCancel.performClick(nil)
+        try await wait("destination-pane cancel to stop the transfer") {
+            guard let index = row(named: fixtureNames[0]) else { return false }
+            return cell(1, row: index) == String(localized: "Cancelled")
+                && panePause.isHidden && paneCancel.isHidden && firstProgress.isHidden
+        }
+        let paneCancelledOutput = leftPath.appendingPathComponent(fixtureNames[0], isDirectory: true)
+        let partialPaneOutputCount = (try? FileManager.default.contentsOfDirectory(atPath: paneCancelledOutput.path).count) ?? 0
+        guard partialPaneOutputCount < 128 else { throw smokeFailure("Destination-pane Cancel allowed the full transfer to finish.") }
+        dismissSummaryIfPresent()
+        print("SMOKE ASSERT PASS: destination pane Pause/Resume and Cancel stopped its targeted transfer")
+
+        // The legacy queue's token relay must skip removed B and preserve C's row identity.
+        let legacyNames = ["transfer-legacy-a", "transfer-legacy-b", "transfer-legacy-c"]
+        func enqueueLegacy(_ name: String) {
+            appDelegate.run(.copy(
+                sources: [rightPath.appendingPathComponent(name, isDirectory: true)],
+                destinationDirectory: leftPath
+            ))
+        }
+        enqueueLegacy(legacyNames[0])
+        try await wait("legacy transfer A to start") {
+            guard let index = row(named: legacyNames[0]) else { return false }
+            return cell(1, row: index) == String(localized: "Running") && cell(progressColumn, row: index).contains("/s")
+        }
+        guard let legacyAIndex = row(named: legacyNames[0]), let pauseLegacyA = rowControl(legacyAIndex, "pause") else {
+            throw smokeFailure("Running legacy transfer A did not expose Pause.")
+        }
+        pauseLegacyA.performClick(nil)
+        try await wait("legacy transfer A to pause") {
+            guard let index = row(named: legacyNames[0]) else { return false }
+            return rowControl(index, "pause")?.title == String(localized: "Resume")
+        }
+        enqueueLegacy(legacyNames[1])
+        try await wait("legacy transfer B to remain queued") {
+            guard let index = row(named: legacyNames[1]) else { return false }
+            return cell(1, row: index) == String(localized: "Queued") && rowControl(index, "remove")?.isEnabled == true
+        }
+        guard let legacyBIndex = row(named: legacyNames[1]), let removeLegacyB = rowControl(legacyBIndex, "remove") else {
+            throw smokeFailure("Queued legacy transfer B did not expose Remove.")
+        }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        removeLegacyB.performClick(nil)
+        try await wait("legacy transfer B to be removed") { row(named: legacyNames[1]) == nil }
+        enqueueLegacy(legacyNames[2])
+        try await wait("legacy transfer C to queue behind A") {
+            guard let index = row(named: legacyNames[2]) else { return false }
+            return cell(1, row: index) == String(localized: "Queued")
+        }
+        guard let pausedAIndex = row(named: legacyNames[0]), let resumeLegacyA = rowControl(pausedAIndex, "pause") else {
+            throw smokeFailure("Paused legacy transfer A did not expose Resume.")
+        }
+        resumeLegacyA.performClick(nil)
+        try await wait("legacy transfer A to complete") {
+            guard let index = row(named: legacyNames[0]) else { return false }
+            return cell(1, row: index) == String(localized: "Completed")
+                && FileManager.default.fileExists(atPath: leftPath.appendingPathComponent(legacyNames[0]).path)
+        }
+        dismissSummaryIfPresent()
+        try await wait("legacy transfer C to complete with its own tracking token") {
+            guard let index = row(named: legacyNames[2]) else { return false }
+            return cell(1, row: index) == String(localized: "Completed")
+                && FileManager.default.fileExists(atPath: leftPath.appendingPathComponent(legacyNames[2]).path)
+        }
+        let legacyBOutput = leftPath.appendingPathComponent(legacyNames[1], isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: legacyBOutput.path) else {
+            throw smokeFailure("Removed legacy transfer B unexpectedly ran.")
+        }
+        dismissSummaryIfPresent()
+        print("SMOKE ASSERT PASS: Remove skipped queued B; A and C completed with correct per-row progress tracking")
+
+        // Per-row Cancel is distinct from pane Cancel and must stop this specific operation.
+        try copy(fixtureNames[3])
+        try await wait("specific-cancel transfer row to become active") {
+            guard let index = row(named: fixtureNames[3]) else { return false }
+            return rowControl(index, "cancel")?.isEnabled == true && cell(progressColumn, row: index).contains("/s")
+        }
+        guard let cancelIndex = row(named: fixtureNames[3]), let cancelButton = rowControl(cancelIndex, "cancel") else {
+            throw smokeFailure("The active row Cancel control was missing.")
+        }
+        cancelButton.performClick(nil)
+        try await wait("specific row Cancel to stop the transfer") {
+            guard let index = row(named: fixtureNames[3]) else { return false }
+            let state = cell(1, row: index)
+            return state == String(localized: "Cancelled") && toolbarIndicator("file.copy")?.isHidden == true
+        }
+        dismissSummaryIfPresent()
+        let cancelledRowOutput = leftPath.appendingPathComponent(fixtureNames[3], isDirectory: true)
+        let cancelledRowOutputCount = (try? FileManager.default.contentsOfDirectory(atPath: cancelledRowOutput.path).count) ?? 0
+        guard cancelledRowOutputCount < 128 else {
+            throw smokeFailure("Specific row Cancel allowed the full transfer to finish.")
+        }
+        print("SMOKE ASSERT PASS: per-row Cancel stopped only its selected operation; toolbar indicator cleared at idle")
+    }
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
+        if requestedPhase == .transferControls {
+            recordSmokePhase("transfer-controls")
+            guard !isRunningTransferControlsSmoke else { return }
+            isRunningTransferControlsSmoke = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await runTransferControlsSmoke()
+                    finishSmokePhase()
+                    succeeded = true
+                    print("SMOKE PHASE PASS: transfer-controls row pause/cancel/remove, live speed, toolbar and destination-pane controls")
+                    fflush(stdout)
+                    timer.invalidate()
+                    utilityModalAutomationTimer?.invalidate()
+                    stopApplication()
+                } catch {
+                    fail("Transfer-controls phase failed: \(error.localizedDescription)", timer: timer)
+                }
+            }
+            return
+        }
         if requestedPhase == .deleteNoTrash {
             recordSmokePhase("delete-no-trash")
             guard !isRunningDeleteNoTrashSmoke else { return }
@@ -965,6 +1212,24 @@ private final class AppKitSmoke {
             } catch {
                 fail("Delete-no-trash phase failed: \(error.localizedDescription)", timer: timer)
             }
+            return
+        }
+        if requestedPhase == .listerFormats {
+            recordSmokePhase("lister-formats")
+            guard let dispatcher = appDelegate.commandDispatcher else { return }
+            do {
+                try runListerFormatsSmoke(dispatcher: dispatcher, root: targetPath)
+            } catch {
+                fail("Lister formats phase failed: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: lister-formats")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
             return
         }
         if requestedPhase == .listerSearch {
@@ -1044,8 +1309,12 @@ private final class AppKitSmoke {
             }
             guard let filter = filterField(in: content) else { fail("Quick-filter field was not exposed.", timer: timer); return }
             let fixture = targetPath.appendingPathComponent("quick-filter-fixture", isDirectory: true)
+            let nestedFolder = fixture.appendingPathComponent("folder", isDirectory: true)
             do {
                 try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+
+                try FileManager.default.createDirectory(at: nestedFolder, withIntermediateDirectories: true)
+                try Data("nested fixture".utf8).write(to: nestedFolder.appendingPathComponent("inside-marker.txt"))
                 for index in 0..<8 {
                     let name = index < 2 ? "fi-\(index).txt" : "other-\(index).txt"
                     try Data("owned quick-filter fixture".utf8).write(to: fixture.appendingPathComponent(name))
@@ -1070,11 +1339,60 @@ private final class AppKitSmoke {
                 let beforeNavigation = pane.listingSnapshot.generation
                 pane.goToLocation(.local(fixture))
                 guard awaitListing(pane, after: beforeNavigation, timeout: 10, matching: { $0.location == .local(fixture) }) != nil,
-                      table.numberOfRows == 9 else {
+                      table.numberOfRows == 10 else {
                     fail("Quick-filter fixture listing did not settle in \(mode) mode (rows=\(table.numberOfRows)).", timer: timer); return
                 }
-                filter.stringValue = ""
+                let fixtureRefreshGeneration = pane.listingSnapshot.generation
                 pane.refresh()
+                guard awaitListing(pane, after: fixtureRefreshGeneration, timeout: 10,
+                                   matching: { $0.location == .local(fixture) }) != nil else {
+                    fail("Initial quick-filter fixture refresh did not settle in \(mode) mode.", timer: timer); return
+                }
+                mainWindow.makeFirstResponder(targetView)
+                for character in "folder" { send(0, String(character)) }
+                guard filter.stringValue == "folder", table.numberOfRows == 2 else {
+                    fail("Typing a folder filter did not isolate the subfolder row in \(mode) mode.", timer: timer); return
+                }
+                let nestedGeneration = pane.listingSnapshot.generation
+                pane.goToLocation(.local(nestedFolder))
+                guard awaitListing(pane, after: nestedGeneration, timeout: 10,
+                                   matching: { $0.location == .local(nestedFolder) }) != nil,
+                      filter.stringValue.isEmpty, table.numberOfRows == 2,
+                      rowIndex(named: "inside-marker.txt", in: table) != nil else {
+                    fail("Navigating into a subfolder did not clear the filter and show its rows in \(mode) mode.", timer: timer); return
+                }
+                mainWindow.makeFirstResponder(targetView)
+                for character in "inside" { send(0, String(character)) }
+                guard filter.stringValue == "inside" else {
+                    fail("Could not type a filter before navigating to the parent in \(mode) mode.", timer: timer); return
+                }
+                let fixtureGeneration = pane.listingSnapshot.generation
+                pane.goUp()
+                guard awaitListing(pane, after: fixtureGeneration, timeout: 10,
+                                   matching: { $0.location == .local(fixture) }) != nil,
+                      filter.stringValue.isEmpty, table.numberOfRows == 10 else {
+                    fail("Navigating to the parent did not leave the filter empty in \(mode) mode.", timer: timer); return
+                }
+                mainWindow.makeFirstResponder(targetView)
+                send(0, "f"); send(8, "i")
+                guard filter.stringValue == "fi" else {
+                    fail("Could not set a filter before refresh in \(mode) mode.", timer: timer); return
+                }
+                let refreshGeneration = pane.listingSnapshot.generation
+                pane.refresh()
+                guard awaitListing(pane, after: refreshGeneration, timeout: 10,
+                                   matching: { $0.location == .local(fixture) }) != nil,
+                      filter.stringValue == "fi", table.numberOfRows == 3 else {
+                    fail("Refresh cleared a typed filter in \(mode) mode.", timer: timer); return
+                }
+                filter.stringValue = ""
+                let clearedRefreshGeneration = pane.listingSnapshot.generation
+                pane.refresh()
+                guard awaitListing(pane, after: clearedRefreshGeneration, timeout: 10,
+                                   matching: { $0.location == .local(fixture) }) != nil else {
+                    fail("Cleared-filter fixture refresh did not settle in \(mode) mode.", timer: timer); return
+                }
+                mainWindow.makeFirstResponder(targetView)
                 let rows = table.numberOfRows
                 let arrowEvents: [(String, UInt16, String, Int)] = [
                     ("Up", 126, "\u{F700}", 4), ("Down", 125, "\u{F701}", 4),
@@ -1147,9 +1465,45 @@ private final class AppKitSmoke {
                 _ = mainWindow.makeFirstResponder(filter); send(53, "\u{1B}")
                 guard filter.stringValue.isEmpty, keyFocusIsInPane() else { fail("Escape in the filter field did not clear and return focus in \(mode) mode.", timer: timer); return }
             }
+            print("SMOKE FILTER_NAVIGATION PASS: subfolder and parent navigation clear the filter; refresh preserves it")
+            guard let item = mainWindow.toolbar?.items.first(where: {
+                $0.itemIdentifier.rawValue == BuiltInCommands.toolbarViewModesIdentifier
+            }), let control = item.view as? NSSegmentedControl else {
+                fail("Pane view-mode toolbar control was not exposed.", timer: timer); return
+            }
+            let expected = [("Full View", "⌥⌘1"),
+                            ("Brief View", "⌥⌘2"),
+                            ("Thumbnails", "⌥⌘3")]
+            guard control.accessibilityIdentifier() == "pane-view-mode-control",
+                  control.accessibilityLabel() == "Active pane view mode" else {
+                fail("Pane view-mode toolbar accessibility group label/identifier was missing.", timer: timer); return
+            }
+            for (index, value) in expected.enumerated() {
+                let description = control.image(forSegment: index)?.accessibilityDescription
+                let toolTip = control.toolTip(forSegment: index)
+                guard description == value.0,
+                      toolTip?.contains(value.0) == true,
+                      toolTip?.contains(value.1) == true else {
+                    fail("View-mode segment \(value.0) failed: imageDescription=\(String(describing: description)), toolTip=\(String(describing: toolTip)).", timer: timer); return
+                }
+            }
+            appDelegate.showCommandPalette()
+            guard let palette = application.windows.first(where: { $0.title == String(localized: "Command Palette") }),
+                  abs(palette.frame.midX - mainWindow.frame.midX) <= 3,
+                  abs(palette.frame.midY - mainWindow.frame.midY) <= 3 else {
+                fail("Command Palette was not centered on the main window.", timer: timer); return
+            }
+            palette.close()
+            appDelegate.toggleOperations(nil)
+            guard let operations = application.windows.first(where: { $0.title == String(localized: "Operations") && $0.isVisible }),
+                  abs(operations.frame.midX - mainWindow.frame.midX) <= 3,
+                  abs(operations.frame.midY - mainWindow.frame.midY) <= 3 else {
+                fail("Operations panel was not centered on the main window.", timer: timer); return
+            }
+            appDelegate.toggleOperations(nil)
             finishSmokePhase()
             succeeded = true
-            print("SMOKE PHASE PASS: quick-filter real navigation, editing, localization, and field focus")
+            print("SMOKE PHASE PASS: quick-filter navigation clears, refresh preservation, pane icons/tooltips/accessibility, centered palette/Operations")
             fflush(stdout); timer.invalidate(); utilityModalAutomationTimer?.invalidate(); stopApplication()
             return
         }
@@ -8207,6 +8561,66 @@ private final class SmokeMountCounter: @unchecked Sendable {
 }
 
 @MainActor
+private func auditConnectToServerAccessibility(_ window: NSWindow) throws {
+    guard let content = window.contentView else { throw smokeError("Connect to Server has no content view to audit.") }
+    var enabledControls = 0
+    var violations: [String] = []
+
+    func isEffectivelyHidden(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let node = current {
+            if node.isHidden { return true }
+            current = node.superview
+        }
+        return false
+    }
+
+    func isInsideTable(_ view: NSView) -> Bool {
+        var current = view.superview
+        while let node = current {
+            if node is NSTableView || node is NSOutlineView { return true }
+            current = node.superview
+        }
+        return false
+    }
+
+    func visit(_ view: NSView, path: String) {
+        let identity = view.identifier?.rawValue ?? String(describing: type(of: view))
+        let currentPath = "\(path)/\(identity)"
+        if let control = view as? NSControl, control.isEnabled, !isEffectivelyHidden(control) {
+            enabledControls += 1
+            let label = control.accessibilityLabel()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let buttonTitle = (control as? NSButton)?.title.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let fieldTitle = (control as? NSTextField).flatMap {
+                $0.isEditable ? nil : $0.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            } ?? ""
+            let title = buttonTitle.isEmpty ? fieldTitle : buttonTitle
+            let imageDescription = (control as? NSButton)?.image?.accessibilityDescription ?? ""
+            let isBlankTableCell = (control as? NSTextField).map { $0.stringValue.isEmpty && isInsideTable($0) } ?? false
+            if label.isEmpty && title.isEmpty && imageDescription.isEmpty && !isBlankTableCell {
+                violations.append("\(currentPath): enabled control has no label or title")
+            }
+            if let button = control as? NSButton, button.title.isEmpty, button.image != nil,
+               label.isEmpty, imageDescription.isEmpty {
+                violations.append("\(currentPath): icon-only button has no accessibility label")
+            }
+        }
+        if view is NSTableView || view is NSOutlineView {
+            let label = view.accessibilityLabel()?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let headers = ((view as? NSTableView)?.tableColumns ?? []).map(\.title).joined(separator: ", ")
+            if label.isEmpty && headers.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                violations.append("\(currentPath): table has no accessible label or column headers")
+            }
+        }
+        for child in view.subviews { visit(child, path: currentPath) }
+    }
+
+    visit(content, path: "Connect to Server")
+    print("ACCESSIBILITY AUDIT: Connect to Server: \(enabledControls) enabled controls, \(violations.count) violation(s)")
+    guard violations.isEmpty else { throw smokeError(violations.joined(separator: "\n")) }
+}
+
+@MainActor
 private func runNetworkConnectSmoke(home: URL) throws {
     guard let executableURL = Bundle.main.executableURL,
           let appBundle = Bundle(url: executableURL.deletingLastPathComponent().appendingPathComponent("Wscommander.app")),
@@ -8259,6 +8673,7 @@ private func runNetworkConnectSmoke(home: URL) throws {
           controller.validationMessage.stringValue.isEmpty else {
         throw smokeError("An empty Connect to Server address did not start in a clean, disabled state.")
     }
+    try auditConnectToServerAccessibility(controller.window!)
 
     func waitFor(_ condition: () -> Bool, failure: String) throws {
         let deadline = Date().addingTimeInterval(3)
@@ -8459,6 +8874,76 @@ private func runListerSearchNavigationSmoke(appDelegate: AppDelegate, fixture: U
           waitFor({ (status.stringValue.contains("Byte offset 16") || status.stringValue.contains("Pomak bajta 16")) && hexTable.selectedRow == 1 }) else {
         throw smokeError("Lister Go to Offset did not scroll to hexadecimal offset 0x10.")
     }
+}
+@MainActor
+private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) throws {
+    let fixtureDirectory = root.appendingPathComponent("lister-formats", isDirectory: true)
+    try FileManager.default.createDirectory(at: fixtureDirectory, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: fixtureDirectory) }
+
+    let jsonURL = fixtureDirectory.appendingPathComponent("data.json")
+    let pngURL = fixtureDirectory.appendingPathComponent("image.png")
+    let pdfURL = fixtureDirectory.appendingPathComponent("document.pdf")
+    let htmlURL = fixtureDirectory.appendingPathComponent("page.html")
+    let htmlSource = "<!doctype html><html><body><h1>Local HTML fixture</h1></body></html>"
+    try Data("{\"message\":\"Lister format fixture\"}".utf8).write(to: jsonURL)
+    let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4,
+                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                  isPlanar: false, colorSpaceName: .deviceRGB,
+                                  bytesPerRow: 0, bitsPerPixel: 0)!
+    try bitmap.representation(using: .png, properties: [:])!.write(to: pngURL)
+    let pdfCanvas = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 50))
+    try pdfCanvas.dataWithPDF(inside: pdfCanvas.bounds).write(to: pdfURL)
+    try Data(htmlSource.utf8).write(to: htmlURL)
+
+    let controller = FileInspectorWindowController(url: jsonURL, commandDispatcher: dispatcher)
+    defer { controller.closeInspector() }
+    controller.showWindow(nil)
+    guard let window = controller.window, let content = window.contentView else {
+        throw smokeError("Lister formats smoke could not open the inspector window.")
+    }
+    func findView(_ identifier: String, in root: NSView) -> NSView? {
+        if root.accessibilityIdentifier() == identifier { return root }
+        if let scroll = root as? NSScrollView, let document = scroll.documentView,
+           let found = findView(identifier, in: document) { return found }
+        for child in root.subviews {
+            if let found = findView(identifier, in: child) { return found }
+        }
+        return nil
+    }
+    func waitFor(_ description: String, timeout: TimeInterval = 8, _ predicate: () -> Bool) throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline && !predicate() {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        guard predicate() else { throw smokeError("Timed out waiting for \(description).") }
+    }
+    guard let mode = findView("inspector-mode", in: content) as? NSSegmentedControl,
+          let textView = findView("inspector-text-view", in: content) as? NSTextView else {
+        throw smokeError("Lister formats smoke could not find the mode control or text view.")
+    }
+    try waitFor("JSON Text mode and loaded text") { mode.selectedSegment == 0 && textView.string.contains("Lister format fixture") }
+    print("SMOKE ASSERT PASS: .json opens in Text mode")
+
+    controller.inspect(pngURL)
+    try waitFor("PNG Image mode") { mode.selectedSegment == 2 }
+    print("SMOKE ASSERT PASS: .png opens in Image mode")
+
+    controller.inspect(pdfURL)
+    try waitFor("PDF Preview mode") { mode.selectedSegment == 3 }
+    print("SMOKE ASSERT PASS: .pdf opens in Preview mode")
+
+    controller.inspect(htmlURL)
+    try waitFor("HTML Web mode and mounted WKWebView") {
+        mode.selectedSegment == 4 && findView("inspector-web-view", in: content) is WKWebView
+    }
+    print("SMOKE ASSERT PASS: .html opens in Web mode with WKWebView")
+
+    controller.setInspectorMode(0)
+    try waitFor("HTML source after switching from Web to Text") {
+        mode.selectedSegment == 0 && textView.string.contains("<h1>Local HTML fixture</h1>")
+    }
+    print("SMOKE ASSERT PASS: switching from Web to Text shows HTML source")
 }
 private struct SmokeTrashCapabilityProvider: TrashCapabilityProviding {
     let noTrashRoot: URL

@@ -1,9 +1,10 @@
 import AppKit
 import QuickLookUI
+import WebKit
 import WscommanderCore
 
 @MainActor
-final class FileInspectorWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+final class FileInspectorWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, WKNavigationDelegate {
     private let commandDispatcher: CommandDispatcher
     private var url: URL
     private var orderedFileURLs: [URL]
@@ -13,7 +14,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         String(localized: "Text", comment: "Lister display mode for text."),
         String(localized: "Hex", comment: "Lister display mode for hexadecimal bytes."),
         String(localized: "Image", comment: "Lister display mode for images."),
-        String(localized: "Preview", comment: "Lister display mode using Quick Look.")
+        String(localized: "Preview", comment: "Lister display mode using Quick Look."),
+        String(localized: "Web", comment: "Lister display mode for HTML pages.")
     ], trackingMode: .selectOne, target: nil, action: nil)
     private let prefixChoice = NSPopUpButton()
     private let fallbackChoice = NSPopUpButton()
@@ -28,6 +30,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var imageZoom: CGFloat = 1
     private let contentScroll = NSScrollView()
     private let quickLookView: QLPreviewView? = QLPreviewView(frame: .zero, style: .normal)
+    private let webView = WKWebView()
     private let hexTable = NSTableView()
     private var pagedReader: PagedFileReader?
     private var inspection: FileInspection?
@@ -51,7 +54,6 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var selectedSearchRange: Range<UInt64>?
     var isImageMode: Bool { modeChoice.selectedSegment == 2 }
     var canAdjustInspectorFont: Bool { modeChoice.selectedSegment == 0 || modeChoice.selectedSegment == 1 }
-
     init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher,
          wordWrap: Bool = true, fontSize: CGFloat = 12,
          onViewSettingsChanged: ((Bool, CGFloat) -> Void)? = nil) {
@@ -141,6 +143,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         modeChoice.setWidth(125, forSegment: 1)
         modeChoice.setWidth(60, forSegment: 2)
         modeChoice.setWidth(75, forSegment: 3)
+        modeChoice.setWidth(60, forSegment: 4)
         modeChoice.target = self
         modeChoice.action = #selector(modeChanged(_:))
         modeChoice.setAccessibilityIdentifier("inspector-mode")
@@ -178,6 +181,9 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.setAccessibilityIdentifier("inspector-text-view")
         textView.setAccessibilityLabel(String(localized: "File text preview", comment: "Accessibility label for the Lister text preview."))
+        webView.navigationDelegate = self
+        webView.setAccessibilityIdentifier("inspector-web-view")
+        webView.setAccessibilityLabel(String(localized: "HTML file preview", comment: "Accessibility label for the Lister HTML preview."))
         let scroll = contentScroll
         scroll.setAccessibilityIdentifier("inspector-content-scroll")
         scroll.documentView = textView
@@ -245,7 +251,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             fileInfo.heightAnchor.constraint(equalToConstant: 34),
             hashRow.heightAnchor.constraint(equalToConstant: 32),
             digestStatus.heightAnchor.constraint(equalToConstant: 34),
-            modeChoice.widthAnchor.constraint(equalToConstant: 320),
+            modeChoice.widthAnchor.constraint(equalToConstant: 380),
             computeButton.widthAnchor.constraint(equalToConstant: 142),
             verifyButton.widthAnchor.constraint(equalToConstant: 74),
             hashProgress.widthAnchor.constraint(equalToConstant: 32)
@@ -274,11 +280,17 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     private func loadPreview() {
-        let ext = url.pathExtension.lowercased()
-        if ["png", "jpg", "jpeg", "gif", "tif", "tiff", "bmp", "heic", "webp"].contains(ext) { modeChoice.selectedSegment = 2 }
-        else if ["pdf", "mov", "mp4", "m4v", "mp3", "wav", "aiff", "doc", "docx", "xls", "xlsx", "ppt", "pptx"].contains(ext) { modeChoice.selectedSegment = 3 }
-        else if modeChoice.selectedSegment > 1 { modeChoice.selectedSegment = 0 }
         pagedReader = try? PagedFileReader(url: url)
+        let prefix: Data?
+        if let pagedReader { prefix = try? pagedReader.read(offset: 0, count: 16) }
+        else { prefix = nil }
+        switch ListerFormatClassifier.mode(for: url, prefix: prefix) {
+        case .text: modeChoice.selectedSegment = 0
+        case .hex: modeChoice.selectedSegment = 1
+        case .image: modeChoice.selectedSegment = 2
+        case .preview: modeChoice.selectedSegment = 3
+        case .web: modeChoice.selectedSegment = 4
+        }
         inspectionTask?.cancel()
         let generation = UUID()
         inspectionGeneration = generation
@@ -345,6 +357,13 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 contentScroll.documentView = textView
                 textView.string = String(localized: "Quick Look is unavailable for this system.", comment: "Message shown when Quick Look is unavailable.")
             }
+        } else if modeChoice.selectedSegment == 4 {
+            contentScroll.documentView = webView
+            if webView.url?.standardizedFileURL != url {
+                if webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent()) == nil {
+                    fallBackToTextAfterWebFailure()
+                }
+            }
         } else if modeChoice.selectedSegment == 1 {
             contentScroll.documentView = hexTable
             hexTable.reloadData()
@@ -357,6 +376,20 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             textView.string = String(localized: "The prefix is not valid text. Select an encoding or switch to Hex.", comment: "Lister message for a file prefix that cannot be decoded as text.")
         }
     }
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        fallBackToTextAfterWebFailure()
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        fallBackToTextAfterWebFailure()
+    }
+
+    private func fallBackToTextAfterWebFailure() {
+        guard modeChoice.selectedSegment == 4 else { return }
+        modeChoice.selectedSegment = 0
+        renderInspection()
+    }
+
     func numberOfRows(in tableView: NSTableView) -> Int {
         guard tableView === hexTable, let size = inspection?.fileSize else { return 0 }
         return Int((size + 15) / 16)
@@ -435,7 +468,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
     func showInspectorGoToOffset() { promptGoTo() }
     func setInspectorMode(_ index: Int) {
-        guard (0..<4).contains(index) else { return }
+        guard (0..<5).contains(index) else { return }
         modeChoice.selectedSegment = index
         renderInspection()
         focusInspectorContent()

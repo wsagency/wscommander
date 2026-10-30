@@ -412,6 +412,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         controller.onDisconnect = { [weak self] in self?.disconnectRemote() }
         remoteConnectionWindowController = controller
         controller.showWindow(self)
+        WindowCentering.center(controller.window, on: window)
         controller.window?.makeKeyAndOrderFront(self)
         presentPendingRemoteProfileStoreError()
     }
@@ -579,6 +580,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                                                 registry: commandRegistry)
         }
         settingsWindowController?.showWindow(self)
+        WindowCentering.center(settingsWindowController?.window, on: window)
         settingsWindowController?.window?.makeKeyAndOrderFront(self)
     }
     func showCommandPalette() {
@@ -588,12 +590,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                                                             settings: settingsCoordinator)
         }
         commandPaletteWindowController?.showPalette()
+        WindowCentering.center(commandPaletteWindowController?.window, on: window)
     }
     func moveBriefCursor(_ direction: KeyDirection, sender: Any?) {
         guard let event = sender as? NSEvent,
               let binding = AppKitKeyBindingAdapter.binding(for: event, scope: .paneBrief) else { return }
         _ = activePane.moveBriefCursor(direction, modifiers: binding.modifiers)
     }
+    private func refreshPaneTransferControls() {
+        guard let leftPane, let rightPane else { return }
+        let left = operationPresenter.paneTransferControlsState(for: leftPane.navigation.location)
+        let right = operationPresenter.paneTransferControlsState(for: rightPane.navigation.location)
+        leftPane.setTransferControls(visible: left.visible, paused: left.paused)
+        rightPane.setTransferControls(visible: right.visible, paused: right.paused)
+    }
+
     private func wire(_ pane: PaneViewController, index: Int) {
         pane.onColumnsChanged = { [weak self, weak pane] columns in
             guard let self, let pane else { return }
@@ -935,6 +946,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             searchWindowController.setRoot(root)
             searchWindowController.setSelectedRoots(selectedRoots)
             searchWindowController.showWindow(self)
+            WindowCentering.center(searchWindowController.window, on: window)
         } else {
             let controller = SearchWindowController(root: root, commandDispatcher: commandDispatcher)
             controller.revealHandler = { [weak self] fileURL in
@@ -949,6 +961,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             controller.setSelectedRoots(selectedRoots)
             searchWindowController = controller
             controller.showWindow(self)
+            WindowCentering.center(controller.window, on: window)
         }
     }
     @objc private func refresh(_ sender: Any?) { activePane.refresh() }
@@ -967,6 +980,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if let controller = batchRenameWindowController {
             if !controller.isRunning { controller.updateSelection(selection) }
             controller.showWindow(self)
+            WindowCentering.center(controller.window, on: window)
             controller.window?.makeKeyAndOrderFront(self)
             return
         }
@@ -977,6 +991,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         batchRenameWindowController = controller
         controller.showWindow(self)
+        WindowCentering.center(controller.window, on: window)
+        controller.window?.makeKeyAndOrderFront(self)
     }
     @objc func undoLastMultiRename(_ sender: Any?) {
         do {
@@ -1083,6 +1099,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             inspectorStagingRoots.removeAll()
         }
         controller.showWindow(self)
+        WindowCentering.center(controller.window, on: window)
         controller.window?.makeKeyAndOrderFront(self)
     }
     @objc func editSelectedFile(_ sender: Any?) {
@@ -1901,16 +1918,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier itemIdentifier: NSToolbarItem.Identifier,
                  willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         if itemIdentifier.rawValue == BuiltInCommands.toolbarViewModesIdentifier {
-            let labels = BuiltInCommands.toolbarViewModeCommandIDs.compactMap { commandRegistry.command(id: $0) }
-                .map { String(localized: String.LocalizationValue($0.titleKey)) }
+            let ids = BuiltInCommands.toolbarViewModeCommandIDs
+            let definitions = ids.compactMap { commandRegistry.command(id: $0) }
+            let labels = definitions.map { String(localized: String.LocalizationValue($0.titleKey)) }
+            let symbols = ["list.bullet", "rectangle.split.2x1", "square.grid.3x2"]
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne,
                                              target: self, action: #selector(paneViewModeToolbarAction(_:)))
             control.controlSize = .small
-            control.setWidth(48, forSegment: 0)
-            control.setWidth(52, forSegment: 1)
-            control.setWidth(78, forSegment: 2)
-            control.selectedSegment = BuiltInCommands.toolbarViewModeCommandIDs.firstIndex(of: commandID(for: activePane.viewMode)) ?? 0
+            control.setAccessibilityIdentifier("pane-view-mode-control")
+            for index in ids.indices {
+                control.setImage(NSImage(systemSymbolName: symbols[index], accessibilityDescription: labels[index]),
+                                 forSegment: index)
+                control.setLabel("", forSegment: index)
+                control.setWidth(38, forSegment: index)
+                control.setToolTip(commandMenuBuilder.menuTooltip(for: ids[index], title: labels[index]),
+                                   forSegment: index)
+                // The symbol's accessibility description names this segment.
+            }
+            control.selectedSegment = ids.firstIndex(of: commandID(for: activePane.viewMode)) ?? 0
             control.setAccessibilityLabel(String(localized: "Active pane view mode"))
             item.label = String(localized: "Pane View")
             item.paletteLabel = item.label
@@ -1930,6 +1956,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         item.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
         item.target = commandDispatcher
         item.action = #selector(CommandDispatcher.dispatchCommand(_:))
+        item.isEnabled = commandDispatcher.isAvailable(id)
+        if id == CommandID("file.copy") || id == CommandID("file.move") {
+            let button = NSButton(title: title, target: commandDispatcher,
+                                  action: #selector(CommandDispatcher.dispatchCommand(_:)))
+            button.bezelStyle = .toolbar
+            button.image = item.image
+            button.imagePosition = .imageLeading
+            button.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
+            button.setAccessibilityLabel(title)
+            button.toolTip = item.toolTip
+            button.isEnabled = item.isEnabled
+            let indicator = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 12, height: 12))
+            indicator.style = .spinning
+            indicator.controlSize = .small
+            indicator.isIndeterminate = true
+            indicator.isDisplayedWhenStopped = true
+            indicator.isHidden = true
+            indicator.setAccessibilityIdentifier("toolbar-transfer-indicator-\(id.rawValue)")
+            indicator.setAccessibilityLabel(String(localized: "Copy or move in progress"))
+            let content = NSStackView(views: [button, indicator])
+            content.orientation = .horizontal
+            content.alignment = .centerY
+            content.spacing = 4
+            item.view = content
+            item.minSize = NSSize(width: max(72, button.intrinsicContentSize.width + 18), height: 28)
+            item.maxSize = item.minSize
+            toolbarTransferIndicators[id.rawValue] = indicator
+            updateToolbarTransferIndicators()
+            return item
+        }
         item.isEnabled = commandDispatcher.isAvailable(id)
         return item
     }

@@ -344,6 +344,7 @@ public enum BuiltInCommands {
         command("lister.modeHex", "Inspector Hex Mode", .lister, [.palette], tc: [key(.character("2"), [], .lister)]),
         command("lister.modeImage", "Inspector Image Mode", .lister, [.palette], tc: [key(.character("3"), [], .lister)]),
         command("lister.modePreview", "Inspector Preview Mode", .lister, [.palette], tc: [key(.character("4"), [], .lister)]),
+        command("lister.modeWeb", "Inspector Web Mode", .lister, [.palette], tc: [key(.character("5"), [], .lister)], mac: [key(.character("5"), [], .lister)]),
         command("lister.imageActualSize", "Actual Image Size", .lister, [.palette], tc: [key(.character("a"), [], .lister)]),
         command("lister.imageFit", "Fit Image", .lister, [.palette], tc: [key(.character("f"), [], .lister)]),
         command("lister.imageZoomIn", "Zoom Image In", .lister, [.palette], tc: [key(.character("+"), [], .lister), key(.character("="), [], .lister)]),
