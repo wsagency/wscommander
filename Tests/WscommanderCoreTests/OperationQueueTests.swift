@@ -39,6 +39,24 @@ final class OperationQueueControlTests: XCTestCase {
         XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active")])
     }
 
+    func testCancelSpecificQueuedOperationLeavesActiveOperationRunning() async {
+        let operations = ControlledOperations()
+        let queue = FileOperationQueue(operations: operations)
+        let active = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/active")))
+        let queued = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/queued")))
+        await waitForCount(1, operations: operations)
+        let didCancel = await queue.cancel(queued)
+        XCTAssertTrue(didCancel)
+        let activeState = await queue.snapshot().operations.first(where: { $0.id == active })?.state
+        let queuedState = await queue.snapshot().operations.first(where: { $0.id == queued })?.state
+        XCTAssertEqual(activeState, .running)
+        XCTAssertEqual(queuedState, .cancelled)
+        await operations.releaseNext()
+        await eventually { await queue.snapshot().operations.first(where: { $0.id == active })?.state == .completed }
+        let startedPaths = await operations.paths()
+        XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active")])
+    }
+
     func testRemovingIndividuallyPausedQueuedHeadRestartsFIFO() async {
         let operations = ControlledOperations()
         let queue = FileOperationQueue(operations: operations)
