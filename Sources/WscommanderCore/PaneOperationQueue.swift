@@ -107,6 +107,7 @@ public actor PaneOperationQueue {
         guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].state == .queued else { return false }
         entries.remove(at: index)
         complete(id)
+        startNext()
         return true
     }
     @discardableResult public func cancel(_ id: UUID) -> Bool {

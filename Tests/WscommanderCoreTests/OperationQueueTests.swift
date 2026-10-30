@@ -39,22 +39,103 @@ final class OperationQueueControlTests: XCTestCase {
         XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active")])
     }
 
-    func testCancelSpecificQueuedOperationLeavesActiveOperationRunning() async {
+    func testRemovingIndividuallyPausedQueuedHeadRestartsFIFO() async {
         let operations = ControlledOperations()
         let queue = FileOperationQueue(operations: operations)
         let active = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/active")))
-        let queued = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/queued")))
+        let pausedHead = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/paused-head")))
+        let next = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/next")))
         await waitForCount(1, operations: operations)
-        let didCancel = await queue.cancel(queued)
-        XCTAssertTrue(didCancel)
-        let activeState = await queue.snapshot().operations.first(where: { $0.id == active })?.state
-        let queuedState = await queue.snapshot().operations.first(where: { $0.id == queued })?.state
-        XCTAssertEqual(activeState, .running)
-        XCTAssertEqual(queuedState, .cancelled)
+        let didPause = await queue.pause(pausedHead)
+        XCTAssertTrue(didPause)
+
         await operations.releaseNext()
         await eventually { await queue.snapshot().operations.first(where: { $0.id == active })?.state == .completed }
+        let didRemove = await queue.removeQueued(pausedHead)
+        XCTAssertTrue(didRemove)
+
+        await waitForCount(2, operations: operations)
+        await operations.releaseNext()
+        await eventually { await queue.snapshot().operations.first(where: { $0.id == next })?.state == .completed }
         let startedPaths = await operations.paths()
-        XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active")])
+        XCTAssertEqual(startedPaths, [
+            URL(fileURLWithPath: "/active"),
+            URL(fileURLWithPath: "/next")
+        ])
+    }
+}
+
+final class PaneOperationQueueControlTests: XCTestCase {
+    func testRemovingIndividuallyPausedQueuedHeadRestartsFIFO() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let sourceDirectory = root.appendingPathComponent("source", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = sourceDirectory.appendingPathComponent("item")
+        try Data("new".utf8).write(to: source)
+        try Data("old".utf8).write(to: destination.appendingPathComponent("item"))
+
+        let gate = PaneQueueConflictGate()
+        let started = PaneQueueStartedOperations()
+        let queue = PaneOperationQueue(
+            executor: PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [])),
+            resolveConflict: { _ in await gate.resolve() },
+            onOperationStarted: { id in Task { await started.record(id) } }
+        )
+        let active = await queue.enqueue(.copy([.local(source)], to: .local(destination)))
+        await gate.waitUntilRequested()
+        let pausedHead = await queue.enqueue(.createDirectory(named: "paused-head", in: .local(destination)))
+        let next = await queue.enqueue(.createDirectory(named: "next", in: .local(destination)))
+        let didPause = await queue.pause(pausedHead)
+        XCTAssertTrue(didPause)
+        await gate.release(.replace)
+        await queue.waitUntilFinished(active)
+        let didRemove = await queue.removeQueued(pausedHead)
+        XCTAssertTrue(didRemove)
+
+        let didStartNext = await started.waitFor(next)
+        XCTAssertTrue(didStartNext, "The next FIFO operation did not start after queued removal")
+        guard didStartNext else { return }
+        await queue.waitUntilFinished(next)
+        let finished = await queue.snapshot().operations.first { $0.id == next }?.state
+        XCTAssertEqual(finished, .completed)
+        let startedIDs = await started.ids()
+        XCTAssertEqual(startedIDs, [active, next])
+    }
+}
+
+private actor PaneQueueConflictGate {
+    private var continuation: CheckedContinuation<ConflictResolution, Never>?
+    private var requested = false
+
+    func resolve() async -> ConflictResolution {
+        requested = true
+        return await withCheckedContinuation { continuation = $0 }
+    }
+
+    func waitUntilRequested() async {
+        while !requested { try? await Task.sleep(for: .milliseconds(2)) }
+    }
+
+    func release(_ resolution: ConflictResolution) {
+        continuation?.resume(returning: resolution)
+        continuation = nil
+    }
+}
+
+private actor PaneQueueStartedOperations {
+    private var started: [UUID] = []
+    func record(_ id: UUID) { started.append(id) }
+    func ids() -> [UUID] { started }
+    func waitFor(_ id: UUID) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(2)
+        while !started.contains(id), clock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(2))
+        }
+        return started.contains(id)
     }
 }
 

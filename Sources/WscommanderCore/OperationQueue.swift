@@ -227,6 +227,7 @@ public actor FileOperationQueue {
         guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .queued else { return false }
         entries.remove(at: i)
         resumeTerminalWaiters(for: id)
+        startNextIfPossible()
         return true
     }
 

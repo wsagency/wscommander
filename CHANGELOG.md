@@ -4,6 +4,7 @@ All notable changes are recorded here. This file has no release or version claim
 
 ## Unreleased
 - Added composable per-operation pause/resume/cancel and queued removal, per-operation byte-rate reporting, Operations-row and destination-pane transfer controls, and Copy/Move toolbar activity indicators.
+- Restart the FIFO scheduler after removing an individually paused queued operation, for both file and pane queues.
 - Clear pane filters only after a location change, show icon-based view modes with shortcut tooltips, and center auxiliary windows on the main window.
 - Automatically choose Text, Image, Preview, Web, or Hex for inspector files using extensions, types, and signatures; add scoped local HTML rendering in Web mode (5).
 - Detect volumes without a Trash before F8 queues work and confirm immediate deletion; add Delete Permanently… (Shift+F8 / ⌥⌘⌫), clearer runtime Trash failures, and non-duplicated operation result lines.
