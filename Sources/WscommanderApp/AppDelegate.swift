@@ -2002,9 +2002,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             content.orientation = .horizontal
             content.alignment = .centerY
             content.spacing = 4
+            content.setFrameSize(NSSize(width: max(72, button.intrinsicContentSize.width + 18), height: 28))
             item.view = content
-            item.minSize = NSSize(width: max(72, button.intrinsicContentSize.width + 18), height: 28)
-            item.maxSize = item.minSize
             toolbarTransferIndicators[id.rawValue] = indicator
             updateToolbarTransferIndicators()
             return item
