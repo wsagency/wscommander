@@ -616,6 +616,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func focusTable() { view.window?.makeFirstResponder(focusView) }
     func focusTabStrip() { tabStripAdapter.focusActiveTab() }
+    func openVolumeMenu() {
+        onActivate?()
+        locationMenuAdapter.control.performClick(nil)
+    }
+    var isVolumeMenuVisible: Bool { locationMenuAdapter.isMenuOpen }
+    func dismissVolumeMenu() { locationMenuAdapter.control.menu?.cancelTracking() }
     var terminalLocation: PaneLocation {
         guard let selected = selectedEntries.first, selected.isDirectory,
               let child = router.childLocation(for: selected, in: navigation.location) else { return navigation.location }

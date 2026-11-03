@@ -41,6 +41,8 @@ extension AppDelegate {
         dispatcher.register("navigation.forward") { [weak self] _ in self?.goForward(nil) }
         dispatcher.register("navigation.goParent") { [weak self] _ in self?.goUp(nil) }
         dispatcher.register("navigation.goHome") { [weak self] _ in self?.goHome(nil) }
+        dispatcher.register("pane.leftVolumeMenu") { [weak self] _ in self?.leftPane.openVolumeMenu() }
+        dispatcher.register("pane.rightVolumeMenu") { [weak self] _ in self?.rightPane.openVolumeMenu() }
         dispatcher.register("navigation.refresh") { [weak self] _ in self?.activePane.refresh() }
         dispatcher.register("pane.swap") { [weak self] _ in
             guard let self else { return }

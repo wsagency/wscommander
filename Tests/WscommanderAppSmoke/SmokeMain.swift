@@ -1325,12 +1325,24 @@ private final class AppKitSmoke {
             paneInteractionsStartedAt = started
             guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
                   let content = mainWindow.contentView,
-                  let pane = appDelegate.leftPane,
+                  let pane = appDelegate.leftPane, let rightPane = appDelegate.rightPane,
                   let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
                   pane.listingSnapshot.generation > 0, !pane.isListingInProgress else {
                 if Date().timeIntervalSince(started) > 30 { fail("Quick-filter phase timed out waiting for a committed left-pane listing.", timer: timer) }
                 return
             }
+            guard appDelegate.commandDispatcher.invoke("pane.leftVolumeMenu"),
+                  appDelegate.activePane === pane, pane.isVolumeMenuVisible else {
+                fail("Left Drive List did not activate the left pane and open its volume menu.", timer: timer)
+                return
+            }
+            pane.dismissVolumeMenu()
+            guard appDelegate.commandDispatcher.invoke("pane.rightVolumeMenu"),
+                  appDelegate.activePane === rightPane, rightPane.isVolumeMenuVisible else {
+                fail("Right Drive List did not activate the right pane and open its volume menu.", timer: timer)
+                return
+            }
+            rightPane.dismissVolumeMenu()
             func filterField(in view: NSView) -> NSSearchField? {
                 if let field = view as? NSSearchField, field.accessibilityLabel() == "Filter" { return field }
                 for child in view.subviews { if let found = filterField(in: child) { return found } }

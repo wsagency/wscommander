@@ -6,6 +6,7 @@ import WscommanderCore
 final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     let control = NSPopUpButton()
     var onSelectLocation: ((PaneLocation) -> Void)?
+    private(set) var isMenuOpen = false
 
     private var location: PaneLocation?
     private var recentLocations: [PaneLocation] = []
@@ -38,7 +39,13 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === control.menu else { return }
+        isMenuOpen = true
         refreshMountedNetworkVolumes()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === control.menu else { return }
+        isMenuOpen = false
     }
 
     @objc private func selectCurrentLocation(_ sender: NSPopUpButton) {

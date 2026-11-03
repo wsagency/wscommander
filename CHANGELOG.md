@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Added Left Drive List (⌥F1) and Right Drive List (⌥F2) commands to open either pane's volume and recent-location menu.
 - Added composable per-operation pause/resume/cancel and queued removal, per-operation byte-rate reporting, Operations-row and destination-pane transfer controls, and Copy/Move toolbar activity indicators.
 - Restart the FIFO scheduler after removing an individually paused queued operation, for both file and pane queues.
 - Clear pane filters only after a location change, show icon-based view modes with shortcut tooltips, and center auxiliary windows on the main window.

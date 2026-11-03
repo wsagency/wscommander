@@ -1358,6 +1358,9 @@
     "Search wrapped to the beginning or end of the file." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje je nastavljeno od početka ili kraja datoteke." } } } },
     "Search wrapped to the beginning or end of the file. %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje je nastavljeno od početka ili kraja datoteke. %1$@" } } } },
     "Searching…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje…" } } } }
+    ,
+    "Left Drive List" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Popis diskova lijevog okna" } } } },
+    "Right Drive List" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Popis diskova desnog okna" } } } }
   },
   "version" : "1.0"
 }

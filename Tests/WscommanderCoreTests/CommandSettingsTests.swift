@@ -112,7 +112,9 @@ final class KeyBindingTests: XCTestCase {
         let expected: [(CommandID, KeyBinding)] = [
             ("pane.focusTabs", KeyBinding(key: .character("t"), modifiers: [.control, .shift], scope: .pane)),
             ("commandLine.focus", KeyBinding(key: .character("l"), modifiers: [.control], scope: .pane)),
-            ("window.showOperations", KeyBinding(key: .character("o"), modifiers: [.command, .shift], scope: .pane))
+            ("window.showOperations", KeyBinding(key: .character("o"), modifiers: [.command, .shift], scope: .pane)),
+            ("pane.leftVolumeMenu", KeyBinding(key: .function(1), modifiers: [.option], scope: .pane)),
+            ("pane.rightVolumeMenu", KeyBinding(key: .function(2), modifiers: [.option], scope: .pane))
         ]
 
         for (id, binding) in expected {
