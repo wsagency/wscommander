@@ -1310,9 +1310,14 @@ private final class AppKitSmoke {
                 throw smokeFailure("Could not select \(name) in the left pane.")
             }
         }
+        func sheetText(_ view: NSView?) -> [String] {
+            guard let view else { return [] }
+            let own = (view as? NSTextField).map { [$0.stringValue] } ?? []
+            return own + view.subviews.flatMap(sheetText)
+        }
         func openSheet(keyCode: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws -> NSWindow {
             table.keyDown(with: functionEvent(keyCode, modifiers: modifiers, window: mainWindow))
-            let sheetDetails = { "sheet=\(mainWindow.attachedSheet.map { String(describing: type(of: $0)) } ?? "none"), selected=\(leftPane.selectedEntries.map(\.name)), status=\(leftPane.currentStatusText), windows=\(self.application.windows.map { "\(type(of: $0)):\($0.isVisible):\($0.sheetParent != nil)" }), firstResponder=\(String(describing: mainWindow.firstResponder))" }
+            let sheetDetails = { "sheet=\(mainWindow.attachedSheet.map { String(describing: type(of: $0)) } ?? "none"), sheetText=\(sheetText(mainWindow.attachedSheet?.contentView)), selected=\(leftPane.selectedEntries.map(\.name)), status=\(leftPane.currentStatusText), windows=\(self.application.windows.map { "\(type(of: $0)):\($0.isVisible):\($0.sheetParent != nil)" }), firstResponder=\(String(describing: mainWindow.firstResponder))" }
             try await wait("the transfer destination sheet after key code \(keyCode) (\(sheetDetails()))") {
                 mainWindow.attachedSheet?.contentView.flatMap {
                     findView($0, identifier: "transfer-destination-field", as: NSTextField.self)
@@ -1339,11 +1344,25 @@ private final class AppKitSmoke {
                 } == nil
             }
         }
-        func dismissSummaryIfPresent() {
-            guard let sheet = mainWindow.attachedSheet, let sheetContent = sheet.contentView,
-                  let acknowledge = findView(sheetContent, identifier: "operation-summary-acknowledge", as: NSButton.self) else { return }
-            acknowledge.performClick(nil)
+        // Every finished operation attaches a summary sheet in the same main-actor turn that publishes its
+        // terminal snapshot; acknowledge it so the next F5/F6 is not queued behind it.
+        func acknowledgeSummary(after generation: UInt64, expecting line: String) async throws {
+            func acknowledge() -> NSButton? {
+                mainWindow.attachedSheet?.contentView.flatMap {
+                    findView($0, identifier: "operation-summary-acknowledge", as: NSButton.self)
+                }
+            }
+            try await wait("the operation summary showing \(line)") {
+                self.appDelegate.operationTerminalSnapshot.generation > generation && acknowledge() != nil
+            }
+            let text = sheetText(mainWindow.attachedSheet?.contentView)
+            guard text.contains("Operation complete"), text.contains(line) else {
+                throw smokeFailure("Expected an “Operation complete” summary with \(line); got \(text).")
+            }
+            acknowledge()?.performClick(nil)
+            try await wait("the operation summary to close") { mainWindow.attachedSheet == nil }
         }
+        var terminalGeneration: UInt64 { appDelegate.operationTerminalSnapshot.generation }
 
         // F5 prefills the other pane; a relative new name copies within the source folder.
         try await select(source.lastPathComponent)
@@ -1353,11 +1372,14 @@ private final class AppKitSmoke {
             throw smokeFailure("F5 prefilled \(field.stringValue) instead of the other pane folder.")
         }
         field.stringValue = "destination-copy.txt"
+        var generation = terminalGeneration
         try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
         try await waitForSheetToClose()
         let copy = leftPath.appendingPathComponent("destination-copy.txt")
-        try await wait("the same-folder copy") { (try? Data(contentsOf: copy)) == payload && exists(source) }
-        dismissSummaryIfPresent()
+        try await acknowledgeSummary(after: generation, expecting: "\(source.lastPathComponent) — Completed")
+        guard (try? Data(contentsOf: copy)) == payload, exists(source) else {
+            throw smokeFailure("F5 did not copy \(source.lastPathComponent) to destination-copy.txt in its own folder.")
+        }
         print("SMOKE ASSERT PASS: F5 copied a file under a new name in its own folder")
 
         // An invalid destination keeps the sheet open with an error; Escape then cancels without changes.
@@ -1415,11 +1437,14 @@ private final class AppKitSmoke {
         print("SMOKE ASSERT PASS: Return during an input-method composition commits it without confirming")
         renameField.stringValue = "destination-renamed.txt"
         guard let editor = renameField.currentEditor() else { throw smokeFailure("The rename field is not being edited.") }
+        generation = terminalGeneration
         editor.keyDown(with: functionMenuEvent("\r", keyCode: 36, modifiers: [], window: sheet))
         try await waitForSheetToClose()
         let renamed = leftPath.appendingPathComponent("destination-renamed.txt")
-        try await wait("the in-place rename") { exists(renamed) && !exists(copy) }
-        dismissSummaryIfPresent()
+        try await acknowledgeSummary(after: generation, expecting: "\(copy.lastPathComponent) — Completed")
+        guard exists(renamed), !exists(copy) else {
+            throw smokeFailure("Shift+F6 did not rename \(copy.lastPathComponent) to \(renamed.lastPathComponent).")
+        }
         print("SMOKE ASSERT PASS: Shift+F6 renamed in place with the base name selected")
 
         // Renaming onto an existing name asks first; Skip leaves both files untouched.
@@ -1429,6 +1454,7 @@ private final class AppKitSmoke {
         try await select(renamed.lastPathComponent)
         sheet = try await openSheet(keyCode: 97, modifiers: [.shift])
         try control(sheet, "transfer-destination-field", as: NSTextField.self).stringValue = occupied.lastPathComponent
+        generation = terminalGeneration
         try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
         try await wait("the rename conflict sheet") {
             mainWindow.attachedSheet?.contentView.flatMap {
@@ -1439,14 +1465,7 @@ private final class AppKitSmoke {
             findView($0, identifier: "operation-conflict-skip", as: NSButton.self)
         }) else { throw smokeFailure("The rename conflict sheet has no Skip button.") }
         skip.performClick(nil)
-        try await wait("the skipped rename to settle") {
-            mainWindow.attachedSheet?.contentView.flatMap {
-                findView($0, identifier: "operation-conflict-skip", as: NSButton.self)
-            } == nil
-        }
-        let settle = Date().addingTimeInterval(2)
-        while Date() < settle && mainWindow.attachedSheet == nil { try await Task.sleep(nanoseconds: 50_000_000) }
-        dismissSummaryIfPresent()
+        try await acknowledgeSummary(after: generation, expecting: "\(renamed.lastPathComponent) — Skipped")
         guard (try? Data(contentsOf: occupied)) == occupiedPayload, (try? Data(contentsOf: renamed)) == payload else {
             throw smokeFailure("Renaming onto an existing name changed a file without a conflict decision.")
         }
@@ -1461,10 +1480,13 @@ private final class AppKitSmoke {
         }
         let moved = rightPath.appendingPathComponent("destination-moved.txt")
         moveField.stringValue = moved.path
+        generation = terminalGeneration
         try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
         try await waitForSheetToClose()
-        try await wait("the move into the other pane") { (try? Data(contentsOf: moved)) == payload && !exists(renamed) }
-        dismissSummaryIfPresent()
+        try await acknowledgeSummary(after: generation, expecting: "\(renamed.lastPathComponent) — Completed")
+        guard (try? Data(contentsOf: moved)) == payload, !exists(renamed) else {
+            throw smokeFailure("F6 did not move \(renamed.lastPathComponent) to \(moved.path).")
+        }
         print("SMOKE ASSERT PASS: F6 moved a file into the other pane under a new name")
     }
     private func runTransferControlsSmoke() async throws {
