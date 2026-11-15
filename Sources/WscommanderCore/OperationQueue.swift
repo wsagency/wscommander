@@ -49,6 +49,124 @@ public struct FileOperationQueueSnapshot: Sendable {
     public let progress: FileOperationProgress
 }
 
+/// One start order shared by several serial queues: an operation may start only when every
+/// operation enqueued before it, in any participating queue, has finished or been removed.
+public final class OperationAdmissionOrder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var order: [UUID] = []
+    private var observers: [@Sendable () -> Void] = []
+
+    public init() {}
+
+    func register(_ id: UUID) {
+        lock.lock()
+        order.append(id)
+        lock.unlock()
+    }
+
+    func mayStart(_ id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return order.first == id
+    }
+
+    /// Releases an operation's place; the participating queues re-check their head.
+    func release(_ id: UUID) {
+        lock.lock()
+        let wasRegistered = order.contains(id)
+        order.removeAll { $0 == id }
+        let observers = self.observers
+        lock.unlock()
+        guard wasRegistered else { return }
+        observers.forEach { $0() }
+    }
+
+    func observe(_ observer: @escaping @Sendable () -> Void) {
+        lock.lock()
+        observers.append(observer)
+        lock.unlock()
+    }
+}
+
+/// Presents prompts one at a time in request order. Every request is resumed exactly once:
+/// with its answer, or with the cancellation answer when it is cancelled.
+@MainActor
+public final class SerialPromptQueue<Prompt, Answer: Sendable> {
+    public struct Request {
+        public let id: UUID
+        public let prompt: Prompt
+    }
+
+    private var waiting: [(request: Request, continuation: CheckedContinuation<Answer, Never>)] = []
+    public private(set) var presented: Request?
+    private let cancellationAnswer: Answer
+    private let present: (Request) -> Void
+    private let dismiss: (Request) -> Void
+
+    /// `present` shows a request; `dismiss` hides a presented request that was cancelled.
+    public init(cancellationAnswer: Answer, present: @escaping (Request) -> Void, dismiss: @escaping (Request) -> Void) {
+        self.cancellationAnswer = cancellationAnswer
+        self.present = present
+        self.dismiss = dismiss
+    }
+
+    public var pendingCount: Int { waiting.count }
+
+    /// Waits for this prompt's answer; a cancelled task receives the cancellation answer.
+    public func request(_ prompt: Prompt) async -> Answer {
+        let id = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled else {
+                    continuation.resume(returning: cancellationAnswer)
+                    return
+                }
+                waiting.append((Request(id: id, prompt: prompt), continuation))
+                presentNextIfIdle()
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in self?.cancel(id) }
+        }
+    }
+
+    /// Records the answer to a request and presents the next one.
+    public func answer(_ id: UUID, with answer: Answer) {
+        guard let index = waiting.firstIndex(where: { $0.request.id == id }) else { return }
+        let entry = waiting.remove(at: index)
+        if presented?.id == id { presented = nil }
+        entry.continuation.resume(returning: answer)
+        presentNextIfIdle()
+    }
+
+    public func cancel(_ id: UUID) {
+        guard let index = waiting.firstIndex(where: { $0.request.id == id }) else { return }
+        let entry = waiting.remove(at: index)
+        if presented?.id == id {
+            presented = nil
+            dismiss(entry.request)
+        }
+        entry.continuation.resume(returning: cancellationAnswer)
+        presentNextIfIdle()
+    }
+
+    /// Cancels every waiting request, including the presented one.
+    public func cancelAll() {
+        let entries = waiting
+        waiting.removeAll()
+        if let shown = presented {
+            presented = nil
+            dismiss(shown)
+        }
+        entries.forEach { $0.continuation.resume(returning: cancellationAnswer) }
+    }
+
+    private func presentNextIfIdle() {
+        guard presented == nil, let next = waiting.first else { return }
+        presented = next.request
+        present(next.request)
+    }
+}
+
 /// Serial FIFO executor. Progress callbacks are held at their natural item/chunk boundary while paused.
 public actor FileOperationQueue {
     private struct Entry: Sendable {
@@ -83,15 +201,20 @@ public actor FileOperationQueue {
     private var discardCompletedWhenFinished = false
     private var terminalWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private let clock: @Sendable () -> TimeInterval
+    private let admission: OperationAdmissionOrder?
+    private var observesAdmission = false
 
+    /// Queues sharing an `admission` order start their operations in combined enqueue order.
     public init(
         operations: any FileOperations,
         resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution = { _ in .cancelRemaining },
-        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+        clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+        admission: OperationAdmissionOrder? = nil
     ) {
         self.operations = operations
         self.resolveConflict = resolveConflict
         self.clock = clock
+        self.admission = admission
         self.typedQueue = nil
     }
 
@@ -99,13 +222,16 @@ public actor FileOperationQueue {
         paneOperations: PaneFileOperations,
         resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in }
+        onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in },
+        admission: OperationAdmissionOrder? = nil
     ) {
         self.operations = LocalFileOperations()
         self.resolveConflict = { _ in .cancelRemaining }
         self.clock = clock
+        self.admission = nil
         self.typedQueue = PaneOperationQueue(executor: paneOperations, resolveConflict: resolveConflict,
-                                             clock: clock, onOperationStarted: onOperationStarted)
+                                             clock: clock, onOperationStarted: onOperationStarted,
+                                             admission: admission)
     }
 
     @discardableResult
@@ -116,6 +242,13 @@ public actor FileOperationQueue {
     /// Enqueues with a caller-provided ID that must be unique among retained entries.
     @discardableResult
     public func enqueue(_ operation: FileOperation, id: UUID) -> UUID {
+        if let admission {
+            if !observesAdmission {
+                observesAdmission = true
+                admission.observe { [weak self] in Task { await self?.startNextIfPossible() } }
+            }
+            admission.register(id)
+        }
         entries.append(Entry(id: id, operation: operation, paused: isPaused, clock: clock))
         startNextIfPossible()
         return id
@@ -250,11 +383,12 @@ public actor FileOperationQueue {
     }
     private func resumeTerminalWaiters(for id: UUID) {
         terminalWaiters.removeValue(forKey: id)?.forEach { $0.resume() }
+        admission?.release(id)
     }
 
     private func startNextIfPossible() {
         guard !isPaused, activeID == nil, let i = entries.firstIndex(where: { $0.state == .queued }) else { return }
-        guard !entries[i].individuallyPaused else { return }
+        guard !entries[i].individuallyPaused, admission?.mayStart(entries[i].id) ?? true else { return }
         let id = entries[i].id
         activeID = id
         entries[i].state = .running

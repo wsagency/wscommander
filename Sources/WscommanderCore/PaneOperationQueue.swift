@@ -33,19 +33,31 @@ public actor PaneOperationQueue {
     private var waiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private let onOperationStarted: @Sendable (UUID) -> Void
     private let clock: @Sendable () -> TimeInterval
+    private let admission: OperationAdmissionOrder?
+    private var observesAdmission = false
+    /// Queues sharing an `admission` order start their operations in combined enqueue order.
     public init(
         executor: PaneFileOperations,
         resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in }
+        onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in },
+        admission: OperationAdmissionOrder? = nil
     ) {
         self.executor = executor
         self.resolveConflict = resolveConflict
         self.clock = clock
         self.onOperationStarted = onOperationStarted
+        self.admission = admission
     }
     @discardableResult public func enqueue(_ operation: PaneOperation) -> UUID { enqueue(operation, id: operation.id) }
     @discardableResult public func enqueue(_ operation: PaneOperation, id: UUID) -> UUID {
+        if let admission {
+            if !observesAdmission {
+                observesAdmission = true
+                admission.observe { [weak self] in Task { await self?.startNext() } }
+            }
+            admission.register(id)
+        }
         let progress = FileOperationProgress(completedItems: 0, totalItems: operation.itemCount, currentPath: nil, bytesCopied: 0)
         var entry = Entry(id: id, operation: operation, gate: ProgressGate(paused: paused, initialProgress: progress))
         entry.speedEstimator = TransferSpeedEstimator(clock: clock)
@@ -125,7 +137,7 @@ public actor PaneOperationQueue {
     public func discardCompletedEntry(_ id: UUID) { entries.removeAll { $0.id == id && Self.terminal($0.state) } }
     private func startNext() {
         guard !paused, activeID == nil, let index = entries.firstIndex(where: { $0.state == .queued }) else { return }
-        guard !entries[index].individuallyPaused else { return }
+        guard !entries[index].individuallyPaused, admission?.mayStart(entries[index].id) ?? true else { return }
         let id = entries[index].id; activeID = id; entries[index].state = .running
         let gate = entries[index].gate, operation = entries[index].operation
         let executor = self.executor, resolve = resolveConflict
@@ -143,7 +155,10 @@ public actor PaneOperationQueue {
         else { entries[index].state = .completed }
         complete(id); if activeID == id { activeID = nil }; startNext()
     }
-    private func complete(_ id: UUID) { waiters.removeValue(forKey: id)?.forEach { $0.resume() } }
+    private func complete(_ id: UUID) {
+        waiters.removeValue(forKey: id)?.forEach { $0.resume() }
+        admission?.release(id)
+    }
     private static func terminal(_ state: FileOperationQueueState) -> Bool {
         switch state { case .completed, .failed, .cancelled: true; case .queued, .running, .paused: false }
     }
