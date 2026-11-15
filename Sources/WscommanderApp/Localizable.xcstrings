@@ -1360,7 +1360,19 @@
     "Searching…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje…" } } } }
     ,
     "Left Drive List" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Popis diskova lijevog okna" } } } },
-    "Right Drive List" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Popis diskova desnog okna" } } } }
+    "Right Drive List" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Popis diskova desnog okna" } } } },
+    "Destination" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odredište" } } } },
+    "Relative paths start in the source folder. End a path with / to target a folder." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Relativne putanje počinju u izvornoj mapi. Završite putanju znakom / za odredišnu mapu." } } } },
+    "Copy “%1$@” to:" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Kopiraj „%1$@” u:" } } } },
+    "Copy %1$lld items to:" : { "localizations" : { "en" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "Copy %1$lld item to:" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "Copy %1$lld items to:" } } } } }, "hr" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "Kopiraj %1$lld stavku u:" } }, "few" : { "stringUnit" : { "state" : "translated", "value" : "Kopiraj %1$lld stavke u:" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "Kopiraj %1$lld stavki u:" } } } } } } },
+    "Move/Rename “%1$@” to:" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Premjesti/preimenuj „%1$@” u:" } } } },
+    "Move/Rename %1$lld items to:" : { "localizations" : { "en" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "Move/Rename %1$lld item to:" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "Move/Rename %1$lld items to:" } } } } }, "hr" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "Premjesti/preimenuj %1$lld stavku u:" } }, "few" : { "stringUnit" : { "state" : "translated", "value" : "Premjesti/preimenuj %1$lld stavke u:" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "Premjesti/preimenuj %1$lld stavki u:" } } } } } } },
+    "Rename “%1$@” to:" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Preimenuj „%1$@” u:" } } } },
+    "Rename in Place…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Preimenuj na mjestu…" } } } },
+    "Confirm copy/move destination" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Potvrdi odredište kopiranja/premještanja" } } } },
+    "Enter a destination." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Unesite odredište." } } } },
+    "The folder “%1$@” does not exist." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mapa „%1$@” ne postoji." } } } },
+    "“%1$@” is not an existing folder. Multiple items can be copied or moved only into an existing folder." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "„%1$@” nije postojeća mapa. Više stavki može se kopirati ili premjestiti samo u postojeću mapu." } } } }
   },
   "version" : "1.0"
 }

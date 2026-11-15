@@ -60,7 +60,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             checkbox(String(localized: "Verify copied files with SHA-256", comment: "Settings option to verify copies using a SHA-256 checksum."), id: "operations.verifyCopiesWithChecksum", value: settings.settings.operations.verifyCopiesWithChecksum),
             checkbox(String(localized: "Use APFS clone optimization", comment: "Settings option to use APFS file cloning when copying."), id: "operations.cloneEnabled", value: settings.settings.operations.cloneEnabled),
             choiceRow(String(localized: "Delete behavior", comment: "Settings label for deletion behavior."), id: "operations.deleteBehavior", titles: [String(localized: "Move to Trash", comment: "Deletion behavior option."), String(localized: "Permanently delete", comment: "Deletion behavior option.")], selected: settings.settings.operations.deleteBehavior == .trash ? 0 : 1),
-            checkbox(String(localized: "Confirm permanent deletion", comment: "Settings option to confirm permanent deletion."), id: "operations.confirmPermanentDelete", value: settings.settings.operations.confirmPermanentDelete)
+            checkbox(String(localized: "Confirm permanent deletion", comment: "Settings option to confirm permanent deletion."), id: "operations.confirmPermanentDelete", value: settings.settings.operations.confirmPermanentDelete),
+            checkbox(String(localized: "Confirm copy/move destination", comment: "Settings option to show the editable F5/F6 destination before transferring."), id: "operations.confirmTransferDestination", value: settings.settings.operations.confirmTransferDestination)
         ])
         addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: [
             choiceRow(String(localized: "F3 viewer", comment: "Settings label for the F3 viewer."), id: "viewer.inspectorBehavior", titles: [String(localized: "Internal Lister", comment: "Viewer option using the built-in Lister."), String(localized: "External application", comment: "Viewer option using an external application.")], selected: settings.settings.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1),
@@ -359,6 +360,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "operations.confirmPermanentDelete":
             updated.operations.confirmPermanentDelete = isOn
             changed = [.operations]
+        case "operations.confirmTransferDestination":
+            updated.operations.confirmTransferDestination = isOn
+            changed = [.operations]
         case "viewer.inspectorBehavior":
             updated.viewerEditorTerminal.inspectorBehavior = selectedIndex == 0 ? .internalLister : .externalApplication
             changed = [.viewerEditorTerminal]
@@ -427,6 +431,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             case "operations.cloneEnabled": (control as? NSButton)?.state = value.operations.cloneEnabled ? .on : .off
             case "operations.deleteBehavior": (control as? NSPopUpButton)?.selectItem(at: value.operations.deleteBehavior == .trash ? 0 : 1)
             case "operations.confirmPermanentDelete": (control as? NSButton)?.state = value.operations.confirmPermanentDelete ? .on : .off
+            case "operations.confirmTransferDestination": (control as? NSButton)?.state = value.operations.confirmTransferDestination ? .on : .off
             case "viewer.inspectorBehavior": (control as? NSPopUpButton)?.selectItem(at: value.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1)
             case "viewer.externalViewerBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.externalViewerBundleIdentifier ?? ""
             case "viewer.editorBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.editorBundleIdentifier ?? ""

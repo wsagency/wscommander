@@ -170,7 +170,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "FullPanePresentationAdapter.swift", "CollectionPanePresentationAdapter.swift", "PaneBranchViewAdapter.swift",
             "PaneDragDropAdapter.swift", "PaneLocationMenuAdapter.swift", "PaneQuickLookPreviewAdapter.swift",
             "PaneTabStripAdapter.swift", "PaneVolumeStatusAdapter.swift", "PaneMetadataLoader.swift",
-            "CommanderTableView.swift", "OperationPresentationCoordinator.swift"
+            "CommanderTableView.swift", "OperationPresentationCoordinator.swift", "TransferDestinationSheet.swift"
         ]
         let patterns = [
             #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
@@ -225,7 +225,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "FullPanePresentationAdapter.swift", "CollectionPanePresentationAdapter.swift", "PaneBranchViewAdapter.swift",
             "PaneDragDropAdapter.swift", "PaneLocationMenuAdapter.swift", "PaneQuickLookPreviewAdapter.swift",
             "PaneTabStripAdapter.swift", "PaneVolumeStatusAdapter.swift", "PaneMetadataLoader.swift",
-            "CommanderTableView.swift", "OperationPresentationCoordinator.swift"
+            "CommanderTableView.swift", "OperationPresentationCoordinator.swift", "TransferDestinationSheet.swift"
         ]
         let coreFiles = [
             "ArchiveFormat.swift", "ArchiveBackend.swift", "ExternalArchiveBackend.swift",
@@ -233,7 +233,8 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommandRegistry.swift", "Core.swift", "DirectoryHotlist.swift", "DirectorySearching.swift",
             "DirectoryTree.swift", "DirectoryWatching.swift", "DuplicateFinder.swift", "FileComparison.swift",
             "FileEncoding.swift", "FileInspector.swift", "FileOperations.swift", "FileUtilities.swift", "LinkCreation.swift",
-            "KeyBindings.swift", "NetworkVolumes.swift", "Settings.swift", "PaneStatusModel.swift"
+            "KeyBindings.swift", "NetworkVolumes.swift", "Settings.swift", "PaneStatusModel.swift",
+            "TransferDestination.swift"
         ]
         let catalogURL = appDirectory.appendingPathComponent("Localizable.xcstrings")
         let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
