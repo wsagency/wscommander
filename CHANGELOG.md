@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Folder merges now hold source and destination folders open while a conflict decision is pending: a merging move removes only entries whose device and inode still match what was copied, Overwrite refuses a destination that changed (for example into a folder) before the swap and never deletes a folder, Keep Both avoids names the same operation will still write, and iCloud source reads run inside file coordination. Added `transfer-conflicts` to the home-safety smoke wrapper's phases.
 - Copying or moving a folder onto an existing folder now merges instead of replacing it, so destination-only files are kept. The conflict sheet shows both sides' size and modification date and offers Overwrite, Skip, Keep Both, Overwrite All Older, and Cancel, plus an apply-to-all option for the rest of the operation; file/folder clashes cannot be overwritten, and merging moves remove only transferred sources. Added the `--phase transfer-conflicts` AppKit smoke.
 - Added Left Drive List (⌥F1) and Right Drive List (⌥F2) commands to open either pane's volume and recent-location menu.
 - Added composable per-operation pause/resume/cancel and queued removal, per-operation byte-rate reporting, Operations-row and destination-pane transfer controls, and Copy/Move toolbar activity indicators.
