@@ -226,8 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         } else if treePanelItem == nil, treePanelController != nil,
                   case .local = activePane.navigation.location {
             insertTreePanel()
-            NSApplication.shared.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "View" })?
-                .item(withTitle: "Toggle Directory Tree")?.state = .on
+            commandMenuBuilder?.menuItem(for: "view.toggleDirectoryTree")?.state = .on
         }
         persistTreePanelWidth()
         centerPaneSplit()
@@ -688,8 +687,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         refreshAdvancedBars()
         if tree != nil, case .local = activePane.navigation.location {
             insertTreePanel()
-            NSApplication.shared.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "View" })?
-                .item(withTitle: "Toggle Directory Tree")?.state = .on
+            commandMenuBuilder?.menuItem(for: "view.toggleDirectoryTree")?.state = .on
         }
         updateKeyboardFocusCycle()
         refreshCommandSurfaces()
@@ -798,8 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         treePanelItem = nil
         splitController.view.layoutSubtreeIfNeeded()
         centerPaneSplit()
-        NSApplication.shared.mainMenu?.items.compactMap(\.submenu).first(where: { $0.title == "View" })?
-            .item(withTitle: "Toggle Directory Tree")?.state = .off
+        commandMenuBuilder?.menuItem(for: "view.toggleDirectoryTree")?.state = .off
         schedulePersistence()
     }
     private func persistTreePanelWidth() {
@@ -1417,8 +1414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
     @objc func restoreSelectedView(_ sender: Any?) {
         activePane.setShowOnlySelected(false)
-        NSApplication.shared.mainMenu?.items.compactMap(\.submenu)
-            .first(where: { $0.title == "Mark" })?.item(withTitle: "Show Only Selected")?.state = .off
+        commandMenuBuilder?.menuItem(for: "mark.showOnlySelected")?.state = .off
     }
 
     @objc func compareDirectories(_ sender: Any?) {
