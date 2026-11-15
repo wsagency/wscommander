@@ -602,6 +602,7 @@ private final class AppKitSmoke {
     private var didRequestDownloadDestinationNavigation = false
     private var didRequestArchiveEntryDelete = false
     private var didRefreshArchiveBeforeDelete = false
+    private var didConfirmArchiveEntryDelete = false
     private var didCompletePaneSourcesSmoke = false
     private var advancedComponentsStage = 0
     private var advancedStageStartedAt: Date?
@@ -2918,8 +2919,8 @@ private final class AppKitSmoke {
                 $0.path == "target-marker.txt"
             }) ?? true
             if didRequestArchiveEntryDelete,
-               let content = window.attachedSheet?.contentView,
-               let delete = findButton(content, title: String(localized: "Permanently delete")) {
+               let delete = immediateDeleteButton(in: window.attachedSheet?.contentView, for: "target-marker.txt") {
+                didConfirmArchiveEntryDelete = true
                 delete.performClick(nil)
                 return
             }
@@ -2944,6 +2945,10 @@ private final class AppKitSmoke {
                 return
             }
             guard !archiveContainsMarker else { return }
+            guard didConfirmArchiveEntryDelete else {
+                fail("Archive entry deletion did not require explicit immediate-deletion confirmation.", timer: timer)
+                return
+            }
             guard case .archive(let url, let inner) = panes[1].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
                   rowIndex(named: "archive-source", in: rightTable) != nil,
@@ -3085,8 +3090,7 @@ private final class AppKitSmoke {
             leftTable.keyDown(with: f8Event(for: window))
             advance(25)
         case 25:
-            guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
-                  let delete = findButton(sheetContent, title: String(localized: "Permanently delete")) else { return }
+            guard let delete = immediateDeleteButton(in: window.attachedSheet?.contentView, for: "remote-renamed.txt") else { return }
             delete.performClick(nil)
             advance(26)
         case 26:
@@ -4624,6 +4628,14 @@ private final class AppKitSmoke {
         guard let view else { return false }
         if let field = view as? NSTextField, field.stringValue == text { return true }
         return view.subviews.contains { containsLabel(text, in: $0) }
+    }
+    /// The destructive Delete button of an immediate-deletion confirmation for `name`, which must also offer Escape Cancel.
+    private func immediateDeleteButton(in view: NSView?, for name: String) -> NSButton? {
+        guard let view,
+              containsLabel(String.localizedStringWithFormat(String(localized: "Delete “%1$@” immediately?"), name), in: view),
+              let delete = findButton(view, title: String(localized: "Delete")), delete.hasDestructiveAction,
+              findButton(view, title: String(localized: "Cancel"))?.keyEquivalent == "\u{1b}" else { return nil }
+        return delete
     }
 
     private func beginUtilityDialogScenario(leftPane: PaneViewController, rightPane: PaneViewController, timer: Timer) {
@@ -7289,13 +7301,11 @@ private extension AppKitSmoke {
         let deleteHandled = appDelegate.commandDispatcher.invoke("file.trash")
         let deleteSheet = window.attachedSheet
         let deleteSettings = appDelegate.settingsCoordinator.settings
-        let permanentButton = deleteSheet.flatMap {
-            findButton($0.contentView ?? NSView(), title: String(localized: "Permanently delete"))
-        } != nil
+        let permanentButton = immediateDeleteButton(in: deleteSheet?.contentView, for: "left-marker.txt") != nil
         let trashButton = deleteSheet.flatMap {
             findButton($0.contentView ?? NSView(), title: String(localized: "Move to Trash"))
         } != nil
-        guard deleteHandled, let sheet = deleteSheet, permanentButton,
+        guard deleteHandled, let sheet = deleteSheet, permanentButton, !trashButton,
               let cancel = findButton(sheet.contentView ?? NSView(), title: String(localized: "Cancel")) else {
             settingsWindow.close()
             return "Permanent deletion did not require explicit confirmation (handled=\(deleteHandled), behavior=\(deleteSettings.operations.deleteBehavior.rawValue), generalConfirm=\(deleteSettings.general.confirmDestructiveOperations), permanentConfirm=\(deleteSettings.operations.confirmPermanentDelete), selected=\(pane.selectedEntries.map(\.name)), sheet=\(deleteSheet?.title ?? "none"), permanentButton=\(permanentButton), trashButton=\(trashButton))."
