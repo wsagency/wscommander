@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Enqueue pane copy/move/delete operations immediately instead of after the previous operation finished, so queued rows can be removed, paused, and counted while another operation runs.
 - Added Left Drive List (⌥F1) and Right Drive List (⌥F2) commands to open either pane's volume and recent-location menu.
 - Added composable per-operation pause/resume/cancel and queued removal, per-operation byte-rate reporting, Operations-row and destination-pane transfer controls, and Copy/Move toolbar activity indicators.
 - Restart the FIFO scheduler after removing an individually paused queued operation, for both file and pane queues.

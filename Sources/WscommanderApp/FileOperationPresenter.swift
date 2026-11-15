@@ -424,7 +424,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             }
             if isQueuePaused { await paneQueue.pause() }
             _ = await paneQueue.enqueue(operation, id: id)
-            await monitorPaneOperation(id)
+            // The chain orders enqueues only; monitoring lasts until the operation ends.
+            Task { [weak self] in await self?.monitorPaneOperation(id) }
             if enqueueTailID == id { enqueueTail = nil; enqueueTailID = nil }
         }
         enqueueTail = enqueueTask
