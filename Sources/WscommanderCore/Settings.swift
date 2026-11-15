@@ -246,13 +246,26 @@ public struct OperationSettings: Codable, Equatable, Sendable {
     public var cloneEnabled: Bool
     public var deleteBehavior: DeleteBehavior
     public var confirmPermanentDelete: Bool
+    /// Whether F5/F6 first show an editable destination instead of transferring to the other pane immediately.
+    public var confirmTransferDestination: Bool
 
     public init(verifyCopiesWithChecksum: Bool = false, cloneEnabled: Bool = true,
-                deleteBehavior: DeleteBehavior = .trash, confirmPermanentDelete: Bool = true) {
+                deleteBehavior: DeleteBehavior = .trash, confirmPermanentDelete: Bool = true,
+                confirmTransferDestination: Bool = true) {
         self.verifyCopiesWithChecksum = verifyCopiesWithChecksum
         self.cloneEnabled = cloneEnabled
         self.deleteBehavior = deleteBehavior
         self.confirmPermanentDelete = confirmPermanentDelete
+        self.confirmTransferDestination = confirmTransferDestination
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(verifyCopiesWithChecksum: try values.decode(Bool.self, forKey: .verifyCopiesWithChecksum),
+                  cloneEnabled: try values.decode(Bool.self, forKey: .cloneEnabled),
+                  deleteBehavior: try values.decode(DeleteBehavior.self, forKey: .deleteBehavior),
+                  confirmPermanentDelete: try values.decode(Bool.self, forKey: .confirmPermanentDelete),
+                  confirmTransferDestination: try values.decodeIfPresent(Bool.self, forKey: .confirmTransferDestination) ?? true)
     }
 }
 
