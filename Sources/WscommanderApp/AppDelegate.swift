@@ -90,6 +90,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         workspacePersistenceCoordinator = WorkspacePersistenceCoordinator(
             store: WorkspaceStore(fileURL: support.appendingPathComponent("workspace.json"))
         )
+        workspacePersistenceCoordinator.onSaveError = { [weak self] error in
+            self?.recordWorkspaceSaveError(error)
+        }
         remoteProfileStore = RemoteProfileStore(fileURL: support.appendingPathComponent("remote-profiles.json"))
         let saved = (try? workspacePersistenceCoordinator.restore(defaultLocation: .local(home)))
             ?? WorkspaceState(leftLocation: .local(home), rightLocation: .local(home))
@@ -251,6 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        persistWorkspace()
         guard operationPresenter.hasPendingOperations else {
             NestedArchiveCache.cleanupSession()
             return .terminateNow
@@ -1887,7 +1891,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func persistWorkspace() {
         guard let coordinator = workspacePersistenceCoordinator,
               let snapshot = workspaceSnapshot() else { return }
-        try? coordinator.flush(snapshot: snapshot)
+        do {
+            try coordinator.flush(snapshot: snapshot)
+        } catch {
+            recordWorkspaceSaveError(error)
+        }
+    }
+
+    private func recordWorkspaceSaveError(_ error: Error) {
+        let nsError = error as NSError
+        ApplicationLog.record("Workspace state could not be saved (\(nsError.domain) \(nsError.code)).", level: .errors)
+        guard !isTerminating, leftPane != nil, rightPane != nil else { return }
+        activePane.setStatus(String.localizedStringWithFormat(
+            String(localized: "Workspace could not be saved: %1$@"), error.localizedDescription
+        ))
     }
 
     private func workspaceSnapshot() -> WorkspaceSnapshot? {

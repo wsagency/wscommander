@@ -1360,7 +1360,9 @@
     "Searching…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraživanje…" } } } }
     ,
     "Left Drive List" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Popis diskova lijevog okna" } } } },
-    "Right Drive List" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Popis diskova desnog okna" } } } }
+    "Right Drive List" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Popis diskova desnog okna" } } } },
+    "Workspace could not be saved: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Radni prostor nije moguće spremiti: %1$@" } } } },
+    " · Saved location unavailable: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : " · Spremljena lokacija nije dostupna: %1$@" } } } }
   },
   "version" : "1.0"
 }

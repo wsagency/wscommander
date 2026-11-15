@@ -13,6 +13,8 @@ struct WorkspaceSnapshot: Sendable, Equatable {
 final class WorkspacePersistenceCoordinator {
     private let store: WorkspaceStore
     private var pendingWrite: DispatchWorkItem?
+    /// Called on the main actor when a debounced save fails; flush errors are thrown to the caller.
+    var onSaveError: ((Error) -> Void)?
 
     init(store: WorkspaceStore) {
         self.store = store
@@ -26,7 +28,13 @@ final class WorkspacePersistenceCoordinator {
         pendingWrite?.cancel()
         let store = self.store
         let state = snapshot.state
-        let work = DispatchWorkItem { try? store.save(state) }
+        let work = DispatchWorkItem { [weak self] in
+            do {
+                try store.save(state)
+            } catch {
+                self?.onSaveError?(error)
+            }
+        }
         pendingWrite = work
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300), execute: work)
     }

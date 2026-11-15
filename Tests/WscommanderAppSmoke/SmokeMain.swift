@@ -207,6 +207,7 @@ enum WscommanderAppSmoke {
             print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
             setupPhaseStartedAt = Date()
             try runWorkspacePersistenceCoordinatorSmoke(home: home)
+            try runPaneRestoreFallbackSmoke(home: home)
             try runOperationPresentationCoordinatorSmoke()
             print("SMOKE_SETUP_PHASE_DURATION name=coordinators seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
 
@@ -286,6 +287,11 @@ enum WscommanderAppSmoke {
             fflush(stdout)
             if smoke.succeeded {
                 try verifyWorkspacePersistenceAfterClose(
+                    appDelegate: appDelegate,
+                    store: workspace,
+                    defaultLocation: .local(leftLocation)
+                )
+                try verifyWorkspacePersistenceOnQuit(
                     appDelegate: appDelegate,
                     store: workspace,
                     defaultLocation: .local(leftLocation)
@@ -6791,6 +6797,20 @@ private func runWorkspacePersistenceCoordinatorSmoke(home: URL) throws {
     guard try store.load(defaultLocation: defaultLocation) == second else {
         throw smokeError("Workspace flush did not supersede a pending debounced save.")
     }
+
+    let blocker = root.appendingPathComponent("blocker")
+    try Data().write(to: blocker)
+    let failing = WorkspacePersistenceCoordinator(store: WorkspaceStore(fileURL: blocker.appendingPathComponent("workspace.json")))
+    var reportedError: Error?
+    failing.onSaveError = { reportedError = $0 }
+    failing.schedule(snapshot: WorkspaceSnapshot(state: first))
+    let errorDeadline = Date().addingTimeInterval(2)
+    while reportedError == nil, Date() < errorDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    guard reportedError != nil else {
+        throw smokeError("A failed debounced workspace save was not reported.")
+    }
 }
 
 @MainActor
@@ -7860,6 +7880,80 @@ private func runSFTPPasswordConnectionSmoke() throws {
 private func smokeError(_ message: String) -> NSError {
     NSError(domain: "WscommanderAppSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
+
+@MainActor
+private func waitForSmokeCondition(_ message: String, seconds: TimeInterval = 10, _ condition: () -> Bool) throws {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !condition(), Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    guard condition() else { throw smokeError(message) }
+}
+
+/// Persists a workspace whose left tab points at a directory that is deleted before restore; the
+/// restored pane must land on the nearest surviving ancestor, while ordinary navigation to a missing
+/// folder must keep the pane where it was.
+@MainActor
+private func runPaneRestoreFallbackSmoke(home: URL) throws {
+    let root = home.appendingPathComponent("restore-fallback-smoke", isDirectory: true)
+    let kept = root.appendingPathComponent("kept", isDirectory: true)
+    let removed = kept.appendingPathComponent("removed", isDirectory: true)
+    try FileManager.default.createDirectory(at: removed, withIntermediateDirectories: true)
+    try Data("survivor".utf8).write(to: kept.appendingPathComponent("survivor.txt"))
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = WorkspaceStore(fileURL: root.appendingPathComponent("workspace.json"))
+    try WorkspacePersistenceCoordinator(store: store).flush(snapshot: WorkspaceSnapshot(state: WorkspaceState(
+        leftLocation: .local(removed), rightLocation: .local(kept)
+    )))
+    try FileManager.default.removeItem(at: removed)
+
+    let restored = try WorkspacePersistenceCoordinator(store: store).restore(defaultLocation: .local(home))
+    guard restored.leftTabLocations == [.local(removed)] else {
+        throw smokeError("Restore fallback smoke did not reload the saved missing location.")
+    }
+    let pane = PaneViewController(
+        paneID: "restore-fallback-smoke", tabLocations: restored.leftTabLocations,
+        activeTabIndex: restored.leftActiveTabIndex, sort: restored.leftSort, showHidden: false, recents: [],
+        router: PaneLocationRouter(remote: RemotePaneLocationProvider(profiles: []))
+    )
+    _ = pane.view
+    let expected = PaneLocation.local(kept.standardizedFileURL)
+    try waitForSmokeCondition("A restored pane whose saved folder was deleted did not fall back to its nearest ancestor: location=\(pane.navigation.location.displayString), status=\(pane.currentStatusText).") {
+        pane.navigation.location == expected && pane.listingSnapshot.generation > 0 && !pane.isListingInProgress
+            && pane.listingSnapshot.entries.contains { $0.name == "survivor.txt" }
+    }
+    try waitForSmokeCondition("The restore fallback did not explain the unavailable saved location: \(pane.currentStatusText).") {
+        pane.currentStatusText.contains(removed.path)
+    }
+
+    let generation = pane.listingSnapshot.generation
+    let missing = kept.appendingPathComponent("never-existed", isDirectory: true)
+    pane.goToLocation(.local(missing))
+    try waitForSmokeCondition("Ordinary navigation to a missing folder did not finish.") {
+        !pane.isListingInProgress && pane.currentStatusText.contains(missing.path)
+    }
+    guard pane.navigation.location == expected, pane.listingSnapshot.generation == generation else {
+        throw smokeError("Ordinary navigation failure moved the pane instead of keeping its location.")
+    }
+}
+
+/// Verifies that the quit path writes the current workspace synchronously.
+@MainActor
+private func verifyWorkspacePersistenceOnQuit(appDelegate: AppDelegate, store: WorkspaceStore,
+                                              defaultLocation: PaneLocation) throws {
+    guard let leftPane = appDelegate.leftPane else { throw smokeError("Quit flush check could not access the left pane.") }
+    let before = try store.load(defaultLocation: defaultLocation)
+    let latest: DirectorySort = before.leftSort == .sizeDescending ? .dateDescending : .sizeDescending
+    leftPane.sort = latest
+    guard try store.load(defaultLocation: defaultLocation).leftSort != latest else {
+        throw smokeError("Quit flush check expected the latest sort to be unsaved before quitting.")
+    }
+    _ = appDelegate.applicationShouldTerminate(NSApplication.shared)
+    guard try store.load(defaultLocation: defaultLocation).leftSort == latest else {
+        throw smokeError("Quitting did not flush the latest workspace state.")
+    }
+}
+
 
 private actor SmokeInjectedCredentialStore: RemoteCredentialStore {
     private var storedPassword: String?
