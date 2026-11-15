@@ -316,8 +316,9 @@ public enum TextDocumentFile {
             guard access(path, W_OK) == 0 else { throw TextDocumentError.readOnly }
             if original.st_nlink > 1 { return try writeInPlace(data, to: url, discardingTextEncodingAttribute: discardingTextEncodingAttribute) }
         }
+        // Bounded like backup names, so any valid file name leaves room for the staging name.
         let temporaryPath = url.deletingLastPathComponent()
-            .appendingPathComponent(".\(url.lastPathComponent).wscommander-\(UUID().uuidString.prefix(8))").path
+            .appendingPathComponent(".wscommander-\(UUID().uuidString) \(boundedStem(of: url.lastPathComponent))").path
         let descriptor = open(temporaryPath, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o666)
         guard descriptor >= 0 else {
             let code = errno
@@ -444,17 +445,22 @@ public enum TextDocumentFile {
         }
     }
 
-    /// Writes and flushes a private copy of `data`; nothing has been changed when this fails. The
-    /// backup is named by a UUID and at most 64 UTF-8 bytes of `name`, so any valid name fits.
-    private static func writeBackup(_ data: Data, named name: String) throws -> String {
-        let directory = backupDirectory.path
-        guard mkdir(directory, 0o700) == 0 || errno == EEXIST else { throw TextDocumentError.ioFailure(errno) }
+    /// The leading characters of `name` that fit in 64 UTF-8 bytes, for naming backup and staging files.
+    private static func boundedStem(of name: String) -> String {
         var stem = ""
         for character in name {
             guard stem.utf8.count + character.utf8.count <= 64 else { break }
             stem.append(character)
         }
-        let path = backupDirectory.appendingPathComponent("\(UUID().uuidString) \(stem)").path
+        return stem
+    }
+
+    /// Writes and flushes a private copy of `data`; nothing has been changed when this fails. The
+    /// backup is named by a UUID and at most 64 UTF-8 bytes of `name`, so any valid name fits.
+    private static func writeBackup(_ data: Data, named name: String) throws -> String {
+        let directory = backupDirectory.path
+        guard mkdir(directory, 0o700) == 0 || errno == EEXIST else { throw TextDocumentError.ioFailure(errno) }
+        let path = backupDirectory.appendingPathComponent("\(UUID().uuidString) \(boundedStem(of: name))").path
         let descriptor = perform(.backup) { open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) }
         guard descriptor >= 0 else { throw TextDocumentError.ioFailure(errno) }
         do {

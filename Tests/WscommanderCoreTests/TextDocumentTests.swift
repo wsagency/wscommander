@@ -325,6 +325,21 @@ final class TextDocumentTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Data("valuable original\r\n".utf8))
     }
 
+    func testAtomicSaveOfLongNameUsesBoundedStagingName() throws {
+        // 250 UTF-8 bytes: valid, but too long to carry a suffix within NAME_MAX (255).
+        let name = String(repeating: "a", count: 246) + ".txt"
+        XCTAssertEqual(name.utf8.count, 250)
+        let url = try makeFile(name)
+        let before = try XCTUnwrap(TextFileSnapshot.current(at: url))
+
+        let snapshot = try TextDocumentFile.write(Data("saved".utf8), to: url)
+
+        XCTAssertEqual(try Data(contentsOf: url), Data("saved".utf8))
+        XCTAssertNotEqual(snapshot.inode, before.inode, "The save used the atomic rename, not the in-place fallback.")
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.contains("wscommander-") }
+        XCTAssertEqual(leftovers, [])
+    }
+
     func testInPlaceSaveOfLongNameUsesBoundedBackupInAppDirectory() throws {
         // 230 UTF-8 bytes: a valid name that would exceed NAME_MAX inside a prefixed backup name.
         let name = String(repeating: "č", count: 113) + ".txt"
