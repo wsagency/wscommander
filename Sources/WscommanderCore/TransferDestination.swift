@@ -128,10 +128,11 @@ public enum TransferDestinationResolver {
         }
     }
 
-    /// Whether `name` exceeds `NAME_MAX`. Darwin counts a name in UTF-16 code units of its
-    /// decomposed form (the HFS+ rule APFS also applies), not in UTF-8 bytes.
+    /// Whether `name` is certainly longer than any supported file system allows: more than `NAME_MAX`
+    /// UTF-16 code units in its precomposed form. Volumes differ in how they count decomposed
+    /// characters, so a shorter name a particular volume still refuses is reported by the transfer.
     static func isTooLongName(_ name: String) -> Bool {
-        name.decomposedStringWithCanonicalMapping.utf16.count > Int(NAME_MAX)
+        name.precomposedStringWithCanonicalMapping.utf16.count > Int(NAME_MAX)
     }
 
     /// The text initially selected when editing `name` in place: the base name for files, all of it for folders.

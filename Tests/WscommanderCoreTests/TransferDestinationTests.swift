@@ -191,6 +191,7 @@ final class TransferDestinationTests: XCTestCase {
         let names = [
             String(repeating: "x", count: 255), String(repeating: "x", count: 256),
             "e" + String(repeating: "\u{E9}", count: 127), String(repeating: "\u{E9}", count: 128),
+            String(repeating: "\u{C5}", count: 255),
             String(repeating: "\u{4E2D}", count: 255), String(repeating: "\u{4E2D}", count: 256),
             String(repeating: "\u{1F600}", count: 127), String(repeating: "\u{1F600}", count: 128)
         ]
@@ -200,8 +201,15 @@ final class TransferDestinationTests: XCTestCase {
             let error = errno
             if descriptor >= 0 { close(descriptor); unlink(url.path) }
             XCTAssertTrue(descriptor >= 0 || error == ENAMETOOLONG, "unexpected errno \(error)")
-            XCTAssertEqual(TransferDestinationResolver.isTooLongName(name), descriptor < 0,
-                           "\(name.count) characters, \(name.utf8.count) UTF-8 bytes")
+            // The sheet must never refuse a name the file system accepts; it refuses only names
+            // that are too long everywhere, and the transfer reports any volume-specific refusal.
+            if descriptor >= 0 {
+                XCTAssertFalse(TransferDestinationResolver.isTooLongName(name),
+                               "\(name.count) characters, \(name.utf8.count) UTF-8 bytes")
+            }
+            if name.precomposedStringWithCanonicalMapping.utf16.count > Int(NAME_MAX) {
+                XCTAssertTrue(TransferDestinationResolver.isTooLongName(name))
+            }
         }
     }
 

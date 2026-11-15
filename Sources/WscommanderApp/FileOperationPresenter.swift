@@ -1107,7 +1107,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             case .archive(_, let path), .remote(_, let path): (path as NSString).lastPathComponent
             }
         } ?? ""
-        let destination = operation.destination?.displayString ?? ""
+        var destination = operation.destination?.displayString ?? ""
+        if let name = operation.name, operation.kind == .copy || operation.kind == .move {
+            destination = (destination as NSString).appendingPathComponent(name)
+        }
         switch operation.kind {
         case .copy: return "\(String(localized: "Copy")) \(source) → \(destination)"
         case .move: return "\(String(localized: "Move")) \(source) → \(destination)"
