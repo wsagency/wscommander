@@ -17,7 +17,10 @@ public enum TextLineEnding: String, CaseIterable, Codable, Sendable {
 
     /// The most frequent line ending in `text`; LF when the text has no line breaks.
     /// Ties prefer LF, then CRLF, then CR.
-    public static func detect(in text: String) -> TextLineEnding {
+    public static func detect(in text: String) -> TextLineEnding { analyze(text).dominant }
+
+    /// The most frequent line ending (as `detect`) and whether `text` uses more than one kind.
+    public static func analyze(_ text: String) -> (dominant: TextLineEnding, isMixed: Bool) {
         var lf = 0, crlf = 0, cr = 0
         var previousWasCR = false
         for unit in text.utf16 {
@@ -29,8 +32,9 @@ public enum TextLineEnding: String, CaseIterable, Codable, Sendable {
                 if previousWasCR { cr += 1 }
             }
         }
-        if lf >= crlf && lf >= cr { return .lf }
-        return crlf >= cr ? .crlf : .cr
+        let isMixed = [lf, crlf, cr].filter { $0 > 0 }.count > 1
+        if lf >= crlf && lf >= cr { return (.lf, isMixed) }
+        return (crlf >= cr ? .crlf : .cr, isMixed)
     }
 
     /// Converts CRLF and lone CR line breaks to LF.
@@ -87,10 +91,14 @@ public struct TextDocumentFormat: Equatable, Sendable {
 public struct DecodedTextDocument: Equatable, Sendable {
     public let text: String
     public let format: TextDocumentFormat
+    /// The file used more than one line-ending kind. Encoding writes every line break as
+    /// `format.lineEnding`, so the editor must confirm that normalization before saving.
+    public let hasMixedLineEndings: Bool
 
-    public init(text: String, format: TextDocumentFormat) {
+    public init(text: String, format: TextDocumentFormat, hasMixedLineEndings: Bool = false) {
         self.text = text
         self.format = format
+        self.hasMixedLineEndings = hasMixedLineEndings
     }
 }
 
@@ -154,9 +162,11 @@ public enum TextDocumentCodec {
             throw TextDocumentError.undecodable(detected)
         }
         guard !text.utf16.contains(0) else { throw TextDocumentError.binaryContent }
+        let lineEndings = TextLineEnding.analyze(text)
         let format = TextDocumentFormat(encoding: detected, includesByteOrderMark: hasByteOrderMark,
-                                        lineEnding: TextLineEnding.detect(in: text))
-        return DecodedTextDocument(text: TextLineEnding.normalize(text), format: format)
+                                        lineEnding: lineEndings.dominant)
+        return DecodedTextDocument(text: TextLineEnding.normalize(text), format: format,
+                                   hasMixedLineEndings: lineEndings.isMixed)
     }
 
     /// Encodes editor text for disk, converting every line break to the format's line ending.
@@ -193,6 +203,37 @@ public struct TextFileSnapshot: Equatable, Sendable {
         var info = stat()
         guard stat(url.path, &info) == 0 else { return nil }
         return TextFileSnapshot(info)
+    }
+}
+
+/// Which on-disk version an editor last read or wrote, kept apart from the newest external change
+/// the user has already been told about. Choosing to keep editing acknowledges a change without
+/// loading it, so saving must still confirm before replacing that version.
+public struct TextFileChangeTracker: Equatable, Sendable {
+    public private(set) var loaded: TextFileSnapshot?
+    private var acknowledged: TextFileSnapshot?
+
+    public init(loaded: TextFileSnapshot?) {
+        self.loaded = loaded
+        acknowledged = loaded
+    }
+
+    /// Records the version just read from or written to disk.
+    public mutating func didLoadOrSave(_ snapshot: TextFileSnapshot?) {
+        loaded = snapshot
+        acknowledged = snapshot
+    }
+
+    /// Records that the user saw `current` (a change, or nil for a removed file) and kept editing.
+    public mutating func acknowledge(_ current: TextFileSnapshot?) { acknowledged = current }
+
+    /// Whether `current` differs from every version the user has loaded, saved or acknowledged.
+    public func shouldNotify(_ current: TextFileSnapshot?) -> Bool { current != acknowledged }
+
+    /// Whether saving would replace an existing version this editor never loaded or saved.
+    public func requiresOverwriteConfirmation(_ current: TextFileSnapshot?) -> Bool {
+        guard let current, let loaded else { return false }
+        return current != loaded
     }
 }
 

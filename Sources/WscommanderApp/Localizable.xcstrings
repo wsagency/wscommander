@@ -1415,7 +1415,11 @@
     "F4 editor" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "F4 uređivač" } } } },
     "Built-in editor" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ugrađeni uređivač" } } } },
     "The file was left unchanged because its permissions, access control list, extended attributes, or dates could not be preserved (%@)." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteka nije promijenjena jer nije bilo moguće sačuvati njezina dopuštenja, popis kontrole pristupa, proširene atribute ili datume (%@)." } } } },
-    "The file could not be saved (%@) and its original contents could not be written back. A copy of the original is at “%@”." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteku nije moguće spremiti (%@), a njezin izvorni sadržaj nije moguće vratiti. Kopija izvornika nalazi se u „%@”." } } } }
+    "The file could not be saved (%@) and its original contents could not be written back. A copy of the original is at “%@”." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteku nije moguće spremiti (%@), a njezin izvorni sadržaj nije moguće vratiti. Kopija izvornika nalazi se u „%@”." } } } },
+    "Mixed (saves as %@)" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mješoviti (sprema se kao %@)" } } } },
+    "“%@” has mixed line endings." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "„%@” ima mješovite završetke redaka." } } } },
+    "Saving converts every line ending to %@. To use another kind, choose it from the line-ending menu first." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Spremanje pretvara sve završetke redaka u %@. Za drugu vrstu najprije je odaberite u izborniku završetaka redaka." } } } },
+    "Convert and Save" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretvori i spremi" } } } }
   },
   "version" : "1.0"
 }

@@ -764,6 +764,9 @@ private final class AppKitSmoke {
         try Data("all:\n\techo ok\n".utf8).write(to: makefileURL)
         let binaryURL = directory.appendingPathComponent("blob.bin")
         try Data([0x00, 0x01, 0x02, 0xFF, 0x00, 0x00, 0x41, 0x00]).write(to: binaryURL)
+        let mixedURL = directory.appendingPathComponent("mixed-endings.txt")
+        let mixedBytes = Data("a\r\nb\r\nc\nd\r".utf8)
+        try mixedBytes.write(to: mixedURL)
         let recording = appDelegate.applicationLauncher as? RecordingApplicationLauncher
         let launchRequestsBefore = recording?.requests.count ?? 0
         let editors = appDelegate.textEditors
@@ -883,6 +886,35 @@ private final class AppKitSmoke {
         editor.reload()
         print("SMOKE ASSERT PASS: external modification offered reload")
 
+        // Keep Editing stops the reload prompt for that change, but Save still asks before replacing it.
+        editor.textView.insertText("local-", replacementRange: NSRange(location: 0, length: 0))
+        let externalBytes = Data("external-important\r\n".utf8)
+        try externalBytes.write(to: legacyURL)
+        editor.checkForExternalChanges()
+        try sheetButton("Keep Editing", on: editorWindow, message: "“legacy-crlf.txt” was changed by another application.").performClick(nil)
+        try waitFor("Keep Editing dismissal") { editorWindow.attachedSheet == nil }
+        editor.checkForExternalChanges()
+        guard editorWindow.attachedSheet == nil, editor.textView.string.hasPrefix("local-Café"), editor.hasUnsavedChanges else {
+            throw smokeFailure("Keep Editing asked again or changed the editor text.")
+        }
+        let overwritePrompt = "“legacy-crlf.txt” was changed by another application since it was opened."
+        send("s", keyCode: 1, [.command], to: editorWindow)
+        try sheetButton("Cancel", on: editorWindow, message: overwritePrompt).performClick(nil)
+        try waitFor("overwrite cancellation") { editorWindow.attachedSheet == nil }
+        guard try Data(contentsOf: legacyURL) == externalBytes, editor.hasUnsavedChanges else {
+            throw smokeFailure("Save after Keep Editing replaced the external change without confirmation.")
+        }
+        send("s", keyCode: 1, [.command], to: editorWindow)
+        try sheetButton("Overwrite", on: editorWindow, message: overwritePrompt).performClick(nil)
+        try waitFor("confirmed overwrite") { !editor.hasUnsavedChanges && editorWindow.attachedSheet == nil }
+        guard let overwrittenBytes = "local-Café crème\r\nnaïve €5\r\nline three\r\nañadido\r\n".data(using: .windowsCP1252),
+              try Data(contentsOf: legacyURL) == overwrittenBytes else {
+            throw smokeFailure("Confirmed overwrite did not save the editor text.")
+        }
+        try savedBytes.write(to: legacyURL)
+        editor.reload()
+        print("SMOKE ASSERT PASS: Save after Keep Editing confirmed before replacing the external change")
+
         // Closing with unsaved changes asks first; Cancel keeps the window, Don’t Save discards.
         editor.textView.insertText("unsaved", replacementRange: NSRange(location: 0, length: 0))
         let closePrompt = "Do you want to save the changes made to “legacy-crlf.txt”?"
@@ -913,6 +945,29 @@ private final class AppKitSmoke {
         makefileEditor.close()
         scriptEditor.close()
         print("SMOKE ASSERT PASS: Makefile and .command opened in the editor without execution")
+
+        // Mixed line endings are shown as such, and the first save asks before converting them.
+        let mixedEditor = try openEditor("mixed-endings.txt", url: mixedURL)
+        guard let mixedWindow = mixedEditor.window,
+              let endingsPopup = findView(mixedWindow.contentView!, identifier: "text-editor-line-endings", as: NSPopUpButton.self),
+              mixedEditor.hasMixedLineEndings, endingsPopup.titleOfSelectedItem == "Mixed (saves as CRLF)" else {
+            throw smokeFailure("Mixed line endings were not shown in the line-ending menu.")
+        }
+        let mixedPrompt = "“mixed-endings.txt” has mixed line endings."
+        send("s", keyCode: 1, [.command], to: mixedWindow)
+        try sheetButton("Cancel", on: mixedWindow, message: mixedPrompt).performClick(nil)
+        try waitFor("mixed-ending save cancellation") { mixedWindow.attachedSheet == nil }
+        guard try Data(contentsOf: mixedURL) == mixedBytes, mixedEditor.hasMixedLineEndings else {
+            throw smokeFailure("Cancelling the mixed line-ending prompt changed the file.")
+        }
+        send("s", keyCode: 1, [.command], to: mixedWindow)
+        try sheetButton("Convert and Save", on: mixedWindow, message: mixedPrompt).performClick(nil)
+        try waitFor("mixed-ending conversion") { (try? Data(contentsOf: mixedURL)) == Data("a\r\nb\r\nc\r\nd\r\n".utf8) }
+        guard !mixedEditor.hasMixedLineEndings, endingsPopup.indexOfSelectedItem == 1, endingsPopup.numberOfItems == 3 else {
+            throw smokeFailure("The line-ending menu still shows mixed endings after converting.")
+        }
+        mixedEditor.close()
+        print("SMOKE ASSERT PASS: mixed line endings require confirmation before conversion")
 
         // Binary files are explained instead of opened.
         try select("blob.bin")

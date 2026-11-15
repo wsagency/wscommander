@@ -148,7 +148,9 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private(set) var fileURL: URL
     private(set) var format: TextDocumentFormat
     private var savedEncoding: InspectorTextEncoding
-    private var diskSnapshot: TextFileSnapshot?
+    private var changeTracker: TextFileChangeTracker
+    /// The file used several line-ending kinds; the first save asks before converting them all.
+    private(set) var hasMixedLineEndings: Bool
     private(set) var hasUnsavedChanges = false {
         didSet { window?.isDocumentEdited = hasUnsavedChanges }
     }
@@ -172,7 +174,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         fileURL = loaded.url
         format = loaded.document.format
         savedEncoding = loaded.document.format.encoding
-        diskSnapshot = loaded.snapshot
+        changeTracker = TextFileChangeTracker(loaded: loaded.snapshot)
+        hasMixedLineEndings = loaded.document.hasMixedLineEndings
         self.wordWrap = wordWrap
         scrollView = NSTextView.scrollableTextView()
         textView = scrollView.documentView as! NSTextView
@@ -330,7 +333,14 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     private func updateFormatControls() {
         encodingPopup.selectItem(at: InspectorTextEncoding.allCases.firstIndex(of: format.encoding) ?? 0)
-        lineEndingPopup.selectItem(at: TextLineEnding.allCases.firstIndex(of: format.lineEnding) ?? 0)
+        let endings = TextLineEnding.allCases
+        while lineEndingPopup.numberOfItems > endings.count { lineEndingPopup.removeItem(at: endings.count) }
+        if hasMixedLineEndings {
+            lineEndingPopup.addItem(withTitle: String(localized: "Mixed (saves as \(format.lineEnding.rawValue.uppercased()))", comment: "Line-ending menu item for a file that uses several kinds. The value is LF, CRLF, or CR."))
+            lineEndingPopup.selectItem(at: endings.count)
+        } else {
+            lineEndingPopup.selectItem(at: endings.firstIndex(of: format.lineEnding) ?? 0)
+        }
     }
 
     private func updatePosition() {
@@ -447,9 +457,11 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     }
 
     @objc private func changeLineEnding(_ sender: NSPopUpButton) {
-        guard let raw = sender.selectedItem?.representedObject as? String,
-              let ending = TextLineEnding(rawValue: raw), ending != format.lineEnding else { return }
+        guard let raw = sender.selectedItem?.representedObject as? String, let ending = TextLineEnding(rawValue: raw),
+              ending != format.lineEnding || hasMixedLineEndings else { updateFormatControls(); return }
         format.lineEnding = ending
+        hasMixedLineEndings = false
+        updateFormatControls()
         hasUnsavedChanges = true
     }
 
@@ -483,10 +495,10 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     @objc func saveDocument(_ sender: Any?) { save(completion: nil) }
 
-    /// Saves to the current URL, confirming first when another application changed the file.
+    /// Saves to the current URL, confirming first when the file on disk is not the version this
+    /// window loaded or last saved (including changes the user chose to keep editing over).
     func save(completion: ((Bool) -> Void)?) {
-        let current = TextFileSnapshot.current(at: fileURL)
-        guard current == diskSnapshot || current == nil || diskSnapshot == nil else {
+        guard !changeTracker.requiresOverwriteConfirmation(TextFileSnapshot.current(at: fileURL)) else {
             let alert = NSAlert()
             alert.messageText = String(localized: "“\(fileURL.lastPathComponent)” was changed by another application since it was opened.", comment: "Editor alert before overwriting a file changed on disk.")
             alert.informativeText = String(localized: "Saving will replace those changes.", comment: "Editor alert explanation before overwriting external changes.")
@@ -522,11 +534,31 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         }
     }
 
+    /// Writes the text, first confirming that mixed line endings will be converted to one kind.
     private func write(to url: URL, completion: ((Bool) -> Void)?) {
+        guard hasMixedLineEndings else { performWrite(to: url, completion: completion); return }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "“\(fileURL.lastPathComponent)” has mixed line endings.", comment: "Editor alert before saving a file that uses several line-ending kinds.")
+        alert.informativeText = String(localized: "Saving converts every line ending to \(Self.title(for: format.lineEnding)). To use another kind, choose it from the line-ending menu first.", comment: "Editor explanation before normalizing mixed line endings. The value is a line-ending name such as CRLF (Windows).")
+        alert.addButton(withTitle: String(localized: "Convert and Save", comment: "Editor button that normalizes mixed line endings and saves."))
+        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel button."))
+        beginSheet(alert) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { completion?(false); return }
+            self.performWrite(to: url) { saved in
+                if saved {
+                    self.hasMixedLineEndings = false
+                    self.updateFormatControls()
+                }
+                completion?(saved)
+            }
+        }
+    }
+
+    private func performWrite(to url: URL, completion: ((Bool) -> Void)?) {
         do {
             let data = try TextDocumentCodec.encode(textView.string, format: format)
             let snapshot = try TextDocumentFile.write(data, to: url, discardingTextEncodingAttribute: format.encoding != savedEncoding)
-            diskSnapshot = snapshot
+            changeTracker.didLoadOrSave(snapshot)
             savedEncoding = format.encoding
             hasUnsavedChanges = false
             completion?(true)
@@ -569,7 +601,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
             let line = TextLinePosition.position(at: textView.selectedRange().location, in: textView.string as NSString).line
             format = loaded.document.format
             savedEncoding = format.encoding
-            diskSnapshot = loaded.snapshot
+            changeTracker.didLoadOrSave(loaded.snapshot)
+            hasMixedLineEndings = loaded.document.hasMixedLineEndings
             setText(loaded.document.text)
             if let location = TextLinePosition.location(ofLine: line, in: textView.string as NSString) {
                 textView.setSelectedRange(NSRange(location: location, length: 0))
@@ -664,16 +697,17 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     func windowDidBecomeKey(_ notification: Notification) { checkForExternalChanges() }
 
-    /// Offers to reload when the file changed on disk since it was opened or saved.
+    /// Offers to reload when the file changed on disk since it was opened or saved and the user has
+    /// not already been told about that change.
     func checkForExternalChanges() {
         guard !isCheckingDisk, window?.attachedSheet == nil else { return }
         let current = TextFileSnapshot.current(at: fileURL)
-        guard current != diskSnapshot else { return }
+        guard changeTracker.shouldNotify(current) else { return }
         let name = fileURL.lastPathComponent
         let alert = NSAlert()
         isCheckingDisk = true
         guard current != nil else {
-            diskSnapshot = nil
+            changeTracker.acknowledge(nil)
             hasUnsavedChanges = true
             alert.messageText = String(localized: "“\(name)” was moved or deleted.", comment: "Editor alert when the edited file disappears.")
             alert.informativeText = String(localized: "Saving will create it again at its original location.", comment: "Editor explanation after the edited file disappears.")
@@ -691,7 +725,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
             guard let self else { return }
             self.isCheckingDisk = false
             if response == .alertFirstButtonReturn { self.reload(encoding: self.format.encoding) }
-            else { self.diskSnapshot = TextFileSnapshot.current(at: self.fileURL) }
+            // Keep Editing: stop asking about this change, but saving still confirms replacing it.
+            else { self.changeTracker.acknowledge(current) }
         }
     }
 

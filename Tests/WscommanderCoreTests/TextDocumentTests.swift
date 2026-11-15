@@ -33,6 +33,19 @@ final class TextDocumentTests: XCTestCase {
         XCTAssertEqual(TextLineEnding.normalize("\r\r\n"), "\n\n")
     }
 
+    func testMixedLineEndingsAreReportedSoSavingCanAskBeforeNormalizing() throws {
+        XCTAssertFalse(TextLineEnding.analyze("a\r\nb\r\n").isMixed)
+        XCTAssertFalse(TextLineEnding.analyze("no breaks").isMixed)
+        XCTAssertTrue(TextLineEnding.analyze("a\nb\r").isMixed)
+        let bytes = Data("a\r\nb\r\nc\nd\r".utf8)
+        let decoded = try TextDocumentCodec.decode(bytes)
+        XCTAssertTrue(decoded.hasMixedLineEndings)
+        XCTAssertEqual(decoded.format.lineEnding, .crlf)
+        XCTAssertEqual(try TextDocumentCodec.encode(decoded.text, format: decoded.format), Data("a\r\nb\r\nc\r\nd\r\n".utf8),
+                       "Encoding normalizes, which is why the editor confirms the first save.")
+        XCTAssertFalse(try TextDocumentCodec.decode(Data("a\r\nb\r\n".utf8)).hasMixedLineEndings)
+    }
+
     func testEveryEncodingLineEndingAndByteOrderMarkRoundTrips() throws {
         let encodings: [(InspectorTextEncoding, String.Encoding)] = [
             (.utf8, .utf8), (.utf16LittleEndian, .utf16LittleEndian), (.utf16BigEndian, .utf16BigEndian),
@@ -47,6 +60,7 @@ final class TextDocumentTests: XCTestCase {
                         let text = "Café\(ending)text\t\u{1}\u{7}\u{1B}" + (trailing ? ending : "")
                         let bytes = Data(mark ? TextDocumentFormat.byteOrderMark(for: encoding) : []) + (try XCTUnwrap(text.data(using: foundation)))
                         let decoded = try TextDocumentCodec.decode(bytes, encoding: encoding)
+                        XCTAssertFalse(decoded.hasMixedLineEndings)
                         XCTAssertEqual(try TextDocumentCodec.encode(decoded.text, format: decoded.format), bytes,
                                        "\(encoding), \(ending.debugDescription), trailing \(trailing), BOM \(mark)")
                         cases += 1
@@ -408,6 +422,34 @@ final class TextDocumentTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), Data("new".utf8))
         XCTAssertNotNil(attribute("com.apple.quarantine", of: url))
         XCTAssertEqual(attribute("org.wscommander.empty", of: url), "")
+    }
+
+    // MARK: External changes
+
+    func testChangeTrackerStillConfirmsOverwriteAfterKeepEditing() throws {
+        let url = try makeFile("tracked.txt")
+        let loaded = TextFileSnapshot.current(at: url)
+        var tracker = TextFileChangeTracker(loaded: loaded)
+        XCTAssertFalse(tracker.shouldNotify(loaded))
+        XCTAssertFalse(tracker.requiresOverwriteConfirmation(loaded))
+
+        try Data("external".utf8).write(to: url)
+        let external = TextFileSnapshot.current(at: url)
+        XCTAssertTrue(tracker.shouldNotify(external))
+        tracker.acknowledge(external)
+        XCTAssertFalse(tracker.shouldNotify(external), "Keep Editing is not asked again for the same change.")
+        XCTAssertTrue(tracker.requiresOverwriteConfirmation(external), "Saving must still confirm replacing it.")
+
+        try FileManager.default.removeItem(at: url)
+        XCTAssertTrue(tracker.shouldNotify(nil))
+        tracker.acknowledge(nil)
+        XCTAssertFalse(tracker.shouldNotify(nil))
+        XCTAssertFalse(tracker.requiresOverwriteConfirmation(nil), "Saving recreates a removed file without asking.")
+
+        let saved = try TextDocumentFile.write(Data("mine".utf8), to: url)
+        tracker.didLoadOrSave(saved)
+        XCTAssertFalse(tracker.shouldNotify(saved))
+        XCTAssertFalse(tracker.requiresOverwriteConfirmation(saved))
     }
 
     // MARK: Line positions
