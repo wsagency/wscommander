@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Queued operations again run in the order they were enqueued: Move to Trash shares one start order with copy, move, rename, extract, pack, and delete, so trashing an item right after queuing a copy of it no longer fails the copy with “No such file or directory”. Conflict sheets from different operations wait their turn and appear one at a time instead of replacing each other, which had left an operation and Quit waiting forever; cancelling a queued row no longer cancels the running operation's conflict sheet.
 - Enqueue pane copy/move/delete operations immediately instead of after the previous operation finished, so queued rows can be removed, paused, and counted while another operation runs.
 - Added an original app icon (two side-by-side panels with an amber cursor row), generated reproducibly by `Scripts/generate-app-icon.swift` into a new asset catalog; set the app version to 1.0.0 (build 1) and added an English/Croatian copyright and a one-line description to the About panel.
 - Made the `transfer-destination` smoke wait for each operation's terminal state and its “Operation complete” summary before acknowledging it, instead of dismissing a summary only if it was already showing when the file appeared; an unacknowledged summary queued the next F5/F6 destination sheet behind it.
