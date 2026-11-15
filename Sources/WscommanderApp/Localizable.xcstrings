@@ -889,6 +889,7 @@
     "Options" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mogućnosti" } } } },
     "Remove queued operation" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ukloni operaciju iz reda čekanja" } } } },
     "%1$lld%% · %2$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%1$lld%% · %2$@" } } } },
+    "%lld%%" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%lld%%" } } } },
     "%@/s" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%@/s" } } } },
     "Operation failed" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Operacija nije uspjela" } } } },
     "Operation finished" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Operacija je dovršena" } } } },

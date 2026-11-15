@@ -621,6 +621,7 @@ private final class AppKitSmoke {
     private var didRequestDownloadDestinationNavigation = false
     private var didRequestArchiveEntryDelete = false
     private var didRefreshArchiveBeforeDelete = false
+    private var didConfirmArchiveEntryDelete = false
     private var didCompletePaneSourcesSmoke = false
     private var advancedComponentsStage = 0
     private var advancedStageStartedAt: Date?
@@ -748,6 +749,8 @@ private final class AppKitSmoke {
         didCompleteSupersededFailureRegression = true
         if requestedPhase == .utilityDialogs {
             didCompletePaneSourcesSmoke = true
+            // Archive search restores the right pane to the target folder, which would replace the utility fixture pane.
+            didCompleteArchiveSearchSmoke = true
         } else if requestedPhase == .search || requestedPhase == .paneStatus || requestedPhase == .paneInteractions || requestedPhase == .quickFilter || requestedPhase == .listerSearch {
             didCompletePaneSourcesSmoke = true
         }
@@ -2056,18 +2059,16 @@ private final class AppKitSmoke {
                 if Date().timeIntervalSince(started) > 30 { fail("Quick-filter phase timed out waiting for a committed left-pane listing.", timer: timer) }
                 return
             }
-            guard appDelegate.commandDispatcher.invoke("pane.leftVolumeMenu"),
-                  appDelegate.activePane === pane, pane.isVolumeMenuVisible else {
-                fail("Left Drive List did not activate the left pane and open its volume menu.", timer: timer)
+            let left = invokeVolumeMenuCommand("pane.leftVolumeMenu", on: pane)
+            guard left.handled, left.observedOpen, appDelegate.activePane === pane, !pane.isVolumeMenuVisible else {
+                fail("Left Drive List did not activate the left pane and open its volume menu (handled=\(left.handled), opened=\(left.observedOpen)).", timer: timer)
                 return
             }
-            pane.dismissVolumeMenu()
-            guard appDelegate.commandDispatcher.invoke("pane.rightVolumeMenu"),
-                  appDelegate.activePane === rightPane, rightPane.isVolumeMenuVisible else {
-                fail("Right Drive List did not activate the right pane and open its volume menu.", timer: timer)
+            let right = invokeVolumeMenuCommand("pane.rightVolumeMenu", on: rightPane)
+            guard right.handled, right.observedOpen, appDelegate.activePane === rightPane, !rightPane.isVolumeMenuVisible else {
+                fail("Right Drive List did not activate the right pane and open its volume menu (handled=\(right.handled), opened=\(right.observedOpen)).", timer: timer)
                 return
             }
-            rightPane.dismissVolumeMenu()
             func filterField(in view: NSView) -> NSSearchField? {
                 if let field = view as? NSSearchField, field.accessibilityLabel() == "Filter" { return field }
                 for child in view.subviews { if let found = filterField(in: child) { return found } }
@@ -3665,8 +3666,8 @@ private final class AppKitSmoke {
                 $0.path == "target-marker.txt"
             }) ?? true
             if didRequestArchiveEntryDelete,
-               let content = window.attachedSheet?.contentView,
-               let delete = findButton(content, title: String(localized: "Permanently delete")) {
+               let delete = immediateDeleteButton(in: window.attachedSheet?.contentView, for: "target-marker.txt") {
+                didConfirmArchiveEntryDelete = true
                 delete.performClick(nil)
                 return
             }
@@ -3691,6 +3692,10 @@ private final class AppKitSmoke {
                 return
             }
             guard !archiveContainsMarker else { return }
+            guard didConfirmArchiveEntryDelete else {
+                fail("Archive entry deletion did not require explicit immediate-deletion confirmation.", timer: timer)
+                return
+            }
             guard case .archive(let url, let inner) = panes[1].navigation.location,
                   url.standardizedFileURL == archiveURL.standardizedFileURL, inner.isEmpty,
                   rowIndex(named: "archive-source", in: rightTable) != nil,
@@ -3832,8 +3837,7 @@ private final class AppKitSmoke {
             leftTable.keyDown(with: f8Event(for: window))
             advance(25)
         case 25:
-            guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
-                  let delete = findButton(sheetContent, title: String(localized: "Permanently delete")) else { return }
+            guard let delete = immediateDeleteButton(in: window.attachedSheet?.contentView, for: "remote-renamed.txt") else { return }
             delete.performClick(nil)
             advance(26)
         case 26:
@@ -5371,6 +5375,34 @@ private final class AppKitSmoke {
         guard let view else { return false }
         if let field = view as? NSTextField, field.stringValue == text { return true }
         return view.subviews.contains { containsLabel(text, in: $0) }
+    }
+    /// Invokes a pane volume-menu command. The popup menu tracks modally, so `invoke` returns only after the menu
+    /// closes; an event-tracking timer observes the open menu from inside that loop and dismisses it.
+    private func invokeVolumeMenuCommand(_ commandID: String, on pane: PaneViewController) -> (handled: Bool, observedOpen: Bool) {
+        final class Observation: @unchecked Sendable { var observedOpen = false } // Main-thread only.
+        let observation = Observation()
+        let started = Date()
+        let watcher = Timer(timeInterval: 0.05, repeats: true) { watcher in
+            MainActor.assumeIsolated {
+                if pane.isVolumeMenuVisible { observation.observedOpen = true }
+                guard observation.observedOpen || Date().timeIntervalSince(started) > 5 else { return }
+                watcher.invalidate()
+                pane.dismissVolumeMenu()
+            }
+        }
+        RunLoop.main.add(watcher, forMode: .common)
+        RunLoop.main.add(watcher, forMode: .eventTracking)
+        let handled = appDelegate.commandDispatcher.invoke(commandID)
+        watcher.invalidate()
+        return (handled, observation.observedOpen)
+    }
+    /// The destructive Delete button of an immediate-deletion confirmation for `name`, which must also offer Escape Cancel.
+    private func immediateDeleteButton(in view: NSView?, for name: String) -> NSButton? {
+        guard let view,
+              containsLabel(String.localizedStringWithFormat(String(localized: "Delete “%1$@” immediately?"), name), in: view),
+              let delete = findButton(view, title: String(localized: "Delete")), delete.hasDestructiveAction,
+              findButton(view, title: String(localized: "Cancel"))?.keyEquivalent == "\u{1b}" else { return nil }
+        return delete
     }
 
     private func beginUtilityDialogScenario(leftPane: PaneViewController, rightPane: PaneViewController, timer: Timer) {
@@ -8050,13 +8082,11 @@ private extension AppKitSmoke {
         let deleteHandled = appDelegate.commandDispatcher.invoke("file.trash")
         let deleteSheet = window.attachedSheet
         let deleteSettings = appDelegate.settingsCoordinator.settings
-        let permanentButton = deleteSheet.flatMap {
-            findButton($0.contentView ?? NSView(), title: String(localized: "Permanently delete"))
-        } != nil
+        let permanentButton = immediateDeleteButton(in: deleteSheet?.contentView, for: "left-marker.txt") != nil
         let trashButton = deleteSheet.flatMap {
             findButton($0.contentView ?? NSView(), title: String(localized: "Move to Trash"))
         } != nil
-        guard deleteHandled, let sheet = deleteSheet, permanentButton,
+        guard deleteHandled, let sheet = deleteSheet, permanentButton, !trashButton,
               let cancel = findButton(sheet.contentView ?? NSView(), title: String(localized: "Cancel")) else {
             settingsWindow.close()
             return "Permanent deletion did not require explicit confirmation (handled=\(deleteHandled), behavior=\(deleteSettings.operations.deleteBehavior.rawValue), generalConfirm=\(deleteSettings.general.confirmDestructiveOperations), permanentConfirm=\(deleteSettings.operations.confirmPermanentDelete), selected=\(pane.selectedEntries.map(\.name)), sheet=\(deleteSheet?.title ?? "none"), permanentButton=\(permanentButton), trashButton=\(trashButton))."

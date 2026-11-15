@@ -133,6 +133,7 @@ public actor FileOperationQueue {
     }
     public func paneSnapshot() async -> PaneOperationQueueSnapshot? { await typedQueue?.snapshot() }
     public func discardPaneCompletedEntries() async { await typedQueue?.discardCompletedEntries() }
+    public func discardPaneCompletedEntry(_ id: UUID) async { await typedQueue?.discardCompletedEntry(id) }
 
     public func snapshot() -> FileOperationQueueSnapshot {
         let observed = entries.indices.map { index in
