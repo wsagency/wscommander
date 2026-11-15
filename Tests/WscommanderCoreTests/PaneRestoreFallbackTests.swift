@@ -22,6 +22,51 @@ final class PaneRestoreFallbackTests: XCTestCase {
         XCTAssertEqual(next, .local(home))
     }
 
+    func testResidualUnmountedVolumeDirectoryFallsBackToHome() {
+        let existing: Set<String> = ["/", "/Volumes", "/Volumes/X", "/Volumes/X/stale", "/Users/tester"]
+        for saved in ["/Volumes/X/docs", "/Volumes/X/stale/docs"] {
+            let next = PaneRestoreFallback.next(
+                after: .local(URL(fileURLWithPath: saved, isDirectory: true)), home: home,
+                directoryExists: { existing.contains($0.path) }, fileExists: { _ in false }, isMountPoint: { _ in false }
+            )
+            XCTAssertEqual(next, .local(home), saved)
+        }
+        let archive = PaneLocation.archive(archiveURL: URL(fileURLWithPath: "/Volumes/X/bundle.zip"), innerPath: "docs")
+        XCTAssertEqual(PaneRestoreFallback.next(after: archive, home: home, directoryExists: { existing.contains($0.path) },
+                                                fileExists: { _ in false }, isMountPoint: { _ in false }), .local(home))
+    }
+
+    func testMountedVolumeFallsBackToNearestAncestorOnThatVolume() {
+        let existing: Set<String> = ["/", "/Volumes", "/Volumes/X", "/Users/tester"]
+        var probed: [String] = []
+        let next = PaneRestoreFallback.next(
+            after: .local(URL(fileURLWithPath: "/Volumes/X/docs/old", isDirectory: true)), home: home,
+            directoryExists: { existing.contains($0.path) }, fileExists: { _ in false },
+            isMountPoint: { probed.append($0.path); return $0.path == "/Volumes/X" }
+        )
+        XCTAssertEqual(next, .local(URL(fileURLWithPath: "/Volumes/X", isDirectory: true)))
+        XCTAssertEqual(probed, ["/Volumes/X"])
+    }
+
+    func testTrackerAppliesUnmountedVolumeCheck() {
+        let tab = UUID()
+        let saved = PaneLocation.local(URL(fileURLWithPath: "/Volumes/X/docs", isDirectory: true))
+        var tracker = PaneRestoreTracker(tabIDs: [tab])
+        XCTAssertTrue(tracker.beginLoad(tab: tab, destination: saved, isReload: true))
+        XCTAssertEqual(tracker.loadFailed(tab: tab, location: saved, isMissing: true, home: home,
+                                          directoryExists: { ["/Volumes/X", "/Users/tester"].contains($0.path) },
+                                          fileExists: { _ in false }, isMountPoint: { _ in false }), .local(home))
+    }
+
+    func testIsMountPointDistinguishesMountsFromOrdinaryDirectories() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        XCTAssertFalse(PaneRestoreFallback.isMountPoint(root))
+        XCTAssertFalse(PaneRestoreFallback.isMountPoint(root.appendingPathComponent("missing")))
+        XCTAssertTrue(PaneRestoreFallback.isMountPoint(URL(fileURLWithPath: "/", isDirectory: true)))
+    }
+
     func testFailedHomeHasNoFurtherFallback() {
         XCTAssertNil(PaneRestoreFallback.next(after: .local(home), home: home,
                                               directoryExists: { _ in true }, fileExists: { _ in true }))

@@ -4,17 +4,19 @@ import Foundation
 ///
 /// Local locations resolve synchronously to the nearest existing ancestor directory on the same
 /// volume; the filesystem root and `/Volumes` are not used as fallbacks because they mean the
-/// saved volume itself is gone, so Home is used instead. Archive and remote locations step to their
+/// saved volume itself is gone, so Home is used instead. A directory directly inside `/Volumes`
+/// that is not a mount point is a leftover of an unmounted volume and also counts as gone. Archive and remote locations step to their
 /// provider parent and are retried by the caller. `nil` means there is nothing further to try.
 public enum PaneRestoreFallback {
     public static func next(after failed: PaneLocation, home: URL,
                             directoryExists: (URL) -> Bool = Self.directoryExists,
-                            fileExists: (URL) -> Bool = Self.fileExists) -> PaneLocation? {
+                            fileExists: (URL) -> Bool = Self.fileExists,
+                            isMountPoint: (URL) -> Bool = Self.isMountPoint) -> PaneLocation? {
         let homeLocation = PaneLocation.local(home.standardizedFileURL)
         switch failed {
         case .local(let url):
             if url.standardizedFileURL == home.standardizedFileURL { return nil }
-            return nearestLocalAncestor(of: url, directoryExists: directoryExists) ?? homeLocation
+            return nearestLocalAncestor(of: url, directoryExists: directoryExists, isMountPoint: isMountPoint) ?? homeLocation
         case .archive(let archiveURL, let innerPath):
             let components = innerPath.split(separator: "/")
             if !components.isEmpty, fileExists(archiveURL) {
@@ -23,7 +25,8 @@ public enum PaneRestoreFallback {
             if let container = NestedArchiveCache.containingLocation(for: archiveURL) {
                 return container
             }
-            return nearestLocalAncestor(of: archiveURL, directoryExists: directoryExists) ?? homeLocation
+            return nearestLocalAncestor(of: archiveURL, directoryExists: directoryExists,
+                                         isMountPoint: isMountPoint) ?? homeLocation
         case .remote(let profileID, let path):
             let normalized = RemotePaneLocationProvider.normalize(path)
             guard normalized != "/" else { return homeLocation }
@@ -32,9 +35,15 @@ public enum PaneRestoreFallback {
         }
     }
 
-    static func nearestLocalAncestor(of url: URL, directoryExists: (URL) -> Bool) -> PaneLocation? {
+    static func nearestLocalAncestor(of url: URL, directoryExists: (URL) -> Bool,
+                                     isMountPoint: (URL) -> Bool) -> PaneLocation? {
         let excluded: Set<String> = ["/", "/Volumes"]
         var candidate = url.standardizedFileURL
+        let components = candidate.pathComponents
+        if components.count > 2, components[1] == "Volumes",
+           !isMountPoint(URL(fileURLWithPath: "/Volumes/\(components[2])", isDirectory: true)) {
+            return nil
+        }
         while true {
             let parent = candidate.deletingLastPathComponent().standardizedFileURL
             guard parent != candidate, !excluded.contains(parent.path) else { return nil }
@@ -50,6 +59,16 @@ public enum PaneRestoreFallback {
 
     public static func fileExists(_ url: URL) -> Bool {
         FileManager.default.fileExists(atPath: url.path)
+    }
+
+    /// True when a volume is mounted exactly at `url` after resolving symlinks, so the boot volume's
+    /// `/Volumes` alias counts while an empty directory left behind by an unmounted volume does not.
+    public static func isMountPoint(_ url: URL) -> Bool {
+        let resolved = url.resolvingSymlinksInPath().path
+        var info = statfs()
+        guard statfs(resolved, &info) == 0 else { return false }
+        let mountPath = withUnsafeBytes(of: &info.f_mntonname) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        return mountPath == resolved
     }
 
     /// What a `stat` of a path reports, reduced to what restore fallback needs.
@@ -112,11 +131,12 @@ public struct PaneRestoreTracker: Sendable {
     /// pane in place and report the error.
     public mutating func loadFailed(tab: UUID, location: PaneLocation, isMissing: Bool, home: URL,
                                     directoryExists: (URL) -> Bool = PaneRestoreFallback.directoryExists,
-                                    fileExists: (URL) -> Bool = PaneRestoreFallback.fileExists) -> PaneLocation? {
+                                    fileExists: (URL) -> Bool = PaneRestoreFallback.fileExists,
+                                    isMountPoint: (URL) -> Bool = PaneRestoreFallback.isMountPoint) -> PaneLocation? {
         pendingTabs.remove(tab)
         guard isMissing,
               let next = PaneRestoreFallback.next(after: location, home: home, directoryExists: directoryExists,
-                                                  fileExists: fileExists),
+                                                  fileExists: fileExists, isMountPoint: isMountPoint),
               next != location else { return nil }
         fallbackTargets[tab] = next
         return next
