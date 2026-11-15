@@ -1,0 +1,489 @@
+import Darwin
+import Foundation
+import XCTest
+import WscommanderCore
+
+final class FileConflictMergeTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = FileManager.default.temporaryDirectory.appendingPathComponent("conflict-merge-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    // MARK: - Merge
+
+    func testCopyDirectoryOntoExistingDirectoryMergesAndPreservesDestinationOnlyFiles() async throws {
+        let source = try makeTree("source/album", ["a.txt": "new a", "nested/b.txt": "new b"])
+        let destination = try makeTree("destination/album", ["only.txt": "keep me", "nested/only.txt": "keep nested"])
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { recorder.answer($0, .cancelRemaining) },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertTrue(recorder.conflicts.isEmpty, "Directories and absent files must not ask")
+        XCTAssertEqual(try read(destination, "only.txt"), "keep me")
+        XCTAssertEqual(try read(destination, "nested/only.txt"), "keep nested")
+        XCTAssertEqual(try read(destination, "a.txt"), "new a")
+        XCTAssertEqual(try read(destination, "nested/b.txt"), "new b")
+        XCTAssertEqual(try read(source, "a.txt"), "new a")
+    }
+
+    func testMergeAsksPerFileWithSizeAndDateAndOverwriteReplacesOnlyThatFile() async throws {
+        let source = try makeTree("source/docs", ["clash.txt": "new longer content", "nested/deep.txt": "new deep"])
+        let destination = try makeTree("destination/docs", ["clash.txt": "old", "nested/deep.txt": "old deep", "keep.txt": "keep"])
+        let sourceDate = Date(timeIntervalSince1970: 1_800_000_000)
+        try setDate(sourceDate, source, "clash.txt")
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { conflict in
+                recorder.answer(conflict, conflict.destination.lastPathComponent == "clash.txt" ? .replace : .skip)
+            },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(recorder.names, ["clash.txt", "deep.txt"])
+        let clash = try XCTUnwrap(recorder.conflicts.first)
+        XCTAssertEqual(clash.sourceInfo?.size, Int64("new longer content".utf8.count))
+        XCTAssertEqual(clash.destinationInfo?.size, 3)
+        XCTAssertEqual(clash.sourceInfo?.modificationDate, sourceDate)
+        XCTAssertEqual(clash.sourceInfo?.isDirectory, false)
+        XCTAssertFalse(clash.isTypeMismatch)
+        XCTAssertEqual(try read(destination, "clash.txt"), "new longer content")
+        XCTAssertEqual(try read(destination, "nested/deep.txt"), "old deep")
+        XCTAssertEqual(try read(destination, "keep.txt"), "keep")
+        XCTAssertEqual(try stagingLeftovers(in: destination), [])
+    }
+
+    func testSkipKeepsDestinationAndReportsSkippedWhenNothingTransferred() async throws {
+        let source = try makeTree("source/docs", ["a.txt": "new"])
+        let destination = try makeTree("destination/docs", ["a.txt": "old"])
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { _ in .skip },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped])
+        XCTAssertEqual(try read(destination, "a.txt"), "old")
+    }
+
+    func testOverwriteAllAppliesToRemainingConflictsInTheOperationOnly() async throws {
+        let first = try makeTree("source/one", ["a.txt": "new a", "b.txt": "new b"])
+        let second = try makeTree("source/two.txt", contents: "new two")
+        let destinationDirectory = root.appendingPathComponent("destination", isDirectory: true)
+        _ = try makeTree("destination/one", ["a.txt": "old a", "b.txt": "old b"])
+        _ = try makeTree("destination/two.txt", contents: "old two")
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [first, second], destinationDirectory: destinationDirectory),
+            resolveConflict: { recorder.answer($0, .replaceAll) },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .completed])
+        XCTAssertEqual(recorder.names, ["a.txt"])
+        XCTAssertEqual(try read(destinationDirectory, "one/a.txt"), "new a")
+        XCTAssertEqual(try read(destinationDirectory, "one/b.txt"), "new b")
+        XCTAssertEqual(try read(destinationDirectory, "two.txt"), "new two")
+
+        // A later operation asks again.
+        try Data("newer two".utf8).write(to: second)
+        let followUp = ConflictRecorder()
+        _ = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [second], destinationDirectory: destinationDirectory),
+            resolveConflict: { followUp.answer($0, .skip) },
+            progress: { _ in }
+        )
+        XCTAssertEqual(followUp.names, ["two.txt"])
+        XCTAssertEqual(try read(destinationDirectory, "two.txt"), "new two")
+    }
+
+    func testSkipAllAppliesToRemainingConflicts() async throws {
+        let source = try makeTree("source/docs", ["a.txt": "new a", "b.txt": "new b", "c.txt": "new c", "fresh.txt": "fresh"])
+        let destination = try makeTree("destination/docs", ["a.txt": "old a", "b.txt": "old b", "c.txt": "old c"])
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { recorder.answer($0, .skipAll) },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(recorder.names, ["a.txt"])
+        XCTAssertEqual(try read(destination, "a.txt"), "old a")
+        XCTAssertEqual(try read(destination, "b.txt"), "old b")
+        XCTAssertEqual(try read(destination, "c.txt"), "old c")
+        XCTAssertEqual(try read(destination, "fresh.txt"), "fresh")
+    }
+
+    func testOverwriteAllOlderReplacesOnlyDestinationsOlderThanTheSource() async throws {
+        let source = try makeTree("source/docs", ["older-dest.txt": "src 1", "newer-dest.txt": "src 2", "same.txt": "src 3"])
+        let destination = try makeTree("destination/docs", ["older-dest.txt": "dst 1", "newer-dest.txt": "dst 2", "same.txt": "dst 3"])
+        let base = Date(timeIntervalSince1970: 1_700_000_000)
+        try setDate(base, source, "older-dest.txt")
+        try setDate(base.addingTimeInterval(-60), destination, "older-dest.txt")
+        try setDate(base, source, "newer-dest.txt")
+        try setDate(base.addingTimeInterval(60), destination, "newer-dest.txt")
+        try setDate(base, source, "same.txt")
+        try setDate(base, destination, "same.txt")
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { recorder.answer($0, .replaceAllOlder) },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(recorder.conflicts.count, 1)
+        XCTAssertEqual(try read(destination, "older-dest.txt"), "src 1")
+        XCTAssertEqual(try read(destination, "newer-dest.txt"), "dst 2")
+        XCTAssertEqual(try read(destination, "same.txt"), "dst 3")
+    }
+
+    func testKeepBothUsesTheNextFreeNameForFilesInsideMergesAndAtTopLevel() async throws {
+        let source = try makeTree("source/docs", ["report.txt": "incoming"])
+        let destination = try makeTree("destination/docs", ["report.txt": "original", "report (2).txt": "taken"])
+        let topLevel = try makeTree("source/notes.md", contents: "incoming notes")
+        _ = try makeTree("destination/notes.md", contents: "original notes")
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source, topLevel], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { _ in .keepBoth },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .completed])
+        XCTAssertEqual(try read(destination, "report.txt"), "original")
+        XCTAssertEqual(try read(destination, "report (2).txt"), "taken")
+        XCTAssertEqual(try read(destination, "report (3).txt"), "incoming")
+        let destinationDirectory = destination.deletingLastPathComponent()
+        XCTAssertEqual(try read(destinationDirectory, "notes.md"), "original notes")
+        XCTAssertEqual(try read(destinationDirectory, "notes (2).md"), "incoming notes")
+        XCTAssertEqual(report.items[1].destination?.lastPathComponent, "notes (2).md")
+    }
+
+    func testKeepBothNaming() {
+        XCTAssertEqual(ConflictNaming.keepBothName(for: "report.txt", isDirectory: false) { _ in false }, "report (2).txt")
+        XCTAssertEqual(ConflictNaming.keepBothName(for: "archive.tar.gz", isDirectory: false) { _ in false }, "archive.tar (2).gz")
+        XCTAssertEqual(ConflictNaming.keepBothName(for: "Makefile", isDirectory: false) { _ in false }, "Makefile (2)")
+        XCTAssertEqual(ConflictNaming.keepBothName(for: ".zshrc", isDirectory: false) { _ in false }, ".zshrc (2)")
+        XCTAssertEqual(ConflictNaming.keepBothName(for: "photos.2024", isDirectory: true) { _ in false }, "photos.2024 (2)")
+        XCTAssertEqual(ConflictNaming.keepBothName(for: "a.txt", isDirectory: false) { $0 == "a (2).txt" }, "a (3).txt")
+    }
+
+    func testTypeClashIsReportedAndNeverReplacesTheOtherKind() async throws {
+        let source = try makeTree("source/project", ["build": "a file named build"])
+        let destination = try makeTree("destination/project", ["build/output.bin": "keep this directory"])
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { recorder.answer($0, .replace) },
+            progress: { _ in }
+        )
+
+        let conflict = try XCTUnwrap(recorder.conflicts.first)
+        XCTAssertTrue(conflict.isTypeMismatch)
+        XCTAssertEqual(conflict.sourceInfo?.isDirectory, false)
+        XCTAssertEqual(conflict.destinationInfo?.isDirectory, true)
+        guard case .failed = report.items.first?.outcome else {
+            return XCTFail("Overwriting a directory with a file must be refused, got \(String(describing: report.items.first?.outcome))")
+        }
+        XCTAssertEqual(try read(destination, "build/output.bin"), "keep this directory")
+
+        let keepBoth = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { _ in .keepBoth },
+            progress: { _ in }
+        )
+        XCTAssertEqual(keepBoth.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try read(destination, "build (2)"), "a file named build")
+        XCTAssertEqual(try read(destination, "build/output.bin"), "keep this directory")
+    }
+
+    func testTopLevelDirectoryOntoFileIsATypeClashThatOverwriteAllDoesNotCover() async throws {
+        let source = try makeTree("source/item", ["inside.txt": "dir content"])
+        let other = try makeTree("source/other.txt", contents: "new other")
+        _ = try makeTree("destination/item", contents: "existing file")
+        _ = try makeTree("destination/other.txt", contents: "old other")
+        let destinationDirectory = root.appendingPathComponent("destination", isDirectory: true)
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [other, source], destinationDirectory: destinationDirectory),
+            resolveConflict: { conflict in recorder.answer(conflict, conflict.isTypeMismatch ? .skip : .replaceAll) },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .skipped])
+        XCTAssertEqual(recorder.names, ["other.txt", "item"])
+        XCTAssertEqual(try read(destinationDirectory, "item"), "existing file")
+        XCTAssertEqual(try read(destinationDirectory, "other.txt"), "new other")
+    }
+
+    func testCancelAtAMergeConflictStopsTheOperationAndLeavesTheDestinationFile() async throws {
+        let first = try makeTree("source/one", ["a.txt": "new a"])
+        let second = try makeTree("source/two", ["b.txt": "new b"])
+        let destinationDirectory = root.appendingPathComponent("destination", isDirectory: true)
+        _ = try makeTree("destination/one", ["a.txt": "old a"])
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [first, second], destinationDirectory: destinationDirectory),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { _ in }
+        )
+
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertEqual(report.items.map(\.outcome), [.cancelled, .cancelled])
+        XCTAssertEqual(try read(destinationDirectory, "one/a.txt"), "old a")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destinationDirectory.appendingPathComponent("two").path))
+    }
+
+    func testCancelledOverwriteInsideMergeKeepsTheExistingDestinationFile() async throws {
+        let source = root.appendingPathComponent("source/big", isDirectory: true)
+        try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+        try Data(repeating: 0x45, count: 24 * 1024 * 1024).write(to: source.appendingPathComponent("payload.bin"))
+        let destination = try makeTree("destination/big", ["payload.bin": "original destination"])
+        let progressStream = AsyncStream<FileOperationProgress>.makeStream(bufferingPolicy: .unbounded)
+        let task = Task {
+            await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+                .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+                resolveConflict: { _ in .replace },
+                progress: { progressStream.continuation.yield($0) }
+            )
+        }
+        for await progress in progressStream.stream where progress.bytesCopied >= 1024 * 1024 {
+            task.cancel()
+            break
+        }
+        let report = await task.value
+
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertEqual(try read(destination, "payload.bin"), "original destination")
+        XCTAssertEqual(try stagingLeftovers(in: destination), [])
+    }
+
+    // MARK: - Move
+
+    func testSameVolumeMoveMergeRemovesOnlyTransferredSources() async throws {
+        let source = try makeTree("source/docs", ["fresh.txt": "fresh", "clash.txt": "new clash", "nested/inner.txt": "inner"])
+        let destination = try makeTree("destination/docs", ["clash.txt": "old clash", "nested/existing.txt": "existing"])
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .move(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { _ in .skip },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try read(destination, "fresh.txt"), "fresh")
+        XCTAssertEqual(try read(destination, "clash.txt"), "old clash")
+        XCTAssertEqual(try read(destination, "nested/inner.txt"), "inner")
+        XCTAssertEqual(try read(destination, "nested/existing.txt"), "existing")
+        XCTAssertEqual(try read(source, "clash.txt"), "new clash", "A skipped source must remain")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: source.path), ["clash.txt"])
+    }
+
+    func testCrossVolumeMoveMergeOverwritesAndRemovesTheFullyTransferredSource() async throws {
+        let sourceVolume = root.appendingPathComponent("volume-a", isDirectory: true)
+        let source = try makeTree("volume-a/docs", ["clash.txt": "new clash", "fresh.txt": "fresh", "nested/inner.txt": "inner"])
+        let destination = try makeTree("volume-b/docs", ["clash.txt": "old clash", "keep.txt": "keep"])
+
+        let report = await LocalFileOperations(capabilities: TwoVolumes(sourcePrefix: sourceVolume.path)).perform(
+            .move(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { _ in .replace },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try read(destination, "clash.txt"), "new clash")
+        XCTAssertEqual(try read(destination, "fresh.txt"), "fresh")
+        XCTAssertEqual(try read(destination, "nested/inner.txt"), "inner")
+        XCTAssertEqual(try read(destination, "keep.txt"), "keep")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+        XCTAssertEqual(try stagingLeftovers(in: destination), [])
+    }
+
+    func testCrossVolumeMoveMergeKeepsSkippedSources() async throws {
+        let sourceVolume = root.appendingPathComponent("volume-a", isDirectory: true)
+        let source = try makeTree("volume-a/docs", ["clash.txt": "new clash", "fresh.txt": "fresh"])
+        let destination = try makeTree("volume-b/docs", ["clash.txt": "old clash"])
+
+        let report = await LocalFileOperations(capabilities: TwoVolumes(sourcePrefix: sourceVolume.path)).perform(
+            .move(sources: [source], destinationDirectory: destination.deletingLastPathComponent()),
+            resolveConflict: { _ in .skip },
+            progress: { _ in }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: source.path), ["clash.txt"])
+        XCTAssertEqual(try read(destination, "clash.txt"), "old clash")
+        XCTAssertEqual(try read(destination, "fresh.txt"), "fresh")
+    }
+
+    func testPaneMoveMergesLocalDirectoriesAndRemembersOverwriteAllAcrossSources() async throws {
+        let first = try makeTree("source/one", ["a.txt": "new a", "only-source.txt": "moved"])
+        let second = try makeTree("source/two.txt", contents: "new two")
+        let destinationDirectory = root.appendingPathComponent("destination", isDirectory: true)
+        _ = try makeTree("destination/one", ["a.txt": "old a", "only-destination.txt": "survives"])
+        _ = try makeTree("destination/two.txt", contents: "old two")
+        let recorder = PaneConflictRecorder()
+
+        let report = await PaneFileOperations(local: LocalFileOperations(capabilities: SameVolumeNoClone()),
+                                              remote: RemotePaneLocationProvider(profiles: [])).perform(
+            .move([.local(first), .local(second)], to: .local(destinationDirectory)),
+            resolveConflict: { recorder.answer($0, .replaceAll) }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .completed])
+        XCTAssertEqual(recorder.conflicts.count, 1)
+        XCTAssertEqual(recorder.conflicts.first?.allowsKeepBoth, true)
+        XCTAssertEqual(recorder.conflicts.first?.destinationInfo?.size, 5)
+        XCTAssertEqual(try read(destinationDirectory, "one/a.txt"), "new a")
+        XCTAssertEqual(try read(destinationDirectory, "one/only-source.txt"), "moved")
+        XCTAssertEqual(try read(destinationDirectory, "one/only-destination.txt"), "survives")
+        XCTAssertEqual(try read(destinationDirectory, "two.txt"), "new two")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+    }
+
+    func testPaneMoveWithSkippedMergeConflictKeepsTheSkippedSource() async throws {
+        let source = try makeTree("source/one", ["a.txt": "new a", "b.txt": "moved"])
+        let destinationDirectory = root.appendingPathComponent("destination", isDirectory: true)
+        _ = try makeTree("destination/one", ["a.txt": "old a"])
+
+        let report = await PaneFileOperations(local: LocalFileOperations(capabilities: SameVolumeNoClone()),
+                                              remote: RemotePaneLocationProvider(profiles: [])).perform(
+            .move([.local(source)], to: .local(destinationDirectory)),
+            resolveConflict: { _ in .skip }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: source.path), ["a.txt"])
+        XCTAssertEqual(try read(destinationDirectory, "one/a.txt"), "old a")
+        XCTAssertEqual(try read(destinationDirectory, "one/b.txt"), "moved")
+    }
+
+    // MARK: - Decision memory
+
+    func testDecisionMemoryDoesNotApplyOverwriteToTypeClashesOrUnsupportedKeepBoth() async {
+        let memory = ConflictDecisionMemory()
+        let file = ConflictItemInfo(isDirectory: false, size: 1, modificationDate: Date(timeIntervalSince1970: 10))
+        let directory = ConflictItemInfo(isDirectory: true, size: nil, modificationDate: Date(timeIntervalSince1970: 5))
+        var asked = 0
+        let first = await memory.resolve(isTypeMismatch: false, allowsKeepBoth: true, sourceInfo: file, destinationInfo: file) {
+            asked += 1
+            return .replaceAll
+        }
+        XCTAssertEqual(first, .replace)
+        let clash = await memory.resolve(isTypeMismatch: true, allowsKeepBoth: true, sourceInfo: file, destinationInfo: directory) {
+            asked += 1
+            return .skip
+        }
+        XCTAssertEqual(clash, .skip)
+        XCTAssertEqual(asked, 2)
+
+        let keepBothMemory = ConflictDecisionMemory()
+        _ = await keepBothMemory.resolve(isTypeMismatch: false, allowsKeepBoth: true, sourceInfo: nil, destinationInfo: nil) { .keepBothAll }
+        let remote = await keepBothMemory.resolve(isTypeMismatch: false, allowsKeepBoth: false, sourceInfo: nil, destinationInfo: nil) {
+            asked += 1
+            return .skip
+        }
+        XCTAssertEqual(remote, .skip)
+        XCTAssertEqual(asked, 3)
+
+        let olderMemory = ConflictDecisionMemory()
+        let unknownDates = await olderMemory.resolve(isTypeMismatch: false, allowsKeepBoth: true, sourceInfo: nil, destinationInfo: nil) {
+            .replaceAllOlder
+        }
+        XCTAssertEqual(unknownDates, .skip, "Overwrite-older never overwrites when dates are unknown")
+    }
+
+    // MARK: - Helpers
+
+    @discardableResult
+    private func makeTree(_ path: String, _ files: [String: String]) throws -> URL {
+        let directory = root.appendingPathComponent(path, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        for (relative, contents) in files {
+            let url = directory.appendingPathComponent(relative)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(contents.utf8).write(to: url)
+        }
+        return directory
+    }
+
+    private func makeTree(_ path: String, contents: String) throws -> URL {
+        let url = root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(contents.utf8).write(to: url)
+        return url
+    }
+
+    private func read(_ directory: URL, _ relative: String) throws -> String {
+        try String(contentsOf: directory.appendingPathComponent(relative), encoding: .utf8)
+    }
+
+    private func setDate(_ date: Date, _ directory: URL, _ relative: String) throws {
+        try FileManager.default.setAttributes([.modificationDate: date],
+                                              ofItemAtPath: directory.appendingPathComponent(relative).path)
+    }
+
+    private func stagingLeftovers(in directory: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: directory.path).filter { $0.hasPrefix(".wscommander-") }
+    }
+}
+
+private struct SameVolumeNoClone: FileSystemCapabilities {
+    func volumeIdentifier(for url: URL) throws -> UInt64 { 1 }
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool { false }
+}
+
+private struct TwoVolumes: FileSystemCapabilities {
+    let sourcePrefix: String
+    func volumeIdentifier(for url: URL) throws -> UInt64 { url.path.hasPrefix(sourcePrefix) ? 1 : 2 }
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool { false }
+}
+
+private final class ConflictRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [FileConflict] = []
+    var conflicts: [FileConflict] { lock.lock(); defer { lock.unlock() }; return recorded }
+    var names: [String] { conflicts.map(\.destination.lastPathComponent) }
+
+    func answer(_ conflict: FileConflict, _ resolution: ConflictResolution) -> ConflictResolution {
+        lock.lock()
+        recorded.append(conflict)
+        lock.unlock()
+        return resolution
+    }
+}
+
+private final class PaneConflictRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [PaneFileConflict] = []
+    var conflicts: [PaneFileConflict] { lock.lock(); defer { lock.unlock() }; return recorded }
+
+    func answer(_ conflict: PaneFileConflict, _ resolution: ConflictResolution) -> ConflictResolution {
+        lock.lock()
+        recorded.append(conflict)
+        lock.unlock()
+        return resolution
+    }
+}

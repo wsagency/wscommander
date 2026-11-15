@@ -842,6 +842,7 @@
     " scanned…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : " obrađeno…" } } } },
     "Aggregate operation progress" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ukupni napredak operacija" } } } },
     "An item already exists" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Stavka već postoji" } } } },
+    "A file and a folder with the same name cannot replace each other." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteka i mapa istog naziva ne mogu zamijeniti jedna drugu." } } } },
     "Archive entry" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Stavka arhive" } } } },
     "Cancel Active" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odustani od aktivne operacije" } } } },
     "Cancel Remaining" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odustani od preostalih" } } } },
