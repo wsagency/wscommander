@@ -570,8 +570,12 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
             alert.messageText = String(localized: "“\(destination.lastPathComponent)” is open in another editor window.", comment: "Editor alert when Save As targets a file already open in another editor.")
             alert.informativeText = String(localized: "Close that window first, or choose another name.", comment: "Editor explanation when Save As targets a file already open in another editor.")
             alert.addButton(withTitle: String(localized: "OK", comment: "Acknowledge button."))
-            beginSheet(alert) { _ in
-                other.window?.orderFront(nil)
+            beginSheet(alert) { [weak self, weak other] _ in
+                // The other window may have been closed while this sheet was showing; bringing a
+                // closed, no-longer-tracked editor back would hide its later edits from quit review.
+                if let other, let current = self?.otherEditor?(destination), current === other {
+                    other.window?.orderFront(nil)
+                }
                 completion?(false)
             }
             return

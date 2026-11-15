@@ -673,7 +673,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     @objc private func cancelOperation(_ sender: Any?) {
         guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
-              let queueID = rows[index].queueID else { return }
+              let queueID = rows[index].queueID, !rows[index].cancelRequested else { return }
         // Operations run one at a time, so only a started operation can be waiting on a conflict.
         if rows[index].state != .queued { cancelOutstandingConflict() }
         if rows[index].state == .queued && !rows[index].usesPaneQueue { tokenRelay.remove(id) }
