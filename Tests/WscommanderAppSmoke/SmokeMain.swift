@@ -728,6 +728,8 @@ private final class AppKitSmoke {
         didCompleteSupersededFailureRegression = true
         if requestedPhase == .utilityDialogs {
             didCompletePaneSourcesSmoke = true
+            // Archive search restores the right pane to the target folder, which would replace the utility fixture pane.
+            didCompleteArchiveSearchSmoke = true
         } else if requestedPhase == .search || requestedPhase == .paneStatus || requestedPhase == .paneInteractions || requestedPhase == .quickFilter || requestedPhase == .listerSearch {
             didCompletePaneSourcesSmoke = true
         }
