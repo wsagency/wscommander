@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Added a Total Commander-style F5/F6 destination sheet for local panes: the other pane's folder is prefilled and editable, relative paths start in the source folder, `~` expands to Home, a trailing `/` targets an existing folder, and a single item can be copied or moved under a new name, including a same-folder copy. Multiple items require an existing destination folder; invalid destinations are reported in the sheet. Shift+F6 (Rename in Place…) edits the name with the base name selected. Settings > Operations > Confirm copy/move destination (on by default) restores direct other-pane transfers when turned off; archive and remote panes keep the direct transfer.
 - Added Left Drive List (⌥F1) and Right Drive List (⌥F2) commands to open either pane's volume and recent-location menu.
 - Added composable per-operation pause/resume/cancel and queued removal, per-operation byte-rate reporting, Operations-row and destination-pane transfer controls, and Copy/Move toolbar activity indicators.
 - Restart the FIFO scheduler after removing an individually paused queued operation, for both file and pane queues.
