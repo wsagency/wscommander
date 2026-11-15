@@ -22,6 +22,7 @@ private enum SmokePhase: String {
     case networkConnect = "network-connect"
     case deleteNoTrash = "delete-no-trash"
     case transferControls = "transfer-controls"
+    case transferConflicts = "transfer-conflicts"
 }
 
 private struct OwnedSmokeHome {
@@ -153,7 +154,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|transfer-controls|transfer-conflicts]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -578,6 +579,7 @@ private final class AppKitSmoke {
     private var didRunListerSearchSmoke = false
     private var isRunningListerSearchSmoke = false
     private var isRunningTransferControlsSmoke = false
+    private var isRunningTransferConflictsSmoke = false
     private var didStartF5Copy = false
     private var didDismissOperationSummary = false
     private var waitingForOperationSummaryDismissal = false
@@ -1202,6 +1204,151 @@ private final class AppKitSmoke {
         dismissSummaryIfPresent()
         print("SMOKE ASSERT PASS: per-row Cancel stopped only its selected operation; toolbar indicator cleared at idle")
     }
+    /// Copies a folder onto an existing folder through the queued presenter and answers
+    /// the conflict sheet, asserting the merge keeps destination-only files.
+    private func runTransferConflictsSmoke() async throws {
+        guard let window = application.windows.first(where: { $0.title == "Wscommander" }) else {
+            throw smokeFailure("The main application window was unavailable.")
+        }
+        let fileManager = FileManager.default
+        let sourceAlbum = rightPath.appendingPathComponent("conflict-merge-album", isDirectory: true)
+        let destinationAlbum = leftPath.appendingPathComponent("conflict-merge-album", isDirectory: true)
+        let clashing = ["one.txt", "two.txt", "three.txt"]
+        try fileManager.createDirectory(at: sourceAlbum, withIntermediateDirectories: true)
+        try fileManager.createDirectory(at: destinationAlbum, withIntermediateDirectories: true)
+        for name in clashing {
+            try Data("incoming \(name)".utf8).write(to: sourceAlbum.appendingPathComponent(name))
+            try Data("old".utf8).write(to: destinationAlbum.appendingPathComponent(name))
+        }
+        try Data("fresh".utf8).write(to: sourceAlbum.appendingPathComponent("fresh.txt"))
+        try Data("destination only".utf8).write(to: destinationAlbum.appendingPathComponent("destination-only.txt"))
+        let keepSource = rightPath.appendingPathComponent("conflict-keep.txt")
+        let keepDestination = leftPath.appendingPathComponent("conflict-keep.txt")
+        try Data("incoming keep".utf8).write(to: keepSource)
+        try Data("original keep".utf8).write(to: keepDestination)
+        let kindSource = rightPath.appendingPathComponent("conflict-kind")
+        let kindDestination = leftPath.appendingPathComponent("conflict-kind", isDirectory: true)
+        try Data("a file".utf8).write(to: kindSource)
+        try fileManager.createDirectory(at: kindDestination, withIntermediateDirectories: true)
+        try Data("inside folder".utf8).write(to: kindDestination.appendingPathComponent("inner.txt"))
+        defer {
+            for url in [sourceAlbum, destinationAlbum, keepSource, keepDestination, kindSource, kindDestination,
+                        leftPath.appendingPathComponent("conflict-keep (2).txt")] {
+                try? fileManager.removeItem(at: url)
+            }
+        }
+
+        func wait(_ description: String, timeout: TimeInterval = 15, _ condition: () throws -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if try condition() { return }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            throw smokeFailure("Timed out waiting for \(description).")
+        }
+        func conflictSheet() -> NSWindow? {
+            guard let sheet = window.attachedSheet, containsLabel("An item already exists", in: sheet.contentView) else { return nil }
+            return sheet
+        }
+        func button(_ identifier: String, in sheet: NSWindow) -> NSButton? {
+            sheet.contentView.flatMap { findView($0, identifier: identifier, as: NSButton.self) }
+        }
+        func copy(_ source: URL) -> () -> PaneOperationReport? {
+            var report: PaneOperationReport?
+            appDelegate.operationPresenter.run(PaneOperation.copy([.local(source)], to: .local(leftPath)), in: window) {
+                report = $0
+            }
+            return { report }
+        }
+
+        // 1. Folder onto folder: one sheet with size/date, Overwrite + apply to all, destination-only file survives.
+        let albumReport = copy(sourceAlbum)
+        try await wait("the first merge conflict sheet") { conflictSheet() != nil }
+        guard let sheet = conflictSheet() else { throw smokeFailure("The merge conflict sheet disappeared.") }
+        let expectedControls = ["operation-conflict-source-details", "operation-conflict-destination-details",
+                                "operation-conflict-apply-to-all", "operation-conflict-overwrite", "operation-conflict-skip",
+                                "operation-conflict-keep-both", "operation-conflict-overwrite-older", "operation-conflict-cancel"]
+        let missingControls = expectedControls.filter { identifier in
+            sheet.contentView.flatMap { findView($0, identifier: identifier, as: NSView.self) } == nil
+        }
+        guard missingControls.isEmpty else {
+            throw smokeFailure("The conflict sheet is missing \(missingControls.joined(separator: ", ")).")
+        }
+        guard let content = sheet.contentView,
+              let sourceDetails = findView(content, identifier: "operation-conflict-source-details", as: NSTextField.self),
+              let destinationDetails = findView(content, identifier: "operation-conflict-destination-details", as: NSTextField.self),
+              let applyToAll = button("operation-conflict-apply-to-all", in: sheet),
+              let overwrite = button("operation-conflict-overwrite", in: sheet),
+              button("operation-conflict-skip", in: sheet) != nil,
+              button("operation-conflict-keep-both", in: sheet) != nil,
+              button("operation-conflict-overwrite-older", in: sheet) != nil,
+              let cancel = button("operation-conflict-cancel", in: sheet) else {
+            throw smokeFailure("The conflict sheet did not expose details, apply-to-all, and every decision button.")
+        }
+        guard cancel.keyEquivalent == "\u{1b}",
+              !sourceDetails.stringValue.isEmpty, !destinationDetails.stringValue.isEmpty,
+              sourceDetails.stringValue != destinationDetails.stringValue else {
+            throw smokeFailure("Conflict details were not distinct (source=\(sourceDetails.stringValue), destination=\(destinationDetails.stringValue)) or Cancel lacked Escape.")
+        }
+        print("SMOKE CONFLICT DETAILS: source=\(sourceDetails.stringValue) destination=\(destinationDetails.stringValue)")
+        applyToAll.performClick(nil)
+        guard applyToAll.state == .on else { throw smokeFailure("Apply to all did not toggle on.") }
+        overwrite.performClick(nil)
+        var extraSheets = 0
+        try await wait("the merge copy to finish") {
+            if let next = conflictSheet(), next !== sheet { extraSheets += 1 }
+            return albumReport() != nil
+        }
+        guard extraSheets == 0, conflictSheet() == nil else {
+            throw smokeFailure("Overwrite with apply-to-all still presented another conflict sheet.")
+        }
+        guard albumReport()?.items.map(\.outcome) == [.completed] else {
+            throw smokeFailure("Folder merge did not complete: \(String(describing: albumReport()))")
+        }
+        for name in clashing {
+            guard (try? Data(contentsOf: destinationAlbum.appendingPathComponent(name))) == Data("incoming \(name)".utf8) else {
+                throw smokeFailure("Overwrite all did not replace \(name).")
+            }
+        }
+        guard (try? Data(contentsOf: destinationAlbum.appendingPathComponent("destination-only.txt"))) == Data("destination only".utf8),
+              (try? Data(contentsOf: destinationAlbum.appendingPathComponent("fresh.txt"))) == Data("fresh".utf8) else {
+            throw smokeFailure("Folder merge lost the destination-only file or missed the new file.")
+        }
+        print("SMOKE ASSERT PASS: folder copy merged, kept the destination-only file, and Overwrite + apply-to-all answered three clashes once")
+
+        // 2. Keep Both writes the next free name and leaves the original.
+        let keepReport = copy(keepSource)
+        try await wait("the keep-both conflict sheet") { conflictSheet() != nil }
+        guard let keepSheet = conflictSheet(), let keepBoth = button("operation-conflict-keep-both", in: keepSheet) else {
+            throw smokeFailure("The keep-both conflict sheet was unavailable.")
+        }
+        keepBoth.performClick(nil)
+        try await wait("the keep-both copy to finish") { keepReport() != nil }
+        guard (try? Data(contentsOf: keepDestination)) == Data("original keep".utf8),
+              (try? Data(contentsOf: leftPath.appendingPathComponent("conflict-keep (2).txt"))) == Data("incoming keep".utf8) else {
+            throw smokeFailure("Keep Both did not preserve the original and write conflict-keep (2).txt.")
+        }
+        print("SMOKE ASSERT PASS: Keep Both wrote conflict-keep (2).txt beside the original")
+
+        // 3. A file onto a folder offers no Overwrite; Skip leaves the folder intact.
+        let kindReport = copy(kindSource)
+        try await wait("the type-clash conflict sheet") { conflictSheet() != nil }
+        guard let kindSheet = conflictSheet(), let skip = button("operation-conflict-skip", in: kindSheet) else {
+            throw smokeFailure("The type-clash conflict sheet was unavailable.")
+        }
+        guard button("operation-conflict-overwrite", in: kindSheet) == nil,
+              button("operation-conflict-overwrite-older", in: kindSheet) == nil else {
+            throw smokeFailure("A file/folder type clash offered Overwrite.")
+        }
+        skip.performClick(nil)
+        try await wait("the type-clash copy to finish") { kindReport() != nil }
+        guard kindReport()?.items.map(\.outcome) == [.skipped],
+              (try? Data(contentsOf: kindDestination.appendingPathComponent("inner.txt"))) == Data("inside folder".utf8) else {
+            throw smokeFailure("Skipping a type clash changed the destination folder: \(String(describing: kindReport()))")
+        }
+        print("SMOKE ASSERT PASS: type clash offered Skip/Keep Both/Cancel only and Skip kept the folder")
+    }
+
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
         if requestedPhase == .transferControls {
@@ -1221,6 +1368,27 @@ private final class AppKitSmoke {
                     stopApplication()
                 } catch {
                     fail("Transfer-controls phase failed: \(error.localizedDescription)", timer: timer)
+                }
+            }
+            return
+        }
+        if requestedPhase == .transferConflicts {
+            recordSmokePhase("transfer-conflicts")
+            guard !isRunningTransferConflictsSmoke else { return }
+            isRunningTransferConflictsSmoke = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await runTransferConflictsSmoke()
+                    finishSmokePhase()
+                    succeeded = true
+                    print("SMOKE PHASE PASS: transfer-conflicts folder merge, size/date sheet, apply-to-all, keep both, type clash")
+                    fflush(stdout)
+                    timer.invalidate()
+                    utilityModalAutomationTimer?.invalidate()
+                    stopApplication()
+                } catch {
+                    fail("Transfer-conflicts phase failed: \(error.localizedDescription)", timer: timer)
                 }
             }
             return
