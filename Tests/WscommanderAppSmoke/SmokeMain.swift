@@ -7963,6 +7963,68 @@ private func runPaneRestoreFallbackSmoke(home: URL) throws {
     guard pane.navigation.location == expected, pane.listingSnapshot.generation == generation else {
         throw smokeError("Ordinary navigation failure moved the pane instead of keeping its location.")
     }
+    try runPaneRestoreEligibilitySmoke(root: root, kept: kept)
+}
+
+/// Restore fallback only applies to genuinely missing locations and is tracked per restored tab.
+@MainActor
+private func runPaneRestoreEligibilitySmoke(root: URL, kept: URL) throws {
+    func makePane(_ id: String, _ locations: [PaneLocation]) -> PaneViewController {
+        let pane = PaneViewController(
+            paneID: id, tabLocations: locations, activeTabIndex: 0, sort: .nameAscending, showHidden: false,
+            recents: [], router: PaneLocationRouter(remote: RemotePaneLocationProvider(profiles: []))
+        )
+        _ = pane.view
+        return pane
+    }
+    func settle(_ pane: PaneViewController, _ message: String) throws {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        try waitForSmokeCondition(message) { !pane.isListingInProgress }
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
+        try waitForSmokeCondition(message) { !pane.isListingInProgress }
+    }
+    let expectedKept = PaneLocation.local(kept.standardizedFileURL)
+
+    // An existing but unreadable saved folder keeps its location and reports the error.
+    let locked = root.appendingPathComponent("locked", isDirectory: true)
+    try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+    let lockedPane = makePane("restore-locked-smoke", [.local(locked)])
+    try settle(lockedPane, "The unreadable restored folder did not finish loading.")
+    guard lockedPane.navigation.location == .local(locked), lockedPane.currentStatusText.contains(locked.path) else {
+        throw smokeError("An unreadable but existing restored folder moved the pane: location=\(lockedPane.navigation.location.displayString), status=\(lockedPane.currentStatusText).")
+    }
+
+    // Navigating tab A to tab B's folder and refreshing after B is deleted is ordinary navigation.
+    let tabA = root.appendingPathComponent("tab-a", isDirectory: true)
+    let tabB = root.appendingPathComponent("tab-b", isDirectory: true)
+    try FileManager.default.createDirectory(at: tabA, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: tabB, withIntermediateDirectories: true)
+    let navigatedPane = makePane("restore-navigated-smoke", [.local(tabA), .local(tabB)])
+    try settle(navigatedPane, "The restored tab A did not load.")
+    navigatedPane.goToLocation(.local(tabB))
+    try waitForSmokeCondition("Tab A did not navigate to tab B's folder.") {
+        navigatedPane.navigation.location == .local(tabB.standardizedFileURL) && !navigatedPane.isListingInProgress
+    }
+    try FileManager.default.removeItem(at: tabB)
+    navigatedPane.refresh()
+    try settle(navigatedPane, "Refreshing a deleted navigated folder did not finish.")
+    guard navigatedPane.navigation.location == .local(tabB.standardizedFileURL) else {
+        throw smokeError("Refreshing a deleted folder after ordinary navigation used restore fallback: location=\(navigatedPane.navigation.location.displayString).")
+    }
+
+    // Two restored tabs sharing a missing folder each fall back on their own first load.
+    let shared = kept.appendingPathComponent("shared-missing", isDirectory: true)
+    let sharedPane = makePane("restore-shared-smoke", [.local(shared), .local(shared)])
+    try waitForSmokeCondition("The first restored tab with a missing folder did not fall back.") {
+        sharedPane.navigation.location == expectedKept && !sharedPane.isListingInProgress
+    }
+    sharedPane.selectNextTab()
+    try waitForSmokeCondition("The second restored tab sharing a missing folder did not fall back: location=\(sharedPane.navigation.location.displayString), status=\(sharedPane.currentStatusText).") {
+        sharedPane.tabs.activeIndex == 1 && sharedPane.navigation.location == expectedKept && !sharedPane.isListingInProgress
+    }
+    print("SMOKE_RESTORE_FALLBACK permission-denied=kept navigated-refresh=kept shared-tabs=fallback")
 }
 
 /// Verifies that the quit path writes the current workspace synchronously.

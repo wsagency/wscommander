@@ -51,4 +51,74 @@ public enum PaneRestoreFallback {
     public static func fileExists(_ url: URL) -> Bool {
         FileManager.default.fileExists(atPath: url.path)
     }
+
+    /// What a `stat` of a path reports, reduced to what restore fallback needs.
+    public enum PathProbe: Equatable, Sendable {
+        case directory
+        case file
+        /// `ENOENT` or `ENOTDIR`: nothing exists at the path, including an unmounted volume.
+        case missing
+        /// Any other failure (permissions, I/O); the path may still exist.
+        case inaccessible
+    }
+
+    public static func probe(_ url: URL) -> PathProbe {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else {
+            return errno == ENOENT || errno == ENOTDIR ? .missing : .inaccessible
+        }
+        return info.st_mode & S_IFMT == S_IFDIR ? .directory : .file
+    }
+
+    /// True only when a failed listing means the location itself is gone, so restore may move the
+    /// pane. Permission, I/O, network, and authentication failures keep the saved location.
+    public static func isLocationMissing(_ location: PaneLocation, error: Error,
+                                         probe: (URL) -> PathProbe = Self.probe) -> Bool {
+        switch location {
+        case .local(let url):
+            return [.missing, .file].contains(probe(url))
+        case .archive(let archiveURL, _):
+            return [.missing, .directory].contains(probe(archiveURL))
+        case .remote:
+            if case RemoteFileSystemError.notFound = error { return true }
+            return false
+        }
+    }
+}
+
+/// Tracks which restored tabs may still fall back to an available location. Each tab restored at
+/// launch is eligible until its first listing commits or fails; navigating a tab before then, and
+/// any later refresh or navigation, never triggers fallback.
+public struct PaneRestoreTracker: Sendable {
+    private var pendingTabs: Set<UUID>
+    private var fallbackTargets: [UUID: PaneLocation] = [:]
+
+    public init(tabIDs: [UUID]) { pendingTabs = Set(tabIDs) }
+
+    /// Call when a listing starts. `isReload` is true when the tab reloads its current location
+    /// (the first display of a restored tab) rather than navigating. Returns whether this listing is
+    /// a restore attempt whose failure may fall back.
+    public mutating func beginLoad(tab: UUID, destination: PaneLocation, isReload: Bool) -> Bool {
+        if let target = fallbackTargets.removeValue(forKey: tab), target == destination { return true }
+        guard pendingTabs.contains(tab) else { return false }
+        if isReload { return true }
+        pendingTabs.remove(tab)
+        return false
+    }
+
+    public mutating func loadCommitted(tab: UUID) { pendingTabs.remove(tab) }
+
+    /// Consumes the tab's eligibility and returns the location to try next, or nil to keep the
+    /// pane in place and report the error.
+    public mutating func loadFailed(tab: UUID, location: PaneLocation, isMissing: Bool, home: URL,
+                                    directoryExists: (URL) -> Bool = PaneRestoreFallback.directoryExists,
+                                    fileExists: (URL) -> Bool = PaneRestoreFallback.fileExists) -> PaneLocation? {
+        pendingTabs.remove(tab)
+        guard isMissing,
+              let next = PaneRestoreFallback.next(after: location, home: home, directoryExists: directoryExists,
+                                                  fileExists: fileExists),
+              next != location else { return nil }
+        fallbackTargets[tab] = next
+        return next
+    }
 }

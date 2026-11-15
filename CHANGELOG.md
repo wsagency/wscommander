@@ -4,7 +4,7 @@ All notable changes are recorded here. This file has no release or version claim
 
 ## Unreleased
 - Added a right-click context menu to Full, Brief, and Thumbnails panes: Open, Open With (default app first, Other…), View File, Edit, Quick Look, Copy, Move, Rename, Delete, Compress, Copy Path, Reveal in Finder, Share, and New Folder act on the typed selection through registry commands; empty space offers New Folder, Paste, Refresh, and Show Hidden Files. Archive and remote panes hide unsupported items.
-- Flush workspace state synchronously when quitting and report failed workspace saves instead of dropping them; restored pane locations that no longer exist fall back to the nearest existing ancestor (or Home) with a status note, while ordinary navigation failures still keep the pane in place.
+- Flush workspace state synchronously when quitting and report failed workspace saves instead of dropping them; restored pane locations that no longer exist fall back to the nearest existing ancestor (or Home) with a status note, once per restored tab on its first load; unreadable, unreachable, or otherwise failing saved locations, later refreshes, and ordinary navigation failures keep the pane in place. Move is hidden from the context menu in read-only locations.
 - Added Left Drive List (⌥F1) and Right Drive List (⌥F2) commands to open either pane's volume and recent-location menu.
 - Added composable per-operation pause/resume/cancel and queued removal, per-operation byte-rate reporting, Operations-row and destination-pane transfer controls, and Copy/Move toolbar activity indicators.
 - Restart the FIFO scheduler after removing an individually paused queued operation, for both file and pane queues.
