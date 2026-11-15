@@ -469,7 +469,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 pruneDisplayedHistory()
                 updateQueueUI()
                 await paneQueue.waitUntilFinished(id)
-                await paneQueue.discardPaneCompletedEntries()
+                // Monitors run concurrently; discarding every terminal entry could hide another monitor's report.
+                await paneQueue.discardPaneCompletedEntry(id)
                 await refreshQueueSnapshot()
                 await finishTerminationIfReady()
                 return

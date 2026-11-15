@@ -50,6 +50,32 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertEqual(cloneCapabilities.cloneAttempts, 0)
     }
 
+    func testDiscardingOnePaneCompletedEntryKeepsOtherTerminalReports() async throws {
+        let fixture = try Fixture()
+        let destination = fixture.root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        let sources = try ["first.txt", "second.txt"].map { name -> URL in
+            let url = fixture.root.appendingPathComponent(name)
+            try Data(name.utf8).write(to: url)
+            return url
+        }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(
+            local: LocalFileOperations(capabilities: NoCloneCapabilities()),
+            remote: RemotePaneLocationProvider(profiles: [])
+        ))
+        let first = await queue.enqueue(PaneOperation.copy([.local(sources[0])], to: .local(destination)))
+        let second = await queue.enqueue(PaneOperation.copy([.local(sources[1])], to: .local(destination)))
+        await queue.waitUntilFinished(first)
+        await queue.waitUntilFinished(second)
+
+        await queue.discardPaneCompletedEntry(first)
+
+        let snapshot = await queue.paneSnapshot()
+        let operations = try XCTUnwrap(snapshot).operations
+        XCTAssertNil(operations.first { $0.id == first })
+        XCTAssertEqual(operations.first { $0.id == second }?.report?.items.first?.outcome, .completed)
+    }
+
     func testChecksumVerificationRejectsCorruptCloneOutputAndKeepsSource() async throws {
         let fixture = try Fixture()
         let source = fixture.root.appendingPathComponent("source.bin")
