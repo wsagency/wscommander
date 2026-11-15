@@ -22,7 +22,7 @@ public enum InspectorTextEncoding: String, CaseIterable, Sendable {
         }
     }
 
-    fileprivate var foundationEncoding: String.Encoding {
+    var foundationEncoding: String.Encoding {
         switch self {
         case .utf8: return .utf8
         case .windowsCP1252: return .windowsCP1252
