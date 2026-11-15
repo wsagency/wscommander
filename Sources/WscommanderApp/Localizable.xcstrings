@@ -1601,7 +1601,18 @@
     "verify checksum clone trash permanent delete confirmation" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "provjera kontrolni zbroj kloniranje smeće trajno brisanje potvrda operacije" } } } },
     "viewer editor terminal bundle application F3 F4" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "preglednik uređivač terminal paket aplikacija F3 F4" } } } },
     "‘%@’ is not a valid single filename component." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "‘%1$@’ nije valjana pojedinačna komponenta naziva datoteke." } } } },
-    "Edited names contain %lld line(s); exactly %lld are required." : {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Edited names contain %#@lines@; exactly %2$lld are required."},"substitutions":{"lines":{"argNum":1,"formatSpecifier":"lld","variations":{"plural":{"one":{"stringUnit":{"state":"translated","value":"%arg line"}},"other":{"stringUnit":{"state":"translated","value":"%arg lines"}}}}}}},"hr":{"stringUnit":{"state":"translated","value":"Uređeni nazivi sadrže %#@lines@; potrebno je točno %2$lld."},"substitutions":{"lines":{"argNum":1,"formatSpecifier":"lld","variations":{"plural":{"one":{"stringUnit":{"state":"translated","value":"%arg redak"}},"few":{"stringUnit":{"state":"translated","value":"%arg retka"}},"other":{"stringUnit":{"state":"translated","value":"%arg redaka"}}}}}}}}}
+    "Edited names contain %lld line(s); exactly %lld are required." : {"localizations":{"en":{"stringUnit":{"state":"translated","value":"Edited names contain %#@lines@; exactly %2$lld are required."},"substitutions":{"lines":{"argNum":1,"formatSpecifier":"lld","variations":{"plural":{"one":{"stringUnit":{"state":"translated","value":"%arg line"}},"other":{"stringUnit":{"state":"translated","value":"%arg lines"}}}}}}},"hr":{"stringUnit":{"state":"translated","value":"Uređeni nazivi sadrže %#@lines@; potrebno je točno %2$lld."},"substitutions":{"lines":{"argNum":1,"formatSpecifier":"lld","variations":{"plural":{"one":{"stringUnit":{"state":"translated","value":"%arg redak"}},"few":{"stringUnit":{"state":"translated","value":"%arg retka"}},"other":{"stringUnit":{"state":"translated","value":"%arg redaka"}}}}}}}}},
+    "Open" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori" } } } },
+    "View File" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pregledaj datoteku" } } } },
+    "Copy Path" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Kopiraj putanju" } } } },
+    "Compress…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Sažmi…" } } } },
+    "Open With" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori pomoću" } } } },
+    "Other…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Drugo…" } } } },
+    "%1$@ (default)" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%1$@ (zadano)" } } } },
+    "Choose an application to open the selection." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odaberite aplikaciju za otvaranje odabira." } } } },
+    "Could not open with %1$@: %2$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nije moguće otvoriti pomoću %1$@: %2$@" } } } },
+    "Workspace could not be saved: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Radni prostor nije moguće spremiti: %1$@" } } } },
+    " · Saved location unavailable: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : " · Spremljena lokacija nije dostupna: %1$@" } } } }
   },
   "version" : "1.0"
 }

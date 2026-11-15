@@ -173,7 +173,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommanderTableView.swift", "OperationPresentationCoordinator.swift",
             "UserCommandBarViewController.swift", "HotlistControllers.swift", "CommanderUtilityMenus.swift",
             "KeyboardSettingsWindowController.swift", "NetworkConnectionWindowController.swift", "SettingsCoordinator.swift",
-            "ExternalApplicationLauncher.swift"
+            "ExternalApplicationLauncher.swift", "PaneContextMenuController.swift"
         ]
         let patterns = [
             #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
@@ -234,7 +234,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "FullPanePresentationAdapter.swift", "CollectionPanePresentationAdapter.swift", "PaneBranchViewAdapter.swift",
             "PaneDragDropAdapter.swift", "PaneLocationMenuAdapter.swift", "PaneQuickLookPreviewAdapter.swift",
             "PaneTabStripAdapter.swift", "PaneVolumeStatusAdapter.swift", "PaneMetadataLoader.swift",
-            "CommanderTableView.swift", "OperationPresentationCoordinator.swift"
+            "CommanderTableView.swift", "OperationPresentationCoordinator.swift", "PaneContextMenuController.swift"
         ]
         let coreFiles = [
             "ArchiveFormat.swift", "ArchiveBackend.swift", "ExternalArchiveBackend.swift",

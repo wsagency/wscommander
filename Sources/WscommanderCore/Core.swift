@@ -462,6 +462,8 @@ public struct PaneTabs: Sendable {
     public private(set) var navigations: [PaneNavigation]
     public private(set) var activeIndex: Int
     public private(set) var viewModes: [PaneViewMode]
+    /// Stable per-tab identities that follow tabs through creation, closing, and reordering.
+    public private(set) var ids: [UUID]
     private let home: PaneLocation
 
     public init(locations: [PaneLocation], activeIndex: Int, home: PaneLocation,
@@ -471,7 +473,9 @@ public struct PaneTabs: Sendable {
         self.activeIndex = min(max(activeIndex, 0), navigations.count - 1)
         self.home = home
         self.viewModes = viewModes?.count == values.count ? viewModes! : Array(repeating: .full, count: values.count)
+        ids = values.map { _ in UUID() }
     }
+    public var activeID: UUID { ids[activeIndex] }
     public var activeNavigation: PaneNavigation {
         get { navigations[activeIndex] }
         set { navigations[activeIndex] = newValue }
@@ -484,6 +488,7 @@ public struct PaneTabs: Sendable {
         let inheritedViewMode = activeViewMode
         navigations.append(PaneNavigation(location: location, home: home))
         viewModes.append(inheritedViewMode)
+        ids.append(UUID())
         activeIndex = navigations.count - 1
         return activeIndex
     }
@@ -496,6 +501,7 @@ public struct PaneTabs: Sendable {
         guard navigations.count > 1 else { return false }
         navigations.remove(at: activeIndex)
         viewModes.remove(at: activeIndex)
+        ids.remove(at: activeIndex)
         activeIndex = min(activeIndex, navigations.count - 1)
         return true
     }
@@ -504,8 +510,10 @@ public struct PaneTabs: Sendable {
         let oldActiveIndex = activeIndex
         let movedNavigation = navigations.remove(at: source)
         let movedViewMode = viewModes.remove(at: source)
+        let movedID = ids.remove(at: source)
         navigations.insert(movedNavigation, at: destination)
         viewModes.insert(movedViewMode, at: destination)
+        ids.insert(movedID, at: destination)
         if source == oldActiveIndex { activeIndex = destination }
         else if source < oldActiveIndex && destination >= oldActiveIndex { activeIndex -= 1 }
         else if source > oldActiveIndex && destination <= oldActiveIndex { activeIndex += 1 }

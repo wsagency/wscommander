@@ -22,6 +22,7 @@ private enum SmokePhase: String {
     case networkConnect = "network-connect"
     case deleteNoTrash = "delete-no-trash"
     case transferControls = "transfer-controls"
+    case contextMenu = "context-menu"
 }
 
 private struct OwnedSmokeHome {
@@ -153,7 +154,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -207,6 +208,7 @@ enum WscommanderAppSmoke {
             print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
             setupPhaseStartedAt = Date()
             try runWorkspacePersistenceCoordinatorSmoke(home: home)
+            try runPaneRestoreFallbackSmoke(home: home)
             try runOperationPresentationCoordinatorSmoke()
             print("SMOKE_SETUP_PHASE_DURATION name=coordinators seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
 
@@ -285,7 +287,16 @@ enum WscommanderAppSmoke {
             print("SMOKE_RUNTIME_BEFORE_TEARDOWN seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
             fflush(stdout)
             if smoke.succeeded {
+                if requestedPhase == nil || requestedPhase == .contextMenu {
+                    try runPaneContextMenuSmoke(appDelegate: appDelegate, home: home)
+                    print("SMOKE PHASE PASS: context-menu (row, marked-selection, empty-area, Brief, Copy Path, Open With)")
+                }
                 try verifyWorkspacePersistenceAfterClose(
+                    appDelegate: appDelegate,
+                    store: workspace,
+                    defaultLocation: .local(leftLocation)
+                )
+                try verifyWorkspacePersistenceOnQuit(
                     appDelegate: appDelegate,
                     store: workspace,
                     defaultLocation: .local(leftLocation)
@@ -636,6 +647,7 @@ private final class AppKitSmoke {
     private var appIntentsSmokeStarted = false
     private var appIntentsSmokeCompleted = false
     private var appIntentsSmokeStartedAt: Date?
+    private var contextMenuPhaseStartedAt: Date?
     private var externalURLBeforePaths: [String?]?
     private var cancelSummaryDismissedAt: Date?
     private var networkVolumeSmokeStage = 0
@@ -1645,6 +1657,28 @@ private final class AppKitSmoke {
             } else if let paneStatusStartedAt, Date().timeIntervalSince(paneStatusStartedAt) > 30 {
                 fail("Pane status phase did not publish the expected summary and capacity: listingGeneration=\(pane.listingSnapshot.generation), loading=\(pane.isListingInProgress), status=\(status).", timer: timer)
             }
+            return
+        }
+        if requestedPhase == .contextMenu {
+            recordSmokePhase("context-menu")
+            let started = contextMenuPhaseStartedAt ?? Date()
+            contextMenuPhaseStartedAt = started
+            guard appDelegate.leftPane != nil, appDelegate.rightPane != nil,
+                  appDelegate.leftPane.listingSnapshot.generation > 0,
+                  appDelegate.rightPane.listingSnapshot.generation > 0,
+                  !appDelegate.leftPane.isListingInProgress,
+                  !appDelegate.rightPane.isListingInProgress else {
+                if Date().timeIntervalSince(started) > 30 {
+                    fail("Context menu phase did not reach committed initial pane listings.", timer: timer)
+                }
+                return
+            }
+            // The menu assertions run after the run loop stops, alongside the full smoke's post-run checks.
+            finishSmokePhase()
+            succeeded = true
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
             return
         }
         if requestedPhase == .appIntents {
@@ -6791,6 +6825,20 @@ private func runWorkspacePersistenceCoordinatorSmoke(home: URL) throws {
     guard try store.load(defaultLocation: defaultLocation) == second else {
         throw smokeError("Workspace flush did not supersede a pending debounced save.")
     }
+
+    let blocker = root.appendingPathComponent("blocker")
+    try Data().write(to: blocker)
+    let failing = WorkspacePersistenceCoordinator(store: WorkspaceStore(fileURL: blocker.appendingPathComponent("workspace.json")))
+    var reportedError: Error?
+    failing.onSaveError = { reportedError = $0 }
+    failing.schedule(snapshot: WorkspaceSnapshot(state: first))
+    let errorDeadline = Date().addingTimeInterval(2)
+    while reportedError == nil, Date() < errorDeadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+    }
+    guard reportedError != nil else {
+        throw smokeError("A failed debounced workspace save was not reported.")
+    }
 }
 
 @MainActor
@@ -7859,6 +7907,275 @@ private func runSFTPPasswordConnectionSmoke() throws {
 
 private func smokeError(_ message: String) -> NSError {
     NSError(domain: "WscommanderAppSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+@MainActor
+private func waitForSmokeCondition(_ message: String, seconds: TimeInterval = 10, _ condition: () -> Bool) throws {
+    let deadline = Date().addingTimeInterval(seconds)
+    while !condition(), Date() < deadline {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+    }
+    guard condition() else { throw smokeError(message) }
+}
+
+/// Persists a workspace whose left tab points at a directory that is deleted before restore; the
+/// restored pane must land on the nearest surviving ancestor, while ordinary navigation to a missing
+/// folder must keep the pane where it was.
+@MainActor
+private func runPaneRestoreFallbackSmoke(home: URL) throws {
+    let root = home.appendingPathComponent("restore-fallback-smoke", isDirectory: true)
+    let kept = root.appendingPathComponent("kept", isDirectory: true)
+    let removed = kept.appendingPathComponent("removed", isDirectory: true)
+    try FileManager.default.createDirectory(at: removed, withIntermediateDirectories: true)
+    try Data("survivor".utf8).write(to: kept.appendingPathComponent("survivor.txt"))
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = WorkspaceStore(fileURL: root.appendingPathComponent("workspace.json"))
+    try WorkspacePersistenceCoordinator(store: store).flush(snapshot: WorkspaceSnapshot(state: WorkspaceState(
+        leftLocation: .local(removed), rightLocation: .local(kept)
+    )))
+    try FileManager.default.removeItem(at: removed)
+
+    let restored = try WorkspacePersistenceCoordinator(store: store).restore(defaultLocation: .local(home))
+    guard restored.leftTabLocations == [.local(removed)] else {
+        throw smokeError("Restore fallback smoke did not reload the saved missing location.")
+    }
+    let pane = PaneViewController(
+        paneID: "restore-fallback-smoke", tabLocations: restored.leftTabLocations,
+        activeTabIndex: restored.leftActiveTabIndex, sort: restored.leftSort, showHidden: false, recents: [],
+        router: PaneLocationRouter(remote: RemotePaneLocationProvider(profiles: []))
+    )
+    _ = pane.view
+    let expected = PaneLocation.local(kept.standardizedFileURL)
+    try waitForSmokeCondition("A restored pane whose saved folder was deleted did not fall back to its nearest ancestor: location=\(pane.navigation.location.displayString), status=\(pane.currentStatusText).") {
+        pane.navigation.location == expected && pane.listingSnapshot.generation > 0 && !pane.isListingInProgress
+            && pane.listingSnapshot.entries.contains { $0.name == "survivor.txt" }
+    }
+    try waitForSmokeCondition("The restore fallback did not explain the unavailable saved location: \(pane.currentStatusText).") {
+        pane.currentStatusText.contains(removed.path)
+    }
+
+    let generation = pane.listingSnapshot.generation
+    let missing = kept.appendingPathComponent("never-existed", isDirectory: true)
+    pane.goToLocation(.local(missing))
+    try waitForSmokeCondition("Ordinary navigation to a missing folder did not finish.") {
+        !pane.isListingInProgress && pane.currentStatusText.contains(missing.path)
+    }
+    guard pane.navigation.location == expected, pane.listingSnapshot.generation == generation else {
+        throw smokeError("Ordinary navigation failure moved the pane instead of keeping its location.")
+    }
+    try runPaneRestoreEligibilitySmoke(root: root, kept: kept)
+}
+
+/// Restore fallback only applies to genuinely missing locations and is tracked per restored tab.
+@MainActor
+private func runPaneRestoreEligibilitySmoke(root: URL, kept: URL) throws {
+    func makePane(_ id: String, _ locations: [PaneLocation]) -> PaneViewController {
+        let pane = PaneViewController(
+            paneID: id, tabLocations: locations, activeTabIndex: 0, sort: .nameAscending, showHidden: false,
+            recents: [], router: PaneLocationRouter(remote: RemotePaneLocationProvider(profiles: []))
+        )
+        _ = pane.view
+        return pane
+    }
+    func settle(_ pane: PaneViewController, _ message: String) throws {
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        try waitForSmokeCondition(message) { !pane.isListingInProgress }
+        RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.2))
+        try waitForSmokeCondition(message) { !pane.isListingInProgress }
+    }
+    let expectedKept = PaneLocation.local(kept.standardizedFileURL)
+
+    // An existing but unreadable saved folder keeps its location and reports the error.
+    let locked = root.appendingPathComponent("locked", isDirectory: true)
+    try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+    try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+    defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+    let lockedPane = makePane("restore-locked-smoke", [.local(locked)])
+    try settle(lockedPane, "The unreadable restored folder did not finish loading.")
+    guard lockedPane.navigation.location == .local(locked), lockedPane.currentStatusText.contains(locked.path) else {
+        throw smokeError("An unreadable but existing restored folder moved the pane: location=\(lockedPane.navigation.location.displayString), status=\(lockedPane.currentStatusText).")
+    }
+
+    // Navigating tab A to tab B's folder and refreshing after B is deleted is ordinary navigation.
+    let tabA = root.appendingPathComponent("tab-a", isDirectory: true)
+    let tabB = root.appendingPathComponent("tab-b", isDirectory: true)
+    try FileManager.default.createDirectory(at: tabA, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: tabB, withIntermediateDirectories: true)
+    let navigatedPane = makePane("restore-navigated-smoke", [.local(tabA), .local(tabB)])
+    try settle(navigatedPane, "The restored tab A did not load.")
+    navigatedPane.goToLocation(.local(tabB))
+    try waitForSmokeCondition("Tab A did not navigate to tab B's folder.") {
+        navigatedPane.navigation.location == .local(tabB.standardizedFileURL) && !navigatedPane.isListingInProgress
+    }
+    try FileManager.default.removeItem(at: tabB)
+    navigatedPane.refresh()
+    try settle(navigatedPane, "Refreshing a deleted navigated folder did not finish.")
+    guard navigatedPane.navigation.location == .local(tabB.standardizedFileURL) else {
+        throw smokeError("Refreshing a deleted folder after ordinary navigation used restore fallback: location=\(navigatedPane.navigation.location.displayString).")
+    }
+
+    // Two restored tabs sharing a missing folder each fall back on their own first load.
+    let shared = kept.appendingPathComponent("shared-missing", isDirectory: true)
+    let sharedPane = makePane("restore-shared-smoke", [.local(shared), .local(shared)])
+    try waitForSmokeCondition("The first restored tab with a missing folder did not fall back.") {
+        sharedPane.navigation.location == expectedKept && !sharedPane.isListingInProgress
+    }
+    sharedPane.selectNextTab()
+    try waitForSmokeCondition("The second restored tab sharing a missing folder did not fall back: location=\(sharedPane.navigation.location.displayString), status=\(sharedPane.currentStatusText).") {
+        sharedPane.tabs.activeIndex == 1 && sharedPane.navigation.location == expectedKept && !sharedPane.isListingInProgress
+    }
+    print("SMOKE_RESTORE_FALLBACK permission-denied=kept navigated-refresh=kept shared-tabs=fallback")
+}
+
+/// Verifies that the quit path writes the current workspace synchronously.
+@MainActor
+private func verifyWorkspacePersistenceOnQuit(appDelegate: AppDelegate, store: WorkspaceStore,
+                                              defaultLocation: PaneLocation) throws {
+    guard let leftPane = appDelegate.leftPane else { throw smokeError("Quit flush check could not access the left pane.") }
+    let before = try store.load(defaultLocation: defaultLocation)
+    let latest: DirectorySort = before.leftSort == .sizeDescending ? .dateDescending : .sizeDescending
+    leftPane.sort = latest
+    guard try store.load(defaultLocation: defaultLocation).leftSort != latest else {
+        throw smokeError("Quit flush check expected the latest sort to be unsaved before quitting.")
+    }
+    _ = appDelegate.applicationShouldTerminate(NSApplication.shared)
+    guard try store.load(defaultLocation: defaultLocation).leftSort == latest else {
+        throw smokeError("Quitting did not flush the latest workspace state.")
+    }
+}
+
+/// Opens the pane context menu on real rows in Full and Brief modes, checks registry-backed items and
+/// validation, the marked-selection rule, the empty-area menu, and invokes Copy Path and Open With.
+@MainActor
+private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws {
+    guard let pane = appDelegate.leftPane, let window = appDelegate.window else {
+        throw smokeError("Context menu smoke could not access the left pane.")
+    }
+    let root = home.appendingPathComponent("context-menu-smoke", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let names = ["alpha.txt", "beta.txt", "gamma.txt"]
+    for name in names { try Data(name.utf8).write(to: root.appendingPathComponent(name)) }
+    let previousLocation = pane.navigation.location
+    let previousMode = pane.viewMode
+    if previousMode != .full { pane.setViewMode(.full) }
+    pane.goToLocation(.local(root))
+    func findView<T: NSView>(_ identifier: String, in view: NSView, as type: T.Type) -> T? {
+        if view.accessibilityIdentifier() == identifier, let match = view as? T { return match }
+        for child in view.subviews { if let found = findView(identifier, in: child, as: type) { return found } }
+        return nil
+    }
+    guard let content = window.contentView,
+          let table = findView("left-pane-table", in: content, as: CommanderTableView.self) else {
+        throw smokeError("Context menu smoke could not find the left pane table.")
+    }
+    func tableNames() -> [String] {
+        (0..<table.numberOfRows).compactMap { (table.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue }
+    }
+    try waitForSmokeCondition("Context menu smoke fixture did not list: \(tableNames()).") {
+        pane.navigation.location == .local(root.standardizedFileURL) && !pane.isListingInProgress
+            && Set(names).isSubset(of: Set(tableNames()))
+    }
+    func row(_ name: String) throws -> Int {
+        guard let index = tableNames().firstIndex(of: name) else { throw smokeError("Context menu row \(name) is missing.") }
+        return index
+    }
+    func rightClick(_ view: NSView, at point: NSPoint) -> NSMenu? {
+        guard let event = NSEvent.mouseEvent(with: .rightMouseDown, location: view.convert(point, to: nil),
+                                             modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                             clickCount: 1, pressure: 1) else { return nil }
+        return view.menu(for: event)
+    }
+    func commandIDs(_ menu: NSMenu) -> [String] { menu.items.compactMap { $0.representedObject as? String } }
+    func item(_ id: String, in menu: NSMenu) -> NSMenuItem? { menu.items.first { ($0.representedObject as? String) == id } }
+
+    _ = pane.selectEntries(named: ["alpha.txt", "beta.txt"])
+    let betaRect = table.rect(ofRow: try row("beta.txt"))
+    guard let rowMenu = rightClick(table, at: NSPoint(x: betaRect.midX, y: betaRect.midY)) else {
+        throw smokeError("Right-clicking a Full-mode row did not produce a context menu.")
+    }
+    guard Set(pane.selectedEntries.map(\.name)) == ["alpha.txt", "beta.txt"] else {
+        throw smokeError("Right-clicking inside the marked selection changed it: \(pane.selectedEntries.map(\.name)).")
+    }
+    rowMenu.update()
+    let required = ["pane.open", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
+                    "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
+    guard commandIDs(rowMenu) == required else {
+        throw smokeError("The row context menu has unexpected commands: \(commandIDs(rowMenu)).")
+    }
+    guard ["pane.open", "file.copy", "file.trash", "mark.copyPaths", "file.revealFinder"].allSatisfy({ item($0, in: rowMenu)?.isEnabled == true }) else {
+        throw smokeError("Row context menu items did not validate as enabled for a local selection.")
+    }
+    guard let openWith = rowMenu.items.first(where: { $0.identifier?.rawValue == "pane.context.openWith" }),
+          let openWithMenu = openWith.submenu, openWith.isEnabled, openWithMenu.items.last?.action != nil else {
+        throw smokeError("The row context menu has no usable Open With submenu.")
+    }
+    guard rowMenu.items.contains(where: { $0.identifier?.rawValue == "pane.context.share" }) else {
+        throw smokeError("The row context menu has no Share submenu for local items.")
+    }
+
+    let pasteboard = NSPasteboard.general
+    let savedPasteboard = pasteboard.string(forType: .string)
+    defer {
+        pasteboard.clearContents()
+        if let savedPasteboard { pasteboard.setString(savedPasteboard, forType: .string) }
+    }
+    guard let copyPathIndex = rowMenu.items.firstIndex(where: { ($0.representedObject as? String) == "mark.copyPaths" }) else {
+        throw smokeError("Copy Path is missing from the row context menu.")
+    }
+    rowMenu.performActionForItem(at: copyPathIndex)
+    let copied = Set((pasteboard.string(forType: .string) ?? "").components(separatedBy: "\n"))
+    let expectedPaths = Set(["alpha.txt", "beta.txt"].map { root.appendingPathComponent($0).path })
+    guard copied == expectedPaths else {
+        throw smokeError("Copy Path copied \(copied) instead of \(expectedPaths).")
+    }
+
+    if let appIndex = openWithMenu.items.firstIndex(where: { $0.representedObject is URL }),
+       let recorder = pane.applicationLauncher as? RecordingApplicationLauncher {
+        let appURL = openWithMenu.items[appIndex].representedObject as? URL
+        openWithMenu.performActionForItem(at: appIndex)
+        guard case .openWithApplication(let urls, let recordedApp)? = recorder.requests.last,
+              Set(urls.map(\.lastPathComponent)) == ["alpha.txt", "beta.txt"], recordedApp == appURL else {
+            throw smokeError("Open With did not hand the marked selection to the chosen application.")
+        }
+        print("SMOKE_CONTEXT_MENU open-with applications=\(openWithMenu.items.filter { $0.representedObject is URL }.count)")
+    }
+
+    let gammaRect = table.rect(ofRow: try row("gamma.txt"))
+    _ = rightClick(table, at: NSPoint(x: gammaRect.midX, y: gammaRect.midY))
+    guard pane.selectedEntries.map(\.name) == ["gamma.txt"], pane.cursorEntry?.name == "gamma.txt" else {
+        throw smokeError("Right-clicking an unmarked row did not move the cursor and selection to it: \(pane.selectedEntries.map(\.name)).")
+    }
+
+    guard let emptyMenu = pane.contextMenu(forRow: nil) else { throw smokeError("Empty-area context menu was not created.") }
+    emptyMenu.update()
+    guard commandIDs(emptyMenu) == ["file.createFolder", "file.pasteClipboard", "navigation.refresh", "view.toggleHiddenFiles"],
+          item("view.toggleHiddenFiles", in: emptyMenu)?.state == (appDelegate.showHiddenFiles ? .on : .off),
+          item("navigation.refresh", in: emptyMenu)?.isEnabled == true else {
+        throw smokeError("The empty-area context menu has unexpected items: \(commandIDs(emptyMenu)).")
+    }
+
+    pane.setViewMode(.brief)
+    guard let collection = findView("pane-left-collection-view", in: content, as: CommanderPaneCollectionView.self) else {
+        throw smokeError("Context menu smoke could not find the Brief collection view.")
+    }
+    try waitForSmokeCondition("The Brief collection view did not lay out its items.") {
+        collection.layoutSubtreeIfNeeded()
+        return collection.numberOfItems(inSection: 0) >= names.count
+    }
+    let alphaIndex = IndexPath(item: try row("alpha.txt"), section: 0)
+    let alphaFrame = collection.layoutAttributesForItem(at: alphaIndex)?.frame ?? .zero
+    guard let briefMenu = rightClick(collection, at: NSPoint(x: alphaFrame.midX, y: alphaFrame.midY)),
+          commandIDs(briefMenu).first == "pane.open", pane.selectedEntries.map(\.name) == ["alpha.txt"] else {
+        throw smokeError("Right-clicking a Brief-mode item did not select it and show the row context menu.")
+    }
+
+    pane.setViewMode(previousMode)
+    pane.goToLocation(previousLocation)
+    try waitForSmokeCondition("Context menu smoke could not return the pane to its previous location.") {
+        pane.navigation.location == previousLocation && !pane.isListingInProgress
+    }
+    try? FileManager.default.removeItem(at: root)
 }
 
 private actor SmokeInjectedCredentialStore: RemoteCredentialStore {

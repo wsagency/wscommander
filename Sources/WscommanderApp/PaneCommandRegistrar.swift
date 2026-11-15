@@ -5,6 +5,8 @@ import WscommanderCore
 extension AppDelegate {
     func registerPaneCommandFamily() {
         let dispatcher = commandDispatcher!
+        leftPane.contextMenuController.dispatcher = dispatcher
+        rightPane.contextMenuController.dispatcher = dispatcher
         dispatcher.register("pane.newTab") { [weak self] _ in self?.createPaneTab(nil) }
         dispatcher.register("pane.focusTabs") { [weak self] _ in self?.activePane.focusTabStrip() }
         dispatcher.register("pane.closeTab") { [weak self] _ in self?.closeActiveTab(nil) }

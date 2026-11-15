@@ -38,6 +38,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var watchRefreshTask: Task<Void, Never>?
     private var watchRefreshToken: DirectoryWatchToken?
     private var watcherWarning: String?
+    private var restoreTracker: PaneRestoreTracker
+    private var restoreNotice: String?
     private var generation = UUID()
     private var connectionState: PaneConnectionState = .notApplicable
     private var promptRemoteOnListing = false
@@ -54,6 +56,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var branchViewAdapter: PaneBranchViewAdapter!
     private let dragDropAdapter = PaneDragDropAdapter()
     private let quickLookAdapter = PaneQuickLookPreviewAdapter()
+    private(set) lazy var contextMenuController = PaneContextMenuController { [weak self] in
+        self?.applicationLauncher ?? WorkspaceApplicationLauncher()
+    }
     private var locationMenuAdapter: PaneLocationMenuAdapter!
     private var tabStripAdapter: PaneTabStripAdapter!
     private var tabStripWidthConstraint: NSLayoutConstraint?
@@ -142,13 +147,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
          showHidden: Bool, recents: [PaneLocation], tabViewModes: [PaneViewMode]? = nil, router: PaneLocationRouter,
          applicationLauncher: (any ExternalApplicationLaunching)? = nil) {
         self.paneID = paneID
-        self.tabs = PaneTabs(locations: tabLocations, activeIndex: activeTabIndex,
-                             home: .local(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)),
-                             viewModes: tabViewModes)
+        let initialTabs = PaneTabs(locations: tabLocations, activeIndex: activeTabIndex,
+                                   home: .local(URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)),
+                                   viewModes: tabViewModes)
+        self.tabs = initialTabs
         self.sort = sort
         self.showHiddenFiles = showHidden
         self.router = router
         self.applicationLauncher = applicationLauncher ?? WorkspaceApplicationLauncher()
+        self.restoreTracker = PaneRestoreTracker(tabIDs: initialTabs.ids)
         super.init(nibName: nil, bundle: nil)
         branchViewAdapter = PaneBranchViewAdapter(paneID: paneID)
         locationMenuAdapter = PaneLocationMenuAdapter(paneID: paneID)
@@ -229,6 +236,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             self?.collectionSelectionDidChange(indexes)
         }
         collectionPresentation.onActivate = { [weak self] in self?.onActivate?() }
+        fullPresentation.onContextMenu = { [weak self] row in self?.contextMenu(forRow: row) }
+        collectionPresentation.onContextMenu = { [weak self] row in self?.contextMenu(forRow: row) }
+        contextMenuController.onStatus = { [weak self] in self?.setStatus($0) }
         collectionPresentation.onForwardKey = { [weak self] event in self?.table.keyDown(with: event) }
         collectionPresentation.onThumbnailSizeChanged = { [weak self] in self?.updatePresentation() }
         tabs.restoreRecentLocations(recents)
@@ -688,6 +698,20 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let picker = NSSharingServicePicker(items: urls)
         picker.show(relativeTo: table.bounds, of: table, preferredEdge: .minY)
     }
+    /// Builds the right-click menu for a visible row (nil for empty space). Right-clicking an unmarked
+    /// row moves the cursor and selection to it; right-clicking inside the current selection keeps it,
+    /// so the menu acts on the whole marked set.
+    func contextMenu(forRow row: Int?) -> NSMenu? {
+        onActivate?()
+        var target = PaneContextMenuTarget.emptyArea
+        if let row, visibleEntries.indices.contains(row) {
+            if !currentSelectedIndexes.contains(row) { setSelectedRows(IndexSet(integer: row)) }
+            if visibleEntries[row].name != ".." { target = .entries }
+        }
+        return contextMenuController.menu(for: target, location: navigation.location, capabilities: currentCapabilities,
+                                          selectedLocalURLs: target == .entries ? localURLs(for: selectedEntries) : [],
+                                          showsHiddenFiles: showHiddenFiles)
+    }
     func focusPathField() { view.window?.makeFirstResponder(pathField); pathField.selectText(nil) }
     func setStatus(_ message: String) { status.stringValue = String(localized: String.LocalizationValue(message)) }
     func setTransferControls(visible: Bool, paused: Bool) {
@@ -935,8 +959,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func exchangeContents(with other: PaneViewController) {
         let previousTabs = tabs
         let previousSort = sort
+        let previousRestoreTracker = restoreTracker
         tabs = other.tabs
         other.tabs = previousTabs
+        restoreTracker = other.restoreTracker
+        other.restoreTracker = previousRestoreTracker
         sort = other.sort
         other.sort = previousSort
         displayActiveTab()
@@ -1100,6 +1127,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
         listingModel.setNavigation(tabs.activeNavigation)
         generation = UUID()
+        restoreNotice = nil
         promptRemoteOnListing = true
         selectedIDs = []
         connectionState = .disconnected
@@ -1255,7 +1283,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             suffix = ""
         }
         let filter = showOnlySelected ? String(localized: " · Showing selected only") : ""
-        let message = "\(body)\(capacity)\(suffix)\(filter)"
+        let notice = restoreNotice.map { String.localizedStringWithFormat(String(localized: " · Saved location unavailable: %1$@"), $0) } ?? ""
+        let message = "\(body)\(capacity)\(suffix)\(filter)\(notice)"
         return watcherWarning.map {
             String.localizedStringWithFormat(String(localized: "%1$@ · Watching unavailable: %2$@"), message, $0)
         } ?? message
@@ -1456,6 +1485,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let listingRequest = plan.map { listingModel.begin($0) } ?? listingModel.beginRefresh()
         self.listingRequest = listingRequest
         let isNavigation = listingRequest.destination != navigation.location
+        let tabID = tabs.activeID
+        let isRestore = restoreTracker.beginLoad(tab: tabID, destination: listingRequest.destination, isReload: plan == nil)
+        if isNavigation, !isRestore { restoreNotice = nil }
         if isNavigation { stopWatching() }
         isListing = true
         pendingListingPublication = false
@@ -1508,6 +1540,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                     updateTabStrip()
                     onNavigationChanged?()
                 }
+                if isRestore { restoreTracker.loadCommitted(tab: tabID) }
                 pendingListingPublication = true
                 self.listingRequest = nil
                 connectionState = listing.connectionState
@@ -1531,6 +1564,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 listingModel.cancel(listingRequest)
                 self.listingRequest = nil
                 if case .remote = destination { connectionState = .failed(error.localizedDescription) }
+                if isRestore, restoreUnavailableLocation(destination, tab: tabID, error: error) { return }
                 pathField.stringValue = router.displayString(for: navigation.location)
                 setStatus(String.localizedStringWithFormat(
                     String(localized: "%1$@: %2$@"), router.displayString(for: destination), error.localizedDescription
@@ -1538,7 +1572,19 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 if watchToken == nil { startWatching(navigation.location) }
             }
         }
-}
+    }
+
+    /// Moves a pane whose saved location can no longer be listed at launch to the nearest available
+    /// location; ordinary navigation failures keep the pane where it was.
+    private func restoreUnavailableLocation(_ failed: PaneLocation, tab: UUID, error: Error) -> Bool {
+        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let isMissing = PaneRestoreFallback.isLocationMissing(failed, error: error)
+        guard let fallback = restoreTracker.loadFailed(tab: tab, location: failed, isMissing: isMissing, home: home)
+        else { return false }
+        if restoreNotice == nil { restoreNotice = router.displayString(for: failed) }
+        navigate(.openLocation(fallback))
+        return true
+    }
 }
 
 extension PaneEntry {

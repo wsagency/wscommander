@@ -7,10 +7,16 @@ final class CommanderTableView: NSTableView {
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onQuickSearch: ((NSEvent) -> Bool)?
     var onPaneNavigation: ((NSEvent) -> Bool)?
+    var onContextMenu: ((Int?) -> NSMenu?)?
     override var acceptsFirstResponder: Bool { true }
     override func mouseDown(with event: NSEvent) {
         onActivate?()
         super.mouseDown(with: event)
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let row = row(at: convert(event.locationInWindow, from: nil))
+        return onContextMenu?(row >= 0 ? row : nil) ?? super.menu(for: event)
     }
 
     override func keyDown(with event: NSEvent) {

@@ -38,6 +38,11 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     var onWriteRows: ((IndexSet, NSPasteboard) -> Bool)?
     var onValidateDrop: ((NSDraggingInfo, Int, NSTableView.DropOperation) -> NSDragOperation)?
     var onAcceptDrop: ((NSDraggingInfo, Int, NSTableView.DropOperation) -> Bool)?
+    /// Called for a right-click with the clicked row, or nil for empty space.
+    var onContextMenu: ((Int?) -> NSMenu?)? {
+        get { tableView.onContextMenu }
+        set { tableView.onContextMenu = newValue }
+    }
 
     private var snapshot: PanePresentationSnapshot?
     private var configuredPaneID: String?
