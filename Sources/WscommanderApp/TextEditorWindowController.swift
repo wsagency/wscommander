@@ -1,7 +1,8 @@
 import AppKit
 import WscommanderCore
 
-/// Owns the built-in editor windows: one per file, keyed by the resolved file URL.
+/// Owns the built-in editor windows: one per file. Editors are tracked by identity and looked up by
+/// their current resolved file URL, so Save As never drops an editor from unsaved-change review.
 @MainActor
 final class TextEditorCoordinator {
     struct Actions {
@@ -14,7 +15,7 @@ final class TextEditorCoordinator {
     }
 
     private let actions: Actions
-    private(set) var controllers: [URL: TextEditorWindowController] = [:] {
+    private(set) var controllers: [TextEditorWindowController] = [] {
         didSet { updateKeyMonitor() }
     }
     private var pendingOpens: Set<URL> = []
@@ -24,8 +25,11 @@ final class TextEditorCoordinator {
 
     init(actions: Actions) { self.actions = actions }
 
-    var hasUnsavedChanges: Bool { controllers.values.contains { $0.hasUnsavedChanges } }
-    func controller(for url: URL) -> TextEditorWindowController? { controllers[Self.key(for: url)] }
+    var hasUnsavedChanges: Bool { controllers.contains { $0.hasUnsavedChanges } }
+    func controller(for url: URL) -> TextEditorWindowController? {
+        let key = Self.key(for: url)
+        return controllers.first { Self.key(for: $0.fileURL) == key }
+    }
     var isOpening: Bool { !pendingOpens.isEmpty }
 
     /// Opens `url` in an editor window, or focuses the window already editing it. Binary and
@@ -33,7 +37,7 @@ final class TextEditorCoordinator {
     /// reported through `status`.
     func open(_ url: URL, parent: NSWindow?, status: @escaping (String) -> Void) {
         let key = Self.key(for: url)
-        if let existing = controllers[key] {
+        if let existing = controller(for: key) {
             existing.present()
             return
         }
@@ -55,14 +59,13 @@ final class TextEditorCoordinator {
             let controller = TextEditorWindowController(loaded: loaded, fontSize: actions.fontSize(), wordWrap: actions.wordWrap())
             controller.onClose = { [weak self, weak controller] in
                 guard let self, let controller else { return }
-                self.controllers = self.controllers.filter { $0.value !== controller }
+                self.controllers.removeAll { $0 === controller }
             }
-            controller.onURLChange = { [weak self, weak controller] old, new in
-                guard let self, let controller else { return }
-                if self.controllers[old] === controller { self.controllers.removeValue(forKey: old) }
-                self.controllers[Self.key(for: new)] = self.controllers[Self.key(for: new)] ?? controller
+            controller.otherEditor = { [weak self, weak controller] url in
+                guard let self, let other = self.controller(for: url), other !== controller else { return nil }
+                return other
             }
-            controllers[url] = controller
+            controllers.append(controller)
             let offset = CGFloat((controllers.count - 1) % 8) * 22
             controller.showWindow(nil)
             WindowCentering.center(controller.window, on: parent)
@@ -111,7 +114,7 @@ final class TextEditorCoordinator {
     /// Asks about each editor with unsaved changes in turn. Completes with false when the user
     /// cancels or a save fails; editors that were saved or discarded are closed.
     func reviewUnsavedChanges(completion: @escaping (Bool) -> Void) {
-        guard let next = controllers.values.first(where: { $0.hasUnsavedChanges }) else {
+        guard let next = controllers.first(where: { $0.hasUnsavedChanges }) else {
             completion(true)
             return
         }
@@ -121,14 +124,14 @@ final class TextEditorCoordinator {
         }
     }
 
-    private static func key(for url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
+    static func key(for url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
 
     /// Performs a main-menu Edit command chosen while an editor window is key. Returns false when no
     /// editor is key, so the command acts on the panes. (Shortcuts never reach the menu: the key
     /// monitor below handles them first.)
     func performInKeyEditor(_ command: TextEditorWindowController.MenuEditCommand) -> Bool {
         guard let controller = keyWindow()?.windowController as? TextEditorWindowController,
-              controllers.values.contains(where: { $0 === controller }) else { return false }
+              controllers.contains(where: { $0 === controller }) else { return false }
         controller.perform(command)
         return true
     }
@@ -180,7 +183,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private let actionsPopup = NSPopUpButton(frame: .zero, pullsDown: true)
 
     var onClose: (() -> Void)?
-    var onURLChange: ((URL, URL) -> Void)?
+    /// Returns another open editor already editing `url`, if any; Save As refuses such targets.
+    var otherEditor: ((URL) -> TextEditorWindowController?)?
 
     init(loaded: LoadedTextDocument, fontSize: CGFloat, wordWrap: Bool) {
         fileURL = loaded.url
@@ -552,14 +556,32 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         panel.isExtensionHidden = false
         panel.beginSheetModal(for: window) { [weak self] response in
             guard let self, response == .OK, let url = panel.url else { return }
-            let destination = url.resolvingSymlinksInPath().standardizedFileURL
-            let previous = self.fileURL
-            self.write(to: destination) { [weak self] saved in
-                guard let self, saved, destination != previous else { return }
+            self.saveAs(to: url, completion: nil)
+        }
+    }
+
+    /// Saves under `url` and continues editing that file. A file already open in another editor
+    /// window is refused, since writing it would leave that window's text out of date and two
+    /// windows editing one file; the user closes the other window first.
+    func saveAs(to url: URL, completion: ((Bool) -> Void)?) {
+        let destination = TextEditorCoordinator.key(for: url)
+        if let other = otherEditor?(destination) {
+            let alert = NSAlert()
+            alert.messageText = String(localized: "“\(destination.lastPathComponent)” is open in another editor window.", comment: "Editor alert when Save As targets a file already open in another editor.")
+            alert.informativeText = String(localized: "Close that window first, or choose another name.", comment: "Editor explanation when Save As targets a file already open in another editor.")
+            alert.addButton(withTitle: String(localized: "OK", comment: "Acknowledge button."))
+            beginSheet(alert) { _ in
+                other.window?.orderFront(nil)
+                completion?(false)
+            }
+            return
+        }
+        write(to: destination) { [weak self] saved in
+            if saved, let self, destination != self.fileURL {
                 self.fileURL = destination
                 self.updateWindowTitle()
-                self.onURLChange?(previous, destination)
             }
+            completion?(saved)
         }
     }
 

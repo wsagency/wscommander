@@ -983,9 +983,45 @@ private final class AppKitSmoke {
               (recording?.requests.count ?? 0) == launchRequestsBefore else {
             throw smokeFailure("Makefile or .command did not open in the built-in editor without launching anything.")
         }
-        makefileEditor.close()
-        scriptEditor.close()
         print("SMOKE ASSERT PASS: Makefile and .command opened in the editor without execution")
+
+        // Save As keeps the editor in unsaved-change review under its new path, and refuses a file
+        // already open in another editor so neither window drops out of tracking.
+        guard let makefileWindow = makefileEditor.window else { throw smokeFailure("The Makefile editor has no window.") }
+        let scriptBytes = try Data(contentsOf: scriptURL)
+        makefileEditor.textView.insertText("# edited\n", replacementRange: NSRange(location: 0, length: 0))
+        var refusedResult: Bool?
+        makefileEditor.saveAs(to: scriptURL) { refusedResult = $0 }
+        try sheetButton("OK", on: makefileWindow, message: "“run-me.command” is open in another editor window.").performClick(nil)
+        try waitFor("Save As refusal") { refusedResult == false && makefileWindow.attachedSheet == nil }
+        guard try Data(contentsOf: scriptURL) == scriptBytes, editors.controllers.count == 2,
+              editors.controller(for: makefileURL) === makefileEditor, editors.controller(for: scriptURL) === scriptEditor,
+              editors.hasUnsavedChanges else {
+            throw smokeFailure("Save As onto a file open in another editor was not refused.")
+        }
+        let savedAsURL = directory.appendingPathComponent("Makefile-copy")
+        var savedAsResult: Bool?
+        makefileEditor.saveAs(to: savedAsURL) { savedAsResult = $0 }
+        try waitFor("Save As") { savedAsResult == true }
+        guard editors.controller(for: savedAsURL) === makefileEditor, editors.controller(for: makefileURL) == nil,
+              makefileWindow.title == "Makefile-copy", !makefileEditor.hasUnsavedChanges,
+              try Data(contentsOf: savedAsURL) == Data("# edited\nall:\n\techo ok\n".utf8) else {
+            throw smokeFailure("Save As did not re-key the editor to its new path.")
+        }
+        scriptEditor.textView.insertText("# dirty\n", replacementRange: NSRange(location: 0, length: 0))
+        guard editors.hasUnsavedChanges, appDelegate.applicationShouldTerminate(application) == .terminateCancel else {
+            throw smokeFailure("Quit did not stop for a dirty editor after another editor used Save As.")
+        }
+        let scriptPrompt = "Do you want to save the changes made to “run-me.command”?"
+        guard let scriptWindow = scriptEditor.window else { throw smokeFailure("The script editor has no window.") }
+        try sheetButton("Cancel", on: scriptWindow, message: scriptPrompt).performClick(nil)
+        try waitFor("quit review cancellation") { scriptWindow.attachedSheet == nil }
+        scriptWindow.performClose(nil)
+        try sheetButton("Don’t Save", on: scriptWindow, message: scriptPrompt).performClick(nil)
+        try waitFor("discarding the dirty editor") { !scriptWindow.isVisible && editors.controllers.count == 1 }
+        guard try Data(contentsOf: scriptURL) == scriptBytes else { throw smokeFailure("Don’t Save changed the script.") }
+        makefileEditor.close()
+        print("SMOKE ASSERT PASS: Save As re-keys editors and refuses files open in another editor")
 
         // Mixed line endings are shown as such, and the first save asks before converting them.
         let mixedEditor = try openEditor("mixed-endings.txt", url: mixedURL)

@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Built-in editor windows are tracked by identity and looked up by their current path, so Save As can no longer drop an editor from close/quit review and lose its unsaved text. Save As onto a file already open in another editor window is refused with an explanation; close that window first or choose another name.
 - Built-in editor atomic saves stage the new contents under a bounded `.wscommander-<UUID> <first 64 bytes of the name>` sibling, so a file with a long valid name (for example 250 bytes) saves instead of failing.
 - Enqueue pane copy/move/delete operations immediately instead of after the previous operation finished, so queued rows can be removed, paused, and counted while another operation runs.
 - Added an original app icon (two side-by-side panels with an amber cursor row), generated reproducibly by `Scripts/generate-app-icon.swift` into a new asset catalog; set the app version to 1.0.0 (build 1) and added an English/Croatian copyright and a one-line description to the About panel.
