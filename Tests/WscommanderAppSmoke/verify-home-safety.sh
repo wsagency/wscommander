@@ -2,18 +2,18 @@
 set -euo pipefail
 
 if [[ ( $# -ne 1 && $# -ne 3 ) || ! -x "$1" ]]; then
-  echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]" >&2
+  echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]" >&2
   exit 2
 fi
 phase_args=()
 phase_requested=0
 if [[ $# -eq 3 ]]; then
   if [[ "$2" != "--phase" ]]; then
-    echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]" >&2
+    echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]" >&2
     exit 2
   fi
   case "$3" in
-    pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash)
+    pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash)
       phase_args=(--phase "$3")
       phase_requested=1
       ;;

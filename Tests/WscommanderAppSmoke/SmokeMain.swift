@@ -22,6 +22,7 @@ private enum SmokePhase: String {
     case networkConnect = "network-connect"
     case deleteNoTrash = "delete-no-trash"
     case transferControls = "transfer-controls"
+    case transferDestination = "transfer-destination"
 }
 
 private struct OwnedSmokeHome {
@@ -153,7 +154,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -256,6 +257,8 @@ enum WscommanderAppSmoke {
             smokeSettings.viewerEditorTerminal.externalViewerBundleIdentifier = "com.apple.TextEdit"
             smokeSettings.viewerEditorTerminal.editorBundleIdentifier = "com.apple.TextEdit"
             smokeSettings.viewerEditorTerminal.terminalBundleIdentifier = "com.apple.TextEdit"
+            // Existing F5/F6 flows expect the direct other-pane transfer; the transfer-destination phase covers the sheet.
+            smokeSettings.operations.confirmTransferDestination = requestedPhase == .transferDestination
             try SettingsStore(url: appSupport.appendingPathComponent("settings.json")).save(smokeSettings)
 
 
@@ -578,6 +581,7 @@ private final class AppKitSmoke {
     private var didRunListerSearchSmoke = false
     private var isRunningListerSearchSmoke = false
     private var isRunningTransferControlsSmoke = false
+    private var isRunningTransferDestinationSmoke = false
     private var didStartF5Copy = false
     private var didDismissOperationSummary = false
     private var waitingForOperationSummaryDismissal = false
@@ -973,6 +977,137 @@ private final class AppKitSmoke {
             }
         }
     }
+    private func runTransferDestinationSmoke() async throws {
+        guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+              let content = mainWindow.contentView,
+              let leftPane = appDelegate.leftPane,
+              let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self) else {
+            throw smokeFailure("Main window, left pane, or file table was unavailable.")
+        }
+        let source = leftPath.appendingPathComponent("destination-source.txt")
+        let payload = Data("transfer destination payload".utf8)
+        try payload.write(to: source)
+        func wait(_ description: String, timeout: TimeInterval = 15, _ condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline && !condition() {
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            guard condition() else { throw smokeFailure("Timed out waiting for \(description).") }
+        }
+        func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+        func select(_ name: String) async throws {
+            leftPane.refresh()
+            try await wait("\(name) to appear in the left pane") {
+                !leftPane.isListingInProgress && leftPane.listingSnapshot.entries.contains { $0.name == name }
+            }
+            leftPane.onActivate?()
+            guard leftPane.selectEntries(named: [name]).isEmpty,
+                  leftPane.selectedEntries.map(\.name) == [name] else {
+                throw smokeFailure("Could not select \(name) in the left pane.")
+            }
+        }
+        func openSheet(keyCode: UInt16, modifiers: NSEvent.ModifierFlags = []) async throws -> NSWindow {
+            table.keyDown(with: functionEvent(keyCode, modifiers: modifiers, window: mainWindow))
+            let sheetDetails = { "sheet=\(mainWindow.attachedSheet.map { String(describing: type(of: $0)) } ?? "none"), selected=\(leftPane.selectedEntries.map(\.name)), status=\(leftPane.currentStatusText), windows=\(self.application.windows.map { "\(type(of: $0)):\($0.isVisible):\($0.sheetParent != nil)" }), firstResponder=\(String(describing: mainWindow.firstResponder))" }
+            try await wait("the transfer destination sheet after key code \(keyCode) (\(sheetDetails()))") {
+                mainWindow.attachedSheet?.contentView.flatMap {
+                    findView($0, identifier: "transfer-destination-field", as: NSTextField.self)
+                } != nil
+            }
+            return mainWindow.attachedSheet!
+        }
+        func control<T: NSView>(_ sheet: NSWindow, _ identifier: String, as type: T.Type) throws -> T {
+            guard let view = sheet.contentView.flatMap({ findView($0, identifier: identifier, as: type) }) else {
+                throw smokeFailure("The transfer destination sheet is missing \(identifier).")
+            }
+            return view
+        }
+        func press(_ key: String, keyCode: UInt16, in sheet: NSWindow) throws {
+            let event = functionMenuEvent(key, keyCode: keyCode, modifiers: [], window: sheet)
+            guard sheet.performKeyEquivalent(with: event) else {
+                throw smokeFailure("The transfer destination sheet did not handle key code \(keyCode).")
+            }
+        }
+        func waitForSheetToClose() async throws {
+            try await wait("the transfer destination sheet to close") {
+                mainWindow.attachedSheet?.contentView.flatMap {
+                    findView($0, identifier: "transfer-destination-field", as: NSTextField.self)
+                } == nil
+            }
+        }
+        func dismissSummaryIfPresent() {
+            guard let sheet = mainWindow.attachedSheet, let sheetContent = sheet.contentView,
+                  let acknowledge = findView(sheetContent, identifier: "operation-summary-acknowledge", as: NSButton.self) else { return }
+            acknowledge.performClick(nil)
+        }
+
+        // F5 prefills the other pane; a relative new name copies within the source folder.
+        try await select(source.lastPathComponent)
+        var sheet = try await openSheet(keyCode: 96)
+        let field = try control(sheet, "transfer-destination-field", as: NSTextField.self)
+        guard field.stringValue == rightPath.path + "/" else {
+            throw smokeFailure("F5 prefilled \(field.stringValue) instead of the other pane folder.")
+        }
+        field.stringValue = "destination-copy.txt"
+        try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
+        try await waitForSheetToClose()
+        let copy = leftPath.appendingPathComponent("destination-copy.txt")
+        try await wait("the same-folder copy") { (try? Data(contentsOf: copy)) == payload && exists(source) }
+        dismissSummaryIfPresent()
+        print("SMOKE ASSERT PASS: F5 copied a file under a new name in its own folder")
+
+        // An invalid destination keeps the sheet open with an error; Escape then cancels without changes.
+        try await select(source.lastPathComponent)
+        sheet = try await openSheet(keyCode: 96)
+        try control(sheet, "transfer-destination-field", as: NSTextField.self).stringValue = "missing-folder/"
+        try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
+        let error = try control(sheet, "transfer-destination-error", as: NSTextField.self)
+        guard mainWindow.attachedSheet === sheet, !error.isHidden, !error.stringValue.isEmpty else {
+            throw smokeFailure("An invalid destination did not keep the sheet open with an error.")
+        }
+        let beforeCancel = try FileManager.default.contentsOfDirectory(atPath: leftPath.path).sorted()
+        try press("\u{1b}", keyCode: 53, in: sheet)
+        try await waitForSheetToClose()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        guard try FileManager.default.contentsOfDirectory(atPath: leftPath.path).sorted() == beforeCancel,
+              try FileManager.default.contentsOfDirectory(atPath: rightPath.path).contains(source.lastPathComponent) == false else {
+            throw smokeFailure("Escape on the transfer destination sheet changed the filesystem.")
+        }
+        print("SMOKE ASSERT PASS: invalid destination reported in place; Escape cancelled with no change")
+
+        // Shift+F6 renames in place with the base name selected; Return confirms.
+        try await select(copy.lastPathComponent)
+        sheet = try await openSheet(keyCode: 97, modifiers: [.shift])
+        let renameField = try control(sheet, "transfer-destination-field", as: NSTextField.self)
+        let selected = renameField.currentEditor()?.selectedRange
+        guard renameField.stringValue == copy.lastPathComponent,
+              selected == NSRange(location: 0, length: ("destination-copy" as NSString).length) else {
+            throw smokeFailure("Shift+F6 prefilled \(renameField.stringValue) with selection \(String(describing: selected)).")
+        }
+        renameField.stringValue = "destination-renamed.txt"
+        guard let editor = renameField.currentEditor() else { throw smokeFailure("The rename field is not being edited.") }
+        editor.keyDown(with: functionMenuEvent("\r", keyCode: 36, modifiers: [], window: sheet))
+        try await waitForSheetToClose()
+        let renamed = leftPath.appendingPathComponent("destination-renamed.txt")
+        try await wait("the in-place rename") { exists(renamed) && !exists(copy) }
+        dismissSummaryIfPresent()
+        print("SMOKE ASSERT PASS: Shift+F6 renamed in place with the base name selected")
+
+        // F6 to an edited path moves into the other pane under a new name.
+        try await select(renamed.lastPathComponent)
+        sheet = try await openSheet(keyCode: 97)
+        let moveField = try control(sheet, "transfer-destination-field", as: NSTextField.self)
+        guard moveField.stringValue == rightPath.path + "/" else {
+            throw smokeFailure("F6 prefilled \(moveField.stringValue) instead of the other pane folder.")
+        }
+        let moved = rightPath.appendingPathComponent("destination-moved.txt")
+        moveField.stringValue = moved.path
+        try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
+        try await waitForSheetToClose()
+        try await wait("the move into the other pane") { (try? Data(contentsOf: moved)) == payload && !exists(renamed) }
+        dismissSummaryIfPresent()
+        print("SMOKE ASSERT PASS: F6 moved a file into the other pane under a new name")
+    }
     private func runTransferControlsSmoke() async throws {
         let fixtureNames = ["transfer-pane-cancel", "transfer-fifo-one", "transfer-fifo-two", "transfer-row-cancel",
                             "transfer-legacy-a", "transfer-legacy-b", "transfer-legacy-c"]
@@ -1204,6 +1339,30 @@ private final class AppKitSmoke {
     }
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
+        if requestedPhase == .transferDestination {
+            recordSmokePhase("transfer-destination")
+            guard !isRunningTransferDestinationSmoke,
+                  application.windows.contains(where: { $0.title == "Wscommander" }),
+                  let leftPane = appDelegate.leftPane, leftPane.listingSnapshot.generation > 0,
+                  !leftPane.isListingInProgress else { return }
+            isRunningTransferDestinationSmoke = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await runTransferDestinationSmoke()
+                    finishSmokePhase()
+                    succeeded = true
+                    print("SMOKE PHASE PASS: transfer-destination F5 same-folder copy, invalid destination, Escape, Shift+F6 rename, and F6 rename into the other pane")
+                    fflush(stdout)
+                    timer.invalidate()
+                    utilityModalAutomationTimer?.invalidate()
+                    stopApplication()
+                } catch {
+                    fail("Transfer-destination phase failed: \(error.localizedDescription)", timer: timer)
+                }
+            }
+            return
+        }
         if requestedPhase == .transferControls {
             recordSmokePhase("transfer-controls")
             guard !isRunningTransferControlsSmoke else { return }
