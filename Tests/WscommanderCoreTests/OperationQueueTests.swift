@@ -461,3 +461,160 @@ final class TransferSpeedEstimatorTests: XCTestCase {
         XCTAssertEqual(speed.update(bytesCopied: 7_000) ?? 0, 1_766.666_666_666_7, accuracy: 0.001)
     }
 }
+
+final class OperationAdmissionOrderTests: XCTestCase {
+    func testTrashEnqueuedAfterPaneCopyOfItsSourceWaitsForTheCopy() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let sourceDirectory = root.appendingPathComponent("source", isDirectory: true)
+        let destination = root.appendingPathComponent("destination", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = sourceDirectory.appendingPathComponent("item.txt")
+        try Data("copy me first".utf8).write(to: source)
+
+        let admission = OperationAdmissionOrder()
+        let paneQueue = PaneOperationQueue(executor: PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [])),
+                                           admission: admission)
+        let trashQueue = FileOperationQueue(operations: LocalFileOperations(), admission: admission)
+        await paneQueue.pause()
+        await trashQueue.pause()
+        let copy = await paneQueue.enqueue(.copy([.local(source)], to: .local(destination)))
+        let trash = await trashQueue.enqueue(.trash(sources: [source]))
+        // The later queue resumes first; without a shared order its Trash would run now.
+        await trashQueue.resume()
+        try await Task.sleep(for: .milliseconds(200))
+        let trashStateBeforeCopy = await trashQueue.snapshot().operations.first { $0.id == trash }?.state
+        XCTAssertEqual(trashStateBeforeCopy, .queued)
+        await paneQueue.resume()
+
+        await paneQueue.waitUntilFinished(copy)
+        await trashQueue.waitUntilFinished(trash)
+        let copyState = await paneQueue.snapshot().operations.first { $0.id == copy }?.state
+        let trashReport = await trashQueue.snapshot().operations.first { $0.id == trash }?.report
+        if let trashed = trashReport?.items.first?.destination {
+            try? FileManager.default.moveItem(at: trashed, to: root.appendingPathComponent("restored.txt"))
+        }
+        XCTAssertEqual(copyState, .completed)
+        XCTAssertEqual(trashReport?.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("item.txt"), encoding: .utf8), "copy me first")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+    }
+
+    func testOperationWaitsForEarlierOperationInOtherQueueAndRemovalUnblocksIt() async {
+        let admission = OperationAdmissionOrder()
+        let firstOperations = ControlledOperations()
+        let secondOperations = ControlledOperations()
+        let first = FileOperationQueue(operations: firstOperations, admission: admission)
+        let second = FileOperationQueue(operations: secondOperations, admission: admission)
+        let running = await first.enqueue(.createDirectory(at: URL(fileURLWithPath: "/running")))
+        await waitForCount(1, operations: firstOperations)
+        let removable = await first.enqueue(.createDirectory(at: URL(fileURLWithPath: "/removable")))
+        let later = await second.enqueue(.createDirectory(at: URL(fileURLWithPath: "/later")))
+        let didPause = await first.pause(removable)
+        XCTAssertTrue(didPause)
+        let laterBlocked = await second.snapshot().operations.first { $0.id == later }?.state
+        XCTAssertEqual(laterBlocked, .queued)
+
+        await firstOperations.releaseNext()
+        await first.waitUntilFinished(running)
+        let didRemove = await first.removeQueued(removable)
+        XCTAssertTrue(didRemove)
+        await waitForCount(1, operations: secondOperations)
+        await secondOperations.releaseNext()
+        await second.waitUntilFinished(later)
+        let laterState = await second.snapshot().operations.first { $0.id == later }?.state
+        XCTAssertEqual(laterState, .completed)
+        let firstPaths = await firstOperations.paths()
+        XCTAssertEqual(firstPaths, [URL(fileURLWithPath: "/running")])
+    }
+}
+
+@MainActor
+final class SerialPromptQueueTests: XCTestCase {
+    func testConcurrentRequestsArePresentedOneAtATimeInRequestOrder() async {
+        var presented: [String] = []
+        var dismissed: [String] = []
+        let prompts = SerialPromptQueue<String, Int>(
+            cancellationAnswer: -1,
+            present: { presented.append($0.prompt) },
+            dismiss: { dismissed.append($0.prompt) }
+        )
+        let first = Task { await prompts.request("first") }
+        let second = Task { await prompts.request("second") }
+        await mainActorEventually { prompts.pendingCount == 2 }
+        XCTAssertEqual(presented, ["first"])
+        XCTAssertEqual(prompts.presented?.prompt, "first")
+
+        prompts.answer(prompts.presented!.id, with: 1)
+        XCTAssertEqual(presented, ["first", "second"])
+        prompts.answer(prompts.presented!.id, with: 2)
+        let firstAnswer = await first.value
+        let secondAnswer = await second.value
+        XCTAssertEqual(firstAnswer, 1)
+        XCTAssertEqual(secondAnswer, 2)
+        XCTAssertNil(prompts.presented)
+        XCTAssertEqual(prompts.pendingCount, 0)
+        XCTAssertEqual(dismissed, [])
+    }
+
+    func testCancelAllResumesEveryRequestOnceAndDismissesThePresentedOne() async {
+        var dismissed: [String] = []
+        let prompts = SerialPromptQueue<String, Int>(
+            cancellationAnswer: -1,
+            present: { _ in },
+            dismiss: { dismissed.append($0.prompt) }
+        )
+        let first = Task { await prompts.request("first") }
+        let second = Task { await prompts.request("second") }
+        await mainActorEventually { prompts.pendingCount == 2 }
+        let presentedID = prompts.presented!.id
+
+        prompts.cancelAll()
+        prompts.answer(presentedID, with: 1)
+        prompts.cancelAll()
+        let firstAnswer = await first.value
+        let secondAnswer = await second.value
+        XCTAssertEqual(firstAnswer, -1)
+        XCTAssertEqual(secondAnswer, -1)
+        XCTAssertEqual(dismissed, ["first"])
+        XCTAssertNil(prompts.presented)
+    }
+
+    func testCancellingAWaitingTaskLeavesThePresentedRequestAlone() async {
+        var presented: [String] = []
+        let prompts = SerialPromptQueue<String, Int>(
+            cancellationAnswer: -1,
+            present: { presented.append($0.prompt) },
+            dismiss: { _ in XCTFail("Only a presented request is dismissed") }
+        )
+        let first = Task { await prompts.request("first") }
+        await mainActorEventually { prompts.pendingCount == 1 }
+        let waiting = Task { await prompts.request("waiting") }
+        await mainActorEventually { prompts.pendingCount == 2 }
+
+        waiting.cancel()
+        let waitingAnswer = await waiting.value
+        XCTAssertEqual(waitingAnswer, -1)
+        await mainActorEventually { prompts.pendingCount == 1 }
+        XCTAssertEqual(prompts.presented?.prompt, "first")
+        prompts.answer(prompts.presented!.id, with: 7)
+        let firstAnswer = await first.value
+        XCTAssertEqual(firstAnswer, 7)
+        XCTAssertEqual(presented, ["first"])
+    }
+}
+
+@MainActor
+private func mainActorEventually(
+    _ condition: () -> Bool,
+    file: StaticString = #filePath,
+    line: UInt = #line
+) async {
+    let clock = ContinuousClock()
+    let deadline = clock.now + .seconds(2)
+    while !condition(), clock.now < deadline {
+        try? await Task.sleep(for: .milliseconds(2))
+    }
+    XCTAssertTrue(condition(), "Timed out waiting for main-actor condition", file: file, line: line)
+}

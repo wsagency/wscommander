@@ -181,15 +181,23 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
     var onActivityChange: (() -> Void)?
 
-    private struct PendingConflict {
-        let token: UUID
-        let alert: NSAlert
-        let window: NSWindow
-        let continuation: CheckedContinuation<ConflictResolution, Never>
+    private struct ConflictPrompt {
+        let name: String
+        let sourceInfo: ConflictItemInfo?
+        let destinationInfo: ConflictItemInfo?
+        let allowsKeepBoth: Bool
+        let isTypeMismatch: Bool
     }
 
-    private var pendingConflict: PendingConflict?
-    private var conflictGeneration = UUID()
+    /// Conflict requests from any operation wait here and are shown one sheet at a time.
+    private lazy var conflictPrompts = SerialPromptQueue<ConflictPrompt, ConflictResolution>(
+        cancellationAnswer: .cancelRemaining,
+        present: { [weak self] request in self?.showConflictSheet(request) },
+        dismiss: { [weak self] request in self?.dismissConflictSheet(request.id) }
+    )
+    private var visibleConflict: (id: UUID, alert: NSAlert, window: NSWindow)?
+    /// Shared by both queues so Move to Trash and pane operations start in enqueue order.
+    private let admissionOrder = OperationAdmissionOrder()
     private let tokenRelay = OperationTokenRelay()
     private let progressRegistry = ProgressCoalescerRegistry()
     private var ownerWindow: NSWindow?
@@ -209,7 +217,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var isTerminating = false
     private var enqueueTail: Task<Void, Never>?
     private var enqueueTailID: UUID?
-    private var terminationCompletion: (() -> Void)?
+    private var terminationCompletions: [() -> Void] = []
     private var aggregateProgress = FileOperationProgress(completedItems: 0, totalItems: 0, currentPath: nil, bytesCopied: 0)
 
     private var terminalObservers: [UUID: (FileOperationTerminalSnapshot) -> Void] = [:]
@@ -255,7 +263,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private lazy var queue = FileOperationQueue(operations: trackedOperations, resolveConflict: { [weak self] conflict in
         guard let self else { return .cancelRemaining }
         return await self.resolve(conflict)
-    })
+    }, admission: admissionOrder)
 
     var hasPendingOperations: Bool { rows.contains(where: \.hasUnfinishedWork) }
     var isTransferRunning: Bool {
@@ -320,7 +328,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             },
             onOperationStarted: { [weak self] id in
                 Task { @MainActor [weak self] in self?.operationStarted(id) }
-            }
+            },
+            admission: admissionOrder
         )
     }
     func paneTransferControlsState(for location: PaneLocation) -> (visible: Bool, paused: Bool) {
@@ -488,9 +497,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     func cancelOperationsForTermination(completion: @escaping () -> Void) {
-        cancelOutstandingConflict()
         isTerminating = true
-        terminationCompletion = completion
+        cancelOutstandingConflict()
+        terminationCompletions.append(completion)
         isQueuePaused = true
         updateQueueUI()
         let pendingEnqueues = enqueueTail
@@ -665,7 +674,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     @objc private func cancelOperation(_ sender: Any?) {
         guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
               let queueID = rows[index].queueID else { return }
-        cancelOutstandingConflict()
+        // Operations run one at a time, so only a started operation can be waiting on a conflict.
+        if rows[index].state != .queued { cancelOutstandingConflict() }
         if rows[index].state == .queued && !rows[index].usesPaneQueue { tokenRelay.remove(id) }
         rows[index].cancelRequested = true
         rows[index].state = .cancelled
@@ -800,9 +810,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let pane = await paneQueue?.paneSnapshot()
         guard local.operations.allSatisfy({ !Self.isPending($0.state) }),
               (pane?.operations ?? []).allSatisfy({ !Self.isPending($0.state) }),
-              let completion = terminationCompletion else { return }
-        terminationCompletion = nil
-        completion()
+              !terminationCompletions.isEmpty else { return }
+        let completions = terminationCompletions
+        terminationCompletions.removeAll()
+        completions.forEach { $0() }
     }
 
     private func pruneDisplayedHistory() {
@@ -946,70 +957,78 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let all: ConflictResolution
     }
 
-    /// Presents one conflict. "Apply to all" turns Overwrite/Skip/Keep Both into the
-    /// operation-wide variant; Overwrite All Older is always operation-wide.
+    /// Queues one conflict behind any earlier conflict sheet. "Apply to all" turns Overwrite/Skip/Keep Both
+    /// into the operation-wide variant; Overwrite All Older is always operation-wide.
     private func presentConflict(named name: String, sourceInfo: ConflictItemInfo?, destinationInfo: ConflictItemInfo?,
                                  allowsKeepBoth: Bool, isTypeMismatch: Bool) async -> ConflictResolution {
-        let token = UUID()
-        conflictGeneration = token
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard !Task.isCancelled, conflictGeneration == token, let ownerWindow else {
-                    continuation.resume(returning: .cancelRemaining)
-                    return
-                }
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = String(localized: "An item already exists")
-                alert.informativeText = String.localizedStringWithFormat(
-                    isTypeMismatch
-                        ? String(localized: "“%1$@” already exists at the destination as a different kind of item. A file and a folder cannot replace each other.")
-                        : String(localized: "“%1$@” already exists at the destination. Choose whether to overwrite it, skip this item, keep both items, or cancel the remaining operation."),
-                    name
-                )
-                alert.accessoryView = Self.conflictDetailsView(source: sourceInfo, destination: destinationInfo)
-                alert.showsSuppressionButton = true
-                alert.suppressionButton?.title = String(localized: "Apply to all remaining conflicts in this operation")
-                alert.suppressionButton?.setAccessibilityIdentifier("operation-conflict-apply-to-all")
-                var choices: [ConflictChoice] = []
-                if !isTypeMismatch {
-                    choices.append(ConflictChoice(title: String(localized: "Overwrite"), identifier: "operation-conflict-overwrite",
-                                                  once: .replace, all: .replaceAll))
-                }
-                choices.append(ConflictChoice(title: String(localized: "Skip"), identifier: "operation-conflict-skip",
-                                              once: .skip, all: .skipAll))
-                if allowsKeepBoth {
-                    choices.append(ConflictChoice(title: String(localized: "Keep Both"), identifier: "operation-conflict-keep-both",
-                                                  once: .keepBoth, all: .keepBothAll))
-                }
-                if !isTypeMismatch, sourceInfo?.modificationDate != nil, destinationInfo?.modificationDate != nil {
-                    choices.append(ConflictChoice(title: String(localized: "Overwrite All Older"),
-                                                  identifier: "operation-conflict-overwrite-older",
-                                                  once: .replaceAllOlder, all: .replaceAllOlder))
-                }
-                choices.append(ConflictChoice(title: String(localized: "Cancel"), identifier: "operation-conflict-cancel",
-                                              once: .cancelRemaining, all: .cancelRemaining))
-                for choice in choices {
-                    let button = alert.addButton(withTitle: choice.title)
-                    button.setAccessibilityIdentifier(choice.identifier)
-                    if choice.once == .cancelRemaining { button.keyEquivalent = "\u{1b}" }
-                }
-                pendingConflict = PendingConflict(token: token, alert: alert, window: ownerWindow, continuation: continuation)
-                alert.beginSheetModal(for: ownerWindow) { [weak self] response in
-                    guard let self, let pending = self.pendingConflict, pending.token == token else { return }
-                    self.pendingConflict = nil
-                    let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-                    guard choices.indices.contains(index) else {
-                        pending.continuation.resume(returning: .cancelRemaining)
-                        return
-                    }
-                    let applyToAll = alert.suppressionButton?.state == .on
-                    pending.continuation.resume(returning: applyToAll ? choices[index].all : choices[index].once)
-                }
-            }
-        } onCancel: { [weak self] in
-            Task { @MainActor [weak self] in self?.cancelOutstandingConflict(token: token) }
+        guard !isTerminating else { return .cancelRemaining }
+        return await conflictPrompts.request(ConflictPrompt(
+            name: name, sourceInfo: sourceInfo, destinationInfo: destinationInfo,
+            allowsKeepBoth: allowsKeepBoth, isTypeMismatch: isTypeMismatch
+        ))
+    }
+
+    private func showConflictSheet(_ request: SerialPromptQueue<ConflictPrompt, ConflictResolution>.Request) {
+        let prompt = request.prompt
+        guard !isTerminating, let ownerWindow else {
+            conflictPrompts.answer(request.id, with: .cancelRemaining)
+            return
         }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(localized: "An item already exists")
+        alert.informativeText = String.localizedStringWithFormat(
+            prompt.isTypeMismatch
+                ? String(localized: "“%1$@” already exists at the destination as a different kind of item. A file and a folder cannot replace each other.")
+                : String(localized: "“%1$@” already exists at the destination. Choose whether to overwrite it, skip this item, keep both items, or cancel the remaining operation."),
+            prompt.name
+        )
+        alert.accessoryView = Self.conflictDetailsView(source: prompt.sourceInfo, destination: prompt.destinationInfo)
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = String(localized: "Apply to all remaining conflicts in this operation")
+        alert.suppressionButton?.setAccessibilityIdentifier("operation-conflict-apply-to-all")
+        var choices: [ConflictChoice] = []
+        if !prompt.isTypeMismatch {
+            choices.append(ConflictChoice(title: String(localized: "Overwrite"), identifier: "operation-conflict-overwrite",
+                                          once: .replace, all: .replaceAll))
+        }
+        choices.append(ConflictChoice(title: String(localized: "Skip"), identifier: "operation-conflict-skip",
+                                      once: .skip, all: .skipAll))
+        if prompt.allowsKeepBoth {
+            choices.append(ConflictChoice(title: String(localized: "Keep Both"), identifier: "operation-conflict-keep-both",
+                                          once: .keepBoth, all: .keepBothAll))
+        }
+        if !prompt.isTypeMismatch, prompt.sourceInfo?.modificationDate != nil, prompt.destinationInfo?.modificationDate != nil {
+            choices.append(ConflictChoice(title: String(localized: "Overwrite All Older"),
+                                          identifier: "operation-conflict-overwrite-older",
+                                          once: .replaceAllOlder, all: .replaceAllOlder))
+        }
+        choices.append(ConflictChoice(title: String(localized: "Cancel"), identifier: "operation-conflict-cancel",
+                                      once: .cancelRemaining, all: .cancelRemaining))
+        for choice in choices {
+            let button = alert.addButton(withTitle: choice.title)
+            button.setAccessibilityIdentifier(choice.identifier)
+            if choice.once == .cancelRemaining { button.keyEquivalent = "\u{1b}" }
+        }
+        visibleConflict = (request.id, alert, ownerWindow)
+        alert.beginSheetModal(for: ownerWindow) { [weak self] response in
+            guard let self, self.visibleConflict?.id == request.id else { return }
+            self.visibleConflict = nil
+            let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+            guard choices.indices.contains(index) else {
+                self.conflictPrompts.answer(request.id, with: .cancelRemaining)
+                return
+            }
+            let applyToAll = alert.suppressionButton?.state == .on
+            self.conflictPrompts.answer(request.id, with: applyToAll ? choices[index].all : choices[index].once)
+        }
+    }
+
+    private func dismissConflictSheet(_ id: UUID) {
+        guard let shown = visibleConflict, shown.id == id else { return }
+        visibleConflict = nil
+        shown.alert.window.orderOut(nil)
+        shown.window.endSheet(shown.alert.window, returnCode: .alertThirdButtonReturn)
     }
 
     private static let conflictDateFormatter: DateFormatter = {
@@ -1056,14 +1075,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         return grid
     }
 
-    private func cancelOutstandingConflict(token: UUID? = nil) {
-        guard let pending = pendingConflict,
-              token == nil || pending.token == token else { return }
-        pendingConflict = nil
-        conflictGeneration = UUID()
-        pending.continuation.resume(returning: .cancelRemaining)
-        pending.alert.window.orderOut(nil)
-        pending.window.endSheet(pending.alert.window, returnCode: .alertThirdButtonReturn)
+    /// Answers every waiting conflict with Cancel and closes the visible conflict sheet.
+    private func cancelOutstandingConflict() {
+        conflictPrompts.cancelAll()
     }
 
     private static func isPending(_ state: FileOperationQueueState) -> Bool {
