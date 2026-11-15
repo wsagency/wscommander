@@ -965,7 +965,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 alert.accessoryView = Self.conflictDetailsView(source: sourceInfo, destination: destinationInfo)
                 alert.showsSuppressionButton = true
                 alert.suppressionButton?.title = String(localized: "Apply to all remaining conflicts in this operation")
-                alert.suppressionButton?.identifier = NSUserInterfaceItemIdentifier("operation-conflict-apply-to-all")
+                alert.suppressionButton?.setAccessibilityIdentifier("operation-conflict-apply-to-all")
                 var choices: [ConflictChoice] = []
                 if !isTypeMismatch {
                     choices.append(ConflictChoice(title: String(localized: "Overwrite"), identifier: "operation-conflict-overwrite",
@@ -986,7 +986,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                                               once: .cancelRemaining, all: .cancelRemaining))
                 for choice in choices {
                     let button = alert.addButton(withTitle: choice.title)
-                    button.identifier = NSUserInterfaceItemIdentifier(choice.identifier)
+                    button.setAccessibilityIdentifier(choice.identifier)
                     if choice.once == .cancelRemaining { button.keyEquivalent = "\u{1b}" }
                 }
                 pendingConflict = PendingConflict(token: token, alert: alert, window: ownerWindow, continuation: continuation)
@@ -1024,7 +1024,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                          : info.size.map { formatter.string(fromByteCount: $0) } ?? String(localized: "Size unavailable")]
             if let date = info.modificationDate {
                 parts.append(conflictDateFormatter.string(from: date))
-                if let otherDate = other?.modificationDate, date > otherDate { parts.append(String(localized: "newer")) }
+                // Dates show whole seconds, so only a visible difference is marked.
+                if let otherDate = other?.modificationDate, date.timeIntervalSince(otherDate) >= 1 {
+                    parts.append(String(localized: "newer"))
+                }
             }
             return parts.joined(separator: " · ")
         }
@@ -1037,7 +1040,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             label.font = .boldSystemFont(ofSize: NSFont.smallSystemFontSize)
             let detail = NSTextField(wrappingLabelWithString: value)
             detail.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
-            detail.identifier = NSUserInterfaceItemIdentifier(identifier)
+            detail.setAccessibilityIdentifier(identifier)
             detail.preferredMaxLayoutWidth = 280
             return [label, detail]
         })
