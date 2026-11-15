@@ -3,7 +3,7 @@ import AppKit
 /// Asks where F5/F6 should copy or move the selection.
 ///
 /// The sheet stays open while `submit` reports an error, so a mistyped destination can be corrected in place.
-/// Return confirms and Escape cancels.
+/// Return confirms (after committing any input-method composition) and Escape cancels.
 @MainActor
 final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
     private static var presented: TransferDestinationSheet?
@@ -85,6 +85,9 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)) where textView.hasMarkedText():
+            // Return during an input-method composition commits the composed text; it never confirms.
+            textView.unmarkText()
         case #selector(NSResponder.insertNewline(_:)): confirm(nil)
         case #selector(NSResponder.cancelOperation(_:)): cancel(nil)
         default: return false

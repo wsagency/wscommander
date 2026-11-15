@@ -1395,6 +1395,24 @@ private final class AppKitSmoke {
               selected == NSRange(location: 0, length: ("destination-copy" as NSString).length) else {
             throw smokeFailure("Shift+F6 prefilled \(renameField.stringValue) with selection \(String(describing: selected)).")
         }
+        // Return during an input-method composition commits it and keeps the sheet open, whether the key
+        // reaches the field editor directly or through the sheet window's event dispatch.
+        guard let imeEditor = renameField.currentEditor() as? NSTextView else {
+            throw smokeFailure("The rename field is not being edited.")
+        }
+        for route in ["field editor", "window"] {
+            imeEditor.setMarkedText("\u{3042}", selectedRange: NSRange(location: 1, length: 0),
+                                    replacementRange: NSRange(location: NSNotFound, length: 0))
+            guard imeEditor.hasMarkedText() else { throw smokeFailure("Could not start an input-method composition.") }
+            let returnKey = functionMenuEvent("\r", keyCode: 36, modifiers: [], window: sheet)
+            if route == "window" { sheet.sendEvent(returnKey) } else { imeEditor.keyDown(with: returnKey) }
+            try await Task.sleep(nanoseconds: 300_000_000)
+            guard mainWindow.attachedSheet === sheet, !imeEditor.hasMarkedText(),
+                  imeEditor.string.contains("\u{3042}"), exists(copy) else {
+                throw smokeFailure("Return during a composition via the \(route) submitted or did not commit the composition (sheet open: \(mainWindow.attachedSheet === sheet), marked: \(imeEditor.hasMarkedText()), text: \(imeEditor.string)).")
+            }
+        }
+        print("SMOKE ASSERT PASS: Return during an input-method composition commits it without confirming")
         renameField.stringValue = "destination-renamed.txt"
         guard let editor = renameField.currentEditor() else { throw smokeFailure("The rename field is not being edited.") }
         editor.keyDown(with: functionMenuEvent("\r", keyCode: 36, modifiers: [], window: sheet))
