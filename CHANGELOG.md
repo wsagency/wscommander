@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Added a built-in text editor as the F4 default: per-file windows with encoding/BOM/line-ending detection and preservation, encoding and line-ending conversion, metadata-preserving atomic save, Save As/Revert/Reopen with Encoding, find/replace, Go to Line, soft wrap, external-change reload, and unsaved-changes prompts on close and quit. Binary and over-32 MiB files are refused with Lister and default-application alternatives, Shift+F4 opens new files in the editor, and F4 no longer runs or opens files with their default application. Settings > Viewer, Editor & Terminal selects the built-in or an external editor.
 - Added Left Drive List (⌥F1) and Right Drive List (⌥F2) commands to open either pane's volume and recent-location menu.
 - Added composable per-operation pause/resume/cancel and queued removal, per-operation byte-rate reporting, Operations-row and destination-pane transfer controls, and Copy/Move toolbar activity indicators.
 - Restart the FIFO scheduler after removing an individually paused queued operation, for both file and pane queues.
