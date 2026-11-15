@@ -138,7 +138,7 @@ public actor PaneOperationQueue {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
         entries[index].report = report; entries[index].task = nil
         if report.wasCancelled || report.items.contains(where: { $0.outcome == .cancelled }) { entries[index].state = .cancelled }
-        else if report.items.contains(where: { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }) { entries[index].state = .failed("Operation failed") }
+        else if report.items.contains(where: { if case .failed = $0.outcome { true } else if case .unsupported = $0.outcome { true } else { false } }) { entries[index].state = .failed(String(localized: "Operation failed", bundle: .main, comment: "Queued operation state.")) }
         else { entries[index].state = .completed }
         complete(id); if activeID == id { activeID = nil }; startNext()
     }

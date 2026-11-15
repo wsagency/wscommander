@@ -922,8 +922,8 @@ private enum SpotlightSearchError: Error, LocalizedError {
     case couldNotStart
     var errorDescription: String? {
         switch self {
-        case .invalidQuery: return "Spotlight could not parse this search."
-        case .couldNotStart: return "Spotlight search could not be started."
+        case .invalidQuery: return String(localized: "Spotlight could not parse this search.", comment: "Indexed search error.")
+        case .couldNotStart: return String(localized: "Spotlight search could not be started.", comment: "Indexed search error.")
         }
     }
 }

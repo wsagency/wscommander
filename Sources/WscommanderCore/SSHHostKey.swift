@@ -7,8 +7,8 @@ public enum SSHHostKeyError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .changed(let detail): "The SSH host key changed. For your protection, the connection was refused and the saved key was not replaced.\n\(detail)"
-        case .scanFailed(let detail): "Could not verify the SSH host key: \(detail)"
+        case .changed(let detail): String(localized: "The SSH host key changed. For your protection, the connection was refused and the saved key was not replaced.\n\(detail)", bundle: .main, comment: "SSH host key error.")
+        case .scanFailed(let detail): String(localized: "Could not verify the SSH host key: \(detail)", bundle: .main, comment: "SSH host key error.")
         }
     }
 }
@@ -31,9 +31,9 @@ public enum SSHHostKeySupport {
     public static func scan(host: String, port: UInt16) throws -> SSHScannedHostKey {
         guard !host.isEmpty, !host.hasPrefix("-"), !host.contains(where: \.isWhitespace),
               !host.contains("\0"), port > 0 else {
-            throw SSHHostKeyError.scanFailed("The SSH host or port is invalid.")
+            throw SSHHostKeyError.scanFailed(String(localized: "The SSH host or port is invalid.", bundle: .main, comment: "SSH host key error."))
         }
-        var lastError = "No host key was returned by ssh-keyscan."
+        var lastError = String(localized: "No host key was returned by ssh-keyscan.", bundle: .main, comment: "SSH host key error.")
         for keyType in ["ed25519", "ecdsa", "rsa"] {
             let result = try ProcessGroupRunner.runCaptured(
                 executable: "/usr/bin/ssh-keyscan",
@@ -43,7 +43,7 @@ public enum SSHHostKeySupport {
                 errorLimit: 16 * 1024
             )
             guard !result.timedOut else {
-                lastError = "ssh-keyscan timed out while requesting \(keyType)."
+                lastError = String(localized: "ssh-keyscan timed out while requesting \(keyType).", bundle: .main, comment: "SSH host key error.")
                 continue
             }
             let candidates = String(decoding: result.standardOutput, as: UTF8.self)
@@ -81,7 +81,7 @@ public enum SSHHostKeySupport {
               let fingerprintLine = String(data: fingerprintData, encoding: .utf8)?.split(whereSeparator: \.isNewline).first,
               let fingerprint = fingerprintLine.split(whereSeparator: \.isWhitespace).dropFirst().first else {
             let message = String(decoding: errorData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw SSHHostKeyError.scanFailed(message.isEmpty ? "ssh-keygen could not parse the scanned key." : message)
+            throw SSHHostKeyError.scanFailed(message.isEmpty ? String(localized: "ssh-keygen could not parse the scanned key.", bundle: .main, comment: "SSH host key error.") : message)
         }
         return String(fingerprint)
     }
@@ -97,13 +97,13 @@ public enum SSHHostKeySupport {
         }
         let knownHosts = sshDirectory.appendingPathComponent("known_hosts")
         let descriptor = open(knownHosts.path, O_RDWR | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
-        guard descriptor >= 0 else { throw RemoteFileSystemError.io("Could not open known_hosts: \(String(cString: strerror(errno)))") }
+        guard descriptor >= 0 else { throw RemoteFileSystemError.io(String(localized: "Could not open known_hosts: \(String(cString: strerror(errno)))", bundle: .main, comment: "SSH host key error.")) }
         defer { _ = close(descriptor) }
-        guard flock(descriptor, LOCK_EX) == 0 else { throw RemoteFileSystemError.io("Could not lock known_hosts.") }
+        guard flock(descriptor, LOCK_EX) == 0 else { throw RemoteFileSystemError.io(String(localized: "Could not lock known_hosts.", bundle: .main, comment: "SSH host key error.")) }
         defer { _ = flock(descriptor, LOCK_UN) }
         let existing = try Data(contentsOf: knownHosts)
         let line = scannedKey.line.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !line.isEmpty else { throw SSHHostKeyError.scanFailed("The scanned host key is empty.") }
+        guard !line.isEmpty else { throw SSHHostKeyError.scanFailed(String(localized: "The scanned host key is empty.", bundle: .main, comment: "SSH host key error.")) }
         let existingLines = String(decoding: existing, as: UTF8.self).split(whereSeparator: \.isNewline)
         guard !existingLines.contains(where: { String($0) == line }) else { return }
         var append = Data()
@@ -113,7 +113,7 @@ public enum SSHHostKeySupport {
         try append.withUnsafeBytes { buffer in
             guard let baseAddress = buffer.baseAddress else { return }
             let written = Darwin.write(descriptor, baseAddress, buffer.count)
-            guard written == buffer.count else { throw RemoteFileSystemError.io("Could not append to known_hosts: \(String(cString: strerror(errno)))") }
+            guard written == buffer.count else { throw RemoteFileSystemError.io(String(localized: "Could not append to known_hosts: \(String(cString: strerror(errno)))", bundle: .main, comment: "SSH host key error.")) }
         }
     }
 

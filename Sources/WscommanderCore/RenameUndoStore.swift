@@ -50,7 +50,7 @@ extension RenameUndoStore {
                   UInt64(info.st_dev) == entry.device,
                   UInt64(info.st_ino) == entry.inode,
                   modificationTime == entry.modificationTime else {
-                conflicts.append(RenameUndoConflict(entry: entry, reason: "The renamed item is missing or has changed since the rename."))
+                conflicts.append(RenameUndoConflict(entry: entry, reason: String(localized: "The renamed item is missing or has changed since the rename.", bundle: .main, comment: "Rename undo error.")))
                 continue
             }
             pairs.append(BatchRenamePair(source: current, newName: entry.oldName))

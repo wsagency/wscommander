@@ -43,7 +43,7 @@ public enum ExternalArchiveError: Error, LocalizedError, Sendable {
         case "unar", "lsar": "The Unarchiver CLI (`brew install unar`)"
         case "unrar": "unrar (`brew install unrar`)"
         case "7z", "7zz": "7-Zip (`brew install 7zip`)"
-        default: "\(tool) from its official distribution"
+        default: String(localized: "\(tool) from its official distribution", bundle: .main, comment: "Installation hint for an external archiver tool.")
         }
     }
 }

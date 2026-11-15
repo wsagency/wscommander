@@ -83,7 +83,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         pendingSettingsDiagnostic = settingsLoad.diagnostic
         settingsCoordinator.onPersistenceError = { [weak self] error in
-            self?.pendingSettingsDiagnostic = "Could not save settings: \(error.localizedDescription)"
+            self?.pendingSettingsDiagnostic = String(localized: "Could not save settings: \(error.localizedDescription)", comment: "Settings save failure diagnostic.")
             self?.presentPendingSettingsDiagnostic()
         }
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
@@ -99,7 +99,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             if let result = try? settingsCoordinator.replace(with: importedSettings, changedKeys: [.showHiddenFiles]) {
                 _ = result
             } else {
-                pendingSettingsDiagnostic = "The existing hidden-file preference could not be imported into settings."
+                pendingSettingsDiagnostic = String(localized: "The existing hidden-file preference could not be imported into settings.", comment: "Settings import diagnostic.")
             }
         }
         showHiddenFiles = settingsCoordinator.settings.general.showHiddenFiles
@@ -705,8 +705,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             treePanelController?.reveal(url)
         } else {
             let reason: String
-            if case .archive = location { reason = "Shell commands are unavailable in ZIP archives; use cd to navigate." }
-            else { reason = "Shell commands are unavailable for remote locations; use cd to navigate." }
+            if case .archive = location { reason = String(localized: "Shell commands are unavailable in ZIP archives; use cd to navigate.", comment: "Command line status in an archive pane.") }
+            else { reason = String(localized: "Shell commands are unavailable for remote locations; use cd to navigate.", comment: "Command line status in a remote pane.") }
             commandLineBar.setPrompt(prompt, shellUnavailableMessage: reason)
             removeTreePanel()
         }
@@ -842,12 +842,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard case .local = start else {
             let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
             guard trimmed == "cd" || trimmed.hasPrefix("cd ") else {
-                commandLineBar.setCommandStatus("Shell commands are unavailable for this location.")
+                commandLineBar.setCommandStatus(String(localized: "Shell commands are unavailable for this location.", comment: "Command line status when only cd is supported."))
                 return true
             }
             let argument = String(trimmed.dropFirst(2)).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !argument.isEmpty else {
-                commandLineBar.setCommandStatus("Enter a directory name after cd.")
+                commandLineBar.setCommandStatus(String(localized: "Enter a directory name after cd.", comment: "Command line status when cd has no argument."))
                 return true
             }
             let pane = activePane
@@ -871,14 +871,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                         let listing = try await router.list(location)
                         guard let directory = listing.entries.first(where: { $0.name == component && $0.kind == .directory }),
                               let next = router.childLocation(for: directory, in: location) else {
-                            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "No directory named \(component)."])
+                            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: String(localized: "No directory named \(component).", comment: "Command line cd error for a missing directory.")])
                         }
                         location = next
                     }
                     guard let self, self.activePane === pane, pane.navigation.location == start else { return }
                     pane.goToLocation(location)
                 } catch {
-                    self?.commandLineBar.setCommandStatus("cd failed: \(error.localizedDescription)")
+                    self?.commandLineBar.setCommandStatus(String(localized: "cd failed: \(error.localizedDescription)", comment: "Command line cd failure status."))
                 }
             }
             return true
@@ -1389,7 +1389,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 let completed = !report.wasCancelled && !report.items.isEmpty
                     && report.items.allSatisfy { $0.outcome == .completed }
                 completion(completed ? nil : NSError(domain: "WscommanderFilePromise", code: 2,
-                                                       userInfo: [NSLocalizedDescriptionKey: "The entry could not be materialized."]))
+                                                       userInfo: [NSLocalizedDescriptionKey: String(localized: "The entry could not be materialized.", comment: "Drag file-promise failure.")]))
             }
         }
         filePromiseDelegates[identifier] = delegate
@@ -1526,7 +1526,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             formatChoice.lastItem?.representedObject = format
         }
         let compression = NSPopUpButton()
-        compression.addItems(withTitles: ["Deflate", "Store"])
+        compression.addItems(withTitles: [String(localized: "Deflate", comment: "ZIP compression method in the Pack dialog."), String(localized: "Store", comment: "ZIP compression method in the Pack dialog.")])
         compression.setAccessibilityIdentifier("pack-compression")
         compression.target = self
         formatChoice.target = self
@@ -1857,7 +1857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 alert.beginSheetModal(for: window)
                 return
             }
-            activePane.setStatus(cancelled ? "Operation cancelled." : (failures > 0 ? firstIssue ?? "Operation finished with issues." : "Operation complete."))
+            activePane.setStatus(cancelled ? String(localized: "Operation cancelled.", comment: "Pane status after a pane operation.") : (failures > 0 ? firstIssue ?? String(localized: "Operation finished with issues.", comment: "Pane status after a pane operation.") : String(localized: "Operation complete.", comment: "Pane status after a pane operation.")))
             if !isTerminating {
                 operationPresentationCoordinator.accept(.pane(report), context: OperationContext())
                 operationPresentationCoordinator.presentNext(in: window)

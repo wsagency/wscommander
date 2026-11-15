@@ -445,7 +445,7 @@ final class CommanderUtilityMenus: NSObject {
     @objc private func copyDetails(_ sender: Any?) { copy(style: .detailed) }
     private func copy(style: ListingExportStyle) {
         let selected = selectedFileEntries
-        guard !selected.isEmpty else { alert("Copy Selection", "Select one or more local items."); return }
+        guard !selected.isEmpty else { alert(String(localized: "Copy Selection", comment: "Selection file utility title or message."), String(localized: "Select one or more local items.", comment: "Selection file utility title or message.")); return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(ListingExport.format(selected, style: style), forType: .string)
     }
@@ -456,30 +456,30 @@ final class CommanderUtilityMenus: NSObject {
     }
     @objc private func saveSelection(_ sender: Any?) {
         let selected = selectedFileEntries
-        guard !selected.isEmpty else { alert("Save Selection", "Select one or more local items."); return }
-        guard let value = prompt("Save Selection", message: "Enter a selection filename in the current pane, or an absolute path.", value: "selection.txt"),
+        guard !selected.isEmpty else { alert(String(localized: "Save Selection", comment: "Selection file utility title or message."), String(localized: "Select one or more local items.", comment: "Selection file utility title or message.")); return }
+        guard let value = prompt(String(localized: "Save Selection", comment: "Selection file utility title or message."), message: String(localized: "Enter a selection filename in the current pane, or an absolute path.", comment: "Selection file utility title or message."), value: "selection.txt"),
               let url = selectionURL(value) else { return }
-        run("Saving Selection") {
+        run(String(localized: "Saving Selection", comment: "Selection file utility title or message.")) {
             try ListingExport.saveSelection(selected, to: url)
             return url.path
         } completion: { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let path): alert("Selection Saved", path)
+            case .success(let path): alert(String(localized: "Selection Saved", comment: "Selection file utility title or message."), path)
             case .failure(let error): showError(error)
             }
         }
     }
     @objc private func loadSelection(_ sender: Any?) {
         guard let directory = localDirectory,
-              let value = prompt("Load Selection", message: "Enter a saved selection filename in the current pane, or an absolute path."),
+              let value = prompt(String(localized: "Load Selection", comment: "Selection file utility title or message."), message: String(localized: "Enter a saved selection filename in the current pane, or an absolute path.", comment: "Selection file utility title or message.")),
               let url = selectionURL(value) else { return }
-        run("Loading Selection") {
+        run(String(localized: "Loading Selection", comment: "Selection file utility title or message.")) {
             try ListingExport.restoreSelection(from: url, availableEntries: readCurrentDirectoryEntries(at: directory))
         } completion: { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let selection): applySelection(selection, title: "Load Selection")
+            case .success(let selection): applySelection(selection, title: String(localized: "Load Selection", comment: "Selection file utility title or message."))
             case .failure(let error): showError(error)
             }
         }
@@ -487,15 +487,15 @@ final class CommanderUtilityMenus: NSObject {
     @objc private func restoreSelection(_ sender: Any?) {
         guard let directory = localDirectory else { return }
         guard let text = NSPasteboard.general.string(forType: .string) else {
-            alert("Restore Selection", "Clipboard does not contain text.")
+            alert(String(localized: "Restore Selection", comment: "Selection file utility title or message."), String(localized: "Clipboard does not contain text.", comment: "Selection file utility title or message."))
             return
         }
-        run("Restoring Selection") {
+        run(String(localized: "Restoring Selection", comment: "Selection file utility title or message.")) {
             ListingExport.restoreSelection(fromText: text, availableEntries: try readCurrentDirectoryEntries(at: directory))
         } completion: { [weak self] result in
             guard let self else { return }
             switch result {
-            case .success(let selection): applySelection(selection, title: "Restore Selection")
+            case .success(let selection): applySelection(selection, title: String(localized: "Restore Selection", comment: "Selection file utility title or message."))
             case .failure(let error): showError(error)
             }
         }

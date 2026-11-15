@@ -9,9 +9,9 @@ public enum ProcessGroupRunnerError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .launch(let message): "Could not start system process: \(message)"
+        case .launch(let message): String(localized: "Could not start system process: \(message)", bundle: .main, comment: "System process error.")
         case .failed(let message): message
-        case .outputTooLarge: "System process output exceeded the safety limit."
+        case .outputTooLarge: String(localized: "System process output exceeded the safety limit.", bundle: .main, comment: "System process error.")
         case .timedOut(let message): message
         }
     }
@@ -272,7 +272,7 @@ enum ProcessGroupRunner {
         guard result.exitStatus == 0 else {
             let message = String(decoding: result.standardError, as: UTF8.self)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ProcessGroupRunnerError.failed(message.isEmpty ? "System process failed." : message)
+            throw ProcessGroupRunnerError.failed(message.isEmpty ? String(localized: "System process failed.", bundle: .main, comment: "System process error.") : message)
         }
     }
 

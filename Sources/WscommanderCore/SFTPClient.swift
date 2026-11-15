@@ -371,7 +371,7 @@ public actor SFTPClient: RemoteFileSystem {
             return
         }
         guard profile.protocolKind == .sftp else {
-            throw RemoteFileSystemError.unsupported("The profile does not select SFTP.")
+            throw RemoteFileSystemError.unsupported(String(localized: "The profile does not select SFTP.", bundle: .main, comment: "SFTP error."))
         }
         do {
             try await transport.start()
@@ -1299,7 +1299,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
         while true {
             let now = DispatchTime.now().uptimeNanoseconds
             guard now < deadline else {
-                throw RemoteFileSystemError.connectionLost("SFTP network operation timed out after \(timeout) seconds.")
+                throw RemoteFileSystemError.connectionLost(String(localized: "SFTP network operation timed out after \(timeout) seconds.", bundle: .main, comment: "SFTP error."))
             }
             let remainingNanoseconds = deadline - now
             let milliseconds = Int32(min(UInt64(Int32.max), max(UInt64(1), (remainingNanoseconds + 999_999) / 1_000_000)))
@@ -1318,7 +1318,7 @@ final class SFTPProcessTransport: SFTPByteTransport, @unchecked Sendable {
             let ready = Darwin.poll(&item, 1, milliseconds)
             if ready > 0 { return }
             if ready == 0 {
-                throw RemoteFileSystemError.connectionLost("SFTP network operation timed out after \(timeout) seconds.")
+                throw RemoteFileSystemError.connectionLost(String(localized: "SFTP network operation timed out after \(timeout) seconds.", bundle: .main, comment: "SFTP error."))
             }
             if errno != EINTR { throw connectionError(String(cString: strerror(errno))) }
         }

@@ -344,7 +344,7 @@ public actor FTPClient: RemoteFileSystem {
             return
         }
         guard profile.protocolKind == .ftp else {
-            throw RemoteFileSystemError.unsupported("Only FTP is currently available.")
+            throw RemoteFileSystemError.unsupported(String(localized: "Only FTP is currently available.", bundle: .main, comment: "FTP error."))
         }
         guard let password = try await credentials.password(for: profile.id) else {
             throw RemoteFileSystemError.authenticationFailed
@@ -398,7 +398,7 @@ public actor FTPClient: RemoteFileSystem {
 
     private func beginDataTransfer(command: String) async throws -> URLSessionStreamTask {
         guard profile.passive else {
-            throw RemoteFileSystemError.unsupported("Active FTP mode is not implemented.")
+            throw RemoteFileSystemError.unsupported(String(localized: "Active FTP mode is not implemented.", bundle: .main, comment: "FTP error."))
         }
         let typeReply = try await sendCommand("TYPE I")
         try Self.require(typeReply, accepted: [200], path: profile.host)

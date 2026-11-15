@@ -23,7 +23,7 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
 
     func makeMenu(dispatcher: CommandDispatcher) -> NSMenu {
         commandDispatcher = dispatcher
-        let menu = NSMenu(title: "Directory Hotlist")
+        let menu = NSMenu(title: String(localized: "Directory Hotlist", comment: "Directory hotlist menu title."))
         menu.delegate = self
         rebuild(menu)
         return menu

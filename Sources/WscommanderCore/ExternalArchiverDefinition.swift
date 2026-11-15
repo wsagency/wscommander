@@ -137,7 +137,7 @@ public struct ExternalArchiverStore: Sendable {
                 let data = try Data(contentsOf: url)
                 let root = try JSONDecoder().decode(Document.self, from: data)
                 guard root.schemaVersion == Self.currentSchemaVersion else {
-                    throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unsupported schema version \(root.schemaVersion)."))
+                    throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: String(localized: "Unsupported schema version \(root.schemaVersion).", bundle: .main, comment: "Archiver definitions file error.")))
                 }
                 users = root.definitions
             } catch {
@@ -145,7 +145,7 @@ public struct ExternalArchiverStore: Sendable {
                 try FileManager.default.moveItem(at: url, to: backup)
                 users = []
                 backupURL = backup
-                diagnostic = "The archiver definitions file was invalid and has been backed up: \(error.localizedDescription)"
+                diagnostic = String(localized: "The archiver definitions file was invalid and has been backed up: \(error.localizedDescription)", bundle: .main, comment: "Archiver definitions file error.")
             }
         } else { users = [] }
 

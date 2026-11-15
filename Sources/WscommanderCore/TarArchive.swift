@@ -10,10 +10,10 @@ public enum TarArchiveError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidArchive(let reason): "Invalid TAR archive: \(reason)"
-        case .unsafePath(let path): "Unsafe TAR entry path: \(path)"
-        case .unsupportedEntry(let path): "Unsupported TAR entry: \(path)"
-        case .conflict(let path): "Duplicate TAR entry: \(path)"
+        case .invalidArchive(let reason): String(localized: "Invalid TAR archive: \(reason)", bundle: .main, comment: "TAR archive error.")
+        case .unsafePath(let path): String(localized: "Unsafe TAR entry path: \(path)", bundle: .main, comment: "TAR archive error.")
+        case .unsupportedEntry(let path): String(localized: "Unsupported TAR entry: \(path)", bundle: .main, comment: "TAR archive error.")
+        case .conflict(let path): String(localized: "Duplicate TAR entry: \(path)", bundle: .main, comment: "TAR archive error.")
         case .io(let message): message
         }
     }
@@ -284,7 +284,7 @@ public struct TarArchive: Sendable {
             try Task.checkCancellation()
             let requested = min(UInt64(buffer.count), size - copied)
             let count = pread(source, &buffer, Int(requested), off_t(offset + copied))
-            guard count > 0 else { throw TarArchiveError.io("Unexpected end of TAR entry: \(path)") }
+            guard count > 0 else { throw TarArchiveError.io(String(localized: "Unexpected end of TAR entry: \(path)", bundle: .main, comment: "TAR archive error.")) }
             var written = 0
             while written < count {
                 let amount = buffer.withUnsafeBytes { bytes in

@@ -424,8 +424,8 @@ public enum SettingsStoreError: Error, LocalizedError, Equatable, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .unsupportedSchemaVersion(let version): "Unsupported settings schema version: \(version)."
-        case .backupFailed: "The invalid settings file could not be backed up; it was left untouched."
+        case .unsupportedSchemaVersion(let version): String(localized: "Unsupported settings schema version: \(version).", bundle: .main, comment: "Settings load diagnostic.")
+        case .backupFailed: String(localized: "The invalid settings file could not be backed up; it was left untouched.", bundle: .main, comment: "Settings load diagnostic.")
         }
     }
 }
@@ -460,19 +460,19 @@ public struct SettingsStore: Sendable {
             let data = try Data(contentsOf: url)
             let documentObject = try JSONSerialization.jsonObject(with: data)
             guard let root = documentObject as? [String: Any], let version = root["schemaVersion"] as? Int else {
-                return try backupInvalidDocument(diagnostic: "The settings document has no schema version.")
+                return try backupInvalidDocument(diagnostic: String(localized: "The settings document has no schema version.", bundle: .main, comment: "Settings load diagnostic."))
             }
             guard version == Self.currentSchemaVersion else {
-                return try backupInvalidDocument(diagnostic: "Unsupported settings schema version: \(version).")
+                return try backupInvalidDocument(diagnostic: String(localized: "Unsupported settings schema version: \(version).", bundle: .main, comment: "Settings load diagnostic."))
             }
             do {
                 let document = try JSONDecoder().decode(Document.self, from: data)
                 return SettingsLoadResult(settings: document.settings)
             } catch {
-                return try backupInvalidDocument(diagnostic: "The settings document is malformed: \(error.localizedDescription)")
+                return try backupInvalidDocument(diagnostic: String(localized: "The settings document is malformed: \(error.localizedDescription)", bundle: .main, comment: "Settings load diagnostic."))
             }
         } catch {
-            return try backupInvalidDocument(diagnostic: "The settings document could not be read: \(error.localizedDescription)")
+            return try backupInvalidDocument(diagnostic: String(localized: "The settings document could not be read: \(error.localizedDescription)", bundle: .main, comment: "Settings load diagnostic."))
         }
     }
 

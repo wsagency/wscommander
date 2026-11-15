@@ -209,7 +209,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
 
     private func bindingText(for definition: CommandDefinition) -> String {
         let bindings = effectiveBindings(for: definition)
-        return bindings.isEmpty ? "Unassigned — click to record" : bindings.map(bindingTitle).joined(separator: ", ")
+        return bindings.isEmpty ? String(localized: "Unassigned — click to record", comment: "Keyboard settings shortcut placeholder.") : bindings.map(bindingTitle).joined(separator: ", ")
     }
 
     private func bindingTitle(_ binding: KeyBinding) -> String {
@@ -222,25 +222,25 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         switch binding.key {
         case .character(let value): title += value.uppercased()
         case .function(let number): title += "F\(number)"
-        case .keypadDigit(let number): title += "Keypad \(number)"
-        case .keypadPlus: title += "Keypad +"
-        case .keypadMinus: title += "Keypad −"
-        case .keypadMultiply: title += "Keypad ×"
-        case .insert: title += "Insert"
-        case .help: title += "Help"
-        case .returnKey: title += "Return"
-        case .keypadEnter: title += "Keypad Enter"
-        case .deleteBackward: title += "Delete"
-        case .forwardDelete: title += "Forward Delete"
-        case .space: title += "Space"
-        case .tab: title += "Tab"
-        case .escape: title += "Escape"
+        case .keypadDigit(let number): title += String(localized: "Keypad \(number)", comment: "Key name in a keyboard shortcut.")
+        case .keypadPlus: title += String(localized: "Keypad +", comment: "Key name in a keyboard shortcut.")
+        case .keypadMinus: title += String(localized: "Keypad −", comment: "Key name in a keyboard shortcut.")
+        case .keypadMultiply: title += String(localized: "Keypad ×", comment: "Key name in a keyboard shortcut.")
+        case .insert: title += String(localized: "Insert", comment: "Key name in a keyboard shortcut.")
+        case .help: title += String(localized: "Help", comment: "Key name in a keyboard shortcut.")
+        case .returnKey: title += String(localized: "Return", comment: "Key name in a keyboard shortcut.")
+        case .keypadEnter: title += String(localized: "Keypad Enter", comment: "Key name in a keyboard shortcut.")
+        case .deleteBackward: title += String(localized: "Delete", comment: "Key name in a keyboard shortcut.")
+        case .forwardDelete: title += String(localized: "Forward Delete", comment: "Key name in a keyboard shortcut.")
+        case .space: title += String(localized: "Space", comment: "Key name in a keyboard shortcut.")
+        case .tab: title += String(localized: "Tab", comment: "Key name in a keyboard shortcut.")
+        case .escape: title += String(localized: "Escape", comment: "Key name in a keyboard shortcut.")
         case .arrow(.left): title += "←"
         case .arrow(.right): title += "→"
         case .arrow(.up): title += "↑"
         case .arrow(.down): title += "↓"
-        case .pageUp: title += "Page Up"
-        case .pageDown: title += "Page Down"
+        case .pageUp: title += String(localized: "Page Up", comment: "Key name in a keyboard shortcut.")
+        case .pageDown: title += String(localized: "Page Down", comment: "Key name in a keyboard shortcut.")
         }
         return title
     }
@@ -321,7 +321,7 @@ private final class KeyBindingRecorderField: NSTextField {
         if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
         eventMonitor = nil
         isRecording = true
-        stringValue = "Press shortcut…"
+        stringValue = String(localized: "Press shortcut…", comment: "Keyboard shortcut recorder prompt.")
         window?.makeFirstResponder(self)
         eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self, self.isRecording, event.window === self.window else { return event }

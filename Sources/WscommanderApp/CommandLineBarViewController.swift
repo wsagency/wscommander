@@ -230,7 +230,7 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
                 guard let self, self.executionGeneration == generation else { return }
                 self.appendOutput(result.standardOutput, color: .labelColor)
                 self.appendOutput(result.standardError, color: .systemRed)
-                self.outputStatus.stringValue = String(localized: "Exit status: \(result.exitStatus)\(result.timedOut ? " (timed out)" : "")\(result.outputTruncated ? " — output truncated" : "")", comment: "Command result status, including the exit code and optional timeout or output truncation.")
+                self.outputStatus.stringValue = String(localized: "Exit status: \(result.exitStatus)\(result.timedOut ? String(localized: " (timed out)", comment: "Suffix after a command exit status when the command timed out.") : "")\(result.outputTruncated ? String(localized: " — output truncated", comment: "Suffix after a command exit status when output was truncated.") : "")", comment: "Command result status, including the exit code and optional timeout or output truncation.")
                 self.outputStatus.isHidden = false; self.stopButton.isHidden = true; self.shellTask = nil
                 self.announceOutputStatus()
             } catch is CancellationError {

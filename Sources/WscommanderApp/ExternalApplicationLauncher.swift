@@ -21,7 +21,7 @@ final class WorkspaceApplicationLauncher: ExternalApplicationLaunching {
                              completion: @escaping (Error?) -> Void) {
         guard let terminal = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier) else {
             completion(NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError,
-                               userInfo: [NSLocalizedDescriptionKey: "The configured terminal application is not installed."]))
+                               userInfo: [NSLocalizedDescriptionKey: String(localized: "The configured terminal application is not installed.", comment: "External terminal launch error.")]))
             return
         }
         let commandFile = FileManager.default.temporaryDirectory

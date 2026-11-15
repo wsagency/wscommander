@@ -34,7 +34,7 @@ enum SettingsCoordinatorError: Error, LocalizedError {
     case persistenceBlocked
 
     var errorDescription: String? {
-        "Settings could not be loaded safely; the existing file has been left untouched."
+        String(localized: "Settings could not be loaded safely; the existing file has been left untouched.", comment: "Settings persistence error.")
     }
 }
 

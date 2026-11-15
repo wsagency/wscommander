@@ -97,9 +97,9 @@ public final class SSHAskpassChannel: @unchecked Sendable {
         lock.unlock()
         var descriptor = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
         let ready = poll(&descriptor, 1, Int32(min(Double(Int32.max), max(1, timeout * 1000))))
-        guard ready > 0 else { throw RemoteFileSystemError.connectionLost("SSH password request timed out.") }
+        guard ready > 0 else { throw RemoteFileSystemError.connectionLost(String(localized: "SSH password request timed out.", bundle: .main, comment: "SSH password prompt error.")) }
         let peer = accept(listener, nil, nil)
-        guard peer >= 0 else { throw RemoteFileSystemError.connectionLost("Could not accept the SSH password request.") }
+        guard peer >= 0 else { throw RemoteFileSystemError.connectionLost(String(localized: "Could not accept the SSH password request.", bundle: .main, comment: "SSH password prompt error.")) }
         defer { _ = close(peer) }
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
@@ -169,7 +169,7 @@ public final class SSHAskpassChannel: @unchecked Sendable {
         try writeAll(descriptor, data: Data(nonce.utf8))
         var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
         guard poll(&pollDescriptor, 1, Int32(min(Double(Int32.max), max(1, timeout * 1000)))) > 0 else {
-            throw RemoteFileSystemError.connectionLost("SSH password request timed out.")
+            throw RemoteFileSystemError.connectionLost(String(localized: "SSH password request timed out.", bundle: .main, comment: "SSH password prompt error."))
         }
         return try readUntilNewline(descriptor, timeout: timeout)
     }
@@ -186,7 +186,7 @@ public final class SSHAskpassChannel: @unchecked Sendable {
         while result.count < count {
             var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
             guard poll(&pollDescriptor, 1, Int32(min(Double(Int32.max), max(1, timeout * 1000)))) > 0 else {
-                throw RemoteFileSystemError.connectionLost("SSH password request timed out.")
+                throw RemoteFileSystemError.connectionLost(String(localized: "SSH password request timed out.", bundle: .main, comment: "SSH password prompt error."))
             }
             let received = Darwin.read(descriptor, &byte, 1)
             if received == 1 { result.append(byte) }
@@ -202,7 +202,7 @@ public final class SSHAskpassChannel: @unchecked Sendable {
         while result.count < 64 * 1024 {
             var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
             guard poll(&pollDescriptor, 1, Int32(min(Double(Int32.max), max(1, timeout * 1000)))) > 0 else {
-                throw RemoteFileSystemError.connectionLost("SSH password request timed out.")
+                throw RemoteFileSystemError.connectionLost(String(localized: "SSH password request timed out.", bundle: .main, comment: "SSH password prompt error."))
             }
             let count = Darwin.read(descriptor, &byte, 1)
             guard count == 1 else { throw RemoteFileSystemError.authenticationFailed }

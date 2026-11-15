@@ -292,7 +292,7 @@ public actor FileOperationQueue {
             case .completed, .skipped, .cancelled: return false
             }
         }) {
-            entries[i].state = .failed("Operation failed")
+            entries[i].state = .failed(String(localized: "Operation failed", bundle: .main, comment: "Queued operation state."))
         } else {
             entries[i].state = .completed
         }

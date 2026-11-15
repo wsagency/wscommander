@@ -143,25 +143,25 @@ final class CommandMenuBuilder {
         switch key {
         case .character(let value): value.uppercased()
         case .function(let number): "F\(number)"
-        case .keypadDigit(let number): "Keypad \(number)"
-        case .keypadPlus: "Keypad +"
-        case .keypadMinus: "Keypad −"
-        case .keypadMultiply: "Keypad *"
-        case .insert: "Insert"
-        case .help: "Help"
-        case .returnKey: "Return"
-        case .keypadEnter: "Enter"
-        case .deleteBackward: "Delete"
-        case .forwardDelete: "Forward Delete"
-        case .space: "Space"
-        case .tab: "Tab"
-        case .escape: "Esc"
+        case .keypadDigit(let number): String(localized: "Keypad \(number)", comment: "Key name in a keyboard shortcut.")
+        case .keypadPlus: String(localized: "Keypad +", comment: "Key name in a keyboard shortcut.")
+        case .keypadMinus: String(localized: "Keypad −", comment: "Key name in a keyboard shortcut.")
+        case .keypadMultiply: String(localized: "Keypad *", comment: "Key name in a keyboard shortcut.")
+        case .insert: String(localized: "Insert", comment: "Key name in a keyboard shortcut.")
+        case .help: String(localized: "Help", comment: "Key name in a keyboard shortcut.")
+        case .returnKey: String(localized: "Return", comment: "Key name in a keyboard shortcut.")
+        case .keypadEnter: String(localized: "Enter", comment: "Key name in a keyboard shortcut.")
+        case .deleteBackward: String(localized: "Delete", comment: "Key name in a keyboard shortcut.")
+        case .forwardDelete: String(localized: "Forward Delete", comment: "Key name in a keyboard shortcut.")
+        case .space: String(localized: "Space", comment: "Key name in a keyboard shortcut.")
+        case .tab: String(localized: "Tab", comment: "Key name in a keyboard shortcut.")
+        case .escape: String(localized: "Esc", comment: "Key name in a keyboard shortcut.")
         case .arrow(.left): "←"
         case .arrow(.right): "→"
         case .arrow(.up): "↑"
         case .arrow(.down): "↓"
-        case .pageUp: "Page Up"
-        case .pageDown: "Page Down"
+        case .pageUp: String(localized: "Page Up", comment: "Key name in a keyboard shortcut.")
+        case .pageDown: String(localized: "Page Down", comment: "Key name in a keyboard shortcut.")
         }
     }
 }

@@ -344,8 +344,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                     self.imageView.image = image
                     self.imageView.imageScaling = .scaleProportionallyUpOrDown
                     if let representation = image?.representations.first {
-                        self.fileInfo.stringValue = self.fileSummary + " · Image \(representation.pixelsWide) × \(representation.pixelsHigh)"
-                    } else { self.fileInfo.stringValue = self.fileSummary + " · Unable to decode image" }
+                        self.fileInfo.stringValue = self.fileSummary + String(localized: " · Image \(representation.pixelsWide) × \(representation.pixelsHigh)", comment: "Inspector file summary suffix with image pixel dimensions.")
+                    } else { self.fileInfo.stringValue = self.fileSummary + String(localized: " · Unable to decode image", comment: "Inspector file summary suffix for an undecodable image.") }
                 }
             }
         } else if modeChoice.selectedSegment == 3 {

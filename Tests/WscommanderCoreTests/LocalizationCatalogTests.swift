@@ -69,26 +69,26 @@ final class LocalizationCatalogTests: XCTestCase {
         let strings = catalog["strings"] as! [String: Any]
         let accessibilityKeys = [
             "Settings panes", "Settings status", "Keyboard shortcuts", "Available commands",
-            "Command palette status", "Command: %1$@", "Shortcut: %1$@", "%1$@: %2$@",
+            "Command palette status", "Command: %@", "Shortcut: %@", "%1$@: %2$@",
             "Search criteria tabs", "Search mode", "Search location", "Name patterns",
             "Search results", "Search result", "Search status", "Search progress", "Search started.",
             "Filename regular expression", "Content text encoding", "Maximum search depth",
             "Minimum file size", "Maximum file size", "File size unit", "Modified after date", "Modified before date",
             "Maximum file age", "File age unit", "Rename preview", "Rename result", "Rename status",
             "Command output panel", "Command status", "Utility operation progress",
-            "Directory synchronization preview", "Synchronization summary", "Synchronize %1$@",
-            "Text differences", "Comparison status", "Removed: %1$@", "Added: %1$@", "Changed: %1$@",
+            "Directory synchronization preview", "Synchronization summary", "Synchronize %@",
+            "Text differences", "Comparison status", "Removed: %@", "Added: %@", "Changed: %@",
             "Hotlist entry name", "Lister display mode", "Preview prefix size", "Text encoding",
             "File text preview", "Offset and hexadecimal bytes", "Hexadecimal file contents",
             "File information", "Expected SHA-256", "SHA-256 result", "Computing SHA-256", "Image preview",
             "Recent servers", "Server address", "Normalized server address", "Address validation",
             "Connection status", "Connecting to server", "Connecting to server.", "Connection validation",
             "Cancel Connection", "Run shell command", "Open selection in application",
-            "Run internal command %1$@", "Duplicate search summary", "Duplicate search results",
+            "Run internal command %@", "Duplicate search summary", "Duplicate search results",
             "%1$lld duplicate group(s) · %2$lld bytes wasted · %3$lld files scanned",
             "Group %1$lld · %2$@ wasted", "%1$lld duplicate copies", "Checksum verification summary",
-            "Checksum verification results", "Mismatch", "Missing", "Malformed", "File or line: %1$@",
-            "Result: %1$@", "Line %1$lld"
+            "Checksum verification results", "Mismatch", "Missing", "Malformed", "File or line: %@",
+            "Result: %@", "Line %1$lld"
         ]
         for key in accessibilityKeys {
             let entry = try XCTUnwrap(strings[key] as? [String: Any], "Missing accessibility catalog key: \(key)")
@@ -170,11 +170,17 @@ final class LocalizationCatalogTests: XCTestCase {
             "FullPanePresentationAdapter.swift", "CollectionPanePresentationAdapter.swift", "PaneBranchViewAdapter.swift",
             "PaneDragDropAdapter.swift", "PaneLocationMenuAdapter.swift", "PaneQuickLookPreviewAdapter.swift",
             "PaneTabStripAdapter.swift", "PaneVolumeStatusAdapter.swift", "PaneMetadataLoader.swift",
-            "CommanderTableView.swift", "OperationPresentationCoordinator.swift"
+            "CommanderTableView.swift", "OperationPresentationCoordinator.swift",
+            "UserCommandBarViewController.swift", "HotlistControllers.swift", "CommanderUtilityMenus.swift",
+            "KeyboardSettingsWindowController.swift", "NetworkConnectionWindowController.swift", "SettingsCoordinator.swift",
+            "ExternalApplicationLauncher.swift"
         ]
         let patterns = [
             #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
             #"NSTextField\((?:labelWithString|wrappingLabelWithString):\s*\"[^\"]+\""#,
+            #"(?:setCommandStatus|onStatus\?|alert|prompt|run)\(\"[^\"]+\""#,
+            #"NSLocalizedDescriptionKey:\s*\"[^\"]+\""#,
+            #"(?:title|stringValue)\s*=\s*[^;\n]*\?\s*\"[^\"]+\"\s*:"#,
             #"NSTextField\(string:\s*\"[^\"]+\""#,
             #"NSMenu(?:Item)?\(title:\s*\"[^\"]+\""#,
             #"(?:window|panel)\.title\s*=\s*\"[^\"]+\""#,
@@ -201,6 +207,9 @@ final class LocalizationCatalogTests: XCTestCase {
                    line.contains(#"prompt.stringValue = "\(directory.path) ›""#) { continue }
                 // The unpack mask starts with the glob wildcard syntax, not translatable copy.
                 if file == "AppDelegate.swift", line.contains(#"NSTextField(string: "*")"#) { continue }
+                // SF Symbol identifiers and sort-direction glyphs are not translatable copy.
+                if file == "UserCommandBarViewController.swift", line.contains(#"NSTextField(string: "play.fill")"#) { continue }
+                if file == "PaneViewController.swift", line.contains(#"(sort.ascending ? " ▲" : " ▼")"#) { continue }
                 let range = NSRange(line.startIndex..<line.endIndex, in: line)
                 for regex in regexes {
                     XCTAssertNil(regex.firstMatch(in: line, range: range), "\(file):\(number + 1) contains a bare main-window UI literal: \(line)")
@@ -259,14 +268,79 @@ final class LocalizationCatalogTests: XCTestCase {
             }
         }
         XCTAssertTrue(keys.contains("Exit status: %1$lld%2$@%3$@"), "Missing formatted command status key.")
-        XCTAssertTrue(keys.contains("Visited entry count: %1$lld"), "Missing visited-entry count key.")
-        XCTAssertTrue(keys.contains("Result count: %1$lld"), "Missing search result count key.")
-        XCTAssertTrue(keys.contains("Command: %1$@"), "Missing command palette command label key.")
-        XCTAssertTrue(keys.contains("Shortcut: %1$@"), "Missing command palette shortcut label key.")
-        XCTAssertTrue(keys.contains("Run internal command %1$@"), "Missing accessible internal-command help key.")
+        XCTAssertTrue(keys.contains("Visited entry count: %lld"), "Missing visited-entry count key.")
+        XCTAssertTrue(keys.contains("Result count: %lld"), "Missing search result count key.")
+        XCTAssertTrue(keys.contains("Command: %@"), "Missing command palette command label key.")
+        XCTAssertTrue(keys.contains("Shortcut: %@"), "Missing command palette shortcut label key.")
+        XCTAssertTrue(keys.contains("Run internal command %@"), "Missing accessible internal-command help key.")
         XCTAssertTrue(keys.contains("%1$@: %2$@"), "Missing accessible result-label template.")
     }
 
+
+    /// `String(localized: "Text \(value)")` looks up the compiler-extracted key ("Text %@" / "Text %lld"),
+    /// never a positional key such as "Text %1$@", so each interpolated call site needs a non-positional catalog key.
+    func testInterpolatedLocalizationCallsitesHaveExtractedCatalogKeys() throws {
+        let sources = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("../../Sources").standardizedFileURL
+        let catalogURL = sources.appendingPathComponent("WscommanderApp/Localizable.xcstrings")
+        let catalog = try JSONSerialization.jsonObject(with: Data(contentsOf: catalogURL)) as! [String: Any]
+        let keys = Array((catalog["strings"] as! [String: Any]).keys)
+        let specifier = #"%(?:hh|h|ll|l|q|z|t|j)?[@dDiuUxXoOfFeEgGaAcCsSp]"#
+        var checked = 0
+        for directory in ["WscommanderApp", "WscommanderCore"] {
+            let directoryURL = sources.appendingPathComponent(directory)
+            for file in try FileManager.default.contentsOfDirectory(atPath: directoryURL.path) where file.hasSuffix(".swift") {
+                let source = Array(try String(contentsOf: directoryURL.appendingPathComponent(file), encoding: .utf8))
+                let marker = Array(#"String(localized: ""#)
+                var index = 0
+                while index + marker.count <= source.count {
+                    guard Array(source[index..<index + marker.count]) == marker else { index += 1; continue }
+                    index += marker.count
+                    guard let (segments, end) = interpolatedLiteral(source, from: index), segments.count > 1 else { continue }
+                    index = end
+                    let pattern = "^" + segments.map(NSRegularExpression.escapedPattern(for:)).joined(separator: specifier) + "$"
+                    let regex = try NSRegularExpression(pattern: pattern)
+                    let display = segments.joined(separator: "\\(…)")
+                    checked += 1
+                    XCTAssertTrue(keys.contains { regex.firstMatch(in: $0, range: NSRange($0.startIndex..., in: $0)) != nil },
+                                  "\(file): interpolated localization key missing (use %@/%lld, not %1$@): \(display)")
+                }
+            }
+        }
+        XCTAssertGreaterThan(checked, 100)
+    }
+
+    /// Parses a single-line Swift string literal starting after its opening quote; returns the literal text split at interpolations.
+    private func interpolatedLiteral(_ source: [Character], from start: Int) -> ([String], Int)? {
+        var segments = [""]
+        var index = start
+        while index < source.count {
+            let character = source[index]
+            if character == "\n" { return nil }
+            if character == "\"" { return (segments, index + 1) }
+            guard character == "\\", index + 1 < source.count else { segments[segments.count - 1].append(character); index += 1; continue }
+            let next = source[index + 1]
+            guard next == "(" else {
+                let escapes: [Character: Character] = ["n": "\n", "t": "\t", "\"": "\"", "\\": "\\", "'": "'", "0": "\0"]
+                segments[segments.count - 1].append(escapes[next] ?? next)
+                index += 2
+                continue
+            }
+            var depth = 1
+            var inString = false
+            index += 2
+            while index < source.count, depth > 0 {
+                let current = source[index]
+                if inString {
+                    if current == "\\" { index += 1 } else if current == "\"" { inString = false }
+                } else if current == "\"" { inString = true }
+                else if current == "(" { depth += 1 }
+                else if current == ")" { depth -= 1 }
+                index += 1
+            }
+            segments.append("")
+        }
+        return nil
+    }
 
     private func assertTranslated(_ localization: [String: Any], key: String, file: StaticString = #filePath, line: UInt = #line) throws {
         if let unit = localization["stringUnit"] as? [String: Any] {
@@ -281,6 +355,16 @@ final class LocalizationCatalogTests: XCTestCase {
     }
 
     private func localizedValues(_ object: Any) -> [String] {
+        // Substitution placeholders (%#@name@) expand to the substitution's own argument specifier.
+        if let localization = object as? [String: Any], let substitutions = localization["substitutions"] as? [String: Any] {
+            return localizedValues(localization.filter { $0.key != "substitutions" }).map { value in
+                substitutions.reduce(value) { result, item in
+                    guard let substitution = item.value as? [String: Any], let argument = substitution["argNum"] as? Int,
+                          let specifier = substitution["formatSpecifier"] as? String else { return result }
+                    return result.replacingOccurrences(of: "%#@\(item.key)@", with: "%\(argument)$\(specifier)")
+                }
+            }
+        }
         if let unit = object as? [String: Any], let value = unit["value"] as? String { return [value] }
         if let dictionary = object as? [String: Any] { return dictionary.values.flatMap(localizedValues) }
         if let array = object as? [Any] { return array.flatMap(localizedValues) }
@@ -303,6 +387,9 @@ final class LocalizationCatalogTests: XCTestCase {
     }
 
     private func hasPluralCategories(_ localization: [String: Any], required categories: Set<String>) -> Bool {
+        if let substitutions = localization["substitutions"] as? [String: Any] {
+            return substitutions.values.contains { ($0 as? [String: Any]).map { hasPluralCategories($0, required: categories) } ?? false }
+        }
         guard let variations = localization["variations"] as? [String: Any],
               let plural = variations["plural"] as? [String: Any] else { return false }
         return categories.isSubset(of: Set(plural.keys))

@@ -227,13 +227,13 @@ public enum SearchCriteriaError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidNameRegex(let message): return "The filename regular expression is invalid: \(message)"
-        case .invalidContentRegex(let message): return "The content regular expression is invalid: \(message)"
-        case .emptyContentQuery: return "The content search text cannot be empty."
-        case .invalidDateRange: return "The modified-date range is invalid."
-        case .invalidDepth: return "The maximum search depth cannot be negative."
-        case .invalidSizeRange: return "The minimum search size exceeds the maximum."
-        case .invalidTextEncoding(let url): return "Unable to decode text using the selected encoding: \(url.path)"
+        case .invalidNameRegex(let message): return String(localized: "The filename regular expression is invalid: \(message)", bundle: .main, comment: "Search criteria or template error.")
+        case .invalidContentRegex(let message): return String(localized: "The content regular expression is invalid: \(message)", bundle: .main, comment: "Search criteria or template error.")
+        case .emptyContentQuery: return String(localized: "The content search text cannot be empty.", bundle: .main, comment: "Search criteria or template error.")
+        case .invalidDateRange: return String(localized: "The modified-date range is invalid.", bundle: .main, comment: "Search criteria or template error.")
+        case .invalidDepth: return String(localized: "The maximum search depth cannot be negative.", bundle: .main, comment: "Search criteria or template error.")
+        case .invalidSizeRange: return String(localized: "The minimum search size exceeds the maximum.", bundle: .main, comment: "Search criteria or template error.")
+        case .invalidTextEncoding(let url): return String(localized: "Unable to decode text using the selected encoding: \(url.path)", bundle: .main, comment: "Search criteria or template error.")
         }
     }
 }
@@ -413,7 +413,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                     let modified = entry.modifiedAt ?? ((try? archiveURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast)
                     visited += 1
                     if entry.isEncrypted {
-                        issues.append(SearchWalkIssue(url: resultURL, message: "Encrypted archive entry was skipped."))
+                        issues.append(SearchWalkIssue(url: resultURL, message: String(localized: "Encrypted archive entry was skipped.", bundle: .main, comment: "Search criteria or template error.")))
                     }
                     var found = criteria.metadataMatches(
                         name: name, size: size, modifiedAt: modified,
@@ -850,9 +850,9 @@ public enum SearchTemplateError: Error, Equatable, LocalizedError {
 
     public var errorDescription: String? {
         switch self {
-        case .applicationSupportUnavailable: "Application Support is unavailable."
-        case .emptyName: "A search template must have a name."
-        case .unsupportedVersion(let version): "Search template version \(version) is not supported."
+        case .applicationSupportUnavailable: String(localized: "Application Support is unavailable.", bundle: .main, comment: "Search criteria or template error.")
+        case .emptyName: String(localized: "A search template must have a name.", bundle: .main, comment: "Search criteria or template error.")
+        case .unsupportedVersion(let version): String(localized: "Search template version \(version) is not supported.", bundle: .main, comment: "Search criteria or template error.")
         }
     }
 }

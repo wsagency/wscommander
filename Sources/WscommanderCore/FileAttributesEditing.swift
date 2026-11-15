@@ -270,17 +270,17 @@ public enum FileAttributesEditing {
         skipped: inout [String]
     ) {
         if changes.modificationDate != nil || changes.creationDate != nil {
-            skipped.append("Dates are not changed on a symbolic link unless followSymlinkTargets is enabled.")
+            skipped.append(String(localized: "Dates are not changed on a symbolic link unless followSymlinkTargets is enabled.", bundle: .main, comment: "File attribute editing note."))
         }
         if changes.tags != nil {
-            skipped.append("Finder tags are not changed on a symbolic link unless followSymlinkTargets is enabled.")
+            skipped.append(String(localized: "Finder tags are not changed on a symbolic link unless followSymlinkTargets is enabled.", bundle: .main, comment: "File attribute editing note."))
         }
         if changes.permissions != nil {
             let current = UInt16(initialInfo.st_mode & 0o7777)
             let change = changes.permissions!
             let next = (current | change.setMask) & ~change.clearMask
             if lchmod(url.path, mode_t(next)) != 0 {
-                skipped.append("Symbolic-link permissions are unsupported: \(CorePOSIXError(errno).localizedDescription)")
+                skipped.append(String(localized: "Symbolic-link permissions are unsupported: \(CorePOSIXError(errno).localizedDescription)", bundle: .main, comment: "File attribute editing note."))
             }
         }
         applyFlags(changes, to: url, info: initialInfo, follows: false, errors: &errors, skipped: &skipped)
@@ -305,7 +305,7 @@ public enum FileAttributesEditing {
         let status = follows ? chflags(url.path, flags) : lchflags(url.path, flags)
         guard status != 0 else { return }
         let message = CorePOSIXError(errno).localizedDescription
-        if !follows { skipped.append("Symbolic-link flags are unsupported: \(message)") }
+        if !follows { skipped.append(String(localized: "Symbolic-link flags are unsupported: \(message)", bundle: .main, comment: "File attribute editing note.")) }
         else { errors.append(message) }
     }
 

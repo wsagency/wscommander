@@ -142,7 +142,7 @@ public enum BatchRenameMask {
                 index = end
                 continue
             }
-            guard let close = chars[(index + 1)...].firstIndex(of: "]") else { throw BatchRenameMaskError("Unclosed placeholder at character \(index + 1).") }
+            guard let close = chars[(index + 1)...].firstIndex(of: "]") else { throw BatchRenameMaskError(String(localized: "Unclosed placeholder at character \(index + 1).", bundle: .main, comment: "Batch rename error.")) }
             let token = String(chars[(index + 1)..<close])
             let value: String
             switch token {
@@ -175,7 +175,7 @@ public enum BatchRenameMask {
                 if token.first == "N" || token.first == "E" {
                     let source = token.first == "N" ? name : fileExtension
                     value = try rangedValue(token.dropFirst(), source: source)
-                } else { throw BatchRenameMaskError("Unknown or malformed placeholder [\(token)].") }
+                } else { throw BatchRenameMaskError(String(localized: "Unknown or malformed placeholder [\(token)].", bundle: .main, comment: "Batch rename error.")) }
             }
             result += transform.apply(to: value)
             index = close + 1
@@ -185,9 +185,9 @@ public enum BatchRenameMask {
 
     private static func counterValue(_ spec: String, fallback: String, index: Int) throws -> String {
         let parts = spec.split(separator: ":", omittingEmptySubsequences: false)
-        guard parts.count <= 2 else { throw BatchRenameMaskError("Malformed counter placeholder [C\(spec)].") }
+        guard parts.count <= 2 else { throw BatchRenameMaskError(String(localized: "Malformed counter placeholder [C\(spec)].", bundle: .main, comment: "Batch rename error.")) }
         let width = parts.count == 2 ? Int(parts[1]) : 0
-        guard let width, width >= 0, width <= 64 else { throw BatchRenameMaskError("Malformed counter width in [C\(spec)].") }
+        guard let width, width >= 0, width <= 64 else { throw BatchRenameMaskError(String(localized: "Malformed counter width in [C\(spec)].", bundle: .main, comment: "Batch rename error.")) }
         let expression = String(parts[0])
         if expression.isEmpty {
             guard let value = Int64(fallback) else { return fallback }
@@ -204,7 +204,7 @@ public enum BatchRenameMask {
         }
         let pattern = #"^(-?\d+)?([+-]\d+)?$"#
         guard expression.range(of: pattern, options: .regularExpression) != nil else {
-            throw BatchRenameMaskError("Malformed counter placeholder [C\(spec)].")
+            throw BatchRenameMaskError(String(localized: "Malformed counter placeholder [C\(spec)].", bundle: .main, comment: "Batch rename error."))
         }
         let relativeOffset = expression.first == "+" || expression.first == "-"
         let splitAt = relativeOffset ? expression.startIndex : expression.dropFirst().firstIndex(where: { $0 == "+" || $0 == "-" })
@@ -213,11 +213,11 @@ public enum BatchRenameMask {
         let base: Int64
         if baseText.isEmpty { base = Int64(fallback) ?? 0 }
         else if let parsed = Int64(baseText) { base = parsed }
-        else { throw BatchRenameMaskError("Counter value is outside the supported range.") }
+        else { throw BatchRenameMaskError(String(localized: "Counter value is outside the supported range.", bundle: .main, comment: "Batch rename error.")) }
         let step = stepText.isEmpty ? 0 : (Int64(stepText) ?? 0)
         let (delta, multiplyOverflow) = step.multipliedReportingOverflow(by: Int64(relativeOffset ? 1 : index))
         let (value, addOverflow) = base.addingReportingOverflow(delta)
-        guard !multiplyOverflow, !addOverflow else { throw BatchRenameMaskError("Counter value is outside the supported range.") }
+        guard !multiplyOverflow, !addOverflow else { throw BatchRenameMaskError(String(localized: "Counter value is outside the supported range.", bundle: .main, comment: "Batch rename error.")) }
         let raw = String(value)
         let negative = raw.first == "-"
         let digits = negative ? String(raw.dropFirst()) : raw
@@ -248,7 +248,7 @@ public enum BatchRenameMask {
         let ns = text as NSString
         guard let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)),
               let firstRange = Range(match.range(at: 1), in: text), let start = Int(text[firstRange]) else {
-            throw BatchRenameMaskError("Malformed character range [\(spec)].")
+            throw BatchRenameMaskError(String(localized: "Malformed character range [\(spec)].", bundle: .main, comment: "Batch rename error."))
         }
         let chars = Array(source)
         func position(_ value: Int) -> Int { value < 0 ? chars.count + value : max(0, value - 1) }
@@ -262,7 +262,7 @@ public enum BatchRenameMask {
                 let endPosition = start < 0 && endpoint > 0 ? -endpoint : endpoint
                 endIndex = position(endPosition) + 1
             } else {
-                throw BatchRenameMaskError("Malformed character range [\(spec)].")
+                throw BatchRenameMaskError(String(localized: "Malformed character range [\(spec)].", bundle: .main, comment: "Batch rename error."))
             }
         } else if match.range(at: 3).location != NSNotFound {
             let count = Range(match.range(at: 3), in: text).flatMap { Int(text[$0]) } ?? 0
@@ -347,10 +347,10 @@ public enum BatchRenameEditedNames {
         var names = normalized.components(separatedBy: "\n")
         if normalized.hasSuffix("\n") { names.removeLast() }
         guard names.count == expectedCount else {
-            throw BatchRenameMaskError("Edited names contain \(names.count) line(s); exactly \(expectedCount) are required.")
+            throw BatchRenameMaskError(String(localized: "Edited names contain \(names.count) line(s); exactly \(expectedCount) are required.", bundle: .main, comment: "Batch rename error."))
         }
         if let invalid = names.first(where: { !BatchRenamePlanner.isValidName($0) }) {
-            throw BatchRenameMaskError("‘\(invalid)’ is not a valid single filename component.")
+            throw BatchRenameMaskError(String(localized: "‘\(invalid)’ is not a valid single filename component.", bundle: .main, comment: "Batch rename error."))
         }
         return names
     }
@@ -358,14 +358,14 @@ public enum BatchRenameEditedNames {
     public static func applying(_ names: [String], to plan: BatchRenamePlan) -> BatchRenamePlan {
         guard names.count == plan.pairs.count else {
             return BatchRenamePlan(pairs: plan.pairs, issues: plan.issues + [
-                BatchRenameIssue(kind: .invalidRules, pairIndices: Array(plan.pairs.indices), message: "Edited name count must match the selected item count.")
+                BatchRenameIssue(kind: .invalidRules, pairIndices: Array(plan.pairs.indices), message: String(localized: "Edited name count must match the selected item count.", bundle: .main, comment: "Batch rename error."))
             ])
         }
         var issues = plan.issues.filter { $0.kind != .invalidName }
         var pairs = plan.pairs
         for index in names.indices {
             guard BatchRenamePlanner.isValidName(names[index]) else {
-                issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: "‘\(names[index])’ is not a valid single filename component."))
+                issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: String(localized: "‘\(names[index])’ is not a valid single filename component.", bundle: .main, comment: "Batch rename error.")))
                 continue
             }
             pairs[index] = BatchRenamePair(source: pairs[index].source, newName: names[index])
@@ -381,14 +381,14 @@ public enum BatchRenamePlanner {
     /// the counter is appended before the separately transformed extension.
     public static func makePlan(selection: [URL], rules: BatchRenameRules) -> BatchRenamePlan {
         guard !selection.isEmpty else {
-            return BatchRenamePlan(pairs: [], issues: [BatchRenameIssue(kind: .emptySelection, pairIndices: [], message: "Select one or more items to rename.")])
+            return BatchRenamePlan(pairs: [], issues: [BatchRenameIssue(kind: .emptySelection, pairIndices: [], message: String(localized: "Select one or more items to rename.", bundle: .main, comment: "Batch rename error."))])
         }
 
         var issues: [BatchRenameIssue] = []
         let maskUsesCounter = rules.nameMask?.contains("[C") == true || rules.extensionMask?.contains("[C") == true
         let counter = rules.counter ?? (maskUsesCounter ? BatchRenameCounter() : nil)
         if let counter, !(0...maximumCounterWidth).contains(counter.zeroPaddingWidth) {
-            issues.append(BatchRenameIssue(kind: .invalidRules, pairIndices: Array(selection.indices), message: "Counter padding width must be between 0 and \(maximumCounterWidth)."))
+            issues.append(BatchRenameIssue(kind: .invalidRules, pairIndices: Array(selection.indices), message: String(localized: "Counter padding width must be between 0 and \(maximumCounterWidth).", bundle: .main, comment: "Batch rename error.")))
         }
         let paddingWidth = counter.map { (0...maximumCounterWidth).contains($0.zeroPaddingWidth) ? $0.zeroPaddingWidth : 0 } ?? 0
         var counterValues: [String?] = Array(repeating: nil, count: selection.count)
@@ -408,7 +408,7 @@ public enum BatchRenamePlanner {
                 let (increment, multiplyOverflow) = counter.step.multipliedReportingOverflow(by: offset)
                 let (value, addOverflow) = counter.start.addingReportingOverflow(increment)
                 if multiplyOverflow || addOverflow {
-                    issues.append(BatchRenameIssue(kind: .invalidRules, pairIndices: [index], message: "The selected counter range exceeds the supported integer range."))
+                    issues.append(BatchRenameIssue(kind: .invalidRules, pairIndices: [index], message: String(localized: "The selected counter range exceeds the supported integer range.", bundle: .main, comment: "Batch rename error.")))
                     continue
                 }
                 counterValues[index] = padded(value, width: paddingWidth)
@@ -456,7 +456,7 @@ public enum BatchRenamePlanner {
             transformedExtension = rules.extensionTransform.apply(to: transformedExtension)
             let newName = hasExtension ? transformedBase + "." + transformedExtension : transformedBase
             if !isValidName(newName) {
-                issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: "‘\(newName)’ is not a valid single filename component."))
+                issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: String(localized: "‘\(newName)’ is not a valid single filename component.", bundle: .main, comment: "Batch rename error.")))
             }
             pairs.append(BatchRenamePair(source: source, newName: newName))
         }
@@ -601,23 +601,23 @@ public struct BatchRenameExecutor: Sendable {
     public func validate(_ plan: BatchRenamePlan) -> [BatchRenameIssue] {
         var issues = plan.issues
         guard !plan.pairs.isEmpty else {
-            if issues.isEmpty { issues.append(BatchRenameIssue(kind: .emptySelection, pairIndices: [], message: "There are no rename pairs to apply.")) }
+            if issues.isEmpty { issues.append(BatchRenameIssue(kind: .emptySelection, pairIndices: [], message: String(localized: "There are no rename pairs to apply.", bundle: .main, comment: "Batch rename error."))) }
             return issues
         }
 
         let sourceURLs = plan.pairs.map(\.source)
         for i in sourceURLs.indices {
             if sourceURLs[..<i].contains(sourceURLs[i]) {
-                issues.append(BatchRenameIssue(kind: .duplicateSource, pairIndices: [i], message: "The same source item appears more than once in the selection."))
+                issues.append(BatchRenameIssue(kind: .duplicateSource, pairIndices: [i], message: String(localized: "The same source item appears more than once in the selection.", bundle: .main, comment: "Batch rename error.")))
             }
         }
         for (index, pair) in plan.pairs.enumerated() where !BatchRenamePlanner.isValidName(pair.newName) {
-            issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: "‘\(pair.newName)’ is not a valid single filename component."))
+            issues.append(BatchRenameIssue(kind: .invalidName, pairIndices: [index], message: String(localized: "‘\(pair.newName)’ is not a valid single filename component.", bundle: .main, comment: "Batch rename error.")))
         }
 
         let parent = plan.pairs[0].source.deletingLastPathComponent().standardizedFileURL
         if plan.pairs.contains(where: { $0.source.deletingLastPathComponent().standardizedFileURL != parent || $0.destination.deletingLastPathComponent().standardizedFileURL != parent }) {
-            issues.append(BatchRenameIssue(kind: .differentDirectory, pairIndices: Array(plan.pairs.indices), message: "All selected items and targets must be in the same directory."))
+            issues.append(BatchRenameIssue(kind: .differentDirectory, pairIndices: Array(plan.pairs.indices), message: String(localized: "All selected items and targets must be in the same directory.", bundle: .main, comment: "Batch rename error.")))
             return uniqueIssues(issues)
         }
 
@@ -626,21 +626,21 @@ public struct BatchRenameExecutor: Sendable {
             let name = plan.pairs[i].newName
             let duplicates = plan.pairs.indices.filter { $0 < i && namesEqual(name, plan.pairs[$0].newName, caseSensitive: caseSensitive) }
             if !duplicates.isEmpty {
-                issues.append(BatchRenameIssue(kind: .duplicateTarget, pairIndices: duplicates + [i], message: "Two selected items would have the same target name on this volume."))
+                issues.append(BatchRenameIssue(kind: .duplicateTarget, pairIndices: duplicates + [i], message: String(localized: "Two selected items would have the same target name on this volume.", bundle: .main, comment: "Batch rename error.")))
             }
         }
 
         let entries: [URL]
         do { entries = try fileSystem.listEntries(in: parent) }
         catch {
-            issues.append(BatchRenameIssue(kind: .unreadableDirectory, pairIndices: Array(plan.pairs.indices), message: "Could not inspect the target directory: \(error.localizedDescription)"))
+            issues.append(BatchRenameIssue(kind: .unreadableDirectory, pairIndices: Array(plan.pairs.indices), message: String(localized: "Could not inspect the target directory: \(error.localizedDescription)", bundle: .main, comment: "Batch rename error.")))
             return uniqueIssues(issues)
         }
 
         for (index, pair) in plan.pairs.enumerated() {
             do { _ = try fileSystem.identity(of: pair.source) }
             catch {
-                issues.append(BatchRenameIssue(kind: .missingSource, pairIndices: [index], message: "The selected source is unavailable: \(error.localizedDescription)"))
+                issues.append(BatchRenameIssue(kind: .missingSource, pairIndices: [index], message: String(localized: "The selected source is unavailable: \(error.localizedDescription)", bundle: .main, comment: "Batch rename error.")))
             }
         }
 
@@ -651,7 +651,7 @@ public struct BatchRenameExecutor: Sendable {
                     namesEqual(entry.lastPathComponent, selected.source.lastPathComponent, caseSensitive: caseSensitive)
                 }
                 if !selectedEntry {
-                    issues.append(BatchRenameIssue(kind: .existingDestination, pairIndices: [index], message: "A target named ‘\(pair.newName)’ already exists outside the selection."))
+                    issues.append(BatchRenameIssue(kind: .existingDestination, pairIndices: [index], message: String(localized: "A target named ‘\(pair.newName)’ already exists outside the selection.", bundle: .main, comment: "Batch rename error.")))
                     break
                 }
             }
@@ -670,7 +670,7 @@ public struct BatchRenameExecutor: Sendable {
         if Task.isCancelled { return cancelledReport(plan) }
         guard issues.isEmpty else {
             return BatchRenameReport(
-                items: plan.pairs.map { FileOperationItemResult(source: $0.source, destination: $0.destination, outcome: .failed("Validation failed; no items were changed.")) },
+                items: plan.pairs.map { FileOperationItemResult(source: $0.source, destination: $0.destination, outcome: .failed(String(localized: "Validation failed; no items were changed.", bundle: .main, comment: "Batch rename error."))) },
                 validationIssues: issues,
                 wasCancelled: false
             )
@@ -755,12 +755,12 @@ public struct BatchRenameExecutor: Sendable {
                 return FileOperationItemResult(source: pair.source, destination: pair.destination, outcome: .completed)
             }
             if let location = partialLocations[index] {
-                return FileOperationItemResult(source: pair.source, destination: location, outcome: .partialOutput(location, "Batch rename \(wasCancelled ? "was cancelled" : "failed") and rollback could not restore the original name (\(failure.localizedDescription))."))
+                return FileOperationItemResult(source: pair.source, destination: location, outcome: .partialOutput(location, wasCancelled ? String(localized: "Batch rename was cancelled and rollback could not restore the original name (\(failure.localizedDescription)).", bundle: .main, comment: "Batch rename error.") : String(localized: "Batch rename failed and rollback could not restore the original name (\(failure.localizedDescription)).", bundle: .main, comment: "Batch rename error.")))
             }
             if wasCancelled {
                 return FileOperationItemResult(source: pair.source, destination: pair.destination, outcome: .cancelled)
             }
-            let detail = index == failedIndex ? failure.localizedDescription : "Batch rename was stopped during \(failurePhase.rawValue); the original name was restored or left unchanged."
+            let detail = index == failedIndex ? failure.localizedDescription : String(localized: "Batch rename was stopped during \(failurePhase.rawValue); the original name was restored or left unchanged.", bundle: .main, comment: "Batch rename error.")
             return FileOperationItemResult(source: pair.source, destination: pair.destination, outcome: .failed(detail))
         }
         return BatchRenameReport(items: results, validationIssues: [], wasCancelled: wasCancelled)
@@ -797,7 +797,7 @@ private struct BatchRenameFileSystemError: LocalizedError {
 
 private struct BatchRenameSourceChanged: LocalizedError {
     let url: URL
-    var errorDescription: String? { "The selected source changed during batch rename: \(url.path)" }
+    var errorDescription: String? { String(localized: "The selected source changed during batch rename: \(url.path)", bundle: .main, comment: "Batch rename error.") }
 }
 
 private enum BatchRenameInternalError: Error {

@@ -204,29 +204,29 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
     public var errorDescription: String? {
         switch self {
         case .authenticationFailed:
-            return "Remote authentication failed."
+            return String(localized: "Remote authentication failed.", bundle: .main, comment: "Remote file system error.")
         case .notFound(let path):
-            return "Remote path not found: \(path)"
+            return String(localized: "Remote path not found: \(path)", bundle: .main, comment: "Remote file system error.")
         case .permissionDenied(let path):
-            return "Permission denied for remote path: \(path)"
+            return String(localized: "Permission denied for remote path: \(path)", bundle: .main, comment: "Remote file system error.")
         case .connectionLost(let reason):
-            return "Remote connection lost: \(reason)"
+            return String(localized: "Remote connection lost: \(reason)", bundle: .main, comment: "Remote file system error.")
         case .processLaunchFailed(let reason):
-            return "Could not start the SSH/SFTP process: \(reason)"
+            return String(localized: "Could not start the SSH/SFTP process: \(reason)", bundle: .main, comment: "Remote file system error.")
         case .certificateRejected(let reason):
-            return "Remote TLS certificate rejected: \(reason)"
+            return String(localized: "Remote TLS certificate rejected: \(reason)", bundle: .main, comment: "Remote file system error.")
         case .hostKeyRejected(let reason):
-            return "SSH host key rejected: \(reason)"
+            return String(localized: "SSH host key rejected: \(reason)", bundle: .main, comment: "Remote file system error.")
         case .hostKeyChanged(let reason):
-            return "SSH HOST KEY CHANGED. Connection refused and saved key was not replaced.\n\(reason)"
+            return String(localized: "SSH HOST KEY CHANGED. Connection refused and saved key was not replaced.\n\(reason)", bundle: .main, comment: "Remote file system error.")
         case .hostKeyConfirmationRequired(let host, let port):
-            return "The SSH host key for \(host):\(port) is not trusted yet."
+            return String(localized: "The SSH host key for \(host):\(port) is not trusted yet.", bundle: .main, comment: "Remote file system error.")
         case .conflict(let path):
-            return "Remote or local destination already exists: \(path)"
+            return String(localized: "Remote or local destination already exists: \(path)", bundle: .main, comment: "Remote file system error.")
         case .invalidResponse(let reason):
-            return "Invalid remote protocol response: \(reason)"
+            return String(localized: "Invalid remote protocol response: \(reason)", bundle: .main, comment: "Remote file system error.")
         case .unsupported(let reason):
-            return "Unsupported remote operation: \(reason)"
+            return String(localized: "Unsupported remote operation: \(reason)", bundle: .main, comment: "Remote file system error.")
         case .io(let reason):
             return reason
         }
@@ -330,7 +330,7 @@ public struct KeychainRemoteCredentialStore: RemoteCredentialStore {
             throw keychainError(status)
         }
         guard let data = result as? Data, let password = String(data: data, encoding: .utf8) else {
-            throw RemoteFileSystemError.io("The Keychain password is not valid UTF-8.")
+            throw RemoteFileSystemError.io(String(localized: "The Keychain password is not valid UTF-8.", bundle: .main, comment: "Remote file system error."))
         }
         return password
     }
@@ -372,6 +372,6 @@ public struct KeychainRemoteCredentialStore: RemoteCredentialStore {
     }
 
     private func keychainError(_ status: OSStatus) -> RemoteFileSystemError {
-        .io("Keychain operation failed with status \(status).")
+        .io(String(localized: "Keychain operation failed with status \(status).", bundle: .main, comment: "Remote file system error."))
     }
 }

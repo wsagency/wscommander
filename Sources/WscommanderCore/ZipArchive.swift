@@ -22,17 +22,17 @@ public enum ZipArchiveError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidArchive(let reason):
-            return "Invalid ZIP archive: \(reason)"
+            return String(localized: "Invalid ZIP archive: \(reason)", bundle: .main, comment: "ZIP archive error.")
         case .encrypted(let path):
-            return "Encrypted ZIP entry is not supported: \(path)"
+            return String(localized: "Encrypted ZIP entry is not supported: \(path)", bundle: .main, comment: "ZIP archive error.")
         case .unsupportedMethod(let method):
-            return "Unsupported ZIP compression method: \(method)"
+            return String(localized: "Unsupported ZIP compression method: \(method)", bundle: .main, comment: "ZIP archive error.")
         case .crcMismatch(let path):
-            return "CRC-32 mismatch for ZIP entry: \(path)"
+            return String(localized: "CRC-32 mismatch for ZIP entry: \(path)", bundle: .main, comment: "ZIP archive error.")
         case .unsafePath(let path):
-            return "Unsafe ZIP entry path: \(path)"
+            return String(localized: "Unsafe ZIP entry path: \(path)", bundle: .main, comment: "ZIP archive error.")
         case .conflict(let url):
-            return "Destination already exists: \(url.path)"
+            return String(localized: "Destination already exists: \(url.path)", bundle: .main, comment: "ZIP archive error.")
         case .io(let message):
             return message
         }
@@ -740,7 +740,7 @@ public enum ZipArchiveWriter {
                     ? FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil, options: [])
                     : nil
                 guard !includeSubdirectories || enumerator != nil else {
-                    throw ZipArchiveError.io("Cannot enumerate \(root.path)")
+                    throw ZipArchiveError.io(String(localized: "Cannot enumerate \(root.path)", bundle: .main, comment: "ZIP archive error."))
                 }
                 let resolvedRoot = root.resolvingSymlinksInPath().path
                 files.append((root, root.lastPathComponent + "/", true))
@@ -846,7 +846,7 @@ public enum ZipArchiveWriter {
                       (openedInfo.st_mode & S_IFMT) == S_IFREG,
                       openedInfo.st_dev == fileInfo.st_dev,
                       openedInfo.st_ino == fileInfo.st_ino else {
-                    throw ZipArchiveError.io("Source changed while creating archive.")
+                    throw ZipArchiveError.io(String(localized: "Source changed while creating archive.", bundle: .main, comment: "ZIP archive error."))
                 }
 
                 let bufferSize = 65_536

@@ -461,7 +461,7 @@ public struct LocalFileOperations: FileOperations {
                 if source.standardizedFileURL == destination.standardizedFileURL {
                     let outcome: FileOperationOutcome
                     switch item.kind {
-                    case .copy: outcome = .failed("Source and destination are the same item.")
+                    case .copy: outcome = .failed(String(localized: "Source and destination are the same item.", bundle: .main, comment: "File operation item failure."))
                     default: outcome = .completed
                     }
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
@@ -469,7 +469,7 @@ public struct LocalFileOperations: FileOperations {
                 if pathExists(destination), let sourceInfo, let alias = try directoryEntryAlias(source, destination, sourceInfo: sourceInfo) {
                     switch (alias, item.kind) {
                     case (.sameName, .copy), (.caseOnly, .copy):
-                        return FileOperationItemResult(source: source, destination: destination, outcome: .failed("Source and destination are the same item."))
+                        return FileOperationItemResult(source: source, destination: destination, outcome: .failed(String(localized: "Source and destination are the same item.", bundle: .main, comment: "File operation item failure.")))
                     case (.sameName, _):
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                     case (.caseOnly, _):
@@ -541,12 +541,12 @@ public struct LocalFileOperations: FileOperations {
                             guard try copiedContentMatches(source, output) else {
                                 try? FileManager.default.removeItem(at: output)
                                 return FileOperationItemResult(source: source, destination: destination,
-                                                              outcome: .failed("SHA-256 verification failed; the destination was not accepted."))
+                                                              outcome: .failed(String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure.")))
                             }
                         } catch {
                             try? FileManager.default.removeItem(at: output)
                             return FileOperationItemResult(source: source, destination: destination,
-                                                          outcome: .failed("SHA-256 verification could not complete: \(error.localizedDescription)"))
+                                                          outcome: .failed(String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
                         }
                     }
                     if replacementDestination != nil,
@@ -554,7 +554,7 @@ public struct LocalFileOperations: FileOperations {
                         return FileOperationItemResult(
                             source: source,
                             destination: destination,
-                            outcome: .partialOutput(backup, "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).")
+                            outcome: .partialOutput(backup, String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                         )
                     }
                 } catch let failure as CopyFailure {
@@ -585,7 +585,7 @@ public struct LocalFileOperations: FileOperations {
                             return FileOperationItemResult(
                                 source: source,
                                 destination: destination,
-                                outcome: .partialOutput(backup, "Move replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).")
+                                outcome: .partialOutput(backup, String(localized: "Move replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                             )
                         }
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
@@ -608,12 +608,12 @@ public struct LocalFileOperations: FileOperations {
                             guard try copiedContentMatches(source, output) else {
                                 try? FileManager.default.removeItem(at: output)
                                 return FileOperationItemResult(source: source, destination: destination,
-                                                              outcome: .failed("SHA-256 verification failed; the source was kept."))
+                                                              outcome: .failed(String(localized: "SHA-256 verification failed; the source was kept.", bundle: .main, comment: "File operation item failure.")))
                             }
                         } catch {
                             try? FileManager.default.removeItem(at: output)
                             return FileOperationItemResult(source: source, destination: destination,
-                                                          outcome: .failed("SHA-256 verification could not complete: \(error.localizedDescription)"))
+                                                          outcome: .failed(String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
                         }
                     }
                     if replacementDestination != nil,
@@ -621,7 +621,7 @@ public struct LocalFileOperations: FileOperations {
                         return FileOperationItemResult(
                             source: source,
                             destination: destination,
-                            outcome: .partialOutput(backup, "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).")
+                            outcome: .partialOutput(backup, String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                         )
                     }
                 } catch {
@@ -630,10 +630,10 @@ public struct LocalFileOperations: FileOperations {
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 }
                 if Task.isCancelled {
-                    return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, "Copy completed, but the source was kept because the move was cancelled before source removal."))
+                    return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, String(localized: "Copy completed, but the source was kept because the move was cancelled before source removal.", bundle: .main, comment: "File operation item failure.")))
                 }
                 do { try removeNode(source) }
-                catch { return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, "Copy completed, but source removal failed: \(error.localizedDescription)")) }
+                catch { return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, String(localized: "Copy completed, but source removal failed: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))) }
             case .createDirectory:
                 guard let destination = item.destination else { throw OperationFailure.invalidRequest }
                 try makeDirectory(destination, mode: 0o755)
@@ -719,7 +719,7 @@ public struct LocalFileOperations: FileOperations {
 
     private func partialOrFailure(_ error: Error, output: URL?) -> FileOperationOutcome {
         if Task.isCancelled {
-            if let output, pathExists(output) { return .partialOutput(output, "Operation cancelled. Partial output was retained at \(output.path).") }
+            if let output, pathExists(output) { return .partialOutput(output, String(localized: "Operation cancelled. Partial output was retained at \(output.path).", bundle: .main, comment: "File operation item failure.")) }
             return .cancelled
         }
         if let output, pathExists(output) { return .partialOutput(output, error.localizedDescription) }
@@ -727,7 +727,7 @@ public struct LocalFileOperations: FileOperations {
     }
     private func replacementFailure(_ destination: URL, error: Error) -> FileOperationOutcome {
         if Task.isCancelled { return .cancelled }
-        return .failed("Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)")
+        return .failed(String(localized: "Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))
     }
 
     private func isUbiquitousSource(_ source: URL) -> Bool {
@@ -1125,7 +1125,7 @@ public struct LocalFileOperations: FileOperations {
         guard renameExclusive(temporary, to: source) == 0 else {
             throw PartialCaseRenameFailure(
                 stagingURL: temporary,
-                reason: "Case-only rename failed (\(String(cString: strerror(destinationError)))) and restoring the original name also failed (\(String(cString: strerror(errno))))."
+                reason: String(localized: "Case-only rename failed (\(String(cString: strerror(destinationError)))) and restoring the original name also failed (\(String(cString: strerror(errno)))).", bundle: .main, comment: "File operation item failure.")
             )
         }
         throw CorePOSIXError(code: destinationError, path: destination.path)
@@ -1311,7 +1311,7 @@ public struct LocalFileOperations: FileOperations {
 private struct CopyFailure: LocalizedError {
     let error: Error
     let partialDirectory: URL
-    var errorDescription: String? { "\(error.localizedDescription); partial directory retained at \(partialDirectory.path)" }
+    var errorDescription: String? { String(localized: "\(error.localizedDescription); partial directory retained at \(partialDirectory.path)", bundle: .main, comment: "File operation item failure.") }
 }
 private struct PartialCaseRenameFailure: LocalizedError {
     let stagingURL: URL

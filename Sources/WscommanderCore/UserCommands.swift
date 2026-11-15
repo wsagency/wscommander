@@ -65,10 +65,10 @@ public enum UserCommandsError: Error, LocalizedError, Sendable, Equatable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidEntry: return "A user command must have a nonempty title."
-        case .invalidIndex(let index): return "The user-command index is out of range: \(index)."
-        case .unsupportedSchemaVersion(let version): return "Unsupported user-command schema version: \(version)."
-        case .invalidDocument: return "The user-command document is invalid."
+        case .invalidEntry: return String(localized: "A user command must have a nonempty title.", bundle: .main, comment: "User command error.")
+        case .invalidIndex(let index): return String(localized: "The user-command index is out of range: \(index).", bundle: .main, comment: "User command error.")
+        case .unsupportedSchemaVersion(let version): return String(localized: "Unsupported user-command schema version: \(version).", bundle: .main, comment: "User command error.")
+        case .invalidDocument: return String(localized: "The user-command document is invalid.", bundle: .main, comment: "User command error.")
         }
     }
 }

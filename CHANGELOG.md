@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Localized remaining English UI and Core error text (pane loading/remote states, command-line cd and operation results, user commands, selection utilities, key names, settings search terms, and file-operation, archive, remote, search, settings, batch-rename, and SSH errors) with Croatian translations; re-keyed interpolated catalog entries to the compiler-extracted `%@`/`%lld` form so they resolve at runtime, added a regression test for that, moved multi-count plural entries to substitutions, and updated Directory Tree and Show Only Selected check marks by command ID instead of English menu titles.
 - Added Left Drive List (⌥F1) and Right Drive List (⌥F2) commands to open either pane's volume and recent-location menu.
 - Added composable per-operation pause/resume/cancel and queued removal, per-operation byte-rate reporting, Operations-row and destination-pane transfer controls, and Copy/Move toolbar activity indicators.
 - Restart the FIFO scheduler after removing an individually paused queued operation, for both file and pane queues.

@@ -99,17 +99,17 @@ public final class UserCommandBarViewController: NSViewController {
         if case .shell(let command) = entry.kind { tokens.formUnion(Self.parameterTokens(in: command)) }
         if !tokens.isEmpty {
             guard let providedContext else {
-                onStatus?("Command parameters require a local pane context.")
+                onStatus?(String(localized: "Command parameters require a local pane context.", comment: "User command status."))
                 return
             }
             guard !tokens.contains(where: { Self.isParameterUnavailable($0, in: providedContext) }) else {
-                onStatus?("One or more requested parameters are unavailable for the active pane selection.")
+                onStatus?(String(localized: "One or more requested parameters are unavailable for the active pane selection.", comment: "User command status."))
                 return
             }
         }
         if case .openApplication = entry.kind {
             guard let providedContext, !providedContext.selectedPaths.isEmpty else {
-                onStatus?("Select local files before opening an application.")
+                onStatus?(String(localized: "Select local files before opening an application.", comment: "User command status."))
                 return
             }
         }
@@ -123,7 +123,7 @@ public final class UserCommandBarViewController: NSViewController {
                 do {
                     let result = try await CommandLineInterpreter.execute(command: command + (parameters.isEmpty ? "" : " " + parameters), workingDirectory: working)
                     let output = [result.standardOutput, result.standardError].filter { !$0.isEmpty }.joined(separator: "\n")
-                    await MainActor.run { self?.onStatus?(output.isEmpty ? "Exit status: \(result.exitStatus)" : "\(output)\nExit status: \(result.exitStatus)") }
+                    await MainActor.run { self?.onStatus?(output.isEmpty ? String(localized: "Exit status: \(result.exitStatus)", comment: "User command shell result status.") : String(localized: "\(output)\nExit status: \(result.exitStatus)", comment: "User command shell result status.")) }
                 } catch {
                     await MainActor.run { self?.onStatus?(error.localizedDescription) }
                 }
@@ -132,7 +132,7 @@ public final class UserCommandBarViewController: NSViewController {
             let appURL = URL(fileURLWithPath: bundlePath, isDirectory: true)
             let urls = context.selectedPaths.map { URL(fileURLWithPath: $0) }
             applicationLauncher.open(urls, withApplicationAt: appURL) { [weak self] error in
-                if let error { DispatchQueue.main.async { self?.onStatus?("Could not open application: \(error.localizedDescription)") } }
+                if let error { DispatchQueue.main.async { self?.onStatus?(String(localized: "Could not open application: \(error.localizedDescription)", comment: "User command status.")) } }
             }
         case .internalCommand(let identifier): onInternalCommand?(identifier)
         }

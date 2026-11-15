@@ -24,7 +24,7 @@ public enum ListingExportError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .invalidSelectionEncoding(let url): return "The selection file is not valid UTF-8: \(url.path)"
+        case .invalidSelectionEncoding(let url): return String(localized: "The selection file is not valid UTF-8: \(url.path)", bundle: .main, comment: "Selection file error.")
         }
     }
 }

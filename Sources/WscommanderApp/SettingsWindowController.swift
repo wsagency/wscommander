@@ -162,13 +162,13 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             return
         }
         let terms: [String: String] = [
-            "general": "startup locations hidden files confirmations destructive quick search filter select",
-            "panels": "font size density date icons directories sorting case sensitivity custom columns metadata Finder tags iCloud permissions",
-            "operations": "verify checksum clone trash permanent delete confirmation",
-            "viewer-editor-terminal": "viewer editor terminal bundle application F3 F4",
-            "keyboard": "shortcut key binding preset command conflict",
-            "remote": "TLS FTP SFTP connect read write timeout",
-            "advanced": "logging level reset"
+            "general": String(localized: "startup locations hidden files confirmations destructive quick search filter select", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "panels": String(localized: "font size density date icons directories sorting case sensitivity custom columns metadata Finder tags iCloud permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "operations": String(localized: "verify checksum clone trash permanent delete confirmation", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "keyboard": String(localized: "shortcut key binding preset command conflict", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "remote": String(localized: "TLS FTP SFTP connect read write timeout", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "advanced": String(localized: "logging level reset", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms.")
         ]
         if let item = tabs.tabViewItems.first(where: {
             let id = $0.identifier as? String ?? ""
@@ -326,7 +326,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             updated.panels.fontName = fontName
             changed = [.panels]
         case "panels.fontSize":
-            guard let value = doubleValue(sender), (8...32).contains(value) else { showError("Font size must be between 8 and 32 points."); return }
+            guard let value = doubleValue(sender), (8...32).contains(value) else { showError(String(localized: "Font size must be between 8 and 32 points.", comment: "Settings validation error.")); return }
             updated.panels.fontSize = value
             changed = [.panels]
         case "panels.rowDensity":

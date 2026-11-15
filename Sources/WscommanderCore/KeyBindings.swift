@@ -123,14 +123,14 @@ public struct KeyBindingConflict: Equatable, Sendable {
 
 public enum KeyBindingAnalyzer {
     public static let macOSReservedBindings: [ReservedKeyBinding] = [
-        ReservedKeyBinding(binding: KeyBinding(key: .space, modifiers: [.command]), reason: "Spotlight search"),
-        ReservedKeyBinding(binding: KeyBinding(key: .tab, modifiers: [.command]), reason: "Application switching"),
-        ReservedKeyBinding(binding: KeyBinding(key: .escape, modifiers: [.command, .option]), reason: "Force Quit"),
-        ReservedKeyBinding(binding: KeyBinding(key: .character("3"), modifiers: [.command, .shift]), reason: "Screenshot to file"),
-        ReservedKeyBinding(binding: KeyBinding(key: .character("4"), modifiers: [.command, .shift]), reason: "Screenshot selection"),
-        ReservedKeyBinding(binding: KeyBinding(key: .character("5"), modifiers: [.command, .shift]), reason: "Screenshot controls"),
-        ReservedKeyBinding(binding: KeyBinding(key: .function(2), modifiers: [.control]), reason: "Keyboard focus on menu bar"),
-        ReservedKeyBinding(binding: KeyBinding(key: .function(3), modifiers: [.control]), reason: "Keyboard focus on Dock")
+        ReservedKeyBinding(binding: KeyBinding(key: .space, modifiers: [.command]), reason: String(localized: "Spotlight search", bundle: .main, comment: "macOS system shortcut that a key binding conflicts with.")),
+        ReservedKeyBinding(binding: KeyBinding(key: .tab, modifiers: [.command]), reason: String(localized: "Application switching", bundle: .main, comment: "macOS system shortcut that a key binding conflicts with.")),
+        ReservedKeyBinding(binding: KeyBinding(key: .escape, modifiers: [.command, .option]), reason: String(localized: "Force Quit", bundle: .main, comment: "macOS system shortcut that a key binding conflicts with.")),
+        ReservedKeyBinding(binding: KeyBinding(key: .character("3"), modifiers: [.command, .shift]), reason: String(localized: "Screenshot to file", bundle: .main, comment: "macOS system shortcut that a key binding conflicts with.")),
+        ReservedKeyBinding(binding: KeyBinding(key: .character("4"), modifiers: [.command, .shift]), reason: String(localized: "Screenshot selection", bundle: .main, comment: "macOS system shortcut that a key binding conflicts with.")),
+        ReservedKeyBinding(binding: KeyBinding(key: .character("5"), modifiers: [.command, .shift]), reason: String(localized: "Screenshot controls", bundle: .main, comment: "macOS system shortcut that a key binding conflicts with.")),
+        ReservedKeyBinding(binding: KeyBinding(key: .function(2), modifiers: [.control]), reason: String(localized: "Keyboard focus on menu bar", bundle: .main, comment: "macOS system shortcut that a key binding conflicts with.")),
+        ReservedKeyBinding(binding: KeyBinding(key: .function(3), modifiers: [.control]), reason: String(localized: "Keyboard focus on Dock", bundle: .main, comment: "macOS system shortcut that a key binding conflicts with."))
     ]
 
     public static func conflicts(

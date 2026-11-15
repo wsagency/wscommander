@@ -19,7 +19,7 @@ public actor NestedArchiveCache {
             return cached
         }
         guard materialized.count < Self.maximumArchiveCount else {
-            throw ProcessGroupRunnerError.failed("The nested archive session cache is full.")
+            throw ProcessGroupRunnerError.failed(String(localized: "The nested archive session cache is full.", bundle: .main, comment: "Nested archive error."))
         }
 
         let root = try storage.rootDirectory()
@@ -45,7 +45,7 @@ public actor NestedArchiveCache {
         let extractedURL = stage.appendingPathComponent(entryPath)
         var info = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: extractedURL.path, isDirectory: &info), !info.boolValue else {
-            throw ProcessGroupRunnerError.failed("The nested archive entry is not a regular file.")
+            throw ProcessGroupRunnerError.failed(String(localized: "The nested archive entry is not a regular file.", bundle: .main, comment: "Nested archive error."))
         }
         let nestedFormat = try ArchiveFormat.detect(at: extractedURL)
         let externalBackend = try ArchiveBackendRegistry.shared.backend(at: extractedURL)
@@ -56,7 +56,7 @@ public actor NestedArchiveCache {
         let archiveSize = (attributes[.size] as? NSNumber)?.uint64Value ?? 0
         guard archiveSize <= Self.maximumArchiveBytes,
               bytesUsed <= Self.maximumCacheBytes - archiveSize else {
-            throw ProcessGroupRunnerError.failed("The nested archive exceeds the session cache size limit.")
+            throw ProcessGroupRunnerError.failed(String(localized: "The nested archive exceeds the session cache size limit.", bundle: .main, comment: "Nested archive error."))
         }
 
         let cacheURL = root.appendingPathComponent("archive-\(UUID().uuidString)-\(extractedURL.lastPathComponent)")

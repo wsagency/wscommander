@@ -105,7 +105,7 @@ public struct PaneFileOperations: Sendable {
             switch operation.kind {
             case .createDirectory:
                 guard let destination = operation.destination, let name = operation.name else {
-                    return unsupported(operation, "Missing directory name or destination")
+                    return unsupported(operation, String(localized: "Missing directory name or destination", bundle: .main, comment: "Pane operation error."))
                 }
                 let createdDestination: PaneEntryReference?
                 switch destination {
@@ -142,7 +142,7 @@ public struct PaneFileOperations: Sendable {
                 }
                 results.append(.init(source: nil, destination: createdDestination, outcome: .completed))
             case .rename:
-                guard let source = operation.sources.first, let name = operation.name else { return unsupported(operation, "Missing source or destination name") }
+                guard let source = operation.sources.first, let name = operation.name else { return unsupported(operation, String(localized: "Missing source or destination name", bundle: .main, comment: "Pane operation error.")) }
                 switch source {
                 case .local(let url):
                     let target = url.deletingLastPathComponent().appendingPathComponent(name)
@@ -210,20 +210,20 @@ public struct PaneFileOperations: Sendable {
                 }
             case .pack:
                 guard let destination = operation.destination, let name = operation.name else {
-                    return unsupported(operation, "Missing archive name or destination")
+                    return unsupported(operation, String(localized: "Missing archive name or destination", bundle: .main, comment: "Pane operation error."))
                 }
                 let destinationFolder: URL
                 switch destination {
                 case .local(let url): destinationFolder = url
-                case .archive: return unsupported(operation, "Packing into an archive is unsupported")
-                case .remote: return unsupported(operation, "Packing directly to a remote pane is unsupported")
+                case .archive: return unsupported(operation, String(localized: "Packing into an archive is unsupported", bundle: .main, comment: "Pane operation error."))
+                case .remote: return unsupported(operation, String(localized: "Packing directly to a remote pane is unsupported", bundle: .main, comment: "Pane operation error."))
                 }
                 let sources = operation.sources.compactMap { reference -> URL? in
                     guard case .local(let url) = reference else { return nil }
                     return url
                 }
                 guard !sources.isEmpty, sources.count == operation.sources.count else {
-                    return unsupported(operation, "Pack requires one or more local entries")
+                    return unsupported(operation, String(localized: "Pack requires one or more local entries", bundle: .main, comment: "Pane operation error."))
                 }
                 let options = operation.packOptions
                 if options.separateArchives {
@@ -278,10 +278,10 @@ public struct PaneFileOperations: Sendable {
                 }
             case .copy, .move, .extractFromArchive:
                 guard let destination = operation.destination else {
-                    return unsupported(operation, "Missing destination")
+                    return unsupported(operation, String(localized: "Missing destination", bundle: .main, comment: "Pane operation error."))
                 }
                 if case .archive = destination, operation.kind == .extractFromArchive {
-                    return unsupported(operation, "Unpacking into an archive is unsupported")
+                    return unsupported(operation, String(localized: "Unpacking into an archive is unsupported", bundle: .main, comment: "Pane operation error."))
                 }
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
@@ -422,7 +422,7 @@ public struct PaneFileOperations: Sendable {
             }
             return .remote(profileID: profileID, path: target)
         case .archive:
-            throw PaneOperationFailure.unsupported("Unpack destination cannot be an archive.")
+            throw PaneOperationFailure.unsupported(String(localized: "Unpack destination cannot be an archive.", bundle: .main, comment: "Pane operation error."))
         }
     }
     private struct ArchiveCommitResult {
@@ -522,7 +522,7 @@ public struct PaneFileOperations: Sendable {
         let format = try await cache.format(at: archiveURL)
         guard let backend = try await cache.writableBackend(at: archiveURL), backend.isWritable else {
             guard let definition = try ArchiveBackendRegistry.shared.definition(for: archiveURL) else {
-                throw PaneOperationFailure.unsupported("This archive format is read-only.")
+                throw PaneOperationFailure.unsupported(String(localized: "This archive format is read-only.", bundle: .main, comment: "Pane operation error."))
             }
             throw ExternalArchiveError.readOnly(definition.displayName)
         }
@@ -653,7 +653,7 @@ public struct PaneFileOperations: Sendable {
             }
             if out == .completed && settings.verifyCopiesWithChecksum,
                !(try await localFileMatchesRemote(sourceURL, path: target, fileSystem: fs)) {
-                throw PaneOperationFailure.failed("SHA-256 verification failed for the remote copy.")
+                throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote copy.", bundle: .main, comment: "Pane operation error."))
             }
             return CopyResult(reference: destination, skipped: out == .skipped)
         case (.remote(let id, let path), .local(let folder)):
@@ -666,7 +666,7 @@ public struct PaneFileOperations: Sendable {
             }
             if out == .completed && settings.verifyCopiesWithChecksum,
                !(try await remoteFileMatchesLocal(path: path, localURL: target, fileSystem: fs)) {
-                throw PaneOperationFailure.failed("SHA-256 verification failed for the downloaded copy.")
+                throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the downloaded copy.", bundle: .main, comment: "Pane operation error."))
             }
             return CopyResult(reference: destination, skipped: out == .skipped)
         case (.archive(let archiveURL, let path), .local(let folder)):
@@ -717,8 +717,8 @@ public struct PaneFileOperations: Sendable {
                 sourceURL, archiveURL: archiveURL, innerPath: innerPath,
                 conflict: conflict, progress: progress
             )
-        case (.remote, .remote): throw PaneOperationFailure.unsupported("Remote-to-remote copy is unsupported")
-        case (_, .archive): throw PaneOperationFailure.unsupported("Copying this source into an archive location is unsupported")
+        case (.remote, .remote): throw PaneOperationFailure.unsupported(String(localized: "Remote-to-remote copy is unsupported", bundle: .main, comment: "Pane operation error."))
+        case (_, .archive): throw PaneOperationFailure.unsupported(String(localized: "Copying this source into an archive location is unsupported", bundle: .main, comment: "Pane operation error."))
         }
     }
     private func performRemoteTransfer(
@@ -760,7 +760,7 @@ public struct PaneFileOperations: Sendable {
         }
     }
     private func remoteFileSystem(_ id: String) async throws -> any RemoteFileSystem {
-        guard let profile = remote.profile(profileID: id) else { throw RemoteFileSystemError.connectionLost("Remote profile is unavailable") }
+        guard let profile = remote.profile(profileID: id) else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane operation error.")) }
         // list() creates/obtains the session lazily; a zero-side-effect profile handshake is not exposed.
         return try await remote.sessionForOperation(profileID: id, profile: profile)
     }
@@ -813,7 +813,7 @@ private extension PaneFileOperations {
                 entryPath: { $0.path }, isDirectory: { _ in false }
             )
             guard !selected.isEmpty else {
-                throw ProcessGroupRunnerError.failed("Compressed stream entry not found: \(path)")
+                throw ProcessGroupRunnerError.failed(String(localized: "Compressed stream entry not found: \(path)", bundle: .main, comment: "Pane operation error."))
             }
             _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
         default:
@@ -827,7 +827,7 @@ private extension PaneFileOperations {
             let mask = options.fileMask.trimmingCharacters(in: .whitespacesAndNewlines)
             let paths = path.isEmpty && (mask.isEmpty || mask == "*") ? nil : selected.map(\.path)
             guard paths == nil || !selected.isEmpty else {
-                throw ProcessGroupRunnerError.failed("Archive entry not found: \(path)")
+                throw ProcessGroupRunnerError.failed(String(localized: "Archive entry not found: \(path)", bundle: .main, comment: "Pane operation error."))
             }
             _ = try archive.extract(paths: paths, to: staging, conflict: .fail, progress: progress)
         }
@@ -838,7 +838,7 @@ private extension PaneFileOperations {
         defer { try? FileManager.default.removeItem(at: temporary) }
         let outcome = try await fileSystem.download(from: path, to: temporary, conflict: .fail, progress: { _ in })
         guard outcome == .completed else {
-            throw PaneOperationFailure.failed("Remote checksum verification could not read the copied file.")
+            throw PaneOperationFailure.failed(String(localized: "Remote checksum verification could not read the copied file.", bundle: .main, comment: "Pane operation error."))
         }
         return try Checksums.sha256(of: temporary).sha256
     }
@@ -893,12 +893,12 @@ private extension PaneFileOperations {
         let fs = try await remoteFileSystem(profileID)
         var isDirectory = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory) else {
-            throw PaneOperationFailure.failed("Extracted staging path is missing")
+            throw PaneOperationFailure.failed(String(localized: "Extracted staging path is missing", bundle: .main, comment: "Pane operation error."))
         }
         if isDirectory.boolValue {
             if createRoot { try await fs.makeDirectory(path: destination) }
             guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
-                throw PaneOperationFailure.failed("Could not enumerate extracted archive content")
+                throw PaneOperationFailure.failed(String(localized: "Could not enumerate extracted archive content", bundle: .main, comment: "Pane operation error."))
             }
             for item in enumerator.allObjects.compactMap({ $0 as? URL }) {
                 try Task.checkCancellation()
@@ -911,7 +911,7 @@ private extension PaneFileOperations {
                     let outcome = try await fs.upload(from: item, to: remotePath, conflict: policy) { progress($0.bytesTransferred) }
                     if settings.verifyCopiesWithChecksum, outcome == .completed,
                        !(try await localFileMatchesRemote(item, path: remotePath, fileSystem: fs)) {
-                        throw PaneOperationFailure.failed("SHA-256 verification failed for the remote extraction.")
+                        throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote extraction.", bundle: .main, comment: "Pane operation error."))
                     }
                 }
             }
@@ -919,7 +919,7 @@ private extension PaneFileOperations {
             let outcome = try await fs.upload(from: root, to: destination, conflict: policy) { progress($0.bytesTransferred) }
             if settings.verifyCopiesWithChecksum, outcome == .completed,
                !(try await localFileMatchesRemote(root, path: destination, fileSystem: fs)) {
-                throw PaneOperationFailure.failed("SHA-256 verification failed for the remote extraction.")
+                throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote extraction.", bundle: .main, comment: "Pane operation error."))
             }
             return outcome != .skipped
         }

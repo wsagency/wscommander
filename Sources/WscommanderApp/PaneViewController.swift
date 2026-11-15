@@ -1432,8 +1432,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             self.watchRefreshTask = nil
             self.watchRefreshToken = nil
             let message = batch.requiresFullReconciliation
-                ? "Filesystem events were dropped; rebuilding the complete directory listing…"
-                : "Directory changed; reconciling…"
+                ? String(localized: "Filesystem events were dropped; rebuilding the complete directory listing…", comment: "Pane status while rebuilding after dropped events.")
+                : String(localized: "Directory changed; reconciling…", comment: "Pane status while reconciling a directory change.")
             self.loadDirectory(statusMessage: message)
         }
     }
@@ -1464,7 +1464,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         metadataLoader.invalidateRequests()
         let destination = listingRequest.destination
         refreshVolumeCapacity(for: destination)
-        status.stringValue = statusMessage ?? (isNavigation ? "Loading \(router.displayString(for: destination))…" : "Loading…")
+        status.stringValue = statusMessage ?? (isNavigation ? String(localized: "Loading \(router.displayString(for: destination))…", comment: "Pane status while a listing loads.") : String(localized: "Loading…", comment: "Pane status while a listing loads."))
         listingTask = Task { [weak self] in
             guard let self else { return }
             let interval = signposter.beginInterval("Directory Listing")
@@ -1550,10 +1550,10 @@ private extension PaneConnectionState {
     var message: String {
         switch self {
         case .notApplicable: return ""
-        case .disconnected: return "Remote location disconnected — reconnect to browse."
-        case .connecting: return "Connecting to remote location…"
-        case .connected: return "Connected."
-        case .failed(let error): return "Remote connection failed: \(error)"
+        case .disconnected: return String(localized: "Remote location disconnected — reconnect to browse.", comment: "Remote pane connection state.")
+        case .connecting: return String(localized: "Connecting to remote location…", comment: "Remote pane connection state.")
+        case .connected: return String(localized: "Connected.", comment: "Remote pane connection state.")
+        case .failed(let error): return String(localized: "Remote connection failed: \(error)", comment: "Remote pane connection state.")
         }
     }
 }

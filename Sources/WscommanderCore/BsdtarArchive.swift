@@ -84,7 +84,7 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
         let chosen = selected ?? entries
         if !extractAll, let entry = chosen.first(where: \.isLatin1FallbackName) {
             throw ArchiveError.unsupportedEntry(
-                "\(entry.path) has a non-UTF-8 name shown using a Latin-1 fallback. Extract the whole archive instead."
+                String(localized: "\(entry.path) has a non-UTF-8 name shown using a Latin-1 fallback. Extract the whole archive instead.", bundle: .main, comment: "Archive entry extraction error.")
             )
         }
         try ArchiveStagingDirectory.prepare(destination)

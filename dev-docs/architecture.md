@@ -42,7 +42,7 @@ These are approximate current source ranges, including blank lines, to guide fut
 
 ### Localization
 
-`Localizable.xcstrings` owns user-facing application strings and `InfoPlist.xcstrings` owns bundle-provided service titles. The app's development region is English; Croatian (`hr`) is an available localization, with English fallback. AppKit and Core call sites use `String(localized:comment:)`, and the localization catalog test checks Croatian translation state, format-specifier parity, plural categories, and raw UI string literals in the phase-one owned controllers. Phase 1 covers secondary windows and selected Core utilities; main-window and pane UI localization is intentionally deferred to phase 2.
+`Localizable.xcstrings` owns user-facing application strings and `InfoPlist.xcstrings` owns bundle-provided service titles. The app's development region is English; Croatian (`hr`) is an available localization, with English fallback. AppKit and Core call sites use `String(localized:comment:)`; an interpolated call such as `String(localized: "Opened \(name)")` looks up the compiler-extracted key (`Opened %@`, `%lld` for integers), so its catalog key must use that non-positional form, while translations may use positional specifiers. Counts that each need their own plural form use catalog substitutions. The localization catalog tests check Croatian translation state, format-specifier parity, plural categories, extracted keys for interpolated call sites, and raw UI string literals in the phase-one owned controllers. Phase 1 covers secondary windows and selected Core utilities; main-window and pane UI localization is intentionally deferred to phase 2.
 
 
 ### Core modules and contracts

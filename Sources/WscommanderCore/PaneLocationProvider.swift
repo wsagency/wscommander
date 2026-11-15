@@ -110,7 +110,7 @@ public enum ArchiveProviderError: Error, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .unsupportedFormat(let format):
-            "Archive format \(format) is unsupported on this macOS version."
+            String(localized: "Archive format \(format) is unsupported on this macOS version.", bundle: .main, comment: "Pane location error or entry attribute note.")
         }
     }
 }
@@ -157,7 +157,7 @@ public struct ArchivePaneLocationProvider: PaneLocationProvider {
                                  name: path.split(separator: "/").last.map(String.init) ?? path,
                                  kind: kind, size: item.size, modifiedAt: item.modificationDate,
                                  attributes: item.isLatin1FallbackName
-                                    ? "Latin-1 fallback; individual extraction unavailable" : nil)
+                                    ? String(localized: "Latin-1 fallback; individual extraction unavailable", bundle: .main, comment: "Pane location error or entry attribute note.") : nil)
             }
         }
         return PaneListing(entries: entries, capabilities: archiveWritable ? .localWritable : [])
@@ -313,7 +313,7 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
     }
     public func supports(_ location: PaneLocation) -> Bool { if case .remote = location { true } else { false } }
     public func connect(profileID: String) async throws {
-        guard let profile = profiles[profileID] else { throw RemoteFileSystemError.connectionLost("Remote profile is unavailable") }
+        guard let profile = profiles[profileID] else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane location error or entry attribute note.")) }
         let session = try await sessions.session(profileID: profileID, profile: profile, factory: factory)
         _ = try await session.list(path: profile.initialPath)
     }
@@ -321,7 +321,7 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
     public func connectionState(profileID: String) async -> PaneConnectionState { await sessions.state(profileID: profileID) }
     public func list(_ location: PaneLocation) async throws -> PaneListing {
         guard case .remote(let profileID, let path) = location, let profile = profiles[profileID] else {
-            throw RemoteFileSystemError.connectionLost("Remote profile is unavailable")
+            throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane location error or entry attribute note."))
         }
         let fs = try await sessions.session(profileID: profileID, profile: profile, factory: factory)
         let entries = try await fs.list(path: path).map { item in

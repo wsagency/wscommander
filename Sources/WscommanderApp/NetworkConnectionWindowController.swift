@@ -302,13 +302,13 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         recentServers.isEnabled = !mounting
         connectButton.isEnabled = !mounting && parsedAddress != nil
         cancelButton.isEnabled = true
-        cancelButton.title = mounting ? "Cancel Connection" : "Cancel"
+        cancelButton.title = mounting ? String(localized: "Cancel Connection", comment: "Network connection cancel button title.") : String(localized: "Cancel", comment: "Network connection cancel button title.")
     }
 
     @objc private func cancelClicked(_ sender: Any?) {
         if let mountTask {
             cancelButton.isEnabled = false
-            validationMessage.stringValue = "Cancelling connection…"
+            validationMessage.stringValue = String(localized: "Cancelling connection…", comment: "Network connection status while cancelling.")
             validationMessage.textColor = .secondaryLabelColor
             mountTask.cancel()
         } else {
