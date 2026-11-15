@@ -5,10 +5,10 @@ import AppKit
 /// The sheet stays open while `submit` reports an error, so a mistyped destination can be corrected in place.
 /// Return confirms and Escape cancels.
 @MainActor
-final class TransferDestinationSheet: NSObject {
+final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
     private static var presented: TransferDestinationSheet?
 
-    private let panel: NSPanel
+    private let panel: NSWindow
     private let field: NSTextField
     private let errorLabel: NSTextField
     private let submit: (String) -> String?
@@ -27,21 +27,24 @@ final class TransferDestinationSheet: NSObject {
 
     private init(message: String, confirmTitle: String, text: String, submit: @escaping (String) -> String?) {
         self.submit = submit
-        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 520, height: 160),
-                        styleMask: [.titled, .docModalWindow], backing: .buffered, defer: true)
-        panel.identifier = NSUserInterfaceItemIdentifier("transfer-destination-sheet")
+        panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 160),
+                         styleMask: [.titled], backing: .buffered, defer: false)
         field = NSTextField(string: text)
-        field.identifier = NSUserInterfaceItemIdentifier("transfer-destination-field")
+        field.setAccessibilityIdentifier("transfer-destination-field")
         field.setAccessibilityLabel(String(localized: "Destination", comment: "Accessibility label for the copy/move destination field."))
         field.lineBreakMode = .byTruncatingHead
         field.cell?.usesSingleLineMode = true
         errorLabel = NSTextField(wrappingLabelWithString: "")
-        errorLabel.identifier = NSUserInterfaceItemIdentifier("transfer-destination-error")
+        errorLabel.setAccessibilityIdentifier("transfer-destination-error")
         errorLabel.textColor = .systemRed
         errorLabel.isHidden = true
         super.init()
+        // Return and Escape are handled as field-editor commands, never as an end-editing action,
+        // so focus leaving the field cannot submit the destination.
+        field.delegate = self
 
         let messageLabel = NSTextField(labelWithString: message)
+        messageLabel.setAccessibilityIdentifier("transfer-destination-message")
         messageLabel.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
         messageLabel.lineBreakMode = .byTruncatingMiddle
         let hint = NSTextField(wrappingLabelWithString: String(
@@ -51,10 +54,10 @@ final class TransferDestinationSheet: NSObject {
         hint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         hint.textColor = .secondaryLabelColor
         let cancel = NSButton(title: String(localized: "Cancel"), target: self, action: #selector(cancel(_:)))
-        cancel.identifier = NSUserInterfaceItemIdentifier("transfer-destination-cancel")
+        cancel.setAccessibilityIdentifier("transfer-destination-cancel")
         cancel.keyEquivalent = "\u{1b}"
         let confirm = NSButton(title: confirmTitle, target: self, action: #selector(confirm(_:)))
-        confirm.identifier = NSUserInterfaceItemIdentifier("transfer-destination-confirm")
+        confirm.setAccessibilityIdentifier("transfer-destination-confirm")
         confirm.keyEquivalent = "\r"
         let buttons = NSStackView(views: [NSView(), cancel, confirm])
         buttons.orientation = .horizontal
@@ -78,6 +81,15 @@ final class TransferDestinationSheet: NSObject {
             buttons.widthAnchor.constraint(equalTo: field.widthAnchor)
         ])
         panel.contentView = content
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)): confirm(nil)
+        case #selector(NSResponder.cancelOperation(_:)): cancel(nil)
+        default: return false
+        }
+        return true
     }
 
     @objc private func confirm(_ sender: Any?) {
