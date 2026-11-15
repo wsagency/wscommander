@@ -854,10 +854,12 @@ public struct LocalFileOperations: FileOperations {
                     return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, String(localized: "Copy completed, but the source was kept because the move was cancelled before source removal.", bundle: .main, comment: "File operation item failure.")))
                 }
                 var retained: [String] = []
+                var hardLinks = HardLinkRemovals()
                 do {
                     let sourceParent = try openDirectory(source.deletingLastPathComponent())
                     defer { _ = Darwin.close(sourceParent) }
-                    try removeCopiedEntry(copied, named: source.lastPathComponent, in: sourceParent, url: source, retained: &retained)
+                    try removeCopiedEntry(copied, named: source.lastPathComponent, in: sourceParent, url: source,
+                                          retained: &retained, hardLinks: &hardLinks)
                 } catch {
                     return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, String(localized: "Copy completed, but source removal failed: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
                 }
@@ -1622,9 +1624,11 @@ public struct LocalFileOperations: FileOperations {
     /// state it was copied in; a directory only when it is still the copied directory,
     /// after its recorded children, and only by `rmdir`, so anything added or changed
     /// during the move stays. Paths kept for that reason are appended to `retained`.
-    /// A tiny window between the final check and the unlink is irreducible.
+    /// Unlinking one name of a hard-linked file changes the shared inode's change time,
+    /// so `hardLinks` records what this move's own unlinks did to it (see
+    /// `HardLinkRemovals`). A tiny window between the final check and the unlink is irreducible.
     private func removeCopiedEntry(_ entry: CopiedEntry, named name: String, in parent: Int32, url: URL,
-                                   retained: inout [String]) throws {
+                                   retained: inout [String], hardLinks: inout HardLinkRemovals) throws {
         try Task.checkCancellation()
         var current = stat()
         guard name.withCString({ Darwin.fstatat(parent, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0 else {
@@ -1636,12 +1640,22 @@ public struct LocalFileOperations: FileOperations {
             return
         }
         guard isDirectoryInfo(current) else {
-            guard sameContentVersion(current, entry.info) else {
+            guard sameContentVersion(current, entry.info)
+                    || hardLinks.changedOnlyByOwnUnlinks(current: current, copied: entry.info) else {
                 retained.append(url.path)
                 return
             }
+            // Another name keeps a hard-linked file's inode alive; a descriptor observes
+            // the change time our unlink gives it, so that name can still be matched.
+            let observer = current.st_nlink > 1 && current.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG)
+                ? name.withCString { Darwin.openat(parent, $0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) } : -1
+            defer { if observer >= 0 { _ = Darwin.close(observer) } }
             guard name.withCString({ Darwin.unlinkat(parent, $0, 0) }) == 0 else {
                 throw CorePOSIXError(code: errno, path: url.path)
+            }
+            var afterUnlink = stat()
+            if observer >= 0, Darwin.fstat(observer, &afterUnlink) == 0, sameIdentity(afterUnlink, current) {
+                hardLinks.record(unlinked: current, afterUnlink: afterUnlink)
             }
             return
         }
@@ -1656,7 +1670,7 @@ public struct LocalFileOperations: FileOperations {
         let retainedBefore = retained.count
         for (childName, child) in entry.children {
             try removeCopiedEntry(child, named: childName, in: directory, url: url.appendingPathComponent(childName),
-                                  retained: &retained)
+                                  retained: &retained, hardLinks: &hardLinks)
         }
         guard name.withCString({ Darwin.unlinkat(parent, $0, AT_REMOVEDIR) }) == 0 else {
             let code = errno
@@ -1681,6 +1695,7 @@ extension LocalFileOperations {
         var failures: [String] = []
         /// Source paths a move kept because they changed or appeared after they were copied.
         var retained: [String] = []
+        var hardLinks = HardLinkRemovals()
     }
 
     private struct MergeContext {
@@ -2021,7 +2036,7 @@ extension LocalFileOperations {
         try context.copy.cancellation.check()
         do {
             try removeCopiedEntry(copied, named: child.name, in: sourceDirectory, url: source.appendingPathComponent(child.name),
-                                  retained: &context.state.retained)
+                                  retained: &context.state.retained, hardLinks: &context.state.hardLinks)
         }
         catch is CancellationError { throw CancellationError() }
         catch { context.state.failures.append(String(localized: "Copy completed, but source removal failed: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")) }
@@ -2077,6 +2092,42 @@ private func sameContentVersion(_ lhs: stat, _ rhs: stat) -> Bool {
     sameIdentity(lhs, rhs) && lhs.st_size == rhs.st_size
         && lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec
         && lhs.st_ctimespec.tv_sec == rhs.st_ctimespec.tv_sec && lhs.st_ctimespec.tv_nsec == rhs.st_ctimespec.tv_nsec
+}
+
+/// Hard-linked files a move unlinked a name of, by device and inode. Our own unlink
+/// changes the shared inode's change time, so each inode keeps the chain of versions
+/// it went through: the verified version a name was unlinked in, followed by the
+/// state each of our unlinks left. A remaining name counts as unchanged only while
+/// the file is still exactly as our last unlink left it and that name was copied in
+/// one of the chained versions; any other write or metadata change differs in size,
+/// modification or change time, so that name is kept.
+private struct HardLinkRemovals {
+    private struct Key: Hashable {
+        let device: dev_t
+        let inode: ino_t
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+        }
+    }
+
+    private var chains: [Key: [stat]] = [:]
+
+    /// Whether `current` differs from the `copied` version only by this move's own unlinks.
+    func changedOnlyByOwnUnlinks(current: stat, copied: stat) -> Bool {
+        guard let chain = chains[Key(current)], let latest = chain.last, sameContentVersion(current, latest) else { return false }
+        return chain.contains { sameContentVersion(copied, $0) }
+    }
+
+    /// Records that a name was unlinked while the file was in the verified version `unlinked`.
+    mutating func record(unlinked: stat, afterUnlink: stat) {
+        let key = Key(afterUnlink)
+        if let chain = chains[key], let latest = chain.last, sameContentVersion(unlinked, latest) {
+            chains[key] = chain + [afterUnlink]
+        } else {
+            chains[key] = [unlinked, afterUnlink]
+        }
+    }
 }
 
 /// Case- and normalization-insensitive name key, so reserved Keep Both names also

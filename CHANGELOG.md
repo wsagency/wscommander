@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Cross-volume moves again remove every name of an unchanged hard-linked file: the change-time update caused by unlinking one name no longer makes the remaining names look modified, while a hard-linked file written to or given new attributes during the move is still kept in the source.
 - Built-in editor in-place saves keep their backup in a private `Wscommander Editor Backups` temporary folder under a bounded UUID-based name, so long filenames save; backups older than 24 hours are removed at launch, and a rollback that cannot restore the original modification time keeps and reports the backup.
 - Restore fallback treats an empty directory left in `/Volumes` by an unmounted volume as missing and falls back to Home instead of opening that leftover directory.
 - Localized remaining English UI and Core error text (pane loading/remote states, command-line cd and operation results, user commands, selection utilities, key names, settings search terms, and file-operation, archive, remote, search, settings, batch-rename, and SSH errors) with Croatian translations; re-keyed interpolated catalog entries to the compiler-extracted `%@`/`%lld` form so they resolve at runtime, added a regression test for that, moved multi-count plural entries to substitutions, and updated Directory Tree and Show Only Selected check marks by command ID instead of English menu titles.

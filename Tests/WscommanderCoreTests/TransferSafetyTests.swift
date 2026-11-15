@@ -112,6 +112,106 @@ final class TransferSafetyTests: XCTestCase {
         assertPartial(report, file: file, line: line)
     }
 
+    // MARK: - Hard links
+
+    func testCrossVolumeMoveRemovesTwoHardLinkedNames() async throws {
+        try await assertMoveRemovesHardLinkedNames(["a", "b"], merging: false)
+    }
+
+    func testCrossVolumeMergeMoveRemovesTwoHardLinkedNames() async throws {
+        try await assertMoveRemovesHardLinkedNames(["a", "b"], merging: true)
+    }
+
+    func testCrossVolumeMoveRemovesThreeHardLinkedNames() async throws {
+        try await assertMoveRemovesHardLinkedNames(["a", "b", "sub/c"], merging: false)
+    }
+
+    func testCrossVolumeMergeMoveRemovesThreeHardLinkedNames() async throws {
+        try await assertMoveRemovesHardLinkedNames(["a", "b", "sub/c"], merging: true)
+    }
+
+    func testCrossVolumeMoveKeepsHardLinkedFileModifiedDuringTheMove() async throws {
+        try await assertMoveKeepsChangedHardLinkedFile(merging: false) { outside in
+            // Same size, same inode: only the content version tells the change apart.
+            guard let handle = try? FileHandle(forWritingTo: outside) else { return }
+            try? handle.write(contentsOf: Data("SHARED".utf8))
+            try? handle.close()
+        }
+    }
+
+    func testCrossVolumeMergeMoveKeepsHardLinkedFileModifiedDuringTheMove() async throws {
+        try await assertMoveKeepsChangedHardLinkedFile(merging: true) { outside in
+            guard let handle = try? FileHandle(forWritingTo: outside) else { return }
+            try? handle.write(contentsOf: Data("SHARED".utf8))
+            try? handle.close()
+        }
+    }
+
+    func testCrossVolumeMoveKeepsHardLinkedFileWhoseAttributesChangedDuringTheMove() async throws {
+        try await assertMoveKeepsChangedHardLinkedFile(merging: false) { outside in
+            // Only the change time records an extended-attribute update.
+            _ = outside.withUnsafeFileSystemRepresentation { path in
+                setxattr(path!, "com.example.wscommander-test", "tag", 3, 0, 0)
+            }
+        }
+    }
+
+    private func assertMoveRemovesHardLinkedNames(_ names: [String], merging: Bool,
+                                                  file: StaticString = #filePath, line: UInt = #line) async throws {
+        let source = try makeTree("volume-a/docs", [names[0]: "shared", "other.txt": "o"])
+        for name in names.dropFirst() {
+            let link = source.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.linkItem(at: source.appendingPathComponent(names[0]), to: link)
+        }
+        let destinationDirectory = try makeDirectory("volume-b")
+        if merging { _ = try makeDirectory("volume-b/docs") }
+
+        let report = await crossVolume().perform(.move(sources: [source], destinationDirectory: destinationDirectory),
+                                                 resolveConflict: { _ in .cancelRemaining }, progress: { _ in })
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed], file: file, line: line)
+        XCTAssertFalse(exists(source), "Every hard-linked name of an unchanged file is removed", file: file, line: line)
+        for name in names {
+            XCTAssertEqual(try read(destinationDirectory, "docs/\(name)"), "shared", file: file, line: line)
+        }
+    }
+
+    private func assertMoveKeepsChangedHardLinkedFile(merging: Bool, file: StaticString = #filePath, line: UInt = #line,
+                                                      change: @escaping @Sendable (URL) -> Void) async throws {
+        _ = try makeDirectory("volume-a/docs")
+        let subfolder = try makeDirectory("volume-a/docs/sub")
+        let first = subfolder.appendingPathComponent("a")
+        try Data("shared".utf8).write(to: first)
+        try FileManager.default.linkItem(at: first, to: subfolder.appendingPathComponent("b"))
+        // A third name outside the moved folder keeps the inode reachable for the change.
+        let outside = root.appendingPathComponent("volume-a/outside")
+        try FileManager.default.linkItem(at: first, to: outside)
+        try Data(repeating: 7, count: 8 * 1024 * 1024).write(to: subfolder.appendingPathComponent("payload"))
+        let source = root.appendingPathComponent("volume-a/docs")
+        let destinationDirectory = try makeDirectory("volume-b")
+        if merging { _ = try makeDirectory("volume-b/docs") }
+        let copiedFirst = destinationDirectory.appendingPathComponent("docs/sub/a").path
+        let copiedSecond = destinationDirectory.appendingPathComponent("docs/sub/b").path
+        let once = Once()
+
+        let report = await crossVolume().perform(
+            .move(sources: [source], destinationDirectory: destinationDirectory),
+            resolveConflict: { _ in .cancelRemaining },
+            progress: { event in
+                guard event.bytesCopied > 0, FileManager.default.fileExists(atPath: copiedFirst),
+                      FileManager.default.fileExists(atPath: copiedSecond) else { return }
+                once.run { change(outside) }
+            }
+        )
+
+        XCTAssertTrue(once.used, file: file, line: line)
+        XCTAssertTrue(exists(first), "A hard-linked file changed after it was copied stays", file: file, line: line)
+        XCTAssertTrue(exists(subfolder.appendingPathComponent("b")), "Its other name stays too", file: file, line: line)
+        XCTAssertFalse(exists(subfolder.appendingPathComponent("payload")), "Unchanged copied entries are removed", file: file, line: line)
+        assertPartial(report, file: file, line: line)
+    }
+
     // MARK: - Rename overwrite
 
     func testRenameOverwriteRefusesDirectorySubstitutedWhileSheetOpen() async throws {
