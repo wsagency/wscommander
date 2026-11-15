@@ -3,6 +3,23 @@
   "strings" : {
     "Open in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori u Wscommanderu" } } } },
     "Reveal in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u Wscommanderu" } } } },
+    "NSHumanReadableCopyright": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copyright © 2026 WS Agency. All rights reserved."
+          }
+        },
+        "hr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Autorsko pravo © 2026 WS Agency. Sva prava pridržana."
+          }
+        }
+      }
+    },
     "NSLocalNetworkUsageDescription": {
       "extractionState": "manual",
       "localizations": {

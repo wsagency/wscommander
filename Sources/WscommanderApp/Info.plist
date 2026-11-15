@@ -7,6 +7,7 @@
     <key>CFBundleVersion</key><string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSMinimumSystemVersion</key><string>$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>NSPrincipalClass</key><string>NSApplication</string>
+    <key>NSHumanReadableCopyright</key><string>Copyright © 2026 WS Agency. All rights reserved.</string>
     <key>NSLocalNetworkUsageDescription</key><string>Find nearby file servers advertised on your local network.</string>
     <key>NSDesktopFolderUsageDescription</key><string>Wscommander needs access to the Desktop folder so you can browse and manage its files.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>Wscommander needs access to the Documents folder so you can browse and manage its files.</string>

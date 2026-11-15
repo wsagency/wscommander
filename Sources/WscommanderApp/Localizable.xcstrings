@@ -1,6 +1,7 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
+    "A native macOS dual-pane file manager for local folders, archives, FTP, and SFTP." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Izvorni macOS upravitelj datotekama s dva okna za lokalne mape, arhive, FTP i SFTP." } } } },
     "Changes are saved immediately." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Promjene se spremaju odmah." } } } },
     "Settings" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Postavke" } } } },
     "Search settings" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pretraži postavke" } } } },
