@@ -65,7 +65,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: [
             choiceRow(String(localized: "F3 viewer", comment: "Settings label for the F3 viewer."), id: "viewer.inspectorBehavior", titles: [String(localized: "Internal Lister", comment: "Viewer option using the built-in Lister."), String(localized: "External application", comment: "Viewer option using an external application.")], selected: settings.settings.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1),
             textRow(String(localized: "External viewer bundle ID", comment: "Settings label for the external viewer bundle identifier."), id: "viewer.externalViewerBundleIdentifier", value: settings.settings.viewerEditorTerminal.externalViewerBundleIdentifier ?? "", placeholder: "com.example.Viewer"),
-            textRow(String(localized: "F4 editor bundle ID", comment: "Settings label for the F4 editor bundle identifier."), id: "viewer.editorBundleIdentifier", value: settings.settings.viewerEditorTerminal.editorBundleIdentifier ?? "", placeholder: String(localized: "Use the file's default application", comment: "Placeholder for using the default application as editor.")),
+            choiceRow(String(localized: "F4 editor", comment: "Settings label for the F4 editor."), id: "viewer.editorBehavior", titles: [String(localized: "Built-in editor", comment: "Editor option using the built-in text editor."), String(localized: "External application", comment: "Viewer option using an external application.")], selected: settings.settings.viewerEditorTerminal.editorBehavior == .builtInEditor ? 0 : 1),
+            textRow(String(localized: "F4 editor bundle ID", comment: "Settings label for the F4 editor bundle identifier."), id: "viewer.editorBundleIdentifier", value: settings.settings.viewerEditorTerminal.editorBundleIdentifier ?? "", placeholder: "com.example.Editor"),
             textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal")
         ])
         addTab(String(localized: "Keyboard", comment: "Settings tab title."), id: "keyboard", controller: keyboardController)
@@ -365,6 +366,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "viewer.externalViewerBundleIdentifier":
             updated.viewerEditorTerminal.externalViewerBundleIdentifier = optionalString((sender as? NSTextField)?.stringValue)
             changed = [.viewerEditorTerminal]
+        case "viewer.editorBehavior":
+            updated.viewerEditorTerminal.editorBehavior = selectedIndex == 0 ? .builtInEditor : .externalApplication
+            changed = [.viewerEditorTerminal]
         case "viewer.editorBundleIdentifier":
             updated.viewerEditorTerminal.editorBundleIdentifier = optionalString((sender as? NSTextField)?.stringValue)
             changed = [.viewerEditorTerminal]
@@ -429,6 +433,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             case "operations.confirmPermanentDelete": (control as? NSButton)?.state = value.operations.confirmPermanentDelete ? .on : .off
             case "viewer.inspectorBehavior": (control as? NSPopUpButton)?.selectItem(at: value.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1)
             case "viewer.externalViewerBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.externalViewerBundleIdentifier ?? ""
+            case "viewer.editorBehavior": (control as? NSPopUpButton)?.selectItem(at: value.viewerEditorTerminal.editorBehavior == .builtInEditor ? 0 : 1)
             case "viewer.editorBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.editorBundleIdentifier ?? ""
             case "viewer.terminalBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.terminalBundleIdentifier
             case "remote.tlsDefault": (control as? NSPopUpButton)?.selectItem(at: value.remote.tlsDefault == .tls ? 0 : 1)

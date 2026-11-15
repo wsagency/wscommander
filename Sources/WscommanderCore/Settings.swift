@@ -33,6 +33,11 @@ public enum InspectorBehavior: String, Codable, Sendable {
     case externalApplication
 }
 
+public enum EditorBehavior: String, Codable, Sendable {
+    case builtInEditor
+    case externalApplication
+}
+
 public enum RemoteTLSDefault: String, Codable, Sendable {
     case tls
     case plainFTP
@@ -259,6 +264,7 @@ public struct OperationSettings: Codable, Equatable, Sendable {
 public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
     public var inspectorBehavior: InspectorBehavior
     public var externalViewerBundleIdentifier: String?
+    public var editorBehavior: EditorBehavior
     public var editorBundleIdentifier: String?
     public var terminalBundleIdentifier: String
     public var inspectorWordWrap: Bool
@@ -266,11 +272,13 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
 
     public init(inspectorBehavior: InspectorBehavior = .internalLister,
                 externalViewerBundleIdentifier: String? = nil,
+                editorBehavior: EditorBehavior = .builtInEditor,
                 editorBundleIdentifier: String? = nil,
                 terminalBundleIdentifier: String = "com.apple.Terminal",
                 inspectorWordWrap: Bool = true, inspectorFontSize: Double = 12) {
         self.inspectorBehavior = inspectorBehavior
         self.externalViewerBundleIdentifier = externalViewerBundleIdentifier
+        self.editorBehavior = editorBehavior
         self.editorBundleIdentifier = editorBundleIdentifier
         self.terminalBundleIdentifier = terminalBundleIdentifier
         self.inspectorWordWrap = inspectorWordWrap
@@ -278,7 +286,7 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case inspectorBehavior, externalViewerBundleIdentifier, editorBundleIdentifier
+        case inspectorBehavior, externalViewerBundleIdentifier, editorBehavior, editorBundleIdentifier
         case terminalBundleIdentifier, inspectorWordWrap, inspectorFontSize
     }
 
@@ -286,6 +294,9 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(inspectorBehavior: try values.decodeIfPresent(InspectorBehavior.self, forKey: .inspectorBehavior) ?? .internalLister,
                   externalViewerBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .externalViewerBundleIdentifier),
+                  // Settings written before the built-in editor existed migrate to it; a stored
+                  // bundle ID is kept so choosing External application restores that editor.
+                  editorBehavior: try values.decodeIfPresent(EditorBehavior.self, forKey: .editorBehavior) ?? .builtInEditor,
                   editorBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .editorBundleIdentifier),
                   terminalBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .terminalBundleIdentifier) ?? "com.apple.Terminal",
                   inspectorWordWrap: try values.decodeIfPresent(Bool.self, forKey: .inspectorWordWrap) ?? true,

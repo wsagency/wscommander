@@ -253,6 +253,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if textEditors.hasUnsavedChanges {
+            textEditors.reviewUnsavedChanges { proceed in if proceed { NSApplication.shared.terminate(nil) } }
+            return .terminateCancel
+        }
         persistWorkspace()
         guard operationPresenter.hasPendingOperations else {
             NestedArchiveCache.cleanupSession()
@@ -1124,10 +1128,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         WindowCentering.center(controller.window, on: window)
         controller.window?.makeKeyAndOrderFront(self)
     }
+    private(set) lazy var textEditors = TextEditorCoordinator(actions: .init(
+        fontSize: { [unowned self] in CGFloat(self.settingsCoordinator.settings.viewerEditorTerminal.inspectorFontSize) },
+        wordWrap: { [unowned self] in self.settingsCoordinator.settings.viewerEditorTerminal.inspectorWordWrap },
+        externalEditorConfigured: { [unowned self] in self.settingsCoordinator.settings.viewerEditorTerminal.editorBundleIdentifier != nil },
+        viewInLister: { [unowned self] url, hex in
+            self.presentInspector(for: url, orderedFileURLs: [url])
+            if hex { self.fileInspectorWindowController?.setInspectorMode(1) }
+        },
+        openExternally: { [unowned self] url in self.openInExternalEditor(url) },
+        openWithDefaultApplication: { [unowned self] url in _ = self.applicationLauncher.open(url) }
+    ))
+
     @objc func editSelectedFile(_ sender: Any?) {
         guard let entry = activePane.selectedEntries.first, !entry.isDirectory,
               let url = activePane.localURLs(for: [entry]).first else {
             activePane.setStatus(String(localized: "Edit is available only for local text files."))
+            return
+        }
+        guard settingsCoordinator.settings.viewerEditorTerminal.editorBehavior == .externalApplication else {
+            openInBuiltInEditor(url)
             return
         }
         let type = UTType(filenameExtension: url.pathExtension)
@@ -1135,21 +1155,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             activePane.setStatus(String(localized: "The selected file is not recognized as plain text."))
             return
         }
-        if let bundleID = settingsCoordinator.settings.viewerEditorTerminal.editorBundleIdentifier {
-            guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-                activePane.setStatus(String(localized: "The configured editor application is not installed."))
-                return
+        openInExternalEditor(url)
+    }
+
+    private func openInBuiltInEditor(_ url: URL) {
+        let pane = activePane
+        textEditors.open(url, parent: window) { [weak pane] message in pane?.setStatus(message) }
+    }
+
+    private func openInExternalEditor(_ url: URL) {
+        guard let bundleID = settingsCoordinator.settings.viewerEditorTerminal.editorBundleIdentifier else {
+            activePane.setStatus(String(localized: "No external editor is configured. Choose one in Settings > Viewer, Editor & Terminal."))
+            return
+        }
+        guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            activePane.setStatus(String(localized: "The configured editor application is not installed."))
+            return
+        }
+        applicationLauncher.open([url], withApplicationAt: applicationURL) { [weak self] error in
+            guard let error else { return }
+            Task { @MainActor [weak self] in
+                self?.activePane.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Could not open editor: %1$@"), error.localizedDescription
+                ))
             }
-            applicationLauncher.open([url], withApplicationAt: applicationURL) { [weak self] error in
-                guard let error else { return }
-                Task { @MainActor [weak self] in
-                    self?.activePane.setStatus(String.localizedStringWithFormat(
-                        String(localized: "Could not open editor: %1$@"), error.localizedDescription
-                    ))
-                }
-            }
-        } else {
-            _ = applicationLauncher.open(url)
         }
     }
 
@@ -1177,7 +1206,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 return
             }
             self.activePane.refresh()
-            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true { _ = self.applicationLauncher.open(url) }
+            if self.settingsCoordinator.settings.viewerEditorTerminal.editorBehavior == .builtInEditor { self.openInBuiltInEditor(url) }
+            else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true { self.openInExternalEditor(url) }
             else {
                 self.activePane.setStatus(String.localizedStringWithFormat(
                     String(localized: "Created %1$@; choose a text-file extension to edit it."), name

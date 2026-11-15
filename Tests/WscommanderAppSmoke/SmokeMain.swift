@@ -23,6 +23,7 @@ private enum SmokePhase: String {
     case deleteNoTrash = "delete-no-trash"
     case transferControls = "transfer-controls"
     case contextMenu = "context-menu"
+    case textEditor = "text-editor"
 }
 
 private struct OwnedSmokeHome {
@@ -154,7 +155,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -256,6 +257,7 @@ enum WscommanderAppSmoke {
             var smokeSettings = ApplicationSettings.default
             smokeSettings.viewerEditorTerminal.inspectorBehavior = .internalLister
             smokeSettings.viewerEditorTerminal.externalViewerBundleIdentifier = "com.apple.TextEdit"
+            smokeSettings.viewerEditorTerminal.editorBehavior = .externalApplication
             smokeSettings.viewerEditorTerminal.editorBundleIdentifier = "com.apple.TextEdit"
             smokeSettings.viewerEditorTerminal.terminalBundleIdentifier = "com.apple.TextEdit"
             try SettingsStore(url: appSupport.appendingPathComponent("settings.json")).save(smokeSettings)
@@ -638,6 +640,7 @@ private final class AppKitSmoke {
     private var didRequestTermination = false
     private var terminationOperationTable: NSTableView?
     private(set) var succeeded = false
+    private var isRunningTextEditorSmoke = false
     private var isRunningDeleteNoTrashSmoke = false
     private var utilityModalAutomationTimer: Timer?
     private var utilityPromptAnswers: [String] = []
@@ -743,6 +746,293 @@ private final class AppKitSmoke {
             didCompletePaneSourcesSmoke = true
         }
 
+    }
+    private func runTextEditorSmoke() throws {
+        guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
+              let pane = appDelegate.leftPane,
+              let content = window.contentView,
+              let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self) else {
+            throw smokeFailure("Main window, left pane, or file table was unavailable.")
+        }
+        var settings = appDelegate.settingsCoordinator.settings
+        settings.viewerEditorTerminal.editorBehavior = .builtInEditor
+        _ = try appDelegate.settingsCoordinator.replace(with: settings, changedKeys: [.viewerEditorTerminal])
+
+        let directory = targetPath.appendingPathComponent("text-editor", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let legacyURL = directory.appendingPathComponent("legacy-crlf.txt")
+        guard let legacyBytes = "Café crème\r\nnaïve €5\r\nline three\r\n".data(using: .windowsCP1252),
+              let savedBytes = "Café crème\r\nnaïve €5\r\nline three\r\nañadido\r\n".data(using: .windowsCP1252) else {
+            throw smokeFailure("Could not encode the Windows-1252 fixture.")
+        }
+        try legacyBytes.write(to: legacyURL)
+        guard chmod(legacyURL.path, 0o640) == 0 else { throw smokeFailure("Could not set fixture permissions.") }
+        let scriptURL = directory.appendingPathComponent("run-me.command")
+        let scriptMarker = directory.appendingPathComponent("run-me.ran")
+        try Data("#!/bin/sh\necho executed > \"\(scriptMarker.path)\"\n".utf8).write(to: scriptURL)
+        guard chmod(scriptURL.path, 0o755) == 0 else { throw smokeFailure("Could not make the script fixture executable.") }
+        let makefileURL = directory.appendingPathComponent("Makefile")
+        try Data("all:\n\techo ok\n".utf8).write(to: makefileURL)
+        let binaryURL = directory.appendingPathComponent("blob.bin")
+        try Data([0x00, 0x01, 0x02, 0xFF, 0x00, 0x00, 0x41, 0x00]).write(to: binaryURL)
+        let mixedURL = directory.appendingPathComponent("mixed-endings.txt")
+        let mixedBytes = Data("a\r\nb\r\nc\nd\r".utf8)
+        try mixedBytes.write(to: mixedURL)
+        let recording = appDelegate.applicationLauncher as? RecordingApplicationLauncher
+        let launchRequestsBefore = recording?.requests.count ?? 0
+        let editors = appDelegate.textEditors
+
+        func waitFor(_ description: String, timeout: TimeInterval = 8, condition: () -> Bool) throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if condition() { return }
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+            throw smokeFailure("Timed out waiting for \(description).")
+        }
+        func select(_ name: String) throws {
+            window.makeKeyAndOrderFront(nil)
+            if pane.navigation.location != .local(directory) || rowIndex(named: name, in: table) == nil {
+                let generation = pane.listingSnapshot.generation
+                pane.goToLocation(.local(directory))
+                guard awaitListing(pane, after: generation, timeout: 8,
+                                   matching: { $0.location == .local(directory) && $0.entries.contains { $0.name == name } }) != nil else {
+                    throw smokeFailure("Pane did not list \(name).")
+                }
+            }
+            guard let row = rowIndex(named: name, in: table) else { throw smokeFailure("Fixture \(name) did not appear in the pane.") }
+            pane.onActivate?()
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            pane.selectEntries(named: [name])
+            window.makeFirstResponder(table)
+            guard pane.selectedEntries.contains(where: { $0.name == name }) else { throw smokeFailure("Fixture \(name) could not be selected.") }
+        }
+        func pressF4(_ modifiers: NSEvent.ModifierFlags = []) {
+            table.keyDown(with: functionMenuEvent("\u{F707}", keyCode: 118, modifiers: modifiers, window: window))
+        }
+        func openEditor(_ name: String, url: URL) throws -> TextEditorWindowController {
+            try select(name)
+            pressF4()
+            try waitFor("editor window for \(name)") { editors.controller(for: url)?.window?.isVisible == true }
+            guard let editor = editors.controller(for: url) else { throw smokeFailure("No editor for \(name).") }
+            return editor
+        }
+        func send(_ characters: String, keyCode: UInt16, _ modifiers: NSEvent.ModifierFlags, to target: NSWindow) {
+            target.makeKeyAndOrderFront(nil)
+            guard let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                               windowNumber: target.windowNumber, context: nil, characters: characters,
+                                               charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode) else { return }
+            application.sendEvent(event)
+        }
+        func sheetButton(_ title: String, on target: NSWindow, message: String) throws -> NSButton {
+            try waitFor("sheet “\(message)”") { target.attachedSheet.map { containsLabel(message, in: $0.contentView) } == true }
+            guard let button = target.attachedSheet?.contentView.flatMap({ findButton($0, title: title) }) else {
+                throw smokeFailure("Sheet “\(message)” has no \(title) button.")
+            }
+            return button
+        }
+
+        // F4 opens a CRLF Windows-1252 file in the built-in editor with its format detected.
+        let editor = try openEditor("legacy-crlf.txt", url: legacyURL)
+        guard let editorWindow = editor.window else { throw smokeFailure("The editor has no window.") }
+        try waitFor("editor key focus") { editorWindow.firstResponder === editor.textView }
+        guard editor.textView.string == "Café crème\nnaïve €5\nline three\n",
+              editor.format == TextDocumentFormat(encoding: .windowsCP1252, includesByteOrderMark: false, lineEnding: .crlf),
+              editorWindow.title == "legacy-crlf.txt", editorWindow.representedURL == legacyURL,
+              !editor.hasUnsavedChanges, !editorWindow.isDocumentEdited,
+              findView(editorWindow.contentView!, identifier: "text-editor-encoding", as: NSPopUpButton.self)?.titleOfSelectedItem == "Windows-1252",
+              findView(editorWindow.contentView!, identifier: "text-editor-line-endings", as: NSPopUpButton.self)?.indexOfSelectedItem == 1 else {
+            throw smokeFailure("F4 did not open the CRLF Windows-1252 fixture with detected format: \(editor.format)")
+        }
+        print("SMOKE ASSERT PASS: F4 opened a CRLF Windows-1252 file in the built-in editor")
+
+        // Function keys and Space typed in the editor never reach pane menu commands.
+        let length = (editor.textView.string as NSString).length
+        editor.textView.setSelectedRange(NSRange(location: length, length: 0))
+        // The smoke runs inside one run-loop pass, so group the typed key explicitly instead of by event.
+        let undoManager = editor.textView.undoManager
+        undoManager?.groupsByEvent = false
+        undoManager?.beginUndoGrouping()
+        send("\u{F70B}", keyCode: 100, [], to: editorWindow)
+        send(" ", keyCode: 49, [], to: editorWindow)
+        undoManager?.endUndoGrouping()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        guard FileManager.default.fileExists(atPath: legacyURL.path), window.attachedSheet == nil,
+              !appDelegate.operationPresenter.hasPendingOperations, editor.textView.string.hasSuffix("three\n "),
+              editor.hasUnsavedChanges, editorWindow.isDocumentEdited else {
+            throw smokeFailure("Typing in the editor triggered pane commands or did not reach the text view: \(editor.textView.string.debugDescription)")
+        }
+        send("z", keyCode: 6, [.command], to: editorWindow)
+        undoManager?.groupsByEvent = true
+        guard editor.textView.string.hasSuffix("three\n") else { throw smokeFailure("⌘Z did not undo editor typing.") }
+        print("SMOKE ASSERT PASS: editor typing, F8 isolation, and ⌘Z routing")
+
+        // Edit, then ⌘S through the application's key-equivalent routing preserves encoding, CRLF and mode.
+        editor.textView.setSelectedRange(NSRange(location: (editor.textView.string as NSString).length, length: 0))
+        editor.textView.insertText("añadido\n", replacementRange: editor.textView.selectedRange())
+        send("s", keyCode: 1, [.command], to: editorWindow)
+        try waitFor("⌘S save") { !editor.hasUnsavedChanges }
+        let written = try Data(contentsOf: legacyURL)
+        var info = stat()
+        guard written == savedBytes, stat(legacyURL.path, &info) == 0, info.st_mode & 0o7777 == 0o640,
+              !editorWindow.isDocumentEdited else {
+            throw smokeFailure("Saved bytes or permissions differ: \(written as NSData)")
+        }
+        print("SMOKE ASSERT PASS: ⌘S kept Windows-1252, CRLF line endings, and file permissions")
+
+        // F4 on an already open file focuses its window instead of opening another.
+        try select("legacy-crlf.txt")
+        pressF4()
+        try waitFor("existing editor focus") { editorWindow.isVisible && application.windows.filter { $0 is TextEditorWindow && $0.isVisible }.count == 1 }
+        guard editors.controllers.count == 1, editors.controller(for: legacyURL) === editor else {
+            throw smokeFailure("F4 opened a second editor for an already open file.")
+        }
+
+        // An external change offers reload.
+        try Data("external\r\n".utf8).write(to: legacyURL)
+        editor.checkForExternalChanges()
+        try sheetButton("Reload", on: editorWindow, message: "“legacy-crlf.txt” was changed by another application.").performClick(nil)
+        try waitFor("reload after external change") { editor.textView.string == "external\n" && editorWindow.attachedSheet == nil }
+        try savedBytes.write(to: legacyURL)
+        editor.reload()
+        print("SMOKE ASSERT PASS: external modification offered reload")
+
+        // Keep Editing stops the reload prompt for that change, but Save still asks before replacing it.
+        editor.textView.insertText("local-", replacementRange: NSRange(location: 0, length: 0))
+        let externalBytes = Data("external-important\r\n".utf8)
+        try externalBytes.write(to: legacyURL)
+        editor.checkForExternalChanges()
+        try sheetButton("Keep Editing", on: editorWindow, message: "“legacy-crlf.txt” was changed by another application.").performClick(nil)
+        try waitFor("Keep Editing dismissal") { editorWindow.attachedSheet == nil }
+        editor.checkForExternalChanges()
+        guard editorWindow.attachedSheet == nil, editor.textView.string.hasPrefix("local-Café"), editor.hasUnsavedChanges else {
+            throw smokeFailure("Keep Editing asked again or changed the editor text.")
+        }
+        let overwritePrompt = "“legacy-crlf.txt” was changed by another application since it was opened."
+        send("s", keyCode: 1, [.command], to: editorWindow)
+        try sheetButton("Cancel", on: editorWindow, message: overwritePrompt).performClick(nil)
+        try waitFor("overwrite cancellation") { editorWindow.attachedSheet == nil }
+        guard try Data(contentsOf: legacyURL) == externalBytes, editor.hasUnsavedChanges else {
+            throw smokeFailure("Save after Keep Editing replaced the external change without confirmation.")
+        }
+        send("s", keyCode: 1, [.command], to: editorWindow)
+        try sheetButton("Overwrite", on: editorWindow, message: overwritePrompt).performClick(nil)
+        try waitFor("confirmed overwrite") { !editor.hasUnsavedChanges && editorWindow.attachedSheet == nil }
+        guard let overwrittenBytes = "local-Café crème\r\nnaïve €5\r\nline three\r\nañadido\r\n".data(using: .windowsCP1252),
+              try Data(contentsOf: legacyURL) == overwrittenBytes else {
+            throw smokeFailure("Confirmed overwrite did not save the editor text.")
+        }
+        try savedBytes.write(to: legacyURL)
+        editor.reload()
+        print("SMOKE ASSERT PASS: Save after Keep Editing confirmed before replacing the external change")
+
+        // Edit menu commands chosen with the mouse act on the key editor's text, not the panes.
+        // The smoke app is never active, so the key window is injected as AppKit would report it.
+        editors.keyWindow = { editorWindow }
+        defer { editors.keyWindow = { NSApp.keyWindow } }
+        let markedBefore = pane.selectedEntries.map(\.name)
+        guard let dispatcher = appDelegate.commandDispatcher, dispatcher.invoke("pane.selectAll"),
+              editor.textView.selectedRange() == NSRange(location: 0, length: (editor.textView.string as NSString).length),
+              pane.selectedEntries.map(\.name) == markedBefore, markedBefore.count < pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
+            throw smokeFailure("Edit > Select All did not act on the key editor.")
+        }
+        editor.textView.setSelectedRange(NSRange(location: 0, length: 0))
+        editors.keyWindow = { window }
+        guard dispatcher.invoke("pane.selectAll"), editor.textView.selectedRange().length == 0,
+              pane.selectedEntries.count == pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
+            throw smokeFailure("Edit > Select All did not fall back to the pane when the main window is key.")
+        }
+        _ = pane.selectEntries(named: [])
+        editors.keyWindow = { NSApp.keyWindow }
+        print("SMOKE ASSERT PASS: Edit menu commands target the key editor")
+
+        // Closing with unsaved changes asks first; Cancel keeps the window, Don’t Save discards.
+        editor.textView.insertText("unsaved", replacementRange: NSRange(location: 0, length: 0))
+        let closePrompt = "Do you want to save the changes made to “legacy-crlf.txt”?"
+        send("w", keyCode: 13, [.command], to: editorWindow)
+        try sheetButton("Cancel", on: editorWindow, message: closePrompt).performClick(nil)
+        try waitFor("close cancellation") { editorWindow.attachedSheet == nil }
+        guard editorWindow.isVisible, editor.hasUnsavedChanges else { throw smokeFailure("Cancel closed the dirty editor.") }
+        guard appDelegate.applicationShouldTerminate(application) == .terminateCancel else {
+            throw smokeFailure("Quit did not stop for an editor with unsaved changes.")
+        }
+        try sheetButton("Cancel", on: editorWindow, message: closePrompt).performClick(nil)
+        try waitFor("quit review cancellation") { editorWindow.attachedSheet == nil }
+        guard editorWindow.isVisible, editor.hasUnsavedChanges else { throw smokeFailure("Cancelling the quit review closed the editor.") }
+        editorWindow.performClose(nil)
+        try sheetButton("Don’t Save", on: editorWindow, message: closePrompt).performClick(nil)
+        try waitFor("discarding close") { !editorWindow.isVisible && editors.controller(for: legacyURL) == nil }
+        guard try Data(contentsOf: legacyURL) == savedBytes else { throw smokeFailure("Don’t Save changed the file.") }
+        print("SMOKE ASSERT PASS: dirty close and quit prompts (Cancel, Don’t Save)")
+
+        // Extensionless and executable files open as text and are never run or handed to another app.
+        let makefileEditor = try openEditor("Makefile", url: makefileURL)
+        let scriptEditor = try openEditor("run-me.command", url: scriptURL)
+        guard makefileEditor.textView.string == "all:\n\techo ok\n", scriptEditor.textView.string.hasPrefix("#!/bin/sh"),
+              !FileManager.default.fileExists(atPath: scriptMarker.path),
+              (recording?.requests.count ?? 0) == launchRequestsBefore else {
+            throw smokeFailure("Makefile or .command did not open in the built-in editor without launching anything.")
+        }
+        makefileEditor.close()
+        scriptEditor.close()
+        print("SMOKE ASSERT PASS: Makefile and .command opened in the editor without execution")
+
+        // Mixed line endings are shown as such, and the first save asks before converting them.
+        let mixedEditor = try openEditor("mixed-endings.txt", url: mixedURL)
+        guard let mixedWindow = mixedEditor.window,
+              let endingsPopup = findView(mixedWindow.contentView!, identifier: "text-editor-line-endings", as: NSPopUpButton.self),
+              mixedEditor.hasMixedLineEndings, endingsPopup.titleOfSelectedItem == "Mixed (saves as CRLF)" else {
+            throw smokeFailure("Mixed line endings were not shown in the line-ending menu.")
+        }
+        let mixedPrompt = "“mixed-endings.txt” has mixed line endings."
+        send("s", keyCode: 1, [.command], to: mixedWindow)
+        try sheetButton("Cancel", on: mixedWindow, message: mixedPrompt).performClick(nil)
+        try waitFor("mixed-ending save cancellation") { mixedWindow.attachedSheet == nil }
+        guard try Data(contentsOf: mixedURL) == mixedBytes, mixedEditor.hasMixedLineEndings else {
+            throw smokeFailure("Cancelling the mixed line-ending prompt changed the file.")
+        }
+        send("s", keyCode: 1, [.command], to: mixedWindow)
+        try sheetButton("Convert and Save", on: mixedWindow, message: mixedPrompt).performClick(nil)
+        try waitFor("mixed-ending conversion") { (try? Data(contentsOf: mixedURL)) == Data("a\r\nb\r\nc\r\nd\r\n".utf8) }
+        guard !mixedEditor.hasMixedLineEndings, endingsPopup.indexOfSelectedItem == 1, endingsPopup.numberOfItems == 3 else {
+            throw smokeFailure("The line-ending menu still shows mixed endings after converting.")
+        }
+        mixedEditor.close()
+        print("SMOKE ASSERT PASS: mixed line endings require confirmation before conversion")
+
+        // Binary files are explained instead of opened.
+        try select("blob.bin")
+        pressF4()
+        try sheetButton("Cancel", on: window, message: "“blob.bin” cannot be opened as text.").performClick(nil)
+        try waitFor("binary sheet dismissal") { window.attachedSheet == nil }
+        guard editors.controller(for: binaryURL) == nil, (recording?.requests.count ?? 0) == launchRequestsBefore else {
+            throw smokeFailure("A binary file opened in the editor or launched another application.")
+        }
+        print("SMOKE ASSERT PASS: binary file guard")
+
+        // Shift+F4 creates a file in the active pane and opens it in the editor.
+        try select("Makefile")
+        pressF4(.shift)
+        let continueButton = try sheetButton("Continue", on: window, message: "New Text File")
+        guard let nameField = findEditableTextField(window.attachedSheet?.contentView) else { throw smokeFailure("New Text File has no name field.") }
+        nameField.stringValue = "created.txt"
+        continueButton.performClick(nil)
+        let createdURL = directory.appendingPathComponent("created.txt")
+        try waitFor("new file editor") { editors.controller(for: createdURL)?.window?.isVisible == true }
+        guard let created = editors.controller(for: createdURL), created.format == .newFile, created.textView.string.isEmpty else {
+            throw smokeFailure("Shift+F4 did not open the new file in the editor.")
+        }
+        created.textView.insertText("hello\n", replacementRange: NSRange(location: 0, length: 0))
+        created.saveDocument(nil)
+        guard try Data(contentsOf: createdURL) == Data("hello\n".utf8), !created.hasUnsavedChanges else {
+            throw smokeFailure("The new file was not saved as UTF-8 with LF.")
+        }
+        created.close()
+        guard !editors.hasUnsavedChanges, (recording?.requests.count ?? 0) == launchRequestsBefore else {
+            throw smokeFailure("Editors remained dirty or something was launched.")
+        }
+        print("SMOKE ASSERT PASS: Shift+F4 created and edited a new file")
     }
     private func runDeleteNoTrashSmoke(timer: Timer) throws {
         guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
@@ -1253,6 +1543,25 @@ private final class AppKitSmoke {
             } catch {
                 fail("Delete-no-trash phase failed: \(error.localizedDescription)", timer: timer)
             }
+            return
+        }
+        if requestedPhase == .textEditor {
+            recordSmokePhase("text-editor")
+            guard !isRunningTextEditorSmoke else { return }
+            isRunningTextEditorSmoke = true
+            do {
+                try runTextEditorSmoke()
+            } catch {
+                fail("Text editor phase failed: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: text-editor")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
             return
         }
         if requestedPhase == .listerFormats {
