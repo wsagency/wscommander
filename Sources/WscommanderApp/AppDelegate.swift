@@ -78,6 +78,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             settingsLoad = SettingsLoadResult(settings: .default, diagnostic: error.localizedDescription)
         }
         ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
+        let staleBackups = TextDocumentFile.removeStaleBackups()
+        if staleBackups > 0 {
+            ApplicationLog.record("Removed \(staleBackups) stale editor backup(s).", level: .information)
+        }
         if settingsLoad.diagnostic != nil {
             ApplicationLog.record("Settings were recovered from an invalid or unsupported document.", level: .warnings)
         }

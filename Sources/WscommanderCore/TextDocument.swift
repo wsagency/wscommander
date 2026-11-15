@@ -265,11 +265,34 @@ public enum TextDocumentFile {
     /// Points in `write` where Core tests inject a system-call failure.
     enum WriteStep: Equatable {
         case temporaryWrite, metadataSource, metadata, permissions, creationDate, modificationDate, temporarySync, rename
-        case backup, reserve, inPlaceWrite, truncate, inPlaceSync, restore
+        case backup, reserve, inPlaceWrite, truncate, inPlaceSync, restore, restoreTimes
     }
 
     /// Test hook: an errno returned for a step fails that system call instead of performing it.
     static var injectedFailure: ((WriteStep) -> Int32?)?
+
+    /// In-place saves keep their backups here, so backups left by a crashed save can be found and removed.
+    public static let backupDirectory = FileManager.default.temporaryDirectory
+        .appendingPathComponent("Wscommander Editor Backups", isDirectory: true)
+
+    /// Removes backups in `directory` last modified more than `age` seconds before `now` and returns how
+    /// many were removed. A save in progress keeps its backup for seconds, so older ones were left
+    /// behind by a save that was interrupted.
+    @discardableResult
+    public static func removeStaleBackups(in directory: URL = backupDirectory, olderThan age: TimeInterval = 24 * 60 * 60,
+                                          now: Date = Date()) -> Int {
+        let manager = FileManager.default
+        guard let names = try? manager.contentsOfDirectory(atPath: directory.path) else { return 0 }
+        var removed = 0
+        for name in names {
+            let url = directory.appendingPathComponent(name)
+            guard let modified = (try? manager.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date,
+                  now.timeIntervalSince(modified) > age,
+                  unlink(url.path) == 0 else { continue }
+            removed += 1
+        }
+        return removed
+    }
 
     /// Data is written in pieces of at most this size.
     static let writeChunkSize = 1 << 20
@@ -372,10 +395,10 @@ public enum TextDocumentFile {
     private static func isUnsupported(_ code: Int32) -> Bool { code == ENOTSUP || code == EOPNOTSUPP }
 
     /// Rewrites the file through its existing inode, keeping every hard link, its identity and its
-    /// metadata. The original bytes are first copied to a backup in the temporary directory; growth is
+    /// metadata. The original bytes are first copied to a backup in `backupDirectory`; growth is
     /// reserved before writing, and the file is only shortened after the new bytes are written. When
     /// any step fails, the original bytes, length and times are written back and the backup removed;
-    /// if that also fails, the backup is kept and its path reported.
+    /// if any of that also fails, the backup is kept and its path reported.
     private static func writeInPlace(_ data: Data, to url: URL, discardingTextEncodingAttribute: Bool) throws -> TextFileSnapshot {
         let descriptor = open(url.path, O_RDWR | O_CLOEXEC)
         guard descriptor >= 0 else { throw TextDocumentError.ioFailure(errno) }
@@ -421,10 +444,17 @@ public enum TextDocumentFile {
         }
     }
 
-    /// Writes and flushes a private copy of `data`; nothing has been changed when this fails.
+    /// Writes and flushes a private copy of `data`; nothing has been changed when this fails. The
+    /// backup is named by a UUID and at most 64 UTF-8 bytes of `name`, so any valid name fits.
     private static func writeBackup(_ data: Data, named name: String) throws -> String {
-        let path = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Wscommander backup \(UUID().uuidString.prefix(8)) \(name)").path
+        let directory = backupDirectory.path
+        guard mkdir(directory, 0o700) == 0 || errno == EEXIST else { throw TextDocumentError.ioFailure(errno) }
+        var stem = ""
+        for character in name {
+            guard stem.utf8.count + character.utf8.count <= 64 else { break }
+            stem.append(character)
+        }
+        let path = backupDirectory.appendingPathComponent("\(UUID().uuidString) \(stem)").path
         let descriptor = perform(.backup) { open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) }
         guard descriptor >= 0 else { throw TextDocumentError.ioFailure(errno) }
         do {
@@ -461,8 +491,7 @@ public enum TextDocumentFile {
         guard perform(.restore, { ftruncate(descriptor, off_t(original.count)) }) == 0,
               perform(.restore, { fsync(descriptor) }) == 0 else { return false }
         var times = [info.st_atimespec, info.st_mtimespec]
-        _ = futimens(descriptor, &times)
-        return true
+        return perform(.restoreTimes, { futimens(descriptor, &times) }) == 0
     }
 
     private static func perform(_ step: WriteStep, _ call: () -> Int32) -> Int32 {

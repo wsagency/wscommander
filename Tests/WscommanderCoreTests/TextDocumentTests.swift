@@ -244,8 +244,8 @@ final class TextDocumentTests: XCTestCase {
     }
 
     private func backups(named name: String) throws -> [String] {
-        try FileManager.default.contentsOfDirectory(atPath: FileManager.default.temporaryDirectory.path)
-            .filter { $0.hasPrefix("Wscommander backup") && $0.hasSuffix(name) }
+        ((try? FileManager.default.contentsOfDirectory(atPath: TextDocumentFile.backupDirectory.path)) ?? [])
+            .filter { $0.hasSuffix(name) }
     }
 
     func testInPlaceSaveFailuresLeaveHardLinkedOriginalIntact() throws {
@@ -304,6 +304,67 @@ final class TextDocumentTests: XCTestCase {
         var info = stat()
         XCTAssertEqual(stat(path, &info), 0)
         XCTAssertEqual(info.st_mode & 0o777, 0o600)
+    }
+
+    func testFailedTimeRestoreKeepsAndReportsTheBackup() throws {
+        let name = "untimed-\(UUID().uuidString.prefix(6)).txt"
+        let url = try makeFile(name)
+        XCTAssertEqual(link(url.path, directory.appendingPathComponent("untimed-peer.txt").path), 0)
+        TextDocumentFile.injectedFailure = { [.inPlaceWrite, .restoreTimes].contains($0) ? EIO : nil }
+        var backupPath: String?
+        XCTAssertThrowsError(try TextDocumentFile.write(Data("new".utf8), to: url)) { error in
+            guard case .restoreFailed(EIO, let path)? = error as? TextDocumentError else {
+                return XCTFail("Unexpected error \(error)")
+            }
+            backupPath = path
+        }
+        TextDocumentFile.injectedFailure = nil
+        let path = try XCTUnwrap(backupPath)
+        defer { unlink(path) }
+        XCTAssertEqual(try Data(contentsOf: url), Data("valuable original\r\n".utf8), "The bytes are still written back.")
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Data("valuable original\r\n".utf8))
+    }
+
+    func testInPlaceSaveOfLongNameUsesBoundedBackupInAppDirectory() throws {
+        // 230 UTF-8 bytes: a valid name that would exceed NAME_MAX inside a prefixed backup name.
+        let name = String(repeating: "č", count: 113) + ".txt"
+        XCTAssertEqual(name.utf8.count, 230)
+        let url = try makeFile(name)
+        XCTAssertEqual(link(url.path, directory.appendingPathComponent("long-peer.txt").path), 0)
+        try TextDocumentFile.write(Data("replacement".utf8), to: url)
+        XCTAssertEqual(try Data(contentsOf: url), Data("replacement".utf8))
+
+        TextDocumentFile.injectedFailure = { [.inPlaceWrite, .restore].contains($0) ? EIO : nil }
+        var backupPath: String?
+        XCTAssertThrowsError(try TextDocumentFile.write(Data("new".utf8), to: url)) { error in
+            if case .restoreFailed(_, let path)? = error as? TextDocumentError { backupPath = path }
+        }
+        TextDocumentFile.injectedFailure = nil
+        let path = try XCTUnwrap(backupPath)
+        defer { unlink(path) }
+        let backup = URL(fileURLWithPath: path)
+        XCTAssertEqual(backup.deletingLastPathComponent().standardizedFileURL, TextDocumentFile.backupDirectory.standardizedFileURL)
+        XCTAssertLessThanOrEqual(backup.lastPathComponent.utf8.count, 101)
+        XCTAssertEqual(try Data(contentsOf: backup), Data("replacement".utf8))
+        var info = stat()
+        XCTAssertEqual(stat(TextDocumentFile.backupDirectory.path, &info), 0)
+        XCTAssertEqual(info.st_mode & 0o777, 0o700)
+    }
+
+    func testRemoveStaleBackupsDeletesOnlyOldBackups() throws {
+        let backups = directory.appendingPathComponent("backups", isDirectory: true)
+        try FileManager.default.createDirectory(at: backups, withIntermediateDirectories: false)
+        let now = Date()
+        let stale = backups.appendingPathComponent("stale.txt")
+        let fresh = backups.appendingPathComponent("fresh.txt")
+        try Data("old".utf8).write(to: stale)
+        try Data("new".utf8).write(to: fresh)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-25 * 60 * 60)], ofItemAtPath: stale.path)
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-60)], ofItemAtPath: fresh.path)
+        XCTAssertEqual(TextDocumentFile.removeStaleBackups(in: backups, now: now), 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fresh.path))
+        XCTAssertEqual(TextDocumentFile.removeStaleBackups(in: directory.appendingPathComponent("missing"), now: now), 0)
     }
 
     func testUnwritableDirectoryRewritesInPlaceAndFailuresKeepTheOriginal() throws {
