@@ -560,7 +560,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 )
                 text.stringValue = String.localizedStringWithFormat(String(localized: "%1$lld%% · %2$@"), Int64(percent), rate)
             } else {
-                text.stringValue = "\(percent)%"
+                text.stringValue = String.localizedStringWithFormat(String(localized: "%lld%%"), Int64(percent))
             }
         case "operation-name": text.stringValue = item.title
         case "operation-options":
@@ -577,11 +577,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             cancel.setAccessibilityIdentifier("operation-\(item.id.uuidString)-cancel")
             cancel.setAccessibilityLabel(cancel.title)
             cancel.isEnabled = item.hasUnfinishedWork
-            let remove = NSButton(title: "×", target: self, action: #selector(removeQueuedOperation(_:)))
+            let removeLabel = String(localized: "Remove queued operation")
+            let remove = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: removeLabel) ?? NSImage(),
+                                  target: self, action: #selector(removeQueuedOperation(_:)))
             remove.bezelStyle = .smallSquare
             remove.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):remove")
             remove.setAccessibilityIdentifier("operation-\(item.id.uuidString)-remove")
-            remove.setAccessibilityLabel(String(localized: "Remove queued operation"))
+            remove.setAccessibilityLabel(removeLabel)
+            remove.toolTip = removeLabel
             remove.isEnabled = item.state == .queued
             let stack = NSStackView(views: [pause, cancel, remove])
             stack.orientation = .horizontal
