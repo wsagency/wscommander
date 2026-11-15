@@ -34,8 +34,9 @@ public enum PaneContextMenuLayout {
     ]
     /// Commands whose handlers only act on local items even though their registry availability is broader.
     static let localOnlyCommands: Set<CommandID> = ["mark.copyPaths", "view.quickLook"]
-    /// Paste enqueues a transfer into the pane, so it needs a writable location.
-    static let writeCommands: Set<CommandID> = ["file.pasteClipboard"]
+    /// Paste writes into the pane and Move removes items from it, so both need a writable location.
+    /// Rename, Delete, and New Folder are already gated by their registry capability rules.
+    static let writeCommands: Set<CommandID> = ["file.pasteClipboard", "file.move"]
 
     public static func items(for target: PaneContextMenuTarget, locationKind: PaneLocationKind,
                              capabilities: PaneCapabilities,

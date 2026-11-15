@@ -36,11 +36,19 @@ final class PaneContextMenuLayoutTests: XCTestCase {
         let menu = items(.entries, .archive, [])
         XCTAssertFalse(menu.contains(.openWith))
         XCTAssertFalse(menu.contains(.share))
-        XCTAssertEqual(commands(menu), ["pane.open", "file.inspect", "file.copy", "file.move"])
+        XCTAssertEqual(commands(menu), ["pane.open", "file.inspect", "file.copy"])
+    }
+
+    func testWritableArchiveKeepsMoveAndMutatingCommands() {
+        let menu = commands(items(.entries, .archive, .localWritable))
+        XCTAssertTrue(menu.contains("file.move"))
+        XCTAssertTrue(menu.contains("file.rename"))
+        XCTAssertTrue(menu.contains("file.trash"))
     }
 
     func testRemoteKeepsCapabilityBackedCommands() {
         let menu = commands(items(.entries, .remote, PaneCapabilities.localWritable.subtracting(.watch)))
+        XCTAssertTrue(menu.contains("file.move"))
         XCTAssertTrue(menu.contains("file.rename"))
         XCTAssertTrue(menu.contains("file.trash"))
         XCTAssertTrue(menu.contains("file.createFolder"))
