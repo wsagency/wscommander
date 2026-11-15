@@ -112,6 +112,12 @@ xcodebuild build \
   CODE_SIGNING_ALLOWED=NO
 ```
 
+## Building a release
+
+`./Scripts/build-release.sh` builds the universal Release `Wscommander.app` into `build/DerivedData/Build/Products/Release/` and signs it with an installed Apple Development or Developer ID Application identity (see below). The version comes from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in the app target; the About panel copyright is `NSHumanReadableCopyright` in `Sources/WscommanderApp/Info.plist`, translated in `InfoPlist.xcstrings`.
+
+The app icon is drawn by `swift Scripts/generate-app-icon.swift`, which rewrites every size in `Sources/WscommanderApp/Assets.xcassets/AppIcon.appiconset`. Edit the script rather than the PNGs, then commit the regenerated images.
+
 ## Stable local signing and file access
 
 macOS associates Files & Folders privacy grants with an app's code signature. A stable signature keeps grants across rebuilds; an ad-hoc build loses them on every rebuild.
