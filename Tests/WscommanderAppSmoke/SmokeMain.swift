@@ -1363,6 +1363,13 @@ private final class AppKitSmoke {
         // An invalid destination keeps the sheet open with an error; Escape then cancels without changes.
         try await select(source.lastPathComponent)
         sheet = try await openSheet(keyCode: 96)
+        try control(sheet, "transfer-destination-field", as: NSTextField.self).stringValue = String(repeating: "n", count: 256)
+        try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
+        guard mainWindow.attachedSheet === sheet,
+              !(try control(sheet, "transfer-destination-error", as: NSTextField.self)).isHidden else {
+            throw smokeFailure("An overlong name did not keep the sheet open with an error.")
+        }
+        print("SMOKE ASSERT PASS: an overlong name is rejected while the sheet stays open")
         try control(sheet, "transfer-destination-field", as: NSTextField.self).stringValue = "missing-folder/"
         try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
         let error = try control(sheet, "transfer-destination-error", as: NSTextField.self)

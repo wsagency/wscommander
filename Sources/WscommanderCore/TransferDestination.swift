@@ -35,6 +35,7 @@ public enum TransferDestinationError: Error, Equatable, LocalizedError {
     case empty
     case missingDirectory(String)
     case multipleSourcesNeedDirectory(String)
+    case nameTooLong(String)
 
     public var errorDescription: String? {
         switch self {
@@ -50,6 +51,10 @@ public enum TransferDestinationError: Error, Equatable, LocalizedError {
                 String(localized: "“%1$@” is not an existing folder. Multiple items can be copied or moved only into an existing folder.",
                        bundle: .main,
                        comment: "Copy/move destination error when several items target a file or missing path."), path)
+        case .nameTooLong(let name):
+            String.localizedStringWithFormat(
+                String(localized: "The name “%1$@” is too long. Use a shorter name.", bundle: .main,
+                       comment: "Copy/move destination error when a path component exceeds the filesystem name limit."), name)
         }
     }
 }
@@ -57,7 +62,8 @@ public enum TransferDestinationError: Error, Equatable, LocalizedError {
 /// Resolves text typed into the copy/move destination field.
 ///
 /// Rules, applied in order:
-/// 1. Surrounding whitespace is ignored; an empty destination is an error.
+/// 1. Surrounding whitespace is ignored; an empty destination is an error, and so is a path
+///    component longer than the filesystem name limit.
 /// 2. `~` and `~/…` expand to the home directory; other relative paths are relative to the source pane's folder.
 /// 3. A trailing `/` means "into this folder", which must already exist.
 /// 4. With one source, a path naming that source itself (including a case-only variant) targets the item.
@@ -84,6 +90,7 @@ public enum TransferDestinationResolver {
         } else {
             url = base.appendingPathComponent(text).standardizedFileURL
         }
+        if let long = url.pathComponents.first(where: isTooLongName) { throw TransferDestinationError.nameTooLong(long) }
         let item = probe(url)
         if wantsDirectory {
             guard item?.isDirectory == true else { throw TransferDestinationError.missingDirectory(url.path) }
@@ -119,6 +126,12 @@ public enum TransferDestinationResolver {
                 ? .move([.local(source)], to: .local(parent), named: newName)
                 : .copy([.local(source)], to: .local(parent), named: newName)
         }
+    }
+
+    /// Whether `name` exceeds `NAME_MAX`. Darwin counts a name in UTF-16 code units of its
+    /// decomposed form (the HFS+ rule APFS also applies), not in UTF-8 bytes.
+    static func isTooLongName(_ name: String) -> Bool {
+        name.decomposedStringWithCanonicalMapping.utf16.count > Int(NAME_MAX)
     }
 
     /// The text initially selected when editing `name` in place: the base name for files, all of it for folders.

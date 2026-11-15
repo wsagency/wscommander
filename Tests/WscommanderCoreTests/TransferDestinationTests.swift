@@ -173,6 +173,38 @@ final class TransferDestinationTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "old")
     }
 
+    // MARK: Name length
+
+    func testOverlongNameIsRejectedBeforeTheSheetCloses() {
+        let long = String(repeating: "x", count: 256)
+        XCTAssertThrowsError(try resolve(long)) { error in
+            XCTAssertEqual(error as? TransferDestinationError, .nameTooLong(long))
+        }
+        XCTAssertThrowsError(try resolve(long + "/inner.txt")) { error in
+            XCTAssertEqual(error as? TransferDestinationError, .nameTooLong(long))
+        }
+        XCTAssertEqual(try resolve(String(repeating: "x", count: 255)),
+                       .item(sourceFolder.appendingPathComponent(String(repeating: "x", count: 255)).standardizedFileURL))
+    }
+
+    func testNameLengthRuleMatchesTheFilesystem() throws {
+        let names = [
+            String(repeating: "x", count: 255), String(repeating: "x", count: 256),
+            "e" + String(repeating: "\u{E9}", count: 127), String(repeating: "\u{E9}", count: 128),
+            String(repeating: "\u{4E2D}", count: 255), String(repeating: "\u{4E2D}", count: 256),
+            String(repeating: "\u{1F600}", count: 127), String(repeating: "\u{1F600}", count: 128)
+        ]
+        for name in names {
+            let url = otherFolder.appendingPathComponent(name)
+            let descriptor = url.withUnsafeFileSystemRepresentation { open($0!, O_CREAT | O_WRONLY | O_EXCL, 0o644) }
+            let error = errno
+            if descriptor >= 0 { close(descriptor); unlink(url.path) }
+            XCTAssertTrue(descriptor >= 0 || error == ENAMETOOLONG, "unexpected errno \(error)")
+            XCTAssertEqual(TransferDestinationResolver.isTooLongName(name), descriptor < 0,
+                           "\(name.count) characters, \(name.utf8.count) UTF-8 bytes")
+        }
+    }
+
     // MARK: Case-only rename through a symlinked parent
 
     func testCaseOnlyRenameThroughASymlinkedParentIsARename() async throws {
