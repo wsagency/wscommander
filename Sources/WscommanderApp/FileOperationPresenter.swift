@@ -783,15 +783,16 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 bytesCopied: local.progress.bytesCopied + pane.progress.bytesCopied
             )
         } else if local.progress.totalItems > 0 { aggregateProgress = local.progress }
+        // Snapshots are read across suspensions; a row finished meanwhile keeps its terminal state.
         for operation in local.operations {
-            guard let row = rows.first(where: { $0.queueID == operation.id }),
+            guard let row = rows.first(where: { $0.queueID == operation.id }), row.hasUnfinishedWork,
                   let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
             rows[index].state = rows[index].cancelRequested ? .cancelled : operation.state
             if let progress = operation.progress { rows[index].progress = progress }
             rows[index].smoothedBytesPerSecond = operation.speedBytesPerSecond
         }
         for operation in pane?.operations ?? [] {
-            guard let row = rows.first(where: { $0.queueID == operation.id }),
+            guard let row = rows.first(where: { $0.queueID == operation.id }), row.hasUnfinishedWork,
                   let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
             rows[index].state = rows[index].cancelRequested ? .cancelled : operation.state
             rows[index].progress = operation.progress
