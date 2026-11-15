@@ -22,6 +22,7 @@ private enum SmokePhase: String {
     case networkConnect = "network-connect"
     case deleteNoTrash = "delete-no-trash"
     case transferControls = "transfer-controls"
+    case contextMenu = "context-menu"
 }
 
 private struct OwnedSmokeHome {
@@ -153,7 +154,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -286,6 +287,10 @@ enum WscommanderAppSmoke {
             print("SMOKE_RUNTIME_BEFORE_TEARDOWN seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
             fflush(stdout)
             if smoke.succeeded {
+                if requestedPhase == nil || requestedPhase == .contextMenu {
+                    try runPaneContextMenuSmoke(appDelegate: appDelegate, home: home)
+                    print("SMOKE PHASE PASS: context-menu (row, marked-selection, empty-area, Brief, Copy Path, Open With)")
+                }
                 try verifyWorkspacePersistenceAfterClose(
                     appDelegate: appDelegate,
                     store: workspace,
@@ -642,6 +647,7 @@ private final class AppKitSmoke {
     private var appIntentsSmokeStarted = false
     private var appIntentsSmokeCompleted = false
     private var appIntentsSmokeStartedAt: Date?
+    private var contextMenuPhaseStartedAt: Date?
     private var externalURLBeforePaths: [String?]?
     private var cancelSummaryDismissedAt: Date?
     private var networkVolumeSmokeStage = 0
@@ -1651,6 +1657,28 @@ private final class AppKitSmoke {
             } else if let paneStatusStartedAt, Date().timeIntervalSince(paneStatusStartedAt) > 30 {
                 fail("Pane status phase did not publish the expected summary and capacity: listingGeneration=\(pane.listingSnapshot.generation), loading=\(pane.isListingInProgress), status=\(status).", timer: timer)
             }
+            return
+        }
+        if requestedPhase == .contextMenu {
+            recordSmokePhase("context-menu")
+            let started = contextMenuPhaseStartedAt ?? Date()
+            contextMenuPhaseStartedAt = started
+            guard appDelegate.leftPane != nil, appDelegate.rightPane != nil,
+                  appDelegate.leftPane.listingSnapshot.generation > 0,
+                  appDelegate.rightPane.listingSnapshot.generation > 0,
+                  !appDelegate.leftPane.isListingInProgress,
+                  !appDelegate.rightPane.isListingInProgress else {
+                if Date().timeIntervalSince(started) > 30 {
+                    fail("Context menu phase did not reach committed initial pane listings.", timer: timer)
+                }
+                return
+            }
+            // The menu assertions run after the run loop stops, alongside the full smoke's post-run checks.
+            finishSmokePhase()
+            succeeded = true
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
             return
         }
         if requestedPhase == .appIntents {
@@ -7954,6 +7982,139 @@ private func verifyWorkspacePersistenceOnQuit(appDelegate: AppDelegate, store: W
     }
 }
 
+/// Opens the pane context menu on real rows in Full and Brief modes, checks registry-backed items and
+/// validation, the marked-selection rule, the empty-area menu, and invokes Copy Path and Open With.
+@MainActor
+private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws {
+    guard let pane = appDelegate.leftPane, let window = appDelegate.window else {
+        throw smokeError("Context menu smoke could not access the left pane.")
+    }
+    let root = home.appendingPathComponent("context-menu-smoke", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    let names = ["alpha.txt", "beta.txt", "gamma.txt"]
+    for name in names { try Data(name.utf8).write(to: root.appendingPathComponent(name)) }
+    let previousLocation = pane.navigation.location
+    let previousMode = pane.viewMode
+    if previousMode != .full { pane.setViewMode(.full) }
+    pane.goToLocation(.local(root))
+    func findView<T: NSView>(_ identifier: String, in view: NSView, as type: T.Type) -> T? {
+        if view.accessibilityIdentifier() == identifier, let match = view as? T { return match }
+        for child in view.subviews { if let found = findView(identifier, in: child, as: type) { return found } }
+        return nil
+    }
+    guard let content = window.contentView,
+          let table = findView("left-pane-table", in: content, as: CommanderTableView.self) else {
+        throw smokeError("Context menu smoke could not find the left pane table.")
+    }
+    func tableNames() -> [String] {
+        (0..<table.numberOfRows).compactMap { (table.view(atColumn: 0, row: $0, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue }
+    }
+    try waitForSmokeCondition("Context menu smoke fixture did not list: \(tableNames()).") {
+        pane.navigation.location == .local(root.standardizedFileURL) && !pane.isListingInProgress
+            && Set(names).isSubset(of: Set(tableNames()))
+    }
+    func row(_ name: String) throws -> Int {
+        guard let index = tableNames().firstIndex(of: name) else { throw smokeError("Context menu row \(name) is missing.") }
+        return index
+    }
+    func rightClick(_ view: NSView, at point: NSPoint) -> NSMenu? {
+        guard let event = NSEvent.mouseEvent(with: .rightMouseDown, location: view.convert(point, to: nil),
+                                             modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: window.windowNumber, context: nil, eventNumber: 0,
+                                             clickCount: 1, pressure: 1) else { return nil }
+        return view.menu(for: event)
+    }
+    func commandIDs(_ menu: NSMenu) -> [String] { menu.items.compactMap { $0.representedObject as? String } }
+    func item(_ id: String, in menu: NSMenu) -> NSMenuItem? { menu.items.first { ($0.representedObject as? String) == id } }
+
+    _ = pane.selectEntries(named: ["alpha.txt", "beta.txt"])
+    let betaRect = table.rect(ofRow: try row("beta.txt"))
+    guard let rowMenu = rightClick(table, at: NSPoint(x: betaRect.midX, y: betaRect.midY)) else {
+        throw smokeError("Right-clicking a Full-mode row did not produce a context menu.")
+    }
+    guard Set(pane.selectedEntries.map(\.name)) == ["alpha.txt", "beta.txt"] else {
+        throw smokeError("Right-clicking inside the marked selection changed it: \(pane.selectedEntries.map(\.name)).")
+    }
+    rowMenu.update()
+    let required = ["pane.open", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
+                    "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
+    guard commandIDs(rowMenu) == required else {
+        throw smokeError("The row context menu has unexpected commands: \(commandIDs(rowMenu)).")
+    }
+    guard ["pane.open", "file.copy", "file.trash", "mark.copyPaths", "file.revealFinder"].allSatisfy({ item($0, in: rowMenu)?.isEnabled == true }) else {
+        throw smokeError("Row context menu items did not validate as enabled for a local selection.")
+    }
+    guard let openWith = rowMenu.items.first(where: { $0.identifier?.rawValue == "pane.context.openWith" }),
+          let openWithMenu = openWith.submenu, openWith.isEnabled, openWithMenu.items.last?.action != nil else {
+        throw smokeError("The row context menu has no usable Open With submenu.")
+    }
+    guard rowMenu.items.contains(where: { $0.identifier?.rawValue == "pane.context.share" }) else {
+        throw smokeError("The row context menu has no Share submenu for local items.")
+    }
+
+    let pasteboard = NSPasteboard.general
+    let savedPasteboard = pasteboard.string(forType: .string)
+    defer {
+        pasteboard.clearContents()
+        if let savedPasteboard { pasteboard.setString(savedPasteboard, forType: .string) }
+    }
+    guard let copyPathIndex = rowMenu.items.firstIndex(where: { ($0.representedObject as? String) == "mark.copyPaths" }) else {
+        throw smokeError("Copy Path is missing from the row context menu.")
+    }
+    rowMenu.performActionForItem(at: copyPathIndex)
+    let copied = Set((pasteboard.string(forType: .string) ?? "").components(separatedBy: "\n"))
+    let expectedPaths = Set(["alpha.txt", "beta.txt"].map { root.appendingPathComponent($0).path })
+    guard copied == expectedPaths else {
+        throw smokeError("Copy Path copied \(copied) instead of \(expectedPaths).")
+    }
+
+    if let appIndex = openWithMenu.items.firstIndex(where: { $0.representedObject is URL }),
+       let recorder = pane.applicationLauncher as? RecordingApplicationLauncher {
+        let appURL = openWithMenu.items[appIndex].representedObject as? URL
+        openWithMenu.performActionForItem(at: appIndex)
+        guard case .openWithApplication(let urls, let recordedApp)? = recorder.requests.last,
+              Set(urls.map(\.lastPathComponent)) == ["alpha.txt", "beta.txt"], recordedApp == appURL else {
+            throw smokeError("Open With did not hand the marked selection to the chosen application.")
+        }
+        print("SMOKE_CONTEXT_MENU open-with applications=\(openWithMenu.items.filter { $0.representedObject is URL }.count)")
+    }
+
+    let gammaRect = table.rect(ofRow: try row("gamma.txt"))
+    _ = rightClick(table, at: NSPoint(x: gammaRect.midX, y: gammaRect.midY))
+    guard pane.selectedEntries.map(\.name) == ["gamma.txt"], pane.cursorEntry?.name == "gamma.txt" else {
+        throw smokeError("Right-clicking an unmarked row did not move the cursor and selection to it: \(pane.selectedEntries.map(\.name)).")
+    }
+
+    guard let emptyMenu = pane.contextMenu(forRow: nil) else { throw smokeError("Empty-area context menu was not created.") }
+    emptyMenu.update()
+    guard commandIDs(emptyMenu) == ["file.createFolder", "file.pasteClipboard", "navigation.refresh", "view.toggleHiddenFiles"],
+          item("view.toggleHiddenFiles", in: emptyMenu)?.state == (appDelegate.showHiddenFiles ? .on : .off),
+          item("navigation.refresh", in: emptyMenu)?.isEnabled == true else {
+        throw smokeError("The empty-area context menu has unexpected items: \(commandIDs(emptyMenu)).")
+    }
+
+    pane.setViewMode(.brief)
+    guard let collection = findView("pane-left-collection-view", in: content, as: CommanderPaneCollectionView.self) else {
+        throw smokeError("Context menu smoke could not find the Brief collection view.")
+    }
+    try waitForSmokeCondition("The Brief collection view did not lay out its items.") {
+        collection.layoutSubtreeIfNeeded()
+        return collection.numberOfItems(inSection: 0) >= names.count
+    }
+    let alphaIndex = IndexPath(item: try row("alpha.txt"), section: 0)
+    let alphaFrame = collection.layoutAttributesForItem(at: alphaIndex)?.frame ?? .zero
+    guard let briefMenu = rightClick(collection, at: NSPoint(x: alphaFrame.midX, y: alphaFrame.midY)),
+          commandIDs(briefMenu).first == "pane.open", pane.selectedEntries.map(\.name) == ["alpha.txt"] else {
+        throw smokeError("Right-clicking a Brief-mode item did not select it and show the row context menu.")
+    }
+
+    pane.setViewMode(previousMode)
+    pane.goToLocation(previousLocation)
+    try waitForSmokeCondition("Context menu smoke could not return the pane to its previous location.") {
+        pane.navigation.location == previousLocation && !pane.isListingInProgress
+    }
+    try? FileManager.default.removeItem(at: root)
+}
 
 private actor SmokeInjectedCredentialStore: RemoteCredentialStore {
     private var storedPassword: String?

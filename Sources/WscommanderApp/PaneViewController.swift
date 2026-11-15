@@ -57,6 +57,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var branchViewAdapter: PaneBranchViewAdapter!
     private let dragDropAdapter = PaneDragDropAdapter()
     private let quickLookAdapter = PaneQuickLookPreviewAdapter()
+    private(set) lazy var contextMenuController = PaneContextMenuController { [weak self] in
+        self?.applicationLauncher ?? WorkspaceApplicationLauncher()
+    }
     private var locationMenuAdapter: PaneLocationMenuAdapter!
     private var tabStripAdapter: PaneTabStripAdapter!
     private var tabStripWidthConstraint: NSLayoutConstraint?
@@ -233,6 +236,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             self?.collectionSelectionDidChange(indexes)
         }
         collectionPresentation.onActivate = { [weak self] in self?.onActivate?() }
+        fullPresentation.onContextMenu = { [weak self] row in self?.contextMenu(forRow: row) }
+        collectionPresentation.onContextMenu = { [weak self] row in self?.contextMenu(forRow: row) }
+        contextMenuController.onStatus = { [weak self] in self?.setStatus($0) }
         collectionPresentation.onForwardKey = { [weak self] event in self?.table.keyDown(with: event) }
         collectionPresentation.onThumbnailSizeChanged = { [weak self] in self?.updatePresentation() }
         tabs.restoreRecentLocations(recents)
@@ -691,6 +697,20 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         guard !urls.isEmpty else { setStatus(String(localized: "Sharing is available only for local files.")); return }
         let picker = NSSharingServicePicker(items: urls)
         picker.show(relativeTo: table.bounds, of: table, preferredEdge: .minY)
+    }
+    /// Builds the right-click menu for a visible row (nil for empty space). Right-clicking an unmarked
+    /// row moves the cursor and selection to it; right-clicking inside the current selection keeps it,
+    /// so the menu acts on the whole marked set.
+    func contextMenu(forRow row: Int?) -> NSMenu? {
+        onActivate?()
+        var target = PaneContextMenuTarget.emptyArea
+        if let row, visibleEntries.indices.contains(row) {
+            if !currentSelectedIndexes.contains(row) { setSelectedRows(IndexSet(integer: row)) }
+            if visibleEntries[row].name != ".." { target = .entries }
+        }
+        return contextMenuController.menu(for: target, location: navigation.location, capabilities: currentCapabilities,
+                                          selectedLocalURLs: target == .entries ? localURLs(for: selectedEntries) : [],
+                                          showsHiddenFiles: showHiddenFiles)
     }
     func focusPathField() { view.window?.makeFirstResponder(pathField); pathField.selectText(nil) }
     func setStatus(_ message: String) { status.stringValue = String(localized: String.LocalizationValue(message)) }

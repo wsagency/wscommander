@@ -17,6 +17,11 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     var onThumbnailSizeChanged: (() -> Void)?
     var onActivate: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
+    /// Called for a right-click with the clicked item index, or nil for empty space.
+    var onContextMenu: ((Int?) -> NSMenu?)? {
+        get { collectionView.onContextMenu }
+        set { collectionView.onContextMenu = newValue }
+    }
     var rowsPerColumn: Int {
         max(1, Int(collectionView.bounds.height / max(layout.itemSize.height, 1)))
     }
@@ -214,7 +219,13 @@ final class CommanderPaneCollectionView: NSCollectionView {
     var mode: PaneViewMode = .full
     var onActivate: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
+    var onContextMenu: ((Int?) -> NSMenu?)?
     override var acceptsFirstResponder: Bool { true }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let item = indexPathForItem(at: convert(event.locationInWindow, from: nil))?.item
+        return onContextMenu?(item) ?? super.menu(for: event)
+    }
 
     override func mouseDown(with event: NSEvent) {
         onActivate?()
