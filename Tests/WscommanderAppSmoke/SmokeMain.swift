@@ -915,6 +915,26 @@ private final class AppKitSmoke {
         editor.reload()
         print("SMOKE ASSERT PASS: Save after Keep Editing confirmed before replacing the external change")
 
+        // Edit menu commands chosen with the mouse act on the key editor's text, not the panes.
+        // The smoke app is never active, so the key window is injected as AppKit would report it.
+        editors.keyWindow = { editorWindow }
+        defer { editors.keyWindow = { NSApp.keyWindow } }
+        let markedBefore = pane.selectedEntries.map(\.name)
+        guard let dispatcher = appDelegate.commandDispatcher, dispatcher.invoke("pane.selectAll"),
+              editor.textView.selectedRange() == NSRange(location: 0, length: (editor.textView.string as NSString).length),
+              pane.selectedEntries.map(\.name) == markedBefore, markedBefore.count < pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
+            throw smokeFailure("Edit > Select All did not act on the key editor.")
+        }
+        editor.textView.setSelectedRange(NSRange(location: 0, length: 0))
+        editors.keyWindow = { window }
+        guard dispatcher.invoke("pane.selectAll"), editor.textView.selectedRange().length == 0,
+              pane.selectedEntries.count == pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
+            throw smokeFailure("Edit > Select All did not fall back to the pane when the main window is key.")
+        }
+        _ = pane.selectEntries(named: [])
+        editors.keyWindow = { NSApp.keyWindow }
+        print("SMOKE ASSERT PASS: Edit menu commands target the key editor")
+
         // Closing with unsaved changes asks first; Cancel keeps the window, Don’t Save discards.
         editor.textView.insertText("unsaved", replacementRange: NSRange(location: 0, length: 0))
         let closePrompt = "Do you want to save the changes made to “legacy-crlf.txt”?"

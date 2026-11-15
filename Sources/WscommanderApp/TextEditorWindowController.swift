@@ -19,6 +19,8 @@ final class TextEditorCoordinator {
     }
     private var pendingOpens: Set<URL> = []
     private var keyMonitor: Any?
+    /// The window receiving main-menu commands; the smoke, which never activates the app, injects it.
+    var keyWindow: () -> NSWindow? = { NSApp.keyWindow }
 
     init(actions: Actions) { self.actions = actions }
 
@@ -120,6 +122,16 @@ final class TextEditorCoordinator {
     }
 
     private static func key(for url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
+
+    /// Performs a main-menu Edit command chosen while an editor window is key. Returns false when no
+    /// editor is key, so the command acts on the panes. (Shortcuts never reach the menu: the key
+    /// monitor below handles them first.)
+    func performInKeyEditor(_ command: TextEditorWindowController.MenuEditCommand) -> Bool {
+        guard let controller = keyWindow()?.windowController as? TextEditorWindowController,
+              controllers.values.contains(where: { $0 === controller }) else { return false }
+        controller.perform(command)
+        return true
+    }
 
     /// Editor shortcuts must win over the registry-built main menu, whose ⌘C/⌘V/⌘A/⌘F and function
     /// keys act on panes. A local monitor sees key events for editor windows before any key-equivalent
@@ -399,12 +411,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
             return true
         }
         guard flags.contains(.command) else { return false }
-        let finder: (NSTextFinder.Action) -> Void = { [textView] action in
-            let sender = NSMenuItem()
-            sender.tag = action.rawValue
-            textView.performTextFinderAction(sender)
-        }
-        let send: (Selector) -> Void = { [weak window] action in _ = window?.firstResponder?.tryToPerform(action, with: nil) }
+        let finder = runTextFinder
+        let send = sendToFocusedText
         switch (characters.lowercased(), flags.subtracting(.command)) {
         case ("s", []): saveDocument(nil)
         case ("s", [.shift]): saveDocumentAs(nil)
@@ -424,6 +432,27 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         default: return false
         }
         return true
+    }
+
+    /// Main-menu Edit commands that act on the editor's text instead of the panes.
+    enum MenuEditCommand { case cut, copy, paste, selectAll, find }
+
+    func perform(_ command: MenuEditCommand) {
+        switch command {
+        case .cut: sendToFocusedText(#selector(NSText.cut(_:)))
+        case .copy: sendToFocusedText(#selector(NSText.copy(_:)))
+        case .paste: sendToFocusedText(#selector(NSText.paste(_:)))
+        case .selectAll: sendToFocusedText(#selector(NSText.selectAll(_:)))
+        case .find: runTextFinder(.showFindInterface)
+        }
+    }
+
+    private func sendToFocusedText(_ action: Selector) { _ = window?.firstResponder?.tryToPerform(action, with: nil) }
+
+    private func runTextFinder(_ action: NSTextFinder.Action) {
+        let sender = NSMenuItem()
+        sender.tag = action.rawValue
+        textView.performTextFinderAction(sender)
     }
 
     /// The undo manager of the focused text: the editor or its find field.
