@@ -144,6 +144,74 @@ final class TransferSafetyTests: XCTestCase {
         XCTAssertFalse(exists(source))
     }
 
+    // MARK: - Pane adapter outcomes
+
+    func testPaneMoveKeepsSourceWhenAFileCannotBeRead() async throws {
+        let source = try makeTree("volume-a/source", ["normal.txt": "irreplaceable", "secret.txt": "lost contents"])
+        let locked = source.appendingPathComponent("secret.txt")
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        let destinationDirectory = try makeDirectory("volume-b")
+
+        let report = await paneOperations(crossVolume()).perform(
+            PaneOperation.move([.local(source)], to: .local(destinationDirectory)).withSettings(OperationSettings(cloneEnabled: false))
+        )
+
+        XCTAssertNotEqual(report.items.map(\.outcome), [.completed], "A partial transfer must not be reported complete")
+        XCTAssertFalse(report.succeeded)
+        XCTAssertEqual(chmod(locked.path, 0o600), 0)
+        XCTAssertEqual(try String(contentsOf: locked, encoding: .utf8), "lost contents")
+        XCTAssertEqual(try read(source, "normal.txt"), "irreplaceable")
+    }
+
+    func testPaneCopyReportsAnUnreadableFileInsteadOfCompleting() async throws {
+        let source = try makeTree("volume-a/source", ["normal.txt": "copied", "secret.txt": "unreadable"])
+        XCTAssertEqual(chmod(source.appendingPathComponent("secret.txt").path, 0), 0)
+        let destinationDirectory = try makeDirectory("volume-b")
+
+        let report = await paneOperations(crossVolume()).perform(
+            PaneOperation.copy([.local(source)], to: .local(destinationDirectory)).withSettings(OperationSettings(cloneEnabled: false))
+        )
+
+        guard case .failed = report.items.first?.outcome else {
+            return XCTFail("Expected a failed copy, got \(report.items.map(\.outcome))")
+        }
+    }
+
+    func testPaneMoveFromArchiveKeepsTheArchiveEntryWhenAMergeConflictWasSkipped() async throws {
+        let archived = try makeTree("archive-source/docs", ["a.txt": "archived a", "b.txt": "archived b"])
+        let archiveURL = root.appendingPathComponent("docs.zip")
+        _ = try ZipArchiveWriter.create(from: [archived], at: archiveURL)
+        let destinationDirectory = try makeDirectory("destination")
+        _ = try makeTree("destination/docs/a.txt", "local a")
+
+        let report = await paneOperations(LocalFileOperations()).perform(
+            .move([.archive(archiveURL: archiveURL, path: "docs")], to: .local(destinationDirectory)),
+            resolveConflict: { _ in .skip }
+        )
+
+        XCTAssertFalse(report.wasCancelled)
+        XCTAssertEqual(try read(destinationDirectory, "docs/a.txt"), "local a")
+        XCTAssertEqual(try read(destinationDirectory, "docs/b.txt"), "archived b")
+        let listing = try await ArchivePaneLocationProvider().list(.archive(archiveURL: archiveURL, innerPath: "docs"))
+        XCTAssertTrue(listing.entries.contains { $0.name == "a.txt" }, "The skipped entry was never transferred and must stay in the archive")
+    }
+
+    func testPaneKeepBothReservesNamesOfOtherSelectedItems() async throws {
+        let first = try makeTree("source/a.txt", "first")
+        let second = try makeTree("source/a (2).txt", "second")
+        let destination = try makeDirectory("destination")
+        _ = try makeTree("destination/a.txt", "original")
+
+        let report = await paneOperations(LocalFileOperations()).perform(
+            .copy([.local(first), .local(second)], to: .local(destination)), resolveConflict: { _ in .keepBothAll }
+        )
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .completed])
+        XCTAssertEqual(try read(destination, "a.txt"), "original")
+        XCTAssertEqual(try read(destination, "a (2).txt"), "second")
+        XCTAssertEqual(try read(destination, "a (3).txt"), "first")
+    }
+
     // MARK: - Copy clones the held source
 
     func testMergeOverwriteClonesTheHeldSourceAfterTheRootWasReplaced() async throws {
@@ -230,6 +298,10 @@ final class TransferSafetyTests: XCTestCase {
 
     private func crossVolume() -> LocalFileOperations {
         LocalFileOperations(capabilities: SourceVolume(prefix: root.appendingPathComponent("volume-a").path))
+    }
+
+    private func paneOperations(_ local: LocalFileOperations) -> PaneFileOperations {
+        PaneFileOperations(local: local, remote: RemotePaneLocationProvider(profiles: []))
     }
 
     private func assertPartial(_ report: FileOperationReport, file: StaticString, line: UInt) {
