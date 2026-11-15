@@ -1720,6 +1720,109 @@ private final class AppKitSmoke {
         }
         dismissSummaryIfPresent()
         print("SMOKE ASSERT PASS: per-row Cancel stopped only its selected operation; toolbar indicator cleared at idle")
+
+        let fileManager = FileManager.default
+        func rows(containing text: String) -> [Int] {
+            (0..<table.numberOfRows).filter { cell(nameColumn, row: $0).contains(text) }
+        }
+
+        // Move to Trash uses its own queue but still starts after the earlier copy of its source.
+        let orderSource = rightPath.appendingPathComponent("transfer-order-source.txt")
+        let orderCopy = leftPath.appendingPathComponent("transfer-order-source.txt")
+        try Data("copied before trash".utf8).write(to: orderSource)
+        var trashedOrderSource: URL?
+        defer {
+            try? fileManager.removeItem(at: orderCopy)
+            try? fileManager.removeItem(at: orderSource)
+            if let trashedOrderSource, trashedOrderSource.lastPathComponent.hasPrefix("transfer-order-source") {
+                try? fileManager.removeItem(at: trashedOrderSource)
+            }
+        }
+        globalPause.performClick(nil)
+        try await wait("aggregate queue to pause before copy-then-trash") { globalResume.isEnabled }
+        var orderCopyReport: PaneOperationReport?
+        var orderTrashReport: FileOperationReport?
+        appDelegate.operationPresenter.run(PaneOperation.copy([.local(orderSource)], to: .local(leftPath)), in: mainWindow) {
+            orderCopyReport = $0
+        }
+        appDelegate.operationPresenter.run(.trash(sources: [orderSource]), in: mainWindow) { orderTrashReport = $0 }
+        try await wait("copy and Trash rows to queue under aggregate Pause") {
+            let queued = rows(containing: "transfer-order-source.txt")
+            return queued.count == 2 && queued.allSatisfy { cell(1, row: $0) == String(localized: "Queued") }
+        }
+        globalResume.performClick(nil)
+        try await wait("copy and Trash to finish", timeout: 30) { orderCopyReport != nil && orderTrashReport != nil }
+        trashedOrderSource = orderTrashReport?.items.first?.destination
+        guard orderCopyReport?.items.map(\.outcome) == [.completed],
+              orderTrashReport?.items.map(\.outcome) == [.completed],
+              (try? String(contentsOf: orderCopy, encoding: .utf8)) == "copied before trash",
+              !fileManager.fileExists(atPath: orderSource.path) else {
+            throw smokeFailure("Trash overtook the earlier copy of its source: copy=\(String(describing: orderCopyReport)), trash=\(String(describing: orderTrashReport)).")
+        }
+        print("SMOKE ASSERT PASS: a queued Trash ran after the earlier queued copy of its source")
+
+        // Two queued operations that each raise a conflict get one sheet at a time, in order, and both finish.
+        let conflictFolder = leftPath.appendingPathComponent("transfer-two-conflicts", isDirectory: true)
+        try fileManager.createDirectory(at: conflictFolder, withIntermediateDirectories: true)
+        let renameSource = conflictFolder.appendingPathComponent("rename-source.txt")
+        let renameTarget = conflictFolder.appendingPathComponent("rename-target.txt")
+        let copySource = rightPath.appendingPathComponent("transfer-conflict-copy.txt")
+        let copyTarget = conflictFolder.appendingPathComponent("copy-target.txt")
+        defer {
+            try? fileManager.removeItem(at: conflictFolder)
+            try? fileManager.removeItem(at: copySource)
+        }
+        for (url, text) in [(renameSource, "rename source"), (renameTarget, "rename target"),
+                            (copySource, "copy source"), (copyTarget, "copy target")] {
+            try Data(text.utf8).write(to: url)
+        }
+        func containsText(_ fragment: String, in view: NSView) -> Bool {
+            if let field = view as? NSTextField, field.stringValue.contains(fragment) { return true }
+            return view.subviews.contains { containsText(fragment, in: $0) }
+        }
+        func conflictSheet(naming name: String) -> NSWindow? {
+            guard let sheet = mainWindow.attachedSheet, let content = sheet.contentView,
+                  containsLabel("An item already exists", in: content),
+                  containsText("“\(name)”", in: content) else { return nil }
+            return sheet
+        }
+        func answer(_ sheet: NSWindow, with identifier: String) throws {
+            guard let content = sheet.contentView,
+                  let button = findView(content, identifier: identifier, as: NSButton.self) else {
+                throw smokeFailure("The conflict sheet had no \(identifier) button.")
+            }
+            button.performClick(nil)
+        }
+        globalPause.performClick(nil)
+        try await wait("aggregate queue to pause before two conflicting operations") { globalResume.isEnabled }
+        var renameReport: FileOperationReport?
+        var conflictCopyReport: PaneOperationReport?
+        appDelegate.operationPresenter.run(.rename(source: renameSource, destination: renameTarget), in: mainWindow) {
+            renameReport = $0
+        }
+        appDelegate.operationPresenter.run(PaneOperation.copy([.local(copySource)], to: .local(conflictFolder),
+                                                              named: copyTarget.lastPathComponent), in: mainWindow) {
+            conflictCopyReport = $0
+        }
+        try await wait("both conflicting operations to queue") {
+            rows(containing: "rename-source.txt").count == 1 && rows(containing: "transfer-conflict-copy.txt").count == 1
+        }
+        globalResume.performClick(nil)
+        try await wait("the earlier rename's conflict sheet", timeout: 30) { conflictSheet(naming: "rename-target.txt") != nil }
+        try answer(conflictSheet(naming: "rename-target.txt")!, with: "operation-conflict-skip")
+        try await wait("the later copy's conflict sheet", timeout: 30) { conflictSheet(naming: "copy-target.txt") != nil }
+        try answer(conflictSheet(naming: "copy-target.txt")!, with: "operation-conflict-overwrite")
+        try await wait("both conflicting operations to finish", timeout: 30) {
+            renameReport != nil && conflictCopyReport != nil && !appDelegate.operationPresenter.hasPendingOperations
+        }
+        guard renameReport?.wasCancelled == false, conflictCopyReport?.wasCancelled == false,
+              (try? String(contentsOf: renameTarget, encoding: .utf8)) == "rename target",
+              fileManager.fileExists(atPath: renameSource.path),
+              (try? String(contentsOf: copyTarget, encoding: .utf8)) == "copy source",
+              mainWindow.attachedSheet == nil else {
+            throw smokeFailure("Two queued conflicts did not each get their own answer: rename=\(String(describing: renameReport)), copy=\(String(describing: conflictCopyReport)).")
+        }
+        print("SMOKE ASSERT PASS: two queued conflicts were shown one at a time in order; Skip and Overwrite each applied and both operations finished")
     }
     /// Copies a folder onto an existing folder through the queued presenter and answers
     /// the conflict sheet, asserting the merge keeps destination-only files.
@@ -1902,7 +2005,7 @@ private final class AppKitSmoke {
                     try await runTransferControlsSmoke()
                     finishSmokePhase()
                     succeeded = true
-                    print("SMOKE PHASE PASS: transfer-controls row pause/cancel/remove, live speed, toolbar and destination-pane controls")
+                    print("SMOKE PHASE PASS: transfer-controls row pause/cancel/remove, live speed, toolbar and destination-pane controls, copy-then-Trash order, one conflict sheet at a time")
                     fflush(stdout)
                     timer.invalidate()
                     utilityModalAutomationTimer?.invalidate()
