@@ -1332,18 +1332,16 @@ private final class AppKitSmoke {
                 if Date().timeIntervalSince(started) > 30 { fail("Quick-filter phase timed out waiting for a committed left-pane listing.", timer: timer) }
                 return
             }
-            guard appDelegate.commandDispatcher.invoke("pane.leftVolumeMenu"),
-                  appDelegate.activePane === pane, pane.isVolumeMenuVisible else {
-                fail("Left Drive List did not activate the left pane and open its volume menu.", timer: timer)
+            let left = invokeVolumeMenuCommand("pane.leftVolumeMenu", on: pane)
+            guard left.handled, left.observedOpen, appDelegate.activePane === pane, !pane.isVolumeMenuVisible else {
+                fail("Left Drive List did not activate the left pane and open its volume menu (handled=\(left.handled), opened=\(left.observedOpen)).", timer: timer)
                 return
             }
-            pane.dismissVolumeMenu()
-            guard appDelegate.commandDispatcher.invoke("pane.rightVolumeMenu"),
-                  appDelegate.activePane === rightPane, rightPane.isVolumeMenuVisible else {
-                fail("Right Drive List did not activate the right pane and open its volume menu.", timer: timer)
+            let right = invokeVolumeMenuCommand("pane.rightVolumeMenu", on: rightPane)
+            guard right.handled, right.observedOpen, appDelegate.activePane === rightPane, !rightPane.isVolumeMenuVisible else {
+                fail("Right Drive List did not activate the right pane and open its volume menu (handled=\(right.handled), opened=\(right.observedOpen)).", timer: timer)
                 return
             }
-            rightPane.dismissVolumeMenu()
             func filterField(in view: NSView) -> NSSearchField? {
                 if let field = view as? NSSearchField, field.accessibilityLabel() == "Filter" { return field }
                 for child in view.subviews { if let found = filterField(in: child) { return found } }
@@ -4628,6 +4626,26 @@ private final class AppKitSmoke {
         guard let view else { return false }
         if let field = view as? NSTextField, field.stringValue == text { return true }
         return view.subviews.contains { containsLabel(text, in: $0) }
+    }
+    /// Invokes a pane volume-menu command. The popup menu tracks modally, so `invoke` returns only after the menu
+    /// closes; an event-tracking timer observes the open menu from inside that loop and dismisses it.
+    private func invokeVolumeMenuCommand(_ commandID: String, on pane: PaneViewController) -> (handled: Bool, observedOpen: Bool) {
+        final class Observation: @unchecked Sendable { var observedOpen = false } // Main-thread only.
+        let observation = Observation()
+        let started = Date()
+        let watcher = Timer(timeInterval: 0.05, repeats: true) { watcher in
+            MainActor.assumeIsolated {
+                if pane.isVolumeMenuVisible { observation.observedOpen = true }
+                guard observation.observedOpen || Date().timeIntervalSince(started) > 5 else { return }
+                watcher.invalidate()
+                pane.dismissVolumeMenu()
+            }
+        }
+        RunLoop.main.add(watcher, forMode: .common)
+        RunLoop.main.add(watcher, forMode: .eventTracking)
+        let handled = appDelegate.commandDispatcher.invoke(commandID)
+        watcher.invalidate()
+        return (handled, observation.observedOpen)
     }
     /// The destructive Delete button of an immediate-deletion confirmation for `name`, which must also offer Escape Cancel.
     private func immediateDeleteButton(in view: NSView?, for name: String) -> NSButton? {
