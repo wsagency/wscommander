@@ -316,7 +316,8 @@ public struct PaneFileOperations: Sendable {
                     return unsupported(operation, String(localized: "Unpacking into an archive is unsupported", bundle: .main, comment: "Pane operation error."))
                 }
                 // Keep Both names avoid every name this batch writes, even though each item is a separate engine call.
-                let batchNames = Set(operation.sources.compactMap { source -> String? in
+                let targetName = operation.kind == .extractFromArchive ? nil : operation.name
+                let batchNames = targetName.map { Set([$0]) } ?? Set(operation.sources.compactMap { source -> String? in
                     if case .local(let url) = source { url.lastPathComponent } else { nil }
                 })
                 for (index, source) in operation.sources.enumerated() {
@@ -333,8 +334,7 @@ public struct PaneFileOperations: Sendable {
                     let target = try await copy(
                         source, destination: targetDestination, settings: operation.settings,
                         conflict: resolveConflict, unpackOptions: unpackOptions, move: operation.kind == .move,
-                        batchNames: batchNames,
-                        targetName: operation.kind == .extractFromArchive ? nil : operation.name
+                        batchNames: batchNames, targetName: targetName
                     ) { transferred in
                         progress(reporter.transferred(transferred, index: index, path: label(source)))
                     }
@@ -685,32 +685,28 @@ public struct PaneFileOperations: Sendable {
         let localOperations = configuredLocalOperations(settings)
         if targetName != nil {
             guard case .local = source, case .local = destination else {
-                throw PaneOperationFailure.unsupported("Copying under a new name is supported only between local folders")
+                throw PaneOperationFailure.unsupported(String(localized: "Copying or moving under a new name is supported only between local folders.", bundle: .main, comment: "Pane operation error when a renamed copy or move involves an archive or remote location."))
             }
         }
         switch (source, destination) {
         case (.local(let sourceURL), .local(let folder)):
             let target = folder.appendingPathComponent(targetName ?? sourceURL.lastPathComponent)
-            let report: FileOperationReport
-            if targetName != nil {
-                guard let named = localOperations as? LocalFileOperations else {
-                    throw PaneOperationFailure.unsupported("Copying under a new name requires local file operations")
-                }
-                report = await named.copyItem(sourceURL, to: target, resolveConflict: { fileConflict in
-                    await conflict(PaneFileConflict(fileConflict))
-                }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
-            } else {
-                // Local moves use the engine's rename/copy-then-remove so a merge removes only transferred entries.
-                let op: FileOperation = move ? .move(sources: [sourceURL], destinationDirectory: folder)
-                    : .copy(sources: [sourceURL], destinationDirectory: folder)
-                report = await configuredLocalOperations(settings, reserving: batchNames).perform(op, resolveConflict: { fileConflict in
-                    await conflict(PaneFileConflict(fileConflict))
-                }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
+            // Local transfers, named or not, run through the engine: merges, conflict decisions,
+            // identity-checked overwrite, and a move's rename or manifest-based source removal.
+            let op: FileOperation
+            switch (move, targetName) {
+            case (false, nil): op = .copy(sources: [sourceURL], destinationDirectory: folder)
+            case (true, nil): op = .move(sources: [sourceURL], destinationDirectory: folder)
+            case (false, _): op = .copyItem(source: sourceURL, destination: target)
+            case (true, _): op = .moveItem(source: sourceURL, destination: target)
             }
+            let report = await configuredLocalOperations(settings, reserving: batchNames).perform(op, resolveConflict: { fileConflict in
+                await conflict(PaneFileConflict(fileConflict))
+            }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
             try check(report)
             let reference = report.items.first?.destination.map(PaneEntryReference.local) ?? .local(target)
             return CopyResult(reference: reference, skipped: report.items.first?.outcome == .skipped,
-                              sourceHandled: move && targetName == nil)
+                              sourceHandled: move)
         case (.local(let sourceURL), .remote(let id, let path)):
             let target = Self.join(path, sourceURL.lastPathComponent)
             let destination = PaneEntryReference.remote(profileID: id, path: target)

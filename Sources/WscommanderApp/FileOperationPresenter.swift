@@ -1071,7 +1071,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private static func itemCount(for operation: FileOperation) -> Int {
         switch operation {
         case .copy(let sources, _), .move(let sources, _), .trash(let sources): return sources.count
-        case .rename, .createDirectory: return 1
+        case .rename, .copyItem, .moveItem, .createDirectory: return 1
         }
     }
 
@@ -1083,6 +1083,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             return "\(String(localized: "Move")) \(sources.first?.lastPathComponent ?? "") → \(destination.lastPathComponent)"
         case .rename(let source, let destination):
             return "\(String(localized: "Rename")) \(source.lastPathComponent) → \(destination.lastPathComponent)"
+        case .copyItem(let source, let destination):
+            return "\(String(localized: "Copy")) \(source.lastPathComponent) → \(destination.lastPathComponent)"
+        case .moveItem(let source, let destination):
+            return "\(String(localized: "Move")) \(source.lastPathComponent) → \(destination.lastPathComponent)"
         case .createDirectory(let location):
             return "\(String(localized: "Create folder")) \(location.lastPathComponent)"
         case .trash(let sources):

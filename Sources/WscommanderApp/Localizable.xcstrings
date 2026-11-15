@@ -1696,7 +1696,8 @@
     "Confirm copy/move destination" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Potvrdi odredište kopiranja/premještanja" } } } },
     "Enter a destination." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Unesite odredište." } } } },
     "The folder “%1$@” does not exist." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mapa „%1$@” ne postoji." } } } },
-    "“%1$@” is not an existing folder. Multiple items can be copied or moved only into an existing folder." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "„%1$@” nije postojeća mapa. Više stavki može se kopirati ili premjestiti samo u postojeću mapu." } } } }
+    "“%1$@” is not an existing folder. Multiple items can be copied or moved only into an existing folder." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "„%1$@” nije postojeća mapa. Više stavki može se kopirati ili premjestiti samo u postojeću mapu." } } } },
+    "Copying or moving under a new name is supported only between local folders." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Kopiranje ili premještanje pod novim nazivom podržano je samo između lokalnih mapa." } } } }
   },
   "version" : "1.0"
 }

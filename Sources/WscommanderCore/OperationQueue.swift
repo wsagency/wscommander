@@ -311,7 +311,7 @@ private extension FileOperation {
         switch self {
         case .copy(let sources, _), .move(let sources, _), .trash(let sources):
             return sources.count
-        case .rename, .createDirectory:
+        case .rename, .copyItem, .moveItem, .createDirectory:
             return 1
         }
     }

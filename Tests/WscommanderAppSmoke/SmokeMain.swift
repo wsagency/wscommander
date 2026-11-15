@@ -1397,6 +1397,36 @@ private final class AppKitSmoke {
         dismissSummaryIfPresent()
         print("SMOKE ASSERT PASS: Shift+F6 renamed in place with the base name selected")
 
+        // Renaming onto an existing name asks first; Skip leaves both files untouched.
+        let occupied = leftPath.appendingPathComponent("destination-occupied.txt")
+        let occupiedPayload = Data("occupied".utf8)
+        try occupiedPayload.write(to: occupied)
+        try await select(renamed.lastPathComponent)
+        sheet = try await openSheet(keyCode: 97, modifiers: [.shift])
+        try control(sheet, "transfer-destination-field", as: NSTextField.self).stringValue = occupied.lastPathComponent
+        try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
+        try await wait("the rename conflict sheet") {
+            mainWindow.attachedSheet?.contentView.flatMap {
+                findView($0, identifier: "operation-conflict-skip", as: NSButton.self)
+            } != nil
+        }
+        guard let skip = mainWindow.attachedSheet?.contentView.flatMap({
+            findView($0, identifier: "operation-conflict-skip", as: NSButton.self)
+        }) else { throw smokeFailure("The rename conflict sheet has no Skip button.") }
+        skip.performClick(nil)
+        try await wait("the skipped rename to settle") {
+            mainWindow.attachedSheet?.contentView.flatMap {
+                findView($0, identifier: "operation-conflict-skip", as: NSButton.self)
+            } == nil
+        }
+        let settle = Date().addingTimeInterval(2)
+        while Date() < settle && mainWindow.attachedSheet == nil { try await Task.sleep(nanoseconds: 50_000_000) }
+        dismissSummaryIfPresent()
+        guard (try? Data(contentsOf: occupied)) == occupiedPayload, (try? Data(contentsOf: renamed)) == payload else {
+            throw smokeFailure("Renaming onto an existing name changed a file without a conflict decision.")
+        }
+        print("SMOKE ASSERT PASS: renaming onto an existing name asked first and Skip kept both files")
+
         // F6 to an edited path moves into the other pane under a new name.
         try await select(renamed.lastPathComponent)
         sheet = try await openSheet(keyCode: 97)

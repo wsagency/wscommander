@@ -102,11 +102,19 @@ final class TransferDestinationTests: XCTestCase {
         XCTAssertEqual(operation.name, "notes copy.txt")
     }
 
-    func testMoveWithinTheSameFolderIsARename() throws {
+    func testMoveWithinTheSameFolderIsANamedMoveThatTheEngineRenames() async throws {
         let operation = TransferDestinationResolver.operation(.move, sources: [file], destination: try resolve("renamed.txt"))
-        XCTAssertEqual(operation.kind, .rename)
+        XCTAssertEqual(operation.kind, .move)
         XCTAssertEqual(operation.sources, [.local(file)])
+        XCTAssertEqual(operation.destination, .local(sourceFolder.standardizedFileURL))
         XCTAssertEqual(operation.name, "renamed.txt")
+        let inode = try inodeNumber(file)
+        let report = await paneOperations().perform(operation)
+        let renamed = sourceFolder.appendingPathComponent("renamed.txt")
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(report.items.first?.destination, .local(renamed))
+        XCTAssertEqual(try inodeNumber(renamed), inode, "a same-volume named move must be a rename, not a copy")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
     func testMoveOntoAnotherExistingFileInTheSameFolderKeepsConflictHandling() throws {
@@ -165,6 +173,167 @@ final class TransferDestinationTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "old")
     }
 
+    // MARK: Case-only rename through a symlinked parent
+
+    func testCaseOnlyRenameThroughASymlinkedParentIsARename() async throws {
+        try XCTSkipIf(DarwinFileSystemCapabilities().isCaseSensitive(at: sourceFolder), "needs a case-insensitive volume")
+        let alias = root.appendingPathComponent("parentAlias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: sourceFolder)
+        let destination = try resolve(alias.appendingPathComponent("NOTES.txt").path)
+        let operation = TransferDestinationResolver.operation(.move, sources: [file], destination: destination)
+        let inode = try inodeNumber(file)
+        let report = await paneOperations().perform(operation, resolveConflict: { _ in
+            XCTFail("a case-only rename is not a conflict")
+            return .cancelRemaining
+        })
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        let names = try FileManager.default.contentsOfDirectory(atPath: sourceFolder.path)
+        XCTAssertTrue(names.contains("NOTES.txt"))
+        XCTAssertFalse(names.contains("notes.txt"))
+        XCTAssertEqual(try inodeNumber(sourceFolder.appendingPathComponent("NOTES.txt")), inode)
+    }
+
+    // MARK: Named transfers go through the engine
+
+    func testNamedMoveOfAFolderWithAnUnreadableFileAcrossVolumesKeepsTheSource() async throws {
+        try XCTSkipIf(geteuid() == 0, "root can read mode-000 files")
+        let tree = try makeFolderWithUnreadableFile()
+        defer { chmod(tree.locked.path, 0o600) }
+        let operations = PaneFileOperations(local: LocalFileOperations(capabilities: TwoVolumes(sourcePrefix: sourceFolder.path + "/")),
+                                            remote: RemotePaneLocationProvider(profiles: []))
+        let report = await operations.perform(
+            PaneOperation.move([.local(tree.folder)], to: .local(otherFolder), named: "Renamed")
+                .withSettings(OperationSettings(cloneEnabled: false))
+        )
+        XCTAssertFalse(report.succeeded)
+        guard case .failed = report.items.first?.outcome else { return XCTFail("expected a failure, got \(report.items)") }
+        XCTAssertEqual(try String(contentsOf: tree.readable, encoding: .utf8), "readable")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.locked.path))
+        chmod(tree.locked.path, 0o600)
+        XCTAssertEqual(try String(contentsOf: tree.locked, encoding: .utf8), "locked")
+    }
+
+    func testNamedMoveOfAFolderWithAnUnreadableFileOnOneVolumeRenamesItWhole() async throws {
+        let tree = try makeFolderWithUnreadableFile()
+        let report = await paneOperations().perform(
+            PaneOperation.move([.local(tree.folder)], to: .local(otherFolder), named: "Renamed")
+                .withSettings(OperationSettings(cloneEnabled: false))
+        )
+        let renamed = otherFolder.appendingPathComponent("Renamed")
+        defer { chmod(renamed.appendingPathComponent("locked.txt").path, 0o600) }
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(Set(try FileManager.default.contentsOfDirectory(atPath: renamed.path)), ["readable.txt", "locked.txt"])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.folder.path))
+    }
+
+    func testNamedCopyOntoAnExistingFolderMergesWithRememberedDecisions() async throws {
+        try Data("new a".utf8).write(to: folder.appendingPathComponent("a.txt"))
+        try Data("new b".utf8).write(to: folder.appendingPathComponent("b.txt"))
+        try Data("new c".utf8).write(to: folder.appendingPathComponent("c.txt"))
+        let target = otherFolder.appendingPathComponent("Target", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try Data("old a".utf8).write(to: target.appendingPathComponent("a.txt"))
+        try Data("old b".utf8).write(to: target.appendingPathComponent("b.txt"))
+        try Data("keep".utf8).write(to: target.appendingPathComponent("keep.txt"))
+        let prompts = Counter()
+        let report = await paneOperations().perform(.copy([.local(folder)], to: .local(otherFolder), named: "Target"),
+                                                    resolveConflict: { _ in prompts.increment(); return .skipAll })
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(prompts.value, 1, "Skip All must answer the second conflict")
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("a.txt"), encoding: .utf8), "old a")
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("b.txt"), encoding: .utf8), "old b")
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("c.txt"), encoding: .utf8), "new c")
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("keep.txt"), encoding: .utf8), "keep")
+    }
+
+    func testNamedMoveMergeKeepsSkippedEntriesInTheSource() async throws {
+        try Data("new a".utf8).write(to: folder.appendingPathComponent("a.txt"))
+        try Data("new c".utf8).write(to: folder.appendingPathComponent("c.txt"))
+        let target = otherFolder.appendingPathComponent("Target", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try Data("old a".utf8).write(to: target.appendingPathComponent("a.txt"))
+        let report = await paneOperations().perform(.move([.local(folder)], to: .local(otherFolder), named: "Target"),
+                                                    resolveConflict: { _ in .skip })
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try String(contentsOf: folder.appendingPathComponent("a.txt"), encoding: .utf8), "new a")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("c.txt").path))
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("a.txt"), encoding: .utf8), "old a")
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("c.txt"), encoding: .utf8), "new c")
+    }
+
+    func testNamedCopyKeepBothReportsTheActualDestinationAndAvoidsTakenNames() async throws {
+        try Data("old".utf8).write(to: otherFolder.appendingPathComponent("existing.txt"))
+        try Data("older".utf8).write(to: otherFolder.appendingPathComponent("existing (2).txt"))
+        let report = await paneOperations().perform(.copy([.local(file)], to: .local(otherFolder), named: "existing.txt"),
+                                                    resolveConflict: { _ in .keepBoth })
+        let kept = otherFolder.appendingPathComponent("existing (3).txt")
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(report.items.first?.destination, .local(kept))
+        XCTAssertEqual(try String(contentsOf: kept, encoding: .utf8), "notes")
+        XCTAssertEqual(try String(contentsOf: otherFolder.appendingPathComponent("existing.txt"), encoding: .utf8), "old")
+    }
+
+    func testNamedTransferConflictCarriesBothSidesMetadata() async throws {
+        try Data("much older contents".utf8).write(to: otherFolder.appendingPathComponent("existing.txt"))
+        let seen = ConflictBox()
+        _ = await paneOperations().perform(.move([.local(file)], to: .local(otherFolder), named: "existing.txt"),
+                                           resolveConflict: { seen.store($0); return .skip })
+        let conflict = try XCTUnwrap(seen.value)
+        XCTAssertEqual(conflict.source, .local(file))
+        XCTAssertEqual(conflict.destination, .local(otherFolder.appendingPathComponent("existing.txt")))
+        XCTAssertEqual(conflict.sourceInfo?.size, 5)
+        XCTAssertEqual(conflict.destinationInfo?.size, 19)
+        XCTAssertTrue(conflict.allowsKeepBoth)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "a skipped move keeps its source")
+    }
+
+    func testNamedOverwriteRefusesADestinationReplacedWhileTheDecisionWasPending() async throws {
+        for kind in [PaneOperationKind.copy, .move] {
+            let existing = otherFolder.appendingPathComponent("existing.txt")
+            try Data("approved".utf8).write(to: existing)
+            let operation: PaneOperation = kind == .copy
+                ? .copy([.local(file)], to: .local(otherFolder), named: "existing.txt")
+                : .move([.local(file)], to: .local(otherFolder), named: "existing.txt")
+            let report = await paneOperations().perform(operation, resolveConflict: { _ in
+                try? FileManager.default.removeItem(at: existing)
+                try? Data("replaced meanwhile".utf8).write(to: existing)
+                return .replace
+            })
+            guard case .failed = report.items.first?.outcome else { return XCTFail("\(kind): expected a failure, got \(report.items)") }
+            XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "replaced meanwhile", "\(kind)")
+            XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "notes", "\(kind)")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: otherFolder.path).filter { $0.hasPrefix(".wscommander-") }, [])
+        }
+    }
+
+    func testNamedOverwriteReplacesTheApprovedDestination() async throws {
+        let existing = sourceFolder.appendingPathComponent("existing.txt")
+        try Data("old".utf8).write(to: existing)
+        let report = await paneOperations().perform(.move([.local(file)], to: .local(sourceFolder), named: "existing.txt"),
+                                                    resolveConflict: { _ in .replace })
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try String(contentsOf: existing, encoding: .utf8), "notes")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testNamedOverwriteNeverReplacesAFolderWithAFile() async throws {
+        let target = otherFolder.appendingPathComponent("Folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try Data("inside".utf8).write(to: target.appendingPathComponent("inside.txt"))
+        let report = await paneOperations().perform(.move([.local(file)], to: .local(otherFolder), named: "Folder"),
+                                                    resolveConflict: { _ in .replace })
+        guard case .failed = report.items.first?.outcome else { return XCTFail("expected a failure, got \(report.items)") }
+        XCTAssertEqual(try String(contentsOf: target.appendingPathComponent("inside.txt"), encoding: .utf8), "inside")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testNamedTransfersOutsideLocalFoldersAreUnsupported() async throws {
+        let archive = root.appendingPathComponent("a.zip")
+        let report = await paneOperations().perform(.copy([.local(file)], to: .archive(archiveURL: archive, innerPath: ""), named: "x.txt"))
+        guard case .unsupported(let message) = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertEqual(message, "Copying or moving under a new name is supported only between local folders.")
+    }
+
     func testOperationSettingsDecodeMissingTransferConfirmationAsEnabled() throws {
         let legacy = Data(#"{"verifyCopiesWithChecksum":false,"cloneEnabled":true,"deleteBehavior":"trash","confirmPermanentDelete":true}"#.utf8)
         XCTAssertTrue(try JSONDecoder().decode(OperationSettings.self, from: legacy).confirmTransferDestination)
@@ -172,4 +341,46 @@ final class TransferDestinationTests: XCTestCase {
         let roundTrip = try JSONDecoder().decode(OperationSettings.self, from: JSONEncoder().encode(disabled))
         XCTAssertFalse(roundTrip.confirmTransferDestination)
     }
+
+    private func paneOperations() -> PaneFileOperations {
+        PaneFileOperations(remote: RemotePaneLocationProvider(profiles: []))
+    }
+
+    private func inodeNumber(_ url: URL) throws -> UInt64 {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return UInt64(info.st_ino)
+    }
+
+    /// A source folder holding a readable file and a mode-000 file.
+    private func makeFolderWithUnreadableFile() throws -> (folder: URL, readable: URL, locked: URL) {
+        let tree = sourceFolder.appendingPathComponent("Tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: false)
+        let readable = tree.appendingPathComponent("readable.txt")
+        let locked = tree.appendingPathComponent("locked.txt")
+        try Data("readable".utf8).write(to: readable)
+        try Data("locked".utf8).write(to: locked)
+        XCTAssertEqual(chmod(locked.path, 0), 0)
+        return (tree, readable, locked)
+    }
+}
+
+private struct TwoVolumes: FileSystemCapabilities {
+    let sourcePrefix: String
+    func volumeIdentifier(for url: URL) throws -> UInt64 { url.path.hasPrefix(sourcePrefix) ? 1 : 2 }
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool { false }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+    func increment() { lock.lock(); count += 1; lock.unlock() }
+}
+
+private final class ConflictBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: PaneFileConflict?
+    var value: PaneFileConflict? { lock.lock(); defer { lock.unlock() }; return stored }
+    func store(_ conflict: PaneFileConflict) { lock.lock(); stored = conflict; lock.unlock() }
 }

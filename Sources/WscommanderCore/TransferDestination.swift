@@ -101,13 +101,10 @@ public enum TransferDestinationResolver {
 
     /// Builds the queued pane operation for a resolved destination.
     ///
-    /// A move to a new name in the source's own folder becomes a rename when nothing else occupies the target.
-    public static func operation(
-        _ kind: PaneOperationKind,
-        sources: [URL],
-        destination: TransferDestination,
-        probe: (URL) -> TransferDestinationItem? = TransferDestinationItem.probe
-    ) -> PaneOperation {
+    /// A single item becomes a named copy or move into the target's parent folder. The transfer
+    /// engine then handles a move within one volume, including a same-folder or case-only rename,
+    /// as a rename, and asks before replacing anything that already occupies the target name.
+    public static func operation(_ kind: PaneOperationKind, sources: [URL], destination: TransferDestination) -> PaneOperation {
         let move = kind == .move
         switch destination {
         case .intoDirectory(let directory):
@@ -117,12 +114,6 @@ public enum TransferDestinationResolver {
             let source = sources[0]
             let name = target.lastPathComponent
             let parent = target.deletingLastPathComponent()
-            if move, parent.standardizedFileURL == source.deletingLastPathComponent().standardizedFileURL {
-                let existing = probe(target)
-                if existing == nil || existing?.identity == probe(source)?.identity {
-                    return .rename(.local(source), to: name)
-                }
-            }
             let newName = name == source.lastPathComponent ? nil : name
             return move
                 ? .move([.local(source)], to: .local(parent), named: newName)

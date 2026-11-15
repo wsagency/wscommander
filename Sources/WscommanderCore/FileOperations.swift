@@ -206,6 +206,10 @@ public enum FileOperation: Sendable {
     case copy(sources: [URL], destinationDirectory: URL)
     case move(sources: [URL], destinationDirectory: URL)
     case rename(source: URL, destination: URL)
+    /// Copies one item to an exact destination path, which may give it a new name.
+    case copyItem(source: URL, destination: URL)
+    /// Moves one item to an exact destination path, which may give it a new name.
+    case moveItem(source: URL, destination: URL)
     case createDirectory(at: URL)
     case trash(sources: [URL])
 }
@@ -438,25 +442,7 @@ public struct LocalFileOperations: FileOperations {
         resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
         progress: @escaping @Sendable (FileOperationProgress) -> Void
     ) async -> FileOperationReport {
-        await performItems(workItems(for: operation), resolveConflict: resolveConflict, progress: progress)
-    }
-
-    /// Copies one item to an explicit destination path, which may give it a different name than its source.
-    public func copyItem(
-        _ source: URL,
-        to destination: URL,
-        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
-        progress: @escaping @Sendable (FileOperationProgress) -> Void
-    ) async -> FileOperationReport {
-        await performItems([WorkItem(kind: .copy, source: source, destination: destination)],
-                           resolveConflict: resolveConflict, progress: progress)
-    }
-
-    private func performItems(
-        _ items: [WorkItem],
-        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
-        progress: @escaping @Sendable (FileOperationProgress) -> Void
-    ) async -> FileOperationReport {
+        let items = workItems(for: operation)
         var results: [FileOperationItemResult] = []
         results.reserveCapacity(items.count)
         var wasCancelled = false
@@ -641,6 +627,10 @@ public struct LocalFileOperations: FileOperations {
             return sources.map { WorkItem(kind: .move, source: $0, destination: directory.appendingPathComponent($0.lastPathComponent)) }
         case .rename(let source, let destination):
             return [WorkItem(kind: .rename, source: source, destination: destination)]
+        case .copyItem(let source, let destination):
+            return [WorkItem(kind: .copy, source: source, destination: destination)]
+        case .moveItem(let source, let destination):
+            return [WorkItem(kind: .move, source: source, destination: destination)]
         case .createDirectory(let directory):
             return [WorkItem(kind: .createDirectory, source: nil, destination: directory)]
         case .trash(let sources):
