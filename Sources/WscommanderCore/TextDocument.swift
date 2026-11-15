@@ -102,6 +102,12 @@ public enum TextDocumentError: Error, Equatable, LocalizedError, Sendable {
     case unrepresentable(InspectorTextEncoding)
     case readOnly
     case ioFailure(Int32)
+    /// Permissions, ACL, extended attributes, ownership or dates could not be carried over, so the
+    /// file was left unchanged.
+    case metadataNotPreserved(Int32)
+    /// Rewriting in place failed and the original contents could not be written back; a copy of
+    /// them was kept at `backupPath`.
+    case restoreFailed(Int32, backupPath: String)
 
     public var errorDescription: String? {
         switch self {
@@ -121,6 +127,12 @@ public enum TextDocumentError: Error, Equatable, LocalizedError, Sendable {
             return String(localized: "The file is read-only.", bundle: .main, comment: "Text editor error when saving over a file without write permission.")
         case .ioFailure(let code):
             return String(cString: strerror(code))
+        case .metadataNotPreserved(let code):
+            let reason = String(cString: strerror(code))
+            return String(localized: "The file was left unchanged because its permissions, access control list, extended attributes, or dates could not be preserved (\(reason)).", bundle: .main, comment: "Text editor error when saving would lose file metadata. The value is the system error description.")
+        case .restoreFailed(let code, let backupPath):
+            let reason = String(cString: strerror(code))
+            return String(localized: "The file could not be saved (\(reason)) and its original contents could not be written back. A copy of the original is at “\(backupPath)”.", bundle: .main, comment: "Text editor error when an in-place save and its rollback both fail. The first value is the system error description, the second a file path.")
         }
     }
 }
@@ -209,10 +221,27 @@ public enum TextDocumentFile {
                                   snapshot: TextFileSnapshot(info))
     }
 
-    /// Replaces the file at `url` with `data`. Existing files are written to a sibling temporary file
-    /// that receives the original permissions, ACL and extended attributes before an atomic rename.
-    /// Files with several hard links, or in directories where a temporary file cannot be created, are
-    /// rewritten in place instead. Read-only files are refused.
+    /// Points in `write` where Core tests inject a system-call failure.
+    enum WriteStep: Equatable {
+        case temporaryWrite, metadataSource, metadata, permissions, creationDate, modificationDate, temporarySync, rename
+        case backup, reserve, inPlaceWrite, truncate, inPlaceSync, restore
+    }
+
+    /// Test hook: an errno returned for a step fails that system call instead of performing it.
+    static var injectedFailure: ((WriteStep) -> Int32?)?
+
+    /// Data is written in pieces of at most this size.
+    static let writeChunkSize = 1 << 20
+
+    /// Replaces the file at `url` with `data`, leaving the original untouched when anything fails.
+    ///
+    /// Existing files are written to a sibling temporary file that receives the original permissions,
+    /// ACL, extended attributes (including Finder tags and info), file flags, ownership and creation
+    /// date before an atomic rename; the replacement is aborted when that metadata cannot be read or
+    /// applied. The atomic rename gives the file a new inode. Files with several hard links, files in
+    /// directories where a temporary file cannot be created, and files whose metadata this volume or
+    /// user cannot carry over are rewritten in place, keeping their inode: the original bytes are
+    /// copied to a backup first and written back if the rewrite fails. Read-only files are refused.
     @discardableResult
     public static func write(_ data: Data, to url: URL, discardingTextEncodingAttribute: Bool = false) throws -> TextFileSnapshot {
         let path = url.path
@@ -233,59 +262,191 @@ public enum TextDocumentFile {
             }
             throw TextDocumentError.ioFailure(code)
         }
-        var installed = false
-        defer { if !installed { unlink(temporaryPath) } }
+        var temporaryExists = true
+        defer { if temporaryExists { unlink(temporaryPath) } }
+        let preserved: Bool
         do {
-            try writeAll(data, to: descriptor)
-            if exists {
-                _ = fchmod(descriptor, original.st_mode & 0o7777)
-                let source = open(path, O_RDONLY | O_CLOEXEC)
-                if source >= 0 {
-                    _ = fcopyfile(source, descriptor, nil, copyfile_flags_t(COPYFILE_SECURITY | COPYFILE_XATTR))
-                    close(source)
-                }
+            try writeAll(data, to: descriptor, step: .temporaryWrite)
+            preserved = try !exists || copyMetadata(from: path, original: original, to: descriptor)
+            if preserved {
                 if discardingTextEncodingAttribute { _ = fremovexattr(descriptor, "com.apple.TextEncoding", 0) }
+                guard perform(.temporarySync, { fsync(descriptor) }) == 0 else { throw TextDocumentError.ioFailure(errno) }
             }
-            guard fsync(descriptor) == 0 else { throw TextDocumentError.ioFailure(errno) }
         } catch {
             close(descriptor)
             throw error
         }
         guard close(descriptor) == 0 else { throw TextDocumentError.ioFailure(errno) }
-        guard rename(temporaryPath, path) == 0 else { throw TextDocumentError.ioFailure(errno) }
-        installed = true
+        guard preserved else {
+            unlink(temporaryPath)
+            temporaryExists = false
+            return try writeInPlace(data, to: url, discardingTextEncodingAttribute: discardingTextEncodingAttribute)
+        }
+        guard perform(.rename, { rename(temporaryPath, path) }) == 0 else { throw TextDocumentError.ioFailure(errno) }
+        temporaryExists = false
         guard let snapshot = TextFileSnapshot.current(at: url) else { throw TextDocumentError.ioFailure(ENOENT) }
         return snapshot
     }
 
+    /// Gives the temporary file the original's metadata and a current modification time. Returns false
+    /// when this volume or user cannot carry the metadata over, so the caller rewrites in place instead;
+    /// throws when it could not be read or applied.
+    private static func copyMetadata(from path: String, original: stat, to descriptor: Int32) throws -> Bool {
+        let source = perform(.metadataSource) { open(path, O_RDONLY | O_CLOEXEC) }
+        guard source >= 0 else { throw TextDocumentError.metadataNotPreserved(errno) }
+        defer { close(source) }
+        // COPYFILE_STAT carries the mode, file flags, ownership (when permitted) and times;
+        // COPYFILE_XATTR carries Finder info, tags and every other extended attribute.
+        guard perform(.metadata, { fcopyfile(source, descriptor, nil, copyfile_flags_t(COPYFILE_SECURITY | COPYFILE_XATTR)) }) == 0 else {
+            let code = errno
+            if isUnsupported(code) { return false }
+            throw TextDocumentError.metadataNotPreserved(code)
+        }
+        var copied = stat()
+        guard fstat(descriptor, &copied) == 0 else { throw TextDocumentError.metadataNotPreserved(errno) }
+        if copied.st_uid != original.st_uid || copied.st_gid != original.st_gid {
+            // Only the owner (or root) can give the replacement the original ownership.
+            guard fchown(descriptor, original.st_uid, original.st_gid) == 0 else { return false }
+        }
+        guard perform(.permissions, { fchmod(descriptor, original.st_mode & 0o7777) }) == 0 else {
+            throw TextDocumentError.metadataNotPreserved(errno)
+        }
+        var attributes = attrlist()
+        attributes.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = attrgroup_t(ATTR_CMN_CRTIME)
+        var created = original.st_birthtimespec
+        guard perform(.creationDate, { fsetattrlist(descriptor, &attributes, &created, MemoryLayout<timespec>.size, 0) }) == 0 else {
+            let code = errno
+            if isUnsupported(code) { return false }
+            throw TextDocumentError.metadataNotPreserved(code)
+        }
+        // fcopyfile copied the original's modification time; the saved file is a new version.
+        var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), timespec(tv_sec: 0, tv_nsec: Int(UTIME_NOW))]
+        guard perform(.modificationDate, { futimens(descriptor, &times) }) == 0 else {
+            throw TextDocumentError.metadataNotPreserved(errno)
+        }
+        return true
+    }
+
+    private static func isUnsupported(_ code: Int32) -> Bool { code == ENOTSUP || code == EOPNOTSUPP }
+
+    /// Rewrites the file through its existing inode, keeping every hard link, its identity and its
+    /// metadata. The original bytes are first copied to a backup in the temporary directory; growth is
+    /// reserved before writing, and the file is only shortened after the new bytes are written. When
+    /// any step fails, the original bytes, length and times are written back and the backup removed;
+    /// if that also fails, the backup is kept and its path reported.
     private static func writeInPlace(_ data: Data, to url: URL, discardingTextEncodingAttribute: Bool) throws -> TextFileSnapshot {
-        let descriptor = open(url.path, O_WRONLY | O_TRUNC | O_CLOEXEC)
+        let descriptor = open(url.path, O_RDWR | O_CLOEXEC)
+        guard descriptor >= 0 else { throw TextDocumentError.ioFailure(errno) }
+        defer { close(descriptor) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { throw TextDocumentError.ioFailure(errno) }
+        let original = try readAll(from: descriptor)
+        let backupPath = try writeBackup(original, named: url.lastPathComponent)
+        if data.count > original.count {
+            do { try reserve(data.count - original.count, for: descriptor) }
+            catch { unlink(backupPath); throw error }
+        }
+        do {
+            try writeAll(data, to: descriptor, step: .inPlaceWrite)
+            guard perform(.truncate, { ftruncate(descriptor, off_t(data.count)) }) == 0,
+                  perform(.inPlaceSync, { fsync(descriptor) }) == 0 else { throw TextDocumentError.ioFailure(errno) }
+        } catch {
+            let code: Int32
+            if case TextDocumentError.ioFailure(let failure) = error { code = failure } else { code = EIO }
+            guard restore(original, times: info, to: descriptor) else {
+                throw TextDocumentError.restoreFailed(code, backupPath: backupPath)
+            }
+            unlink(backupPath)
+            throw error
+        }
+        unlink(backupPath)
+        if discardingTextEncodingAttribute { _ = fremovexattr(descriptor, "com.apple.TextEncoding", 0) }
+        guard let snapshot = TextFileSnapshot.current(at: url) else { throw TextDocumentError.ioFailure(ENOENT) }
+        return snapshot
+    }
+
+    private static func readAll(from descriptor: Int32) throws -> Data {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let count = pread(descriptor, &buffer, buffer.count, off_t(data.count))
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw TextDocumentError.ioFailure(errno)
+            }
+            if count == 0 { return data }
+            data.append(contentsOf: buffer[0..<count])
+        }
+    }
+
+    /// Writes and flushes a private copy of `data`; nothing has been changed when this fails.
+    private static func writeBackup(_ data: Data, named name: String) throws -> String {
+        let path = FileManager.default.temporaryDirectory
+            .appendingPathComponent("Wscommander backup \(UUID().uuidString.prefix(8)) \(name)").path
+        let descriptor = perform(.backup) { open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600) }
         guard descriptor >= 0 else { throw TextDocumentError.ioFailure(errno) }
         do {
-            try writeAll(data, to: descriptor)
-            if discardingTextEncodingAttribute { _ = fremovexattr(descriptor, "com.apple.TextEncoding", 0) }
-            guard fsync(descriptor) == 0 else { throw TextDocumentError.ioFailure(errno) }
+            try writeAll(data, to: descriptor, step: .backup)
+            guard perform(.backup, { fsync(descriptor) }) == 0 else { throw TextDocumentError.ioFailure(errno) }
         } catch {
             close(descriptor)
+            unlink(path)
             throw error
         }
-        guard close(descriptor) == 0 else { throw TextDocumentError.ioFailure(errno) }
-        guard let snapshot = TextFileSnapshot.current(at: url) else { throw TextDocumentError.ioFailure(ENOENT) }
-        return snapshot
+        guard close(descriptor) == 0 else {
+            let code = errno
+            unlink(path)
+            throw TextDocumentError.ioFailure(code)
+        }
+        return path
     }
 
-    private static func writeAll(_ data: Data, to descriptor: Int32) throws {
+    /// Reserves space for growing the file so the rewrite cannot run out of space midway. Volumes
+    /// without preallocation support are written without a reservation.
+    private static func reserve(_ count: Int, for descriptor: Int32) throws {
+        var store = fstore_t(fst_flags: UInt32(F_ALLOCATEALL), fst_posmode: F_PEOFPOSMODE, fst_offset: 0,
+                             fst_length: off_t(count), fst_bytesalloc: 0)
+        guard perform(.reserve, { fcntl(descriptor, F_PREALLOCATE, &store) }) == 0 else {
+            let code = errno
+            if isUnsupported(code) || code == EINVAL { return }
+            throw TextDocumentError.ioFailure(code)
+        }
+    }
+
+    /// Writes the original bytes, length and times back after a failed in-place rewrite.
+    private static func restore(_ original: Data, times info: stat, to descriptor: Int32) -> Bool {
+        do { try writeAll(original, to: descriptor, step: .restore) } catch { return false }
+        guard perform(.restore, { ftruncate(descriptor, off_t(original.count)) }) == 0,
+              perform(.restore, { fsync(descriptor) }) == 0 else { return false }
+        var times = [info.st_atimespec, info.st_mtimespec]
+        _ = futimens(descriptor, &times)
+        return true
+    }
+
+    private static func perform(_ step: WriteStep, _ call: () -> Int32) -> Int32 {
+        if let code = injectedFailure?(step) {
+            errno = code
+            return -1
+        }
+        return call()
+    }
+
+    /// Writes all of `data` from offset 0.
+    private static func writeAll(_ data: Data, to descriptor: Int32, step: WriteStep) throws {
         try data.withUnsafeBytes { buffer in
-            guard var pointer = buffer.baseAddress else { return }
-            var remaining = buffer.count
-            while remaining > 0 {
-                let written = Darwin.write(descriptor, pointer, remaining)
+            guard let base = buffer.baseAddress else { return }
+            var offset = 0
+            while offset < buffer.count {
+                let length = min(writeChunkSize, buffer.count - offset)
+                var written = -1
+                if let code = injectedFailure?(step) { errno = code }
+                else { written = pwrite(descriptor, base.advanced(by: offset), length, off_t(offset)) }
                 if written < 0 {
                     if errno == EINTR { continue }
                     throw TextDocumentError.ioFailure(errno)
                 }
-                remaining -= written
-                pointer = pointer.advanced(by: written)
+                offset += written
             }
         }
     }

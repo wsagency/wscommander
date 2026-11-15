@@ -1413,7 +1413,9 @@
     "The file is read-only." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteka je samo za čitanje." } } } },
     "No external editor is configured. Choose one in Settings > Viewer, Editor & Terminal." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Vanjski uređivač nije postavljen. Odaberite ga u Postavke > Preglednik, uređivač i Terminal." } } } },
     "F4 editor" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "F4 uređivač" } } } },
-    "Built-in editor" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ugrađeni uređivač" } } } }
+    "Built-in editor" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ugrađeni uređivač" } } } },
+    "The file was left unchanged because its permissions, access control list, extended attributes, or dates could not be preserved (%@)." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteka nije promijenjena jer nije bilo moguće sačuvati njezina dopuštenja, popis kontrole pristupa, proširene atribute ili datume (%@)." } } } },
+    "The file could not be saved (%@) and its original contents could not be written back. A copy of the original is at “%@”." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Datoteku nije moguće spremiti (%@), a njezin izvorni sadržaj nije moguće vratiti. Kopija izvornika nalazi se u „%@”." } } } }
   },
   "version" : "1.0"
 }
