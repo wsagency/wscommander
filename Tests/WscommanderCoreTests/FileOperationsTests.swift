@@ -699,7 +699,7 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
         XCTAssertEqual(sourceStat.st_ino, movedStat.st_ino)
     }
-    func testMoveReplacementCleanupFailureDoesNotRollBackCommittedMove() async throws {
+    func testRenameReplacementCleanupFailureDoesNotRollBackCommittedRename() async throws {
         let fixture = try Fixture()
         let source = fixture.root.appendingPathComponent("tree", isDirectory: true)
         let destinationDirectory = fixture.root.appendingPathComponent("destination", isDirectory: true)
@@ -713,8 +713,9 @@ final class FileOperationsTests: XCTestCase {
             throw XCTSkip("The test filesystem does not support immutable file flags.")
         }
 
+        // Copy and move merge directories; an explicit rename still replaces the whole destination.
         let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
-            .move(sources: [source], destinationDirectory: destinationDirectory),
+            .rename(source: source, destination: destination),
             resolveConflict: { _ in .replace },
             progress: { _ in }
         )

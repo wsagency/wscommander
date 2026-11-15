@@ -75,11 +75,22 @@ public enum UbiquitousTransferPolicy {
 public protocol FileSystemCapabilities: Sendable {
     func volumeIdentifier(for url: URL) throws -> UInt64
     func cloneFile(from source: URL, to destination: URL) throws -> Bool
+    /// Clones the already-open `sourceDescriptor` to `destinationName` inside
+    /// `destinationDirectory`, so a source path renamed or replaced after it was
+    /// opened is never cloned in its place. `source` and `destination` are for
+    /// reporting and for path-based test doubles.
+    func cloneFile(sourceDescriptor: Int32, source: URL,
+                   destinationDirectory: Int32, destinationName: String, destination: URL) throws -> Bool
     func isCaseSensitive(at url: URL) -> Bool
 }
 
 public extension FileSystemCapabilities {
     func isCaseSensitive(at url: URL) -> Bool { true }
+
+    func cloneFile(sourceDescriptor: Int32, source: URL,
+                   destinationDirectory: Int32, destinationName: String, destination: URL) throws -> Bool {
+        try cloneFile(from: source, to: destination)
+    }
 }
 
 public struct DarwinFileSystemCapabilities: FileSystemCapabilities {
@@ -102,6 +113,17 @@ public struct DarwinFileSystemCapabilities: FileSystemCapabilities {
                 guard let sourcePath, let destinationPath else { return -1 }
                 return Darwin.clonefile(sourcePath, destinationPath, UInt32(CLONE_NOFOLLOW))
             }
+        }
+        guard result != 0 else { return true }
+        let code = errno
+        if code == EXDEV || code == ENOTSUP || code == EOPNOTSUPP || code == EINVAL { return false }
+        throw CorePOSIXError(code: code, path: source.path)
+    }
+
+    public func cloneFile(sourceDescriptor: Int32, source: URL,
+                          destinationDirectory: Int32, destinationName: String, destination: URL) throws -> Bool {
+        let result = destinationName.withCString {
+            Darwin.fclonefileat(sourceDescriptor, destinationDirectory, $0, UInt32(CLONE_NOFOLLOW))
         }
         guard result != 0 else { return true }
         let code = errno
@@ -188,19 +210,144 @@ public enum FileOperation: Sendable {
     case trash(sources: [URL])
 }
 
-public enum ConflictResolution: Sendable {
+/// A conflict decision. The `…All` cases also apply to every later conflict in
+/// the same operation; engines receive only `skip`, `replace`, `keepBoth`, or
+/// `cancelRemaining` after `ConflictDecisionMemory` has applied them.
+public enum ConflictResolution: Sendable, Equatable {
     case skip
     case replace
     case cancelRemaining
+    /// Transfers the source under a unique sibling name such as `name (2).ext`.
+    case keepBoth
+    case skipAll
+    case replaceAll
+    /// Replaces only destinations whose modification date is older than the source.
+    case replaceAllOlder
+    case keepBothAll
+}
+
+/// Size and date shown for each side of a conflict.
+public struct ConflictItemInfo: Sendable, Equatable {
+    public let isDirectory: Bool
+    public let size: Int64?
+    public let modificationDate: Date?
+
+    public init(isDirectory: Bool, size: Int64?, modificationDate: Date?) {
+        self.isDirectory = isDirectory
+        self.size = size
+        self.modificationDate = modificationDate
+    }
+
+    init(_ info: stat) {
+        let isDirectory = info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
+        self.init(isDirectory: isDirectory,
+                  size: isDirectory ? nil : Int64(info.st_size),
+                  modificationDate: Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec)
+                                         + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000))
+    }
 }
 
 public struct FileConflict: Sendable, Equatable {
     public let source: URL?
     public let destination: URL
+    public let sourceInfo: ConflictItemInfo?
+    public let destinationInfo: ConflictItemInfo?
 
-    public init(source: URL?, destination: URL) {
+    public init(source: URL?, destination: URL,
+                sourceInfo: ConflictItemInfo? = nil, destinationInfo: ConflictItemInfo? = nil) {
         self.source = source
         self.destination = destination
+        self.sourceInfo = sourceInfo
+        self.destinationInfo = destinationInfo
+    }
+
+    /// A file and a directory share the name; neither may replace the other.
+    public var isTypeMismatch: Bool {
+        guard let sourceInfo, let destinationInfo else { return false }
+        return sourceInfo.isDirectory != destinationInfo.isDirectory
+    }
+}
+
+/// Remembers "apply to all" conflict decisions for the remainder of one operation.
+public final class ConflictDecisionMemory: @unchecked Sendable {
+    private enum Sticky { case skip, replace, replaceOlder, keepBoth }
+    private let lock = NSLock()
+    private var sticky: Sticky?
+
+    public init() {}
+
+    /// Returns `skip`, `replace`, `keepBoth`, or `cancelRemaining`, asking only when
+    /// no earlier "all" decision covers this conflict. Type clashes are never
+    /// covered by a remembered overwrite decision, and an unknown date never
+    /// satisfies "overwrite older".
+    public func resolve(
+        isTypeMismatch: Bool,
+        allowsKeepBoth: Bool,
+        sourceInfo: ConflictItemInfo?,
+        destinationInfo: ConflictItemInfo?,
+        ask: () async -> ConflictResolution
+    ) async -> ConflictResolution {
+        lock.lock()
+        let remembered = sticky
+        lock.unlock()
+        let older = Self.sourceIsNewer(sourceInfo, destinationInfo)
+        switch remembered {
+        case .skip?: return .skip
+        case .keepBoth? where allowsKeepBoth: return .keepBoth
+        case .replace? where !isTypeMismatch: return .replace
+        case .replaceOlder? where !isTypeMismatch && older != nil: return older! ? .replace : .skip
+        default: break
+        }
+        let answer = await ask()
+        func remember(_ value: Sticky) {
+            lock.lock()
+            sticky = value
+            lock.unlock()
+        }
+        switch answer {
+        case .skipAll:
+            remember(.skip)
+            return .skip
+        case .replaceAll:
+            remember(.replace)
+            return .replace
+        case .replaceAllOlder:
+            remember(.replaceOlder)
+            return older == true ? .replace : .skip
+        case .keepBothAll:
+            remember(.keepBoth)
+            return .keepBoth
+        case .skip, .replace, .keepBoth, .cancelRemaining:
+            return answer
+        }
+    }
+
+    public func resolve(_ conflict: FileConflict,
+                        using handler: (FileConflict) async -> ConflictResolution) async -> ConflictResolution {
+        await resolve(isTypeMismatch: conflict.isTypeMismatch, allowsKeepBoth: true,
+                      sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo) {
+            await handler(conflict)
+        }
+    }
+
+    private static func sourceIsNewer(_ source: ConflictItemInfo?, _ destination: ConflictItemInfo?) -> Bool? {
+        guard let sourceDate = source?.modificationDate, let destinationDate = destination?.modificationDate else { return nil }
+        return sourceDate > destinationDate
+    }
+}
+
+/// Unique "keep both" names: `report.txt` → `report (2).txt`, `Folder` → `Folder (2)`.
+public enum ConflictNaming {
+    public static func keepBothName(for name: String, isDirectory: Bool, isTaken: (String) -> Bool) -> String {
+        let nsName = name as NSString
+        let pathExtension = isDirectory ? "" : nsName.pathExtension
+        let stem = pathExtension.isEmpty ? name : nsName.deletingPathExtension
+        var index = 2
+        while true {
+            let candidate = pathExtension.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(pathExtension)"
+            if !isTaken(candidate) { return candidate }
+            index += 1
+        }
     }
 }
 
@@ -259,20 +406,31 @@ public protocol FileOperations: Sendable {
 public struct LocalFileOperations: FileOperations {
     private let capabilities: any FileSystemCapabilities
     private let operationSettings: OperationSettings
+    /// Names that a caller's wider batch writes into the destination directory.
+    private let batchReservedNames: Set<String>
     private let conflictResolutionGate = ConflictResolutionGate()
 
     public init(capabilities: any FileSystemCapabilities = DarwinFileSystemCapabilities()) {
         self.capabilities = capabilities
         operationSettings = .init()
+        batchReservedNames = []
     }
 
-    private init(capabilities: any FileSystemCapabilities, settings: OperationSettings) {
+    private init(capabilities: any FileSystemCapabilities, settings: OperationSettings, batchReservedNames: Set<String>) {
         self.capabilities = capabilities
         operationSettings = settings
+        self.batchReservedNames = batchReservedNames
     }
 
     func withSettings(_ settings: OperationSettings) -> LocalFileOperations {
-        LocalFileOperations(capabilities: capabilities, settings: settings)
+        LocalFileOperations(capabilities: capabilities, settings: settings, batchReservedNames: batchReservedNames)
+    }
+
+    /// Keep Both names also avoid `names`, which other items of the caller's batch
+    /// write into the same destination directory through separate `perform` calls.
+    func reservingNames(_ names: Set<String>) -> LocalFileOperations {
+        LocalFileOperations(capabilities: capabilities, settings: operationSettings,
+                            batchReservedNames: Set(names.map(foldedName)))
     }
 
     public func perform(
@@ -284,6 +442,14 @@ public struct LocalFileOperations: FileOperations {
         var results: [FileOperationItemResult] = []
         results.reserveCapacity(items.count)
         var wasCancelled = false
+        let memory = ConflictDecisionMemory()
+        // Keep Both names avoid every name this operation itself writes into the destination directory.
+        let reservedNames = Set(items.compactMap { $0.kind == .copy || $0.kind == .move ? $0.destination : nil }
+            .map { foldedName($0.lastPathComponent) }).union(batchReservedNames)
+        let gate = conflictResolutionGate
+        let resolveConflict: @Sendable (FileConflict) async -> ConflictResolution = { conflict in
+            await gate.resolve(conflict) { await memory.resolve($0, using: resolveConflict) }
+        }
 
         for (index, item) in items.enumerated() {
             if Task.isCancelled {
@@ -292,7 +458,8 @@ public struct LocalFileOperations: FileOperations {
                 break
             }
             progress(FileOperationProgress(completedItems: index, totalItems: items.count, currentPath: item.source?.path ?? item.destination?.path, bytesCopied: 0))
-            let result = await perform(item, resolveConflict: resolveConflict, progress: progress, completedItems: index, totalItems: items.count)
+            let result = await perform(item, reservedNames: reservedNames, resolveConflict: resolveConflict, progress: progress,
+                                       completedItems: index, totalItems: items.count)
             results.append(result)
             if result.outcome == .cancelled {
                 wasCancelled = true
@@ -395,6 +562,7 @@ public struct LocalFileOperations: FileOperations {
     private final class CopyWorkerResults: @unchecked Sendable {
         private let lock = NSLock()
         private var failures: [Int: Error] = [:]
+        private var copied: [Int: CopiedEntry] = [:]
 
         func record(_ error: Error, at index: Int) {
             lock.lock()
@@ -402,10 +570,28 @@ public struct LocalFileOperations: FileOperations {
             lock.unlock()
         }
 
+        func record(_ entry: CopiedEntry, at index: Int) {
+            lock.lock()
+            copied[index] = entry
+            lock.unlock()
+        }
+
+        func entry(at index: Int) -> CopiedEntry? {
+            lock.lock()
+            defer { lock.unlock() }
+            return copied[index]
+        }
+
         func firstFailure() -> Error? {
             lock.lock()
             defer { lock.unlock() }
             return failures.keys.min().flatMap { failures[$0] }
+        }
+
+        func failure(at index: Int) -> Error? {
+            lock.lock()
+            defer { lock.unlock() }
+            return failures[index]
         }
     }
 
@@ -446,14 +632,18 @@ public struct LocalFileOperations: FileOperations {
 
     private func perform(
         _ item: WorkItem,
-        resolveConflict: @Sendable (FileConflict) async -> ConflictResolution,
+        reservedNames: Set<String>,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
         progress: @escaping @Sendable (FileOperationProgress) -> Void,
         completedItems: Int,
         totalItems: Int
     ) async -> FileOperationItemResult {
+        var item = item
         let streamingBuffer = CopyContext()
         var sourceInfo: stat?
         var replacementDestination: URL?
+        /// For overwrites: the destination entry the decision was made about.
+        var replacedDestinationInfo: stat?
         var isCaseOnlyRename = false
         if let source = item.source, let destination = item.destination {
             do {
@@ -491,16 +681,43 @@ public struct LocalFileOperations: FileOperations {
                 return FileOperationItemResult(source: source, destination: destination, outcome: .failed(error.localizedDescription))
             }
         }
-        if let destination = item.destination, pathExists(destination), !isCaseOnlyRename {
-            switch await conflictResolutionGate.resolve(FileConflict(source: item.source, destination: destination), using: resolveConflict) {
-            case .skip:
+        if let destination = item.destination, !isCaseOnlyRename,
+           let destinationInfo = try? fileStat(destination) {
+            let isTransfer = item.kind == .copy || item.kind == .move
+            if isTransfer, let source = item.source, let sourceInfo,
+               isDirectoryInfo(sourceInfo), isDirectoryInfo(destinationInfo) {
+                return await mergeDirectory(source, sourceInfo: sourceInfo, into: destination, isMove: item.kind == .move,
+                                            resolveConflict: resolveConflict,
+                                            progress: progress, completedItems: completedItems, totalItems: totalItems)
+            }
+            let conflict = FileConflict(source: item.source, destination: destination,
+                                        sourceInfo: sourceInfo.map(ConflictItemInfo.init),
+                                        destinationInfo: ConflictItemInfo(destinationInfo))
+            switch await resolveConflict(conflict) {
+            case .skip, .skipAll:
                 return FileOperationItemResult(source: item.source, destination: destination, outcome: .skipped)
             case .cancelRemaining:
                 return FileOperationItemResult(source: item.source, destination: destination, outcome: .cancelled)
-            case .replace:
+            case .keepBoth, .keepBothAll:
+                let name = ConflictNaming.keepBothName(
+                    for: destination.lastPathComponent, isDirectory: sourceInfo.map(isDirectoryInfo) ?? false
+                ) {
+                    reservedNames.contains(foldedName($0))
+                        || pathExists(destination.deletingLastPathComponent().appendingPathComponent($0))
+                }
+                item = WorkItem(kind: item.kind, source: item.source,
+                                destination: destination.deletingLastPathComponent().appendingPathComponent(name))
+            case .replace, .replaceAll, .replaceAllOlder:
+                if isTransfer && conflict.isTypeMismatch {
+                    return FileOperationItemResult(source: item.source, destination: destination,
+                                                  outcome: .failed(OperationFailure.typeMismatch.localizedDescription))
+                }
                 replacementDestination = destination
+                replacedDestinationInfo = destinationInfo
             }
         }
+        // Rename replaces the approved destination whole; transfers only unlink a displaced non-directory.
+        let removesDisplacedTree = item.kind == .rename
 
         do {
             try Task.checkCancellation()
@@ -520,7 +737,7 @@ public struct LocalFileOperations: FileOperations {
                         if sourceVolume == destinationVolume && !sourceIsUbiquitous {
                             try Task.checkCancellation()
                             usedDirectoryClone = operationSettings.cloneEnabled
-                                ? try capabilities.cloneFile(from: source, to: output)
+                                ? try cloneDirectoryRoot(source, expected: rootInfo, to: output)
                                 : false
                         }
                     }
@@ -550,7 +767,8 @@ public struct LocalFileOperations: FileOperations {
                         }
                     }
                     if replacementDestination != nil,
-                       let backup = try commitReplacement(output, to: destination) {
+                       let backup = try commitReplacement(output, to: destination, expected: replacedDestinationInfo,
+                                                          removesDisplacedTree: removesDisplacedTree) {
                         return FileOperationItemResult(
                             source: source,
                             destination: destination,
@@ -581,7 +799,8 @@ public struct LocalFileOperations: FileOperations {
                 }
                 if sourceVolume == destinationVolume {
                     if replacementDestination != nil {
-                        if let backup = try moveReplacingDestination(source, to: destination) {
+                        if let backup = try moveReplacingDestination(source, to: destination, expected: replacedDestinationInfo,
+                                                                     removesDisplacedTree: removesDisplacedTree) {
                             return FileOperationItemResult(
                                 source: source,
                                 destination: destination,
@@ -596,11 +815,12 @@ public struct LocalFileOperations: FileOperations {
                 }
                 var bytesCopied: Int64 = 0
                 let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
+                let copied: CopiedEntry
                 do {
                     let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
                     let moveSourceInfo = try sourceInfo ?? fileStat(source)
-                    try copyNodeCoordinated(source, to: output, sourceInfo: moveSourceInfo, isUbiquitous: sourceIsUbiquitous,
-                                            streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
+                    copied = try copyNodeCoordinated(source, to: output, sourceInfo: moveSourceInfo, isUbiquitous: sourceIsUbiquitous,
+                                                     streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied) { currentBytes in
                         throttle.report(bytesCopied: currentBytes)
                     }
                     if operationSettings.verifyCopiesWithChecksum {
@@ -617,7 +837,8 @@ public struct LocalFileOperations: FileOperations {
                         }
                     }
                     if replacementDestination != nil,
-                       let backup = try commitReplacement(output, to: destination) {
+                       let backup = try commitReplacement(output, to: destination, expected: replacedDestinationInfo,
+                                                          removesDisplacedTree: removesDisplacedTree) {
                         return FileOperationItemResult(
                             source: source,
                             destination: destination,
@@ -632,8 +853,18 @@ public struct LocalFileOperations: FileOperations {
                 if Task.isCancelled {
                     return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, String(localized: "Copy completed, but the source was kept because the move was cancelled before source removal.", bundle: .main, comment: "File operation item failure.")))
                 }
-                do { try removeNode(source) }
-                catch { return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, String(localized: "Copy completed, but source removal failed: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))) }
+                var retained: [String] = []
+                do {
+                    let sourceParent = try openDirectory(source.deletingLastPathComponent())
+                    defer { _ = Darwin.close(sourceParent) }
+                    try removeCopiedEntry(copied, named: source.lastPathComponent, in: sourceParent, url: source, retained: &retained)
+                } catch {
+                    return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, String(localized: "Copy completed, but source removal failed: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
+                }
+                if let kept = retained.first {
+                    return FileOperationItemResult(source: source, destination: destination,
+                                                  outcome: .partialOutput(destination, OperationFailure.sourceItemsRetained(kept).localizedDescription))
+                }
             case .createDirectory:
                 guard let destination = item.destination else { throw OperationFailure.invalidRequest }
                 try makeDirectory(destination, mode: 0o755)
@@ -663,51 +894,82 @@ public struct LocalFileOperations: FileOperations {
         destination.deletingLastPathComponent().appendingPathComponent(".wscommander-replace-\(UUID().uuidString)")
     }
 
-    private func commitReplacement(_ staged: URL, to destination: URL) throws -> URL? {
+    private func commitReplacement(_ staged: URL, to destination: URL, expected: stat?,
+                                   removesDisplacedTree: Bool = false) throws -> URL? {
+        let directory = try openDirectory(destination.deletingLastPathComponent())
+        defer { _ = Darwin.close(directory) }
+        return try commitReplacement(in: directory, staged: staged.lastPathComponent, destination: destination.lastPathComponent,
+                                     destinationURL: destination, expected: expected, removesDisplacedTree: removesDisplacedTree)
+    }
+
+    /// Swaps the staged sibling into place and removes the displaced entry. With
+    /// `expected`, the destination must still be the entry the conflict decision was
+    /// made about — same device, inode, and type — immediately before the swap.
+    /// Transfer overwrites only unlink a displaced non-directory; a rename
+    /// (`removesDisplacedTree`) removes the approved displaced entry whole. Anything
+    /// unexpected is kept and returned as the backup location. A tiny window between
+    /// the final identity check and the swap syscall is irreducible.
+    private func commitReplacement(in directory: Int32, staged: String, destination: String,
+                                   destinationURL: URL, expected: stat?, removesDisplacedTree: Bool = false) throws -> URL? {
         try Task.checkCancellation()
-        if !pathExists(destination) {
-            guard renameExclusive(staged, to: destination) == 0 else {
-                throw CorePOSIXError(code: errno, path: destination.path)
+        func rename(_ from: String, _ to: String, _ flags: Int32) -> Int32 {
+            from.withCString { from in to.withCString { Darwin.renameatx_np(directory, from, directory, $0, UInt32(flags)) } }
+        }
+        var current = stat()
+        guard destination.withCString({ Darwin.fstatat(directory, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+            guard errno == ENOENT, rename(staged, destination, RENAME_EXCL) == 0 else {
+                throw CorePOSIXError(code: errno, path: destinationURL.path)
             }
             return nil
         }
+        if let expected, !sameIdentity(current, expected) {
+            throw OperationFailure.destinationChanged(destinationURL.path)
+        }
 
-        let swapped = staged.withUnsafeFileSystemRepresentation { stagedPath -> Int32 in
-            guard let stagedPath else { return -1 }
-            return destination.withUnsafeFileSystemRepresentation { destinationPath in
-                guard let destinationPath else { return -1 }
-                return Darwin.renamex_np(stagedPath, destinationPath, UInt32(RENAME_SWAP))
+        var backup = staged
+        if rename(staged, destination, RENAME_SWAP) != 0 {
+            backup = stagingSibling(for: destinationURL).lastPathComponent
+            guard rename(destination, backup, RENAME_EXCL) == 0 else {
+                throw CorePOSIXError(code: errno, path: destinationURL.path)
+            }
+            guard rename(staged, destination, RENAME_EXCL) == 0 else {
+                let commitError = errno
+                guard rename(backup, destination, RENAME_EXCL) == 0 else {
+                    throw CorePOSIXError(code: errno, path: destinationURL.deletingLastPathComponent().appendingPathComponent(backup).path)
+                }
+                throw CorePOSIXError(code: commitError, path: destinationURL.path)
             }
         }
-        if swapped == 0 {
-            do { try FileManager.default.removeItem(at: staged) }
-            catch { return staged }
+        let backupURL = destinationURL.deletingLastPathComponent().appendingPathComponent(backup)
+        guard let expected else {
+            do { try FileManager.default.removeItem(at: backupURL) }
+            catch { return backupURL }
             return nil
         }
-
-        let backup = stagingSibling(for: destination)
-        guard renameExclusive(destination, to: backup) == 0 else {
-            throw CorePOSIXError(code: errno, path: destination.path)
+        var displaced = stat()
+        guard backup.withCString({ Darwin.fstatat(directory, $0, &displaced, AT_SYMLINK_NOFOLLOW) }) == 0,
+              sameIdentity(displaced, expected) else {
+            return backupURL
         }
-        guard renameExclusive(staged, to: destination) == 0 else {
-            let commitError = errno
-            guard renameExclusive(backup, to: destination) == 0 else {
-                throw CorePOSIXError(code: errno, path: backup.path)
-            }
-            throw CorePOSIXError(code: commitError, path: destination.path)
+        if removesDisplacedTree {
+            do { try FileManager.default.removeItem(at: backupURL) }
+            catch { return backupURL }
+            return nil
         }
-        do { try FileManager.default.removeItem(at: backup) }
-        catch { return backup }
+        guard !isDirectoryInfo(displaced), backup.withCString({ Darwin.unlinkat(directory, $0, 0) }) == 0 else {
+            return backupURL
+        }
         return nil
     }
 
-    private func moveReplacingDestination(_ source: URL, to destination: URL) throws -> URL? {
+    private func moveReplacingDestination(_ source: URL, to destination: URL, expected: stat?,
+                                          removesDisplacedTree: Bool) throws -> URL? {
         let staged = stagingSibling(for: destination)
         guard renameExclusive(source, to: staged) == 0 else {
             throw CorePOSIXError(code: errno, path: source.path)
         }
         do {
-            return try commitReplacement(staged, to: destination)
+            return try commitReplacement(staged, to: destination, expected: expected, removesDisplacedTree: removesDisplacedTree)
         } catch {
             if pathExists(staged), renameExclusive(staged, to: source) != 0 {
                 throw CorePOSIXError(code: errno, path: staged.path)
@@ -733,29 +995,28 @@ public struct LocalFileOperations: FileOperations {
     private func isUbiquitousSource(_ source: URL) -> Bool {
         (try? source.resourceValues(forKeys: [.isUbiquitousItemKey]).isUbiquitousItem) == true
     }
+    @discardableResult
     private func copyNodeCoordinated(_ source: URL, to destination: URL, sourceInfo: stat, isUbiquitous: Bool,
                                     streamingBuffer: CopyContext, bytesCopied: inout Int64,
-                                    progress: @escaping @Sendable (Int64) -> Void) throws {
+                                    progress: @escaping @Sendable (Int64) -> Void) throws -> CopiedEntry {
         try Task.checkCancellation()
         guard UbiquitousTransferPolicy.requiresCoordination(isUbiquitous: isUbiquitous) else {
-            try copyNode(source, to: destination, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer,
-                         bytesCopied: &bytesCopied, progress: progress)
-            return
+            return try copyNode(source, to: destination, sourceInfo: sourceInfo, streamingBuffer: streamingBuffer,
+                                bytesCopied: &bytesCopied, progress: progress)
         }
         try FileManager.default.startDownloadingUbiquitousItem(at: source)
         var coordinationError: NSError?
-        var copyError: Error?
+        var copied: Result<CopiedEntry, Error>?
         NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: source, options: [], error: &coordinationError) { coordinatedURL in
-            do {
+            copied = Result {
                 let coordinatedInfo = try fileStat(coordinatedURL)
-                try copyNode(coordinatedURL, to: destination, sourceInfo: coordinatedInfo, streamingBuffer: streamingBuffer,
-                             bytesCopied: &bytesCopied, progress: progress)
-            } catch {
-                copyError = error
+                return try copyNode(coordinatedURL, to: destination, sourceInfo: coordinatedInfo, streamingBuffer: streamingBuffer,
+                                    bytesCopied: &bytesCopied, progress: progress)
             }
         }
         if let coordinationError { throw coordinationError }
-        if let copyError { throw copyError }
+        guard let copied else { throw CorePOSIXError(code: EIO, path: source.path) }
+        return try copied.get()
     }
     private func coordinateUbiquitousRead(at source: URL, isUbiquitous: Bool) throws {
         try Task.checkCancellation()
@@ -775,6 +1036,15 @@ public struct LocalFileOperations: FileOperations {
     private struct CopyDirectoryItem: @unchecked Sendable {
         let name: String
         let info: stat
+    }
+
+    /// Manifest of what a copy actually transferred: each source entry's `fstat`
+    /// taken when it was opened for reading (identity plus size and modification and
+    /// change times) and, for a directory, the children copied from it. A move
+    /// removes only entries recorded here that are still unchanged.
+    private struct CopiedEntry: @unchecked Sendable {
+        let info: stat
+        var children: [String: CopiedEntry] = [:]
     }
 
     func copyWorkerCount(source: URL, destination: URL) -> Int {
@@ -908,6 +1178,15 @@ public struct LocalFileOperations: FileOperations {
         }
     }
 
+    private func directoryItems(_ descriptor: Int32, url: URL) throws -> [CopyDirectoryItem] {
+        if let bulk = try bulkDirectoryItems(descriptor, path: url.path) { return bulk }
+        return try FileManager.default.contentsOfDirectory(atPath: url.path).sorted().map { name in
+            var info = stat()
+            _ = try statAt(descriptor, name: name, path: filePath(url, name), into: &info)
+            return CopyDirectoryItem(name: name, info: info)
+        }
+    }
+
     private func filePath(_ parent: URL, _ name: String) -> String { parent.path + "/" + name }
 
     private func statAt(_ parent: Int32, name: String, path: @autoclosure () -> String, into info: inout stat) throws -> stat {
@@ -943,126 +1222,178 @@ public struct LocalFileOperations: FileOperations {
         throw CorePOSIXError(code: ENAMETOOLONG, path: filePath(sourceParentURL, sourceName))
     }
 
-    private func copyNode(_ source: URL, to destination: URL, sourceInfo: stat? = nil, streamingBuffer: CopyContext, bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void) throws {
+    private func copyNode(_ source: URL, to destination: URL, sourceInfo: stat? = nil, streamingBuffer: CopyContext, bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void) throws -> CopiedEntry {
         let sourceParentURL = source.deletingLastPathComponent()
         let destinationParentURL = destination.deletingLastPathComponent()
         let sourceParent = try openDirectory(sourceParentURL)
         defer { _ = Darwin.close(sourceParent) }
         let destinationParent = try openDirectory(destinationParentURL)
         defer { _ = Darwin.close(destinationParent) }
-        try copyNodeAt(sourceParent: sourceParent, sourceName: source.lastPathComponent,
-                       destinationParent: destinationParent, destinationName: destination.lastPathComponent,
-                       sourceParentURL: sourceParentURL, destinationParentURL: destinationParentURL,
-                       sourceInfo: sourceInfo, allowClone: true,
-                       streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
+        return try copyNodeAt(sourceParent: sourceParent, sourceName: source.lastPathComponent,
+                              destinationParent: destinationParent, destinationName: destination.lastPathComponent,
+                              sourceParentURL: sourceParentURL, destinationParentURL: destinationParentURL,
+                              sourceInfo: sourceInfo, allowClone: true,
+                              streamingBuffer: streamingBuffer, bytesCopied: &bytesCopied, progress: progress)
     }
 
+    /// Clones a same-volume directory root from a descriptor that must still be the
+    /// scanned source, so a root renamed or replaced during a conflict decision is
+    /// never cloned in its place.
+    private func cloneDirectoryRoot(_ source: URL, expected: stat, to output: URL) throws -> Bool {
+        let sourceDirectory = try openDirectoryNoFollow(source)
+        defer { _ = Darwin.close(sourceDirectory) }
+        var opened = stat()
+        guard Darwin.fstat(sourceDirectory, &opened) == 0, sameIdentity(opened, expected) else {
+            throw OperationFailure.sourceChanged(source.path)
+        }
+        let destinationParent = try openDirectory(output.deletingLastPathComponent())
+        defer { _ = Darwin.close(destinationParent) }
+        return try capabilities.cloneFile(sourceDescriptor: sourceDirectory, source: source,
+                                          destinationDirectory: destinationParent,
+                                          destinationName: output.lastPathComponent, destination: output)
+    }
+
+    /// Copies one entry relative to open parent descriptors and returns the manifest
+    /// of what was copied, recording each source entry's state when it was opened,
+    /// before any of it was read. With `verifiesIdentity` (a selected root or an entry
+    /// a conflict decision was made about) the opened source must still be the scanned
+    /// entry; otherwise it must only still have the scanned type.
+    @discardableResult
     private func copyNodeAt(
         sourceParent: Int32, sourceName: String, destinationParent: Int32, destinationName: String,
         sourceParentURL: URL, destinationParentURL: URL, sourceInfo: stat?, allowClone: Bool,
+        verifiesIdentity: Bool = true,
         streamingBuffer: CopyContext, bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void
-    ) throws {
+    ) throws -> CopiedEntry {
         try streamingBuffer.cancellation.check()
         var discoveredInfo = stat()
         let info = try sourceInfo ?? statAt(sourceParent, name: sourceName,
                                             path: filePath(sourceParentURL, sourceName), into: &discoveredInfo)
         let type = info.st_mode & mode_t(S_IFMT)
+        func matchesScan(_ opened: stat) -> Bool {
+            verifiesIdentity ? sameIdentity(opened, info) : opened.st_mode & mode_t(S_IFMT) == type
+        }
         if type == mode_t(S_IFLNK) {
+            var current = stat()
+            _ = try statAt(sourceParent, name: sourceName, path: filePath(sourceParentURL, sourceName), into: &current)
+            guard matchesScan(current) else { throw OperationFailure.sourceChanged(filePath(sourceParentURL, sourceName)) }
             try copySymbolicLinkAt(sourceParent, sourceName, destinationParent, destinationName,
                                    sourceParentURL: sourceParentURL)
-            return
+            return CopiedEntry(info: current)
         }
         if type == mode_t(S_IFDIR) {
-            let created = destinationName.withCString { Darwin.mkdirat(destinationParent, $0, 0o700) }
-            guard created == 0 else { throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName)) }
             let source = sourceParentURL.appendingPathComponent(sourceName, isDirectory: true)
             let destination = destinationParentURL.appendingPathComponent(destinationName, isDirectory: true)
+            let sourceDirectory = sourceName.withCString { Darwin.openat(sourceParent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+            guard sourceDirectory >= 0 else { throw CorePOSIXError(code: errno, path: source.path) }
+            defer { _ = Darwin.close(sourceDirectory) }
+            var opened = stat()
+            guard Darwin.fstat(sourceDirectory, &opened) == 0, matchesScan(opened) else {
+                throw OperationFailure.sourceChanged(source.path)
+            }
+            let created = destinationName.withCString { Darwin.mkdirat(destinationParent, $0, 0o700) }
+            guard created == 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
+            var entry = CopiedEntry(info: opened)
             do {
-                let sourceDirectory = sourceName.withCString { Darwin.openat(sourceParent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
-                guard sourceDirectory >= 0 else { throw CorePOSIXError(code: errno, path: source.path) }
-                defer { _ = Darwin.close(sourceDirectory) }
                 let destinationDirectory = destinationName.withCString { Darwin.openat(destinationParent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
                 guard destinationDirectory >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
                 defer { _ = Darwin.close(destinationDirectory) }
-                let children: [CopyDirectoryItem]
-                if let bulk = try bulkDirectoryItems(sourceDirectory, path: source.path) {
-                    children = bulk
-                } else {
-                    children = try FileManager.default.contentsOfDirectory(atPath: source.path).sorted().map { name in
-                        var info = stat()
-                        _ = try statAt(sourceDirectory, name: name, path: filePath(source, name), into: &info)
-                        return CopyDirectoryItem(name: name, info: info)
-                    }
-                }
-                let workerResults = CopyWorkerResults()
-                let fileChildren = children.enumerated().filter { $0.element.info.st_mode & mode_t(S_IFMT) != mode_t(S_IFDIR) }
-                let workQueue = CopyDirectoryWorkQueue(fileChildren)
-                let queue = OperationQueue()
-                let workerCount = min(copyWorkerCount(sourceDescriptor: sourceDirectory, destinationDescriptor: destinationDirectory), fileChildren.count)
-                queue.maxConcurrentOperationCount = max(1, workerCount)
-                for _ in 0..<workerCount {
-                    queue.addOperation { [self] in
-                        while !streamingBuffer.cancellation.isCancelled,
-                              let (index, child) = workQueue.next() {
-                            do {
-                                var childBytesCopied: Int64 = 0
-                                try copyNodeAt(
-                                    sourceParent: sourceDirectory, sourceName: child.name,
-                                    destinationParent: destinationDirectory, destinationName: child.name,
-                                    sourceParentURL: source, destinationParentURL: destination,
-                                    sourceInfo: child.info, allowClone: false, streamingBuffer: CopyContext(cancellation: streamingBuffer.cancellation),
-                                    bytesCopied: &childBytesCopied, progress: progress
-                                )
-                            } catch {
-                                if streamingBuffer.cancellation.isCancelled { return }
-                                workerResults.record(error, at: index)
-                            }
-                        }
-                    }
-                }
-                queue.waitUntilAllOperationsAreFinished()
-                for (index, child) in children.enumerated()
-                    where child.info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR) {
-                    if streamingBuffer.cancellation.isCancelled { break }
-                    do {
-                        try copyNodeAt(
-                            sourceParent: sourceDirectory, sourceName: child.name,
-                            destinationParent: destinationDirectory, destinationName: child.name,
-                            sourceParentURL: source, destinationParentURL: destination,
-                            sourceInfo: child.info, allowClone: false, streamingBuffer: streamingBuffer,
-                            bytesCopied: &bytesCopied, progress: progress
-                        )
-                    } catch {
-                        workerResults.record(error, at: index)
-                    }
-                }
+                let children = try directoryItems(sourceDirectory, url: source)
+                let workerResults = copyChildren(Array(children.enumerated()), from: sourceDirectory, to: destinationDirectory,
+                                                 source: source, destination: destination, streamingBuffer: streamingBuffer,
+                                                 bytesCopied: &bytesCopied, progress: progress)
                 if let error = workerResults.firstFailure() { throw error }
                 try streamingBuffer.cancellation.check()
                 guard Darwin.fcopyfile(sourceDirectory, destinationDirectory, nil, UInt32(COPYFILE_METADATA)) == 0 else {
                     throw CorePOSIXError(code: errno, path: destination.path)
                 }
+                entry.children.reserveCapacity(children.count)
+                for (index, child) in children.enumerated() {
+                    if let copied = workerResults.entry(at: index) { entry.children[child.name] = copied }
+                }
             } catch {
                 throw CopyFailure(error: error, partialDirectory: destination)
             }
-            return
+            return entry
         }
         guard type == mode_t(S_IFREG) else {
             throw OperationFailure.unsupportedFileType(filePath(sourceParentURL, sourceName))
         }
-        if allowClone, operationSettings.cloneEnabled {
-            let source = sourceParentURL.appendingPathComponent(sourceName)
-            let destination = destinationParentURL.appendingPathComponent(destinationName)
-            if try capabilities.cloneFile(from: source, to: destination) {
-                bytesCopied += Int64(info.st_size)
-                progress(Int64(info.st_size))
-                return
-            }
+        let sourceDescriptor = sourceName.withCString { Darwin.openat(sourceParent, $0, O_RDONLY | O_NOFOLLOW) }
+        guard sourceDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: filePath(sourceParentURL, sourceName)) }
+        defer { _ = Darwin.close(sourceDescriptor) }
+        var opened = stat()
+        guard Darwin.fstat(sourceDescriptor, &opened) == 0, matchesScan(opened) else {
+            throw OperationFailure.sourceChanged(filePath(sourceParentURL, sourceName))
         }
-        try copyRegularFile(sourceParent: sourceParent, sourceName: sourceName,
+        if allowClone, operationSettings.cloneEnabled,
+           try capabilities.cloneFile(sourceDescriptor: sourceDescriptor, source: sourceParentURL.appendingPathComponent(sourceName),
+                                      destinationDirectory: destinationParent, destinationName: destinationName,
+                                      destination: destinationParentURL.appendingPathComponent(destinationName)) {
+            bytesCopied += Int64(opened.st_size)
+            progress(Int64(opened.st_size))
+            return CopiedEntry(info: opened)
+        }
+        try copyRegularFile(sourceDescriptor: sourceDescriptor, sourceName: sourceName,
                             destinationParent: destinationParent, destinationName: destinationName,
                             sourceParentURL: sourceParentURL, destinationParentURL: destinationParentURL,
-                            sourceInfo: info, streamingBuffer: streamingBuffer,
+                            sourceInfo: opened, streamingBuffer: streamingBuffer,
                             bytesCopied: &bytesCopied, progress: progress)
+        return CopiedEntry(info: opened)
+    }
+
+    /// Copies absent children with bounded parallel workers for files and sequential
+    /// recursion for directories; copied manifests and failures are recorded by child index.
+    private func copyChildren(
+        _ children: [(Int, CopyDirectoryItem)], from sourceDirectory: Int32, to destinationDirectory: Int32,
+        source: URL, destination: URL, streamingBuffer: CopyContext,
+        bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void
+    ) -> CopyWorkerResults {
+        let workerResults = CopyWorkerResults()
+        let fileChildren = children.filter { !isDirectoryInfo($0.1.info) }
+        let workQueue = CopyDirectoryWorkQueue(fileChildren)
+        let queue = OperationQueue()
+        let workerCount = min(copyWorkerCount(sourceDescriptor: sourceDirectory, destinationDescriptor: destinationDirectory), fileChildren.count)
+        queue.maxConcurrentOperationCount = max(1, workerCount)
+        for _ in 0..<workerCount {
+            queue.addOperation { [self] in
+                while !streamingBuffer.cancellation.isCancelled,
+                      let (index, child) = workQueue.next() {
+                    do {
+                        var childBytesCopied: Int64 = 0
+                        let copied = try copyNodeAt(
+                            sourceParent: sourceDirectory, sourceName: child.name,
+                            destinationParent: destinationDirectory, destinationName: child.name,
+                            sourceParentURL: source, destinationParentURL: destination,
+                            sourceInfo: child.info, allowClone: false, verifiesIdentity: false,
+                            streamingBuffer: CopyContext(cancellation: streamingBuffer.cancellation),
+                            bytesCopied: &childBytesCopied, progress: progress
+                        )
+                        workerResults.record(copied, at: index)
+                    } catch {
+                        if streamingBuffer.cancellation.isCancelled { return }
+                        workerResults.record(error, at: index)
+                    }
+                }
+            }
+        }
+        queue.waitUntilAllOperationsAreFinished()
+        for (index, child) in children where isDirectoryInfo(child.info) {
+            if streamingBuffer.cancellation.isCancelled { break }
+            do {
+                let copied = try copyNodeAt(
+                    sourceParent: sourceDirectory, sourceName: child.name,
+                    destinationParent: destinationDirectory, destinationName: child.name,
+                    sourceParentURL: source, destinationParentURL: destination,
+                    sourceInfo: child.info, allowClone: false, verifiesIdentity: false, streamingBuffer: streamingBuffer,
+                    bytesCopied: &bytesCopied, progress: progress
+                )
+                workerResults.record(copied, at: index)
+            } catch {
+                workerResults.record(error, at: index)
+            }
+        }
+        return workerResults
     }
 
     private func copiedContentMatches(_ source: URL, _ destination: URL) throws -> Bool {
@@ -1154,14 +1485,11 @@ public struct LocalFileOperations: FileOperations {
     }
 
     private func copyRegularFile(
-        sourceParent: Int32, sourceName: String, destinationParent: Int32, destinationName: String,
+        sourceDescriptor: Int32, sourceName: String, destinationParent: Int32, destinationName: String,
         sourceParentURL: URL, destinationParentURL: URL, sourceInfo: stat,
         streamingBuffer: CopyContext, bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void
     ) throws {
         try streamingBuffer.cancellation.check()
-        let sourceDescriptor = sourceName.withCString { Darwin.openat(sourceParent, $0, O_RDONLY | O_NOFOLLOW) }
-        guard sourceDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: filePath(sourceParentURL, sourceName)) }
-        defer { _ = Darwin.close(sourceDescriptor) }
         let destinationDescriptor = destinationName.withCString {
             Darwin.openat(destinationParent, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, sourceInfo.st_mode & 0o7777)
         }
@@ -1288,24 +1616,473 @@ public struct LocalFileOperations: FileOperations {
 
 
 
-    private func removeNode(_ url: URL) throws {
+    /// Removes what `entry` records as copied from `name` inside `parent`, without
+    /// resolving paths or following symbolic links. A file or link is unlinked only
+    /// while its identity, size, and modification and change times still match the
+    /// state it was copied in; a directory only when it is still the copied directory,
+    /// after its recorded children, and only by `rmdir`, so anything added or changed
+    /// during the move stays. Paths kept for that reason are appended to `retained`.
+    /// A tiny window between the final check and the unlink is irreducible.
+    private func removeCopiedEntry(_ entry: CopiedEntry, named name: String, in parent: Int32, url: URL,
+                                   retained: inout [String]) throws {
         try Task.checkCancellation()
-        let info = try fileStat(url)
-        if (info.st_mode & mode_t(S_IFMT)) == mode_t(S_IFDIR) {
-            for child in try FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: []) {
-                try removeNode(child)
+        var current = stat()
+        guard name.withCString({ Darwin.fstatat(parent, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0 else {
+            if errno == ENOENT { return }
+            throw CorePOSIXError(code: errno, path: url.path)
+        }
+        guard sameIdentity(current, entry.info) else {
+            retained.append(url.path)
+            return
+        }
+        guard isDirectoryInfo(current) else {
+            guard sameContentVersion(current, entry.info) else {
+                retained.append(url.path)
+                return
             }
-            let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.rmdir($0) } ?? -1 }
-            guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
-        } else {
-            let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 }
-            guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+            guard name.withCString({ Darwin.unlinkat(parent, $0, 0) }) == 0 else {
+                throw CorePOSIXError(code: errno, path: url.path)
+            }
+            return
+        }
+        let directory = name.withCString { Darwin.openat(parent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+        guard directory >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        defer { _ = Darwin.close(directory) }
+        var opened = stat()
+        guard Darwin.fstat(directory, &opened) == 0, sameIdentity(opened, entry.info) else {
+            retained.append(url.path)
+            return
+        }
+        let retainedBefore = retained.count
+        for (childName, child) in entry.children {
+            try removeCopiedEntry(child, named: childName, in: directory, url: url.appendingPathComponent(childName),
+                                  retained: &retained)
+        }
+        guard name.withCString({ Darwin.unlinkat(parent, $0, AT_REMOVEDIR) }) == 0 else {
+            let code = errno
+            guard code == ENOTEMPTY || code == EEXIST else { throw CorePOSIXError(code: code, path: url.path) }
+            // Report the directory itself only when it holds entries that were never copied.
+            if retained.count == retainedBefore { retained.append(url.path) }
+            return
         }
     }
 
     private func pathExists(_ url: URL) -> Bool {
         (try? fileStat(url)) != nil
     }
+}
+
+// MARK: - Directory merge
+
+extension LocalFileOperations {
+    private final class MergeState: @unchecked Sendable {
+        var transferred = 0
+        var skipped = 0
+        var failures: [String] = []
+        /// Source paths a move kept because they changed or appeared after they were copied.
+        var retained: [String] = []
+    }
+
+    private struct MergeContext {
+        let isMove: Bool
+        let sameVolume: Bool
+        /// The source is an iCloud item; reads run inside file coordination.
+        let coordinatesReads: Bool
+        let copy: CopyContext
+        let state: MergeState
+        let resolve: @Sendable (FileConflict) async -> ConflictResolution
+        let progress: @Sendable (Int64) -> Void
+    }
+
+    /// Merges a directory into an existing directory: absent entries are transferred,
+    /// directory pairs recurse, and only non-directory clashes reach the conflict
+    /// resolver. Destination-only entries are never removed. Every source and
+    /// destination directory is held open by descriptor, so a path renamed or replaced
+    /// while a decision is pending is never mistaken for the scanned entry. A move
+    /// removes only what the copy manifest records as transferred and still unchanged,
+    /// and removes directories only by `rmdir`; anything else stays and is reported.
+    private func mergeDirectory(
+        _ source: URL, sourceInfo: stat, into destination: URL, isMove: Bool,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void,
+        completedItems: Int, totalItems: Int
+    ) async -> FileOperationItemResult {
+        let state = MergeState()
+        let copy = CopyContext()
+        let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems,
+                                            currentPath: source.path, progress: progress)
+        do {
+            try Task.checkCancellation()
+            let sameVolume = try isMove
+                && capabilities.volumeIdentifier(for: source) == capabilities.volumeIdentifier(for: destination)
+            let coordinatesReads = UbiquitousTransferPolicy.requiresCoordination(isUbiquitous: isUbiquitousSource(source))
+            if coordinatesReads { try FileManager.default.startDownloadingUbiquitousItem(at: source) }
+            let sourceDirectory = try openDirectoryNoFollow(source)
+            defer { _ = Darwin.close(sourceDirectory) }
+            let destinationDirectory = try openDirectoryNoFollow(destination)
+            defer { _ = Darwin.close(destinationDirectory) }
+            var opened = stat()
+            guard Darwin.fstat(sourceDirectory, &opened) == 0, sameIdentity(opened, sourceInfo) else {
+                throw OperationFailure.sourceChanged(source.path)
+            }
+            let context = MergeContext(isMove: isMove, sameVolume: sameVolume, coordinatesReads: coordinatesReads,
+                                       copy: copy, state: state,
+                                       resolve: resolveConflict, progress: { throttle.report(bytesCopied: $0) })
+            try await withTaskCancellationHandler {
+                try await mergeContents(of: source, sourceDirectory, into: destination, destinationDirectory, context: context)
+            } onCancel: {
+                copy.cancellation.cancel()
+            }
+            throttle.finish()
+            if isMove && !removeEmptySourceDirectory(source, expected: sourceInfo) && state.skipped == 0
+                && state.retained.isEmpty {
+                // Nothing was skipped, so the source root holds entries that appeared during the move.
+                state.retained.append(source.path)
+            }
+        } catch is CancellationError {
+            throttle.finish()
+            return FileOperationItemResult(source: source, destination: destination, outcome: .cancelled)
+        } catch {
+            throttle.finish()
+            state.failures.append(error.localizedDescription)
+        }
+        if Task.isCancelled {
+            return FileOperationItemResult(source: source, destination: destination, outcome: .cancelled)
+        }
+        let outcome: FileOperationOutcome
+        if let failure = state.failures.first {
+            outcome = .failed(failure)
+        } else if let kept = state.retained.first {
+            outcome = .partialOutput(destination, OperationFailure.sourceItemsRetained(kept).localizedDescription)
+        } else if state.transferred == 0 && state.skipped > 0 {
+            outcome = .skipped
+        } else {
+            outcome = .completed
+        }
+        return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
+    }
+
+    private func mergeContents(of source: URL, _ sourceDirectory: Int32,
+                               into destination: URL, _ destinationDirectory: Int32,
+                               context: MergeContext) async throws {
+        try context.copy.cancellation.check()
+        let children = try readingSource(source, context) { try directoryItems(sourceDirectory, url: source) }
+        var absent: [(Int, CopyDirectoryItem)] = []
+        var clashes: [(CopyDirectoryItem, stat)] = []
+        var merges: [CopyDirectoryItem] = []
+        for (index, child) in children.enumerated() {
+            var existing = stat()
+            if child.name.withCString({ Darwin.fstatat(destinationDirectory, $0, &existing, AT_SYMLINK_NOFOLLOW) }) == 0 {
+                if isDirectoryInfo(child.info) && isDirectoryInfo(existing) {
+                    merges.append(child)
+                } else {
+                    clashes.append((child, existing))
+                }
+            } else if errno == ENOENT {
+                absent.append((index, child))
+            } else {
+                throw CorePOSIXError(code: errno, path: filePath(destination, child.name))
+            }
+        }
+        // Keep Both names avoid existing destination entries and every name this
+        // directory's source entries will still write there.
+        var reservedNames = Set(children.map { foldedName($0.name) })
+
+        // Ask about clashes first so decisions precede bulk work in this directory.
+        for (child, existing) in clashes {
+            try context.copy.cancellation.check()
+            let childSource = source.appendingPathComponent(child.name)
+            let childDestination = destination.appendingPathComponent(child.name)
+            let conflict = FileConflict(source: childSource, destination: childDestination,
+                                        sourceInfo: ConflictItemInfo(child.info),
+                                        destinationInfo: ConflictItemInfo(existing))
+            switch await context.resolve(conflict) {
+            case .skip, .skipAll:
+                context.state.skipped += 1
+            case .cancelRemaining:
+                throw CancellationError()
+            case .keepBoth, .keepBothAll:
+                let name = ConflictNaming.keepBothName(for: child.name, isDirectory: isDirectoryInfo(child.info)) { candidate in
+                    var taken = stat()
+                    return reservedNames.contains(foldedName(candidate))
+                        || candidate.withCString { Darwin.fstatat(destinationDirectory, $0, &taken, AT_SYMLINK_NOFOLLOW) } == 0
+                }
+                reservedNames.insert(foldedName(name))
+                try transferChild(child, as: name, from: sourceDirectory, source: source,
+                                  to: destinationDirectory, destination: destination, context: context)
+            case .replace, .replaceAll, .replaceAllOlder:
+                if conflict.isTypeMismatch {
+                    context.state.failures.append(String(localized: "\(childDestination.path): \(OperationFailure.typeMismatch.localizedDescription)", bundle: .main, comment: "File operation item failure."))
+                } else {
+                    try replaceChild(child, replacing: existing, from: sourceDirectory, source: source,
+                                     to: destinationDirectory, destination: destination, context: context)
+                }
+            }
+        }
+
+        if context.isMove && context.sameVolume {
+            for (_, child) in absent {
+                try transferChild(child, as: child.name, from: sourceDirectory, source: source,
+                                  to: destinationDirectory, destination: destination, context: context)
+            }
+        } else if !absent.isEmpty {
+            var bytesCopied: Int64 = 0
+            let results = try readingSource(source, context) {
+                copyChildren(absent, from: sourceDirectory, to: destinationDirectory,
+                             source: source, destination: destination, streamingBuffer: context.copy,
+                             bytesCopied: &bytesCopied, progress: context.progress)
+            }
+            try context.copy.cancellation.check()
+            for (index, child) in absent {
+                if let error = results.failure(at: index) {
+                    context.state.failures.append(error.localizedDescription)
+                    continue
+                }
+                guard let copied = results.entry(at: index) else { continue }
+                try finishCopiedChild(child, copied: copied, output: destination.appendingPathComponent(child.name),
+                                      from: sourceDirectory, source: source, context: context)
+            }
+        }
+
+        for child in merges {
+            try context.copy.cancellation.check()
+            let childSource = source.appendingPathComponent(child.name, isDirectory: true)
+            let childDestination = destination.appendingPathComponent(child.name, isDirectory: true)
+            let childSourceDirectory = child.name.withCString { Darwin.openat(sourceDirectory, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+            guard childSourceDirectory >= 0 else {
+                context.state.failures.append(CorePOSIXError(code: errno, path: childSource.path).localizedDescription)
+                continue
+            }
+            defer { _ = Darwin.close(childSourceDirectory) }
+            var opened = stat()
+            guard Darwin.fstat(childSourceDirectory, &opened) == 0, sameIdentity(opened, child.info) else {
+                context.state.failures.append(OperationFailure.sourceChanged(childSource.path).localizedDescription)
+                continue
+            }
+            let childDestinationDirectory = child.name.withCString { Darwin.openat(destinationDirectory, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+            guard childDestinationDirectory >= 0 else {
+                context.state.failures.append(CorePOSIXError(code: errno, path: childDestination.path).localizedDescription)
+                continue
+            }
+            defer { _ = Darwin.close(childDestinationDirectory) }
+            try await mergeContents(of: childSource, childSourceDirectory,
+                                    into: childDestination, childDestinationDirectory, context: context)
+            if context.isMove {
+                // rmdir semantics: a directory that still holds skipped entries stays.
+                var current = stat()
+                if child.name.withCString({ Darwin.fstatat(sourceDirectory, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0,
+                   sameIdentity(current, child.info) {
+                    _ = child.name.withCString { Darwin.unlinkat(sourceDirectory, $0, AT_REMOVEDIR) }
+                }
+            }
+        }
+    }
+
+    /// Moves or copies one source child to a name that does not exist in the destination.
+    private func transferChild(_ child: CopyDirectoryItem, as name: String,
+                               from sourceDirectory: Int32, source: URL,
+                               to destinationDirectory: Int32, destination: URL,
+                               context: MergeContext) throws {
+        try context.copy.cancellation.check()
+        let childSource = source.appendingPathComponent(child.name)
+        let output = destination.appendingPathComponent(name)
+        if context.isMove && context.sameVolume {
+            let renamed = child.name.withCString { sourceName in
+                name.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
+            }
+            if renamed == 0 {
+                context.state.transferred += 1
+            } else {
+                context.state.failures.append(CorePOSIXError(code: errno, path: output.path).localizedDescription)
+            }
+            return
+        }
+        let copied: CopiedEntry
+        do {
+            var bytesCopied: Int64 = 0
+            copied = try readingSource(childSource, context) {
+                try copyNodeAt(sourceParent: sourceDirectory, sourceName: child.name,
+                               destinationParent: destinationDirectory, destinationName: name,
+                               sourceParentURL: source, destinationParentURL: destination,
+                               sourceInfo: child.info, allowClone: !context.isMove, streamingBuffer: context.copy,
+                               bytesCopied: &bytesCopied, progress: context.progress)
+            }
+        } catch {
+            try context.copy.cancellation.check()
+            context.state.failures.append(error.localizedDescription)
+            return
+        }
+        try finishCopiedChild(child, copied: copied, output: output, from: sourceDirectory, source: source, context: context)
+    }
+
+    /// Replaces a destination file through a staged sibling so a failed or cancelled
+    /// overwrite leaves the existing destination intact. The swap only proceeds while
+    /// the destination is still the entry the decision was made about.
+    private func replaceChild(_ child: CopyDirectoryItem, replacing existing: stat,
+                              from sourceDirectory: Int32, source: URL,
+                              to destinationDirectory: Int32, destination: URL,
+                              context: MergeContext) throws {
+        try context.copy.cancellation.check()
+        let childSource = source.appendingPathComponent(child.name)
+        let childDestination = destination.appendingPathComponent(child.name)
+        let stagedName = stagingSibling(for: childDestination).lastPathComponent
+        let removeStaged = { _ = stagedName.withCString { Darwin.unlinkat(destinationDirectory, $0, 0) } }
+        if context.isMove && context.sameVolume {
+            let staged = child.name.withCString { sourceName in
+                stagedName.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
+            }
+            guard staged == 0 else {
+                context.state.failures.append(replacementFailureMessage(CorePOSIXError(code: errno, path: childSource.path)))
+                return
+            }
+            do {
+                var moved = stat()
+                guard stagedName.withCString({ Darwin.fstatat(destinationDirectory, $0, &moved, AT_SYMLINK_NOFOLLOW) }) == 0,
+                      sameIdentity(moved, child.info) else {
+                    throw OperationFailure.sourceChanged(childSource.path)
+                }
+                if let backup = try commitReplacement(in: destinationDirectory, staged: stagedName, destination: child.name,
+                                                      destinationURL: childDestination, expected: existing) {
+                    context.state.failures.append(String(localized: "Move replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
+                }
+                context.state.transferred += 1
+            } catch {
+                let restored = stagedName.withCString { stagedName in
+                    child.name.withCString { Darwin.renameatx_np(destinationDirectory, stagedName, sourceDirectory, $0, UInt32(RENAME_EXCL)) }
+                }
+                if restored != 0 {
+                    context.state.failures.append(String(localized: "The source could not be restored after a failed replacement; it remains at \(destination.appendingPathComponent(stagedName).path).", bundle: .main, comment: "File operation item failure."))
+                }
+                try context.copy.cancellation.check()
+                context.state.failures.append(replacementFailureMessage(error))
+            }
+            return
+        }
+        let copied: CopiedEntry
+        do {
+            var bytesCopied: Int64 = 0
+            copied = try readingSource(childSource, context) {
+                try copyNodeAt(sourceParent: sourceDirectory, sourceName: child.name,
+                               destinationParent: destinationDirectory, destinationName: stagedName,
+                               sourceParentURL: source, destinationParentURL: destination,
+                               sourceInfo: child.info, allowClone: !context.isMove, streamingBuffer: context.copy,
+                               bytesCopied: &bytesCopied, progress: context.progress)
+            }
+            try context.copy.cancellation.check()
+            if operationSettings.verifyCopiesWithChecksum,
+               try !copiedContentMatches(childSource, destination.appendingPathComponent(stagedName)) {
+                removeStaged()
+                let verificationFailure = String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure.")
+                context.state.failures.append(String(localized: "\(childDestination.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure."))
+                return
+            }
+            if let backup = try commitReplacement(in: destinationDirectory, staged: stagedName, destination: child.name,
+                                                  destinationURL: childDestination, expected: existing) {
+                context.state.failures.append(String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
+            }
+        } catch {
+            removeStaged()
+            try context.copy.cancellation.check()
+            if error is CancellationError { throw error }
+            context.state.failures.append(replacementFailureMessage(error))
+            return
+        }
+        try removeTransferredSource(child, copied: copied, from: sourceDirectory, source: source, context: context)
+    }
+
+    /// Verifies a completed copy when requested, then removes the move source.
+    private func finishCopiedChild(_ child: CopyDirectoryItem, copied: CopiedEntry, output: URL,
+                                   from sourceDirectory: Int32, source: URL, context: MergeContext) throws {
+        if operationSettings.verifyCopiesWithChecksum {
+            let childSource = source.appendingPathComponent(child.name)
+            let matches: Bool
+            do { matches = try copiedContentMatches(childSource, output) }
+            catch {
+                try? FileManager.default.removeItem(at: output)
+                context.state.failures.append(String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))
+                return
+            }
+            guard matches else {
+                try? FileManager.default.removeItem(at: output)
+                let verificationFailure = String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure.")
+                context.state.failures.append(String(localized: "\(output.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure."))
+                return
+            }
+        }
+        try removeTransferredSource(child, copied: copied, from: sourceDirectory, source: source, context: context)
+    }
+
+    /// Removes a transferred move source relative to its scanned parent directory,
+    /// limited to what the copy manifest records and still unchanged.
+    private func removeTransferredSource(_ child: CopyDirectoryItem, copied: CopiedEntry, from sourceDirectory: Int32,
+                                         source: URL, context: MergeContext) throws {
+        context.state.transferred += 1
+        guard context.isMove else { return }
+        try context.copy.cancellation.check()
+        do {
+            try removeCopiedEntry(copied, named: child.name, in: sourceDirectory, url: source.appendingPathComponent(child.name),
+                                  retained: &context.state.retained)
+        }
+        catch is CancellationError { throw CancellationError() }
+        catch { context.state.failures.append(String(localized: "Copy completed, but source removal failed: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")) }
+    }
+
+    /// Runs synchronous source reads inside an NSFileCoordinator read of `url` for
+    /// iCloud sources; ordinary local sources run `body` directly.
+    private func readingSource<T>(_ url: URL, _ context: MergeContext, _ body: () throws -> T) throws -> T {
+        guard context.coordinatesReads else { return try body() }
+        var coordinationError: NSError?
+        var result: Result<T, Error>?
+        NSFileCoordinator(filePresenter: nil).coordinate(readingItemAt: url, options: [], error: &coordinationError) { _ in
+            result = Result { try body() }
+        }
+        if let coordinationError { throw coordinationError }
+        guard let result else { throw CorePOSIXError(code: EIO, path: url.path) }
+        return try result.get()
+    }
+
+    private func replacementFailureMessage(_ error: Error) -> String {
+        String(localized: "Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")
+    }
+
+    private func openDirectoryNoFollow(_ url: URL) throws -> Int32 {
+        let descriptor = url.withUnsafeFileSystemRepresentation { path in
+            path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) } ?? -1
+        }
+        guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        return descriptor
+    }
+
+    /// Removes the merge root only if it is empty and still the directory that was
+    /// merged; returns whether that directory is gone.
+    private func removeEmptySourceDirectory(_ url: URL, expected: stat) -> Bool {
+        guard let current = try? fileStat(url), sameIdentity(current, expected) else { return true }
+        return url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.rmdir($0) } ?? -1 } == 0
+    }
+}
+
+private func isDirectoryInfo(_ info: stat) -> Bool {
+    info.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
+}
+
+/// Same filesystem object: device, inode, and file type all match.
+private func sameIdentity(_ lhs: stat, _ rhs: stat) -> Bool {
+    lhs.st_dev == rhs.st_dev && lhs.st_ino == rhs.st_ino
+        && lhs.st_mode & mode_t(S_IFMT) == rhs.st_mode & mode_t(S_IFMT)
+}
+
+/// Same object in the same content version: identity, size, and modification and
+/// status-change times all match, so no write, truncation, or metadata change happened.
+private func sameContentVersion(_ lhs: stat, _ rhs: stat) -> Bool {
+    sameIdentity(lhs, rhs) && lhs.st_size == rhs.st_size
+        && lhs.st_mtimespec.tv_sec == rhs.st_mtimespec.tv_sec && lhs.st_mtimespec.tv_nsec == rhs.st_mtimespec.tv_nsec
+        && lhs.st_ctimespec.tv_sec == rhs.st_ctimespec.tv_sec && lhs.st_ctimespec.tv_nsec == rhs.st_ctimespec.tv_nsec
+}
+
+/// Case- and normalization-insensitive name key, so reserved Keep Both names also
+/// hold on case-insensitive volumes.
+private func foldedName(_ name: String) -> String {
+    name.precomposedStringWithCanonicalMapping.folding(options: [.caseInsensitive], locale: nil)
 }
 
 private struct CopyFailure: LocalizedError {
@@ -1324,9 +2101,17 @@ private enum OperationFailure: Error, LocalizedError {
     case invalidRequest
     case unsupportedFileType(String)
     case destinationInsideSource
+    case typeMismatch
+    case destinationChanged(String)
+    case sourceChanged(String)
+    case sourceItemsRetained(String)
 
     var errorDescription: String? {
         switch self {
+        case .destinationChanged(let path): return String(localized: "The destination changed while the conflict decision was pending, so it was not replaced: \(path)", bundle: .main, comment: "File operation error when an overwrite target was replaced by another item before the overwrite.")
+        case .sourceChanged(let path): return String(localized: "The source changed during the transfer, so it was kept: \(path)", bundle: .main, comment: "File operation error when a move source no longer matches the item that was copied.")
+        case .sourceItemsRetained(let path): return String(localized: "Some items were left in the source because they changed during the move: \(path)", bundle: .main, comment: "Partial move result when source entries changed or appeared after they were copied, so they were not removed.")
+        case .typeMismatch: return String(localized: "A file and a folder with the same name cannot replace each other.", bundle: .main, comment: "File operation error when a conflict pairs a file with a folder.")
         case .invalidRequest: return String(localized: "The file operation request is incomplete.", bundle: .main, comment: "File operation error for an incomplete request.")
         case .unsupportedFileType(let path): return String(localized: "Unsupported filesystem object: \(path)", bundle: .main, comment: "File operation error for an unsupported filesystem object.")
         case .destinationInsideSource: return String(localized: "A directory cannot be copied, moved, or renamed into its own descendant.", bundle: .main, comment: "File operation error when a directory is targeted inside itself.")

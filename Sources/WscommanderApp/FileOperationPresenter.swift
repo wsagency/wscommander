@@ -920,48 +920,33 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     private func resolve(_ conflict: FileConflict) async -> ConflictResolution {
-        let token = UUID()
-        conflictGeneration = token
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { continuation in
-                guard !Task.isCancelled,
-                      conflictGeneration == token,
-                      let ownerWindow else {
-                    continuation.resume(returning: .cancelRemaining)
-                    return
-                }
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = String(localized: "An item already exists")
-                alert.informativeText = String.localizedStringWithFormat(
-                    String(localized: "%1$@ already exists at the destination. Choose whether to replace it, skip this item, or cancel the remaining operation."),
-                    conflict.destination.lastPathComponent
-                )
-                alert.addButton(withTitle: String(localized: "Replace"))
-                alert.addButton(withTitle: String(localized: "Skip"))
-                alert.addButton(withTitle: String(localized: "Cancel Remaining"))
-                pendingConflict = PendingConflict(token: token, alert: alert, window: ownerWindow, continuation: continuation)
-                alert.beginSheetModal(for: ownerWindow) { [weak self] response in
-                    guard let self, let pending = self.pendingConflict, pending.token == token else { return }
-                    self.pendingConflict = nil
-                    switch response {
-                    case .alertFirstButtonReturn: pending.continuation.resume(returning: .replace)
-                    case .alertSecondButtonReturn: pending.continuation.resume(returning: .skip)
-                    default: pending.continuation.resume(returning: .cancelRemaining)
-                    }
-                }
-            }
-        } onCancel: { [weak self] in
-            Task { @MainActor [weak self] in self?.cancelOutstandingConflict(token: token) }
-        }
+        await presentConflict(named: conflict.destination.lastPathComponent,
+                              sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
+                              allowsKeepBoth: true, isTypeMismatch: conflict.isTypeMismatch)
     }
     private func resolve(_ conflict: PaneFileConflict) async -> ConflictResolution {
-        let token = UUID()
-        conflictGeneration = token
         let target: String = switch conflict.destination {
         case .local(let url): url.lastPathComponent
         case .archive(_, let path), .remote(_, let path): (path as NSString).lastPathComponent
         }
+        return await presentConflict(named: target,
+                                     sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
+                                     allowsKeepBoth: conflict.allowsKeepBoth, isTypeMismatch: conflict.isTypeMismatch)
+    }
+
+    private struct ConflictChoice {
+        let title: String
+        let identifier: String
+        let once: ConflictResolution
+        let all: ConflictResolution
+    }
+
+    /// Presents one conflict. "Apply to all" turns Overwrite/Skip/Keep Both into the
+    /// operation-wide variant; Overwrite All Older is always operation-wide.
+    private func presentConflict(named name: String, sourceInfo: ConflictItemInfo?, destinationInfo: ConflictItemInfo?,
+                                 allowsKeepBoth: Bool, isTypeMismatch: Bool) async -> ConflictResolution {
+        let token = UUID()
+        conflictGeneration = token
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard !Task.isCancelled, conflictGeneration == token, let ownerWindow else {
@@ -972,26 +957,98 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 alert.alertStyle = .warning
                 alert.messageText = String(localized: "An item already exists")
                 alert.informativeText = String.localizedStringWithFormat(
-                    String(localized: "%1$@ already exists at the destination. Choose whether to replace it, skip this item, or cancel the remaining operation."),
-                    target
+                    isTypeMismatch
+                        ? String(localized: "“%1$@” already exists at the destination as a different kind of item. A file and a folder cannot replace each other.")
+                        : String(localized: "“%1$@” already exists at the destination. Choose whether to overwrite it, skip this item, keep both items, or cancel the remaining operation."),
+                    name
                 )
-                alert.addButton(withTitle: String(localized: "Replace"))
-                alert.addButton(withTitle: String(localized: "Skip"))
-                alert.addButton(withTitle: String(localized: "Cancel Remaining"))
+                alert.accessoryView = Self.conflictDetailsView(source: sourceInfo, destination: destinationInfo)
+                alert.showsSuppressionButton = true
+                alert.suppressionButton?.title = String(localized: "Apply to all remaining conflicts in this operation")
+                alert.suppressionButton?.setAccessibilityIdentifier("operation-conflict-apply-to-all")
+                var choices: [ConflictChoice] = []
+                if !isTypeMismatch {
+                    choices.append(ConflictChoice(title: String(localized: "Overwrite"), identifier: "operation-conflict-overwrite",
+                                                  once: .replace, all: .replaceAll))
+                }
+                choices.append(ConflictChoice(title: String(localized: "Skip"), identifier: "operation-conflict-skip",
+                                              once: .skip, all: .skipAll))
+                if allowsKeepBoth {
+                    choices.append(ConflictChoice(title: String(localized: "Keep Both"), identifier: "operation-conflict-keep-both",
+                                                  once: .keepBoth, all: .keepBothAll))
+                }
+                if !isTypeMismatch, sourceInfo?.modificationDate != nil, destinationInfo?.modificationDate != nil {
+                    choices.append(ConflictChoice(title: String(localized: "Overwrite All Older"),
+                                                  identifier: "operation-conflict-overwrite-older",
+                                                  once: .replaceAllOlder, all: .replaceAllOlder))
+                }
+                choices.append(ConflictChoice(title: String(localized: "Cancel"), identifier: "operation-conflict-cancel",
+                                              once: .cancelRemaining, all: .cancelRemaining))
+                for choice in choices {
+                    let button = alert.addButton(withTitle: choice.title)
+                    button.setAccessibilityIdentifier(choice.identifier)
+                    if choice.once == .cancelRemaining { button.keyEquivalent = "\u{1b}" }
+                }
                 pendingConflict = PendingConflict(token: token, alert: alert, window: ownerWindow, continuation: continuation)
                 alert.beginSheetModal(for: ownerWindow) { [weak self] response in
                     guard let self, let pending = self.pendingConflict, pending.token == token else { return }
                     self.pendingConflict = nil
-                    switch response {
-                    case .alertFirstButtonReturn: pending.continuation.resume(returning: .replace)
-                    case .alertSecondButtonReturn: pending.continuation.resume(returning: .skip)
-                    default: pending.continuation.resume(returning: .cancelRemaining)
+                    let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+                    guard choices.indices.contains(index) else {
+                        pending.continuation.resume(returning: .cancelRemaining)
+                        return
                     }
+                    let applyToAll = alert.suppressionButton?.state == .on
+                    pending.continuation.resume(returning: applyToAll ? choices[index].all : choices[index].once)
                 }
             }
         } onCancel: { [weak self] in
             Task { @MainActor [weak self] in self?.cancelOutstandingConflict(token: token) }
         }
+    }
+
+    private static let conflictDateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .medium
+        return formatter
+    }()
+
+    private static func conflictDetailsView(source: ConflictItemInfo?, destination: ConflictItemInfo?) -> NSView {
+        func describe(_ info: ConflictItemInfo?, other: ConflictItemInfo?) -> String {
+            guard let info else { return String(localized: "Size and date unavailable") }
+            let formatter = ByteCountFormatter()
+            formatter.countStyle = .file
+            formatter.includesActualByteCount = true
+            var parts = [info.isDirectory ? String(localized: "Folder")
+                         : info.size.map { formatter.string(fromByteCount: $0) } ?? String(localized: "Size unavailable")]
+            if let date = info.modificationDate {
+                parts.append(conflictDateFormatter.string(from: date))
+                // Dates show whole seconds, so only a visible difference is marked.
+                if let otherDate = other?.modificationDate, date.timeIntervalSince(otherDate) >= 1 {
+                    parts.append(String(localized: "newer"))
+                }
+            }
+            return parts.joined(separator: " · ")
+        }
+        let rows: [(String, String, String)] = [
+            (String(localized: "Source:"), describe(source, other: destination), "operation-conflict-source-details"),
+            (String(localized: "Destination:"), describe(destination, other: source), "operation-conflict-destination-details")
+        ]
+        let grid = NSGridView(views: rows.map { title, value, identifier in
+            let label = NSTextField(labelWithString: title)
+            label.font = .boldSystemFont(ofSize: NSFont.smallSystemFontSize)
+            let detail = NSTextField(wrappingLabelWithString: value)
+            detail.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            detail.setAccessibilityIdentifier(identifier)
+            detail.preferredMaxLayoutWidth = 280
+            return [label, detail]
+        })
+        grid.rowSpacing = 4
+        grid.columnSpacing = 8
+        grid.column(at: 0).xPlacement = .trailing
+        grid.frame = NSRect(x: 0, y: 0, width: 380, height: grid.fittingSize.height)
+        return grid
     }
 
     private func cancelOutstandingConflict(token: UUID? = nil) {

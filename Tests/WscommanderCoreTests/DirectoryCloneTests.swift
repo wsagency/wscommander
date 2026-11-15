@@ -63,8 +63,8 @@ final class DirectoryCloneTests: XCTestCase {
         XCTAssertEqual(cloneCalls.sources, [source])
     }
 
-    func testFailedDirectoryReplacementKeepsExistingDestination() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("directory-copy-replace-\(UUID().uuidString)", isDirectory: true)
+    func testDirectoryCopyOntoExistingDirectoryMergesWithoutDirectoryClone() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("directory-copy-merge-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let source = root.appendingPathComponent("incoming", isDirectory: true)
         let destinationDirectory = root.appendingPathComponent("destination", isDirectory: true)
@@ -75,17 +75,16 @@ final class DirectoryCloneTests: XCTestCase {
         let previous = Data("keep original".utf8)
         try previous.write(to: existing.appendingPathComponent("old.txt"))
 
+        // A directory clone would throw here; merging must not attempt one over an existing directory.
         let report = await LocalFileOperations(capabilities: FailingDirectoryCloneCapabilities()).perform(
             .copy(sources: [source], destinationDirectory: destinationDirectory),
-            resolveConflict: { _ in .replace },
+            resolveConflict: { _ in .cancelRemaining },
             progress: { _ in }
         )
 
-        guard case .failed = report.items.first?.outcome else {
-            return XCTFail("A hard directory-clone failure should leave the previous destination in place")
-        }
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
         XCTAssertEqual(try Data(contentsOf: existing.appendingPathComponent("old.txt")), previous)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: existing.appendingPathComponent("new.txt").path))
+        XCTAssertEqual(try Data(contentsOf: existing.appendingPathComponent("new.txt")), Data("new".utf8))
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destinationDirectory.path), ["incoming"])
     }
 

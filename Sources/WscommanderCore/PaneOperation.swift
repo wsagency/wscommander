@@ -72,7 +72,25 @@ public struct PaneOperation: Sendable {
 public struct PaneFileConflict: Sendable, Equatable {
     public let source: PaneEntryReference?
     public let destination: PaneEntryReference
-    public init(source: PaneEntryReference?, destination: PaneEntryReference) { self.source = source; self.destination = destination }
+    public let sourceInfo: ConflictItemInfo?
+    public let destinationInfo: ConflictItemInfo?
+    /// Whether the destination provider can transfer the source under a unique sibling name.
+    public let allowsKeepBoth: Bool
+    public init(source: PaneEntryReference?, destination: PaneEntryReference,
+                sourceInfo: ConflictItemInfo? = nil, destinationInfo: ConflictItemInfo? = nil,
+                allowsKeepBoth: Bool = false) {
+        self.source = source; self.destination = destination
+        self.sourceInfo = sourceInfo; self.destinationInfo = destinationInfo
+        self.allowsKeepBoth = allowsKeepBoth
+    }
+    init(_ conflict: FileConflict) {
+        self.init(source: conflict.source.map(PaneEntryReference.local), destination: .local(conflict.destination),
+                  sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo, allowsKeepBoth: true)
+    }
+    public var isTypeMismatch: Bool {
+        guard let sourceInfo, let destinationInfo else { return false }
+        return sourceInfo.isDirectory != destinationInfo.isDirectory
+    }
 }
 
 public enum PaneOperationOutcome: Sendable, Equatable { case completed, skipped, failed(String), cancelled, unsupported(String) }
@@ -97,6 +115,14 @@ public struct PaneFileOperations: Sendable {
 
     public func perform(_ operation: PaneOperation, resolveConflict: @escaping ConflictResolver = { _ in .cancelRemaining },
                         progress: @escaping @Sendable (FileOperationProgress) -> Void = { _ in }) async -> PaneOperationReport {
+        let memory = ConflictDecisionMemory()
+        let askUser = resolveConflict
+        let resolveConflict: ConflictResolver = { conflict in
+            await memory.resolve(isTypeMismatch: conflict.isTypeMismatch, allowsKeepBoth: conflict.allowsKeepBoth,
+                                 sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo) {
+                await askUser(conflict)
+            }
+        }
         var results: [PaneOperationItemResult] = []
         let total = operation.itemCount
         let reporter = PaneOperationProgressReporter(totalItems: total, deliver: progress)
@@ -126,13 +152,13 @@ public struct PaneFileOperations: Sendable {
                         switch await resolveConflict(PaneFileConflict(
                             source: nil, destination: .archive(archiveURL: archiveURL, path: path)
                         )) {
-                        case .skip:
+                        case .skip, .skipAll, .keepBoth, .keepBothAll:
                             return PaneOperationReport(
                                 items: [.init(source: nil, destination: .archive(archiveURL: archiveURL, path: path),
                                               outcome: .skipped)],
                                 wasCancelled: false
                             )
-                        case .replace: plan.removals.insert(path)
+                        case .replace, .replaceAll, .replaceAllOlder: plan.removals.insert(path)
                         case .cancelRemaining: throw CancellationError()
                         }
                     }
@@ -170,10 +196,10 @@ public struct PaneFileOperations: Sendable {
                         switch await resolveConflict(PaneFileConflict(
                             source: source, destination: .archive(archiveURL: archiveURL, path: targetPath)
                         )) {
-                        case .skip:
+                        case .skip, .skipAll, .keepBoth, .keepBothAll:
                             results.append(.init(source: source, destination: nil, outcome: .skipped))
                             break
-                        case .replace: plan.removals.insert(targetPath)
+                        case .replace, .replaceAll, .replaceAllOlder: plan.removals.insert(targetPath)
                         case .cancelRemaining: throw CancellationError()
                         }
                     }
@@ -283,6 +309,10 @@ public struct PaneFileOperations: Sendable {
                 if case .archive = destination, operation.kind == .extractFromArchive {
                     return unsupported(operation, String(localized: "Unpacking into an archive is unsupported", bundle: .main, comment: "Pane operation error."))
                 }
+                // Keep Both names avoid every name this batch writes, even though each item is a separate engine call.
+                let batchNames = Set(operation.sources.compactMap { source -> String? in
+                    if case .local(let url) = source { url.lastPathComponent } else { nil }
+                })
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
                     var targetDestination = destination
@@ -296,7 +326,8 @@ public struct PaneFileOperations: Sendable {
                         ? operation.unpackOptions : ArchiveUnpackOptions()
                     let target = try await copy(
                         source, destination: targetDestination, settings: operation.settings,
-                        conflict: resolveConflict, unpackOptions: unpackOptions
+                        conflict: resolveConflict, unpackOptions: unpackOptions, move: operation.kind == .move,
+                        batchNames: batchNames
                     ) { transferred in
                         progress(reporter.transferred(transferred, index: index, path: label(source)))
                     }
@@ -304,7 +335,7 @@ public struct PaneFileOperations: Sendable {
                         results.append(.init(source: source, destination: nil, outcome: .skipped))
                     } else {
                         results.append(.init(source: source, destination: target.reference, outcome: .completed))
-                        if case .move = operation.kind {
+                        if case .move = operation.kind, !target.sourceHandled, target.fullyTransferred {
                             // Cross-provider moves are copy-then-delete; source deletion occurs only after a completed copy.
                             try await delete(source)
                         }
@@ -340,8 +371,8 @@ public struct PaneFileOperations: Sendable {
             }
             if exists {
                 switch await resolveConflict(PaneFileConflict(source: sourceReference, destination: .local(archiveURL))) {
-                case .skip: return ArchiveCommitResult(created: false, skippedSymlinks: [])
-                case .replace: try Task.checkCancellation()
+                case .skip, .skipAll, .keepBoth, .keepBothAll: return ArchiveCommitResult(created: false, skippedSymlinks: [])
+                case .replace, .replaceAll, .replaceAllOlder: try Task.checkCancellation()
                 case .cancelRemaining: throw CancellationError()
                 }
             }
@@ -563,9 +594,9 @@ public struct PaneFileOperations: Sendable {
                   !(candidate.isDirectory && conflictEntry.isDirectory) else { continue }
             let conflictPath = PaneEntryReference.archive(archiveURL: archiveURL, path: key)
             switch await conflict(PaneFileConflict(source: .local(sourceURL), destination: conflictPath)) {
-            case .skip:
+            case .skip, .skipAll, .keepBoth, .keepBothAll:
                 exclusions.insert(candidate.path)
-            case .replace:
+            case .replace, .replaceAll, .replaceAllOlder:
                 removals.insert(candidate.path)
             case .cancelRemaining:
                 throw CancellationError()
@@ -620,9 +651,18 @@ public struct PaneFileOperations: Sendable {
         return result
     }
 
-    private struct CopyResult { let reference: PaneEntryReference; let skipped: Bool }
-    private func configuredLocalOperations(_ settings: OperationSettings) -> any FileOperations {
-        (local as? LocalFileOperations)?.withSettings(settings) ?? local
+    private struct CopyResult {
+        let reference: PaneEntryReference
+        let skipped: Bool
+        /// The copy already removed the move source (local-to-local moves).
+        var sourceHandled = false
+        /// False when part of the source was not transferred (for example a skipped
+        /// conflict inside a merged folder), so a move must keep the source.
+        var fullyTransferred = true
+    }
+    private func configuredLocalOperations(_ settings: OperationSettings,
+                                           reserving names: Set<String> = []) -> any FileOperations {
+        (local as? LocalFileOperations)?.withSettings(settings).reservingNames(names) ?? local
     }
     private func copy(
         _ source: PaneEntryReference,
@@ -630,19 +670,24 @@ public struct PaneFileOperations: Sendable {
         settings: OperationSettings,
         conflict: @escaping ConflictResolver,
         unpackOptions: ArchiveUnpackOptions = ArchiveUnpackOptions(),
+        move: Bool = false,
+        batchNames: Set<String> = [],
         progress: @escaping @Sendable (UInt64) -> Void
     ) async throws -> CopyResult {
         let localOperations = configuredLocalOperations(settings)
         switch (source, destination) {
         case (.local(let sourceURL), .local(let folder)):
             let target = folder.appendingPathComponent(sourceURL.lastPathComponent)
-            let op = FileOperation.copy(sources: [sourceURL], destinationDirectory: folder)
-            let report = await localOperations.perform(op, resolveConflict: { fileConflict in
-                let sourceReference = fileConflict.source.map(PaneEntryReference.local)
-                return await conflict(PaneFileConflict(source: sourceReference, destination: .local(fileConflict.destination)))
+            // Local moves use the engine's rename/copy-then-remove so a merge removes only transferred entries.
+            let op: FileOperation = move ? .move(sources: [sourceURL], destinationDirectory: folder)
+                : .copy(sources: [sourceURL], destinationDirectory: folder)
+            let report = await configuredLocalOperations(settings, reserving: batchNames).perform(op, resolveConflict: { fileConflict in
+                await conflict(PaneFileConflict(fileConflict))
             }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
             try check(report)
-            return CopyResult(reference: .local(target), skipped: report.items.first?.outcome == .skipped)
+            let reference = report.items.first?.destination.map(PaneEntryReference.local) ?? .local(target)
+            return CopyResult(reference: reference, skipped: report.items.first?.outcome == .skipped,
+                              sourceHandled: move)
         case (.local(let sourceURL), .remote(let id, let path)):
             let target = Self.join(path, sourceURL.lastPathComponent)
             let destination = PaneEntryReference.remote(profileID: id, path: target)
@@ -689,15 +734,19 @@ public struct PaneFileOperations: Sendable {
                 stagedSources = [selected]
                 target = folder.appendingPathComponent(selected.lastPathComponent)
             }
-            let report = await localOperations.perform(.copy(sources: stagedSources, destinationDirectory: folder),
-                                             resolveConflict: { fileConflict in
-                let sourceReference = fileConflict.source.map(PaneEntryReference.local)
-                return await conflict(PaneFileConflict(source: sourceReference,
-                                                       destination: .local(fileConflict.destination)))
+            // A move installs the staged entries by moving them, so anything a merge
+            // skipped stays in staging and the archive source is then kept.
+            let op: FileOperation = move ? .move(sources: stagedSources, destinationDirectory: folder)
+                : .copy(sources: stagedSources, destinationDirectory: folder)
+            let report = await localOperations.perform(op, resolveConflict: { fileConflict in
+                await conflict(PaneFileConflict(fileConflict))
             }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
             try check(report)
             let skipped = report.items.allSatisfy { $0.outcome == .skipped }
-            return CopyResult(reference: .local(target), skipped: skipped)
+            let fullyTransferred = !move || !stagedSources.contains {
+                (try? FileManager.default.attributesOfItem(atPath: $0.path)) != nil
+            }
+            return CopyResult(reference: .local(target), skipped: skipped, fullyTransferred: fullyTransferred)
         case (.archive(let archiveURL, let path), .remote(let id, let remotePath)):
             let staging = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
@@ -733,8 +782,8 @@ public struct PaneFileOperations: Sendable {
         } catch RemoteFileSystemError.conflict {
             guard policy == .fail else { throw RemoteFileSystemError.conflict(label(destination)) }
             switch await callback(PaneFileConflict(source: source, destination: destination)) {
-            case .skip: return .skipped
-            case .replace: return try await transfer(.replace)
+            case .skip, .skipAll, .keepBoth, .keepBothAll: return .skipped
+            case .replace, .replaceAll, .replaceAllOlder: return try await transfer(.replace)
             case .cancelRemaining: throw CancellationError()
             }
         }
@@ -743,8 +792,8 @@ public struct PaneFileOperations: Sendable {
     private func remotePolicy(_ source: PaneEntryReference, target: PaneEntryReference, callback: ConflictResolver) async throws -> RemoteConflictPolicy {
         guard try await destinationExists(target) else { return .fail }
         switch await callback(PaneFileConflict(source: source, destination: target)) {
-        case .skip: return .skip
-        case .replace: return .replace
+        case .skip, .skipAll, .keepBoth, .keepBothAll: return .skip
+        case .replace, .replaceAll, .replaceAllOlder: return .replace
         case .cancelRemaining: throw CancellationError()
         }
     }
@@ -781,10 +830,16 @@ public struct PaneFileOperations: Sendable {
             _ = try await modifyArchive(archiveURL, format: format, plan: plan)
         }
     }
+    /// Accepts only fully completed or skipped items; partial output, failure, or
+    /// cancellation of any item ends the pane item before a move could remove its source.
     private func check(_ report: FileOperationReport) throws {
         if report.wasCancelled { throw CancellationError() }
-        if let result = report.items.first(where: { if case .failed = $0.outcome { true } else { false } }) {
-            if case .failed(let message) = result.outcome { throw PaneOperationFailure.failed(message) }
+        for item in report.items {
+            switch item.outcome {
+            case .completed, .skipped: continue
+            case .cancelled: throw CancellationError()
+            case .failed(let message), .partialOutput(_, let message): throw PaneOperationFailure.failed(message)
+            }
         }
     }
     private func unsupported(_ operation: PaneOperation, _ message: String) -> PaneOperationReport {
