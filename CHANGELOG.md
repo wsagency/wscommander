@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Added a Total Commander-style F5/F6 destination sheet for local panes: the other pane's folder is prefilled and editable, relative paths start in the source folder, `~` expands to Home, a trailing `/` targets an existing folder, and a single item can be copied or moved under a new name, including a same-folder copy. Multiple items require an existing destination folder; invalid destinations are reported in the sheet. Shift+F6 (Rename in Place…) edits the name with the base name selected. Settings > Operations > Confirm copy/move destination (on by default) restores direct other-pane transfers when turned off; archive and remote panes keep the direct transfer.
 - Cross-volume moves again remove every name of an unchanged hard-linked file: the change-time update caused by unlinking one name no longer makes the remaining names look modified, while a hard-linked file written to or given new attributes during the move is still kept in the source.
 - Built-in editor in-place saves keep their backup in a private `Wscommander Editor Backups` temporary folder under a bounded UUID-based name, so long filenames save; backups older than 24 hours are removed at launch, and a rollback that cannot restore the original modification time keeps and reports the backup.
 - Restore fallback treats an empty directory left in `/Volumes` by an unmounted volume as missing and falls back to Home instead of opening that leftover directory.

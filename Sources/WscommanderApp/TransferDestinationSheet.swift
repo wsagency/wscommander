@@ -1,0 +1,111 @@
+import AppKit
+
+/// Asks where F5/F6 should copy or move the selection.
+///
+/// The sheet stays open while `submit` reports an error, so a mistyped destination can be corrected in place.
+/// Return confirms and Escape cancels.
+@MainActor
+final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
+    private static var presented: TransferDestinationSheet?
+
+    private let panel: NSWindow
+    private let field: NSTextField
+    private let errorLabel: NSTextField
+    private let submit: (String) -> String?
+
+    /// Presents the sheet; `submit` receives the typed destination and returns an error message, or `nil` to close.
+    static func present(on window: NSWindow, message: String, confirmTitle: String, text: String,
+                        selection: NSRange, submit: @escaping (String) -> String?) {
+        let sheet = TransferDestinationSheet(message: message, confirmTitle: confirmTitle, text: text, submit: submit)
+        presented = sheet
+        window.beginSheet(sheet.panel) { _ in
+            if presented === sheet { presented = nil }
+        }
+        sheet.panel.makeFirstResponder(sheet.field)
+        sheet.field.currentEditor()?.selectedRange = selection
+    }
+
+    private init(message: String, confirmTitle: String, text: String, submit: @escaping (String) -> String?) {
+        self.submit = submit
+        panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 160),
+                         styleMask: [.titled], backing: .buffered, defer: false)
+        field = NSTextField(string: text)
+        field.setAccessibilityIdentifier("transfer-destination-field")
+        field.setAccessibilityLabel(String(localized: "Destination", comment: "Accessibility label for the copy/move destination field."))
+        field.lineBreakMode = .byTruncatingHead
+        field.cell?.usesSingleLineMode = true
+        errorLabel = NSTextField(wrappingLabelWithString: "")
+        errorLabel.setAccessibilityIdentifier("transfer-destination-error")
+        errorLabel.textColor = .systemRed
+        errorLabel.isHidden = true
+        super.init()
+        // Return and Escape are handled as field-editor commands, never as an end-editing action,
+        // so focus leaving the field cannot submit the destination.
+        field.delegate = self
+
+        let messageLabel = NSTextField(labelWithString: message)
+        messageLabel.setAccessibilityIdentifier("transfer-destination-message")
+        messageLabel.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        messageLabel.lineBreakMode = .byTruncatingMiddle
+        let hint = NSTextField(wrappingLabelWithString: String(
+            localized: "Relative paths start in the source folder. End a path with / to target a folder.",
+            comment: "Hint below the copy/move destination field."
+        ))
+        hint.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        hint.textColor = .secondaryLabelColor
+        let cancel = NSButton(title: String(localized: "Cancel"), target: self, action: #selector(cancel(_:)))
+        cancel.setAccessibilityIdentifier("transfer-destination-cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        let confirm = NSButton(title: confirmTitle, target: self, action: #selector(confirm(_:)))
+        confirm.setAccessibilityIdentifier("transfer-destination-confirm")
+        confirm.keyEquivalent = "\r"
+        let buttons = NSStackView(views: [NSView(), cancel, confirm])
+        buttons.orientation = .horizontal
+        let stack = NSStackView(views: [messageLabel, field, hint, errorLabel, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            content.widthAnchor.constraint(equalToConstant: 520),
+            field.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40),
+            hint.widthAnchor.constraint(equalTo: field.widthAnchor),
+            errorLabel.widthAnchor.constraint(equalTo: field.widthAnchor),
+            buttons.widthAnchor.constraint(equalTo: field.widthAnchor)
+        ])
+        panel.contentView = content
+    }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.insertNewline(_:)): confirm(nil)
+        case #selector(NSResponder.cancelOperation(_:)): cancel(nil)
+        default: return false
+        }
+        return true
+    }
+
+    @objc private func confirm(_ sender: Any?) {
+        if let message = submit(field.stringValue) {
+            errorLabel.stringValue = message
+            errorLabel.isHidden = false
+            panel.makeFirstResponder(field)
+            return
+        }
+        close()
+    }
+
+    @objc private func cancel(_ sender: Any?) { close() }
+
+    private func close() {
+        panel.sheetParent?.endSheet(panel)
+        panel.orderOut(nil)
+    }
+}

@@ -229,6 +229,7 @@ public enum BuiltInCommands {
         command("archive.pack", "Pack…", .file, fbar, menu: ["File"], tc: [key(.function(5), [.option])], availability: .localSelection(minimumCount: 1)),
         command("archive.unpack", "Unpack…", .file, app, menu: ["File"], tc: [key(.function(9), [.option])], availability: .localSelection(minimumCount: 1)),
         command("file.rename", "Rename…", .file, app, menu: ["File"], tc: [key(.function(2))], availability: .requiresPaneCapabilities([.rename])),
+        command("file.renameInPlace", "Rename in Place…", .file, app, menu: ["File"], tc: [key(.function(6), [.shift])], availability: .requiresPaneCapabilities([.rename])),
         command("file.batchRename", "Batch Rename…", .file, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("m"), [.command, .shift])], mac: [key(.character("m"), [.command, .shift])], availability: .localSelection(minimumCount: 1), symbolName: "pencil"),
         command("file.undoLastBatchRename", "Undo Last Multi-Rename", .file, app, menu: ["File"], availability: .localPane),
         command("file.inspect", "Inspect Selected File…", .file, fbar, menu: ["File"], tc: [key(.function(3))], availability: .selection(minimumCount: 1), functionBarIdentifier: "f3"),

@@ -10,6 +10,7 @@ extension AppDelegate {
         dispatcher.register("archive.pack") { [weak self] _ in self?.packSelection() }
         dispatcher.register("archive.unpack") { [weak self] _ in self?.unpackSelection() }
         dispatcher.register("file.rename") { [weak self] _ in self?.renameSelection() }
+        dispatcher.register("file.renameInPlace") { [weak self] _ in self?.renameInPlace() }
         dispatcher.register("file.batchRename") { [weak self] sender in self?.batchRenameSelection(sender) }
         dispatcher.register("file.undoLastBatchRename") { [weak self] _ in self?.undoLastMultiRename(nil) }
         dispatcher.register("file.inspect") { [weak self] _ in self?.inspectSelectedFile(nil) }

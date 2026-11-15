@@ -1325,6 +1325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func copySelection() {
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to copy.")); return }
+        if promptForTransferDestination(.copy, entries: selected) { return }
         run(PaneOperation.copy(selected.map(\.reference), to: otherPane.navigation.location))
     }
 
@@ -1332,7 +1333,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard activePane.currentCapabilities.contains(.write) else { activePane.setStatus(String(localized: "This location is read-only.")); return }
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to move.")); return }
+        if promptForTransferDestination(.move, entries: selected) { return }
         run(PaneOperation.move(selected.map(\.reference), to: otherPane.navigation.location))
+    }
+
+    /// Shift+F6: edits one local item's name in place through the move destination sheet.
+    func renameInPlace() {
+        let selected = activePane.selectedEntries
+        guard case .local(let folder) = activePane.navigation.location,
+              selected.count == 1, let entry = selected.first,
+              activePane.currentCapabilities.contains(.rename),
+              let source = activePane.localURLs(for: selected).first else {
+            renameSelection()
+            return
+        }
+        presentTransferDestination(
+            .move, sources: [source], from: folder,
+            message: String.localizedStringWithFormat(String(localized: "Rename “%1$@” to:"), entry.name),
+            confirmTitle: String(localized: "Rename"), text: entry.name,
+            selection: TransferDestinationResolver.editableNameRange(entry.name, isDirectory: entry.kind == .directory)
+        )
+    }
+
+    /// Shows the F5/F6 destination sheet for local-to-local transfers; returns `false` to transfer to the other pane directly.
+    private func promptForTransferDestination(_ kind: PaneOperationKind, entries: [PaneEntry]) -> Bool {
+        let sources = activePane.localURLs(for: entries)
+        guard settingsCoordinator.settings.operations.confirmTransferDestination,
+              case .local(let folder) = activePane.navigation.location,
+              case .local(let otherFolder) = otherPane.navigation.location,
+              sources.count == entries.count else { return false }
+        let message: String
+        if kind == .copy {
+            message = entries.count == 1
+                ? String.localizedStringWithFormat(String(localized: "Copy “%1$@” to:"), entries[0].name)
+                : String.localizedStringWithFormat(String(localized: "Copy %1$lld items to:"), Int64(entries.count))
+        } else {
+            message = entries.count == 1
+                ? String.localizedStringWithFormat(String(localized: "Move/Rename “%1$@” to:"), entries[0].name)
+                : String.localizedStringWithFormat(String(localized: "Move/Rename %1$lld items to:"), Int64(entries.count))
+        }
+        let text = otherFolder.path.hasSuffix("/") ? otherFolder.path : otherFolder.path + "/"
+        presentTransferDestination(
+            kind, sources: sources, from: folder, message: message,
+            confirmTitle: kind == .copy ? String(localized: "Copy") : String(localized: "Move"),
+            text: text, selection: NSRange(location: 0, length: (text as NSString).length)
+        )
+        return true
+    }
+
+    private func presentTransferDestination(_ kind: PaneOperationKind, sources: [URL], from folder: URL, message: String,
+                                            confirmTitle: String, text: String, selection: NSRange) {
+        TransferDestinationSheet.present(on: window, message: message, confirmTitle: confirmTitle, text: text,
+                                         selection: selection) { [weak self] input in
+            guard let self else { return nil }
+            do {
+                let destination = try TransferDestinationResolver.resolve(
+                    input, sources: sources, relativeTo: folder, homeDirectory: URL(fileURLWithPath: NSHomeDirectory())
+                )
+                self.run(TransferDestinationResolver.operation(kind, sources: sources, destination: destination))
+                return nil
+            } catch {
+                return error.localizedDescription
+            }
+        }
     }
     private struct ClipboardPayload: Codable {
         let references: [PaneEntryReference]

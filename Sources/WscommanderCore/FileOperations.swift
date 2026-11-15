@@ -438,7 +438,25 @@ public struct LocalFileOperations: FileOperations {
         resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
         progress: @escaping @Sendable (FileOperationProgress) -> Void
     ) async -> FileOperationReport {
-        let items = workItems(for: operation)
+        await performItems(workItems(for: operation), resolveConflict: resolveConflict, progress: progress)
+    }
+
+    /// Copies one item to an explicit destination path, which may give it a different name than its source.
+    public func copyItem(
+        _ source: URL,
+        to destination: URL,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void
+    ) async -> FileOperationReport {
+        await performItems([WorkItem(kind: .copy, source: source, destination: destination)],
+                           resolveConflict: resolveConflict, progress: progress)
+    }
+
+    private func performItems(
+        _ items: [WorkItem],
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void
+    ) async -> FileOperationReport {
         var results: [FileOperationItemResult] = []
         results.reserveCapacity(items.count)
         var wasCancelled = false
