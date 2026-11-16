@@ -1703,7 +1703,8 @@ private final class AppKitSmoke {
             guard let index = row(named: legacyNames[0]) else { return false }
             return cell(1, row: index) == String(localized: "Queued")
         }
-        // Remove B in the same main-actor turn that shows its row, before its enqueue can reach the queue.
+        // Remove B in the same main-actor turn that shows its row; B's enqueue task cannot begin before
+        // this turn ends, so the click must take the drop-before-enqueue path.
         enqueueLegacy(legacyNames[1])
         guard let legacyBIndex = row(named: legacyNames[1]),
               cell(1, row: legacyBIndex) == String(localized: "Queued"),
@@ -1711,7 +1712,10 @@ private final class AppKitSmoke {
             throw smokeFailure("Queued legacy transfer B did not expose Remove.")
         }
         removeLegacyB.performClick(nil)
-        try await wait("legacy transfer B to be removed") { row(named: legacyNames[1]) == nil }
+        // Only the drop-before-enqueue path removes the row inside the click; removal from the queue is asynchronous.
+        guard row(named: legacyNames[1]) == nil else {
+            throw smokeFailure("Remove did not drop legacy transfer B before its enqueue.")
+        }
         enqueueLegacy(legacyNames[2])
         try await wait("legacy transfer C to queue behind A") {
             guard let index = row(named: legacyNames[2]) else { return false }
