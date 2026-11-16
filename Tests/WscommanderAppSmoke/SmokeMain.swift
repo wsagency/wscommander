@@ -8504,6 +8504,26 @@ private extension AppKitSmoke {
                   panes[1].navigation.location.localStandardizedURL?.path == secondFolder.path else { return }
             panes[0].closeTab()
             guard panes[0].tabs.navigations.count == 1 else { return }
+            appDelegate.handle(ExternalOpenRequest(action: .open(
+                path: fixtureRoot.appendingPathComponent("missing").path, pane: .left, newTab: true
+            )))
+            guard panes[0].tabs.navigations.count == 1 else {
+                fail("A tab=new URL for a missing path created a tab.", timer: timer)
+                return
+            }
+            let fileTabURL = ExternalOpenRequest(action: .open(path: file.path, pane: .left, newTab: true)).url
+            guard let fileTabRequest = ExternalOpenRequest(url: fileTabURL) else {
+                fail("The canonical tab=new file URL was rejected: \(fileTabURL.absoluteString).", timer: timer)
+                return
+            }
+            appDelegate.handle(fileTabRequest)
+            externalOpenStage = 9
+        case 9:
+            guard panes[0].tabs.navigations.count == 2,
+                  panes[0].navigation.location.localStandardizedURL == file.deletingLastPathComponent().standardizedFileURL,
+                  panes[0].selectedEntries.contains(where: { $0.name == file.lastPathComponent }) else { return }
+            panes[0].closeTab()
+            guard panes[0].tabs.navigations.count == 1 else { return }
             let revealPasteboard = NSPasteboard(name: NSPasteboard.Name("WscommanderExternalRevealSmoke"))
             revealPasteboard.clearContents()
             guard revealPasteboard.writeObjects([firstFolder as NSURL]) else {
@@ -8524,7 +8544,7 @@ private extension AppKitSmoke {
             guard let plistData = try? Data(contentsOf: appURL.appendingPathComponent("Contents/Info.plist")),
                   let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
                   plist["CFBundleIdentifier"] as? String == "io.wsagency.Wscommander",
-                  plist["CFBundleShortVersionString"] as? String == "1.0",
+                  plist["CFBundleShortVersionString"] as? String == "1.0.0",
                   plist["CFBundleVersion"] as? String == "1",
                   plist["LSMinimumSystemVersion"] as? String == "13.0",
                   plist["NSPrincipalClass"] as? String == "NSApplication",
@@ -8537,8 +8557,12 @@ private extension AppKitSmoke {
                   let intentMetadata = try? Data(contentsOf: appURL.appendingPathComponent("Contents/Resources/Metadata.appintents/extract.actionsdata")),
                   let intentMetadataText = String(data: intentMetadata, encoding: .utf8),
                   ["OpenFolderInWscommanderIntent", "RevealInWscommanderIntent", "GetCurrentFolderIntent",
-                   "GetSelectedFilesIntent", "CalculateChecksumIntent", "FindFilesIntent"].allSatisfy(intentMetadataText.contains) else {
-                fail("The built app bundle lacks Services, URL scheme, folder declarations, or App Intents metadata.", timer: timer)
+                   "GetSelectedFilesIntent", "CalculateChecksumIntent", "FindFilesIntent"].allSatisfy(intentMetadataText.contains),
+                  FileManager.default.isExecutableFile(atPath: appURL.appendingPathComponent("Contents/Resources/bin/wsc").path),
+                  let launcherText = try? String(contentsOf: appURL.appendingPathComponent("Contents/Resources/bin/wsc"), encoding: .utf8),
+                  launcherText.contains("bundle_id=io.wsagency.Wscommander"),
+                  launcherText.contains("version='\(plist["CFBundleShortVersionString"] as? String ?? "")'") else {
+                fail("The built app bundle lacks Services, URL scheme, folder declarations, App Intents metadata, or the wsc launcher.", timer: timer)
                 return
             }
             do {

@@ -56,7 +56,17 @@ extension AppDelegate {
             }
             let url = URL(fileURLWithPath: path).standardizedFileURL
             if newTab {
-                pane.createTab(at: .local(url))
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) else {
+                    pane.setStatus(String(localized: "Location does not exist: \(url.path)", comment: "Status shown when an incoming file location does not exist."))
+                    return
+                }
+                if isDirectory.boolValue {
+                    pane.createTab(at: .local(url))
+                } else {
+                    pane.createTab(at: .local(url.deletingLastPathComponent()))
+                    pane.reveal(url)
+                }
             } else {
                 routeFileURL(url, to: pane)
             }
