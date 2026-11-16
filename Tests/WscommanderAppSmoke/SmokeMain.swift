@@ -614,6 +614,7 @@ private final class AppKitSmoke {
     private var didVerifyQueuedCopies = false
     private var didVerifyExternalFSEvents = false
     private var paneSourcesPhase = 0
+    private var paneSourcesTerminalGeneration: UInt64 = 0
     private var uploadTerminalGeneration: UInt64 = 0
     private var downloadTerminalGeneration: UInt64 = 0
     private var downloadDestinationListingGeneration: UInt64 = 0
@@ -3664,12 +3665,16 @@ private final class AppKitSmoke {
             }
             panes[0].onActivate?()
             leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            paneSourcesTerminalGeneration = appDelegate.operationPresenter.terminalSnapshot.generation
             leftTable.keyDown(with: f5Event(for: window))
             advance(4)
         case 4:
             let extracted = smokeOutput.appendingPathComponent("archive-payload.txt")
+            // The row can read "Completed" from the queue snapshot before the completion handler
+            // runs; its late pane refresh would then drop the cursor target of the next navigation.
             guard (try? Data(contentsOf: extracted)) == Data("archive smoke payload".utf8),
-                  operationState(named: "archive-payload.txt", in: operationsTable) == "Completed" else { return }
+                  operationState(named: "archive-payload.txt", in: operationsTable) == "Completed",
+                  appDelegate.operationPresenter.terminalSnapshot.generation > paneSourcesTerminalGeneration else { return }
             if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
                 guard acknowledgeOperationSummary(in: window) else { return }
             }
