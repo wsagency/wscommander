@@ -1006,7 +1006,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func goBack() { navigate(.back) }
     func goForward() { navigate(.forward) }
     func refresh(selecting name: String? = nil) {
-        pendingSelectionName = name
+        // A plain refresh while a listing is loading or awaiting its cursor placement keeps that listing's target.
+        if name != nil || !isListing { pendingSelectionName = name }
         refreshVolumeCapacity(force: true)
         loadDirectory(selecting: name)
     }
@@ -1482,7 +1483,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         recursiveSizeRequest = UUID()
         recursiveSizeTask?.cancel()
         recursiveSizeTask = nil
-        let listingRequest = plan.map { listingModel.begin($0) } ?? listingModel.beginRefresh()
+        let listingRequest = plan.map { listingModel.begin($0, selecting: selectionName) }
+            ?? listingModel.beginRefresh(selecting: selectionName)
         self.listingRequest = listingRequest
         let isNavigation = listingRequest.destination != navigation.location
         let tabID = tabs.activeID
@@ -1548,7 +1550,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 sourceEntries = listing.entries
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }
-                if let selectionName { pendingSelectionName = selectionName }
+                if let selectionName = listingRequest.cursorTargetName { pendingSelectionName = selectionName }
                 updateVisibleRows()
             } catch is CancellationError {
                 guard generation == request else { return }

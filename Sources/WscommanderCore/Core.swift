@@ -759,6 +759,8 @@ public struct PaneListingSnapshot: Sendable {
 public struct PaneListingRequest: Sendable {
     public let id: UInt64
     public let destination: PaneLocation
+    /// Name of the entry that should receive the cursor once this listing commits.
+    public let cursorTargetName: String?
     fileprivate let plan: NavigationPlan?
 }
 
@@ -774,26 +776,30 @@ public struct PaneListingModel: Sendable {
         snapshot = PaneListingSnapshot(location: navigation.location)
     }
 
-    public mutating func begin(_ action: NavigationAction) throws -> PaneListingRequest? {
+    public mutating func begin(_ action: NavigationAction, selecting cursorTargetName: String? = nil) throws -> PaneListingRequest? {
         guard let plan = try navigation.prepare(action) else { return nil }
-        return begin(destination: plan.destination, plan: plan)
+        return begin(destination: plan.destination, plan: plan, cursorTargetName: cursorTargetName)
     }
 
-    public mutating func beginRefresh() -> PaneListingRequest {
+    /// Restarts the listing. An in-flight request is taken over with its destination and, unless a new one is given,
+    /// its cursor target.
+    public mutating func beginRefresh(selecting cursorTargetName: String? = nil) -> PaneListingRequest {
+        let cursorTargetName = cursorTargetName ?? activeRequest?.cursorTargetName
         if let plan = activeRequest?.plan {
-            return begin(destination: plan.destination, plan: plan)
+            return begin(destination: plan.destination, plan: plan, cursorTargetName: cursorTargetName)
         }
-        return begin(destination: navigation.location, plan: nil)
+        return begin(destination: navigation.location, plan: nil, cursorTargetName: cursorTargetName)
     }
 
-    private mutating func begin(destination: PaneLocation, plan: NavigationPlan?) -> PaneListingRequest {
+    private mutating func begin(destination: PaneLocation, plan: NavigationPlan?, cursorTargetName: String?) -> PaneListingRequest {
         nextRequestID &+= 1
-        let request = PaneListingRequest(id: nextRequestID, destination: destination, plan: plan)
+        let request = PaneListingRequest(id: nextRequestID, destination: destination,
+                                         cursorTargetName: cursorTargetName, plan: plan)
         activeRequest = request
         return request
     }
-    public mutating func begin(_ plan: NavigationPlan) -> PaneListingRequest {
-        begin(destination: plan.destination, plan: plan)
+    public mutating func begin(_ plan: NavigationPlan, selecting cursorTargetName: String? = nil) -> PaneListingRequest {
+        begin(destination: plan.destination, plan: plan, cursorTargetName: cursorTargetName)
     }
 
     public mutating func cancel(_ request: PaneListingRequest) {

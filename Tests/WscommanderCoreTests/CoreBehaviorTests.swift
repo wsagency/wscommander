@@ -125,6 +125,24 @@ final class PaneListingModelTests: XCTestCase {
         XCTAssertEqual(model.navigation.location, local("/tmp/destination"))
         XCTAssertEqual(model.snapshot.location, local("/tmp/destination"))
     }
+    func testRefreshTakingOverNavigationKeepsItsCursorTarget() throws {
+        var model = PaneListingModel(navigation: PaneNavigation(location: local("/tmp/parent/child"), home: local("/tmp")))
+        let initial = model.beginRefresh()
+        XCTAssertTrue(model.commit(initial, listing: PaneListing(entries: [], capabilities: [])))
+        let up = try XCTUnwrap(model.begin(.openLocation(local("/tmp/parent")), selecting: "child"))
+        XCTAssertEqual(up.cursorTargetName, "child")
+
+        let refreshed = model.beginRefresh()
+
+        XCTAssertEqual(refreshed.destination, local("/tmp/parent"))
+        XCTAssertEqual(refreshed.cursorTargetName, "child")
+        XCTAssertEqual(model.beginRefresh(selecting: "other").cursorTargetName, "other")
+        let takeover = model.beginRefresh()
+        XCTAssertEqual(takeover.cursorTargetName, "other")
+        XCTAssertTrue(model.commit(takeover, listing: PaneListing(entries: [], capabilities: .localWritable)))
+        XCTAssertEqual(model.navigation.location, local("/tmp/parent"))
+        XCTAssertNil(model.beginRefresh().cursorTargetName)
+    }
     func testFailedLoadLeavesCommittedNavigationAndSnapshotUntouched() throws {
         var model = PaneListingModel(navigation: PaneNavigation(location: local("/tmp/start"), home: local("/tmp")))
         let initial = model.beginRefresh()

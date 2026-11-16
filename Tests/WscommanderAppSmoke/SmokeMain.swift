@@ -3684,6 +3684,13 @@ private final class AppKitSmoke {
             guard panes[0].cursorEntry?.name == ".." else { return }
             window.makeFirstResponder(leftTable)
             leftTable.keyDown(with: returnEvent(for: window))
+            // A late operation-completion refresh takes over the in-flight parent navigation; the cursor
+            // must still land on the folder that was left (checked in phase 5).
+            guard panes[0].isListingInProgress else {
+                fail("Parent Return did not start a listing before the takeover refresh.", timer: timer)
+                return
+            }
+            panes[0].refresh()
             advance(5)
         case 5:
             guard case .archive(let url, let inner) = panes[0].navigation.location,
