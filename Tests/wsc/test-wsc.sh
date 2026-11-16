@@ -33,6 +33,10 @@ mkdir -p "$R/plain" "$R/a b" "$R/100% #1?&+=x~" "$R/home/sub" "$R/-dash" "$R/nfc
 : >"$R/plain/file.txt"
 : >"$R/a b/odd name #1.txt"
 ln -s "$R/plain" "$R/link"
+mkdir -p "$R/real/sub" "$R/decoy"
+: >"$R/real/item.txt"
+: >"$R/decoy/item.txt"
+ln -s "$R/real/sub" "$R/decoy/sublink"
 nfc=$(printf '\304\215\304\207\305\276\305\241\304\221')     # čćžšđ, precomposed
 nfd=$(printf 'c\314\214c\314\201z\314\214s\314\214\304\221') # čćžšđ, decomposed
 mkdir "$R/nfc/$nfc" "$R/nfd/$nfd"
@@ -108,8 +112,13 @@ expect "decomposed Croatian letters stay decomposed" "$R/nfd" \
 expect "folder name ending in a newline" "$R" "wscommander://open?path=$E/nl%0A" -- "$newline_dir"
 expect "-- allows a name starting with a dash" "$R" "wscommander://open?path=$E/-dash" -- -- -dash
 expect "symlinked folder keeps its logical path" "$R" "wscommander://open?path=$E/link" -- link
+expect ".. after a symlink names the checked file" "$R" \
+    "wscommander://open?path=$E/real/item.txt" -- decoy/sublink/../item.txt
+expect ".. after a symlink names the checked folder" "$R" "wscommander://open?path=$E/real" -- decoy/sublink/..
 
 expect_error "missing path" 1 nope
+expect_error "empty path" 1 ""
+expect_error "empty second path opens nothing" 1 plain ""
 expect_error "missing second path opens nothing" 1 plain nope
 expect_error "missing file in an existing folder" 1 plain/nope.txt
 expect_error "unknown option" 2 -x plain

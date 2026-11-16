@@ -221,6 +221,8 @@ The app bundle contains a `wsc` command at `Wscommander.app/Contents/Resources/b
 ln -s "/Applications/Wscommander.app/Contents/Resources/bin/wsc" /usr/local/bin/wsc
 # or, without administrator rights:
 mkdir -p ~/.local/bin && ln -s "/Applications/Wscommander.app/Contents/Resources/bin/wsc" ~/.local/bin/wsc
+# ~/.local/bin is not on the default zsh PATH; add it once:
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 ```
 
 Adjust the path if the app is installed elsewhere, and re-create the link if you move it. The launcher addresses the app by its bundle identifier (`io.wsagency.Wscommander`), so a renamed copy still works. If several copies are installed, macOS chooses which one opens.
@@ -231,10 +233,11 @@ wsc DIR             # open DIR in the active pane
 wsc DIR1 DIR2       # open DIR1 in the left pane and DIR2 in the right pane
 wsc -t DIR          # open DIR in a new tab of the active pane (with two paths: a new tab in each pane)
 wsc FILE            # open the file's folder with the file selected
-wsc -h | --version
+wsc --help          # show usage
+wsc --version       # show the version
 ```
 
-Relative paths, a leading `~` (also when quoted), and names with spaces, non-ASCII letters, or `% # ? & +` are passed to the app exactly. Use `--` before a name that starts with `-`, and `./~` for a file literally named `~`. A missing path is reported on stderr with exit status 1, and nothing is opened. Run `Tests/wsc/test-wsc.sh` to check the URLs the launcher produces against a stubbed `open`. Pass `build/DerivedData/Build/Products/Debug/Wscommander.app/Contents/Resources/bin/wsc` to check a built copy.
+Relative paths, a leading `~` (also when quoted), and names with spaces, non-ASCII letters, or `% # ? & +` are passed to the app exactly. Use `--` before a name that starts with `-`, and `./~` for a file literally named `~`. A missing or empty path is reported on stderr with exit status 1, and nothing is opened. A path containing `..` is resolved physically, so `link/../item` means the item next to the link's target. Run `Tests/wsc/test-wsc.sh` to check the URLs the launcher produces against a stubbed `open`. Pass `build/DerivedData/Build/Products/Debug/Wscommander.app/Contents/Resources/bin/wsc` to check a built copy.
 
 ## Shortcuts and App Intents
 

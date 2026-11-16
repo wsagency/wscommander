@@ -29,9 +29,15 @@ Options:
 EOF
 }
 
-# Sets `resolved` to the absolute, logical path of $1, or prints an error and returns 1.
+# Sets `resolved` to the absolute path of $1, or prints an error and returns 1. The path stays logical
+# (a symbolic link to a folder keeps its own name) unless it contains `..`: then it is resolved
+# physically, like the existence check, so `link/../item` names the item that was checked.
 resolve() {
     path=$1
+    if [ -z "$path" ]; then
+        printf 'wsc: empty path\n' >&2
+        return 1
+    fi
     case $path in
         '~') path=$HOME ;;
         '~/'*) path=$HOME/${path#'~/'} ;;
@@ -52,8 +58,12 @@ resolve() {
         name=${path##*/}
         [ -n "$directory" ] || directory=/
     fi
+    case /$directory/ in
+        */../*) physical=-P ;;
+        *) physical=-L ;;
+    esac
     # The trailing "x" keeps command substitution from stripping newlines that end a folder name.
-    resolved=$(CDPATH='' cd -- "$directory" && pwd && printf x) || {
+    resolved=$(CDPATH='' cd $physical -- "$directory" && pwd $physical && printf x) || {
         printf 'wsc: %s: Cannot access folder\n' "$1" >&2
         return 1
     }
