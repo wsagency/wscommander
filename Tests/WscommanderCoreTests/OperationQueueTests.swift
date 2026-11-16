@@ -605,83 +605,183 @@ final class SerialPromptQueueTests: XCTestCase {
     }
 }
 
-/// Row controls reach a queue only after their operation's enqueue, so they cannot be lost before it.
+/// Row controls reach a queue only after their operation's enqueue, in the order they were sent.
 @MainActor
 final class OperationEnqueueSequencerTests: XCTestCase {
-    func testRemoveBeforeEnqueueDropsTheOperationSoItNeverRuns() async {
-        let operations = ControlledOperations()
+    func testDropBeforeEnqueueBeginsKeepsTheOperationOutOfItsQueue() async {
+        let operations = RecordingOperations()
         let queue = FileOperationQueue(operations: operations)
         await queue.pause()
         let sequencer = OperationEnqueueSequencer()
         let earlierEnqueue = EnqueueHold()
         sequencer.submit(UUID()) { await earlierEnqueue.hold() }
-        let removable = UUID(), later = UUID()
-        sequencer.submit(removable) { _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/removable")), id: removable) }
+        let dropped = UUID(), later = UUID()
+        sequencer.submit(dropped) { _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/dropped")), id: dropped) }
         sequencer.submit(later) { _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/later")), id: later) }
-        await mainActorEventually { earlierEnqueue.isHolding }
+        await earlierEnqueue.waitUntilHolding()
 
-        let removed = await sequencer.removeQueued(removable) { await queue.removeQueued($0) }
+        XCTAssertTrue(sequencer.dropUnenqueued(dropped))
         earlierEnqueue.release()
         await sequencer.waitUntilAllEnqueued()
-        XCTAssertTrue(removed)
         let queued = await queue.snapshot().operations.map(\.id)
         XCTAssertEqual(queued, [later])
         await queue.resume()
-        await waitForCount(1, operations: operations)
-        let started = await operations.paths()
-        XCTAssertEqual(started, [URL(fileURLWithPath: "/later")])
-        for id in [removable, later] { await queue.cancel(id) }
+        await queue.waitUntilFinished(later)
+        let started = await operations.started
+        XCTAssertEqual(started, ["later"])
     }
 
     func testRemoveDuringAnEnqueueInFlightWaitsForItAndRemovesFromTheQueue() async {
-        let operations = ControlledOperations()
+        let operations = RecordingOperations()
         let queue = FileOperationQueue(operations: operations)
         await queue.pause()
         let sequencer = OperationEnqueueSequencer()
         let inFlight = EnqueueHold()
+        var events: [String] = []
         let id = UUID()
         sequencer.submit(id) {
             await inFlight.hold()
             _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/removable")), id: id)
+            events.append("enqueued")
         }
-        await mainActorEventually { inFlight.isHolding }
+        await inFlight.waitUntilHolding()
 
-        let removal = Task { await sequencer.removeQueued(id) { await queue.removeQueued($0) } }
+        XCTAssertFalse(sequencer.dropUnenqueued(id), "An enqueue that has begun cannot be dropped")
+        let removal = sequencer.control(id) {
+            events.append("remove")
+            return await queue.removeQueued(id)
+        }
+        await settleMainActor()
+        XCTAssertEqual(events, [], "Remove must wait for the enqueue in flight")
         inFlight.release()
         let removed = await removal.value
         XCTAssertTrue(removed)
+        XCTAssertEqual(events, ["enqueued", "remove"])
         let queued = await queue.snapshot().operations.map(\.id)
         XCTAssertEqual(queued, [])
         await queue.resume()
-        let started = await operations.paths()
+        let started = await operations.started
         XCTAssertEqual(started, [])
-        await queue.cancel(id)
     }
 
-    func testControlIssuedBeforeEnqueueReachesTheQueuedOperation() async {
-        let operations = ControlledOperations()
+    func testCancelSentBeforeEnqueueBeginsReachesTheQueuedOperation() async {
+        let operations = RecordingOperations()
         let queue = FileOperationQueue(operations: operations)
         await queue.pause()
         let sequencer = OperationEnqueueSequencer()
         let earlierEnqueue = EnqueueHold()
         sequencer.submit(UUID()) { await earlierEnqueue.hold() }
+        var events: [String] = []
         let id = UUID()
-        sequencer.submit(id) { _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/cancelled")), id: id) }
-        await mainActorEventually { earlierEnqueue.isHolding }
+        sequencer.submit(id) {
+            _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/cancelled")), id: id)
+            events.append("enqueued")
+        }
+        await earlierEnqueue.waitUntilHolding()
 
-        let cancel = Task { () -> Bool in
-            await sequencer.waitUntilEnqueued(id)
+        let cancel = sequencer.control(id) {
+            events.append("cancel")
             return await queue.cancel(id)
         }
+        await settleMainActor()
+        XCTAssertEqual(events, [], "Cancel must wait for the enqueue")
         earlierEnqueue.release()
         let didCancel = await cancel.value
         XCTAssertTrue(didCancel)
+        XCTAssertEqual(events, ["enqueued", "cancel"])
         let state = await queue.snapshot().operations.first { $0.id == id }?.state
         XCTAssertEqual(state, .cancelled)
         await queue.resume()
-        let started = await operations.paths()
+        let started = await operations.started
         XCTAssertEqual(started, [])
-        await queue.cancel(id)
+    }
+
+    func testPauseThenResumeBeforeEnqueueLeavesTheOperationRunnable() async {
+        for timing in ControlTiming.allCases { await assertControls([.pause, .resume], sent: timing, end: .runs) }
+    }
+
+    func testResumeThenPauseBeforeEnqueueLeavesTheOperationPaused() async {
+        for timing in ControlTiming.allCases { await assertControls([.resume, .pause], sent: timing, end: .staysPaused) }
+    }
+
+    func testPauseThenCancelBeforeEnqueueCancelsTheOperation() async {
+        for timing in ControlTiming.allCases { await assertControls([.pause, .cancel], sent: timing, end: .cancelled) }
+    }
+
+    func testPauseThenRemoveBeforeEnqueueRemovesTheOperation() async {
+        for timing in ControlTiming.allCases { await assertControls([.pause, .remove], sent: timing, end: .removed) }
+    }
+
+    private enum RowControl: String { case pause, resume, cancel, remove }
+    private enum ControlTiming: CaseIterable { case beforeEnqueueBegins, whileEnqueueInFlight }
+    private enum ExpectedEnd { case runs, staysPaused, cancelled, removed }
+
+    /// Sends `controls` for operation T while its enqueue is held, then releases it. T's queue and a
+    /// second queue share admission order and are paused globally; a later operation L in the second
+    /// queue checks that T's final state does not stall other operations.
+    private func assertControls(_ controls: [RowControl], sent timing: ControlTiming, end: ExpectedEnd,
+                                file: StaticString = #filePath, line: UInt = #line) async {
+        let context = "\(controls.map(\.rawValue)) \(timing)"
+        let admission = OperationAdmissionOrder()
+        let operations = RecordingOperations()
+        let queue = FileOperationQueue(operations: operations, admission: admission)
+        let otherQueue = FileOperationQueue(operations: operations, admission: admission)
+        await queue.pause()
+        await otherQueue.pause()
+        let sequencer = OperationEnqueueSequencer()
+        let hold = EnqueueHold()
+        let target = UUID(), later = UUID()
+        if timing == .beforeEnqueueBegins { sequencer.submit(UUID()) { await hold.hold() } }
+        sequencer.submit(target) {
+            if timing == .whileEnqueueInFlight { await hold.hold() }
+            _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/target")), id: target)
+        }
+        sequencer.submit(later) { _ = await otherQueue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/later")), id: later) }
+        await hold.waitUntilHolding()
+
+        var sent: [String] = []
+        var tasks: [Task<Bool, Never>] = []
+        for control in controls {
+            // As the presenter does: Remove drops an operation whose enqueue has not begun.
+            if control == .remove, sequencer.dropUnenqueued(target) { continue }
+            tasks.append(sequencer.control(target) {
+                sent.append(control.rawValue)
+                switch control {
+                case .pause: return await queue.pause(target)
+                case .resume: return await queue.resume(target)
+                case .cancel: return await queue.cancel(target)
+                case .remove: return await queue.removeQueued(target)
+                }
+            })
+        }
+        await settleMainActor()
+        XCTAssertEqual(sent, [], "Controls ran before the enqueue: \(context)", file: file, line: line)
+        hold.release()
+        await sequencer.waitUntilAllEnqueued()
+        for task in tasks { _ = await task.value }
+        XCTAssertEqual(sent, tasks.indices.map { controls[$0].rawValue }, "Controls reached the queue out of order: \(context)",
+                       file: file, line: line)
+
+        await queue.resume()
+        await otherQueue.resume()
+        let state = await queue.snapshot().operations.first { $0.id == target }?.state
+        switch end {
+        case .runs:
+            XCTAssertNotEqual(state, .queued, "T stayed paused after Resume: \(context)", file: file, line: line)
+        case .staysPaused:
+            XCTAssertEqual(state, .queued, "T started after Pause: \(context)", file: file, line: line)
+            // Pause holds T's admission slot by design; cancelling T lets L continue.
+            _ = await queue.cancel(target)
+        case .cancelled:
+            XCTAssertEqual(state, .cancelled, context, file: file, line: line)
+        case .removed:
+            XCTAssertNil(state, context, file: file, line: line)
+        }
+        guard state != .queued || end == .staysPaused else { return }
+        await queue.waitUntilFinished(target)
+        await otherQueue.waitUntilFinished(later)
+        let started = await operations.started
+        XCTAssertEqual(started, end == .runs ? ["target", "later"] : ["later"], context, file: file, line: line)
     }
 }
 
@@ -689,11 +789,20 @@ final class OperationEnqueueSequencerTests: XCTestCase {
 @MainActor
 private final class EnqueueHold {
     private var continuation: CheckedContinuation<Void, Never>?
-    private(set) var isHolding = false
+    private var holdingWaiter: CheckedContinuation<Void, Never>?
+    private var isHolding = false
 
     func hold() async {
         isHolding = true
+        holdingWaiter?.resume()
+        holdingWaiter = nil
         await withCheckedContinuation { continuation = $0 }
+    }
+
+    /// Returns once `hold()` has been entered.
+    func waitUntilHolding() async {
+        guard !isHolding else { return }
+        await withCheckedContinuation { holdingWaiter = $0 }
     }
 
     func release() {
@@ -701,6 +810,24 @@ private final class EnqueueHold {
         continuation = nil
     }
 }
+
+/// Completes every operation at once and records which ones started.
+private actor RecordingOperations: FileOperations {
+    private(set) var started: [String] = []
+
+    func perform(
+        _ operation: FileOperation,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void
+    ) async -> FileOperationReport {
+        if case .createDirectory(let url) = operation { started.append(url.lastPathComponent) }
+        return FileOperationReport(items: [], wasCancelled: false)
+    }
+}
+
+/// Lets every main-actor task created so far run until it first suspends.
+@MainActor
+private func settleMainActor() async { await Task { @MainActor in }.value }
 
 @MainActor
 private func mainActorEventually(

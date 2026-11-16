@@ -644,16 +644,17 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows[index].individuallyPaused = !shouldResume
         if row.state != .queued { rows[index].state = shouldResume ? .running : .paused }
         updateQueueUI()
-        Task {
-            await enqueueSequencer.waitUntilEnqueued(queueID)
+        enqueueSequencer.control(queueID) { [self] in
+            let accepted: Bool?
             if row.usesPaneQueue {
-                if shouldResume { _ = await paneQueue?.resume(queueID) }
-                else { _ = await paneQueue?.pause(queueID) }
+                if shouldResume { accepted = await paneQueue?.resume(queueID) }
+                else { accepted = await paneQueue?.pause(queueID) }
             } else {
-                if shouldResume { _ = await queue.resume(queueID) }
-                else { _ = await queue.pause(queueID) }
+                if shouldResume { accepted = await queue.resume(queueID) }
+                else { accepted = await queue.pause(queueID) }
             }
             await refreshQueueSnapshot()
+            return accepted ?? false
         }
     }
 
@@ -667,35 +668,40 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows[index].state = .cancelled
         updateQueueUI()
         let usesPaneQueue = rows[index].usesPaneQueue
-        Task {
-            await enqueueSequencer.waitUntilEnqueued(queueID)
-            if usesPaneQueue { _ = await paneQueue?.cancel(queueID) }
-            else { _ = await queue.cancel(queueID) }
+        enqueueSequencer.control(queueID) { [self] in
+            let accepted = usesPaneQueue ? await paneQueue?.cancel(queueID) : await queue.cancel(queueID)
             await refreshQueueSnapshot()
+            return accepted ?? false
         }
     }
 
     @objc private func removeQueuedOperation(_ sender: Any?) {
         guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
               let queueID = rows[index].queueID, rows[index].state == .queued else { return }
-        let usesPaneQueue = rows[index].usesPaneQueue
-        Task {
-            // An operation still waiting to be enqueued is dropped before it reaches its queue.
-            let removed = await enqueueSequencer.removeQueued(queueID) { queueID in
-                if usesPaneQueue { return await paneQueue?.removeQueued(queueID) ?? false }
-                return await queue.removeQueued(queueID)
-            }
-            // It started first; show its real state instead of a stale Queued row.
-            guard removed else { await refreshQueueSnapshot(); return }
-            await MainActor.run {
-                self.rows.removeAll { $0.id == id }
-                self.completions.removeValue(forKey: id)
-                self.tokenRelay.remove(id)
-                self.paneCompletions.removeValue(forKey: id)
-                self.progressRegistry.remove(id)
-                self.updateQueueUI()
-            }
+        // An operation whose enqueue has not begun is dropped now, before it reaches its queue.
+        if enqueueSequencer.dropUnenqueued(queueID) {
+            forgetRemovedOperation(id)
+            return
         }
+        let usesPaneQueue = rows[index].usesPaneQueue
+        let removal = enqueueSequencer.control(queueID) { [self] in
+            if usesPaneQueue { return await paneQueue?.removeQueued(queueID) ?? false }
+            return await queue.removeQueued(queueID)
+        }
+        Task {
+            // It started first; show its real state instead of a stale Queued row.
+            guard await removal.value else { await refreshQueueSnapshot(); return }
+            forgetRemovedOperation(id)
+        }
+    }
+
+    private func forgetRemovedOperation(_ id: UUID) {
+        rows.removeAll { $0.id == id }
+        completions.removeValue(forKey: id)
+        tokenRelay.remove(id)
+        paneCompletions.removeValue(forKey: id)
+        progressRegistry.remove(id)
+        updateQueueUI()
     }
 
     private func operationStarted(_ id: UUID) {

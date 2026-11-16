@@ -173,13 +173,15 @@ public final class SerialPromptQueue<Prompt, Answer: Sendable> {
 public final class OperationEnqueueSequencer {
     private var tail: (id: UUID, task: Task<Void, Never>)?
     private var enqueues: [UUID: Task<Void, Never>] = [:]
-    /// Submissions whose enqueue has not begun; removing one of these skips its enqueue.
+    /// Submissions whose enqueue has not begun; dropping one of these skips its enqueue.
     private var unstarted: Set<UUID> = []
+    /// The latest control sent for each operation; the next control for it waits for this one.
+    private var controls: [UUID: (token: UUID, task: Task<Bool, Never>)] = [:]
 
     public init() {}
 
     /// Runs `enqueue` once every earlier submission's enqueue has finished, unless the
-    /// operation was removed first.
+    /// operation was dropped first.
     public func submit(_ id: UUID, enqueue: @escaping @MainActor () async -> Void) {
         let previous = tail?.task
         unstarted.insert(id)
@@ -193,19 +195,31 @@ public final class OperationEnqueueSequencer {
         tail = (id, task)
     }
 
-    /// Waits until the operation's enqueue has finished or been skipped; call it before
-    /// sending a control for that operation to its queue.
-    public func waitUntilEnqueued(_ id: UUID) async { await enqueues[id]?.value }
-
     /// Waits for every submission made so far.
     public func waitUntilAllEnqueued() async { await tail?.task.value }
 
-    /// Removes an operation that has not started. One whose enqueue has not begun never reaches
-    /// its queue; otherwise `removeFromQueue` runs once the enqueue has finished.
-    public func removeQueued(_ id: UUID, from removeFromQueue: @MainActor (UUID) async -> Bool) async -> Bool {
-        if unstarted.remove(id) != nil { return true }
-        await waitUntilEnqueued(id)
-        return await removeFromQueue(id)
+    /// Drops an operation whose enqueue has not begun, so it never reaches its queue. Returns
+    /// false once the enqueue has begun; remove the operation from its queue with `control` then.
+    public func dropUnenqueued(_ id: UUID) -> Bool { unstarted.remove(id) != nil }
+
+    /// Sends a row control (Pause, Resume, Cancel or Remove) for one operation. `send` runs once
+    /// the operation's enqueue has finished or been skipped and every control sent earlier for
+    /// that operation has finished, so its queue sees controls in the order the user gave them.
+    /// `send` returns whether the queue accepted the control; the task returns that result.
+    @discardableResult
+    public func control(_ id: UUID, _ send: @escaping @MainActor () async -> Bool) -> Task<Bool, Never> {
+        let previous = controls[id]?.task
+        let enqueue = enqueues[id]
+        let token = UUID()
+        let task = Task { @MainActor [weak self] in
+            // Only this control waits on `previous`, so controls resume one at a time, in order.
+            if let previous { _ = await previous.value } else { await enqueue?.value }
+            let accepted = await send()
+            if self?.controls[id]?.token == token { self?.controls[id] = nil }
+            return accepted
+        }
+        controls[id] = (token, task)
+        return task
     }
 }
 
