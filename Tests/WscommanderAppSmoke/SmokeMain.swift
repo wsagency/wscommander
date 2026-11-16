@@ -1703,15 +1703,13 @@ private final class AppKitSmoke {
             guard let index = row(named: legacyNames[0]) else { return false }
             return cell(1, row: index) == String(localized: "Queued")
         }
+        // Remove B in the same main-actor turn that shows its row, before its enqueue can reach the queue.
         enqueueLegacy(legacyNames[1])
-        try await wait("legacy transfer B to remain queued") {
-            guard let index = row(named: legacyNames[1]) else { return false }
-            return cell(1, row: index) == String(localized: "Queued") && rowControl(index, "remove")?.isEnabled == true
-        }
-        guard let legacyBIndex = row(named: legacyNames[1]), let removeLegacyB = rowControl(legacyBIndex, "remove") else {
+        guard let legacyBIndex = row(named: legacyNames[1]),
+              cell(1, row: legacyBIndex) == String(localized: "Queued"),
+              let removeLegacyB = rowControl(legacyBIndex, "remove"), removeLegacyB.isEnabled else {
             throw smokeFailure("Queued legacy transfer B did not expose Remove.")
         }
-        try await Task.sleep(nanoseconds: 150_000_000)
         removeLegacyB.performClick(nil)
         try await wait("legacy transfer B to be removed") { row(named: legacyNames[1]) == nil }
         enqueueLegacy(legacyNames[2])
@@ -1736,7 +1734,7 @@ private final class AppKitSmoke {
             throw smokeFailure("Removed legacy transfer B unexpectedly ran.")
         }
         dismissSummaryIfPresent()
-        print("SMOKE ASSERT PASS: Remove skipped queued B; A and C completed with correct per-row progress tracking")
+        print("SMOKE ASSERT PASS: Remove clicked before B was enqueued skipped B; A and C completed with correct per-row progress tracking")
 
         // Per-row Cancel is distinct from pane Cancel and must stop this specific operation.
         try copy(fixtureNames[3])
