@@ -185,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let savedFrame = NSRect(x: saved.windowX, y: saved.windowY, width: max(saved.windowWidth, 760), height: max(saved.windowHeight, 520))
         let contentRect = NSWindow.contentRect(forFrameRect: savedFrame, styleMask: styleMask)
         window = NSWindow(contentRect: contentRect, styleMask: styleMask, backing: .buffered, defer: false)
-        window.title = String(localized: "Wscommander")
+        window.title = String(localized: "WS Commander")
         window.minSize = NSSize(width: 760, height: 520)
         window.delegate = self
         workspaceController = CommanderWorkspaceViewController(splitController: splitController, functionBar: makeFunctionBar(), commandLineBar: commandLineBar, buttonBar: userCommandBar)

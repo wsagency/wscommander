@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the wsc launcher against a stubbed `open` and checks the exact wscommander:// URLs it hands over.
 # Usage: Tests/wsc/test-wsc.sh [path/to/wsc]
-# Defaults to the source script; pass Wscommander.app/Contents/Resources/bin/wsc to check a built copy.
+# Defaults to the source script; pass "WS Commander.app/Contents/Resources/bin/wsc" to check a built copy.
 
 set -u
 

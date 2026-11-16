@@ -1,8 +1,8 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "Open in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori u Wscommanderu" } } } },
-    "Reveal in Wscommander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u Wscommanderu" } } } },
+    "Open in WS Commander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori u WS Commanderu" } } } },
+    "Reveal in WS Commander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u WS Commanderu" } } } },
     "NSHumanReadableCopyright": {
       "extractionState": "manual",
       "localizations": {
@@ -43,13 +43,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander needs access to Desktop folders so you can browse and manage their files."
+            "value": "WS Commander needs access to Desktop folders so you can browse and manage their files."
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander treba pristup mapama Radne površine kako biste mogli pregledavati i upravljati njihovim datotekama."
+            "value": "WS Commander treba pristup mapama Radne površine kako biste mogli pregledavati i upravljati njihovim datotekama."
           }
         }
       }
@@ -60,13 +60,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander needs access to Documents folders so you can browse and manage their files."
+            "value": "WS Commander needs access to Documents folders so you can browse and manage their files."
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander treba pristup mapama Dokumenti kako biste mogli pregledavati i upravljati njihovim datotekama."
+            "value": "WS Commander treba pristup mapama Dokumenti kako biste mogli pregledavati i upravljati njihovim datotekama."
           }
         }
       }
@@ -77,13 +77,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander needs access to Downloads folders so you can browse and manage their files."
+            "value": "WS Commander needs access to Downloads folders so you can browse and manage their files."
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander treba pristup mapama Preuzimanja kako biste mogli pregledavati i upravljati njihovim datotekama."
+            "value": "WS Commander treba pristup mapama Preuzimanja kako biste mogli pregledavati i upravljati njihovim datotekama."
           }
         }
       }
@@ -94,13 +94,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander needs access to network volumes so you can browse and manage their files."
+            "value": "WS Commander needs access to network volumes so you can browse and manage their files."
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander treba pristup mrežnim volumenima kako biste mogli pregledavati i upravljati njihovim datotekama."
+            "value": "WS Commander treba pristup mrežnim volumenima kako biste mogli pregledavati i upravljati njihovim datotekama."
           }
         }
       }
@@ -111,13 +111,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander needs access to removable volumes so you can browse and manage their files."
+            "value": "WS Commander needs access to removable volumes so you can browse and manage their files."
           }
         },
         "hr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wscommander treba pristup uklonjivim volumenima kako biste mogli pregledavati i upravljati njihovim datotekama."
+            "value": "WS Commander treba pristup uklonjivim volumenima kako biste mogli pregledavati i upravljati njihovim datotekama."
           }
         }
       }

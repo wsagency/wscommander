@@ -210,8 +210,8 @@ public enum BuiltInCommands {
                           functionBarIdentifier: functionBarIdentifier, symbolName: symbolName)
     }
     public static let definitions: [CommandDefinition] = [
-        command("application.about", "About Wscommander", .window, app, menu: ["App"]),
-        command("application.quit", "Quit Wscommander", .window, [.menu, .functionBar, .palette], menu: ["App"], tc: [key(.character("q"), [.command]), key(.function(4), [.option])], mac: [key(.character("q"), [.command]), key(.function(4), [.option])], functionBarIdentifier: "exit"),
+        command("application.about", "About WS Commander", .window, app, menu: ["App"]),
+        command("application.quit", "Quit WS Commander", .window, [.menu, .functionBar, .palette], menu: ["App"], tc: [key(.character("q"), [.command]), key(.function(4), [.option])], mac: [key(.character("q"), [.command]), key(.function(4), [.option])], functionBarIdentifier: "exit"),
         command("navigation.openLocation", "Open Location…", .navigation, app, menu: ["File"], tc: [key(.character("l"), [.command, .shift])], mac: [key(.character("l"), [.command, .shift])]),
         command("navigation.openHotlist", "Directory Hotlist", .navigation, app, menu: ["File"], tc: [key(.character("d"), [.control])]),
         command("search.find", "Find…", .search, [.menu, .toolbar, .palette], menu: ["File"], tc: [key(.character("f"), [.command])], mac: [key(.character("f"), [.command])], symbolName: "magnifyingglass"),

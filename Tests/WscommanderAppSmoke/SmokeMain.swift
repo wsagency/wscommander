@@ -8545,15 +8545,22 @@ private extension AppKitSmoke {
             guard revealPane.navigation.location.localStandardizedURL?.path == fixtureRoot.path,
                   revealPane.selectedEntries.contains(where: { $0.name == "first" }) else { return }
             let productDirectory = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL.deletingLastPathComponent()
-            let appURL = productDirectory.appendingPathComponent("Wscommander.app", isDirectory: true)
+            let appURL = productDirectory.appendingPathComponent("WS Commander.app", isDirectory: true)
             guard let plistData = try? Data(contentsOf: appURL.appendingPathComponent("Contents/Info.plist")),
                   let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
                   plist["CFBundleIdentifier"] as? String == "io.wsagency.Wscommander",
+                  plist["CFBundleName"] as? String == "WS Commander",
+                  plist["CFBundleDisplayName"] as? String == "WS Commander",
+                  plist["CFBundleExecutable"] as? String == "Wscommander",
+                  FileManager.default.isExecutableFile(atPath: appURL.appendingPathComponent("Contents/MacOS/Wscommander").path),
                   plist["CFBundleShortVersionString"] as? String == "1.0.0",
                   plist["CFBundleVersion"] as? String == "1",
                   plist["LSMinimumSystemVersion"] as? String == "13.0",
                   plist["NSPrincipalClass"] as? String == "NSApplication",
                   let services = plist["NSServices"] as? [[String: Any]], services.count >= 2,
+                  Set(services.compactMap { ($0["NSMenuItem"] as? [String: String])?["default"] })
+                    == ["Open in WS Commander", "Reveal in WS Commander"],
+                  services.allSatisfy({ $0["NSPortName"] as? String == "Wscommander" }),
                   let urlTypes = plist["CFBundleURLTypes"] as? [[String: Any]],
                   urlTypes.contains(where: { ($0["CFBundleURLSchemes"] as? [String])?.contains("wscommander") == true }),
                   let documentTypes = plist["CFBundleDocumentTypes"] as? [[String: Any]],
@@ -8567,7 +8574,7 @@ private extension AppKitSmoke {
                   let launcherText = try? String(contentsOf: appURL.appendingPathComponent("Contents/Resources/bin/wsc"), encoding: .utf8),
                   launcherText.contains("bundle_id=io.wsagency.Wscommander"),
                   launcherText.contains("version='\(plist["CFBundleShortVersionString"] as? String ?? "")'") else {
-                fail("The built app bundle lacks Services, URL scheme, folder declarations, App Intents metadata, or the wsc launcher.", timer: timer)
+                fail("The built app bundle lacks the WS Commander names, Services, URL scheme, folder declarations, App Intents metadata, or the wsc launcher.", timer: timer)
                 return
             }
             do {
@@ -9892,7 +9899,7 @@ private func auditConnectToServerAccessibility(_ window: NSWindow) throws {
 @MainActor
 private func runNetworkConnectSmoke(home: URL) throws {
     guard let executableURL = Bundle.main.executableURL,
-          let appBundle = Bundle(url: executableURL.deletingLastPathComponent().appendingPathComponent("Wscommander.app")),
+          let appBundle = Bundle(url: executableURL.deletingLastPathComponent().appendingPathComponent("WS Commander.app")),
           let info = appBundle.infoDictionary,
           info["NSLocalNetworkUsageDescription"] as? String != nil,
           (info["NSBonjourServices"] as? [String]) == BonjourServerProtocol.allCases.map(\.rawValue) else {

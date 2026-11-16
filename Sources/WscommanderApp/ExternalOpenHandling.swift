@@ -12,7 +12,7 @@ extension AppDelegate {
         for (index, url) in urls.enumerated() {
             if url.scheme == "wscommander" {
                 guard let request = ExternalOpenRequest(url: url) else {
-                    activePane.setStatus(String(localized: "Rejected invalid Wscommander URL.", comment: "Status shown when an incoming Wscommander URL is invalid."))
+                    activePane.setStatus(String(localized: "Rejected invalid WS Commander URL.", comment: "Status shown when an incoming Wscommander URL is invalid."))
                     continue
                 }
                 handle(request)

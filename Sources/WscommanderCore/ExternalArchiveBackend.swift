@@ -34,7 +34,7 @@ public enum ExternalArchiveError: Error, LocalizedError, Sendable {
         case .outputTooLarge: String(localized: "External archiver output exceeded the safety limit.", comment: "External archiver output exceeded its bounded capture limit.")
         case .unsafePath(let path): String(localized: "The archiver produced an unsafe path and extraction was stopped: \(path)", comment: "Unsafe path rejected during external archive extraction.")
         case .missingExtractedEntry(let path): String(localized: "The external archiver did not extract the requested entry: \(path)", comment: "Requested archive entry was absent from the extraction staging directory.")
-        case .unsupportedPasswordDelivery(let name): String(localized: "The archiver \(name) requires password delivery that Wscommander does not support.", comment: "Password mode not supported for external archiver.")
+        case .unsupportedPasswordDelivery(let name): String(localized: "The archiver \(name) requires password delivery that WS Commander does not support.", comment: "Password mode not supported for external archiver.")
         case .timedOut: String(localized: "The external archiver exceeded its progress-reset time limit.", comment: "Archive operation timed out after making no progress.")
         }
     }

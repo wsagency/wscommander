@@ -72,7 +72,7 @@ else
 fi
 
 log_file="$repo_root/build/release-build.log"
-app_path="$repo_root/build/DerivedData/Build/Products/Release/Wscommander.app"
+app_path="$repo_root/build/DerivedData/Build/Products/Release/WS Commander.app"
 mkdir -p "$repo_root/build"
 if xcodebuild build \
     -project Wscommander.xcodeproj \

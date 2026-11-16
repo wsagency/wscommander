@@ -1,5 +1,5 @@
 #!/usr/bin/env swift
-// Renders the Wscommander app icon into the AppIcon asset catalog.
+// Renders the WS Commander app icon into the AppIcon asset catalog.
 // Usage: swift Scripts/generate-app-icon.swift [output .appiconset directory]
 // The artwork is drawn from scratch with CoreGraphics: a blue rounded square holding
 // two side-by-side file panels, the left one active with an amber selection row.

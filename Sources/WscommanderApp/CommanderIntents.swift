@@ -26,7 +26,7 @@ extension AppDelegate: CommanderIntentWorkspace {
 @MainActor
 private func commanderWorkspace() throws -> any CommanderIntentWorkspace {
     guard let workspace = NSApp.delegate as? any CommanderIntentWorkspace else {
-        throw IntentError(String(localized: "Wscommander is not ready to handle this action.", comment: "App Intent error when the app delegate is unavailable."))
+        throw IntentError(String(localized: "WS Commander is not ready to handle this action.", comment: "App Intent error when the app delegate is unavailable."))
     }
     return workspace
 }
@@ -52,7 +52,7 @@ private func pane(for destination: CommanderPane, in workspace: any CommanderInt
 @MainActor
 private func readyPane(for destination: CommanderPane, in workspace: any CommanderIntentWorkspace) throws -> PaneViewController {
     guard workspace.isReadyForPaneIntents else {
-        throw IntentError(String(localized: "Open a Wscommander window before requesting its current folder or selected files.", comment: "App Intent error when the workspace panes have not been initialized."))
+        throw IntentError(String(localized: "Open a WS Commander window before requesting its current folder or selected files.", comment: "App Intent error when the workspace panes have not been initialized."))
     }
     return pane(for: destination, in: workspace)
 }
@@ -60,7 +60,7 @@ private func readyPane(for destination: CommanderPane, in workspace: any Command
 @MainActor
 private func localFolder(of pane: PaneViewController) throws -> URL {
     guard case let .local(url) = pane.navigation.location else {
-        throw IntentError(String(localized: "Choose a local folder in Wscommander first; archive and remote locations cannot be returned as local folders.", comment: "App Intent guidance when the current pane is archive or remote."))
+        throw IntentError(String(localized: "Choose a local folder in WS Commander first; archive and remote locations cannot be returned as local folders.", comment: "App Intent guidance when the current pane is archive or remote."))
     }
     return url.standardizedFileURL
 }
@@ -68,7 +68,7 @@ private func localFolder(of pane: PaneViewController) throws -> URL {
 @MainActor
 private func intentFiles(for pane: PaneViewController) throws -> [IntentFile] {
     guard case .local = pane.navigation.location else {
-        throw IntentError(String(localized: "Selected files can only be returned from a local folder. Switch the pane to a local folder in Wscommander.", comment: "App Intent guidance when the selected pane is archive or remote."))
+        throw IntentError(String(localized: "Selected files can only be returned from a local folder. Switch the pane to a local folder in WS Commander.", comment: "App Intent guidance when the selected pane is archive or remote."))
     }
     let entries = pane.selectedEntries.isEmpty ? [pane.cursorEntry].compactMap { $0 } : pane.selectedEntries
     return entries.compactMap { entry in
@@ -104,8 +104,8 @@ enum CommanderChecksumAlgorithm: String, AppEnum {
 }
 
 struct OpenFolderInWscommanderIntent: AppIntent {
-    static let title: LocalizedStringResource = "Open Folder in Wscommander"
-    static let description = IntentDescription("Open a local folder in a selected Wscommander pane.")
+    static let title: LocalizedStringResource = "Open Folder in WS Commander"
+    static let description = IntentDescription("Open a local folder in a selected WS Commander pane.")
     static let openAppWhenRun = true
 
     @Parameter(title: "Folder", description: "The local folder to open.", supportedTypeIdentifiers: ["public.folder"]) var folder: IntentFile
@@ -135,11 +135,11 @@ struct OpenFolderInWscommanderIntent: AppIntent {
 }
 
 struct RevealInWscommanderIntent: AppIntent {
-    static let title: LocalizedStringResource = "Reveal in Wscommander"
-    static let description = IntentDescription("Open a file's parent folder in Wscommander and select the file.")
+    static let title: LocalizedStringResource = "Reveal in WS Commander"
+    static let description = IntentDescription("Open a file's parent folder in WS Commander and select the file.")
     static let openAppWhenRun = true
     @Parameter(title: "File", description: "The local file to reveal.") var file: IntentFile
-    static var parameterSummary: some ParameterSummary { Summary("Reveal \(\.$file) in Wscommander") }
+    static var parameterSummary: some ParameterSummary { Summary("Reveal \(\.$file) in WS Commander") }
 
     @MainActor
     func perform() async throws -> some IntentResult {
@@ -189,7 +189,7 @@ struct CalculateChecksumIntent: AppIntent {
 
 struct FindFilesIntent: AppIntent {
     static let title: LocalizedStringResource = "Find Files"
-    static let description = IntentDescription("Find files and folders using Wscommander's wildcard search.")
+    static let description = IntentDescription("Find files and folders using WS Commander's wildcard search.")
     @Parameter(title: "Folder", description: "The folder to search.", supportedTypeIdentifiers: ["public.folder"]) var folder: IntentFile
     @Parameter(title: "Name pattern", description: "Total Commander wildcard pattern, such as *.txt.") var namePattern: String
     @Parameter(title: "Containing text", description: "Optionally match files containing this text.") var containingText: String?

@@ -1,5 +1,5 @@
 #!/bin/sh
-# wsc: open folders in Wscommander from Terminal.
+# wsc: open folders in WS Commander from Terminal.
 #
 # Builds wscommander://open URLs (see ExternalOpenRequest in WscommanderCore) and hands them to
 # the app by bundle identifier. Uses only POSIX sh, od, awk and /usr/bin/open.
@@ -13,7 +13,7 @@ usage() {
     cat <<'EOF'
 Usage: wsc [-t] [PATH [PATH]]
 
-Open folders in Wscommander.
+Open folders in WS Commander.
 
   wsc                open the current folder in the active pane
   wsc PATH           open PATH in the active pane
