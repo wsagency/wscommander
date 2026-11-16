@@ -167,26 +167,46 @@ public final class SerialPromptQueue<Prompt, Answer: Sendable> {
     }
 }
 
-/// Sends operations to their queues one at a time, in submission order.
+/// Sends operations to their queues one at a time, in submission order. Row controls go through
+/// it too, so a control can never reach a queue ahead of its operation's enqueue and be lost.
 @MainActor
 public final class OperationEnqueueSequencer {
     private var tail: (id: UUID, task: Task<Void, Never>)?
+    private var enqueues: [UUID: Task<Void, Never>] = [:]
+    /// Submissions whose enqueue has not begun; removing one of these skips its enqueue.
+    private var unstarted: Set<UUID> = []
 
     public init() {}
 
-    /// Runs `enqueue` once every earlier submission's enqueue has finished.
+    /// Runs `enqueue` once every earlier submission's enqueue has finished, unless the
+    /// operation was removed first.
     public func submit(_ id: UUID, enqueue: @escaping @MainActor () async -> Void) {
         let previous = tail?.task
+        unstarted.insert(id)
         let task = Task { @MainActor [weak self] in
             await previous?.value
-            await enqueue()
+            if self?.unstarted.remove(id) != nil { await enqueue() }
+            self?.enqueues[id] = nil
             if self?.tail?.id == id { self?.tail = nil }
         }
+        enqueues[id] = task
         tail = (id, task)
     }
 
+    /// Waits until the operation's enqueue has finished or been skipped; call it before
+    /// sending a control for that operation to its queue.
+    public func waitUntilEnqueued(_ id: UUID) async { await enqueues[id]?.value }
+
     /// Waits for every submission made so far.
     public func waitUntilAllEnqueued() async { await tail?.task.value }
+
+    /// Removes an operation that has not started. One whose enqueue has not begun never reaches
+    /// its queue; otherwise `removeFromQueue` runs once the enqueue has finished.
+    public func removeQueued(_ id: UUID, from removeFromQueue: @MainActor (UUID) async -> Bool) async -> Bool {
+        if unstarted.remove(id) != nil { return true }
+        await waitUntilEnqueued(id)
+        return await removeFromQueue(id)
+    }
 }
 
 /// Serial FIFO executor. Progress callbacks are held at their natural item/chunk boundary while paused.

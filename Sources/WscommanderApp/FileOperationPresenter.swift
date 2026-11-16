@@ -645,6 +645,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         if row.state != .queued { rows[index].state = shouldResume ? .running : .paused }
         updateQueueUI()
         Task {
+            await enqueueSequencer.waitUntilEnqueued(queueID)
             if row.usesPaneQueue {
                 if shouldResume { _ = await paneQueue?.resume(queueID) }
                 else { _ = await paneQueue?.pause(queueID) }
@@ -667,6 +668,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         updateQueueUI()
         let usesPaneQueue = rows[index].usesPaneQueue
         Task {
+            await enqueueSequencer.waitUntilEnqueued(queueID)
             if usesPaneQueue { _ = await paneQueue?.cancel(queueID) }
             else { _ = await queue.cancel(queueID) }
             await refreshQueueSnapshot()
@@ -678,10 +680,13 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
               let queueID = rows[index].queueID, rows[index].state == .queued else { return }
         let usesPaneQueue = rows[index].usesPaneQueue
         Task {
-            let removed: Bool
-            if usesPaneQueue { removed = await paneQueue?.removeQueued(queueID) ?? false }
-            else { removed = await queue.removeQueued(queueID) }
-            guard removed else { return }
+            // An operation still waiting to be enqueued is dropped before it reaches its queue.
+            let removed = await enqueueSequencer.removeQueued(queueID) { queueID in
+                if usesPaneQueue { return await paneQueue?.removeQueued(queueID) ?? false }
+                return await queue.removeQueued(queueID)
+            }
+            // It started first; show its real state instead of a stale Queued row.
+            guard removed else { await refreshQueueSnapshot(); return }
             await MainActor.run {
                 self.rows.removeAll { $0.id == id }
                 self.completions.removeValue(forKey: id)

@@ -605,6 +605,103 @@ final class SerialPromptQueueTests: XCTestCase {
     }
 }
 
+/// Row controls reach a queue only after their operation's enqueue, so they cannot be lost before it.
+@MainActor
+final class OperationEnqueueSequencerTests: XCTestCase {
+    func testRemoveBeforeEnqueueDropsTheOperationSoItNeverRuns() async {
+        let operations = ControlledOperations()
+        let queue = FileOperationQueue(operations: operations)
+        await queue.pause()
+        let sequencer = OperationEnqueueSequencer()
+        let earlierEnqueue = EnqueueHold()
+        sequencer.submit(UUID()) { await earlierEnqueue.hold() }
+        let removable = UUID(), later = UUID()
+        sequencer.submit(removable) { _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/removable")), id: removable) }
+        sequencer.submit(later) { _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/later")), id: later) }
+        await mainActorEventually { earlierEnqueue.isHolding }
+
+        let removed = await sequencer.removeQueued(removable) { await queue.removeQueued($0) }
+        earlierEnqueue.release()
+        await sequencer.waitUntilAllEnqueued()
+        XCTAssertTrue(removed)
+        let queued = await queue.snapshot().operations.map(\.id)
+        XCTAssertEqual(queued, [later])
+        await queue.resume()
+        await waitForCount(1, operations: operations)
+        let started = await operations.paths()
+        XCTAssertEqual(started, [URL(fileURLWithPath: "/later")])
+        for id in [removable, later] { await queue.cancel(id) }
+    }
+
+    func testRemoveDuringAnEnqueueInFlightWaitsForItAndRemovesFromTheQueue() async {
+        let operations = ControlledOperations()
+        let queue = FileOperationQueue(operations: operations)
+        await queue.pause()
+        let sequencer = OperationEnqueueSequencer()
+        let inFlight = EnqueueHold()
+        let id = UUID()
+        sequencer.submit(id) {
+            await inFlight.hold()
+            _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/removable")), id: id)
+        }
+        await mainActorEventually { inFlight.isHolding }
+
+        let removal = Task { await sequencer.removeQueued(id) { await queue.removeQueued($0) } }
+        inFlight.release()
+        let removed = await removal.value
+        XCTAssertTrue(removed)
+        let queued = await queue.snapshot().operations.map(\.id)
+        XCTAssertEqual(queued, [])
+        await queue.resume()
+        let started = await operations.paths()
+        XCTAssertEqual(started, [])
+        await queue.cancel(id)
+    }
+
+    func testControlIssuedBeforeEnqueueReachesTheQueuedOperation() async {
+        let operations = ControlledOperations()
+        let queue = FileOperationQueue(operations: operations)
+        await queue.pause()
+        let sequencer = OperationEnqueueSequencer()
+        let earlierEnqueue = EnqueueHold()
+        sequencer.submit(UUID()) { await earlierEnqueue.hold() }
+        let id = UUID()
+        sequencer.submit(id) { _ = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/cancelled")), id: id) }
+        await mainActorEventually { earlierEnqueue.isHolding }
+
+        let cancel = Task { () -> Bool in
+            await sequencer.waitUntilEnqueued(id)
+            return await queue.cancel(id)
+        }
+        earlierEnqueue.release()
+        let didCancel = await cancel.value
+        XCTAssertTrue(didCancel)
+        let state = await queue.snapshot().operations.first { $0.id == id }?.state
+        XCTAssertEqual(state, .cancelled)
+        await queue.resume()
+        let started = await operations.paths()
+        XCTAssertEqual(started, [])
+        await queue.cancel(id)
+    }
+}
+
+/// Holds an enqueue open until the test releases it.
+@MainActor
+private final class EnqueueHold {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private(set) var isHolding = false
+
+    func hold() async {
+        isHolding = true
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        continuation?.resume()
+        continuation = nil
+    }
+}
+
 @MainActor
 private func mainActorEventually(
     _ condition: () -> Bool,
