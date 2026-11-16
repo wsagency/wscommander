@@ -1,4 +1,4 @@
-# Wscommander glossary
+# WS Commander glossary
 
 - **Active pane** — The file-list pane that currently receives navigation and command focus.
 - **Archive location** — A path inside an archive, treated as a navigable location when the archive format and operation support it.

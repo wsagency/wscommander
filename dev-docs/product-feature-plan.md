@@ -1,4 +1,4 @@
-# Wscommander product feature plan
+# WS Commander product feature plan
 
 ## Status and scope
 

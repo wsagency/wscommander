@@ -1,4 +1,4 @@
-# Wscommander performance plan
+# WS Commander performance plan
 
 ## Status
 

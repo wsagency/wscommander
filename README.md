@@ -1,6 +1,6 @@
-# Wscommander
+# WS Commander
 
-Wscommander is a native macOS dual-pane file manager for local, ZIP and TAR-family archive locations, remote FTP, and SFTP. The app is implemented in Swift with AppKit; the filesystem and workspace logic are in a Foundation-only `WscommanderCore` framework. The deployment target is macOS 13.0. No third-party packages are used.
+WS Commander is a native macOS dual-pane file manager for local, ZIP and TAR-family archive locations, remote FTP, and SFTP. The app is implemented in Swift with AppKit; the filesystem and workspace logic are in a Foundation-only `WscommanderCore` framework. The deployment target is macOS 13.0. No third-party packages are used.
 
 ## Current slice
 
@@ -59,7 +59,7 @@ Native ZIP/TAR and bsdtar are selected before a matching external definition. Ex
 
 The Debug and Release home-safety AppKit smokes use a fake definition through `ExternalArchiverStore`, open its archive in a pane, enter a nested folder, copy one entry to the other pane and verify its bytes, then confirm that deleting the read-only entry is rejected.
 
-User definitions are stored in `~/Library/Application Support/Wscommander/archivers.json` as a versioned JSON document; restart Wscommander after editing this file to reload definitions. They replace built-ins with the same `id`; an invalid definition is skipped and reported with its id and validation reason. Corrupt documents are preserved as backups. Definitions contain argument arrays, not shell commands. Each template item becomes one argv element; `{entries}` expands to separate elements, and other tokens are replaced once from the template without rescanning substituted path values. Recognized tokens are `{archive}`, `{destination}`, `{sourceDirectory}`, and `{password}`. Put `--` before filenames for tools that support it. Executables are never resolved through the shell or inherited `PATH`.
+User definitions are stored in `~/Library/Application Support/Wscommander/archivers.json` as a versioned JSON document; restart WS Commander after editing this file to reload definitions. They replace built-ins with the same `id`; an invalid definition is skipped and reported with its id and validation reason. Corrupt documents are preserved as backups. Definitions contain argument arrays, not shell commands. Each template item becomes one argv element; `{entries}` expands to separate elements, and other tokens are replaced once from the template without rescanning substituted path values. Recognized tokens are `{archive}`, `{destination}`, `{sourceDirectory}`, and `{password}`. Put `--` before filenames for tools that support it. Executables are never resolved through the shell or inherited `PATH`.
 
 Example definition:
 
@@ -89,7 +89,7 @@ Example definition:
 }
 ```
 
-`listParser` supports The Unarchiver's `lsar -j` JSON, line-oriented regex with named groups, and structured `unrarTechnical`/`sevenZipTechnical` records. The built-in parsers expose paths, file sizes, modified dates, directories, encryption and supported symlink metadata. The optional password template describes a tool's argv password flag, but Wscommander has no interactive external-password provider yet; encrypted entries fail closed. Do not store fixed secrets in definitions. If a future caller passes a password to a tool that requires argv, the operating system may expose it to same-user process inspection; Wscommander never logs password values.
+`listParser` supports The Unarchiver's `lsar -j` JSON, line-oriented regex with named groups, and structured `unrarTechnical`/`sevenZipTechnical` records. The built-in parsers expose paths, file sizes, modified dates, directories, encryption and supported symlink metadata. The optional password template describes a tool's argv password flag, but WS Commander has no interactive external-password provider yet; encrypted entries fail closed. Do not store fixed secrets in definitions. If a future caller passes a password to a tool that requires argv, the operating system may expose it to same-user process inspection; WS Commander never logs password values.
 
 Viewer extensions use Quick Look (already used by Lister and Thumbnails); content extensions are planned as Spotlight-attribute columns. Filesystem plug-ins are not loaded in-process; use mounted volumes or File Provider.
 SFTP supports SSH key/agent authentication and password authentication. Passwords are held in the Keychain only when “Remember password in Keychain” is selected; otherwise a one-shot same-user Unix-domain socket transports them from the app's SSH_ASKPASS helper to OpenSSH without putting them in arguments, environment variables, logs, or files. The app executable detects askpass mode before starting `NSApplication`. SFTP always uses `StrictHostKeyChecking=yes` with the user's `~/.ssh/known_hosts`; an unknown host key is scanned and its SHA256 fingerprint is shown for explicit Trust and Connect / Cancel confirmation before a non-overwriting append. Changed host keys are refused and must be investigated manually. A first connection requires checking the displayed fingerprint against a trusted source.
@@ -114,7 +114,7 @@ xcodebuild build \
 
 ## Building a release
 
-`./Scripts/build-release.sh` builds the universal Release `Wscommander.app` into `build/DerivedData/Build/Products/Release/` and signs it with an installed Apple Development or Developer ID Application identity (see below). The version comes from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in the app target; the About panel copyright is `NSHumanReadableCopyright` in `Sources/WscommanderApp/Info.plist`, translated in `InfoPlist.xcstrings`.
+`./Scripts/build-release.sh` builds the universal Release `WS Commander.app` into `build/DerivedData/Build/Products/Release/` and signs it with an installed Apple Development or Developer ID Application identity (see below). The version comes from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in the app target; the About panel copyright is `NSHumanReadableCopyright` in `Sources/WscommanderApp/Info.plist`, translated in `InfoPlist.xcstrings`.
 
 The app icon is drawn by `swift Scripts/generate-app-icon.swift`, which rewrites every size in `Sources/WscommanderApp/Assets.xcassets/AppIcon.appiconset`. Edit the script rather than the PNGs, then commit the regenerated images.
 
@@ -130,15 +130,15 @@ Run the Release build helper from the repository root:
 
 The script prefers an installed Apple Development identity, then a Developer ID Application identity, and accepts `--identity "<full identity name>"` to choose a specific installed identity. It prints the app path and designated code requirement. If no supported signing identity is available, it warns that the ad-hoc build will lose Files & Folders grants on each rebuild.
 
-For access to protected folders without per-folder prompts, grant Wscommander Full Disk Access once in **System Settings → Privacy & Security → Full Disk Access**. The app declares localized usage descriptions for Desktop, Documents, Downloads, network volumes, and removable volumes.
+For access to protected folders without per-folder prompts, grant WS Commander Full Disk Access once in **System Settings → Privacy & Security → Full Disk Access**. The app declares localized usage descriptions for Desktop, Documents, Downloads, network volumes, and removable volumes.
 
 
 ## Languages
 
-Wscommander ships in English and Croatian. macOS follows the system language by default; to choose a language for Wscommander only, open **System Settings → General → Language & Region → Applications**, add Wscommander, and select English or Croatian. For a one-off Croatian launch from Terminal, use:
+WS Commander ships in English and Croatian. macOS follows the system language by default; to choose a language for WS Commander only, open **System Settings → General → Language & Region → Applications**, add WS Commander, and select English or Croatian. For a one-off Croatian launch from Terminal, use:
 
 ```sh
-open -na build/DerivedData/Build/Products/Debug/Wscommander.app --args -AppleLanguages '(hr)' -AppleLocale hr_HR
+open -na "build/DerivedData/Build/Products/Debug/WS Commander.app" --args -AppleLanguages '(hr)' -AppleLocale hr_HR
 ```
 
 Strings not yet localized fall back to English.
@@ -148,7 +148,7 @@ Strings not yet localized fall back to English.
 After building:
 
 ```sh
-open build/DerivedData/Build/Products/Debug/Wscommander.app
+open "build/DerivedData/Build/Products/Debug/WS Commander.app"
 ```
 
 The unhosted core suite exercises typed local/archive/remote navigation and v1–v6 workspace persistence, provider listings and capabilities, archive extraction, SFTP-backed queued transfers and remote mutations, queued ZIP creation with byte progress, pause/resume, cancellation cleanup, folder merges and per-file conflict decisions, fixture file operations, search, batch rename, Inspector/checksum, and watcher behavior. It also covers sorting/filtering, workspace migrations, cancellation/rollback, paged text/hex reads, encoding detection, cross-page searches, line offsets, sparse-file random access, SHA-256 vectors, FIFO queue aggregation/pause/resume/cancellation, and a bounded real-filesystem FSEvents notification. Spotlight queries are intentionally not tested against temporary directories because their indexing is eventually consistent. Build and run the suite directly:
@@ -199,6 +199,7 @@ xcodebuild test \
 ```
 
 Workspace settings are stored at `~/Library/Application Support/Wscommander/workspace.json`.
+The app is named WS Commander, but its bundle identifier (`io.wsagency.Wscommander`), the `wscommander://` URL scheme, the executable inside the bundle, and the data folders below keep the `Wscommander` spelling, so settings and integrations from earlier builds carry over.
 The hotlist and user-command JSON stores are `~/Library/Application Support/Wscommander/hotlist.json` and `~/Library/Application Support/Wscommander/usercommands.json`; the app injects their locations so tests can isolate persistence.
 Application preferences for startup behavior, pane presentation, independent column sets, operations, external applications, remote defaults, logging, keyboard presets and per-command bindings are stored in versioned JSON at `~/Library/Application Support/Wscommander/settings.json`. Missing column-set keys in older settings files migrate to the default Name/Ext/Size/Modified/Attributes sets. Malformed and unsupported-version documents are preserved as uniquely named backups and reported during launch; tests inject isolated store URLs.
 Successful batch renames persist the last undo log at `~/Library/Application Support/Wscommander/rename-undo/last.json`; the undo store accepts an injected directory URL for isolated use.
@@ -207,20 +208,20 @@ Credential-free recent network servers use versioned JSON at `~/Library/Applicat
 
 ## Finder, Dock, command-line, and URL integration
 
-Wscommander accepts folders and files opened from Finder or dropped onto the Dock icon. Use `open -a Wscommander /path/to/folder` from Terminal to open a folder in the active pane; a file is revealed and selected. Multiple selected locations are routed to the active pane and then the other pane.
+WS Commander accepts folders and files opened from Finder or dropped onto the Dock icon. Use `open -a "WS Commander" /path/to/folder` from Terminal to open a folder in the active pane; a file is revealed and selected. Multiple selected locations are routed to the active pane and then the other pane.
 
 The registered `wscommander` URL scheme accepts `wscommander://open?path=<percent-encoded-absolute-path>&pane=active|left|right&tab=new` and `wscommander://reveal?path=<percent-encoded-absolute-path>`. The `pane` and `tab` parameters are optional for `open`; `pane` defaults to `active`, and `tab=new` opens the folder in a new tab (for a file, a new tab at its folder with the file selected). `tab=new` is accepted but ignored for `reveal`. Only absolute local file paths and these two actions are accepted.
 
-Finder Services are declared for **Open in Wscommander** and **Reveal in Wscommander** for files and folders. The smoke exercises the services-provider callbacks and bundle declarations, but Finder's actual Services-menu appearance and Dock drops are not observed.
+Finder Services are declared for **Open in WS Commander** and **Reveal in WS Commander** for files and folders. The smoke exercises the services-provider callbacks and bundle declarations, but Finder's actual Services-menu appearance and Dock drops are not observed.
 
 ### `wsc` terminal launcher
 
-The app bundle contains a `wsc` command at `Wscommander.app/Contents/Resources/bin/wsc`. It needs only the tools of a stock macOS install. Link it into a folder on your `PATH`:
+The app bundle contains a `wsc` command at `WS Commander.app/Contents/Resources/bin/wsc`. It needs only the tools of a stock macOS install. Link it into a folder on your `PATH`:
 
 ```sh
-ln -s "/Applications/Wscommander.app/Contents/Resources/bin/wsc" /usr/local/bin/wsc
+ln -s "/Applications/WS Commander.app/Contents/Resources/bin/wsc" /usr/local/bin/wsc
 # or, without administrator rights:
-mkdir -p ~/.local/bin && ln -s "/Applications/Wscommander.app/Contents/Resources/bin/wsc" ~/.local/bin/wsc
+mkdir -p ~/.local/bin && ln -s "/Applications/WS Commander.app/Contents/Resources/bin/wsc" ~/.local/bin/wsc
 # ~/.local/bin is not on the default zsh PATH; add it once:
 echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
 ```
@@ -237,8 +238,8 @@ wsc --help          # show usage
 wsc --version       # show the version
 ```
 
-Relative paths, a leading `~` (also when quoted), and names with spaces, non-ASCII letters, or `% # ? & +` are passed to the app exactly. Use `--` before a name that starts with `-`, and `./~` for a file literally named `~`. A missing or empty path is reported on stderr with exit status 1, and nothing is opened. A path containing `..` is resolved physically, so `link/../item` means the item next to the link's target. Run `Tests/wsc/test-wsc.sh` to check the URLs the launcher produces against a stubbed `open`. Pass `build/DerivedData/Build/Products/Debug/Wscommander.app/Contents/Resources/bin/wsc` to check a built copy.
+Relative paths, a leading `~` (also when quoted), and names with spaces, non-ASCII letters, or `% # ? & +` are passed to the app exactly. Use `--` before a name that starts with `-`, and `./~` for a file literally named `~`. A missing or empty path is reported on stderr with exit status 1, and nothing is opened. A path containing `..` is resolved physically, so `link/../item` means the item next to the link's target. Run `Tests/wsc/test-wsc.sh` to check the URLs the launcher produces against a stubbed `open`. Pass `"build/DerivedData/Build/Products/Debug/WS Commander.app/Contents/Resources/bin/wsc"` to check a built copy.
 
 ## Shortcuts and App Intents
 
-Wscommander provides these App Intents for Shortcuts automation: **Open Folder in Wscommander**, **Reveal in Wscommander**, **Get Current Folder**, **Get Selected Files**, **Calculate Checksum**, and **Find Files**. The open/reveal actions route through the same `ExternalOpenRequest` handler used by `wscommander://` links; checksum and find actions use the Core checksum and search engines without opening the app. The App Intents have been exercised in-process by the AppKit smoke. Invocation from the Shortcuts app, Spotlight, or Siri has not been observed.
+WS Commander provides these App Intents for Shortcuts automation: **Open Folder in WS Commander**, **Reveal in WS Commander**, **Get Current Folder**, **Get Selected Files**, **Calculate Checksum**, and **Find Files**. The open/reveal actions route through the same `ExternalOpenRequest` handler used by `wscommander://` links; checksum and find actions use the Core checksum and search engines without opening the app. The App Intents have been exercised in-process by the AppKit smoke. Invocation from the Shortcuts app, Spotlight, or Siri has not been observed.
