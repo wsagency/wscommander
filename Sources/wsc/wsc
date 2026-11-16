@@ -1,0 +1,118 @@
+#!/bin/sh
+# wsc: open folders in Wscommander from Terminal.
+#
+# Builds wscommander://open URLs (see ExternalOpenRequest in WscommanderCore) and hands them to
+# the app by bundle identifier. Uses only POSIX sh, od, awk and /usr/bin/open.
+
+set -u
+
+bundle_id=io.wsagency.Wscommander
+version='@WSC_VERSION@'
+
+usage() {
+    cat <<'EOF'
+Usage: wsc [-t] [PATH [PATH]]
+
+Open folders in Wscommander.
+
+  wsc                open the current folder in the active pane
+  wsc PATH           open PATH in the active pane
+  wsc PATH1 PATH2    open PATH1 in the left pane and PATH2 in the right pane
+
+A file PATH opens its folder with the file selected.
+
+Options:
+  -t                 open each PATH in a new tab
+  -h, --help         show this help
+      --version      show the version
+  --                 treat the remaining arguments as paths
+EOF
+}
+
+# Sets `resolved` to the absolute, logical path of $1, or prints an error and returns 1.
+resolve() {
+    path=$1
+    case $path in
+        '~') path=$HOME ;;
+        '~/'*) path=$HOME/${path#'~/'} ;;
+    esac
+    case $path in
+        /*) ;;
+        *) path=./$path ;;
+    esac
+    if [ ! -e "$path" ]; then
+        printf 'wsc: %s: No such file or directory\n' "$1" >&2
+        return 1
+    fi
+    if [ -d "$path" ]; then
+        directory=$path
+        name=
+    else
+        directory=${path%/*}
+        name=${path##*/}
+        [ -n "$directory" ] || directory=/
+    fi
+    # The trailing "x" keeps command substitution from stripping newlines that end a folder name.
+    resolved=$(CDPATH='' cd -- "$directory" && pwd && printf x) || {
+        printf 'wsc: %s: Cannot access folder\n' "$1" >&2
+        return 1
+    }
+    resolved=${resolved%x}
+    resolved=${resolved%?}
+    if [ -n "$name" ]; then
+        resolved=${resolved%/}/$name
+    fi
+}
+
+# Percent-encodes every byte of $1 except A-Z a-z 0-9 - . _ ~ and /, without Unicode normalization.
+encode() {
+    printf '%s' "$1" | od -An -v -tx1 | LC_ALL=C awk '
+        BEGIN { for (i = 0; i < 256; i++) value[sprintf("%02x", i)] = i }
+        {
+            for (i = 1; i <= NF; i++) {
+                n = value[$i]
+                if ((n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122) ||
+                    n == 45 || n == 46 || n == 95 || n == 126 || n == 47) printf "%c", n
+                else printf "%%%s", toupper($i)
+            }
+        }'
+}
+
+new_tab=0
+while [ $# -gt 0 ]; do
+    case $1 in
+        -h|--help) usage; exit 0 ;;
+        --version) printf 'wsc %s\n' "$version"; exit 0 ;;
+        -t) new_tab=1; shift ;;
+        --) shift; break ;;
+        -?*) printf 'wsc: unknown option: %s\n' "$1" >&2; usage >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
+
+if [ $# -gt 2 ]; then
+    printf 'wsc: expected at most two paths (left and right pane)\n' >&2
+    usage >&2
+    exit 2
+fi
+[ $# -gt 0 ] || set -- .
+
+count=$#
+index=0
+first_url=
+second_url=
+for argument do
+    index=$((index + 1))
+    resolve "$argument" || exit 1
+    url="wscommander://open?path=$(encode "$resolved")"
+    if [ "$count" -eq 2 ]; then
+        if [ "$index" -eq 1 ]; then url="$url&pane=left"; else url="$url&pane=right"; fi
+    fi
+    if [ "$new_tab" -eq 1 ]; then url="$url&tab=new"; fi
+    if [ "$index" -eq 1 ]; then first_url=$url; else second_url=$url; fi
+done
+
+if [ -n "$second_url" ]; then
+    exec open -b "$bundle_id" "$first_url" "$second_url"
+fi
+exec open -b "$bundle_id" "$first_url"

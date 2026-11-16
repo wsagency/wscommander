@@ -209,9 +209,32 @@ Credential-free recent network servers use versioned JSON at `~/Library/Applicat
 
 Wscommander accepts folders and files opened from Finder or dropped onto the Dock icon. Use `open -a Wscommander /path/to/folder` from Terminal to open a folder in the active pane; a file is revealed and selected. Multiple selected locations are routed to the active pane and then the other pane.
 
-The registered `wscommander` URL scheme accepts `wscommander://open?path=<percent-encoded-absolute-path>&pane=active|left|right&tab=new` and `wscommander://reveal?path=<percent-encoded-absolute-path>`. The `pane` and `tab` parameters are optional for `open`; `pane` defaults to `active`, and `tab=new` opens the folder in a new tab. `tab=new` is accepted but ignored for `reveal`. Only absolute local file paths and these two actions are accepted.
+The registered `wscommander` URL scheme accepts `wscommander://open?path=<percent-encoded-absolute-path>&pane=active|left|right&tab=new` and `wscommander://reveal?path=<percent-encoded-absolute-path>`. The `pane` and `tab` parameters are optional for `open`; `pane` defaults to `active`, and `tab=new` opens the folder in a new tab (for a file, a new tab at its folder with the file selected). `tab=new` is accepted but ignored for `reveal`. Only absolute local file paths and these two actions are accepted.
 
 Finder Services are declared for **Open in Wscommander** and **Reveal in Wscommander** for files and folders. The smoke exercises the services-provider callbacks and bundle declarations, but Finder's actual Services-menu appearance and Dock drops are not observed.
+
+### `wsc` terminal launcher
+
+The app bundle contains a `wsc` command at `Wscommander.app/Contents/Resources/bin/wsc`. It needs only the tools of a stock macOS install. Link it into a folder on your `PATH`:
+
+```sh
+ln -s "/Applications/Wscommander.app/Contents/Resources/bin/wsc" /usr/local/bin/wsc
+# or, without administrator rights:
+mkdir -p ~/.local/bin && ln -s "/Applications/Wscommander.app/Contents/Resources/bin/wsc" ~/.local/bin/wsc
+```
+
+Adjust the path if the app is installed elsewhere, and re-create the link if you move it. The launcher addresses the app by its bundle identifier (`io.wsagency.Wscommander`), so a renamed copy still works. If several copies are installed, macOS chooses which one opens.
+
+```sh
+wsc                 # open the current folder in the active pane (launches and activates the app)
+wsc DIR             # open DIR in the active pane
+wsc DIR1 DIR2       # open DIR1 in the left pane and DIR2 in the right pane
+wsc -t DIR          # open DIR in a new tab of the active pane (with two paths: a new tab in each pane)
+wsc FILE            # open the file's folder with the file selected
+wsc -h | --version
+```
+
+Relative paths, a leading `~` (also when quoted), and names with spaces, non-ASCII letters, or `% # ? & +` are passed to the app exactly. Use `--` before a name that starts with `-`, and `./~` for a file literally named `~`. A missing path is reported on stderr with exit status 1, and nothing is opened. Run `Tests/wsc/test-wsc.sh` to check the URLs the launcher produces against a stubbed `open`. Pass `build/DerivedData/Build/Products/Debug/Wscommander.app/Contents/Resources/bin/wsc` to check a built copy.
 
 ## Shortcuts and App Intents
 
