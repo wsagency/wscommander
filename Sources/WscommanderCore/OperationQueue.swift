@@ -167,6 +167,28 @@ public final class SerialPromptQueue<Prompt, Answer: Sendable> {
     }
 }
 
+/// Sends operations to their queues one at a time, in submission order.
+@MainActor
+public final class OperationEnqueueSequencer {
+    private var tail: (id: UUID, task: Task<Void, Never>)?
+
+    public init() {}
+
+    /// Runs `enqueue` once every earlier submission's enqueue has finished.
+    public func submit(_ id: UUID, enqueue: @escaping @MainActor () async -> Void) {
+        let previous = tail?.task
+        let task = Task { @MainActor [weak self] in
+            await previous?.value
+            await enqueue()
+            if self?.tail?.id == id { self?.tail = nil }
+        }
+        tail = (id, task)
+    }
+
+    /// Waits for every submission made so far.
+    public func waitUntilAllEnqueued() async { await tail?.task.value }
+}
+
 /// Serial FIFO executor. Progress callbacks are held at their natural item/chunk boundary while paused.
 public actor FileOperationQueue {
     private struct Entry: Sendable {

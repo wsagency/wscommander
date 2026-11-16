@@ -215,8 +215,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var activeOperationID: UUID?
     private var isQueuePaused = false
     private var isTerminating = false
-    private var enqueueTail: Task<Void, Never>?
-    private var enqueueTailID: UUID?
+    private let enqueueSequencer = OperationEnqueueSequencer()
     private var terminationCompletions: [() -> Void] = []
     private var aggregateProgress = FileOperationProgress(completedItems: 0, totalItems: 0, currentPath: nil, bytesCopied: 0)
 
@@ -291,9 +290,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         pruneDisplayedHistory()
         updateQueueUI()
 
-        let previousEnqueue = enqueueTail
-        let enqueueTask = Task { [weak self] in
-            await previousEnqueue?.value
+        enqueueSequencer.submit(id) { [weak self] in
             guard let self else { return }
             guard !isTerminating else {
                 if let index = rows.firstIndex(where: { $0.id == id }) {
@@ -311,13 +308,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             if isQueuePaused { await queue.pause() }
             _ = await queue.enqueue(operation, id: id)
             await refreshQueueSnapshot()
-            if enqueueTailID == id {
-                enqueueTail = nil
-                enqueueTailID = nil
-            }
         }
-        enqueueTail = enqueueTask
-        enqueueTailID = id
     }
     func configurePaneOperations(_ executor: PaneFileOperations) {
         paneQueue = FileOperationQueue(
@@ -415,9 +406,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         paneCompletions[id] = completion
         pruneDisplayedHistory()
         updateQueueUI()
-        let previousEnqueue = enqueueTail
-        let enqueueTask = Task { [weak self] in
-            await previousEnqueue?.value
+        enqueueSequencer.submit(id) { [weak self] in
             guard let self else { return }
             guard !isTerminating else {
                 if let index = rows.firstIndex(where: { $0.id == id }) {
@@ -435,10 +424,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             _ = await paneQueue.enqueue(operation, id: id)
             // The chain orders enqueues only; monitoring lasts until the operation ends.
             Task { [weak self] in await self?.monitorPaneOperation(id) }
-            if enqueueTailID == id { enqueueTail = nil; enqueueTailID = nil }
         }
-        enqueueTail = enqueueTask
-        enqueueTailID = id
     }
 
     private func monitorPaneOperation(_ id: UUID) async {
@@ -502,10 +488,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         terminationCompletions.append(completion)
         isQueuePaused = true
         updateQueueUI()
-        let pendingEnqueues = enqueueTail
         Task { [weak self] in
             guard let self else { return }
-            await pendingEnqueues?.value
+            await enqueueSequencer.waitUntilAllEnqueued()
             await queue.pause()
             let snapshot = await queue.snapshot()
             for operation in snapshot.operations where Self.isPending(operation.state) {
