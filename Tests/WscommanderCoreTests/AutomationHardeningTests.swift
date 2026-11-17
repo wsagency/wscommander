@@ -326,6 +326,65 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("document.txt"), encoding: .utf8), "keep")
     }
 
+    /// The reviewed case: during a merging move's conflict, the opened source folder was moved to
+    /// the home folder's path and its old path was created again. The path still checked out, and
+    /// the descriptor-relative steps took the entries out of what was now the home folder.
+    func testAMergingMoveRefusesAHeldSourceFolderThatBecameHome() async throws {
+        let source = fixture.root.appendingPathComponent("merge-src", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("merge-dst", isDirectory: true)
+        for folder in [source, destination] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false) }
+        try Data("SOURCE".utf8).write(to: source.appendingPathComponent("x"))
+        try Data("only in source".utf8).write(to: source.appendingPathComponent("y"))
+        try Data("DEST".utf8).write(to: destination.appendingPathComponent("x"))
+        let home = home!, root = fixture.root
+        let operation = PaneOperation.move([.local(source)], to: .local(root), named: "merge-dst")
+            .protecting(ProtectedLocations(homeDirectory: home.path))
+
+        let asked = ConflictLog()
+        let report = await paneOperations.perform(operation, resolveConflict: { conflict in
+            asked.add(conflict)
+            try? FileManager.default.moveItem(at: home, to: root.appendingPathComponent("home-before"))
+            try? FileManager.default.moveItem(at: source, to: home)
+            try? FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+            return .replace
+        })
+        XCTAssertEqual(asked.conflicts.count, 1, "the merge reached its conflict decision")
+        guard case .failed(let reason)? = report.items.first?.outcome else {
+            return XCTFail("the entries of the folder that is now Home were moved away: \(report.items)")
+        }
+        XCTAssertTrue(reason.contains("home folder"), reason)
+        XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("x"), encoding: .utf8), "SOURCE")
+        XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("y"), encoding: .utf8), "only in source")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["x"])
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("x"), encoding: .utf8), "DEST")
+    }
+
+    /// The same swap one level down: the held folder is a subfolder being merged.
+    func testAMergingMoveRefusesAHeldSubfolderThatBecameHome() async throws {
+        let source = fixture.root.appendingPathComponent("merge-src", isDirectory: true)
+        let destination = fixture.root.appendingPathComponent("merge-dst", isDirectory: true)
+        for folder in [source, destination] {
+            try FileManager.default.createDirectory(at: folder.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        }
+        try Data("SOURCE".utf8).write(to: source.appendingPathComponent("sub/x"))
+        try Data("DEST".utf8).write(to: destination.appendingPathComponent("sub/x"))
+        let home = home!, root = fixture.root
+        let operation = PaneOperation.move([.local(source)], to: .local(root), named: "merge-dst")
+            .protecting(ProtectedLocations(homeDirectory: home.path))
+
+        let report = await paneOperations.perform(operation, resolveConflict: { _ in
+            try? FileManager.default.moveItem(at: home, to: root.appendingPathComponent("home-before"))
+            try? FileManager.default.moveItem(at: source.appendingPathComponent("sub"), to: home)
+            return .replace
+        })
+        guard case .failed(let reason)? = report.items.first?.outcome else {
+            return XCTFail("the entries of the folder that is now Home were moved away: \(report.items)")
+        }
+        XCTAssertTrue(reason.contains("home folder"), reason)
+        XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("x"), encoding: .utf8), "SOURCE")
+        XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("sub/x"), encoding: .utf8), "DEST")
+    }
+
     // MARK: Searches and disconnects
 
     func testASearchIsNotStartedForAConnectionThatClosedWhileTheRequestWaited() async throws {
@@ -571,6 +630,7 @@ final class AutomationHardeningTests: XCTestCase {
         for name in ["get_state", "list_directory", "navigate_pane", "select_entries", "control_operation", "create_directory"] {
             XCTAssertEqual(hints[name]?["destructiveHint"], false, name)
         }
+        XCTAssertEqual(hints["create_directory"]?["readOnlyHint"], false)
     }
 
     // MARK: Audit log
@@ -711,4 +771,3 @@ final class ConflictLog: @unchecked Sendable {
     func add(_ conflict: PaneFileConflict) { lock.lock(); stored.append(conflict); lock.unlock() }
     var conflicts: [PaneFileConflict] { lock.lock(); defer { lock.unlock() }; return stored }
 }
-        XCTAssertEqual(hints["create_directory"]?["readOnlyHint"], false)

@@ -1754,8 +1754,9 @@ extension LocalFileOperations {
         let state: MergeState
         let resolve: @Sendable (FileConflict) async -> ConflictResolution
         let progress: @Sendable (Int64) -> Void
-        /// Throws when the merged source has become a protected location (automation API moves).
-        let checkSource: () throws -> Void
+        /// Called before every step that takes an entry out of a held source folder (automation
+        /// API moves): throws unless that folder is still at its path and is not a protected location.
+        let checkSource: (_ directory: Int32, _ url: URL) throws -> Void
     }
 
     /// Merges a directory into an existing directory: absent entries are transferred,
@@ -1794,14 +1795,16 @@ extension LocalFileOperations {
             let context = MergeContext(isMove: isMove, sameVolume: sameVolume, coordinatesReads: coordinatesReads,
                                        copy: copy, state: state,
                                        resolve: resolveConflict, progress: { throttle.report(bytesCopied: $0) },
-                                       checkSource: { try protected?.validate(source) })
+                                       checkSource: { directory, url in
+                                           if let protected { try validateHeldSource(directory, at: url, protecting: protected) }
+                                       })
             try await withTaskCancellationHandler {
                 try await mergeContents(of: source, sourceDirectory, into: destination, destinationDirectory, context: context)
             } onCancel: {
                 copy.cancellation.cancel()
             }
             throttle.finish()
-            try protected?.validate(source)
+            try context.checkSource(sourceDirectory, source)
             if isMove && !removeEmptySourceDirectory(source, expected: sourceInfo) && state.skipped == 0
                 && state.retained.isEmpty {
                 // Nothing was skipped, so the source root holds entries that appeared during the move.
@@ -1936,7 +1939,7 @@ extension LocalFileOperations {
             try await mergeContents(of: childSource, childSourceDirectory,
                                     into: childDestination, childDestinationDirectory, context: context)
             if context.isMove {
-                try context.checkSource()
+                try context.checkSource(sourceDirectory, source)
                 // rmdir semantics: a directory that still holds skipped entries stays.
                 var current = stat()
                 if child.name.withCString({ Darwin.fstatat(sourceDirectory, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0,
@@ -1956,7 +1959,7 @@ extension LocalFileOperations {
         let childSource = source.appendingPathComponent(child.name)
         let output = destination.appendingPathComponent(name)
         if context.isMove && context.sameVolume {
-            try context.checkSource()
+            try context.checkSource(sourceDirectory, source)
             let renamed = child.name.withCString { sourceName in
                 name.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
             }
@@ -1998,7 +2001,7 @@ extension LocalFileOperations {
         let stagedName = stagingSibling(for: childDestination).lastPathComponent
         let removeStaged = { _ = stagedName.withCString { Darwin.unlinkat(destinationDirectory, $0, 0) } }
         if context.isMove && context.sameVolume {
-            try context.checkSource()
+            try context.checkSource(sourceDirectory, source)
             let staged = child.name.withCString { sourceName in
                 stagedName.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
             }
@@ -2091,7 +2094,7 @@ extension LocalFileOperations {
         guard context.isMove else { return }
         try context.copy.cancellation.check()
         do {
-            try context.checkSource()
+            try context.checkSource(sourceDirectory, source)
             try removeCopiedEntry(copied, named: child.name, in: sourceDirectory, url: source.appendingPathComponent(child.name),
                                   retained: &context.state.retained, hardLinks: &context.state.hardLinks)
         }
@@ -2115,6 +2118,23 @@ extension LocalFileOperations {
 
     private func replacementFailureMessage(_ error: Error) -> String {
         String(localized: "Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")
+    }
+
+    /// The merge works on directories it holds open, so a check of the path alone can pass while
+    /// the held directory is somewhere else by now, for example moved to the home folder's path
+    /// with its old path created again. The entries a step takes out are those of the held
+    /// directory: it must not be a protected location where it is now (`F_GETPATH`), and its
+    /// path must still name it (same device, inode, and type).
+    private func validateHeldSource(_ directory: Int32, at url: URL, protecting protectedLocations: ProtectedLocations) throws {
+        var held = stat()
+        var location = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard Darwin.fstat(directory, &held) == 0, Darwin.fcntl(directory, F_GETPATH, &location) == 0 else {
+            throw OperationFailure.sourceChanged(url.path)
+        }
+        try protectedLocations.validate(URL(fileURLWithPath: String(cString: location), isDirectory: true))
+        guard let current = try? fileStat(url), sameIdentity(current, held) else {
+            throw OperationFailure.sourceChanged(url.path)
+        }
     }
 
     private func openDirectoryNoFollow(_ url: URL) throws -> Int32 {
