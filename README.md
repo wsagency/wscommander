@@ -35,7 +35,7 @@ WS Commander is a native macOS dual-pane file manager for local, ZIP and TAR-fam
 - Recursive copy preserves symlinks without traversing them. The streaming fallback copies bytes and uses public Darwin `COPYFILE_METADATA` support for stat, ACL, and extended-attribute metadata; fixture tests verify file and directory xattrs plus file permissions/modification time. Same-volume moves use exclusive atomic rename; cross-volume moves copy first and remove the source only after a successful copy. APFS clone attempts fall back to streaming copy.
 - Commander shortcuts when a file table has focus: `Tab` switches panes; File > New Tab (`⌘T`), Close Tab (`⌘⌥W`), and Navigate > Next/Previous Tab (`⌘⌥→` / `⌘⌥←`) operate on the active pane without changing the existing `⌘W` Close Window command. `Return` opens local folders/default apps or enters ZIP archives and their directories; archive `..` exits to its containing local folder. `Space` previews local files or computes directory size, `Insert` marks and advances, `⌘A` selects all, `⌘=` / keypad `+` selects a wildcard group, `⌘-` / keypad `-` unselects a wildcard group, and keypad `*` inverts selection. `F3` inspects one selected file, `F4` edits it in the built-in editor, `⇧F4` creates a text file and edits it, `Backspace` or `⌘↑` goes to parent, `⌘R` refreshes, `⌘⇧M` opens Batch Rename, `F2` renames, `F5` copies/extracts/transfers, `F6` moves/transfers (between local panes both first open an editable destination sheet; see below), `⇧F6` renames in place with the base name selected, `F7` creates a folder, and `F8` deletes remote selections or applies the configured local delete behavior (Trash by default; permanent deletion requires confirmation); archive mutations are read-only. `⌥F5` packs selected local items as ZIP into the other pane and `⌥F9` unpacks selected ZIPs. `⌃F` / `⌃N` opens remote connection profiles; Disconnect is available from the Commands menu. Swap Panes: `⌘U`; Target = Source: `⌘⌥S`.
 - Advanced navigation shortcuts: `Ctrl+D` opens the local-directory hotlist; `Ctrl+F8` toggles the synchronized tree sidebar; `Ctrl+O` toggles command output; `⌥F10` opens the tree chooser sheet; `⌘⌥1` / `⌘⌥2` / `⌘⌥3` select Full / Brief / Thumbnails (Total Commander Ctrl+F2 / Ctrl+F1 / Ctrl+Shift+F1); `⌘⌥B` toggles Branch View (TC Ctrl+B); `⌘⇧⌥B` starts selected-directories Branch View; `⌘⌥Q` toggles Quick View Pane (TC Ctrl+Q); `⌘Return` or `Ctrl+Return` inserts the selected local filename, and `Ctrl+Shift+Return` inserts its full path, in the command line.
-- Built-in actions have stable command IDs across menus, toolbar, F-key bar, keyboard routing, and the command palette. App > Settings… (`⌘,`) opens General, Panels, Operations, Viewer/Editor/Terminal, Keyboard, Remote, and Advanced panes. Configure startup locations, hidden files, quick search, pane fonts/density/date/size/icon/sort behavior and independent left/right column sets, checksum verification, APFS clone use, Trash versus confirmed permanent deletion, external viewer/editor/terminal bundle IDs, remote TLS/timeouts, logging, and keyboard presets/shortcuts. Pane display settings apply immediately; copy verification and clone preferences are snapshotted when each operation is enqueued. Navigate > Show Command Palette (`⇧⌘P`) filters currently available commands and puts recently used commands first.
+- Built-in actions have stable command IDs across menus, toolbar, F-key bar, keyboard routing, and the command palette. App > Settings… (`⌘,`) opens General, Panels, Operations, Viewer/Editor/Terminal, Keyboard, Remote, Automation, and Advanced panes. Configure startup locations, hidden files, quick search, pane fonts/density/date/size/icon/sort behavior and independent left/right column sets, checksum verification, APFS clone use, Trash versus confirmed permanent deletion, external viewer/editor/terminal bundle IDs, remote TLS/timeouts, logging, and keyboard presets/shortcuts. Pane display settings apply immediately; copy verification and clone preferences are snapshotted when each operation is enqueued. Navigate > Show Command Palette (`⇧⌘P`) filters currently available commands and puts recently used commands first.
 - Startup-location fields accept local paths, `archive:/path/to/file.zip!/inner/path`, or `remote:<profile-id>:/path`; remote references persist only a profile ID and path, never credentials.
 
 - Between two local panes, F5 and F6 open a destination sheet prefilled with the other pane's folder. Relative paths are resolved from the source pane's folder and `~` expands to Home. A trailing `/` or an existing folder receives the items under their own names; for a single item, any other path is its new name and location, so a same-folder copy under a new name works and a same-folder F6 becomes a rename. A named copy or move uses the same engine as other local transfers, so an occupied target name asks for a conflict decision, an existing folder target is merged, and a move that cannot transfer everything keeps its source. Multiple items never create a folder implicitly: the destination must be an existing folder, and a mistyped destination or a name longer than the filesystem allows is reported in the sheet without closing it. Return confirms (while an input method is composing, it commits the composition first) and Escape cancels. Settings > Operations > Confirm copy/move destination (on by default) can restore the immediate other-pane transfer; archive and remote panes always use it.
@@ -236,9 +236,66 @@ wsc -t DIR          # open DIR in a new tab of the active pane (with two paths: 
 wsc FILE            # open the file's folder with the file selected
 wsc --help          # show usage
 wsc --version       # show the version
+wsc mcp             # run the MCP server for AI agents (see Automation API and MCP server)
 ```
 
+`mcp` is reserved as the first argument; open a folder with that name as `wsc ./mcp`.
+
 Relative paths, a leading `~` (also when quoted), and names with spaces, non-ASCII letters, or `% # ? & +` are passed to the app exactly. Use `--` before a name that starts with `-`, and `./~` for a file literally named `~`. A missing or empty path is reported on stderr with exit status 1, and nothing is opened. A path containing `..` is resolved physically, so `link/../item` means the item next to the link's target. Run `Tests/wsc/test-wsc.sh` to check the URLs the launcher produces against a stubbed `open`. Pass `"build/DerivedData/Build/Products/Debug/WS Commander.app/Contents/Resources/bin/wsc"` to check a built copy.
+
+## Automation API and MCP server
+
+WS Commander can be driven by scripts and AI agents through a local automation API, and ships an MCP server for it. The API is **off by default**. The design is in [ADR 0007](dev-docs/decisions/0007-local-automation-api-and-mcp.md) and the method reference in [dev-docs/automation-api.md](dev-docs/automation-api.md).
+
+Turn it on in **Settings > Automation**:
+
+- **Enable local automation API (read and navigate)** starts a private Unix socket at `~/Library/Application Support/Wscommander/ipc/api.sock` (owner-only; connections from other users are closed; nothing listens on the network). Clients can read pane state, list folders, archives and connected remotes, read file info and bounded text, search, compute checksums, preview directory comparisons, and navigate panes, tabs and selection.
+- **Allow file changes** additionally lets clients queue copy, move, rename, new folder, pack, extract, Trash and delete, and control the queue. Every operation runs through the normal operation queue: it has a row in the Operations window and can be paused or cancelled there.
+- **Allow destructive operations without confirmation** removes the confirmation step. Without it, Trash and delete always show WS Commander's confirmation sheet naming the requesting client, an existing destination opens the usual conflict sheet (or is skipped or kept as `name (2)` when the client asks for that), and a request to overwrite is refused.
+
+A client has the file access WS Commander has, including Full Disk Access if you granted it. While a client is connected, the main window's subtitle names it. Settings > Automation lists the connected clients and the recent API calls; the full log is `~/Library/Application Support/Wscommander/automation-audit.jsonl`. Remote passwords and Keychain items are never returned, and the API never opens files in other applications or runs shell commands.
+
+### MCP clients
+
+The bundle contains an MCP server for the stdio transport, started by `wsc mcp` (the helper is `WS Commander.app/Contents/Helpers/wsc-mcp`). It supports MCP revision `2026-07-28` and the earlier `initialize`-based revisions back to `2024-11-05`. WS Commander must be running with the API enabled; otherwise each tool call returns an error that says so (the server does not launch the app). **Copy MCP Configuration** in Settings > Automation puts the JSON below, with this copy's path, on the clipboard.
+
+Claude Code:
+
+```sh
+claude mcp add ws-commander -- "/Applications/WS Commander.app/Contents/Resources/bin/wsc" mcp
+```
+
+Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`) and other clients that read `mcpServers`:
+
+```json
+{
+  "mcpServers": {
+    "ws-commander": {
+      "command": "/Applications/WS Commander.app/Contents/Resources/bin/wsc",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Codex (`~/.codex/config.toml`):
+
+```toml
+[mcp_servers.ws-commander]
+command = "/Applications/WS Commander.app/Contents/Resources/bin/wsc"
+args = ["mcp"]
+```
+
+The tools are `get_state`, `list_directory`, `get_selection`, `get_file_info`, `read_text_file`, `search_start`, `search_results`, `search_stop`, `checksum`, `compare_directories`, `list_operations`, `get_operation`, `list_commands`, `list_remote_profiles` (read-only); `navigate_pane`, `activate_pane`, `select_entries`, `open_tab`, `close_tab`, `select_tab`, `run_command` (change the view only, except that `run_command` needs "Allow file changes" for commands that change files); and `copy`, `move`, `rename`, `create_directory`, `pack`, `extract`, `trash`, `delete`, `control_operation` (need "Allow file changes"). File operations return an `operationId` immediately; poll `get_operation`.
+
+Without MCP, any program can use the socket directly with one JSON-RPC 2.0 object per line:
+
+```sh
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \
+  | nc -U "$HOME/Library/Application Support/Wscommander/ipc/api.sock"
+```
+
+Checks: the Core suite covers validation, permission gating and error mapping for every method, the socket, and the MCP messages, and runs the built `wsc-mcp` against a stub endpoint (`xcrun xctest -XCTest WscommanderCoreTests.MCPBridgeProcessTests build/DerivedData/Build/Products/Debug/WscommanderCoreTests.xctest`). `Tests/wsc/test-wsc-mcp.sh` checks that `wsc mcp` finds the helper, also through symbolic links. The `--phase api` AppKit smoke enables the API in its owned home and drives it through the real socket: navigation, listing, selection, refused mutations, a queued copy, the conflict policy, the Trash confirmation, cancellation, and the audit log. Real MCP clients (Claude Code, Claude Desktop, Codex) have not been observed against it.
 
 ## Shortcuts and App Intents
 

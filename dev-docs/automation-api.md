@@ -51,20 +51,20 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 | `app.state` | `get_state` | read | — | `activePane`, `panes:{left,right}` (location, display path, tabs, view mode, sort, hidden files, listing generation/loading/count, cursor, selection count, capabilities, connection state, status), `permissions`, `pendingOperations` |
 | `pane.list` | `list_directory` | read | `pane` **or** `location:TypedPath`; `offset?` (0), `limit?` (500, max 5000), `includeHidden?` (location only) | `location`, `entries`, `total`, `offset`, `nextOffset?` |
 | `pane.selection` | `get_selection` | read | `pane`, `offset?`, `limit?` | `cursor?`, `entries`, `total`, `nextOffset?` |
-| `file.info` | `get_file_info` | read | `path:TypedPath` | Entry plus, for local paths, `created`, `accessed`, `permissions`, `mode`, `owner`, `group`, `hidden`, `symlinkTarget?`, `contentType?` |
+| `file.info` | `get_file_info` | read | `path:TypedPath` | Entry plus, for local paths, `created`, `accessed`, `permissions`, `mode`, `owner`, `group`, `hidden`, `symlinkTarget?` |
 | `file.readText` | `read_text_file` | read | `path` (local regular file), `offset?` (bytes), `maxBytes?` (65536, max 1048576), `encoding?` | `text`, `encoding`, `offset`, `bytesRead`, `fileSize`, `nextOffset?` |
-| `search.start` | `search_start` | read | `roots:[TypedPath local]` **or** `pane`; `name?` (`*`), `nameRegex?`, `content?`, `contentRegex?`, `caseSensitive?`, `maxDepth?`, `searchArchives?`, `maxResults?` (1000, max 10000) | `searchId` |
+| `search.start` | `search_start` | read | `roots:[TypedPath local]` **or** `pane`; `name?` (`*`), `nameRegex?`, `content?`, `contentRegex?`, `caseSensitive?`, `maxDepth?`, `maxResults?` (1000, max 10000) | `searchId` |
 | `search.results` | `search_results` | read | `searchId`, `offset?`, `limit?` (500) | `state:"running|finished|cancelled|failed"`, `matches`, `total`, `visited`, `issues`, `nextOffset?`, `error?` |
 | `search.stop` | `search_stop` | read | `searchId` | `stopped` |
 | `checksum.compute` | `checksum` | read | `path` (local file), `algorithm?` (`sha256`; `crc32`, `md5`, `sha1`, `sha384`, `sha512`, `sha3-256`, `sha3-512`, `blake3`) | `algorithm`, `digest`, `size` |
-| `compare.directories` | `compare_directories` | read | `left`, `right` (local), `recursive?`, `compareContents?`, `dateToleranceSeconds?`, `include?`, `direction?` (`leftToRight`, `rightToLeft`, `both`), `limit?` (1000, max 5000) | `comparisons:[{relativePath,difference,isDirectory}]`, `actions?` (sync preview, never executed), `total`, `truncated`, `inaccessible` |
+| `compare.directories` | `compare_directories` | read | `left`, `right` (local), `recursive?`, `compareContents?`, `dateToleranceSeconds?`, `include?`, `includeIdentical?`, `direction?` (`leftToRight`, `rightToLeft`, `both`), `limit?` (1000, max 5000) | `comparisons:[{relativePath,difference,isDirectory}]`, `actions?:[{relativePath,action,overwritesExisting}]` (sync preview, never executed), `total`, `truncated`, `inaccessible` |
 | `operation.list` | `list_operations` | read | — | `operations:[status]` |
 | `operation.status` | `get_operation` | read | `operationId` | status |
 | `command.list` | `list_commands` | read | — | `commands:[{id,title,category,available,automation:"view|mutating|denied"}]` |
 | `remote.profiles` | `list_remote_profiles` | read | — | `profiles:[{id,protocol,host,port,username,connected}]` |
 | `pane.navigate` | `navigate_pane` | view | `pane`; `location:TypedPath` **or** `action:"up|home|back|forward|refresh"`; `select?` (entry name), `timeoutMs?` (10000, max 60000) | pane state, `changed` |
 | `pane.activate` | `activate_pane` | view | `pane` | `activePane` |
-| `pane.select` | `select_entries` | view | `pane`, `mode:"replace|add|remove|all|none|invert"`, `names?`, `pattern?` (wildcards, with `add`/`remove`) | `selected`, `missing`, `cursor?` |
+| `pane.select` | `select_entries` | view | `pane`, `mode:"replace|add|remove|all|none|invert"`, `names?`, `pattern?` (wildcards, with `add`/`remove`) | `selected`, `selectedCount`, `missing`, `cursor?` |
 | `tab.open` | `open_tab` | view | `pane`, `location?`, `timeoutMs?` | pane state |
 | `tab.close` | `close_tab` | view | `pane`, `index?` | pane state |
 | `tab.select` | `select_tab` | view | `pane`, `index`, `timeoutMs?` | pane state |
@@ -76,10 +76,10 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 | `operation.extract` | `extract` | mutating | `archives:[local]`, `destination`, `separateSubdirectories?`, `fileMask?`, `onConflict?` | status |
 | `operation.trash` | `trash` | mutating, destructive | `paths:[local]` | status (`awaitingConfirmation` unless unattended) |
 | `operation.delete` | `delete` | mutating, destructive | `paths:[TypedPath]` | status (`awaitingConfirmation` unless unattended) |
-| `operation.control` | `control_operation` | mutating | `operationId`, `action:"pause|resume|cancel|remove"` | `accepted`, status |
+| `operation.control` | `control_operation` | mutating | `operationId`, `action:"pause|resume|cancel|remove"` | `accepted`, `operation` (status) |
 | `command.run` | `run_command` | per command | `id` | `invoked` |
 
-`operation.copy`/`move` with archive sources extract those entries; with an archive destination they add to a writable archive. `operation.extract` unpacks whole archive files. Pack never removes its sources through the API.
+`operation.copy`/`move` with archive sources extract those entries; with an archive destination they add to a writable archive. `operation.extract` unpacks whole archive files. Pack never removes its sources through the API. Sources of one call must all be local, all in one archive, or all on one remote profile; transfers between two remote locations are not supported. `/`, top-level folders, volume roots, and the home folder are refused as move, rename, trash, or delete targets. `operation.control` acts on queue rows; an operation that is still `awaitingConfirmation` can only be answered by the user. `search.start` searches the local filesystem (not inside archives), and at most four searches run at a time. `command.run` returns as soon as the command is dispatched; a command that opens a dialog waits for the user there.
 
 ## Errors
 
