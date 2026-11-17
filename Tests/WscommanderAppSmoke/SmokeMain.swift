@@ -26,6 +26,7 @@ private enum SmokePhase: String {
     case textEditor = "text-editor"
     case transferConflicts = "transfer-conflicts"
     case transferDestination = "transfer-destination"
+    case api = "api"
 }
 
 private struct OwnedSmokeHome {
@@ -157,7 +158,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|transfer-conflicts]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|transfer-conflicts|api]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -595,6 +596,7 @@ private final class AppKitSmoke {
     private var didRunListerSearchSmoke = false
     private var isRunningListerSearchSmoke = false
     private var isRunningTransferControlsSmoke = false
+    private var isRunningAutomationAPISmoke = false
     private var isRunningTransferConflictsSmoke = false
     private var isRunningTransferDestinationSmoke = false
     private var didStartF5Copy = false
@@ -2008,6 +2010,228 @@ private final class AppKitSmoke {
         print("SMOKE ASSERT PASS: type clash offered Skip/Keep Both/Cancel only and Skip kept the folder")
     }
 
+    /// Drives the automation API through its real Unix socket: off by default, navigation, listing,
+    /// selection, refused mutations, a queued copy, conflict policy, Trash confirmation,
+    /// cancellation, and the audit log.
+    private func runAutomationAPISmoke() async throws {
+        func wait(_ description: String, timeout: TimeInterval = 20, _ condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline && !condition() { try await Task.sleep(nanoseconds: 25_000_000) }
+            guard condition() else { throw smokeFailure("Timed out waiting for \(description).") }
+        }
+        guard let controller = appDelegate.automationController, let window = appDelegate.window,
+              let leftPane = appDelegate.leftPane, let rightPane = appDelegate.rightPane else {
+            throw smokeFailure("The automation controller or the main window was unavailable.")
+        }
+        try await wait("committed initial pane listings") {
+            leftPane.listingSnapshot.generation > 0 && rightPane.listingSnapshot.generation > 0
+                && !leftPane.isListingInProgress && !rightPane.isListingInProgress
+        }
+        func mode(_ path: String) -> Int {
+            var info = stat()
+            return lstat(path, &info) == 0 ? Int(info.st_mode & 0o777) : -1
+        }
+        func setAutomation(_ change: (inout AutomationSettings) -> Void) throws {
+            var updated = appDelegate.settingsCoordinator.settings
+            change(&updated.automation)
+            _ = try appDelegate.settingsCoordinator.replace(with: updated, changedKeys: [.automation])
+        }
+        func local(_ url: URL) -> JSONValue { ["type": "local", "path": .string(url.path)] }
+
+        // 1. Off by default; enabling creates a private endpoint inside the owned smoke home.
+        let socketURL = controller.socketURL
+        let ownedHome = targetPath.deletingLastPathComponent().deletingLastPathComponent().path
+        guard socketURL.path.hasPrefix(ownedHome + "/"), socketURL.path.hasSuffix("/Wscommander/ipc/api.sock") else {
+            throw smokeFailure("The automation socket is not inside the owned smoke home: \(socketURL.path)")
+        }
+        guard !appDelegate.settingsCoordinator.settings.automation.enabled, !controller.isListening,
+              !FileManager.default.fileExists(atPath: socketURL.path) else {
+            throw smokeFailure("The automation endpoint exists although the API is off by default.")
+        }
+        try setAutomation { $0.enabled = true }
+        try await wait("the automation endpoint to listen") { controller.isListening }
+        guard mode(socketURL.path) == 0o600, mode(socketURL.deletingLastPathComponent().path) == 0o700 else {
+            throw smokeFailure("The automation socket or its folder is not owner-only.")
+        }
+        print("SMOKE ASSERT PASS: API is off by default; enabling it creates a 0600 socket in a 0700 folder")
+
+        let client = try AutomationSocketClient(socketURL: socketURL)
+        func call(_ method: String, _ params: JSONValue = [:]) async throws -> Result<JSONValue, AutomationError> {
+            try await Task.detached { try client.call(method, params, timeout: 30) }.value
+        }
+        func value(_ method: String, _ params: JSONValue = [:]) async throws -> JSONValue {
+            switch try await call(method, params) {
+            case .success(let value): return value
+            case .failure(let error): throw smokeFailure("\(method) failed with \(error.code.rawValue): \(error.message)")
+            }
+        }
+        func refusal(_ method: String, _ params: JSONValue, _ expected: AutomationErrorCode) async throws {
+            let outcome = try await call(method, params)
+            guard case .failure(let error) = outcome, error.code == expected else {
+                throw smokeFailure("\(method) was not refused with \(expected.rawValue): \(outcome)")
+            }
+        }
+        func finished(_ id: String) async throws -> JSONValue {
+            let deadline = Date().addingTimeInterval(30)
+            while Date() < deadline {
+                let status = try await value("operation.status", ["operationId": .string(id)])
+                if let state = status["state"]?.stringValue,
+                   ["completed", "failed", "cancelled", "declined", "removed"].contains(state) { return status }
+                try await Task.sleep(nanoseconds: 25_000_000)
+            }
+            throw smokeFailure("Operation \(id) did not reach a terminal state.")
+        }
+
+        // 2. The client is named in the window and in Settings' client list.
+        let hello = try await value("api.hello", ["client": ["name": "api-smoke", "version": "1"], "apiVersion": 1])
+        guard hello["apiVersion"] == 1, hello["permissions"]?["mutations"] == false else {
+            throw smokeFailure("api.hello reported unexpected permissions: \(hello.serializedString)")
+        }
+        try await wait("the connected-client indicator") {
+            window.subtitle.contains("api-smoke") && controller.clients.contains { $0.name == "api-smoke" }
+        }
+        print("SMOKE ASSERT PASS: connected client is shown in the main window: \(window.subtitle)")
+
+        // 3. State, navigation (including a failed one), listing, and selection.
+        let state = try await value("app.state")
+        guard state["panes"]?["left"]?["location"]?["path"]?.stringValue
+                .map({ URL(fileURLWithPath: $0).standardizedFileURL }) == leftPath.standardizedFileURL else {
+            throw smokeFailure("app.state did not report the left pane location: \(state.serializedString)")
+        }
+        let navigated = try await value("pane.navigate", ["pane": "right", "location": local(targetPath)])
+        guard navigated["changed"] == true, !rightPane.isListingInProgress,
+              rightPane.navigation.location.localStandardizedURL == targetPath.standardizedFileURL else {
+            throw smokeFailure("pane.navigate did not move the right pane to the target folder.")
+        }
+        try await refusal("pane.navigate", ["pane": "right", "location": local(targetPath.appendingPathComponent("api-no-such-folder"))],
+                          .navigationFailed)
+        guard rightPane.navigation.location.localStandardizedURL == targetPath.standardizedFileURL else {
+            throw smokeFailure("A failed navigation changed the pane location.")
+        }
+        let listed = try await value("pane.list", ["pane": "right"])
+        guard listed["entries"]?.arrayValue?.contains(where: { $0["name"] == "target-marker.txt" }) == true else {
+            throw smokeFailure("pane.list did not return the right pane's entries.")
+        }
+        let elsewhere = try await value("pane.list", ["location": local(leftPath)])
+        guard elsewhere["entries"]?.arrayValue?.contains(where: { $0["name"] == "left-marker.txt" }) == true,
+              rightPane.navigation.location.localStandardizedURL == targetPath.standardizedFileURL else {
+            throw smokeFailure("Listing a location failed or moved a pane.")
+        }
+        let selected = try await value("pane.select", ["pane": "left", "mode": "replace", "names": ["left-marker.txt"]])
+        guard selected["selected"] == ["left-marker.txt"], leftPane.selectedEntries.map(\.name) == ["left-marker.txt"] else {
+            throw smokeFailure("pane.select did not mark left-marker.txt.")
+        }
+        print("SMOKE ASSERT PASS: state, navigation, failed navigation, listing, and selection through the socket")
+
+        // 4. Without "Allow file changes", mutating and destructive calls are refused and nothing happens.
+        let marker = leftPath.appendingPathComponent("left-marker.txt")
+        let rowsBefore = appDelegate.operationPresenter.automationOperations.count
+        try await refusal("operation.trash", ["paths": [local(marker)]], .permissionDenied)
+        try await refusal("operation.delete", ["paths": [local(marker)]], .permissionDenied)
+        try await refusal("operation.copy", ["sources": [local(marker)], "destination": local(targetPath)], .permissionDenied)
+        try await refusal("command.run", ["id": "file.copy"], .permissionDenied)
+        try await refusal("command.run", ["id": "file.trash"], .commandUnavailable)
+        guard FileManager.default.fileExists(atPath: marker.path), window.attachedSheet == nil,
+              appDelegate.operationPresenter.automationOperations.count == rowsBefore else {
+            throw smokeFailure("A refused call changed a file, opened a sheet, or queued an operation.")
+        }
+        print("SMOKE ASSERT PASS: trash, delete, and copy are refused while file changes are not allowed")
+
+        // 5. A copy goes through the operation queue and is visible in the Operations window.
+        try setAutomation { $0.allowMutations = true }
+        let output = targetPath.appendingPathComponent("api-output", isDirectory: true)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+        _ = try await value("command.run", ["id": "window.showOperations"])
+        try await wait("the Operations window opened by command.run") {
+            application.windows.contains { $0.isVisible && $0.contentView.flatMap {
+                self.findView($0, identifier: "operation-queue-table", as: NSTableView.self) } != nil }
+        }
+        let copied = try await value("operation.copy", ["sources": [local(marker)], "destination": local(output)])
+        guard let copyID = copied["operationId"]?.stringValue, copied["origin"] == "api",
+              appDelegate.operationPresenter.automationOperations.contains(where: { $0.id.uuidString == copyID }) else {
+            throw smokeFailure("operation.copy did not create an Operations row: \(copied.serializedString)")
+        }
+        let copyStatus = try await finished(copyID)
+        let copiedFile = output.appendingPathComponent("left-marker.txt")
+        guard copyStatus["state"] == "completed", copyStatus["items"]?.arrayValue?.first?["outcome"] == "completed",
+              (try? Data(contentsOf: copiedFile)) == (try? Data(contentsOf: marker)), window.attachedSheet == nil else {
+            throw smokeFailure("The queued copy did not complete cleanly: \(copyStatus.serializedString)")
+        }
+        print("SMOKE ASSERT PASS: operation.copy ran through the queue with an Operations row and no summary sheet")
+
+        // 6. Overwriting needs the unattended switch; skip answers a conflict without a sheet.
+        try await refusal("operation.copy", ["sources": [local(marker)], "destination": local(output), "onConflict": "overwrite"],
+                          .destructiveNotAllowed)
+        let skipped = try await value("operation.copy", ["sources": [local(marker)], "destination": local(output), "onConflict": "skip"])
+        guard let skippedID = skipped["operationId"]?.stringValue else { throw smokeFailure("The skip copy returned no id.") }
+        let skippedStatus = try await finished(skippedID)
+        guard skippedStatus["items"]?.arrayValue?.first?["outcome"] == "skipped", window.attachedSheet == nil else {
+            throw smokeFailure("onConflict skip did not skip silently: \(skippedStatus.serializedString)")
+        }
+
+        // 7. Trash waits for the user's confirmation, which names the client; Cancel declines it.
+        let trash = try await value("operation.trash", ["paths": [local(copiedFile)]])
+        guard trash["state"] == "awaitingConfirmation", let trashID = trash["operationId"]?.stringValue else {
+            throw smokeFailure("operation.trash did not wait for confirmation: \(trash.serializedString)")
+        }
+        try await wait("the Trash confirmation sheet") { window.attachedSheet?.contentView != nil }
+        func labels(in view: NSView) -> [String] {
+            ((view as? NSTextField).map { [$0.stringValue] } ?? []) + view.subviews.flatMap(labels(in:))
+        }
+        guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
+              labels(in: sheetContent).joined(separator: "\n").contains("api-smoke"),
+              let cancel = findButton(sheetContent, title: "Cancel") else {
+            throw smokeFailure("The Trash confirmation did not name the automation client or offer Cancel.")
+        }
+        guard FileManager.default.fileExists(atPath: copiedFile.path) else {
+            throw smokeFailure("The file was trashed before the user confirmed.")
+        }
+        cancel.performClick(nil)
+        try await wait("the confirmation sheet to close") { window.attachedSheet == nil }
+        guard try await finished(trashID)["state"] == "declined", FileManager.default.fileExists(atPath: copiedFile.path) else {
+            throw smokeFailure("Declining the confirmation did not keep the file.")
+        }
+        print("SMOKE ASSERT PASS: overwrite refused, skip applied without a sheet, Trash waited for confirmation and Cancel kept the file")
+
+        // 8. A pending operation is cancelled through the API.
+        let bulk = leftPath.appendingPathComponent("api-bulk", isDirectory: true)
+        try FileManager.default.createDirectory(at: bulk, withIntermediateDirectories: false)
+        for index in 0..<64 {
+            try Data("api-bulk-\(index)".utf8).write(to: bulk.appendingPathComponent(String(format: "part-%04d.bin", index)))
+        }
+        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+            local: SlowProgressFileOperations(base: LocalFileOperations(), delay: 0.02, startupDelay: 1.5),
+            remote: RemotePaneLocationProvider(profiles: [])
+        ))
+        let pending = try await value("operation.copy", ["sources": [local(bulk)], "destination": local(output)])
+        guard let pendingID = pending["operationId"]?.stringValue else { throw smokeFailure("The bulk copy returned no id.") }
+        let control = try await value("operation.control", ["operationId": .string(pendingID), "action": "cancel"])
+        guard control["accepted"] == true else { throw smokeFailure("operation.control did not accept the cancellation.") }
+        let cancelled = try await finished(pendingID)
+        let copiedParts = (try? FileManager.default.contentsOfDirectory(atPath: output.appendingPathComponent("api-bulk").path).count) ?? 0
+        guard cancelled["state"] == "cancelled", copiedParts < 64 else {
+            throw smokeFailure("The bulk copy was not cancelled: \(cancelled.serializedString), \(copiedParts) parts copied.")
+        }
+        print("SMOKE ASSERT PASS: operation.control cancelled a pending copy (\(copiedParts) of 64 parts copied)")
+
+        // 9. Every call is in the audit log; turning the API off removes the endpoint and the indicator.
+        let entries = controller.auditLog.entries
+        guard entries.contains(where: { $0.method == "operation.trash" && $0.outcome == "permissionDenied" && $0.client == "api-smoke" }),
+              entries.contains(where: { $0.method == "operation.copy" && $0.outcome == "ok" && $0.target.contains("left-marker.txt") }),
+              let auditURL = controller.auditLog.fileURL, mode(auditURL.path) == 0o600,
+              auditURL.path.hasPrefix(ownedHome + "/") else {
+            throw smokeFailure("The audit log is missing calls or its file is not owner-only inside the smoke home.")
+        }
+        try setAutomation { $0.enabled = false }
+        try await wait("the endpoint to stop") {
+            !controller.isListening && !FileManager.default.fileExists(atPath: socketURL.path) && window.subtitle.isEmpty
+        }
+        guard (try? await call("app.state")) == nil else {
+            throw smokeFailure("The socket still answered after the API was turned off.")
+        }
+        print("SMOKE ASSERT PASS: audit log recorded the calls; disabling the API removed the socket and the indicator")
+    }
+
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
         if requestedPhase == .transferDestination {
@@ -2030,6 +2254,27 @@ private final class AppKitSmoke {
                     stopApplication()
                 } catch {
                     fail("Transfer-destination phase failed: \(error.localizedDescription)", timer: timer)
+                }
+            }
+            return
+        }
+        if requestedPhase == .api {
+            recordSmokePhase("api")
+            guard !isRunningAutomationAPISmoke else { return }
+            isRunningAutomationAPISmoke = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await runAutomationAPISmoke()
+                    finishSmokePhase()
+                    succeeded = true
+                    print("SMOKE PHASE PASS: api off by default, private socket, client indicator, navigation, listing, selection, refused mutations, queued copy, conflict policy, Trash confirmation, cancellation, audit log")
+                    fflush(stdout)
+                    timer.invalidate()
+                    utilityModalAutomationTimer?.invalidate()
+                    stopApplication()
+                } catch {
+                    fail("API phase failed: \(error.localizedDescription)", timer: timer)
                 }
             }
             return
