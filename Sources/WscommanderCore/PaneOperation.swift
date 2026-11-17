@@ -562,12 +562,9 @@ public struct PaneFileOperations: Sendable {
     ) async throws -> ArchiveCommitResult {
         while true {
             try Task.checkCancellation()
-            var metadata = stat()
-            let exists = lstat(archiveURL.path, &metadata) == 0
-            if !exists && errno != ENOENT {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            if exists {
+            // A decision to replace is about the file that has the name now, as it is now.
+            let existing = try localEngine.entryVersion(at: archiveURL)
+            if existing != nil {
                 switch await resolveConflict(PaneFileConflict(source: sourceReference, destination: .local(archiveURL))) {
                 case .skip, .skipAll, .keepBoth, .keepBothAll: return ArchiveCommitResult(created: false, skippedSymlinks: [])
                 case .replace, .replaceAll, .replaceAllOlder: try Task.checkCancellation()
@@ -576,7 +573,8 @@ public struct PaneFileOperations: Sendable {
             }
             let stagingURL = archiveURL.deletingLastPathComponent()
                 .appendingPathComponent(".wscommander-pack-\(UUID().uuidString).\(options.format.filenameExtension)")
-            defer { try? FileManager.default.removeItem(at: stagingURL) }
+            var ownsStaged = true
+            defer { if ownsStaged { try? FileManager.default.removeItem(at: stagingURL) } }
             // Sources that are removed afterwards are recorded now, before the writer reads them.
             var snapshots: [URL: LocalFileOperations.SourceSnapshot] = [:]
             if options.moveSources {
@@ -602,19 +600,14 @@ public struct PaneFileOperations: Sendable {
                 }
                 try Task.checkCancellation()
                 try verifyArchive(at: stagingURL, format: options.format)
-                let flags = exists ? 0 : UInt32(RENAME_EXCL)
-                let result = stagingURL.withUnsafeFileSystemRepresentation { sourcePath in
-                    archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
-                        guard let sourcePath, let destinationPath else { return Int32(-1) }
-                        return renamex_np(sourcePath, destinationPath, flags)
-                    }
-                }
-                if result == 0 {
+                // The archive replaces only the file the decision was about, in the state it had
+                // then; a name that was free must still be free.
+                ownsStaged = false
+                if try localEngine.install(stagingURL, at: archiveURL, replacing: existing) {
                     return ArchiveCommitResult(created: true, skippedSymlinks: creationResult.skippedSymlinks,
                                                sourceSnapshots: snapshots)
                 }
-                if errno == EEXIST { continue }
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                ownsStaged = true
             } catch ArchiveError.conflict {
                 // A path created after the existence check is resolved on the next loop before retry.
             }
@@ -1024,17 +1017,15 @@ public struct PaneFileOperations: Sendable {
         case (.remote(let id, let path), .local(let folder)):
             let target = folder.appendingPathComponent((path as NSString).lastPathComponent)
             let destination = PaneEntryReference.local(target)
-            let policy = try await remotePolicy(source, target: destination, callback: conflict)
+            // An occupied local name is asked about before anything happens on the server.
+            guard let approval = try await localDestination(target, source: source, conflict: conflict) else {
+                return CopyResult(reference: destination, skipped: true)
+            }
             let fs = try await remoteFileSystem(id)
             // A move removes its source afterwards: note what the listing shows before the download.
             let listed = move ? try await remoteEntry(path, fileSystem: fs) : nil
-            let out = try await performRemoteTransfer(source: source, destination: destination, policy: policy, callback: conflict) { policy in
-                try await fs.download(from: path, to: target, conflict: policy) { progress($0.bytesTransferred) }
-            }
-            if out == .completed && settings.verifyCopiesWithChecksum,
-               !(try await remoteFileMatchesLocal(path: path, localURL: target, fileSystem: fs)) {
-                throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the downloaded copy.", bundle: .main, comment: "Pane operation error."))
-            }
+            let out = try await download(path, to: target, as: approval, source: source, fileSystem: fs,
+                                         verifying: settings.verifyCopiesWithChecksum, conflict: conflict, progress: progress)
             return CopyResult(reference: destination, skipped: out == .skipped,
                               removeSource: { try await deleteRemote(path, fileSystem: fs, unchangedSince: listed) })
         case (.archive(let archiveURL, let path), .local(let folder)):
@@ -1146,6 +1137,61 @@ public struct PaneFileOperations: Sendable {
         let name = (path as NSString).lastPathComponent
         return try await fileSystem.list(path: (path as NSString).deletingLastPathComponent).first { $0.name == name }
     }
+
+    // MARK: Downloads from a remote
+
+    /// What a transfer may do with the local name it writes to.
+    private enum LocalDestination {
+        /// Nothing has the name; the transfer is published only while that is still so.
+        case free
+        /// The entry that had the name when the question was answered with Replace, as it was then.
+        case replacing(LocalFileOperations.EntryVersion)
+    }
+
+    /// Looks at the local name a transfer writes to and, when it is taken, asks. Nil means the
+    /// entry that has it is kept. A decision to replace is recorded with the entry as it is
+    /// before the question, which is what the user decides about.
+    private func localDestination(_ target: URL, source: PaneEntryReference,
+                                  conflict: ConflictResolver) async throws -> LocalDestination? {
+        guard let existing = try localEngine.entryVersion(at: target) else { return .free }
+        switch await conflict(PaneFileConflict(source: source, destination: .local(target))) {
+        case .skip, .skipAll, .keepBoth, .keepBothAll: return nil
+        case .replace, .replaceAll, .replaceAllOlder: return .replacing(existing)
+        case .cancelRemaining: throw CancellationError()
+        }
+    }
+
+    /// Downloads `remotePath` and publishes it as `target`. The file arrives under a staged name
+    /// in the target's folder and is published by the local engine: a free name must still be
+    /// free, and a file that is replaced must still be the file the decision was made about, in
+    /// the state it had then. Whatever took or changed the name during the transfer is not
+    /// overwritten: a name that was free is asked about, a replaced or changed file fails the item.
+    /// With `verifying`, the staged file is compared with the remote one before it is published.
+    private func download(_ remotePath: String, to target: URL, as destination: LocalDestination, source: PaneEntryReference,
+                          fileSystem: any RemoteFileSystem, verifying: Bool, conflict: ConflictResolver,
+                          progress: @escaping @Sendable (UInt64) -> Void) async throws -> RemoteTransferOutcome {
+        var destination = destination
+        if case .replacing(let approved) = destination, !approved.isRegularFile {
+            throw RemoteFileSystemError.conflict(target.path)
+        }
+        let staged = target.deletingLastPathComponent().appendingPathComponent(".wscommander-download-\(UUID().uuidString)")
+        var ownsStaged = true
+        defer { if ownsStaged { _ = unlink(staged.path) } }
+        _ = try await fileSystem.download(from: remotePath, to: staged, conflict: .fail) { progress($0.bytesTransferred) }
+        if verifying, !(try await remoteFileMatchesLocal(path: remotePath, localURL: staged, fileSystem: fileSystem)) {
+            throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the downloaded copy.", bundle: .main, comment: "Pane operation error."))
+        }
+        while true {
+            let approved: LocalFileOperations.EntryVersion? = if case .replacing(let version) = destination { version } else { nil }
+            // From here the staged name belongs to the engine, unless it reports the name as taken.
+            ownsStaged = false
+            if try localEngine.install(staged, at: target, replacing: approved) { return .completed }
+            ownsStaged = true
+            guard let next = try await localDestination(target, source: source, conflict: conflict) else { return .skipped }
+            destination = next
+        }
+    }
+
     /// Removes the remote source of a move after its download completed, unless the listing
     /// shows it differently (kind, size, modification time) than before the download.
     private func deleteRemote(_ path: String, fileSystem: any RemoteFileSystem, unchangedSince listed: RemoteEntry?) async throws {
@@ -1153,6 +1199,7 @@ public struct PaneFileOperations: Sendable {
         guard item == listed else { throw PaneOperationFailure.failed(Self.sourceChanged(path)) }
         try await fileSystem.delete(path: path, isDirectory: item?.isDirectory ?? false)
     }
+
     /// Removes the archive entry a move extracted. `version` is the archive file the entry was
     /// extracted from, recorded before the extraction: an archive replaced or changed since then
     /// (during a conflict decision, an upload, a queue pause) is left as it is.

@@ -203,6 +203,48 @@ final class FTPClientTests: XCTestCase {
         XCTAssertEqual(downloadReplacement, .completed)
         XCTAssertEqual(try Data(contentsOf: existing), original)
     }
+    /// The reviewed case: the user approved replacing a local file, and while RETR runs that
+    /// file is moved aside and another one is created under its name.
+    func testADownloadDoesNotReplaceALocalFileThatWasReplacedDuringTheTransfer() async throws {
+        let root = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { if root.path.hasPrefix("/tmp/wsc-ftp-") { try? FileManager.default.removeItem(at: root) } }
+        let local = root.appendingPathComponent("source"), aside = root.appendingPathComponent("approved-aside")
+        let swap: @Sendable () -> Void = {
+            guard rename(local.path, aside.path) == 0 else { return }
+            try? Data("NEW IRREPLACEABLE LOCAL DATA".utf8).write(to: local)
+        }
+        let server = try ScriptedFTPServer(beforeFileData: swap, files: ["/source": Data("REMOTE OLD".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+
+        // Through the pane layer, which records what the user approved.
+        try Data("APPROVED LOCAL OLD".utf8).write(to: local)
+        let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                              tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                  credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+        let report = await PaneFileOperations(remote: provider)
+            .perform(.copy([remote("/source")], to: .local(root)), resolveConflict: { _ in .replace })
+        await provider.disconnect(profileID: "profile")
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "NEW IRREPLACEABLE LOCAL DATA",
+                       "a file the user never saw was overwritten")
+        XCTAssertEqual(try String(contentsOf: aside, encoding: .utf8), "APPROVED LOCAL OLD")
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("the download reported \(report.items)") }
+
+        // And the client by itself, told to replace what is there when the download begins.
+        try FileManager.default.removeItem(at: aside)
+        try Data("APPROVED LOCAL OLD".utf8).write(to: local)
+        let client = try makeClient(port: port)
+        do {
+            _ = try await client.download(from: "/source", to: local, conflict: .replace)
+            XCTFail("the download replaced a file it was not told about")
+        } catch {}
+        await client.disconnect()
+        XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "NEW IRREPLACEABLE LOCAL DATA")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["approved-aside", "source"])
+    }
+
     func testCancelledUploadReplacementPreservesRemoteFileAndRemovesStage() async throws {
         let original = Data("previous remote content".utf8)
         let server = try ScriptedFTPServer(slowTransfers: true, files: ["/replace.bin": original])
@@ -1138,6 +1180,8 @@ private final class ScriptedFTPServer: @unchecked Sendable {
     private let mlsdSendsLISTFormat: Bool
     /// MLST answers 250 without a `type` fact.
     fileprivate let mlstOmitsType: Bool
+    /// Runs when a RETR is about to send the file's bytes.
+    fileprivate let beforeFileData: @Sendable () -> Void
     private var files: [String: Data]
     private var directories: Set<String> = ["/"]
     private var observedCommands: [String] = []
@@ -1165,6 +1209,7 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         turnsIntoFolderDuringUpload: Set<String> = [],
         mlsdSendsLISTFormat: Bool = false,
         mlstOmitsType: Bool = false,
+        beforeFileData: @escaping @Sendable () -> Void = {},
         directories: Set<String> = [],
         files: [String: Data] = [:]
     ) throws {
@@ -1184,6 +1229,7 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         self.turnsIntoFolderDuringUpload = turnsIntoFolderDuringUpload
         self.mlsdSendsLISTFormat = mlsdSendsLISTFormat
         self.mlstOmitsType = mlstOmitsType
+        self.beforeFileData = beforeFileData
         self.directories.formUnion(directories)
         self.files = files
         self.listener = try NWListener(using: .tcp, on: .any)
@@ -1562,6 +1608,7 @@ private final class ScriptedFTPConnection: @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             let dataConnection = await waitForDataConnection()
+            if directFile { server.beforeFileData() }
             var offset = 0
             while offset < data.count {
                 let count = min(server.isSlowTransfer() ? 4096 : 64 * 1024, data.count - offset)

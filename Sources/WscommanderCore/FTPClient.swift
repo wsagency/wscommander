@@ -81,12 +81,9 @@ public actor FTPClient: RemoteFileSystem {
             withIntermediateDirectories: true
         )
 
-        var destinationInfo = stat()
-        let destinationExists = lstat(destination.path, &destinationInfo) == 0
-        if destinationExists {
-            guard (destinationInfo.st_mode & S_IFMT) == S_IFREG else {
-                throw RemoteFileSystemError.conflict(destination.path)
-            }
+        // With `.replace`, the file that has the name now is the one this download may replace.
+        let existing = try RemoteDownload.existingFile(at: destination)
+        if existing != nil {
             switch conflict {
             case .skip:
                 return .skipped
@@ -95,8 +92,6 @@ public actor FTPClient: RemoteFileSystem {
             case .replace:
                 break
             }
-        } else if errno != ENOENT {
-            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
         }
 
         let staging = destination.deletingLastPathComponent()
@@ -145,17 +140,8 @@ public actor FTPClient: RemoteFileSystem {
                 throw RemoteFileSystemError.io(String(cString: strerror(errno)))
             }
             descriptor = -1
-            let renameFlags = destinationExists ? 0 : UInt32(RENAME_EXCL)
-            let result = staging.withUnsafeFileSystemRepresentation { sourcePath in
-                destination.withUnsafeFileSystemRepresentation { destinationPath in
-                    guard let sourcePath, let destinationPath else { return Int32(-1) }
-                    return renamex_np(sourcePath, destinationPath, renameFlags)
-                }
-            }
-            guard result == 0 else {
-                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
-            }
             complete = true
+            try RemoteDownload.publish(staging, as: destination, replacing: existing)
             return .completed
         } catch {
             if let dataTask {

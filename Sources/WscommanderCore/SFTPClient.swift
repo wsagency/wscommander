@@ -163,8 +163,15 @@ public actor SFTPClient: RemoteFileSystem {
             at: destination.deletingLastPathComponent(),
             withIntermediateDirectories: true
         )
-        let destinationExists = try prepareDownloadDestination(destination, conflict: conflict)
-        if conflict == .skip && destinationExists { return .skipped }
+        // With `.replace`, the file that has the name now is the one this download may replace.
+        let existing = try RemoteDownload.existingFile(at: destination)
+        if existing != nil {
+            switch conflict {
+            case .skip: return .skipped
+            case .fail: throw RemoteFileSystemError.conflict(destination.path)
+            case .replace: break
+            }
+        }
         let staging = destination.deletingLastPathComponent()
             .appendingPathComponent(".wscommander-download-\(UUID().uuidString)")
         var outputDescriptor = open(staging.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
@@ -201,17 +208,8 @@ public actor SFTPClient: RemoteFileSystem {
                 throw RemoteFileSystemError.io(String(cString: strerror(errno)))
             }
             outputDescriptor = -1
-            let renameFlags = destinationExists ? 0 : UInt32(RENAME_EXCL)
-            let result = staging.withUnsafeFileSystemRepresentation { stagedPath in
-                destination.withUnsafeFileSystemRepresentation { destinationPath in
-                    guard let stagedPath, let destinationPath else { return Int32(-1) }
-                    return renamex_np(stagedPath, destinationPath, renameFlags)
-                }
-            }
-            guard result == 0 else {
-                throw RemoteFileSystemError.io(String(cString: strerror(errno)))
-            }
             complete = true
+            try RemoteDownload.publish(staging, as: destination, replacing: existing)
             return .completed
         } catch {
             if error is CancellationError || Task.isCancelled {
@@ -872,26 +870,6 @@ public actor SFTPClient: RemoteFileSystem {
             throw RemoteFileSystemError.permissionDenied(url.path)
         }
         return descriptor
-    }
-
-    private func prepareDownloadDestination(_ url: URL, conflict: RemoteConflictPolicy) throws -> Bool {
-        var info = Darwin.stat()
-        if Darwin.lstat(url.path, &info) == 0 {
-            guard (info.st_mode & S_IFMT) == S_IFREG else {
-                throw RemoteFileSystemError.conflict(url.path)
-            }
-            switch conflict {
-            case .skip:
-                return true
-            case .fail:
-                throw RemoteFileSystemError.conflict(url.path)
-            case .replace:
-                return true
-            }
-        } else if errno != ENOENT {
-            throw RemoteFileSystemError.io(String(cString: strerror(errno)))
-        }
-        return false
     }
 
     private func commitUploadedFile(

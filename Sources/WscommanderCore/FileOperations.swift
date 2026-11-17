@@ -953,10 +953,12 @@ public struct LocalFileOperations: FileOperations {
 
     /// Swaps the staged sibling into place and removes the displaced entry. With
     /// `expected`, the destination must still be the entry the conflict decision was
-    /// made about — same device, inode, and type — immediately before the swap.
+    /// made about, in the state it was in then — same device, inode, and type, and the
+    /// same size and modification and change times — immediately before the swap, so
+    /// neither another entry under the name nor content written to it since is lost.
     /// Only a displaced non-directory is unlinked, also for a rename, which never
     /// replaces a folder. Anything unexpected is kept and returned as the backup
-    /// location. A tiny window between the final identity check and the swap syscall
+    /// location. A tiny window between the final check and the swap syscall
     /// is irreducible.
     private func commitReplacement(in directory: Int32, staged: String, destination: String,
                                    destinationURL: URL, expected: stat?) throws -> URL? {
@@ -971,7 +973,7 @@ public struct LocalFileOperations: FileOperations {
             }
             return nil
         }
-        if let expected, !sameIdentity(current, expected) {
+        if let expected, !sameContentVersion(current, expected) {
             throw OperationFailure.destinationChanged(destinationURL.path)
         }
 
@@ -1004,6 +1006,47 @@ public struct LocalFileOperations: FileOperations {
             return backupURL
         }
         return nil
+    }
+
+    /// A local entry as it was when a question about it was asked: identity, size, and
+    /// modification and change times.
+    struct EntryVersion: @unchecked Sendable {
+        fileprivate let info: stat
+        var isRegularFile: Bool { info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) }
+    }
+
+    /// The entry that has the name now, without following a symbolic link; nil when the name is free.
+    func entryVersion(at url: URL) throws -> EntryVersion? {
+        do { return EntryVersion(info: try fileStat(url)) }
+        catch let error as CorePOSIXError where error.code == ENOENT { return nil }
+    }
+
+    /// Publishes `staged`, a finished file in the destination's folder that something other than
+    /// this engine produced (a download, a new archive), under `destination`.
+    ///
+    /// `expected` is what the name held when the decision was made. Nil means the name was free:
+    /// the file is installed only if it still is, and false is returned when it is taken now, with
+    /// the staged file left for the caller. Otherwise it is the file the user agreed to replace:
+    /// it is replaced only while it is still that file in that state, so an entry that took its
+    /// name, or content written to it since, is never lost. From there on the staged name is not
+    /// the caller's any more: it is installed, removed when nothing was replaced, or, when the
+    /// displaced entry could not be removed, holds that entry, which the error names.
+    func install(_ staged: URL, at destination: URL, replacing expected: EntryVersion?) throws -> Bool {
+        guard let expected else {
+            if renameExclusive(staged, to: destination) == 0 { return true }
+            guard errno == EEXIST else { throw CorePOSIXError(code: errno, path: destination.path) }
+            return false
+        }
+        let backup: URL?
+        do {
+            guard expected.isRegularFile else { throw OperationFailure.typeMismatch }
+            backup = try commitReplacement(staged, to: destination, expected: expected.info)
+        } catch {
+            _ = staged.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } }
+            throw error
+        }
+        if let backup { throw OperationFailure.previousDestinationKept(backup.path) }
+        return true
     }
 
     /// Stages the source next to the destination and swaps it in. What was staged must be the
@@ -2357,12 +2400,14 @@ private enum OperationFailure: Error, LocalizedError {
     case typeMismatch
     case renameOntoFolder
     case destinationChanged(String)
+    case previousDestinationKept(String)
     case sourceChanged(String)
     case sourceItemsRetained(String)
 
     var errorDescription: String? {
         switch self {
         case .destinationChanged(let path): return String(localized: "The destination changed while the conflict decision was pending, so it was not replaced: \(path)", bundle: .main, comment: "File operation error when an overwrite target was replaced by another item before the overwrite.")
+        case .previousDestinationKept(let path): return String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(path).", bundle: .main, comment: "File operation item failure.")
         case .sourceChanged(let path): return String(localized: "The source changed during the transfer, so it was kept: \(path)", bundle: .main, comment: "File operation error when a move source no longer matches the item that was copied.")
         case .sourceItemsRetained(let path): return String(localized: "Some items were left in the source because they changed during the move: \(path)", bundle: .main, comment: "Partial move result when source entries changed or appeared after they were copied, so they were not removed.")
         case .typeMismatch: return String(localized: "A file and a folder with the same name cannot replace each other.", bundle: .main, comment: "File operation error when a conflict pairs a file with a folder.")

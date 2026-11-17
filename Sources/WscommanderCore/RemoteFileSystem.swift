@@ -326,6 +326,38 @@ public extension RemoteFileSystem {
     }
 }
 
+/// How the FTP and SFTP clients publish a downloaded file under its local name.
+enum RemoteDownload {
+    /// The regular file that has the local name, as it is now; nil when the name is free. Any
+    /// other kind of entry is a conflict that no policy replaces.
+    static func existingFile(at destination: URL) throws -> LocalFileOperations.EntryVersion? {
+        let existing: LocalFileOperations.EntryVersion?
+        do {
+            existing = try LocalFileOperations().entryVersion(at: destination)
+        } catch {
+            throw RemoteFileSystemError.io(error.localizedDescription)
+        }
+        guard existing?.isRegularFile != false else { throw RemoteFileSystemError.conflict(destination.path) }
+        return existing
+    }
+
+    /// Publishes the finished staged file. A name that was free must still be free, and a file
+    /// that is replaced must still be `existing`, the file the download was told to replace,
+    /// with nothing written to it since: a file that took the name during the transfer, or
+    /// newer content, is never overwritten. The staged file does not outlive the call.
+    static func publish(_ staging: URL, as destination: URL, replacing existing: LocalFileOperations.EntryVersion?) throws {
+        let installed: Bool
+        do {
+            installed = try LocalFileOperations().install(staging, at: destination, replacing: existing)
+        } catch {
+            throw RemoteFileSystemError.io(error.localizedDescription)
+        }
+        guard installed else {
+            _ = unlink(staging.path)
+            throw RemoteFileSystemError.conflict(destination.path)
+        }
+    }
+}
 
 /// Injectable password storage keyed by a profile identifier.
 public protocol RemoteCredentialStore: Sendable {

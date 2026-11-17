@@ -1,0 +1,284 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import WscommanderCore
+
+/// A download replaces only the local file the user approved replacing.
+final class RemoteTransferSafetyTests: XCTestCase {
+    private var fixture: AutomationFixture!
+    private let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)
+    private var destination: URL { fixture.right }
+    private var local: URL { destination.appendingPathComponent("remote.bin") }
+
+    override func setUpWithError() throws {
+        fixture = try AutomationFixture(self)
+    }
+
+    private func operations(_ remote: MemoryRemote) -> PaneFileOperations {
+        PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in remote }))
+    }
+
+    private func read(_ url: URL) -> String? { try? String(contentsOf: url, encoding: .utf8) }
+
+    private func text(_ files: [String: Data]) -> [String: String] { files.mapValues { String(decoding: $0, as: UTF8.self) } }
+
+    private func failure(_ report: PaneOperationReport, file: StaticString = #filePath, line: UInt = #line) -> String? {
+        guard case .failed(let reason)? = report.items.first?.outcome else {
+            XCTFail("the item did not fail: \(report)", file: file, line: line)
+            return nil
+        }
+        return reason
+    }
+
+    private func assertNoStagedFiles(in folder: URL, file: StaticString = #filePath, line: UInt = #line) throws {
+        let staged = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix(".wscommander-") }
+        XCTAssertEqual(staged, [], "a staged file was left behind", file: file, line: line)
+    }
+
+    private var copy: PaneOperation { .copy([.remote(profileID: "srv", path: "/remote.bin")], to: .local(destination)) }
+
+    // MARK: Approved overwrite of a local destination
+
+    /// The reviewed case: the user approves replacing a local file, and while the download runs
+    /// that file is moved aside and another one is created under its name.
+    func testADownloadDoesNotReplaceADestinationThatWasReplacedDuringTheTransfer() async throws {
+        try Data("APPROVED OLD".utf8).write(to: local)
+        let local = local, aside = destination.appendingPathComponent("approved-aside")
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)], duringDownload: {
+            precondition(rename(local.path, aside.path) == 0)
+            try! Data("NEW IRREPLACEABLE LOCAL DATA".utf8).write(to: local)
+        })
+
+        let report = await operations(remote).perform(copy, resolveConflict: { _ in .replace })
+
+        XCTAssertEqual(read(local), "NEW IRREPLACEABLE LOCAL DATA", "a file the user never saw was overwritten")
+        XCTAssertEqual(read(aside), "APPROVED OLD")
+        let reason = failure(report)
+        XCTAssertTrue(reason?.contains("remote.bin") == true, reason ?? "")
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// The same replacement while the conflict question is still open.
+    func testADownloadDoesNotReplaceADestinationThatWasReplacedWhileTheQuestionWasOpen() async throws {
+        try Data("APPROVED OLD".utf8).write(to: local)
+        let local = local, aside = destination.appendingPathComponent("approved-aside")
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)])
+
+        let report = await operations(remote).perform(copy, resolveConflict: { _ in
+            precondition(rename(local.path, aside.path) == 0)
+            try! Data("NEW IRREPLACEABLE LOCAL DATA".utf8).write(to: local)
+            return .replace
+        })
+
+        XCTAssertEqual(read(local), "NEW IRREPLACEABLE LOCAL DATA")
+        _ = failure(report)
+        try assertNoStagedFiles(in: destination)
+    }
+
+    func testADownloadStillReplacesTheDestinationThatWasApproved() async throws {
+        try Data("APPROVED OLD".utf8).write(to: local)
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)])
+        let asked = Counter()
+
+        let report = await operations(remote).perform(copy, resolveConflict: { _ in asked.increment(); return .replace })
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+        XCTAssertEqual(asked.value, 1)
+        XCTAssertEqual(read(local), "REMOTE")
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// A file that takes a free destination name during the download is a conflict to ask about.
+    func testAFileThatAppearsAtAFreeDestinationDuringADownloadIsAskedAbout() async throws {
+        let local = local
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)], duringDownload: {
+            try! Data("ARRIVED DURING THE DOWNLOAD".utf8).write(to: local)
+        })
+        let asked = Counter()
+
+        let report = await operations(remote).perform(copy, resolveConflict: { _ in asked.increment(); return .skip })
+
+        XCTAssertEqual(asked.value, 1)
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
+        XCTAssertEqual(read(local), "ARRIVED DURING THE DOWNLOAD")
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// The destination keeps its inode but is written to while the download runs: the user
+    /// approved replacing the file as it was.
+    func testADownloadDoesNotReplaceADestinationThatWasModifiedDuringTheTransfer() async throws {
+        try Data("APPROVED OLD".utf8).write(to: local)
+        let local = local
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)], duringDownload: {
+            let handle = try! FileHandle(forWritingTo: local)
+            try! handle.write(contentsOf: Data("NEWER WORK!!".utf8))
+            try! handle.close()
+        })
+
+        let report = await operations(remote).perform(copy, resolveConflict: { _ in .replace })
+
+        XCTAssertEqual(read(local), "NEWER WORK!!", "content written after the approval was overwritten")
+        _ = failure(report)
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// The same through the real SFTP client and `/usr/libexec/sftp-server`.
+    func testAnSFTPDownloadDoesNotReplaceADestinationThatWasReplacedDuringTheTransfer() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path), "\(server.path) is unavailable")
+        let remoteRoot = fixture.left
+        let source = remoteRoot.appendingPathComponent("remote.bin")
+        try Data(repeating: 65, count: 1_048_576).write(to: source)
+        try Data("APPROVED OLD".utf8).write(to: local)
+        let profile = RemoteConnectionProfile(id: "srv", host: "127.0.0.1", username: "fixture", protocolKind: .sftp,
+                                              initialPath: remoteRoot.path)
+        let local = local, aside = destination.appendingPathComponent("approved-aside")
+        let swapped = Counter()
+        let swap: @Sendable () -> Void = {
+            guard swapped.increment() == 1 else { return }
+            precondition(rename(local.path, aside.path) == 0)
+            try! Data("NEW IRREPLACEABLE LOCAL DATA".utf8).write(to: local)
+        }
+
+        // Through the pane layer, which records what the user approved.
+        let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", remoteRoot.path]))
+        let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+        let report = await operations.perform(.copy([.remote(profileID: "srv", path: source.path)], to: .local(destination)),
+                                              resolveConflict: { _ in .replace },
+                                              progress: { if $0.bytesCopied > 0 { swap() } })
+        await client.disconnect()
+        XCTAssertEqual(swapped.value > 0, true, "the download reported no progress")
+        XCTAssertEqual(read(local), "NEW IRREPLACEABLE LOCAL DATA", "a file the user never saw was overwritten")
+        _ = failure(report)
+        try assertNoStagedFiles(in: destination)
+
+        // And the client by itself, told to replace what is there when the download begins.
+        try FileManager.default.removeItem(at: aside)
+        try Data("APPROVED OLD".utf8).write(to: local)
+        let direct = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", remoteRoot.path]))
+        let again = Counter()
+        do {
+            _ = try await direct.download(from: source.path, to: local, conflict: .replace) { progress in
+                guard progress.bytesTransferred > 0, again.increment() == 1 else { return }
+                precondition(rename(local.path, aside.path) == 0)
+                try! Data("NEW IRREPLACEABLE LOCAL DATA".utf8).write(to: local)
+            }
+            XCTFail("the download replaced a file it was not told about")
+        } catch {}
+        await direct.disconnect()
+        XCTAssertEqual(read(local), "NEW IRREPLACEABLE LOCAL DATA")
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// Pack onto an existing archive the user agreed to replace, which is replaced while the new
+    /// archive is being written.
+    func testPackDoesNotReplaceAnArchiveThatWasReplacedWhileItWasWritten() async throws {
+        let archive = destination.appendingPathComponent("packed.zip"), aside = destination.appendingPathComponent("approved-aside.zip")
+        try Data("APPROVED OLD ARCHIVE".utf8).write(to: archive)
+        let source = fixture.left.appendingPathComponent("big.bin")
+        try Data(repeating: 7, count: 2 * 1024 * 1024).write(to: source)
+        let once = Counter()
+
+        let report = await PaneFileOperations(remote: RemotePaneLocationProvider(profiles: []))
+            .perform(.pack([.local(source)], named: "packed", into: .local(destination)),
+                     resolveConflict: { _ in .replace },
+                     progress: { _ in
+                         guard once.increment() == 1 else { return }
+                         precondition(rename(archive.path, aside.path) == 0)
+                         try! Data("NEW IRREPLACEABLE ARCHIVE".utf8).write(to: archive)
+                     })
+
+        XCTAssertGreaterThan(once.value, 0, "the archive writer reported no progress")
+        XCTAssertEqual(read(archive), "NEW IRREPLACEABLE ARCHIVE", "a file the user never saw was overwritten")
+        XCTAssertEqual(read(aside), "APPROVED OLD ARCHIVE")
+        _ = failure(report)
+        try assertNoStagedFiles(in: destination)
+    }
+}
+
+private final class Counter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+    @discardableResult func increment() -> Int { lock.lock(); defer { lock.unlock() }; count += 1; return count }
+}
+
+/// A remote folder kept in memory. Its rename refuses an occupied name, as SFTP's does, and its
+/// download obeys the conflict policy for the local file like the real clients.
+private actor MemoryRemote: RemoteFileSystem {
+    private(set) var files: [String: Data]
+    private(set) var renames = 0
+    private(set) var downloadsStarted = 0
+    private let duringDownload: @Sendable () -> Void
+    /// Files another client writes once a download's data has been sent.
+    private let writtenByOthersAfterDownload: [String: Data]
+    /// Bytes another client appends, through a handle it holds, to the file that was downloaded.
+    private let appendedToSourceAfterDownload: Data?
+    private let downloadFailure: RemoteFileSystemError?
+    private let downloadWaitsForCancellation: Bool
+    private let renameFailure: RemoteFileSystemError?
+
+    init(files: [String: Data], duringDownload: @escaping @Sendable () -> Void = {},
+         writtenByOthersAfterDownload: [String: Data] = [:], appendedToSourceAfterDownload: Data? = nil,
+         downloadFailure: RemoteFileSystemError? = nil, downloadWaitsForCancellation: Bool = false,
+         renameFailure: RemoteFileSystemError? = nil) {
+        self.files = files
+        self.duringDownload = duringDownload
+        self.writtenByOthersAfterDownload = writtenByOthersAfterDownload
+        self.appendedToSourceAfterDownload = appendedToSourceAfterDownload
+        self.downloadFailure = downloadFailure
+        self.downloadWaitsForCancellation = downloadWaitsForCancellation
+        self.renameFailure = renameFailure
+    }
+
+    func list(path: String) async throws -> [RemoteEntry] {
+        files.filter { ($0.key as NSString).deletingLastPathComponent == path }.map {
+            RemoteEntry(name: ($0.key as NSString).lastPathComponent, isDirectory: false, isSymlink: false,
+                        size: UInt64($0.value.count), modified: Date(timeIntervalSince1970: 1_700_000_000), permissions: nil)
+        }
+    }
+
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        guard let data = files[remotePath] else { throw RemoteFileSystemError.notFound(remotePath) }
+        downloadsStarted += 1
+        if FileManager.default.fileExists(atPath: localURL.path) {
+            if conflict == .skip { return .skipped }
+            if conflict == .fail { throw RemoteFileSystemError.conflict(localURL.path) }
+        }
+        if downloadWaitsForCancellation { try await Task.sleep(nanoseconds: 60_000_000_000) }
+        duringDownload()
+        if FileManager.default.fileExists(atPath: localURL.path), conflict == .fail {
+            throw RemoteFileSystemError.conflict(localURL.path)
+        }
+        for (path, data) in writtenByOthersAfterDownload { files[path] = data }
+        if let appendedToSourceAfterDownload { files[remotePath] = data + appendedToSourceAfterDownload }
+        if let downloadFailure { throw downloadFailure }
+        try data.write(to: localURL, options: .atomic)
+        progress(RemoteTransferProgress(path: remotePath, bytesTransferred: UInt64(data.count), totalBytes: UInt64(data.count)))
+        return .completed
+    }
+
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        files[remotePath] = try Data(contentsOf: localURL)
+        return .completed
+    }
+
+    func makeDirectory(path: String) async throws {}
+
+    func delete(path: String, isDirectory: Bool) async throws {
+        guard files.removeValue(forKey: path) != nil else { throw RemoteFileSystemError.notFound(path) }
+    }
+
+    func rename(from sourcePath: String, to destinationPath: String) async throws {
+        if let renameFailure { throw renameFailure }
+        guard let data = files[sourcePath] else { throw RemoteFileSystemError.notFound(sourcePath) }
+        guard files[destinationPath] == nil else { throw RemoteFileSystemError.conflict(destinationPath) }
+        files[sourcePath] = nil
+        files[destinationPath] = data
+        renames += 1
+    }
+
+    func disconnect() async {}
+}
