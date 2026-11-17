@@ -8919,6 +8919,8 @@ private func runPaneRestoreEligibilitySmoke(root: URL, kept: URL) throws {
     defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
     let lockedPane = makePane("restore-locked-smoke", [.local(locked)])
     try settle(lockedPane, "The unreadable restored folder did not finish loading.")
+    // A volume-capacity update arriving after the error recomposes the status; it must keep the listing error.
+    lockedPane.updateStatus()
     guard lockedPane.navigation.location == .local(locked), lockedPane.currentStatusText.contains(locked.path) else {
         throw smokeError("An unreadable but existing restored folder moved the pane: location=\(lockedPane.navigation.location.displayString), status=\(lockedPane.currentStatusText).")
     }
