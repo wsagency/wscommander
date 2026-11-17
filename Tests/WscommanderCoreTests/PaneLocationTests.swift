@@ -825,6 +825,169 @@ final class PaneLocationTests: XCTestCase {
         let disconnects = await created[0].disconnectCount
         XCTAssertEqual(disconnects, 1)
     }
+
+    // MARK: Sessions held across an explicit Disconnect
+
+    func testReplaceAfterDisconnectDuringLateConflictDoesNotRestartSFTPOrOverwrite() async throws {
+        let executable = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            throw XCTSkip("/usr/libexec/sftp-server is unavailable")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let remote = root.appendingPathComponent("remote", isDirectory: true)
+        try FileManager.default.createDirectory(at: remote, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("payload")
+        try Data("uploaded after Disconnect".utf8).write(to: source)
+        let profile = RemoteConnectionProfile(id: "late-conflict-sftp", host: "127.0.0.1", username: "test",
+                                              protocolKind: .sftp, initialPath: remote.path)
+        let transport = SFTPProcessTransport(executableURL: executable, arguments: ["-d", remote.path])
+        let client = SFTPClient(profile: profile, transport: transport)
+        let fileSystem = LateConflictRemoteFileSystem(client: client)
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in fileSystem }
+        try await provider.connect(profileID: profile.id)
+        // The user disconnects while the late-conflict sheet is open, then chooses Replace.
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider), resolveConflict: { _ in
+            await provider.disconnect(profileID: profile.id)
+            return .replace
+        })
+        let id = await queue.enqueue(.copy([.local(source)], to: .remote(profileID: profile.id, path: remote.path)))
+        await queue.waitUntilFinished(id)
+        defer { Task { await client.disconnect() } }
+
+        let row = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(row?.state, .failed(String(localized: "Operation failed", bundle: .main, comment: "Queued operation state.")))
+        XCTAssertTrue(Self.failureMessages(row?.report).contains { $0.contains("Remote location disconnected.") },
+                      "\(String(describing: row?.report))")
+        XCTAssertTrue(transport.isTerminated, "The retry restarted the SFTP transport after Disconnect.")
+        let state = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(state, .disconnected)
+        XCTAssertEqual(try Data(contentsOf: remote.appendingPathComponent("payload")), Data("existing".utf8))
+        let leftovers = try FileManager.default.contentsOfDirectory(atPath: remote.path).filter { $0.contains(".wscommander-upload-") }
+        XCTAssertEqual(leftovers, [])
+    }
+
+    func testQueuedRemoteOperationsAfterDisconnectFailWithoutReconnecting() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let first = root.appendingPathComponent("first.txt"), second = root.appendingPathComponent("second.txt")
+        try Data("first".utf8).write(to: first)
+        try Data("second".utf8).write(to: second)
+        let profile = RemoteConnectionProfile(id: "queued-after-disconnect", host: "example.test", username: "user", protocolKind: .sftp)
+        let fileSystem = RestartingRemoteFileSystem(lateConflicts: ["/dest/first.txt"])
+        let factory = CountingFactory()
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in await factory.make(fileSystem) }
+        try await provider.connect(profileID: profile.id)
+        let conflictGate = AsyncTestGate()
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider), resolveConflict: { _ in
+            await conflictGate.enterAndWait()
+            return .replace
+        })
+        let firstID = await queue.enqueue(.copy([.local(first)], to: .remote(profileID: profile.id, path: "/dest")))
+        let secondID = await queue.enqueue(.copy([.local(second)], to: .remote(profileID: profile.id, path: "/dest")))
+        await conflictGate.waitUntilEntered()
+        await provider.disconnect(profileID: profile.id)
+        await conflictGate.release()
+        await queue.waitUntilFinished(firstID)
+        await queue.waitUntilFinished(secondID)
+
+        let rows = await queue.paneSnapshot()?.operations ?? []
+        for id in [firstID, secondID] {
+            let row = rows.first { $0.id == id }
+            XCTAssertEqual(row?.state, .failed(String(localized: "Operation failed", bundle: .main, comment: "Queued operation state.")))
+            XCTAssertTrue(Self.failureMessages(row?.report).contains { $0.contains("Remote location disconnected.") },
+                          "\(String(describing: row?.report))")
+        }
+        let restarts = await fileSystem.restarts, files = await fileSystem.files, created = await factory.count
+        XCTAssertEqual(restarts, 0, "A remote call after Disconnect restarted the transport.")
+        XCTAssertEqual(files["/dest/first.txt"], Data("existing".utf8))
+        XCTAssertNil(files["/dest/second.txt"])
+        XCTAssertEqual(created, 1)
+        let state = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(state, .disconnected)
+    }
+
+    func testInFlightRemoteTransferStopsAtDisconnectAfterTheCurrentFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tree = root.appendingPathComponent("tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: true)
+        try Data("one".utf8).write(to: tree.appendingPathComponent("one.txt"))
+        try Data("two".utf8).write(to: tree.appendingPathComponent("two.txt"))
+        let archiveURL = root.appendingPathComponent("tree.tar")
+        _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar",
+                                       arguments: ["-cf", archiveURL.path, "--disable-copyfile", "-C", root.path, "tree"])
+        let profile = RemoteConnectionProfile(id: "in-flight-disconnect", host: "example.test", username: "user", protocolKind: .sftp)
+        let uploadGate = AsyncTestGate()
+        let fileSystem = RestartingRemoteFileSystem(firstUploadGate: uploadGate)
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in fileSystem }
+        try await provider.connect(profileID: profile.id)
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider), resolveConflict: { _ in .cancelRemaining })
+        // Extracting an archive folder to a remote pane uploads every file through one captured session.
+        let id = await queue.enqueue(.copy([.archive(archiveURL: archiveURL, path: "tree")], to: .remote(profileID: profile.id, path: "/dest")))
+        await uploadGate.waitUntilEntered()
+        let disconnecting = Task { await provider.disconnect(profileID: profile.id) }
+        while await provider.connectionState(profileID: profile.id) != .disconnected { await Task.yield() }
+        await uploadGate.release()
+        await disconnecting.value
+        await queue.waitUntilFinished(id)
+
+        let row = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(row?.state, .failed(String(localized: "Operation failed", bundle: .main, comment: "Queued operation state.")))
+        XCTAssertTrue(Self.failureMessages(row?.report).contains { $0.contains("Remote location disconnected.") },
+                      "\(String(describing: row?.report))")
+        let restarts = await fileSystem.restarts, files = await fileSystem.files, events = await fileSystem.events
+        XCTAssertEqual(restarts, 0, "A remote call after Disconnect restarted the transport: \(events)")
+        XCTAssertEqual(files.count, 1, "Only the file in flight at Disconnect may be published: \(events)")
+        XCTAssertEqual(events.last, "disconnect", "The transport closed under an in-flight transfer: \(events)")
+    }
+
+    func testConnectAfterDisconnectUsesAFreshSessionAndTheOldOneStaysClosed() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("after-connect.txt")
+        try Data("after connect".utf8).write(to: source)
+        let profile = RemoteConnectionProfile(id: "reconnect", host: "example.test", username: "user", protocolKind: .sftp)
+        let factory = CountingFactory()
+        let generations = [RestartingRemoteFileSystem(), RestartingRemoteFileSystem()]
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in
+            await factory.make(generations[min(await factory.count, 1)])
+        }
+        try await provider.connect(profileID: profile.id)
+        let held = try await provider.sessionForOperation(profileID: profile.id, profile: profile)
+        await provider.disconnect(profileID: profile.id)
+        try await provider.connect(profileID: profile.id)
+
+        let state = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(state, .connected)
+        _ = try await provider.list(.remote(profileID: profile.id, path: "/"))
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider))
+        let id = await queue.enqueue(.copy([.local(source)], to: .remote(profileID: profile.id, path: "/dest")))
+        await queue.waitUntilFinished(id)
+        let row = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(row?.state, .completed)
+        let uploaded = await generations[1].files["/dest/after-connect.txt"]
+        XCTAssertEqual(uploaded, Data("after connect".utf8))
+
+        // A session handed out before Disconnect belongs to the closed generation, even after a new Connect.
+        do {
+            _ = try await held.list(path: "/")
+            XCTFail("A session from before Disconnect reached the remote after reconnecting.")
+        } catch RemoteFileSystemError.connectionLost(let reason) {
+            XCTAssertEqual(reason, "Remote location disconnected.")
+        }
+        let oldRestarts = await generations[0].restarts
+        XCTAssertEqual(oldRestarts, 0)
+        let created = await factory.count
+        XCTAssertEqual(created, 2)
+    }
+
+    private static func failureMessages(_ report: PaneOperationReport?) -> [String] {
+        (report?.items ?? []).compactMap { if case .failed(let message) = $0.outcome { message } else { nil } }
+    }
 }
 
 private func makePackQueue(resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining }) -> FileOperationQueue {
@@ -950,4 +1113,102 @@ private actor DisconnectRecordingRemoteFileSystem: RemoteFileSystem {
         disconnectCount += 1
         await disconnectGate?.enterAndWait()
     }
+}
+
+private actor CountingFactory {
+    private(set) var count = 0
+    func make(_ fileSystem: any RemoteFileSystem) -> any RemoteFileSystem {
+        count += 1
+        return fileSystem
+    }
+}
+
+/// Like `SFTPClient`, reopens a closed transport on the next call; `restarts` counts those reopenings.
+private actor RestartingRemoteFileSystem: RemoteFileSystem {
+    private(set) var files: [String: Data] = [:]
+    private(set) var directories: Set<String> = ["/", "/dest"]
+    private(set) var events: [String] = []
+    private(set) var restarts = 0
+    private var closed = false
+    private var lateConflicts: Set<String>
+    private let firstUploadGate: AsyncTestGate?
+    private var uploads = 0
+
+    init(lateConflicts: Set<String> = [], firstUploadGate: AsyncTestGate? = nil) {
+        self.lateConflicts = lateConflicts
+        self.firstUploadGate = firstUploadGate
+    }
+
+    private func use(_ event: String) {
+        if closed { closed = false; restarts += 1; events.append("restart") }
+        events.append(event)
+    }
+
+    func list(path: String) async throws -> [RemoteEntry] {
+        use("list \(path)")
+        let parent = RemotePaneLocationProvider.normalize(path)
+        func child(_ item: String) -> String? {
+            (item as NSString).deletingLastPathComponent == parent && item != parent ? (item as NSString).lastPathComponent : nil
+        }
+        return directories.compactMap(child).map { RemoteEntry(name: $0, isDirectory: true, isSymlink: false, size: nil, modified: nil, permissions: nil) }
+            + files.keys.compactMap(child).map { RemoteEntry(name: $0, isDirectory: false, isSymlink: false, size: nil, modified: nil, permissions: nil) }
+    }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        use("download \(remotePath)")
+        guard let data = files[remotePath] else { throw RemoteFileSystemError.notFound(remotePath) }
+        try data.write(to: localURL)
+        return .completed
+    }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        use("upload \(remotePath)")
+        uploads += 1
+        if uploads == 1, let firstUploadGate { await firstUploadGate.enterAndWait() }
+        if lateConflicts.remove(remotePath) != nil { files[remotePath] = Data("existing".utf8) }
+        if files[remotePath] != nil {
+            switch conflict {
+            case .fail: throw RemoteFileSystemError.conflict(remotePath)
+            case .skip: return .skipped
+            case .replace: break
+            }
+        }
+        files[remotePath] = try Data(contentsOf: localURL)
+        events.append("uploaded \(remotePath)")
+        return .completed
+    }
+    func makeDirectory(path: String) async throws { use("mkdir \(path)"); directories.insert(path) }
+    func delete(path: String, isDirectory: Bool) async throws {
+        use("delete \(path)")
+        if isDirectory { directories.remove(path) } else { files[path] = nil }
+    }
+    func rename(from sourcePath: String, to destinationPath: String) async throws {
+        use("rename \(sourcePath)")
+        files[destinationPath] = files.removeValue(forKey: sourcePath)
+    }
+    func disconnect() async { closed = true; events.append("disconnect") }
+}
+
+/// Creates the destination on the first upload, after the pre-transfer conflict check, as another client might.
+private actor LateConflictRemoteFileSystem: RemoteFileSystem {
+    private let client: SFTPClient
+    private var firstUpload = true
+    init(client: SFTPClient) { self.client = client }
+    func list(path: String) async throws -> [RemoteEntry] { try await client.list(path: path) }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        try await client.download(from: remotePath, to: localURL, conflict: conflict, progress: progress)
+    }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        if firstUpload {
+            firstUpload = false
+            try Data("existing".utf8).write(to: URL(fileURLWithPath: remotePath))
+        }
+        return try await client.upload(from: localURL, to: remotePath, conflict: conflict, progress: progress)
+    }
+    func makeDirectory(path: String) async throws { try await client.makeDirectory(path: path) }
+    func delete(path: String, isDirectory: Bool) async throws { try await client.delete(path: path, isDirectory: isDirectory) }
+    func rename(from sourcePath: String, to destinationPath: String) async throws { try await client.rename(from: sourcePath, to: destinationPath) }
+    func disconnect() async { await client.disconnect() }
 }
