@@ -38,7 +38,8 @@ public enum AutomationMethod: String, CaseIterable, Sendable {
 
     public struct Descriptor: Sendable {
         public let tier: AutomationTier
-        /// Whether the method removes or replaces existing data as its purpose.
+        /// Whether the method can remove or replace existing data: the most it can do with every
+        /// permission granted and any answer to a conflict, not what the current settings allow.
         public let destructive: Bool
         /// Whether repeating the call with the same arguments has no further effect.
         public let idempotent: Bool
@@ -237,7 +238,7 @@ public enum AutomationMethod: String, CaseIterable, Sendable {
                               object(["sources": array("Entries to copy.", of: typedPath("A source entry."), maxItems: 5000),
                                       "destination": typedPath("The destination folder."),
                                       "name": name, "onConflict": onConflict], required: ["sources", "destination"]),
-                              openWorld: true),
+                              destructive: true, openWorld: true),
         .operationMove: entry(.mutating, tool: "move", title: "Move",
                               "Queue a move of files or folders into a destination folder and return an operationId immediately. A source is removed only after it was transferred completely.",
                               object(["sources": array("Entries to move.", of: typedPath("A source entry."), maxItems: 5000),
@@ -248,11 +249,11 @@ public enum AutomationMethod: String, CaseIterable, Sendable {
                                 "Queue a rename of one entry within its folder and return an operationId. An entry that already has the new name is a conflict (see onConflict) and is never replaced without a decision.",
                                 object(["path": typedPath("The entry to rename."), "newName": name, "onConflict": onConflict],
                                        required: ["path", "newName"]),
-                                openWorld: true),
+                                destructive: true, openWorld: true),
         .operationMkdir: entry(.mutating, tool: "create_directory", title: "Create Directory",
                                "Queue the creation of a folder and return an operationId.",
                                object(["parent": typedPath("The folder to create it in."), "name": name], required: ["parent", "name"]),
-                               openWorld: true),
+                               destructive: true, openWorld: true),
         .operationPack: entry(.mutating, tool: "pack", title: "Pack Archive",
                               "Queue packing local files or folders into a new archive in a local folder and return an operationId. Sources are kept.",
                               object(["sources": array("Local entries to pack.", of: typedPath("A local entry."), maxItems: 5000),
@@ -260,14 +261,16 @@ public enum AutomationMethod: String, CaseIterable, Sendable {
                                       "name": name,
                                       "format": choice("Archive format (default zip). Formats other than zip and tar depend on the system archiver.", AutomationArchive.packFormats.map(\.rawValue)),
                                       "compression": choice("ZIP compression (default deflate).", ["deflate", "store"]),
-                                      "onConflict": onConflict], required: ["sources", "destination", "name"])),
+                                      "onConflict": onConflict], required: ["sources", "destination", "name"]),
+                              destructive: true),
         .operationExtract: entry(.mutating, tool: "extract", title: "Extract Archives",
                                  "Queue extracting whole local archive files into a folder and return an operationId.",
                                  object(["archives": array("Local archive files.", of: typedPath("A local archive file."), maxItems: 1000),
                                          "destination": typedPath("The destination folder."),
                                          "separateSubdirectories": boolean("Extract each archive into a subfolder named after it (default false)."),
                                          "fileMask": string("Wildcard patterns of entries to extract, separated by ';' (default *).", minLength: 1, maxLength: 1024),
-                                         "onConflict": onConflict], required: ["archives", "destination"])),
+                                         "onConflict": onConflict], required: ["archives", "destination"]),
+                                 destructive: true),
         .operationTrash: entry(.mutating, tool: "trash", title: "Move to Trash",
                                "Ask to move local files or folders to the macOS Trash. Unless the user enabled destructive operations without confirmation, WS Commander shows a confirmation sheet and this returns state awaitingConfirmation; poll get_operation.",
                                object(["paths": array("Local entries to trash.", of: typedPath("A local entry."), maxItems: 5000)],

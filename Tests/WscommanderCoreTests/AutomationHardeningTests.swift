@@ -431,6 +431,23 @@ final class AutomationHardeningTests: XCTestCase {
         }
         XCTAssertEqual(final, "cancelled", "a search does not outlive the connection that started it")
     }
+
+    // MARK: MCP hints
+
+    func testToolsThatCanReplaceDataAreAnnotatedDestructive() throws {
+        let hints = Dictionary(uniqueKeysWithValues: AutomationMethod.toolMethods.compactMap { method -> (String, JSONValue)? in
+            guard let tool = MCPProtocol.tool(for: method, version: "2025-11-25"),
+                  let name = tool["name"]?.stringValue, let annotations = tool["annotations"] else { return nil }
+            return (name, annotations)
+        })
+        for name in ["copy", "move", "rename", "create_directory", "pack", "extract", "trash", "delete", "run_command"] {
+            XCTAssertEqual(hints[name]?["destructiveHint"], true, "\(name) can replace or remove existing data")
+            XCTAssertEqual(hints[name]?["readOnlyHint"], false, name)
+        }
+        for name in ["get_state", "list_directory", "navigate_pane", "select_entries", "control_operation"] {
+            XCTAssertEqual(hints[name]?["destructiveHint"], false, name)
+        }
+    }
 }
 
 /// A remote file system whose rename refuses an occupied name, as SFTP's does.
