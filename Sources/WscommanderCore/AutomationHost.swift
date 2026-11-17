@@ -206,12 +206,13 @@ public struct AutomationLiveOperation: Sendable {
 
 public enum AutomationSubmission: Sendable {
     case pane(PaneOperation)
-    case trash(id: UUID, urls: [URL])
+    /// `protecting` is checked again for each item immediately before it is moved to the Trash.
+    case trash(id: UUID, urls: [URL], protecting: ProtectedLocations)
 
     public var id: UUID {
         switch self {
         case .pane(let operation): operation.id
-        case .trash(let id, _): id
+        case .trash(let id, _, _): id
         }
     }
 }

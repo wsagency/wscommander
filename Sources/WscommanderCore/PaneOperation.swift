@@ -48,11 +48,15 @@ public struct PaneOperation: Sendable {
     public let packOptions: ArchivePackOptions
     public let unpackOptions: ArchiveUnpackOptions
     public let conflictPolicy: PaneConflictPolicy
+    /// Set for automation API operations: a local source that is renamed, moved, or deleted is
+    /// checked against these locations again immediately before it is touched.
+    public let protectedLocations: ProtectedLocations?
     public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil,
                 compressionMethod: ArchiveCompressionMethod = .deflate, settings: OperationSettings = .init(),
                 packOptions: ArchivePackOptions = ArchivePackOptions(),
                 unpackOptions: ArchiveUnpackOptions = ArchiveUnpackOptions(),
-                conflictPolicy: PaneConflictPolicy = .ask) {
+                conflictPolicy: PaneConflictPolicy = .ask,
+                protectedLocations: ProtectedLocations? = nil) {
         self.id = id
         self.kind = kind
         self.sources = sources
@@ -63,16 +67,25 @@ public struct PaneOperation: Sendable {
         self.packOptions = packOptions
         self.unpackOptions = unpackOptions
         self.conflictPolicy = conflictPolicy
+        self.protectedLocations = protectedLocations
     }
     public func withSettings(_ settings: OperationSettings) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
-             packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy)
+             packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
+             protectedLocations: protectedLocations)
     }
     public func withConflictPolicy(_ conflictPolicy: PaneConflictPolicy) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
-             packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy)
+             packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
+             protectedLocations: protectedLocations)
+    }
+    public func protecting(_ protectedLocations: ProtectedLocations) -> Self {
+        Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
+             compressionMethod: compressionMethod, settings: settings,
+             packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
+             protectedLocations: protectedLocations)
     }
     /// Copies sources into `destination`; a `name` gives the single source a new name there.
     public static func copy(_ sources: [PaneEntryReference], to destination: PaneLocation, named name: String? = nil) -> Self {
@@ -209,6 +222,7 @@ public struct PaneFileOperations: Sendable {
                 guard let source = operation.sources.first, let name = operation.name else { return unsupported(operation, String(localized: "Missing source or destination name", bundle: .main, comment: "Pane operation error.")) }
                 switch source {
                 case .local(let url):
+                    try operation.protectedLocations?.validate(url)
                     let target = url.deletingLastPathComponent().appendingPathComponent(name)
                     // The same engine path as a same-folder move: an occupied name is a conflict, a
                     // folder merges into an existing folder, and Overwrite never removes a folder.
@@ -287,7 +301,9 @@ public struct PaneFileOperations: Sendable {
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
                     switch source {
-                    case .local(let url): try FileManager.default.removeItem(at: url)
+                    case .local(let url):
+                        try operation.protectedLocations?.validate(url)
+                        try FileManager.default.removeItem(at: url)
                     case .remote(let id, let path):
                         // RemoteEntry metadata determines directory-ness without converting the reference to a URL.
                         let parent = (path as NSString).deletingLastPathComponent
@@ -388,6 +404,9 @@ public struct PaneFileOperations: Sendable {
                 })
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
+                    if operation.kind == .move, case .local(let url) = source {
+                        try operation.protectedLocations?.validate(url)
+                    }
                     var targetDestination = destination
                     if operation.kind == .extractFromArchive,
                        operation.unpackOptions.separateSubdirectories,

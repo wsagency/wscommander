@@ -319,8 +319,9 @@ final class AutomationController: AutomationHost {
             switch submission {
             case .pane(let operation):
                 app.run(operation, presentsSummary: false) { events.finished(.pane($0)) }
-            case .trash(let id, let urls):
-                app.run(.trash(sources: urls), id: id, presentsSummary: false, onReport: { events.finished(.file($0)) })
+            case .trash(let id, let urls, let protecting):
+                app.run(.trash(sources: urls, protecting: protecting), id: id, presentsSummary: false,
+                        onReport: { events.finished(.file($0)) })
             }
         }
         let sources: [PaneEntryReference]
@@ -331,7 +332,7 @@ final class AutomationController: AutomationHost {
                (try? ArchiveFormat.detect(at: archiveURL))?.isModifiable != true {
                 throw AutomationError(.unsupportedLocation, "\(archiveURL.lastPathComponent) is a read-only archive format.")
             }
-        case .trash(_, let urls):
+        case .trash(_, let urls, _):
             sources = urls.map(PaneEntryReference.local)
             let groups = DeleteSelectionGrouping.group(sources, using: app.trashCapabilityProvider)
             guard groups.immediate.isEmpty else {

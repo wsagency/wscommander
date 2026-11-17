@@ -144,6 +144,135 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertNotNil(allowed.value)
         XCTAssertEqual(try lastPaneOperation().conflictPolicy, .overwrite)
     }
+
+    // MARK: Protected locations
+
+    func testProtectedLocationsAreRecognizedThroughAliases() async throws {
+        // <scratch>/alias -> <scratch>/real, so <scratch>/alias/item is another name for Home.
+        let alias = fixture.root.appendingPathComponent("alias")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: fixture.root.appendingPathComponent("real"))
+        let throughAlias = local(alias.appendingPathComponent("item"))
+        // /tmp is itself a symbolic link: the same folder has a second spelling under /private.
+        let privateSpelling = local("/private" + home.path)
+        for target in [throughAlias, privateSpelling, local(home)] {
+            let cases: [(AutomationMethod, JSONValue)] = [
+                (.operationRename, ["path": target, "newName": "elsewhere"]),
+                (.operationMove, ["sources": [target], "destination": local(fixture.right)]),
+                (.operationTrash, ["paths": [target]]),
+                (.operationDelete, ["paths": [target]])
+            ]
+            for (method, params) in cases {
+                let result = await call(method, params)
+                XCTAssertEqual(result.errorCode, .unsupportedLocation, "\(method.rawValue) \(params.serializedString)")
+            }
+        }
+        // A top-level folder and a volume root reached through a symbolic link in the path.
+        let toRoot = fixture.root.appendingPathComponent("to-root")
+        XCTAssertTrue(AutomationFixture.isScratchPath(fixture.root.path))
+        try FileManager.default.createSymbolicLink(at: toRoot, withDestinationURL: URL(fileURLWithPath: "/"))
+        // unlink removes the link itself, whatever it points at.
+        defer { unlink(fixture.root.path + "/to-root") }
+        for name in ["Users", "Volumes", "private"] {
+            let result = await call(.operationDelete, ["paths": [local(toRoot.appendingPathComponent(name))]])
+            XCTAssertEqual(result.errorCode, .unsupportedLocation, name)
+        }
+        XCTAssertTrue(host.submissions.isEmpty, "no alias of a protected location may reach the queue")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("document.txt").path))
+    }
+
+    func testASymbolicLinkToAProtectedLocationIsItselfAnOrdinaryEntry() async throws {
+        // The final component is the link: renaming or deleting it never touches Home.
+        let link = fixture.left.appendingPathComponent("home-link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: home)
+        let renamed = await call(.operationRename, ["path": local(link), "newName": "renamed-link"])
+        XCTAssertNotNil(renamed.value, String(describing: renamed.errorMessage))
+        let report = await paneOperations.perform(try lastPaneOperation())
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        let moved = fixture.left.appendingPathComponent("renamed-link")
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: moved.path), home.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("document.txt").path))
+
+        permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
+        let deleted = await call(.operationDelete, ["paths": [local(moved)]])
+        XCTAssertNotNil(deleted.value, String(describing: deleted.errorMessage))
+        let deletion = await paneOperations.perform(try lastPaneOperation())
+        XCTAssertEqual(deletion.items.map(\.outcome), [.completed])
+        XCTAssertNil(try? FileManager.default.destinationOfSymbolicLink(atPath: moved.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: home.appendingPathComponent("document.txt").path))
+    }
+
+    /// Replaces `<scratch>/work` (a real folder) with a link to `<scratch>/real`, so that the
+    /// already validated `<scratch>/work/item` now names Home.
+    private func redirectWorkFolderToHome() throws -> URL {
+        let work = fixture.root.appendingPathComponent("work")
+        try FileManager.default.moveItem(at: work, to: fixture.root.appendingPathComponent("work-before"))
+        try FileManager.default.createSymbolicLink(at: work, withDestinationURL: fixture.root.appendingPathComponent("real"))
+        return work
+    }
+
+    func testProtectedLocationsAreCheckedAgainWhenTheOperationRuns() async throws {
+        let item = fixture.root.appendingPathComponent("work/item", isDirectory: true)
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
+
+        let rename = await call(.operationRename, ["path": local(item), "newName": "renamed"])
+        XCTAssertNotNil(rename.value, String(describing: rename.errorMessage))
+        let renameOperation = try lastPaneOperation()
+        let delete = await call(.operationDelete, ["paths": [local(item)]])
+        XCTAssertNotNil(delete.value, String(describing: delete.errorMessage))
+        let deleteOperation = try lastPaneOperation()
+        let move = await call(.operationMove, ["sources": [local(item)], "destination": local(fixture.right)])
+        XCTAssertNotNil(move.value, String(describing: move.errorMessage))
+        let moveOperation = try lastPaneOperation()
+
+        _ = try redirectWorkFolderToHome()
+        for operation in [renameOperation, deleteOperation, moveOperation] {
+            let report = await paneOperations.perform(operation)
+            guard case .failed(let reason)? = report.items.first?.outcome else {
+                XCTFail("\(operation.kind) ran against Home: \(report.items)")
+                continue
+            }
+            XCTAssertTrue(reason.contains("home folder"), reason)
+        }
+        XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("document.txt"), encoding: .utf8), "keep")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("real/renamed").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.right.appendingPathComponent("item").path))
+    }
+
+    func testTrashChecksProtectedLocationsAgainWhenItRuns() async throws {
+        let item = fixture.root.appendingPathComponent("work/item", isDirectory: true)
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        let trash = await call(.operationTrash, ["paths": [local(item)]])
+        XCTAssertNotNil(trash.value, String(describing: trash.errorMessage))
+        guard case .trash(_, let urls, let protecting)? = host.submissions.last?.submission else {
+            return XCTFail("expected a trash submission")
+        }
+        _ = try redirectWorkFolderToHome()
+        let report = await LocalFileOperations().perform(.trash(sources: urls, protecting: protecting),
+                                                         resolveConflict: { _ in .cancelRemaining }, progress: { _ in })
+        guard case .failed(let reason)? = report.items.first?.outcome else { return XCTFail("Home was trashed: \(report.items)") }
+        XCTAssertTrue(reason.contains("home folder"), reason)
+        XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("document.txt"), encoding: .utf8), "keep")
+    }
+
+    func testProtectedLocationsCoverTheSystemsOwnAliases() throws {
+        let protected = ProtectedLocations()
+        var refused = ["/", "/Users", "/tmp", "/private/tmp", "/private", "/Volumes", NSHomeDirectory(),
+                       (NSHomeDirectory() as NSString).deletingLastPathComponent]
+        // The data volume shows the same folders under a second path.
+        let dataVolume = "/System/Volumes/Data"
+        if FileManager.default.fileExists(atPath: dataVolume + NSHomeDirectory()) {
+            refused += [dataVolume, dataVolume + "/Users", dataVolume + NSHomeDirectory()]
+        }
+        for path in refused { XCTAssertNotNil(protected.refusal(for: path), path) }
+        for path in [fixture.file.path, fixture.left.path, fixture.root.path, "/usr/bin/true", "/no-such-folder/x",
+                     fixture.root.path + "/missing/child"] {
+            XCTAssertNil(protected.refusal(for: path), path)
+        }
+        XCTAssertEqual(protected.refusals(for: [fixture.file.path, "/Users", fixture.left.path]).map { $0 == nil }, [true, false, true])
+        XCTAssertNotNil(ProtectedLocations(homeDirectory: home.path).refusal(for: fixture.root.appendingPathComponent("real").path),
+                        "a folder that contains Home is protected with it")
+    }
 }
 
 /// A remote file system whose rename refuses an occupied name, as SFTP's does.

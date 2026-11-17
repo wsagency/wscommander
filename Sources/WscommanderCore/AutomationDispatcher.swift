@@ -90,14 +90,14 @@ public final class AutomationDispatcher: @unchecked Sendable {
     private let auditLog: AutomationAuditLog?
     private let searches = AutomationSearchSessions()
     public let ledger = AutomationOperationLedger()
-    private let homeDirectory: String
+    private let protectedLocations: ProtectedLocations
 
     public init(host: any AutomationHost, permissions: @escaping @Sendable () -> AutomationPermissions,
                 auditLog: AutomationAuditLog? = nil, homeDirectory: String = NSHomeDirectory()) {
         self.host = host
         self.permissions = permissions
         self.auditLog = auditLog
-        self.homeDirectory = homeDirectory
+        protectedLocations = ProtectedLocations(homeDirectory: homeDirectory)
     }
 
     /// Stops background work started for clients.
@@ -234,17 +234,19 @@ public final class AutomationDispatcher: @unchecked Sendable {
         return result
     }
 
-    /// Entries whose removal or renaming would take a top-level folder, a volume, or Home away.
+    private func localPaths(_ references: [PaneEntryReference]) -> [String] {
+        references.compactMap { reference in
+            if case .local(let url) = reference { return url.path }
+            return nil
+        }
+    }
+
+    /// Refuses entries whose removal or renaming would take a top-level folder, a volume, or Home away.
     private func refuseProtected(_ references: [PaneEntryReference], at parameter: String) throws {
-        for reference in references {
-            guard case .local(let url) = reference else { continue }
-            let components = url.path.split(separator: "/")
-            let isVolumeRoot = components.count == 2 && components[0] == "Volumes"
-            if components.count <= 1 || isVolumeRoot || url.path == homeDirectory {
-                throw AutomationError(.unsupportedLocation,
-                    "\(parameter): \(url.path) is a top-level folder, a volume, or the home folder and cannot be moved, renamed, or deleted through the API.",
-                    path: parameter)
-            }
+        if let refusal = protectedLocations.refusals(for: localPaths(references)).compactMap({ $0 }).first {
+            throw AutomationError(.unsupportedLocation,
+                "\(parameter): \(refusal.path) is a top-level folder, a volume, or the home folder (or a folder that contains it) and cannot be moved, renamed, or deleted through the API.",
+                path: parameter)
         }
     }
 
@@ -562,7 +564,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             try await checkDestination(destination, at: "params.destination")
             let isMove = method == .operationMove
             if isMove { try refuseProtected(sources, at: "params.sources") }
-            let operation = (isMove ? PaneOperation.move(sources, to: destination, named: name)
+            let operation = (isMove ? PaneOperation.move(sources, to: destination, named: name).protecting(protectedLocations)
                                     : PaneOperation.copy(sources, to: destination, named: name)).withConflictPolicy(policy)
             let kind = isMove ? "move" : "copy"
             return try await submit(kind: kind, .pane(operation), title: title(kind, sources), itemCount: sources.count,
@@ -575,7 +577,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             try checkConflictPolicy(policy)
             try await checkSources([source], at: "params.path")
             try refuseProtected([source], at: "params.path")
-            let operation = PaneOperation.rename(source, to: newName).withConflictPolicy(policy)
+            let operation = PaneOperation.rename(source, to: newName).withConflictPolicy(policy).protecting(protectedLocations)
             return try await submit(kind: "rename", .pane(operation), title: title("rename", [source]),
                                     itemCount: 1, confirmation: nil, session: session)
 
@@ -632,16 +634,16 @@ public final class AutomationDispatcher: @unchecked Sendable {
             }
             try await checkSources(paths, at: "params.paths")
             try refuseProtected(paths, at: "params.paths")
-            return try await submit(kind: "trash", .trash(id: UUID(), urls: urls), title: title("trash", paths),
-                                    itemCount: urls.count,
+            return try await submit(kind: "trash", .trash(id: UUID(), urls: urls, protecting: protectedLocations),
+                                    title: title("trash", paths), itemCount: urls.count,
                                     confirmation: permissions().unattendedDestructive ? nil : .trash, session: session)
 
         case .operationDelete:
             let paths = try parameters.references("paths")
             try await checkSources(paths, at: "params.paths")
             try refuseProtected(paths, at: "params.paths")
-            return try await submit(kind: "delete", .pane(.delete(paths)), title: title("delete", paths),
-                                    itemCount: paths.count,
+            return try await submit(kind: "delete", .pane(PaneOperation.delete(paths).protecting(protectedLocations)),
+                                    title: title("delete", paths), itemCount: paths.count,
                                     confirmation: permissions().unattendedDestructive ? nil : .delete, session: session)
 
         case .operationControl:

@@ -661,7 +661,7 @@ final class AutomationDispatcherTests: XCTestCase {
     func testTrashAndDeleteWaitForTheUsersConfirmationUnlessUnattended() async throws {
         let trashed = try unwrapped(await call(.operationTrash, ["paths": [local(fixture.file)]]).value)
         XCTAssertEqual(host.submissions.last?.confirmation, .trash)
-        guard case .trash(let trashID, let urls)? = host.submissions.last?.submission else { return XCTFail("expected a trash submission") }
+        guard case .trash(let trashID, let urls, _)? = host.submissions.last?.submission else { return XCTFail("expected a trash submission") }
         XCTAssertEqual(urls.map(\.path), [fixture.file.path])
         XCTAssertEqual(trashed["state"], "awaitingConfirmation")
         XCTAssertEqual(trashed["operationId"]?.stringValue, trashID.uuidString)

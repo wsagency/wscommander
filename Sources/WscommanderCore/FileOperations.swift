@@ -211,7 +211,9 @@ public enum FileOperation: Sendable {
     /// Moves one item to an exact destination path, which may give it a new name.
     case moveItem(source: URL, destination: URL)
     case createDirectory(at: URL)
-    case trash(sources: [URL])
+    /// `protecting` is set for automation API requests: each source is checked against those
+    /// locations again immediately before it is moved to the Trash.
+    case trash(sources: [URL], protecting: ProtectedLocations? = nil)
 }
 
 /// A conflict decision. The `…All` cases also apply to every later conflict in
@@ -481,6 +483,7 @@ public struct LocalFileOperations: FileOperations {
         let kind: Kind
         let source: URL?
         let destination: URL?
+        var protectedLocations: ProtectedLocations?
     }
 
     private enum Kind: Sendable {
@@ -633,8 +636,8 @@ public struct LocalFileOperations: FileOperations {
             return [WorkItem(kind: .move, source: source, destination: destination)]
         case .createDirectory(let directory):
             return [WorkItem(kind: .createDirectory, source: nil, destination: directory)]
-        case .trash(let sources):
-            return sources.map { WorkItem(kind: .trash, source: $0, destination: nil) }
+        case .trash(let sources, let protecting):
+            return sources.map { WorkItem(kind: .trash, source: $0, destination: nil, protectedLocations: protecting) }
         }
     }
 
@@ -880,6 +883,7 @@ public struct LocalFileOperations: FileOperations {
                 try makeDirectory(destination, mode: 0o755)
             case .trash:
                 guard let source = item.source else { throw OperationFailure.invalidRequest }
+                try item.protectedLocations?.validate(source)
                 var resultingURL: NSURL?
                 try FileManager.default.trashItem(at: source, resultingItemURL: &resultingURL)
                 return FileOperationItemResult(source: source, destination: resultingURL as URL?, outcome: .completed)
