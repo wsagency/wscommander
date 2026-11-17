@@ -246,7 +246,7 @@ public enum AutomationMethod: String, CaseIterable, Sendable {
                                       "name": name, "onConflict": onConflict], required: ["sources", "destination"]),
                               destructive: true, openWorld: true),
         .operationRename: entry(.mutating, tool: "rename", title: "Rename",
-                                "Queue a rename of one entry within its folder and return an operationId. An entry that already has the new name is a conflict (see onConflict) and is never replaced without a decision.",
+                                "Queue a rename of one entry within its folder and return an operationId. An entry that already has the new name is a conflict (see onConflict) and is never replaced without a decision. A rename never merges or replaces a folder; overwrite applies only to a file renamed onto a file, and never on FTP. Where it does not apply the user is asked; keepBoth and skip always work.",
                                 object(["path": typedPath("The entry to rename."), "newName": name, "onConflict": onConflict],
                                        required: ["path", "newName"]),
                                 destructive: true, openWorld: true),

@@ -343,10 +343,13 @@ final class FTPClientTests: XCTestCase {
         XCTAssertEqual(server.file(at: "/kept.txt"), Data("kept".utf8))
         XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNTO") })
 
+        // FTP cannot replace a file in one step, so even an Overwrite answer is refused.
+        XCTAssertEqual(conflicts.map(\.canOverwrite), [false])
         let replaced = await operations.perform(rename, resolveConflict: { _ in .replace })
-        XCTAssertEqual(replaced.items.map(\.outcome), [.completed])
-        XCTAssertEqual(server.file(at: "/kept.txt"), Data("old".utf8), "only the user's Overwrite replaces the file")
-        XCTAssertNil(server.file(at: "/old.txt"))
+        guard case .failed? = replaced.items.first?.outcome else { return XCTFail("\(replaced.items)") }
+        XCTAssertEqual(server.file(at: "/kept.txt"), Data("kept".utf8))
+        XCTAssertEqual(server.file(at: "/old.txt"), Data("old".utf8))
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNTO") || $0.hasPrefix("DELE") })
     }
 
     private func makeClient(port: UInt16) throws -> FTPClient {

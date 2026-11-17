@@ -258,13 +258,17 @@ public struct FileConflict: Sendable, Equatable {
     public let destination: URL
     public let sourceInfo: ConflictItemInfo?
     public let destinationInfo: ConflictItemInfo?
+    /// False when the operation never replaces this destination: a rename onto a folder.
+    public let allowsOverwrite: Bool
 
     public init(source: URL?, destination: URL,
-                sourceInfo: ConflictItemInfo? = nil, destinationInfo: ConflictItemInfo? = nil) {
+                sourceInfo: ConflictItemInfo? = nil, destinationInfo: ConflictItemInfo? = nil,
+                allowsOverwrite: Bool = true) {
         self.source = source
         self.destination = destination
         self.sourceInfo = sourceInfo
         self.destinationInfo = destinationInfo
+        self.allowsOverwrite = allowsOverwrite
     }
 
     /// A file and a directory share the name; neither may replace the other.
@@ -272,6 +276,9 @@ public struct FileConflict: Sendable, Equatable {
         guard let sourceInfo, let destinationInfo else { return false }
         return sourceInfo.isDirectory != destinationInfo.isDirectory
     }
+
+    /// Whether Overwrite is an answer to this conflict.
+    public var canOverwrite: Bool { allowsOverwrite && !isTypeMismatch }
 }
 
 /// Remembers "apply to all" conflict decisions for the remainder of one operation.
@@ -283,9 +290,10 @@ public final class ConflictDecisionMemory: @unchecked Sendable {
     public init() {}
 
     /// Returns `skip`, `replace`, `keepBoth`, or `cancelRemaining`, asking only when
-    /// no earlier "all" decision covers this conflict. Type clashes are never
-    /// covered by a remembered overwrite decision, and an unknown date never
-    /// satisfies "overwrite older".
+    /// no earlier "all" decision covers this conflict. Conflicts that cannot be
+    /// overwritten (`isTypeMismatch`: a type clash, or a destination the operation
+    /// never replaces) are never covered by a remembered overwrite decision, and an
+    /// unknown date never satisfies "overwrite older".
     public func resolve(
         isTypeMismatch: Bool,
         allowsKeepBoth: Bool,
@@ -330,7 +338,7 @@ public final class ConflictDecisionMemory: @unchecked Sendable {
 
     public func resolve(_ conflict: FileConflict,
                         using handler: (FileConflict) async -> ConflictResolution) async -> ConflictResolution {
-        await resolve(isTypeMismatch: conflict.isTypeMismatch, allowsKeepBoth: true,
+        await resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: true,
                       sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo) {
             await handler(conflict)
         }
@@ -701,9 +709,12 @@ public struct LocalFileOperations: FileOperations {
                                             resolveConflict: resolveConflict,
                                             progress: progress, completedItems: completedItems, totalItems: totalItems)
             }
+            // A rename never replaces or merges a folder: only a file renamed onto a file may overwrite.
+            let renamesOntoFolder = item.kind == .rename && isDirectoryInfo(destinationInfo)
             let conflict = FileConflict(source: item.source, destination: destination,
                                         sourceInfo: sourceInfo.map(ConflictItemInfo.init),
-                                        destinationInfo: ConflictItemInfo(destinationInfo))
+                                        destinationInfo: ConflictItemInfo(destinationInfo),
+                                        allowsOverwrite: !renamesOntoFolder)
             switch await resolveConflict(conflict) {
             case .skip, .skipAll:
                 return FileOperationItemResult(source: item.source, destination: destination, outcome: .skipped)
@@ -719,16 +730,18 @@ public struct LocalFileOperations: FileOperations {
                 item = WorkItem(kind: item.kind, source: item.source,
                                 destination: destination.deletingLastPathComponent().appendingPathComponent(name))
             case .replace, .replaceAll, .replaceAllOlder:
-                if isTransfer && conflict.isTypeMismatch {
+                if (isTransfer || item.kind == .rename) && conflict.isTypeMismatch {
                     return FileOperationItemResult(source: item.source, destination: destination,
                                                   outcome: .failed(OperationFailure.typeMismatch.localizedDescription))
+                }
+                if !conflict.allowsOverwrite {
+                    return FileOperationItemResult(source: item.source, destination: destination,
+                                                  outcome: .failed(OperationFailure.renameOntoFolder.localizedDescription))
                 }
                 replacementDestination = destination
                 replacedDestinationInfo = destinationInfo
             }
         }
-        // Rename replaces the approved destination whole; transfers only unlink a displaced non-directory.
-        let removesDisplacedTree = item.kind == .rename
 
         do {
             try Task.checkCancellation()
@@ -778,8 +791,7 @@ public struct LocalFileOperations: FileOperations {
                         }
                     }
                     if replacementDestination != nil,
-                       let backup = try commitReplacement(output, to: destination, expected: replacedDestinationInfo,
-                                                          removesDisplacedTree: removesDisplacedTree) {
+                       let backup = try commitReplacement(output, to: destination, expected: replacedDestinationInfo) {
                         return FileOperationItemResult(
                             source: source,
                             destination: destination,
@@ -810,8 +822,7 @@ public struct LocalFileOperations: FileOperations {
                 }
                 if sourceVolume == destinationVolume {
                     if replacementDestination != nil {
-                        if let backup = try moveReplacingDestination(source, to: destination, expected: replacedDestinationInfo,
-                                                                     removesDisplacedTree: removesDisplacedTree) {
+                        if let backup = try moveReplacingDestination(source, to: destination, expected: replacedDestinationInfo) {
                             return FileOperationItemResult(
                                 source: source,
                                 destination: destination,
@@ -848,8 +859,7 @@ public struct LocalFileOperations: FileOperations {
                         }
                     }
                     if replacementDestination != nil,
-                       let backup = try commitReplacement(output, to: destination, expected: replacedDestinationInfo,
-                                                          removesDisplacedTree: removesDisplacedTree) {
+                       let backup = try commitReplacement(output, to: destination, expected: replacedDestinationInfo) {
                         return FileOperationItemResult(
                             source: source,
                             destination: destination,
@@ -908,23 +918,22 @@ public struct LocalFileOperations: FileOperations {
         destination.deletingLastPathComponent().appendingPathComponent(".wscommander-replace-\(UUID().uuidString)")
     }
 
-    private func commitReplacement(_ staged: URL, to destination: URL, expected: stat?,
-                                   removesDisplacedTree: Bool = false) throws -> URL? {
+    private func commitReplacement(_ staged: URL, to destination: URL, expected: stat?) throws -> URL? {
         let directory = try openDirectory(destination.deletingLastPathComponent())
         defer { _ = Darwin.close(directory) }
         return try commitReplacement(in: directory, staged: staged.lastPathComponent, destination: destination.lastPathComponent,
-                                     destinationURL: destination, expected: expected, removesDisplacedTree: removesDisplacedTree)
+                                     destinationURL: destination, expected: expected)
     }
 
     /// Swaps the staged sibling into place and removes the displaced entry. With
     /// `expected`, the destination must still be the entry the conflict decision was
     /// made about — same device, inode, and type — immediately before the swap.
-    /// Transfer overwrites only unlink a displaced non-directory; a rename
-    /// (`removesDisplacedTree`) removes the approved displaced entry whole. Anything
-    /// unexpected is kept and returned as the backup location. A tiny window between
-    /// the final identity check and the swap syscall is irreducible.
+    /// Only a displaced non-directory is unlinked, also for a rename, which never
+    /// replaces a folder. Anything unexpected is kept and returned as the backup
+    /// location. A tiny window between the final identity check and the swap syscall
+    /// is irreducible.
     private func commitReplacement(in directory: Int32, staged: String, destination: String,
-                                   destinationURL: URL, expected: stat?, removesDisplacedTree: Bool = false) throws -> URL? {
+                                   destinationURL: URL, expected: stat?) throws -> URL? {
         try Task.checkCancellation()
         func rename(_ from: String, _ to: String, _ flags: Int32) -> Int32 {
             from.withCString { from in to.withCString { Darwin.renameatx_np(directory, from, directory, $0, UInt32(flags)) } }
@@ -965,25 +974,19 @@ public struct LocalFileOperations: FileOperations {
               sameIdentity(displaced, expected) else {
             return backupURL
         }
-        if removesDisplacedTree {
-            do { try FileManager.default.removeItem(at: backupURL) }
-            catch { return backupURL }
-            return nil
-        }
         guard !isDirectoryInfo(displaced), backup.withCString({ Darwin.unlinkat(directory, $0, 0) }) == 0 else {
             return backupURL
         }
         return nil
     }
 
-    private func moveReplacingDestination(_ source: URL, to destination: URL, expected: stat?,
-                                          removesDisplacedTree: Bool) throws -> URL? {
+    private func moveReplacingDestination(_ source: URL, to destination: URL, expected: stat?) throws -> URL? {
         let staged = stagingSibling(for: destination)
         guard renameExclusive(source, to: staged) == 0 else {
             throw CorePOSIXError(code: errno, path: source.path)
         }
         do {
-            return try commitReplacement(staged, to: destination, expected: expected, removesDisplacedTree: removesDisplacedTree)
+            return try commitReplacement(staged, to: destination, expected: expected)
         } catch {
             if pathExists(staged), renameExclusive(staged, to: source) != 0 {
                 throw CorePOSIXError(code: errno, path: staged.path)
@@ -2165,6 +2168,7 @@ private enum OperationFailure: Error, LocalizedError {
     case unsupportedFileType(String)
     case destinationInsideSource
     case typeMismatch
+    case renameOntoFolder
     case destinationChanged(String)
     case sourceChanged(String)
     case sourceItemsRetained(String)
@@ -2175,6 +2179,7 @@ private enum OperationFailure: Error, LocalizedError {
         case .sourceChanged(let path): return String(localized: "The source changed during the transfer, so it was kept: \(path)", bundle: .main, comment: "File operation error when a move source no longer matches the item that was copied.")
         case .sourceItemsRetained(let path): return String(localized: "Some items were left in the source because they changed during the move: \(path)", bundle: .main, comment: "Partial move result when source entries changed or appeared after they were copied, so they were not removed.")
         case .typeMismatch: return String(localized: "A file and a folder with the same name cannot replace each other.", bundle: .main, comment: "File operation error when a conflict pairs a file with a folder.")
+        case .renameOntoFolder: return String(localized: "A rename never replaces or merges a folder. Choose another name, or move the folder (F6) to merge it.", bundle: .main, comment: "File operation error when a rename's new name is taken by a folder.")
         case .invalidRequest: return String(localized: "The file operation request is incomplete.", bundle: .main, comment: "File operation error for an incomplete request.")
         case .unsupportedFileType(let path): return String(localized: "Unsupported filesystem object: \(path)", bundle: .main, comment: "File operation error for an unsupported filesystem object.")
         case .destinationInsideSource: return String(localized: "A directory cannot be copied, moved, or renamed into its own descendant.", bundle: .main, comment: "File operation error when a directory is targeted inside itself.")

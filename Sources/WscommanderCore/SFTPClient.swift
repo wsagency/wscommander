@@ -345,6 +345,38 @@ public actor SFTPClient: RemoteFileSystem {
         try Self.requireSuccess(response, path: destination)
     }
 
+    /// Whether the server offers `posix-rename@openssh.com`, the only SFTP request that replaces
+    /// an existing file in one atomic step.
+    public func canRenameReplacingFile() async -> Bool {
+        await acquireOperation()
+        defer { releaseOperation() }
+        guard (try? await ensureInitialized()) != nil else { return false }
+        return supportsPosixRename
+    }
+
+    /// Renames a file onto an existing file with `posix-rename@openssh.com`. Nothing is deleted
+    /// first, a folder on either side is refused, and a server without the extension is refused.
+    public func renameReplacingFile(from sourcePath: String, to destinationPath: String) async throws {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let source = try resolve(sourcePath)
+        let destination = try resolve(destinationPath)
+        guard supportsPosixRename, source != destination,
+              try await !attributes(path: source, requestType: .lstat).isDirectory else {
+            throw RemoteFileSystemError.conflict(destination)
+        }
+        do {
+            guard try await !attributes(path: destination, requestType: .lstat).isDirectory else {
+                throw RemoteFileSystemError.conflict(destination)
+            }
+        } catch RemoteFileSystemError.notFound {
+            // The destination went away; the rename no longer replaces anything.
+        }
+        try await renameRemote(source, to: destination, usePosixOverwrite: true)
+    }
+
     /// Resolves a path with SFTP REALPATH.
     public func realPath(path: String) async throws -> String {
         await acquireOperation()

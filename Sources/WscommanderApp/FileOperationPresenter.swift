@@ -187,6 +187,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let destinationInfo: ConflictItemInfo?
         let allowsKeepBoth: Bool
         let isTypeMismatch: Bool
+        /// False for a conflict that is never overwritten: a type clash, or a rename that cannot replace its target.
+        let canOverwrite: Bool
     }
 
     /// Conflict requests from any operation wait here and are shown one sheet at a time.
@@ -979,7 +981,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private func resolve(_ conflict: FileConflict) async -> ConflictResolution {
         await presentConflict(named: conflict.destination.lastPathComponent,
                               sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
-                              allowsKeepBoth: true, isTypeMismatch: conflict.isTypeMismatch)
+                              allowsKeepBoth: true, isTypeMismatch: conflict.isTypeMismatch,
+                              canOverwrite: conflict.canOverwrite)
     }
     private func resolve(_ conflict: PaneFileConflict) async -> ConflictResolution {
         let target: String = switch conflict.destination {
@@ -988,7 +991,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
         return await presentConflict(named: target,
                                      sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
-                                     allowsKeepBoth: conflict.allowsKeepBoth, isTypeMismatch: conflict.isTypeMismatch)
+                                     allowsKeepBoth: conflict.allowsKeepBoth, isTypeMismatch: conflict.isTypeMismatch,
+                                     canOverwrite: conflict.canOverwrite)
     }
 
     private struct ConflictChoice {
@@ -1001,11 +1005,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     /// Queues one conflict behind any earlier conflict sheet. "Apply to all" turns Overwrite/Skip/Keep Both
     /// into the operation-wide variant; Overwrite All Older is always operation-wide.
     private func presentConflict(named name: String, sourceInfo: ConflictItemInfo?, destinationInfo: ConflictItemInfo?,
-                                 allowsKeepBoth: Bool, isTypeMismatch: Bool) async -> ConflictResolution {
+                                 allowsKeepBoth: Bool, isTypeMismatch: Bool, canOverwrite: Bool) async -> ConflictResolution {
         guard !isTerminating else { return .cancelRemaining }
         return await conflictPrompts.request(ConflictPrompt(
             name: name, sourceInfo: sourceInfo, destinationInfo: destinationInfo,
-            allowsKeepBoth: allowsKeepBoth, isTypeMismatch: isTypeMismatch
+            allowsKeepBoth: allowsKeepBoth, isTypeMismatch: isTypeMismatch, canOverwrite: canOverwrite
         ))
     }
 
@@ -1018,18 +1022,21 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = String(localized: "An item already exists")
-        alert.informativeText = String.localizedStringWithFormat(
-            prompt.isTypeMismatch
-                ? String(localized: "“%1$@” already exists at the destination as a different kind of item. A file and a folder cannot replace each other.")
-                : String(localized: "“%1$@” already exists at the destination. Choose whether to overwrite it, skip this item, keep both items, or cancel the remaining operation."),
-            prompt.name
-        )
+        let explanation: String
+        if prompt.isTypeMismatch {
+            explanation = String(localized: "“%1$@” already exists at the destination as a different kind of item. A file and a folder cannot replace each other.")
+        } else if !prompt.canOverwrite {
+            explanation = String(localized: "“%1$@” already exists and a rename cannot replace it here. Choose whether to skip this item, keep both items, or cancel.")
+        } else {
+            explanation = String(localized: "“%1$@” already exists at the destination. Choose whether to overwrite it, skip this item, keep both items, or cancel the remaining operation.")
+        }
+        alert.informativeText = String.localizedStringWithFormat(explanation, prompt.name)
         alert.accessoryView = Self.conflictDetailsView(source: prompt.sourceInfo, destination: prompt.destinationInfo)
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = String(localized: "Apply to all remaining conflicts in this operation")
         alert.suppressionButton?.setAccessibilityIdentifier("operation-conflict-apply-to-all")
         var choices: [ConflictChoice] = []
-        if !prompt.isTypeMismatch {
+        if prompt.canOverwrite {
             choices.append(ConflictChoice(title: String(localized: "Overwrite"), identifier: "operation-conflict-overwrite",
                                           once: .replace, all: .replaceAll))
         }
@@ -1039,7 +1046,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             choices.append(ConflictChoice(title: String(localized: "Keep Both"), identifier: "operation-conflict-keep-both",
                                           once: .keepBoth, all: .keepBothAll))
         }
-        if !prompt.isTypeMismatch, prompt.sourceInfo?.modificationDate != nil, prompt.destinationInfo?.modificationDate != nil {
+        if prompt.canOverwrite, prompt.sourceInfo?.modificationDate != nil, prompt.destinationInfo?.modificationDate != nil {
             choices.append(ConflictChoice(title: String(localized: "Overwrite All Older"),
                                           identifier: "operation-conflict-overwrite-older",
                                           once: .replaceAllOlder, all: .replaceAllOlder))

@@ -1,0 +1,381 @@
+import Darwin
+import Foundation
+import XCTest
+@testable import WscommanderCore
+
+/// A rename onto a name that is taken never merges folders and never destroys data before it
+/// succeeds: Keep Both, Skip and Cancel everywhere, and Overwrite only for a file onto a file
+/// where the provider replaces it in one atomic step.
+final class RenameRulesTests: XCTestCase {
+    private var fixture: AutomationFixture!
+
+    override func setUpWithError() throws {
+        fixture = try AutomationFixture(self)
+    }
+
+    private enum Shape: String, CaseIterable {
+        case fileOntoFile, fileOntoFolder, folderOntoFile, folderOntoFolder
+        var sourceIsFolder: Bool { self == .folderOntoFile || self == .folderOntoFolder }
+        var targetIsFolder: Bool { self == .fileOntoFolder || self == .folderOntoFolder }
+        var sourceName: String { sourceIsFolder ? "src" : "src.txt" }
+        var targetName: String { targetIsFolder ? "dst" : "dst.txt" }
+        var keptBothName: String { targetIsFolder ? "dst (2)" : (sourceIsFolder ? "dst.txt (2)" : "dst (2).txt") }
+    }
+
+    private func resolver(_ log: ConflictLog, _ answer: ConflictResolution) -> PaneFileOperations.ConflictResolver {
+        { conflict in log.add(conflict); return answer }
+    }
+
+    // MARK: Local
+
+    private var localOperations: PaneFileOperations { PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [])) }
+
+    /// A fresh folder under the scratch root holding the source and the occupant of the new name.
+    private func makeLocalCase(_ shape: Shape, _ label: String) throws -> URL {
+        let folder = fixture.left.appendingPathComponent("\(shape.rawValue)-\(label)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        for (name, isFolder, text) in [(shape.sourceName, shape.sourceIsFolder, "source"), (shape.targetName, shape.targetIsFolder, "target")] {
+            let url = folder.appendingPathComponent(name)
+            if isFolder {
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: false)
+                try Data(text.utf8).write(to: url.appendingPathComponent("\(text)-child.txt"))
+            } else {
+                try Data(text.utf8).write(to: url)
+            }
+        }
+        return folder
+    }
+
+    /// Relative path → contents of every file below `folder`, with `<dir>` for folders.
+    private func tree(_ folder: URL) throws -> [String: String] {
+        var result: [String: String] = [:]
+        let base = folder.resolvingSymlinksInPath().path
+        for case let url as URL in FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)! {
+            let relative = String(url.resolvingSymlinksInPath().path.dropFirst(base.count + 1))
+            var isDirectory = ObjCBool(false)
+            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+            result[relative] = isDirectory.boolValue ? "<dir>" : try String(contentsOf: url, encoding: .utf8)
+        }
+        return result
+    }
+
+    func testLocalRenameOntoATakenNameAlwaysAsksAndNeverMerges() async throws {
+        for shape in Shape.allCases {
+            // Skip and Cancel: one question each, nothing changes.
+            for (label, answer) in [("skip", ConflictResolution.skip), ("cancel", .cancelRemaining)] {
+                let folder = try makeLocalCase(shape, label)
+                let before = try tree(folder)
+                let asked = ConflictLog()
+                let report = await localOperations.perform(
+                    .rename(.local(folder.appendingPathComponent(shape.sourceName)), to: shape.targetName),
+                    resolveConflict: resolver(asked, answer)
+                )
+                XCTAssertEqual(asked.conflicts.count, 1, "\(shape) \(label): the resolver is always asked")
+                XCTAssertEqual(asked.conflicts.first?.canOverwrite, shape == .fileOntoFile, "\(shape)")
+                XCTAssertEqual(asked.conflicts.first?.allowsKeepBoth, true, "\(shape)")
+                XCTAssertEqual(asked.conflicts.first?.isTypeMismatch, shape.sourceIsFolder != shape.targetIsFolder, "\(shape)")
+                if answer == .skip {
+                    XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(shape)")
+                } else {
+                    XCTAssertTrue(report.wasCancelled, "\(shape)")
+                }
+                XCTAssertEqual(try tree(folder), before, "\(shape) \(label)")
+            }
+
+            // Overwrite: obeyed only for a file onto a file, also as a preset policy.
+            for (label, policy) in [("replace", PaneConflictPolicy.ask), ("policy", .overwrite)] {
+                let folder = try makeLocalCase(shape, label)
+                let before = try tree(folder)
+                let asked = ConflictLog()
+                let rename = PaneOperation.rename(.local(folder.appendingPathComponent(shape.sourceName)), to: shape.targetName)
+                let report = await localOperations.perform(rename.withConflictPolicy(policy), resolveConflict: resolver(asked, .replace))
+                if shape == .fileOntoFile {
+                    XCTAssertEqual(report.items.map(\.outcome), [.completed], label)
+                    XCTAssertEqual(asked.conflicts.count, policy == .ask ? 1 : 0, label)
+                    XCTAssertEqual(try tree(folder), ["dst.txt": "source"], label)
+                } else {
+                    XCTAssertEqual(asked.conflicts.count, 1, "\(shape) \(label): a preset Overwrite does not apply, so the user is asked")
+                    guard case .failed? = report.items.first?.outcome else {
+                        XCTFail("\(shape) \(label): \(report.items)")
+                        continue
+                    }
+                    XCTAssertEqual(try tree(folder), before, "\(shape) \(label): nothing was replaced, merged, or removed")
+                }
+            }
+
+            // Keep Both: a free name, and the occupant is untouched.
+            let folder = try makeLocalCase(shape, "keep")
+            var expected = try tree(folder)
+            let report = await localOperations.perform(
+                PaneOperation.rename(.local(folder.appendingPathComponent(shape.sourceName)), to: shape.targetName).withConflictPolicy(.keepBoth)
+            )
+            guard case .local(let renamed)? = report.items.first?.destination else {
+                XCTFail("\(shape): \(report.items)")
+                continue
+            }
+            XCTAssertEqual(renamed.lastPathComponent, shape.keptBothName, "\(shape)")
+            for (path, contents) in expected where path == shape.sourceName || path.hasPrefix(shape.sourceName + "/") {
+                expected[path] = nil
+                expected[shape.keptBothName + path.dropFirst(shape.sourceName.count)] = contents
+            }
+            XCTAssertEqual(try tree(folder), expected, "\(shape)")
+        }
+    }
+
+    /// The reviewed case: a folder renamed onto an existing folder was merged with zero resolver calls.
+    func testLocalFolderRenamedOntoAFolderIsNotMergedBehindACancellingResolver() async throws {
+        let folder = try makeLocalCase(.folderOntoFolder, "review")
+        let before = try tree(folder)
+        let asked = ConflictLog()
+        let report = await localOperations.perform(.rename(.local(folder.appendingPathComponent("src")), to: "dst"),
+                                                   resolveConflict: resolver(asked, .cancelRemaining))
+        XCTAssertEqual(asked.conflicts.count, 1)
+        XCTAssertTrue(report.wasCancelled)
+        XCTAssertEqual(try tree(folder), before)
+        XCTAssertEqual(before["src/source-child.txt"], "source")
+    }
+
+    // MARK: SFTP (stub)
+
+    private func remoteOperations(_ stub: RenameRulesRemote) -> PaneFileOperations {
+        let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)
+        return PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in stub }))
+    }
+
+    private func remoteStub(_ shape: Shape, atomicReplace: Bool) -> RenameRulesRemote {
+        RenameRulesRemote(files: Set([shape.sourceIsFolder ? nil : shape.sourceName, shape.targetIsFolder ? nil : shape.targetName].compactMap { $0 }),
+                          folders: Set([shape.sourceIsFolder ? shape.sourceName : nil, shape.targetIsFolder ? shape.targetName : nil].compactMap { $0 }),
+                          atomicReplace: atomicReplace)
+    }
+
+    func testRemoteRenameOverwritesOnlyAFileOntoAFileWithAnAtomicReplace() async throws {
+        for shape in Shape.allCases {
+            for atomicReplace in [true, false] {
+                let label = "\(shape) atomic=\(atomicReplace)"
+                let source = PaneEntryReference.remote(profileID: "srv", path: "/" + shape.sourceName)
+                let mayOverwrite = shape == .fileOntoFile && atomicReplace
+
+                var stub = remoteStub(shape, atomicReplace: atomicReplace)
+                var asked = ConflictLog()
+                let skipped = await remoteOperations(stub).perform(.rename(source, to: shape.targetName), resolveConflict: resolver(asked, .skip))
+                XCTAssertEqual(skipped.items.map(\.outcome), [.skipped], label)
+                XCTAssertEqual(asked.conflicts.map(\.canOverwrite), [mayOverwrite], label)
+                XCTAssertEqual(asked.conflicts.map(\.allowsKeepBoth), [true], label)
+                XCTAssertEqual(asked.conflicts.first?.sourceInfo?.isDirectory, shape.sourceIsFolder, label)
+                XCTAssertEqual(asked.conflicts.first?.destinationInfo?.isDirectory, shape.targetIsFolder, label)
+                var log = await stub.log
+                XCTAssertEqual(log, [], label)
+
+                stub = remoteStub(shape, atomicReplace: atomicReplace)
+                asked = ConflictLog()
+                let replaced = await remoteOperations(stub).perform(
+                    PaneOperation.rename(source, to: shape.targetName).withConflictPolicy(.overwrite), resolveConflict: resolver(asked, .replace)
+                )
+                log = await stub.log
+                if mayOverwrite {
+                    XCTAssertEqual(replaced.items.map(\.outcome), [.completed], label)
+                    XCTAssertEqual(log, ["replace /src.txt /dst.txt"], "one atomic step, and nothing is deleted first")
+                } else {
+                    XCTAssertEqual(asked.conflicts.count, 1, "\(label): a preset Overwrite does not apply, so the user is asked")
+                    guard case .failed? = replaced.items.first?.outcome else {
+                        XCTFail("\(label): \(replaced.items)")
+                        continue
+                    }
+                    XCTAssertEqual(log, [], "\(label): nothing was deleted or renamed")
+                }
+
+                stub = remoteStub(shape, atomicReplace: atomicReplace)
+                let kept = await remoteOperations(stub).perform(PaneOperation.rename(source, to: shape.targetName).withConflictPolicy(.keepBoth))
+                XCTAssertEqual(kept.items.map(\.destination), [.remote(profileID: "srv", path: "/" + shape.keptBothName)], label)
+                log = await stub.log
+                XCTAssertEqual(log, ["rename /\(shape.sourceName) /\(shape.keptBothName)"], label)
+            }
+        }
+    }
+
+    /// A real `sftp-server`: the extension replaces a file, and folders are refused on both sides.
+    func testSFTPReplacesAFileOnlyThroughThePosixRenameExtension() async throws {
+        let executable = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw XCTSkip("/usr/libexec/sftp-server is unavailable") }
+        let root = fixture.right
+        for (name, text) in [("a.txt", "a"), ("b.txt", "b")] { try Data(text.utf8).write(to: root.appendingPathComponent(name)) }
+        for name in ["dir-a", "dir-b"] {
+            try FileManager.default.createDirectory(at: root.appendingPathComponent(name), withIntermediateDirectories: false)
+            try Data(name.utf8).write(to: root.appendingPathComponent(name).appendingPathComponent("inner.txt"))
+        }
+        let profile = RemoteConnectionProfile(id: "sftp", host: "127.0.0.1", port: 22, username: "test-user",
+                                              protocolKind: .sftp, initialPath: root.path)
+        let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: executable, arguments: ["-d", root.path]))
+        defer { Task { await client.disconnect() } }
+        let supported = await client.canRenameReplacingFile()
+        XCTAssertTrue(supported, "OpenSSH's sftp-server announces posix-rename@openssh.com")
+
+        for (source, target) in [("a.txt", "dir-b"), ("dir-a", "b.txt"), ("dir-a", "dir-b")] {
+            do {
+                try await client.renameReplacingFile(from: source, to: target)
+                XCTFail("\(source) → \(target) must be refused")
+            } catch RemoteFileSystemError.conflict {
+                // Refused before any request that changes the server.
+            }
+        }
+        XCTAssertEqual(try tree(root), ["a.txt": "a", "b.txt": "b", "dir-a": "<dir>", "dir-a/inner.txt": "dir-a",
+                                        "dir-b": "<dir>", "dir-b/inner.txt": "dir-b"])
+
+        // Through the pane operation: the sheet may offer Overwrite, and Overwrite replaces in one step.
+        let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+        let asked = ConflictLog()
+        let report = await operations.perform(.rename(.remote(profileID: "sftp", path: root.appendingPathComponent("a.txt").path), to: "b.txt"),
+                                              resolveConflict: resolver(asked, .replace))
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(asked.conflicts.map(\.canOverwrite), [true])
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("b.txt"), encoding: .utf8), "a")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("a.txt").path))
+    }
+
+    // MARK: Archive
+
+    /// `pair.zip` with x.txt, y.txt, dir-a/a.txt and dir-b/b.txt.
+    private func makeArchive(_ label: String) throws -> URL {
+        let staging = fixture.right.appendingPathComponent("stage-\(label)", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        try Data("x-contents".utf8).write(to: staging.appendingPathComponent("x.txt"))
+        try Data("y".utf8).write(to: staging.appendingPathComponent("y.txt"))
+        for (folder, child) in [("dir-a", "a.txt"), ("dir-b", "b.txt")] {
+            try FileManager.default.createDirectory(at: staging.appendingPathComponent(folder), withIntermediateDirectories: false)
+            try Data(child.utf8).write(to: staging.appendingPathComponent(folder).appendingPathComponent(child))
+        }
+        let archive = fixture.right.appendingPathComponent("pair-\(label).zip")
+        _ = try ZipArchiveWriter.create(from: ["x.txt", "y.txt", "dir-a", "dir-b"].map(staging.appendingPathComponent), at: archive)
+        return archive
+    }
+
+    /// Entry path → uncompressed size for files, -1 for folders.
+    private func entries(_ archive: URL) throws -> [String: Int] {
+        var result: [String: Int] = [:]
+        for entry in try ZipArchive(url: archive).entries {
+            result[entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))] = entry.path.hasSuffix("/") ? -1 : Int(entry.uncompressedSize)
+        }
+        return result
+    }
+
+    private let archiveNames: [Shape: (source: String, target: String, keptBoth: String)] = [
+        .fileOntoFile: ("x.txt", "y.txt", "y (2).txt"), .fileOntoFolder: ("x.txt", "dir-b", "dir-b (2)"),
+        .folderOntoFile: ("dir-a", "y.txt", "y.txt (2)"), .folderOntoFolder: ("dir-a", "dir-b", "dir-b (2)")
+    ]
+
+    func testArchiveRenameTellsBothTypesAndNeverReplacesOrMergesAFolder() async throws {
+        let original = ["x.txt": 10, "y.txt": 1, "dir-a": -1, "dir-a/a.txt": 5, "dir-b": -1, "dir-b/b.txt": 5]
+        for shape in Shape.allCases {
+            let names = try unwrapped(archiveNames[shape])
+
+            var archive = try makeArchive("\(shape.rawValue)-skip")
+            XCTAssertEqual(try entries(archive), original)
+            var asked = ConflictLog()
+            let skipped = await localOperations.perform(.rename(.archive(archiveURL: archive, path: names.source), to: names.target),
+                                                        resolveConflict: resolver(asked, .skip))
+            XCTAssertEqual(skipped.items.map(\.outcome), [.skipped], "\(shape)")
+            XCTAssertEqual(asked.conflicts.first?.sourceInfo?.isDirectory, shape.sourceIsFolder, "\(shape)")
+            XCTAssertEqual(asked.conflicts.first?.destinationInfo?.isDirectory, shape.targetIsFolder, "\(shape)")
+            XCTAssertEqual(asked.conflicts.map(\.canOverwrite), [shape == .fileOntoFile], "\(shape)")
+            XCTAssertEqual(asked.conflicts.map(\.allowsKeepBoth), [true], "\(shape)")
+            XCTAssertEqual(try entries(archive), original, "\(shape)")
+
+            archive = try makeArchive("\(shape.rawValue)-replace")
+            asked = ConflictLog()
+            let replaced = await localOperations.perform(
+                PaneOperation.rename(.archive(archiveURL: archive, path: names.source), to: names.target).withConflictPolicy(.overwrite),
+                resolveConflict: resolver(asked, .replace)
+            )
+            if shape == .fileOntoFile {
+                XCTAssertEqual(replaced.items.map(\.outcome), [.completed])
+                XCTAssertEqual(try entries(archive), ["y.txt": 10, "dir-a": -1, "dir-a/a.txt": 5, "dir-b": -1, "dir-b/b.txt": 5])
+            } else {
+                XCTAssertEqual(asked.conflicts.count, 1, "\(shape): a preset Overwrite does not apply, so the user is asked")
+                guard case .failed? = replaced.items.first?.outcome else {
+                    XCTFail("\(shape): \(replaced.items)")
+                    continue
+                }
+                XCTAssertEqual(try entries(archive), original, "\(shape): no entry was removed")
+            }
+
+            archive = try makeArchive("\(shape.rawValue)-keep")
+            let kept = await localOperations.perform(
+                PaneOperation.rename(.archive(archiveURL: archive, path: names.source), to: names.target).withConflictPolicy(.keepBoth)
+            )
+            XCTAssertEqual(kept.items.map(\.destination), [.archive(archiveURL: archive, path: names.keptBoth)], "\(shape)")
+            var expected: [String: Int] = [:]
+            for (path, size) in original {
+                if path == names.source || path.hasPrefix(names.source + "/") {
+                    expected[names.keptBoth + path.dropFirst(names.source.count)] = size
+                } else {
+                    expected[path] = size
+                }
+            }
+            XCTAssertEqual(try entries(archive), expected, "\(shape)")
+        }
+    }
+
+    /// The reviewed case: a file renamed onto a populated archive folder removed the folder's child.
+    func testArchiveFileRenamedOntoAPopulatedFolderKeepsTheFoldersChild() async throws {
+        let archive = try makeArchive("review")
+        let asked = ConflictLog()
+        let report = await localOperations.perform(.rename(.archive(archiveURL: archive, path: "x.txt"), to: "dir-b"),
+                                                   resolveConflict: resolver(asked, .replace))
+        XCTAssertEqual(asked.conflicts.map(\.isTypeMismatch), [true], "the conflict tells that a file meets a folder")
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        let after = try entries(archive)
+        XCTAssertEqual(after["dir-b/b.txt"], 5)
+        XCTAssertEqual(after["x.txt"], 10)
+    }
+}
+
+/// A remote folder `/` whose plain rename refuses a taken name, as SFTP's does, and whose atomic
+/// replacement exists only when `atomicReplace` is set (SFTP with `posix-rename@openssh.com`).
+private actor RenameRulesRemote: RemoteFileSystem {
+    private var files: Set<String>
+    private var folders: Set<String>
+    private let atomicReplace: Bool
+    private(set) var log: [String] = []
+
+    init(files: Set<String>, folders: Set<String>, atomicReplace: Bool) {
+        self.files = files
+        self.folders = folders
+        self.atomicReplace = atomicReplace
+    }
+
+    private func name(_ path: String) -> String { (path as NSString).lastPathComponent }
+
+    func list(path: String) async throws -> [RemoteEntry] {
+        (files.map { ($0, false) } + folders.map { ($0, true) }).map {
+            RemoteEntry(name: $0.0, isDirectory: $0.1, isSymlink: false, size: $0.1 ? nil : 3, modified: nil, permissions: nil)
+        }
+    }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func makeDirectory(path: String) async throws {}
+    func delete(path: String, isDirectory: Bool) async throws {
+        log.append("delete \(path)")
+        files.remove(name(path))
+        folders.remove(name(path))
+    }
+    func rename(from sourcePath: String, to destinationPath: String) async throws {
+        guard !files.contains(name(destinationPath)), !folders.contains(name(destinationPath)) else {
+            throw RemoteFileSystemError.conflict(destinationPath)
+        }
+        log.append("rename \(sourcePath) \(destinationPath)")
+        if files.remove(name(sourcePath)) != nil { files.insert(name(destinationPath)) }
+        if folders.remove(name(sourcePath)) != nil { folders.insert(name(destinationPath)) }
+    }
+    func canRenameReplacingFile() async -> Bool { atomicReplace }
+    func renameReplacingFile(from sourcePath: String, to destinationPath: String) async throws {
+        guard atomicReplace, files.contains(name(sourcePath)), !folders.contains(name(destinationPath)) else {
+            throw RemoteFileSystemError.conflict(destinationPath)
+        }
+        log.append("replace \(sourcePath) \(destinationPath)")
+        files.remove(name(sourcePath))
+        files.insert(name(destinationPath))
+    }
+    func disconnect() async {}
+}

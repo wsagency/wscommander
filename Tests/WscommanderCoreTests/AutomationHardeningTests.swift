@@ -78,7 +78,7 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.file.path))
     }
 
-    func testRemoteRenameOntoAnExistingNameAsksAndReplacesOnlyAFileTheUserApproved() async throws {
+    func testRemoteRenameOntoAnExistingNameAsksAndNeverDeletesToMakeRoom() async throws {
         let remote = RenameStubFileSystem(files: ["old.txt", "kept.txt"], folders: ["folder"])
         let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)
         let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in remote }))
@@ -105,10 +105,12 @@ final class AutomationHardeningTests: XCTestCase {
         log = await remote.log
         XCTAssertEqual(log, [], "a folder is never removed to make room for a rename")
 
+        // This provider cannot replace a file in one step, so Overwrite is not offered and not obeyed.
+        XCTAssertEqual(asked.conflicts.map(\.canOverwrite), [false, false])
         let replaced = await operations.perform(.rename(source, to: "kept.txt"), resolveConflict: resolver(.replace))
-        XCTAssertEqual(replaced.items.map(\.outcome), [.completed])
+        guard case .failed? = replaced.items.first?.outcome else { return XCTFail("\(replaced.items)") }
         log = await remote.log
-        XCTAssertEqual(log, ["delete /kept.txt", "rename /old.txt /kept.txt"])
+        XCTAssertEqual(log, [], "the existing file is never deleted before a rename")
     }
 
     func testArchiveRenameOntoAnExistingEntryAsks() async throws {

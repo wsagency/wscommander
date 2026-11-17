@@ -25,7 +25,8 @@ public enum PaneConflictPolicy: String, Sendable, CaseIterable {
 
     /// The preset answer for one conflict, or nil when the user must be asked: always for `ask`,
     /// and where the sheet would not offer the answer (Keep Both on a destination without it,
-    /// Overwrite on a file/folder clash).
+    /// Overwrite where the conflict cannot be overwritten, passed as `isTypeMismatch`: a
+    /// file/folder clash, a rename onto a folder, a provider that cannot replace a file safely).
     public func presetResolution(isTypeMismatch: Bool, allowsKeepBoth: Bool) -> ConflictResolution? {
         switch self {
         case .ask: nil
@@ -122,21 +123,28 @@ public struct PaneFileConflict: Sendable, Equatable {
     public let destinationInfo: ConflictItemInfo?
     /// Whether the destination provider can transfer the source under a unique sibling name.
     public let allowsKeepBoth: Bool
+    /// False when the operation never replaces this destination: a rename involving a folder, or
+    /// a rename where the provider cannot replace a file in one atomic step.
+    public let allowsOverwrite: Bool
     public init(source: PaneEntryReference?, destination: PaneEntryReference,
                 sourceInfo: ConflictItemInfo? = nil, destinationInfo: ConflictItemInfo? = nil,
-                allowsKeepBoth: Bool = false) {
+                allowsKeepBoth: Bool = false, allowsOverwrite: Bool = true) {
         self.source = source; self.destination = destination
         self.sourceInfo = sourceInfo; self.destinationInfo = destinationInfo
         self.allowsKeepBoth = allowsKeepBoth
+        self.allowsOverwrite = allowsOverwrite
     }
     init(_ conflict: FileConflict) {
         self.init(source: conflict.source.map(PaneEntryReference.local), destination: .local(conflict.destination),
-                  sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo, allowsKeepBoth: true)
+                  sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo, allowsKeepBoth: true,
+                  allowsOverwrite: conflict.allowsOverwrite)
     }
     public var isTypeMismatch: Bool {
         guard let sourceInfo, let destinationInfo else { return false }
         return sourceInfo.isDirectory != destinationInfo.isDirectory
     }
+    /// Whether Overwrite is an answer to this conflict.
+    public var canOverwrite: Bool { allowsOverwrite && !isTypeMismatch }
 }
 
 public enum PaneOperationOutcome: Sendable, Equatable { case completed, skipped, failed(String), cancelled, unsupported(String) }
@@ -164,12 +172,12 @@ public struct PaneFileOperations: Sendable {
         let memory = ConflictDecisionMemory()
         let policy = operation.conflictPolicy
         let askUser: ConflictResolver = { conflict in
-            if let preset = policy.presetResolution(isTypeMismatch: conflict.isTypeMismatch,
+            if let preset = policy.presetResolution(isTypeMismatch: !conflict.canOverwrite,
                                                     allowsKeepBoth: conflict.allowsKeepBoth) { return preset }
             return await resolveConflict(conflict)
         }
         let resolveConflict: ConflictResolver = { conflict in
-            await memory.resolve(isTypeMismatch: conflict.isTypeMismatch, allowsKeepBoth: conflict.allowsKeepBoth,
+            await memory.resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: conflict.allowsKeepBoth,
                                  sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo) {
                 await askUser(conflict)
             }
@@ -224,10 +232,10 @@ public struct PaneFileOperations: Sendable {
                 case .local(let url):
                     try operation.protectedLocations?.validate(url)
                     let target = url.deletingLastPathComponent().appendingPathComponent(name)
-                    // The same engine path as a same-folder move: an occupied name is a conflict, a
-                    // folder merges into an existing folder, and Overwrite never removes a folder.
+                    // An occupied name is always a conflict and is never merged into. Only a file
+                    // renamed onto a file may overwrite.
                     let report = await configuredLocalOperations(operation.settings).perform(
-                        .moveItem(source: url, destination: target),
+                        .rename(source: url, destination: target),
                         resolveConflict: { await resolveConflict(PaneFileConflict($0)) }, progress: { _ in }
                     )
                     try check(report)
@@ -235,7 +243,8 @@ public struct PaneFileOperations: Sendable {
                     results.append(.init(source: source, destination: item?.destination.map(PaneEntryReference.local) ?? .local(target),
                                          outcome: item?.outcome == .skipped ? .skipped : .completed))
                 case .remote(let id, let path):
-                    let target = Self.join((path as NSString).deletingLastPathComponent, name)
+                    let parent = (path as NSString).deletingLastPathComponent
+                    let target = Self.join(parent, name)
                     let destination = PaneEntryReference.remote(profileID: id, path: target)
                     guard target != path else {
                         results.append(.init(source: source, destination: source, outcome: .completed))
@@ -244,48 +253,83 @@ public struct PaneFileOperations: Sendable {
                     let fileSystem = try await remoteFileSystem(id)
                     do {
                         try await fileSystem.rename(from: path, to: target)
+                        results.append(.init(source: source, destination: destination, outcome: .completed))
                     } catch RemoteFileSystemError.conflict {
-                        switch await resolveConflict(PaneFileConflict(source: source, destination: destination)) {
-                        case .skip, .skipAll, .keepBoth, .keepBothAll:
+                        // Nothing is deleted to make room. Overwrite is offered only for a file onto
+                        // a file, and only where the provider replaces it in one atomic step.
+                        let listing = try await fileSystem.list(path: parent)
+                        let sourceEntry = listing.first { $0.name == (path as NSString).lastPathComponent }
+                        let occupant = listing.first { $0.name == name }
+                        var canReplace = false
+                        if let sourceEntry, let occupant, !sourceEntry.isDirectory, !occupant.isDirectory {
+                            canReplace = await fileSystem.canRenameReplacingFile()
+                        }
+                        let conflict = PaneFileConflict(
+                            source: source, destination: destination,
+                            sourceInfo: sourceEntry.map(Self.conflictInfo), destinationInfo: occupant.map(Self.conflictInfo),
+                            allowsKeepBoth: true, allowsOverwrite: canReplace
+                        )
+                        switch await resolveConflict(conflict) {
+                        case .skip, .skipAll:
                             results.append(.init(source: source, destination: nil, outcome: .skipped))
-                        case .replace, .replaceAll, .replaceAllOlder:
-                            // No provider renames over an existing entry in one step, so the approved
-                            // file is removed first. A folder is never removed to make room.
-                            let occupant = try await fileSystem.list(path: (target as NSString).deletingLastPathComponent)
-                                .first { $0.name == name }
-                            guard let occupant, !occupant.isDirectory else {
-                                throw PaneOperationFailure.failed(String(localized: "“\(name)” is a folder or could not be checked, so it was not replaced. Delete it first, or choose another name.", bundle: .main, comment: "Pane operation error when a remote rename would replace a folder."))
+                        case .keepBoth, .keepBothAll:
+                            var taken = Set(listing.map(\.name))
+                            var renamed: String?
+                            for _ in 0..<64 where renamed == nil {
+                                let candidate = ConflictNaming.keepBothName(for: name, isDirectory: sourceEntry?.isDirectory ?? false) {
+                                    taken.contains($0)
+                                }
+                                do {
+                                    try await fileSystem.rename(from: path, to: Self.join(parent, candidate))
+                                    renamed = candidate
+                                } catch RemoteFileSystemError.conflict {
+                                    taken.insert(candidate)
+                                }
                             }
-                            try await fileSystem.delete(path: target, isDirectory: false)
-                            try await fileSystem.rename(from: path, to: target)
+                            guard let renamed else { throw RemoteFileSystemError.conflict(target) }
+                            results.append(.init(source: source, destination: .remote(profileID: id, path: Self.join(parent, renamed)),
+                                                 outcome: .completed))
+                        case .replace, .replaceAll, .replaceAllOlder:
+                            guard conflict.canOverwrite else { throw PaneOperationFailure.failed(Self.renameCannotReplace(name)) }
+                            try await fileSystem.renameReplacingFile(from: path, to: target)
+                            results.append(.init(source: source, destination: destination, outcome: .completed))
                         case .cancelRemaining: throw CancellationError()
                         }
-                    }
-                    if !results.contains(where: { $0.source == source }) {
-                        results.append(.init(source: source, destination: destination, outcome: .completed))
                     }
                 case .archive(let archiveURL, let sourcePath):
                     let format = try await writableArchiveFormat(at: archiveURL)
                     let entries = try archiveMutationEntryMap(at: archiveURL, format: format)
-                    guard entries[sourcePath] != nil else {
+                    guard let sourceEntry = entries[sourcePath] else {
                         throw ArchiveError.invalidArchive("archive entry not found: \(sourcePath)")
                     }
                     let parent = (sourcePath as NSString).deletingLastPathComponent
-                    let targetPath = try archiveChildPath(parent == "." ? "" : parent, name)
+                    let parentPath = parent == "." ? "" : parent
+                    var targetPath = try archiveChildPath(parentPath, name)
                     if targetPath == sourcePath {
                         results.append(.init(source: source, destination: source, outcome: .completed))
                         break
                     }
-                    let targetExists = entries[targetPath] != nil
                     var plan = ArchiveMutationPlan()
-                    if targetExists {
-                        switch await resolveConflict(PaneFileConflict(
-                            source: source, destination: .archive(archiveURL: archiveURL, path: targetPath)
-                        )) {
-                        case .skip, .skipAll, .keepBoth, .keepBothAll:
+                    if let occupant = entries[targetPath] {
+                        // The archive is rewritten to a staged copy, so replacing a file is safe. A
+                        // folder is never replaced or merged into: its entries would be removed.
+                        let conflict = PaneFileConflict(
+                            source: source, destination: .archive(archiveURL: archiveURL, path: targetPath),
+                            sourceInfo: ConflictItemInfo(isDirectory: sourceEntry.isDirectory, size: nil, modificationDate: nil),
+                            destinationInfo: ConflictItemInfo(isDirectory: occupant.isDirectory, size: nil, modificationDate: nil),
+                            allowsKeepBoth: true, allowsOverwrite: !sourceEntry.isDirectory && !occupant.isDirectory
+                        )
+                        switch await resolveConflict(conflict) {
+                        case .skip, .skipAll:
                             results.append(.init(source: source, destination: nil, outcome: .skipped))
-                            break
-                        case .replace, .replaceAll, .replaceAllOlder: plan.removals.insert(targetPath)
+                        case .keepBoth, .keepBothAll:
+                            let free = ConflictNaming.keepBothName(for: name, isDirectory: sourceEntry.isDirectory) {
+                                entries[parentPath.isEmpty ? $0 : parentPath + "/" + $0] != nil
+                            }
+                            targetPath = try archiveChildPath(parentPath, free)
+                        case .replace, .replaceAll, .replaceAllOlder:
+                            guard conflict.canOverwrite else { throw PaneOperationFailure.failed(Self.renameCannotReplace(name)) }
+                            plan.removals.insert(targetPath)
                         case .cancelRemaining: throw CancellationError()
                         }
                     }
@@ -755,6 +799,13 @@ public struct PaneFileOperations: Sendable {
     private func configuredLocalOperations(_ settings: OperationSettings,
                                            reserving names: Set<String> = []) -> any FileOperations {
         (local as? LocalFileOperations)?.withSettings(settings).reservingNames(names) ?? local
+    }
+    private static func conflictInfo(_ entry: RemoteEntry) -> ConflictItemInfo {
+        ConflictItemInfo(isDirectory: entry.isDirectory, size: entry.isDirectory ? nil : entry.size.map { Int64(clamping: $0) },
+                         modificationDate: entry.modified)
+    }
+    private static func renameCannotReplace(_ name: String) -> String {
+        String(localized: "“\(name)” already exists and a rename cannot replace it here. Choose another name.", bundle: .main, comment: "Pane operation error when a rename was told to overwrite a folder, or a file on a provider that cannot replace it safely.")
     }
     private func copy(
         _ source: PaneEntryReference,

@@ -232,16 +232,18 @@ final class TransferSafetyTests: XCTestCase {
         }
     }
 
-    func testRenameOverwriteStillReplacesTheApprovedDirectory() async throws {
+    func testRenameOverwriteNeverReplacesADirectory() async throws {
         let source = try makeTree("folder/a", "incoming")
-        let target = try makeTree("folder/b/inner.txt", "approved").deletingLastPathComponent()
+        let target = try makeTree("folder/b/inner.txt", "kept").deletingLastPathComponent()
 
         let report = await LocalFileOperations().perform(.rename(source: source, destination: target),
                                                          resolveConflict: { _ in .replace }, progress: { _ in })
 
-        XCTAssertEqual(report.items.map(\.outcome), [.completed])
-        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "incoming")
-        XCTAssertFalse(exists(source))
+        guard case .failed = report.items.first?.outcome else {
+            return XCTFail("Expected a refused rename, got \(report.items.map(\.outcome))")
+        }
+        XCTAssertEqual(try read(target, "inner.txt"), "kept")
+        XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "incoming")
     }
 
     // MARK: - Pane adapter outcomes

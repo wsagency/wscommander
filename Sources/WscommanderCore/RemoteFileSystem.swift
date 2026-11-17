@@ -264,10 +264,24 @@ public protocol RemoteFileSystem: Sendable {
     /// `RemoteFileSystemError.conflict`.
     func rename(from sourcePath: String, to destinationPath: String) async throws
 
+    /// Whether `renameReplacingFile` works on this connection.
+    func canRenameReplacingFile() async -> Bool
+
+    /// Renames a file onto an existing file, replacing it in one atomic step. Neither side may be
+    /// a folder, and the destination is never deleted first. Providers without such a step throw.
+    func renameReplacingFile(from sourcePath: String, to destinationPath: String) async throws
+
     /// Closes the remote control connection.
     func disconnect() async
 }
 public extension RemoteFileSystem {
+    /// No atomic replacement unless the provider says so (FTP has none).
+    func canRenameReplacingFile() async -> Bool { false }
+
+    func renameReplacingFile(from sourcePath: String, to destinationPath: String) async throws {
+        throw RemoteFileSystemError.conflict(destinationPath)
+    }
+
     /// Downloads using the default no-overwrite policy.
     func download(
         from remotePath: String,

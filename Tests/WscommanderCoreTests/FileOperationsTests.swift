@@ -725,7 +725,7 @@ final class FileOperationsTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
         XCTAssertEqual(sourceStat.st_ino, movedStat.st_ino)
     }
-    func testRenameReplacementCleanupFailureDoesNotRollBackCommittedRename() async throws {
+    func testRenameOntoAnExistingFolderIsRefusedAndKeepsBothFolders() async throws {
         let fixture = try Fixture()
         let source = fixture.root.appendingPathComponent("tree", isDirectory: true)
         let destinationDirectory = fixture.root.appendingPathComponent("destination", isDirectory: true)
@@ -733,34 +733,25 @@ final class FileOperationsTests: XCTestCase {
         try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: true)
         try Data("replacement".utf8).write(to: source.appendingPathComponent("new.txt"))
-        let protectedOriginal = destination.appendingPathComponent("protected.txt")
-        try Data("previous".utf8).write(to: protectedOriginal)
-        guard chflags(protectedOriginal.path, UInt32(UF_IMMUTABLE)) == 0 else {
-            throw XCTSkip("The test filesystem does not support immutable file flags.")
-        }
+        try Data("previous".utf8).write(to: destination.appendingPathComponent("kept.txt"))
+        let conflicts = ResolutionRecorder()
 
-        // Copy and move merge directories; an explicit rename still replaces the whole destination.
+        // Copy and move merge directories; a rename neither merges nor replaces one.
         let report = await LocalFileOperations(capabilities: NoCloneCapabilities()).perform(
             .rename(source: source, destination: destination),
-            resolveConflict: { _ in .replace },
+            resolveConflict: { conflict in
+                XCTAssertFalse(conflict.canOverwrite)
+                conflicts.record()
+                return .replace
+            },
             progress: { _ in }
         )
-        guard let outcome = report.items.first?.outcome,
-              case .partialOutput(let retainedOriginal, _) = outcome,
-              let retainedOriginal else {
-            _ = chflags(protectedOriginal.path, 0)
-            return XCTFail("Expected the committed replacement to report its unremovable prior destination.")
+        guard case .failed = report.items.first?.outcome else {
+            return XCTFail("Expected the rename onto a folder to be refused, got \(report.items.map(\.outcome)).")
         }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
-        XCTAssertEqual(
-            try Data(contentsOf: destination.appendingPathComponent("new.txt")),
-            Data("replacement".utf8)
-        )
-        XCTAssertEqual(
-            try Data(contentsOf: retainedOriginal.appendingPathComponent("protected.txt")),
-            Data("previous".utf8)
-        )
-        _ = chflags(retainedOriginal.appendingPathComponent("protected.txt").path, 0)
+        XCTAssertEqual(conflicts.count, 1)
+        XCTAssertEqual(try Data(contentsOf: source.appendingPathComponent("new.txt")), Data("replacement".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["kept.txt"])
     }
 
     func testCrossVolumeMoveCopiesCompletelyBeforeRemovingSource() async throws {
