@@ -470,6 +470,138 @@ final class AutomationHardeningTests: XCTestCase {
         }
     }
 
+    /// The reviewed case: `command.run` passed its authorization and the app invoked the command
+    /// in a later turn of the main thread. What happened in between went unnoticed. The app now
+    /// asks in the turn that invokes, where the request's task is not the current task: the
+    /// authorization must answer there too, for a view command as well as a mutating one.
+    func testACommandIsNotInvokedAfterItsRequestLostItsStandingBeforeTheInvokingTurn() async throws {
+        for command in ["file.copy", "navigation.refresh"] {
+            for mode in ["invoked", "disconnect", "cancel", "revoke"] {
+                let label = "\(command) \(mode)"
+                let host = FakeAutomationHost(), gate = DispatchSemaphore(value: 0)
+                host.commandTurnGate = gate
+                let permissions = AutomationPermissionsBox(AutomationPermissions(mutations: true, unattendedDestructive: true))
+                let dispatcher = AutomationDispatcher(host: host, permissions: { permissions.get() }, homeDirectory: home.path)
+                let session = AutomationSession(dispatcher: dispatcher, processID: 1)
+                defer { session.closed(); dispatcher.shutdown() }
+                let replies = ReplyCollector()
+                session.receive(AutomationRequest(id: .int(1), method: "command.run", params: ["id": .string(command)]).line,
+                                reply: replies.add)
+                try await waitUntil { host.calls.contains("runCommand-waiting:\(command)") }
+
+                var expected: String?
+                switch mode {
+                case "disconnect": session.closed(); expected = "cancelled"
+                case "cancel":
+                    session.receive(AutomationRequest(id: nil, method: "api.cancel", params: ["id": 1]).line, reply: replies.add)
+                    expected = "cancelled"
+                case "revoke":
+                    permissions.set(AutomationPermissions())
+                    // A view command needs no switch beyond the API being on.
+                    expected = command == "file.copy" ? "permissionDenied" : nil
+                default: break
+                }
+                gate.signal()
+                let reply = try await replies.next(timeout: 5)
+                XCTAssertEqual(reply["error"]?["data"]?["code"]?.stringValue, expected, "\(label): \(reply.serializedString)")
+                XCTAssertEqual(host.calls.contains("runCommand:\(command)"), expected == nil, "\(label): \(host.calls)")
+            }
+        }
+    }
+
+    /// The app's part: the check and the invocation are one turn of the main thread. A switch
+    /// turned off in a turn that was already waiting is seen by the check, the command is not
+    /// invoked, and the caller gets the refusal instead of "invoked".
+    @MainActor
+    func testACommandIsAuthorizedInTheMainThreadTurnThatInvokesIt() async throws {
+        final class State: @unchecked Sendable { var allowed = true; var invoked = 0; var order: [String] = [] }
+        func check(_ state: State) -> @MainActor @Sendable () throws -> Void {
+            { state.order.append("check"); if !state.allowed { throw AutomationError(.permissionDenied, "revoked") } }
+        }
+        func act(_ state: State) -> @MainActor @Sendable () -> Void { { state.order.append("invoke"); state.invoked += 1 } }
+
+        // Revoked in a turn that was already waiting when the request reached the app.
+        let revoked = State()
+        RunLoop.main.perform(inModes: [.common]) { revoked.allowed = false; revoked.order.append("revoke") }
+        do {
+            try await AutomationMainTurn.perform(check: check(revoked), act: act(revoked))
+            XCTFail("the command was accepted after the permission was revoked")
+        } catch let error as AutomationError {
+            XCTAssertEqual(error.code, .permissionDenied)
+        }
+        XCTAssertEqual(revoked.invoked, 0)
+        XCTAssertEqual(revoked.order, ["revoke", "check"])
+
+        // Still allowed: the check and the invocation follow each other in one turn. Turns that
+        // are queued once the check has run, on the main queue or the run loop, come after both.
+        let allowed = State()
+        try await AutomationMainTurn.perform(check: {
+            try check(allowed)()
+            DispatchQueue.main.async { allowed.allowed = false; allowed.order.append("revoke") }
+            RunLoop.main.perform(inModes: [.common]) { allowed.allowed = false; allowed.order.append("revoke") }
+        }, act: act(allowed))
+        for _ in 0..<500 where allowed.order.count < 4 { try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertEqual(allowed.order, ["check", "invoke", "revoke", "revoke"])
+
+        // The reviewed harness, many times: a revocation queued on the main queue just before
+        // the request. Whichever turn runs first, the command is never invoked after it.
+        for round in 0..<200 {
+            let state = State()
+            DispatchQueue.main.async { state.allowed = false; state.order.append("revoke") }
+            let accepted = (try? await AutomationMainTurn.perform(check: check(state), act: act(state))) != nil
+            for _ in 0..<500 where !state.order.contains("revoke") { try await Task.sleep(nanoseconds: 1_000_000) }
+            XCTAssertEqual(state.invoked, accepted ? 1 : 0, "round \(round): \(state.order)")
+            XCTAssertTrue(state.order == ["check", "invoke", "revoke"] || state.order == ["revoke", "check"], "round \(round): \(state.order)")
+        }
+
+        // A request cancelled before its turn is not invoked, although the check itself would pass.
+        let cancelled = State()
+        let task = Task { @MainActor in try await AutomationMainTurn.perform(check: check(cancelled), act: act(cancelled)) }
+        task.cancel()
+        do {
+            try await task.value
+            XCTFail("a cancelled request invoked its command")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertEqual(cancelled.invoked, 0)
+
+        // The caller does not wait for the command: here it "opens a dialog" that never closes
+        // until the caller has returned.
+        let dialog = State(), closed = DispatchSemaphore(value: 0)
+        try await AutomationMainTurn.perform(check: check(dialog), act: {
+            dialog.order.append("dialog")
+            while closed.wait(timeout: .now()) == .timedOut { RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+            dialog.order.append("closed")
+        })
+        XCTAssertEqual(dialog.order, ["check", "dialog"], "the caller returned while the dialog was open")
+        closed.signal()
+    }
+
+    /// The app's controller is not part of this bundle, so its three mutating entry points are
+    /// read as source: between asking the authorization and acting there must be no hop to a
+    /// later turn. `runCommand` had `DispatchQueue.main.async` there.
+    func testTheAppsMutatingEntryPointsDoNotHopBetweenAuthorizationAndEffect() throws {
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/WscommanderApp/AutomationController.swift").standardizedFileURL
+        let source = try String(contentsOf: url, encoding: .utf8)
+        func body(of signature: String) throws -> String {
+            let start = try XCTUnwrap(source.range(of: signature), signature)
+            let rest = source[start.upperBound...]
+            return String(rest[..<(rest.range(of: "\n    func ")?.lowerBound ?? rest.endIndex)])
+        }
+        for signature in ["func submit(", "func control(", "func runCommand("] {
+            let text = try body(of: signature)
+            XCTAssertTrue(text.contains("authorize"), signature)
+            for hop in ["DispatchQueue", "Task {", "Task.detached", "asyncAfter", "performSelector", "Timer"] {
+                XCTAssertFalse(text.contains(hop), "\(signature) hops with \(hop) between its authorization and its effect")
+            }
+        }
+        // The one deferred step is the command invocation, and its check travels with it.
+        XCTAssertTrue(try body(of: "func runCommand(").contains("AutomationMainTurn.perform(check:"))
+        XCTAssertFalse(try body(of: "func submit(").contains("await "), "submit authorizes and enqueues without suspending")
+    }
+
     /// A Trash or delete confirmation can stay open for a long time. When the user finally
     /// confirms, the request must still stand: its connection open and the switches still on.
     func testAConfirmationAnsweredAfterTheRequestLostItsStandingQueuesNothing() async throws {

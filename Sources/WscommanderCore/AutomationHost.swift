@@ -286,8 +286,57 @@ public enum AutomationOperationReport: Sendable {
 /// Throws when a mutating request may no longer act: its connection has closed, it was
 /// cancelled, or the permission it needs has been turned off. The dispatcher checks this when
 /// it hands the request to the app, and the app calls it again in the same main-actor turn in
-/// which it enqueues the operation or acts on the queue, also after a confirmation sheet.
+/// which it enqueues the operation, changes a queue row, or invokes a command, also after a
+/// confirmation sheet. No turn of the main thread lies between this check and that step.
 public typealias AutomationAuthorization = @Sendable () throws -> Void
+
+/// Runs a check and the action it guards in one turn of the main thread.
+///
+/// `command.run` needs this: a command may open a modal dialog, so the request cannot wait for
+/// it, and the invocation used to be sent to a later turn of the main queue after the
+/// authorization had passed. A switch turned off between those two turns went unnoticed.
+@MainActor
+public enum AutomationMainTurn {
+    private final class Cancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    }
+
+    /// Schedules one turn that calls `check` and, when it passes, `act` directly after it.
+    /// Returns once `check` has passed, without waiting for `act`; throws what `check` throws,
+    /// and then `act` is not called. `check` does not run in the caller's task, so a caller
+    /// that was cancelled before the turn makes the turn throw `CancellationError` instead.
+    ///
+    /// The turn is a block of the main run loop, not of the main dispatch queue: a modal
+    /// dialog that `act` runs would otherwise hold up everything else waiting for that queue,
+    /// including the caller's return.
+    public static func perform(check: @escaping @MainActor @Sendable () throws -> Void,
+                               act: @escaping @MainActor @Sendable () -> Void) async throws {
+        let cancellation = Cancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                RunLoop.main.perform(inModes: [.common]) {
+                    MainActor.assumeIsolated {
+                        do {
+                            if cancellation.isCancelled { throw CancellationError() }
+                            try check()
+                        } catch {
+                            continuation.resume(throwing: error)
+                            return
+                        }
+                        continuation.resume()
+                        act()
+                    }
+                }
+                CFRunLoopWakeUp(CFRunLoopGetMain())
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+}
 
 /// What the app reports back about a submission.
 public struct AutomationOperationEvents: Sendable {
@@ -329,8 +378,10 @@ public protocol AutomationHost: AnyObject, Sendable {
     /// `authorize` is called immediately before the queue row is changed.
     func control(_ id: UUID, action: AutomationOperationAction, authorize: AutomationAuthorization) async throws -> Bool
     func commands() async throws -> [AutomationCommandInfo]
-    /// `authorize` is called immediately before the command is invoked.
-    func runCommand(_ id: CommandID, authorize: AutomationAuthorization) async throws
+    /// `authorize` is called in the main-thread turn that invokes the command, directly before
+    /// the invocation. Returns once the command has been invoked or refused, without waiting
+    /// for a dialog the command opens.
+    func runCommand(_ id: CommandID, authorize: @escaping AutomationAuthorization) async throws
     func remoteProfiles() async throws -> [AutomationRemoteProfile]
 }
 

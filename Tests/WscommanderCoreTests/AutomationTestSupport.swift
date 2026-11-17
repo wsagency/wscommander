@@ -31,6 +31,9 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
     /// A call named here (`remoteProfiles`, `liveOperations`, `commands`, `submit`) does not
     /// return until its semaphore is signalled.
     var gates: [String: DispatchSemaphore] = [:]
+    /// While set, `runCommand` works like the app: it asks `authorize` in a later turn, outside
+    /// the request's task, after this semaphore was signalled, and only then counts as invoked.
+    var commandTurnGate: DispatchSemaphore?
 
     var submissions: [Submission] { lock.lock(); defer { lock.unlock() }; return storedSubmissions }
     var calls: [String] { lock.lock(); defer { lock.unlock() }; return storedCalls }
@@ -192,8 +195,18 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
         return commandIDs.map { AutomationCommandInfo(id: CommandID($0), title: $0, category: .file, isAvailable: true) }
     }
 
-    func runCommand(_ id: CommandID, authorize: AutomationAuthorization) async throws {
-        try authorize()
+    func runCommand(_ id: CommandID, authorize: @escaping AutomationAuthorization) async throws {
+        if let gate = commandTurnGate {
+            try record("runCommand-waiting:\(id.rawValue)")
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                DispatchQueue.global().async {
+                    gate.wait()
+                    continuation.resume(with: Result { try authorize() })
+                }
+            }
+        } else {
+            try authorize()
+        }
         try record("runCommand:\(id.rawValue)")
     }
 

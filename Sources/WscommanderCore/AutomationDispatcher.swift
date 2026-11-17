@@ -265,7 +265,28 @@ public final class AutomationDispatcher: @unchecked Sendable {
                          target: AutomationAuditLog.target(of: params), outcome: outcome)
     }
 
+    /// Whether the request a piece of code works for was cancelled. `Task.isCancelled` answers
+    /// that only inside the request's task; the app also asks from a later main-thread turn
+    /// (the one that invokes a command), where there is no such task.
+    private final class RequestCancellation: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        func cancel() { lock.lock(); cancelled = true; lock.unlock() }
+        var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    }
+
+    @TaskLocal private static var requestCancellation: RequestCancellation?
+
     public func perform(_ request: AutomationRequest, session: AutomationSession) async -> Result<JSONValue, AutomationError> {
+        let cancellation = RequestCancellation()
+        return await withTaskCancellationHandler {
+            await Self.$requestCancellation.withValue(cancellation) { await performTracked(request, session: session) }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    private func performTracked(_ request: AutomationRequest, session: AutomationSession) async -> Result<JSONValue, AutomationError> {
         guard let method = AutomationMethod.named(request.method) else {
             audit(session: session, method: request.method, tier: "", params: .null, outcome: AutomationErrorCode.methodNotFound.rawValue)
             return .failure(AutomationError(.methodNotFound, "Unknown method: \(request.method)"))
@@ -460,12 +481,16 @@ public final class AutomationDispatcher: @unchecked Sendable {
     /// a turn, or for the user's confirmation. The connection must be open, the request not
     /// cancelled, "Allow file changes" still on, and, where the request relies on it
     /// (`unattendedDestructive`), "Allow destructive operations without confirmation" still on.
-    /// Turning the API off closes every connection and withdraws both permissions.
-    private func authorization(for session: AutomationSession, method: String,
+    /// Turning the API off closes every connection and withdraws both permissions. The check
+    /// can be called from anywhere: it does not rely on running inside the request's task.
+    /// `mutations: false` is for a view command, which needs only an open, uncancelled request.
+    private func authorization(for session: AutomationSession, method: String, mutations: Bool = true,
                                unattendedDestructive: Bool = false) -> AutomationAuthorization {
         let permissions = self.permissions
+        let cancellation = Self.requestCancellation
         return {
-            guard session.isOpen, !Task.isCancelled else { throw CancellationError() }
+            guard session.isOpen, !Task.isCancelled, cancellation?.isCancelled != true else { throw CancellationError() }
+            guard mutations else { return }
             let current = permissions()
             guard current.mutations else {
                 throw AutomationError(.permissionDenied,
@@ -870,7 +895,8 @@ public final class AutomationDispatcher: @unchecked Sendable {
                 throw AutomationError(.permissionDenied,
                     "\(id.rawValue) can change files. The user has not enabled \"Allow file changes\" in WS Commander Settings > Automation.")
             case .view:
-                try await host.runCommand(id, authorize: {})
+                // No switch beyond "Enable", but turning that off closes the connection.
+                try await host.runCommand(id, authorize: authorization(for: session, method: id.rawValue, mutations: false))
                 return ["invoked": true]
             case .mutating:
                 let authorize = authorization(for: session, method: id.rawValue)

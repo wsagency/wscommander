@@ -366,6 +366,9 @@ final class AutomationController: AutomationHost {
 
     func control(_ id: UUID, action: AutomationOperationAction, authorize: AutomationAuthorization) async throws -> Bool {
         let presenter = try readyApp().operationPresenter
+        // The row changes in this turn (Paused, Cancelled, removed), before the first suspension
+        // inside `controlOperation`; the queue is told afterwards, in order with the row's
+        // other controls.
         try authorize()
         return await presenter.controlOperation(id, action: action)
     }
@@ -378,14 +381,22 @@ final class AutomationController: AutomationHost {
         }
     }
 
-    func runCommand(_ id: CommandID, authorize: AutomationAuthorization) async throws {
-        let app = try readyApp()
-        guard app.commandDispatcher.isAvailable(id) else {
-            throw AutomationError(.commandUnavailable, "\(id.rawValue) is not available for the current pane or selection.")
-        }
-        try authorize()
-        // Some commands open a sheet or dialog; the reply must not wait for the user.
-        DispatchQueue.main.async { [weak app] in _ = app?.commandDispatcher.invoke(id) }
+    func runCommand(_ id: CommandID, authorize: @escaping AutomationAuthorization) async throws {
+        // Some commands open a sheet or a modal dialog, so the reply does not wait for the
+        // command to return. Whether it may run is decided in the turn that invokes it: the
+        // app, the command's availability, and the request's authorization are all asked
+        // directly before the invocation, with no turn of the main thread in between.
+        try await AutomationMainTurn.perform(check: { [weak self] in
+            guard let app = try self?.readyApp() else {
+                throw AutomationError(.appNotReady, "WS Commander's main window is not available.")
+            }
+            guard app.commandDispatcher.isAvailable(id) else {
+                throw AutomationError(.commandUnavailable, "\(id.rawValue) is not available for the current pane or selection.")
+            }
+            try authorize()
+        }, act: { [weak self] in
+            _ = self?.app?.commandDispatcher.invoke(id)
+        })
     }
 
     func remoteProfiles() async throws -> [AutomationRemoteProfile] {
