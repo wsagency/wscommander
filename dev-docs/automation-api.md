@@ -12,7 +12,8 @@ Design and rationale: [ADR 0007](decisions/0007-local-automation-api-and-mcp.md)
 - Requests on one connection run concurrently, up to 4 at a time; 12 more wait their turn. Across all connections 8 run and 24 wait. A request beyond these limits is answered `busy` at once. Wait for a reply before sending a request that depends on it.
 - A request `id` must not be reused while its request is unanswered; a duplicate is answered `invalidRequest`.
 - Closing the connection cancels its unanswered requests and stops the searches it started; a `search.start` that has not been answered yet starts no search. Operations already queued stay in the app's queue.
-- A request that changes files is checked twice: when it arrives, and again in the main-thread turn in which the app gives the operation its queue row, changes a queue row, or invokes a command. The second check covers what changed while the request waited: a closed connection or an `api.cancel` ends it with `cancelled`, and a switch that was turned off ends it with `permissionDenied` or `destructiveNotAllowed`. Nothing is queued, no queue row is controlled, and no command is invoked in those cases. An operation that already has its queue row is not checked again: closing the connection or turning a switch off afterwards does not stop it (the user can, in the Operations window).
+- A request that changes files is checked twice: when it arrives, and again in the main-thread turn in which the app gives the operation its queue row, changes a queue row, or invokes a command. The second check covers what changed while the request waited: a closed connection or an `api.cancel` ends it with `cancelled`, and a switch that was turned off ends it with `permissionDenied` or `destructiveNotAllowed`. Nothing is queued, no queue row is controlled, and no command is invoked in those cases.
+- An operation that has its queue row and has not started is withdrawn when the user turns off a switch it was queued under: the API itself, "Allow file changes", or, for a request that relied on it (`overwrite`/`overwriteOlder`, unconfirmed Trash or delete), "Allow destructive operations without confirmation". It ends as `cancelled` without running, and stays ended when the switch is turned on again. The queue asks the same question once more in the step that starts an operation. Closing the connection or `api.cancel` does not withdraw a queued operation, and nothing stops one that is already running except the user, in the Operations window.
 - Read your replies: a connection with more than 16 MiB of unread replies is closed.
 
 ```sh
@@ -34,7 +35,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \
 
 **Entry:** `{"name","kind":"file|directory|symbolicLink","size"?,"modified"? (ISO 8601),"attributes"?,"path":TypedPath}`.
 
-**Operation status:** `{"operationId","kind","title","origin":"api|user","client"?,"state","progress":{"completedItems","totalItems","bytes","currentPath"?},"bytesPerSecond"?,"items"?:[{"source"?,"destination"?,"outcome","message"?}],"itemsTruncated"?}`. `state` is `awaitingConfirmation`, `declined`, `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`, or `removed`. `declined` means nothing was queued: the user declined the confirmation, or confirmed after the client had disconnected or after "Allow file changes" was turned off. `items` is present once the operation has ended (at most 500).
+**Operation status:** `{"operationId","kind","title","origin":"api|user","client"?,"state","progress":{"completedItems","totalItems","bytes","currentPath"?},"bytesPerSecond"?,"items"?:[{"source"?,"destination"?,"outcome","message"?}],"itemsTruncated"?}`. `state` is `awaitingConfirmation`, `declined`, `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`, or `removed`. `declined` means nothing was queued: the user declined the confirmation, or confirmed after the client had disconnected or after "Allow file changes" was turned off. `cancelled` also covers an operation that was withdrawn before it started because its switch was turned off. `items` is present once the operation has ended (at most 500).
 
 ## Permission tiers
 
@@ -99,7 +100,7 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 | SFTP without the extension | Keep Both, Skip | Keep Both, Skip |
 | FTP | Keep Both, Skip | Keep Both, Skip |
 
-A conflict answer holds for what was there when the question was asked. Before the rename is carried out, the source and the item that has the name must still be the same items (device, inode, and type for local entries; for an archive, the same archive file by device, inode, size, and modification time, with both entries still of the same kind). Otherwise the item fails and nothing is renamed or replaced.
+A conflict answer holds for what was there when the question was asked. Before the rename is carried out, the source and the item that has the name must still be the same items (device, inode, and type for a local source; for a local file that is replaced also its size and modification and change times; for an archive, the same archive file by device, inode, size, and modification and change times, with both entries still of the same kind). Otherwise the item fails and nothing is renamed or replaced.
 
 FTP has no rename that refuses an existing name. A rename (also the one Keep Both performs) is sent by itself only when the server has shown the new name to be unused with both machine-readable answers: `MLST` answered 550 for the exact name, and every record of the folder's `MLSD` listing follows the RFC 3659 grammar and none has the name in any letter case. `LIST`, a 550 from `SIZE`, and an `MLSD` reply with a malformed record are never such proof.
 
@@ -109,9 +110,25 @@ On a server that cannot give that proof (for example vsftpd, which has neither `
 
 An upload (`operation.copy`/`move` to an FTP location) publishes its staged file under the final name without a decision only under the same proof, checked before the transfer and again before the final rename. On a server that cannot give it, the upload is a conflict even when the name may be new: `ask` shows the conflict sheet, `skip` skips the item, `keepBoth` falls back to asking (remote destinations have no Keep Both), and `overwrite` replaces a file that is there. This holds for every source: a local file, and each file of an archive entry or archive folder, which is asked about one by one. With a decision to overwrite, what has the name is looked up again after the data has arrived: only an entry the server reports as a file is replaced. A folder, or an entry whose kind the server does not tell, is never replaced or moved aside; that item fails. A staged upload that is not published is deleted by its own name.
 
+## Overwriting a local file
+
+`overwrite`, `overwriteOlder`, and the user's Overwrite answer replace the local file that had the name when the question was asked, in the state it had then (device, inode, type, size, modification and change times). The new file is written under a staged name and swapped in after that comparison. This holds for copies and moves between local folders, extraction from an archive, downloads from FTP and SFTP, and `operation.pack` onto an existing archive name. If another file took the name, or the file was written to, while the question was open or the transfer ran, it is kept and the item fails with “The destination changed while the conflict decision was pending, so it was not replaced”. A file that appears under a name that was free when the transfer began is a conflict like any other.
+
 ## Moves
 
-A move that cannot rename (between volumes, or between a local folder, an archive, and a remote) copies and then removes the source. The removal takes only what the copy read: an archive entry is removed only from the archive file in the version it was extracted from; local files moved into an archive or to a remote are removed only if they are unchanged since they were recorded before that read (device, inode, size, modification and change times), folders only when empty; a remote file is removed only if the listing shows it as before the download. Otherwise the copy stays, the source stays, and the item fails with a message naming what changed. A move keeps its whole source when a conflict inside it was skipped.
+A move that cannot rename (between volumes, or between a local folder, an archive, and a remote) copies and then removes the source. The removal takes only what the copy read: an archive entry is removed only from the archive file in the version it was extracted from (device, inode, size, modification and change times); local files moved into an archive or to a remote are removed only if they are unchanged since they were recorded before that read (device, inode, size, modification and change times), folders only when empty. Otherwise the copy stays, the source stays, and the item fails with a message naming what changed. A move keeps its whole source when a conflict inside it was skipped. Folders are removed through descriptors the operation holds open; a folder that is moved onto a protected location while it is being emptied stops the removal and fails the item.
+
+A move from FTP or SFTP sets its source aside first: it renames the remote file to `.wscommander-move-<UUID>-<name>` in the same folder, downloads it from there, and deletes that name once the local copy is in place. A file another client writes under the source's own name during the move is therefore never deleted. The outcomes:
+
+| Situation | Remote source | Item |
+|---|---|---|
+| Download and local copy succeed | deleted (under its staged name) | `completed` |
+| Download fails, is cancelled, or its local conflict is skipped | renamed back to its name | `failed`, `cancelled`, or `skipped` |
+| The staged file's listed size or time differs from the source's before the move | renamed back | `failed` (“The source changed during the transfer, so it was kept”) |
+| The server does not rename the source aside (refused, unsupported, or an FTP server without `MLST` and `MLSD`, which cannot show the staged name to be unused) | untouched | `failed`: the local copy exists, “… was copied, but its source was kept: this server could not set it aside for the move.” |
+| The source cannot be renamed back (its name was taken meanwhile, or the connection was lost) | stays under its staged name | `failed`, and the message names the staged file |
+
+What this does not cover: a program on the server that opened the file before the move can still write to it through that handle, and such a change is deleted with the file unless the listing shows it.
 
 ## Errors
 
