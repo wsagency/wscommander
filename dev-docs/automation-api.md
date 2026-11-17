@@ -9,7 +9,10 @@ Design and rationale: [ADR 0007](decisions/0007-local-automation-api-and-mcp.md)
 - Request: `{"jsonrpc":"2.0","id":1,"method":"pane.list","params":{"pane":"left"}}`. `id` is a string or integer. `params` is an object and may be omitted when a method has no required parameters.
 - Reply: `{"jsonrpc":"2.0","id":1,"result":{…}}` or `{"jsonrpc":"2.0","id":1,"error":{"code":1002,"message":"…","data":{"code":"permissionDenied"}}}`.
 - Notification (no `id`, no reply): `api.cancel` with `{"id":<request id>}` cancels an in-flight request on the same connection.
-- Requests on one connection run concurrently. Wait for a reply before sending a request that depends on it.
+- Requests on one connection run concurrently, up to 4 at a time; 12 more wait their turn. Across all connections 8 run and 24 wait. A request beyond these limits is answered `busy` at once. Wait for a reply before sending a request that depends on it.
+- A request `id` must not be reused while its request is unanswered; a duplicate is answered `invalidRequest`.
+- Closing the connection cancels its unanswered requests and stops the searches it started. Operations already queued stay in the app's queue.
+- Read your replies: a connection with more than 16 MiB of unread replies is closed.
 
 ```sh
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \
@@ -42,6 +45,8 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \
 
 Trash and delete additionally wait for the user's confirmation sheet, and `onConflict` values `overwrite`/`overwriteOlder` are refused, unless "Allow destructive operations without confirmation" is on.
 
+"destructive" in the Tier column (and in `api.methods` and the MCP `destructiveHint`) means the method can remove or replace existing data in some configuration, for example when a conflict is answered with Overwrite. It does not depend on the current switches.
+
 ## Methods
 
 | Method | MCP tool | Tier | Parameters | Result |
@@ -57,7 +62,7 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 | `search.results` | `search_results` | read | `searchId`, `offset?`, `limit?` (500) | `state:"running|finished|cancelled|failed"`, `matches`, `total`, `visited`, `issues`, `nextOffset?`, `error?` |
 | `search.stop` | `search_stop` | read | `searchId` | `stopped` |
 | `checksum.compute` | `checksum` | read | `path` (local file), `algorithm?` (`sha256`; `crc32`, `md5`, `sha1`, `sha384`, `sha512`, `sha3-256`, `sha3-512`, `blake3`) | `algorithm`, `digest`, `size` |
-| `compare.directories` | `compare_directories` | read | `left`, `right` (local), `recursive?`, `compareContents?`, `dateToleranceSeconds?`, `include?`, `includeIdentical?`, `direction?` (`leftToRight`, `rightToLeft`, `both`), `limit?` (1000, max 5000) | `comparisons:[{relativePath,difference,isDirectory}]`, `actions?:[{relativePath,action,overwritesExisting}]` (sync preview, never executed), `total`, `truncated`, `inaccessible` |
+| `compare.directories` | `compare_directories` | read | `left`, `right` (local), `recursive?`, `compareContents?`, `dateToleranceSeconds?`, `include?`, `includeIdentical?`, `direction?` (`leftToRight`, `rightToLeft`, `both`), `limit?` (1000, max 5000) | `comparisons:[{relativePath,difference,isDirectory}]`, `actions?:[{relativePath,action,overwritesExisting}]` (sync preview, never executed), `total`, `truncated`, `inaccessible`. The comparison stops once `limit` is exceeded: `truncated` is then true and `total` counts only the returned comparisons. Trees of more than 200,000 entries are refused with `unsupportedLocation` |
 | `operation.list` | `list_operations` | read | — | `operations:[status]` |
 | `operation.status` | `get_operation` | read | `operationId` | status |
 | `command.list` | `list_commands` | read | — | `commands:[{id,title,category,available,automation:"view|mutating|denied"}]` |
@@ -68,25 +73,25 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 | `tab.open` | `open_tab` | view | `pane`, `location?`, `timeoutMs?` | pane state |
 | `tab.close` | `close_tab` | view | `pane`, `index?` | pane state |
 | `tab.select` | `select_tab` | view | `pane`, `index`, `timeoutMs?` | pane state |
-| `operation.copy` | `copy` | mutating | `sources:[TypedPath]`, `destination:TypedPath`, `name?` (single source), `onConflict?` (`ask`, `skip`, `keepBoth`, `overwrite`, `overwriteOlder`) | status |
+| `operation.copy` | `copy` | mutating, destructive | `sources:[TypedPath]`, `destination:TypedPath`, `name?` (single source), `onConflict?` (`ask`, `skip`, `keepBoth`, `overwrite`, `overwriteOlder`) | status |
 | `operation.move` | `move` | mutating, destructive | as copy | status |
-| `operation.rename` | `rename` | mutating | `path`, `newName` | status |
-| `operation.mkdir` | `create_directory` | mutating | `parent:TypedPath`, `name` | status |
-| `operation.pack` | `pack` | mutating | `sources:[local]`, `destination` (local folder), `name`, `format?` (`zip`, `tar`, `tarGzip`, `tarXZ`, `tarBzip2`, `sevenZip`), `compression?` (`deflate`, `store`), `onConflict?` | status |
-| `operation.extract` | `extract` | mutating | `archives:[local]`, `destination`, `separateSubdirectories?`, `fileMask?`, `onConflict?` | status |
+| `operation.rename` | `rename` | mutating, destructive | `path`, `newName`, `onConflict?` | status |
+| `operation.mkdir` | `create_directory` | mutating, destructive | `parent:TypedPath`, `name` | status |
+| `operation.pack` | `pack` | mutating, destructive | `sources:[local]`, `destination` (local folder), `name`, `format?` (`zip`, `tar`, `tarGzip`, `tarXZ`, `tarBzip2`, `sevenZip`), `compression?` (`deflate`, `store`), `onConflict?` | status |
+| `operation.extract` | `extract` | mutating, destructive | `archives:[local]`, `destination`, `separateSubdirectories?`, `fileMask?`, `onConflict?` | status |
 | `operation.trash` | `trash` | mutating, destructive | `paths:[local]` | status (`awaitingConfirmation` unless unattended) |
 | `operation.delete` | `delete` | mutating, destructive | `paths:[TypedPath]` | status (`awaitingConfirmation` unless unattended) |
 | `operation.control` | `control_operation` | mutating | `operationId`, `action:"pause|resume|cancel|remove"` | `accepted`, `operation` (status) |
 | `command.run` | `run_command` | per command | `id` | `invoked` |
 
-`operation.copy`/`move` with archive sources extract those entries; with an archive destination they add to a writable archive. `operation.extract` unpacks whole archive files. Pack never removes its sources through the API. Sources of one call must all be local, all in one archive, or all on one remote profile; transfers between two remote locations are not supported. `/`, top-level folders, volume roots, and the home folder are refused as move, rename, trash, or delete targets. `operation.control` acts on queue rows; an operation that is still `awaitingConfirmation` can only be answered by the user. `search.start` searches the local filesystem (not inside archives), and at most four searches run at a time. `command.run` returns as soon as the command is dispatched; a command that opens a dialog waits for the user there.
+`operation.copy`/`move` with archive sources extract those entries; with an archive destination they add to a writable archive. `operation.extract` unpacks whole archive files. Pack never removes its sources through the API. Sources of one call must all be local, all in one archive, or all on one remote profile; transfers between two remote locations are not supported. A rename onto a name that is already taken is a conflict like any other (`onConflict`, default `ask`), locally, in an archive, and on FTP and SFTP. A local rename behaves like a move within the folder: a folder renamed onto an existing folder is merged into it, and a file and a folder never replace each other. Replacing on a remote removes the approved file first and is refused for a folder. `create_directory` is marked destructive because a conflict inside an archive can be answered with Overwrite. `/`, top-level folders, volume roots, the home folder, and the folders that contain it are refused as move, rename, trash, or delete targets, also when they are named through a symbolic link or another alias (a symbolic link to such a folder is itself an ordinary entry). The sources are checked again when the operation runs; an operation whose source has become a protected location fails that item. `operation.control` acts on queue rows; an operation that is still `awaitingConfirmation` can only be answered by the user. `search.start` searches the local filesystem (not inside archives), at most four searches run at a time, and a search ends after visiting 1,000,000 entries (reported in `issues`). `command.run` returns as soon as the command is dispatched; a command that opens a dialog waits for the user there.
 
 ## Errors
 
 | `error.code` | `data.code` | Meaning |
 |---|---|---|
 | -32700 | `parseError` | The line is not JSON. |
-| -32600 | `invalidRequest` | Not a JSON-RPC 2.0 request object, or the line is too long. |
+| -32600 | `invalidRequest` | Not a JSON-RPC 2.0 request object, the line is too long, or the `id` is still in use by an unanswered request. |
 | -32601 | `methodNotFound` | Unknown method. |
 | -32602 | `invalidParams` | Schema or value validation failed; `data.path` names the parameter. |
 | -32603 | `internalError` | Unexpected failure. |
@@ -97,7 +102,7 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 | 1006 | `notConnected` | The remote profile is not connected in the app. |
 | 1007 | `navigationFailed` | The pane kept its location; `message` is the pane status. |
 | 1008 | `timeout` | The wait ended before the pane listing committed. |
-| 1009 | `busy` | A limit was reached (connections, search sessions). |
+| 1009 | `busy` | A limit was reached (connections, running and waiting requests, search sessions). |
 | 1010 | `commandUnavailable` | The command is not automatable or not available now. |
 | 1011 | `ioError` | A filesystem call failed. |
 | 1012 | `notText` | The file is binary. |
