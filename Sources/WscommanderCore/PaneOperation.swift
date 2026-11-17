@@ -1022,12 +1022,24 @@ public struct PaneFileOperations: Sendable {
                 return CopyResult(reference: destination, skipped: true)
             }
             let fs = try await remoteFileSystem(id)
-            // A move removes its source afterwards: note what the listing shows before the download.
-            let listed = move ? try await remoteEntry(path, fileSystem: fs) : nil
-            let out = try await download(path, to: target, as: approval, source: source, fileSystem: fs,
+            // A move sets its source aside first and downloads it from there.
+            let claim = move ? try await claimRemoteSource(path, fileSystem: fs) : nil
+            let remotePath = claim?.stagedPath ?? path
+            let out: RemoteTransferOutcome
+            do {
+                out = try await download(remotePath, to: target, as: approval, source: source, fileSystem: fs,
                                          verifying: settings.verifyCopiesWithChecksum, conflict: conflict, progress: progress)
-            return CopyResult(reference: destination, skipped: out == .skipped,
-                              removeSource: { try await deleteRemote(path, fileSystem: fs, unchangedSince: listed) })
+            } catch {
+                if let claim { try await restoreRemoteSource(claim, after: error) }
+                throw error
+            }
+            if out == .skipped, let claim { try await restoreRemoteSource(claim) }
+            return CopyResult(reference: destination, skipped: out == .skipped, removeSource: {
+                // Without the rename nothing shows that the file under the name is still the one
+                // that was downloaded, so it is not deleted.
+                guard let claim else { throw PaneOperationFailure.failed(Self.sourceKept(path, reason: Self.couldNotSetAside)) }
+                try await removeClaimedSource(claim)
+            })
         case (.archive(let archiveURL, let path), .local(let folder)):
             // The entries are extracted from this version of the archive file; a move removes
             // them from the archive only while it is still this version.
@@ -1138,7 +1150,7 @@ public struct PaneFileOperations: Sendable {
         return try await fileSystem.list(path: (path as NSString).deletingLastPathComponent).first { $0.name == name }
     }
 
-    // MARK: Downloads from a remote
+    // MARK: Downloads and moves from a remote
 
     /// What a transfer may do with the local name it writes to.
     private enum LocalDestination {
@@ -1192,12 +1204,99 @@ public struct PaneFileOperations: Sendable {
         }
     }
 
-    /// Removes the remote source of a move after its download completed, unless the listing
-    /// shows it differently (kind, size, modification time) than before the download.
-    private func deleteRemote(_ path: String, fileSystem: any RemoteFileSystem, unchangedSince listed: RemoteEntry?) async throws {
-        let item = try await remoteEntry(path, fileSystem: fileSystem)
-        guard item == listed else { throw PaneOperationFailure.failed(Self.sourceChanged(path)) }
-        try await fileSystem.delete(path: path, isDirectory: item?.isDirectory ?? false)
+    /// The remote source of a move, set aside under a name this operation chose.
+    private struct RemoteClaim {
+        let fileSystem: any RemoteFileSystem
+        let path: String
+        let stagedPath: String
+        /// What the listing showed under the source's own name before it was set aside.
+        let listed: RemoteEntry?
+    }
+
+    /// Sets the remote source of a move aside: renames it to a unique hidden name in its own
+    /// folder, with the provider's rename that replaces nothing. The move then downloads from
+    /// that name and deletes that name, so what it deletes is the file it downloaded, whatever
+    /// is written to the source's own name meanwhile. A file's listed size and time are no such
+    /// evidence: another file with the same ones can have taken the name.
+    ///
+    /// Nil means the provider did not rename it (it has no rename, refused it, or is an FTP
+    /// server that cannot show the staged name to be unused): the move then copies and keeps
+    /// the source. When the connection failed before the answer arrived, the source may or may
+    /// not have been renamed, and the move stops and says where to look. The rename runs
+    /// outside the operation's task: it is one request, and a cancellation that interrupted it
+    /// would leave the same doubt.
+    private func claimRemoteSource(_ path: String, fileSystem: any RemoteFileSystem) async throws -> RemoteClaim? {
+        let listed = try await remoteEntry(path, fileSystem: fileSystem)
+        guard listed?.isDirectory != true else { return nil }
+        let name = (path as NSString).lastPathComponent
+        let staged = Self.join((path as NSString).deletingLastPathComponent, ".wscommander-move-\(UUID().uuidString)-\(name)")
+        let claim = RemoteClaim(fileSystem: fileSystem, path: path, stagedPath: staged, listed: listed)
+        try Task.checkCancellation()
+        do {
+            try await Task.detached { try await fileSystem.rename(from: path, to: staged) }.value
+        } catch let error as RemoteFileSystemError {
+            switch error {
+            case .unsupported, .absenceUnconfirmed, .permissionDenied, .conflict, .notFound, .io: return nil
+            default: throw PaneOperationFailure.failed(Self.sourceLeftStaged(claim, reason: error.localizedDescription))
+            }
+        } catch {
+            throw PaneOperationFailure.failed(Self.sourceLeftStaged(claim, reason: error.localizedDescription))
+        }
+        if Task.isCancelled {
+            try await restoreRemoteSource(claim)
+            throw CancellationError()
+        }
+        return claim
+    }
+
+    /// Gives a source that was set aside its name back, when the move ends without removing it.
+    /// The rename replaces nothing: if the name was taken meanwhile, or the rename fails, the
+    /// source stays under its staged name and the error says so, after what ended the move
+    /// (`failure`). It runs outside the operation's task, so a cancelled move gives the name back too.
+    private func restoreRemoteSource(_ claim: RemoteClaim, after failure: Error? = nil) async throws {
+        do {
+            try await Task.detached { try await claim.fileSystem.rename(from: claim.stagedPath, to: claim.path) }.value
+        } catch {
+            let reasons = [failure, error].compactMap { $0 is CancellationError ? nil : $0?.localizedDescription }
+            throw PaneOperationFailure.failed(Self.sourceLeftStaged(claim, reason: reasons.joined(separator: " ")))
+        }
+    }
+
+    /// Ends a move from a remote, once its local copy is in place, by deleting the source under
+    /// the name it was set aside as. Where the listing shows that name, the file must still have
+    /// the kind, size, and time the source was listed with: one that was written to through a
+    /// handle opened before it was set aside is put back, not deleted. A source that is not
+    /// deleted gets its name back. The delete runs outside the operation's task, like the rename.
+    private func removeClaimedSource(_ claim: RemoteClaim) async throws {
+        do {
+            if let listed = claim.listed, let current = try await remoteEntry(claim.stagedPath, fileSystem: claim.fileSystem),
+               current.isDirectory != listed.isDirectory || current.isSymlink != listed.isSymlink
+                || current.size != listed.size || current.modified != listed.modified {
+                throw PaneOperationFailure.failed(Self.sourceChanged(claim.path))
+            }
+            try Task.checkCancellation()
+        } catch {
+            try await restoreRemoteSource(claim, after: error)
+            throw error
+        }
+        do {
+            try await Task.detached { try await claim.fileSystem.delete(path: claim.stagedPath, isDirectory: false) }.value
+        } catch {
+            try await restoreRemoteSource(claim, after: error)
+            throw PaneOperationFailure.failed(Self.sourceKept(claim.path, reason: error.localizedDescription))
+        }
+    }
+
+    private static var couldNotSetAside: String {
+        String(localized: "this server could not set it aside for the move.", bundle: .main, comment: "Reason, used after a colon, why a move from a remote server kept its source: the server did not rename the file to a temporary name first.")
+    }
+    private static func sourceKept(_ path: String, reason: String) -> String {
+        let name = (path as NSString).lastPathComponent
+        return String(localized: "“\(name)” was copied, but its source was kept: \(reason)", bundle: .main, comment: "Pane operation error when a move from a remote server copied the file but did not delete the source. The placeholders are a file name and the reason.")
+    }
+    private static func sourceLeftStaged(_ claim: RemoteClaim, reason: String) -> String {
+        let name = (claim.path as NSString).lastPathComponent, stagedName = (claim.stagedPath as NSString).lastPathComponent
+        return String(localized: "The move of “\(name)” stopped while the file was set aside on the server. If it is missing there, it is named “\(stagedName)”. \(reason)", bundle: .main, comment: "Pane operation error when a move from a remote server renamed the source to a temporary hidden name and could not rename it back. The placeholders are the file's name, its temporary name, and the reason.")
     }
 
     /// Removes the archive entry a move extracted. `version` is the archive file the entry was

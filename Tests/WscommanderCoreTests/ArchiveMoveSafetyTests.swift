@@ -273,29 +273,6 @@ final class ArchiveMoveSafetyTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
     }
 
-    func testAMoveFromARemoteKeepsARemoteFileTheListingShowsChangedAfterTheDownload() async throws {
-        let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)
-        for changes in [true, false] {
-            let remote = ListedDownloads(changesAfterDownload: changes)
-            let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in remote }))
-            let destination = fixture.right.appendingPathComponent("from-remote-\(changes)", isDirectory: true)
-            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
-
-            let report = await operations.perform(.move([.remote(profileID: "srv", path: "/data.bin")], to: .local(destination)))
-
-            XCTAssertEqual(read(destination.appendingPathComponent("data.bin")), "first version", "\(changes)")
-            let deleted = await remote.deleted
-            if changes {
-                let reason = failure(report)
-                XCTAssertTrue(reason?.contains("/data.bin") == true, reason ?? "")
-                XCTAssertEqual(deleted, [], "the remote file changed after it was downloaded and was deleted anyway")
-            } else {
-                XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
-                XCTAssertEqual(deleted, ["/data.bin"])
-            }
-        }
-    }
-
     // MARK: Pack with "move to archive"
 
     func testPackThatMovesItsSourcesRemovesOnlyWhatItArchivedUnchanged() async throws {
@@ -372,30 +349,6 @@ private actor HookedUploads: RemoteFileSystem {
     }
     func makeDirectory(path: String) async throws {}
     func delete(path: String, isDirectory: Bool) async throws {}
-    func rename(from sourcePath: String, to destinationPath: String) async throws {}
-    func disconnect() async {}
-}
-
-/// A remote with one file whose listing shows another size once the file has been downloaded.
-private actor ListedDownloads: RemoteFileSystem {
-    private let changesAfterDownload: Bool
-    private var size: UInt64 = 13
-    private(set) var deleted: [String] = []
-    init(changesAfterDownload: Bool) { self.changesAfterDownload = changesAfterDownload }
-    func list(path: String) async throws -> [RemoteEntry] {
-        [RemoteEntry(name: "data.bin", isDirectory: false, isSymlink: false, size: size,
-                     modified: Date(timeIntervalSince1970: 1_700_000_000), permissions: nil)]
-    }
-    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
-                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
-        try Data("first version".utf8).write(to: localURL)
-        if changesAfterDownload { size = 99 }
-        return .completed
-    }
-    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
-                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
-    func makeDirectory(path: String) async throws {}
-    func delete(path: String, isDirectory: Bool) async throws { deleted.append(path) }
     func rename(from sourcePath: String, to destinationPath: String) async throws {}
     func disconnect() async {}
 }

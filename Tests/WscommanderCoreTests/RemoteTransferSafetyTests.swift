@@ -3,7 +3,8 @@ import Foundation
 import XCTest
 @testable import WscommanderCore
 
-/// A download replaces only the local file the user approved replacing.
+/// A download replaces only the local file the user approved replacing, and a move from a
+/// remote deletes only the file it set aside under a name of its own before it downloaded it.
 final class RemoteTransferSafetyTests: XCTestCase {
     private var fixture: AutomationFixture!
     private let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)
@@ -35,6 +36,7 @@ final class RemoteTransferSafetyTests: XCTestCase {
         XCTAssertEqual(staged, [], "a staged file was left behind", file: file, line: line)
     }
 
+    private var move: PaneOperation { .move([.remote(profileID: "srv", path: "/remote.bin")], to: .local(destination)) }
     private var copy: PaneOperation { .copy([.remote(profileID: "srv", path: "/remote.bin")], to: .local(destination)) }
 
     // MARK: Approved overwrite of a local destination
@@ -193,6 +195,174 @@ final class RemoteTransferSafetyTests: XCTestCase {
         XCTAssertEqual(read(aside), "APPROVED OLD ARCHIVE")
         _ = failure(report)
         try assertNoStagedFiles(in: destination)
+    }
+
+    // MARK: Move from a remote
+
+    /// The reviewed case: after the download another client writes a file under the source's
+    /// name, with the same size and listed time. That file was deleted as "the unchanged source".
+    func testAMoveFromARemoteDoesNotDeleteAFileWrittenToTheSourceNameAfterTheDownload() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)],
+                                  writtenByOthersAfterDownload: ["/remote.bin": Data("BBBB".utf8)])
+
+        let report = await operations(remote).perform(move)
+
+        XCTAssertEqual(read(local), "AAAA")
+        let files = await remote.files
+        XCTAssertEqual(text(files), ["/remote.bin": "BBBB"], "the file written after the download was deleted, or a staged file stayed")
+        XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+    }
+
+    func testAnUndisturbedMoveFromARemoteRemovesTheSourceAndLeavesNothingStaged() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8), "/other.bin": Data("other".utf8)])
+
+        let report = await operations(remote).perform(move.withSettings(OperationSettings(verifyCopiesWithChecksum: true)))
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+        XCTAssertEqual(read(local), "AAAA")
+        let files = await remote.files
+        XCTAssertEqual(text(files), ["/other.bin": "other"])
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// Without a rename there is no evidence that the file under the name is the one that was
+    /// downloaded, so the move copies and keeps the source.
+    func testAMoveFromAServerThatCannotSetTheSourceAsideCopiesAndKeepsIt() async throws {
+        for refusal in [RemoteFileSystemError.unsupported("RNFR"), .absenceUnconfirmed("/x"), .permissionDenied("/remote.bin")] {
+            let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], renameFailure: refusal)
+            let folder = destination.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+
+            let report = await operations(remote).perform(.move([.remote(profileID: "srv", path: "/remote.bin")], to: .local(folder)))
+
+            XCTAssertEqual(read(folder.appendingPathComponent("remote.bin")), "AAAA", "\(refusal)")
+            let files = await remote.files
+            XCTAssertEqual(text(files), ["/remote.bin": "AAAA"], "the source was deleted without evidence: \(refusal)")
+            let reason = failure(report)
+            XCTAssertTrue(reason?.contains("kept") == true, reason ?? "")
+        }
+    }
+
+    func testAFailedDownloadPutsTheRemoteSourceBackUnderItsName() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], downloadFailure: .io("the connection dropped"))
+
+        let report = await operations(remote).perform(move)
+
+        let reason = failure(report)
+        XCTAssertTrue(reason?.contains("the connection dropped") == true, reason ?? "")
+        let files = await remote.files
+        XCTAssertEqual(text(files), ["/remote.bin": "AAAA"])
+        XCTAssertNil(read(local))
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// The source's name was taken while it was set aside: nothing is renamed over the new
+    /// file, the source stays under its staged name, and the report says where.
+    func testAFailedDownloadLeavesTheSourceStagedWhenItsNameWasTakenMeanwhile() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)],
+                                  writtenByOthersAfterDownload: ["/remote.bin": Data("BBBB".utf8)],
+                                  downloadFailure: .io("the connection dropped"))
+
+        let report = await operations(remote).perform(move)
+
+        let files = await remote.files
+        XCTAssertEqual(files["/remote.bin"], Data("BBBB".utf8), "the file that took the name was replaced")
+        let staged = files.keys.filter { $0 != "/remote.bin" }
+        XCTAssertEqual(staged.count, 1, "\(files.keys)")
+        XCTAssertEqual(staged.first.flatMap { files[$0] }, Data("AAAA".utf8))
+        let reason = failure(report)
+        XCTAssertTrue(staged.first.map { reason?.contains(($0 as NSString).lastPathComponent) == true } == true, reason ?? "")
+    }
+
+    func testACancelledMoveFromARemotePutsTheSourceBackUnderItsName() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], downloadWaitsForCancellation: true)
+        let operations = operations(remote), move = move
+
+        let task = Task { await operations.perform(move) }
+        while await remote.downloadsStarted == 0 { try await Task.sleep(nanoseconds: 2_000_000) }
+        task.cancel()
+        let report = await task.value
+
+        XCTAssertTrue(report.wasCancelled, "\(report)")
+        let files = await remote.files
+        XCTAssertEqual(text(files), ["/remote.bin": "AAAA"])
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// The file that was set aside is still compared with what the listing showed before: one
+    /// that grew while it was downloaded is put back, not deleted.
+    func testAMoveFromARemoteKeepsASourceTheListingShowsChangedAfterTheDownload() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], appendedToSourceAfterDownload: Data("-MORE".utf8))
+
+        let report = await operations(remote).perform(move)
+
+        XCTAssertEqual(read(local), "AAAA")
+        let files = await remote.files
+        XCTAssertEqual(text(files), ["/remote.bin": "AAAA-MORE"], "the changed source was deleted or left under its staged name")
+        let reason = failure(report)
+        XCTAssertTrue(reason?.contains("/remote.bin") == true, reason ?? "")
+    }
+
+    /// The same through the real SFTP client and `/usr/libexec/sftp-server`: a file written to
+    /// the source's name during the move stays, and a cancelled move gives the name back, for
+    /// which the client has to connect again.
+    func testAMoveThroughSFTPDeletesOnlyTheFileItSetAsideAndGivesTheNameBackWhenCancelled() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path), "\(server.path) is unavailable")
+        let remoteRoot = fixture.left.appendingPathComponent("served", isDirectory: true)
+        try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: false)
+        let source = remoteRoot.appendingPathComponent("remote.bin")
+        let bytes = Data(repeating: 65, count: 4 * 1_048_576)
+        try bytes.write(to: source)
+        let profile = RemoteConnectionProfile(id: "srv", host: "127.0.0.1", username: "fixture", protocolKind: .sftp,
+                                              initialPath: remoteRoot.path)
+        let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", remoteRoot.path]))
+        let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+        let move = PaneOperation.move([.remote(profileID: "srv", path: source.path)], to: .local(destination))
+
+        let written = Counter()
+        let report = await operations.perform(move, progress: { progress in
+            guard progress.bytesCopied > 0, written.increment() == 1 else { return }
+            try! Data("WRITTEN BY SOMEONE ELSE".utf8).write(to: source)
+        })
+        XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+        XCTAssertEqual(try Data(contentsOf: local), bytes)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: remoteRoot.path), ["remote.bin"], "a staged file stayed on the server")
+        XCTAssertEqual(read(source), "WRITTEN BY SOMEONE ELSE", "the file written during the move was deleted")
+        try assertNoStagedFiles(in: destination)
+
+        // Cancelled while the data arrives.
+        try FileManager.default.removeItem(at: local)
+        try Data(repeating: 66, count: 16 * 1_048_576).write(to: source)
+        let started = DispatchSemaphore(value: 0), release = DispatchSemaphore(value: 0)
+        let reached = Counter()
+        let task = Task {
+            await operations.perform(move, progress: { progress in
+                guard progress.bytesCopied > 0, reached.increment() == 1 else { return }
+                started.signal()
+                release.wait()
+            })
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { started.wait(); continuation.resume() }
+        }
+        task.cancel()
+        release.signal()
+        let cancelled = await task.value
+        await client.disconnect()
+        XCTAssertTrue(cancelled.wasCancelled, "\(cancelled)")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: remoteRoot.path), ["remote.bin"], "the source did not get its name back")
+        XCTAssertEqual(try Data(contentsOf: source).count, 16 * 1_048_576)
+        XCTAssertNil(read(local))
+        try assertNoStagedFiles(in: destination)
+    }
+
+    func testACopyFromARemoteNeverRenamesTheSource() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)])
+        let report = await operations(remote).perform(copy)
+        XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+        let renames = await remote.renames
+        XCTAssertEqual(renames, 0)
     }
 }
 

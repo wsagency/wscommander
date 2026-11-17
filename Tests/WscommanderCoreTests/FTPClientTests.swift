@@ -245,6 +245,83 @@ final class FTPClientTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path).sorted(), ["approved-aside", "source"])
     }
 
+    /// A move from an FTP server renames the source aside before it downloads it, where the
+    /// server can show the staged name to be unused (`MLST` and `MLSD`); elsewhere it copies.
+    func testAMoveFromFTPSetsTheSourceAsideOnlyWhereTheServerCanVouchForTheStagedName() async throws {
+        for provesNames in [true, false] {
+            let root = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { if root.path.hasPrefix("/tmp/wsc-ftp-") { try? FileManager.default.removeItem(at: root) } }
+            let server = try ScriptedFTPServer(supportsMLSD: provesNames, supportsMLST: provesNames,
+                                               files: ["/source": Data("REMOTE".utf8), "/other": Data("other".utf8)])
+            let port = try await server.start()
+            defer { server.stop() }
+            let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                                  tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+            let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                      credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+
+            let report = await PaneFileOperations(remote: provider).perform(.move([remote("/source")], to: .local(root)))
+            await provider.disconnect(profileID: "profile")
+
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("source"), encoding: .utf8), "REMOTE", "\(provesNames)")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["source"], "\(provesNames)")
+            let renames = server.commands.filter { $0.hasPrefix("RNTO ") }
+            if provesNames {
+                XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+                XCTAssertEqual(server.filePaths, ["/other"], "the source or its staged name stayed on the server")
+                XCTAssertEqual(renames.count, 1)
+                XCTAssertTrue(renames.first?.hasPrefix("RNTO /.wscommander-move-") == true, "\(renames)")
+                let staged = renames.first.map { String($0.dropFirst(5)) } ?? ""
+                XCTAssertTrue(server.commands.contains("RETR \(staged)") && server.commands.contains("DELE \(staged)"), "\(server.commands)")
+            } else {
+                XCTAssertEqual(server.filePaths, ["/other", "/source"], "the source was deleted without evidence")
+                XCTAssertEqual(renames, [])
+                XCTAssertFalse(server.commands.contains { $0.hasPrefix("DELE ") })
+                guard case .failed(let reason)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+                XCTAssertTrue(reason.contains("kept"), reason)
+            }
+        }
+    }
+
+    /// A move that is cancelled while the data arrives gives the source its name back, over a
+    /// control connection whose transfer was just aborted.
+    func testACancelledMoveFromFTPGivesTheSourceItsNameBack() async throws {
+        let root = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { if root.path.hasPrefix("/tmp/wsc-ftp-") { try? FileManager.default.removeItem(at: root) } }
+        let bytes = Data(repeating: 0x46, count: 8 * 1024 * 1024)
+        let server = try ScriptedFTPServer(slowTransfers: true, supportsMLST: true, files: ["/source": bytes])
+        let port = try await server.start()
+        defer { server.stop() }
+        let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                              tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                  credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+        let operations = PaneFileOperations(remote: provider)
+        let source = remote("/source")
+        let started = AsyncSignal()
+        let release = DispatchSemaphore(value: 0)
+
+        let move = Task {
+            await operations.perform(.move([source], to: .local(root)), progress: { progress in
+                guard progress.bytesCopied > 0 else { return }
+                Task { await started.signal() }
+                release.wait()
+            })
+        }
+        await started.wait()
+        move.cancel()
+        for _ in 0..<1024 { release.signal() }
+        let report = await move.value
+        await provider.disconnect(profileID: "profile")
+
+        XCTAssertTrue(report.wasCancelled, "\(report)")
+        XCTAssertEqual(server.filePaths, ["/source"], "the source did not get its name back")
+        XCTAssertEqual(server.file(at: "/source"), bytes)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [])
+    }
+
     func testCancelledUploadReplacementPreservesRemoteFileAndRemovesStage() async throws {
         let original = Data("previous remote content".utf8)
         let server = try ScriptedFTPServer(slowTransfers: true, files: ["/replace.bin": original])
