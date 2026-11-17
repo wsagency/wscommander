@@ -974,9 +974,16 @@ private extension PaneFileOperations {
             guard let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
                 throw PaneOperationFailure.failed(String(localized: "Could not enumerate extracted archive content", bundle: .main, comment: "Pane operation error."))
             }
+            // The enumerator can report items under another spelling of the root (/private/var for /var),
+            // so compare the root and each item's folder with their symlinks resolved the same way.
+            let rootComponents = root.resolvingSymlinksInPath().pathComponents
             for item in enumerator.allObjects.compactMap({ $0 as? URL }) {
                 try Task.checkCancellation()
-                let relative = String(item.path.dropFirst(root.path.count + 1))
+                let itemComponents = item.deletingLastPathComponent().resolvingSymlinksInPath().pathComponents + [item.lastPathComponent]
+                guard itemComponents.starts(with: rootComponents) else {
+                    throw PaneOperationFailure.failed(String(localized: "Could not enumerate extracted archive content", bundle: .main, comment: "Pane operation error."))
+                }
+                let relative = itemComponents.dropFirst(rootComponents.count).joined(separator: "/")
                 let remotePath = Self.join(destination, relative)
                 let values = try item.resourceValues(forKeys: [.isDirectoryKey])
                 if values.isDirectory == true {

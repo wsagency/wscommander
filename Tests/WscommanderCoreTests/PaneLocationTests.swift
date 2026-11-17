@@ -988,6 +988,32 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(created, 2)
     }
 
+    func testArchiveFolderCopiedToRemoteKeepsItsRelativePaths() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let tree = root.appendingPathComponent("tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: tree.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try Data("one".utf8).write(to: tree.appendingPathComponent("one.txt"))
+        try Data("two".utf8).write(to: tree.appendingPathComponent("sub/two.txt"))
+        let archiveURL = root.appendingPathComponent("tree.tar")
+        _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar",
+                                       arguments: ["-cf", archiveURL.path, "--disable-copyfile", "-C", root.path, "tree"])
+        let profile = RemoteConnectionProfile(id: "archive-upload-paths", host: "example.test", username: "user", protocolKind: .sftp)
+        let fileSystem = RestartingRemoteFileSystem()
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in fileSystem }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider))
+        // The archive is extracted under the temporary directory, which is reached through the /var -> /private/var link.
+        let id = await queue.enqueue(.copy([.archive(archiveURL: archiveURL, path: "tree")], to: .remote(profileID: profile.id, path: "/dest")))
+        await queue.waitUntilFinished(id)
+
+        let row = await queue.paneSnapshot()?.operations.first { $0.id == id }
+        XCTAssertEqual(row?.state, .completed)
+        let files = await fileSystem.files, directories = await fileSystem.directories
+        XCTAssertEqual(files, ["/dest/tree/one.txt": Data("one".utf8), "/dest/tree/sub/two.txt": Data("two".utf8)])
+        XCTAssertEqual(directories, ["/", "/dest", "/dest/tree", "/dest/tree/sub"])
+    }
+
     // MARK: Concurrent session creation
 
     func testConcurrentRemoteLookupsShareOneSessionCreation() async throws {
