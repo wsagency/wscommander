@@ -1,0 +1,378 @@
+import Darwin
+import Foundation
+
+/// Read-only local file work behind the automation API. Nothing here touches the main actor.
+public enum AutomationFileService {
+    private static func permissionString(_ mode: mode_t) -> String {
+        let bits: [(mode_t, Character)] = [
+            (S_IRUSR, "r"), (S_IWUSR, "w"), (S_IXUSR, "x"), (S_IRGRP, "r"), (S_IWGRP, "w"), (S_IXGRP, "x"),
+            (S_IROTH, "r"), (S_IWOTH, "w"), (S_IXOTH, "x")
+        ]
+        return String(bits.map { mode & $0.0 != 0 ? $0.1 : "-" })
+    }
+
+    private static func date(_ time: timespec) -> JSONValue {
+        .date(Date(timeIntervalSince1970: TimeInterval(time.tv_sec) + TimeInterval(time.tv_nsec) / 1_000_000_000))
+    }
+
+    /// Metadata of a local entry, read with `lstat` (a symbolic link is described, not followed).
+    public static func info(path: String) throws -> JSONValue {
+        var info = stat()
+        guard lstat(path, &info) == 0 else {
+            throw errno == ENOENT
+                ? AutomationError(.notFound, "No such file or directory: \(path)")
+                : AutomationError(.ioError, "\(path): \(String(cString: strerror(errno)))")
+        }
+        let format = info.st_mode & S_IFMT
+        let kind: PaneEntryKind = format == S_IFLNK ? .symbolicLink : (format == S_IFDIR ? .directory : .file)
+        let name = (path as NSString).lastPathComponent
+        let target = kind == .symbolicLink ? try? FileManager.default.destinationOfSymbolicLink(atPath: path) : nil
+        return .compact([
+            "name": .string(name.isEmpty ? "/" : name),
+            "kind": .string(kind.rawValue),
+            "size": kind == .directory ? nil : .int(Int64(info.st_size)),
+            "modified": date(info.st_mtimespec),
+            "created": date(info.st_birthtimespec),
+            "accessed": date(info.st_atimespec),
+            "permissions": .string(permissionString(info.st_mode)),
+            "mode": .string(String(info.st_mode & 0o7777, radix: 8)),
+            "owner": getpwuid(info.st_uid).map { .string(String(cString: $0.pointee.pw_name)) } ?? .string(String(info.st_uid)),
+            "group": getgrgid(info.st_gid).map { .string(String(cString: $0.pointee.gr_name)) } ?? .string(String(info.st_gid)),
+            "hidden": .bool(name.hasPrefix(".") || info.st_flags & UInt32(UF_HIDDEN) != 0),
+            "symlinkTarget": target.map(JSONValue.string),
+            "path": ["type": "local", "path": .string(path)]
+        ])
+    }
+
+    /// The number of leading bytes that end on a complete UTF-8 sequence.
+    static func completeUTF8Prefix(_ data: Data) -> Int {
+        let bytes = [UInt8](data.suffix(4))
+        for back in 1...max(1, bytes.count) where back <= bytes.count {
+            let byte = bytes[bytes.count - back]
+            if byte & 0b1100_0000 == 0b1000_0000 { continue }
+            let needed = byte >= 0xf0 ? 4 : (byte >= 0xe0 ? 3 : (byte >= 0xc0 ? 2 : 1))
+            return needed > back ? data.count - back : data.count
+        }
+        return data.count
+    }
+
+    /// Reads part of a regular file through the Lister's reader and decodes it as text.
+    public static func readText(path: String, offset: UInt64, maxBytes: Int,
+                                encoding: InspectorTextEncoding?) throws -> JSONValue {
+        let reader: PagedFileReader
+        do {
+            reader = try PagedFileReader(url: URL(fileURLWithPath: path))
+        } catch FileInspectionError.notRegularFile {
+            throw AutomationError(.unsupportedLocation, "Only regular files can be read; \(path) is a folder, link, or special file.")
+        }
+        guard offset <= reader.fileSize else {
+            throw AutomationError(.invalidParams, "params.offset is past the end of the file (\(reader.fileSize) bytes).", path: "params.offset")
+        }
+        var data = try reader.read(offset: offset, count: maxBytes)
+        let reachesEnd = offset + UInt64(data.count) >= reader.fileSize
+        let wide = encoding == .utf16LittleEndian || encoding == .utf16BigEndian
+            || (encoding == nil && (data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff])))
+        if !wide, data.contains(0) {
+            throw AutomationError(.notText, "\(path) looks like a binary file (it contains NUL bytes).")
+        }
+        if !reachesEnd {
+            if wide { if data.count % 2 == 1 { data.removeLast() } }
+            else if encoding == nil || encoding == .utf8 { data = data.prefix(completeUTF8Prefix(data)) }
+        }
+        let decoded = PagedFileReader.decode(data, encoding: encoding)
+        let next = offset + UInt64(data.count)
+        return .compact([
+            "text": .string(decoded.text),
+            "encoding": .string(decoded.encoding.rawValue),
+            "offset": .int(Int64(clamping: offset)),
+            "bytesRead": .int(Int64(data.count)),
+            "fileSize": .int(Int64(clamping: reader.fileSize)),
+            "nextOffset": next < reader.fileSize ? .int(Int64(clamping: next)) : nil
+        ])
+    }
+
+    public static func checksum(path: String, algorithm: ChecksumAlgorithm, name: String) throws -> JSONValue {
+        var info = stat()
+        guard stat(path, &info) == 0 else {
+            throw errno == ENOENT
+                ? AutomationError(.notFound, "No such file: \(path)")
+                : AutomationError(.ioError, "\(path): \(String(cString: strerror(errno)))")
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else {
+            throw AutomationError(.unsupportedLocation, "Checksums are computed for regular files only.")
+        }
+        let digest = try FileChecksums.digest(URL(fileURLWithPath: path), algorithm: algorithm)
+        return ["algorithm": .string(name), "digest": .string(digest.lowercased()), "size": .int(Int64(info.st_size))]
+    }
+
+    public struct CompareOptions: Sendable, Equatable {
+        public var recursive = true
+        public var compareContents = false
+        public var dateTolerance: TimeInterval = 0
+        public var include: String?
+        public var includeIdentical = false
+        public var direction: SyncDirection?
+        public var limit = 1000
+    }
+
+    private static func name(_ difference: SyncDifference) -> String {
+        switch difference {
+        case .leftOnly: "leftOnly"
+        case .rightOnly: "rightOnly"
+        case .identical: "identical"
+        case .different(reason: .size): "differentSize"
+        case .different(reason: .content): "differentContent"
+        case .newerLeft: "newerLeft"
+        case .newerRight: "newerRight"
+        case .typeMismatch: "typeMismatch"
+        }
+    }
+
+    /// Compares two folders and, with a direction, previews the synchronization. Never writes.
+    public static func compare(left: String, right: String, options: CompareOptions) throws -> JSONValue {
+        for (key, path) in [("left", left), ("right", right)] {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else {
+                throw AutomationError(.notFound, "No such folder: \(path)", path: "params.\(key)")
+            }
+            guard isDirectory.boolValue else {
+                throw AutomationError(.invalidParams, "params.\(key) must be a folder.", path: "params.\(key)")
+            }
+        }
+        let leftURL = URL(fileURLWithPath: left, isDirectory: true), rightURL = URL(fileURLWithPath: right, isDirectory: true)
+        let sync = DirectorySync()
+        let result = try sync.compare(left: leftURL, right: rightURL, recursive: options.recursive,
+                                      dateTolerance: options.dateTolerance, compareContents: options.compareContents,
+                                      includePattern: options.include)
+        let differing = result.comparisons.filter { options.includeIdentical || $0.difference != .identical }
+        var actions: JSONValue?
+        if let direction = options.direction {
+            let plan = sync.plan(comparisons: result.comparisons, leftRoot: leftURL, rightRoot: rightURL, direction: direction)
+            actions = .array(plan.actions.filter(\.enabled).prefix(options.limit).map { action in
+                let kind: String
+                switch action.kind {
+                case .copyLeftToRight: kind = "copyLeftToRight"
+                case .copyRightToLeft: kind = "copyRightToLeft"
+                case .createDirectoryLeftToRight: kind = "createDirectoryLeftToRight"
+                case .createDirectoryRightToLeft: kind = "createDirectoryRightToLeft"
+                }
+                return ["relativePath": .string(action.relativePath), "action": .string(kind),
+                        "overwritesExisting": .bool(action.overwritesExisting)]
+            })
+        }
+        return .compact([
+            "comparisons": .array(differing.prefix(options.limit).map {
+                ["relativePath": .string($0.relativePath), "difference": .string(name($0.difference)),
+                 "isDirectory": .bool($0.isDirectory)]
+            }),
+            "actions": actions,
+            "total": .int(Int64(differing.count)),
+            "truncated": .bool(differing.count > options.limit),
+            "inaccessible": .array(result.inaccessiblePaths.prefix(100).map(JSONValue.string))
+        ])
+    }
+}
+
+/// Headless searches started through the API. Matches accumulate while the walk runs.
+public final class AutomationSearchSessions: @unchecked Sendable {
+    private final class Session: @unchecked Sendable {
+        var state = "running"
+        var matches: [SearchMatch] = []
+        var visited = 0
+        var issues: [String] = []
+        var error: String?
+        var task: Task<Void, Never>?
+        let startedAt = Date()
+    }
+
+    public static let maximumRunning = 4
+    public static let maximumRetained = 16
+    private let lock = NSLock()
+    private var sessions: [UUID: Session] = [:]
+
+    public init() {}
+
+    public func start(roots: [URL], criteria: SearchCriteria, maximumResults: Int) throws -> UUID {
+        lock.lock()
+        defer { lock.unlock() }
+        guard sessions.values.filter({ $0.state == "running" }).count < Self.maximumRunning else {
+            throw AutomationError(.busy, "Too many searches are running; stop one or wait for it to finish.")
+        }
+        while sessions.count >= Self.maximumRetained,
+              let oldest = sessions.filter({ $0.value.state != "running" }).min(by: { $0.value.startedAt < $1.value.startedAt }) {
+            sessions.removeValue(forKey: oldest.key)
+        }
+        let id = UUID(), session = Session(), lock = self.lock
+        session.task = Task.detached(priority: .utility) {
+            do {
+                let report = try SearchCriteria.walk(roots: roots, criteria: criteria, maximumMatches: maximumResults) { progress in
+                    lock.lock()
+                    session.visited = progress.visitedCount
+                    if let match = progress.match { session.matches.append(match) }
+                    lock.unlock()
+                }
+                Self.finish(session, lock: lock) {
+                    session.matches = report.matches
+                    session.visited = report.visitedCount
+                    session.issues = (report.inaccessibleDirectories.map { "\($0.path): not accessible" }
+                                      + report.issues.map { "\($0.url.path): \($0.message)" }).prefix(100).map { $0 }
+                    session.state = "finished"
+                }
+            } catch {
+                let wasCancelled = error is CancellationError || Task.isCancelled
+                Self.finish(session, lock: lock) {
+                    session.state = wasCancelled ? "cancelled" : "failed"
+                    if !wasCancelled { session.error = error.localizedDescription }
+                }
+            }
+        }
+        sessions[id] = session
+        return id
+    }
+
+    private static func finish(_ session: Session, lock: NSLock, _ update: () -> Void) {
+        lock.lock()
+        update()
+        lock.unlock()
+    }
+
+    public func results(_ id: UUID, offset: Int, limit: Int) throws -> JSONValue {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[id] else { throw AutomationError(.notFound, "No search with this searchId.") }
+        let page = AutomationPage(session.matches, offset: offset, limit: limit)
+        return .compact([
+            "state": .string(session.state),
+            "matches": .array(page.items.map { match in
+                ["name": .string(match.name),
+                 "kind": .string(match.isSymbolicLink ? "symbolicLink" : (match.isDirectory ? "directory" : "file")),
+                 "size": .int(Int64(clamping: match.size)), "modified": .date(match.modifiedAt),
+                 "path": ["type": "local", "path": .string(match.url.path)]]
+            }),
+            "total": .int(Int64(page.total)),
+            "offset": .int(Int64(page.offset)),
+            "nextOffset": page.nextOffset.map { .int(Int64($0)) },
+            "visited": .int(Int64(session.visited)),
+            "issues": .array(session.issues.map(JSONValue.string)),
+            "error": session.error.map(JSONValue.string)
+        ])
+    }
+
+    public func stop(_ id: UUID) throws -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[id] else { throw AutomationError(.notFound, "No search with this searchId.") }
+        guard session.state == "running" else { return false }
+        session.task?.cancel()
+        return true
+    }
+
+    public func stopAll() {
+        lock.lock()
+        sessions.values.forEach { $0.task?.cancel() }
+        lock.unlock()
+    }
+}
+
+/// One audited API call.
+public struct AutomationAuditEntry: Sendable, Equatable, Identifiable {
+    public let id: UUID
+    public let date: Date
+    public let client: String
+    public let processID: Int32
+    public let method: String
+    public let tier: String
+    public let target: String
+    public let outcome: String
+
+    public var json: JSONValue {
+        ["time": .date(date), "client": .string(client), "pid": .int(Int64(processID)), "method": .string(method),
+         "tier": .string(tier), "target": .string(target), "outcome": .string(outcome)]
+    }
+}
+
+/// Keeps recent API calls in memory and appends them to an owner-only JSON Lines file.
+public final class AutomationAuditLog: @unchecked Sendable {
+    public static let maximumFileBytes = 1_048_576
+    private let lock = NSLock()
+    private var recent: [AutomationAuditEntry] = []
+    private let capacity: Int
+    public let fileURL: URL?
+    /// Called on an arbitrary thread after the log changed.
+    public var onChange: (@Sendable () -> Void)?
+
+    public init(fileURL: URL?, capacity: Int = 500) {
+        self.fileURL = fileURL
+        self.capacity = max(1, capacity)
+    }
+
+    public var entries: [AutomationAuditEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        return recent
+    }
+
+    public func record(client: String, processID: Int32, method: String, tier: String, target: String, outcome: String) {
+        let entry = AutomationAuditEntry(id: UUID(), date: Date(), client: client, processID: processID,
+                                         method: method, tier: tier, target: target, outcome: outcome)
+        lock.lock()
+        recent.append(entry)
+        if recent.count > capacity { recent.removeFirst(recent.count - capacity) }
+        if let fileURL { append(entry, to: fileURL) }
+        lock.unlock()
+        onChange?()
+    }
+
+    /// Empties the log and removes its two files (the log and its rotated predecessor).
+    public func clear() {
+        lock.lock()
+        recent.removeAll()
+        if let fileURL {
+            for path in [fileURL.path, fileURL.appendingPathExtension("1").path] {
+                var info = stat()
+                // Only regular files are ever unlinked here.
+                if lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG { unlink(path) }
+            }
+        }
+        lock.unlock()
+        onChange?()
+    }
+
+    private func append(_ entry: AutomationAuditEntry, to url: URL) {
+        var info = stat()
+        if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size >= off_t(Self.maximumFileBytes) {
+            rename(url.path, url.appendingPathExtension("1").path)
+        }
+        let descriptor = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { return }
+        defer { close(descriptor) }
+        var line = entry.json.serialized
+        line.append(0x0a)
+        line.withUnsafeBytes { _ = write(descriptor, $0.baseAddress, $0.count) }
+    }
+
+    /// A short description of what a request addresses: paths and identifiers, never file contents.
+    public static func target(of params: JSONValue) -> String {
+        func describe(_ value: JSONValue) -> String? {
+            switch value {
+            case .string(let text): return String(text.prefix(200))
+            case .int(let number): return String(number)
+            case .bool(let flag): return String(flag)
+            case .object(let members):
+                guard let path = members["path"]?.stringValue else { return members["name"]?.stringValue }
+                if let archive = members["archive"]?.stringValue { return "\(archive)!/\(path)" }
+                if let profile = members["profile"]?.stringValue { return "remote:\(profile):\(path)" }
+                return path
+            case .array(let elements):
+                let shown = elements.prefix(3).compactMap(describe).joined(separator: ", ")
+                return elements.count > 3 ? "\(shown) (+\(elements.count - 3) more)" : shown
+            case .null, .double: return nil
+            }
+        }
+        guard case .object(let members) = params else { return "" }
+        let skipped: Set<String> = ["content", "offset", "limit", "maxBytes", "timeoutMs", "client"]
+        return members.keys.sorted().filter { !skipped.contains($0) }.compactMap { key in
+            describe(members[key]!).map { "\(key)=\($0)" }
+        }.joined(separator: " ")
+    }
+}

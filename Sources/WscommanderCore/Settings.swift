@@ -338,6 +338,22 @@ public struct AdvancedSettings: Codable, Equatable, Sendable {
     public init(logLevel: ApplicationLogLevel = .warnings) { self.logLevel = logLevel }
 }
 
+/// Local automation API preferences. Everything is off until the user turns it on.
+public struct AutomationSettings: Codable, Equatable, Sendable {
+    /// Whether the app listens on its local automation socket.
+    public var enabled: Bool
+    /// Whether API clients may queue file operations.
+    public var allowMutations: Bool
+    /// Whether API clients may trash, delete, or overwrite without the user's confirmation.
+    public var allowUnattendedDestructive: Bool
+
+    public init(enabled: Bool = false, allowMutations: Bool = false, allowUnattendedDestructive: Bool = false) {
+        self.enabled = enabled
+        self.allowMutations = allowMutations
+        self.allowUnattendedDestructive = allowUnattendedDestructive
+    }
+}
+
 public struct KeyboardSettings: Codable, Equatable, Sendable {
     public var preset: KeyBindingPreset
     public var bindings: [CommandID: [KeyBinding]]
@@ -359,12 +375,14 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
     public var keyboard: KeyboardSettings
     public var remote: RemoteSettings
     public var advanced: AdvancedSettings
+    public var automation: AutomationSettings
 
     public init(general: GeneralSettings = GeneralSettings(), panels: PanelSettings = PanelSettings(),
                 operations: OperationSettings = OperationSettings(),
                 viewerEditorTerminal: ViewerEditorTerminalSettings = ViewerEditorTerminalSettings(),
                 keyboard: KeyboardSettings = KeyboardSettings(), remote: RemoteSettings = RemoteSettings(),
-                advanced: AdvancedSettings = AdvancedSettings()) {
+                advanced: AdvancedSettings = AdvancedSettings(),
+                automation: AutomationSettings = AutomationSettings()) {
         self.general = general
         self.panels = panels
         self.operations = operations
@@ -372,6 +390,24 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
         self.keyboard = keyboard
         self.remote = remote
         self.advanced = advanced
+        self.automation = automation
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case general, panels, operations, viewerEditorTerminal, keyboard, remote, advanced, automation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        // Settings files written before the automation API existed have no automation key: it stays off.
+        self.init(general: try values.decode(GeneralSettings.self, forKey: .general),
+                  panels: try values.decode(PanelSettings.self, forKey: .panels),
+                  operations: try values.decode(OperationSettings.self, forKey: .operations),
+                  viewerEditorTerminal: try values.decode(ViewerEditorTerminalSettings.self, forKey: .viewerEditorTerminal),
+                  keyboard: try values.decode(KeyboardSettings.self, forKey: .keyboard),
+                  remote: try values.decode(RemoteSettings.self, forKey: .remote),
+                  advanced: try values.decode(AdvancedSettings.self, forKey: .advanced),
+                  automation: try values.decodeIfPresent(AutomationSettings.self, forKey: .automation) ?? AutomationSettings())
     }
 
     public static let `default` = ApplicationSettings()
@@ -422,6 +458,7 @@ public enum SettingsChangedKey: String, Hashable, Sendable {
     case viewerEditorTerminal
     case remote
     case logging
+    case automation
 }
 
 public struct SettingsRevision: RawRepresentable, Codable, Equatable, Sendable {

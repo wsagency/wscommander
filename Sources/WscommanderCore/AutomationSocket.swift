@@ -1,0 +1,396 @@
+import Darwin
+import Foundation
+
+public enum AutomationSocketError: Error, Equatable, LocalizedError, Sendable {
+    case pathTooLong
+    case insecureDirectory(String)
+    case alreadyServed
+    case system(String, Int32)
+    case notRunning
+    case closed
+    case timedOut
+
+    public var errorDescription: String? {
+        switch self {
+        case .pathTooLong: "The automation socket path is too long for a Unix-domain socket."
+        case .insecureDirectory(let path): "The automation socket folder is not a private folder owned by this user: \(path)"
+        case .alreadyServed: "Another running copy of WS Commander already serves the automation socket."
+        case .system(let call, let code): "\(call) failed: \(String(cString: strerror(code)))"
+        case .notRunning: "No automation endpoint is listening."
+        case .closed: "The automation connection was closed."
+        case .timedOut: "The automation endpoint did not answer in time."
+        }
+    }
+}
+
+private enum SocketSupport {
+    static func address(for path: String) throws -> sockaddr_un {
+        var address = sockaddr_un()
+        address.sun_family = sa_family_t(AF_UNIX)
+        let bytes = Array(path.utf8CString)
+        guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw AutomationSocketError.pathTooLong }
+        withUnsafeMutableBytes(of: &address.sun_path) { target in
+            target.initializeMemory(as: CChar.self, repeating: 0)
+            target.copyBytes(from: bytes.map { UInt8(bitPattern: $0) })
+        }
+        return address
+    }
+
+    static func makeSocket() throws -> Int32 {
+        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw AutomationSocketError.system("socket", errno) }
+        var enabled: Int32 = 1
+        _ = setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+        return descriptor
+    }
+
+    static func connect(to path: String) throws -> Int32 {
+        var address = try address(for: path)
+        let descriptor = try makeSocket()
+        let status = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard status == 0 else {
+            let code = errno
+            close(descriptor)
+            throw [ENOENT, ECONNREFUSED, ENOTDIR].contains(code)
+                ? AutomationSocketError.notRunning : AutomationSocketError.system("connect", code)
+        }
+        return descriptor
+    }
+
+    static func writeAll(_ descriptor: Int32, _ data: Data) -> Bool {
+        data.withUnsafeBytes { buffer -> Bool in
+            guard let base = buffer.baseAddress else { return true }
+            var offset = 0
+            while offset < buffer.count {
+                let count = write(descriptor, base.advanced(by: offset), buffer.count - offset)
+                if count > 0 { offset += count }
+                else if count < 0, errno == EINTR { continue }
+                else { return false }
+            }
+            return true
+        }
+    }
+}
+
+/// Splits a byte stream into newline-terminated messages with a size limit.
+struct AutomationLineBuffer {
+    private var pending = Data()
+    let maximumBytes: Int
+
+    init(maximumBytes: Int) { self.maximumBytes = maximumBytes }
+
+    /// Returns complete lines; `overflow` is true when a message exceeded the limit.
+    mutating func append(_ bytes: Data) -> (lines: [Data], overflow: Bool) {
+        pending.append(bytes)
+        var lines: [Data] = []
+        while let newline = pending.firstIndex(of: 0x0a) {
+            let line = pending.subdata(in: pending.startIndex..<newline)
+            pending.removeSubrange(pending.startIndex...newline)
+            if line.count > maximumBytes { return (lines, true) }
+            if !line.isEmpty, line != Data([0x0d]) { lines.append(line) }
+        }
+        return (lines, pending.count > maximumBytes)
+    }
+}
+
+/// The app's automation endpoint: a same-user Unix-domain socket that speaks one JSON message per line.
+public final class AutomationSocketServer: @unchecked Sendable {
+    public struct Peer: Sendable, Equatable {
+        public let id: UUID
+        public let processID: Int32
+    }
+
+    private final class Connection: @unchecked Sendable {
+        let descriptor: Int32
+        let peer: Peer
+        let writeLock = NSLock()
+        var handler: (any AutomationConnectionHandling)?
+        var isClosed = false
+
+        init(descriptor: Int32, peer: Peer) {
+            self.descriptor = descriptor
+            self.peer = peer
+        }
+
+        func send(_ line: Data) {
+            var message = line
+            message.append(0x0a)
+            writeLock.lock()
+            if !isClosed, !SocketSupport.writeAll(descriptor, message) { _ = shutdown(descriptor, SHUT_RDWR) }
+            writeLock.unlock()
+        }
+
+        func shutdownIfOpen() {
+            writeLock.lock()
+            if !isClosed { _ = shutdown(descriptor, SHUT_RDWR) }
+            writeLock.unlock()
+        }
+
+        func closeDescriptor() {
+            writeLock.lock()
+            if !isClosed {
+                isClosed = true
+                close(descriptor)
+            }
+            writeLock.unlock()
+        }
+    }
+
+    public let socketURL: URL
+    private let maximumConnections: Int
+    private let maximumMessageBytes: Int
+    private let lock = NSLock()
+    private var listener: Int32 = -1
+    /// Written to wake the accept thread, which then closes the listener.
+    private var wakeDescriptor: Int32 = -1
+    private var socketIdentity: (dev_t, ino_t)?
+    private var connections: [UUID: Connection] = [:]
+    private var makeHandler: (@Sendable (Peer) -> any AutomationConnectionHandling)?
+    private var onDisconnect: (@Sendable (Peer) -> Void)?
+
+    public init(socketURL: URL, maximumConnections: Int = AutomationAPI.maximumConnections,
+                maximumMessageBytes: Int = AutomationAPI.maximumMessageBytes) {
+        self.socketURL = socketURL
+        self.maximumConnections = maximumConnections
+        self.maximumMessageBytes = maximumMessageBytes
+    }
+
+    deinit { stop() }
+
+    public var isRunning: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return listener >= 0
+    }
+
+    /// Creates the private socket folder and starts accepting same-user connections.
+    /// `connected` returns the handler for a new connection; `disconnected` reports its end.
+    public func start(connected: @escaping @Sendable (Peer) -> any AutomationConnectionHandling,
+                      disconnected: @escaping @Sendable (Peer) -> Void = { _ in }) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard listener < 0 else { return }
+        let directory = socketURL.deletingLastPathComponent().path, path = socketURL.path
+        var address = try SocketSupport.address(for: path)
+        try FileManager.default.createDirectory(atPath: (directory as NSString).deletingLastPathComponent,
+                                                withIntermediateDirectories: true)
+        if mkdir(directory, 0o700) != 0, errno != EEXIST { throw AutomationSocketError.system("mkdir", errno) }
+        var info = stat()
+        guard lstat(directory, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == geteuid() else {
+            throw AutomationSocketError.insecureDirectory(directory)
+        }
+        guard chmod(directory, 0o700) == 0 else { throw AutomationSocketError.system("chmod", errno) }
+
+        var existing = stat()
+        if lstat(path, &existing) == 0 {
+            // A socket that still answers belongs to another running copy; anything else is stale.
+            if let probe = try? SocketSupport.connect(to: path) {
+                close(probe)
+                throw AutomationSocketError.alreadyServed
+            }
+            guard existing.st_mode & S_IFMT == S_IFSOCK, unlink(path) == 0 else {
+                throw AutomationSocketError.insecureDirectory(directory)
+            }
+        }
+        let descriptor = try SocketSupport.makeSocket()
+        let bound = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard bound == 0, chmod(path, 0o600) == 0, listen(descriptor, 8) == 0 else {
+            let code = errno
+            close(descriptor)
+            if bound == 0 { unlink(path) }
+            throw AutomationSocketError.system("bind", code)
+        }
+        var wake: [Int32] = [-1, -1]
+        guard pipe(&wake) == 0 else {
+            let code = errno
+            close(descriptor)
+            unlink(path)
+            throw AutomationSocketError.system("pipe", code)
+        }
+        wake.forEach { _ = fcntl($0, F_SETFD, FD_CLOEXEC) }
+        var created = stat()
+        if lstat(path, &created) == 0 { socketIdentity = (created.st_dev, created.st_ino) }
+        listener = descriptor
+        wakeDescriptor = wake[1]
+        makeHandler = connected
+        onDisconnect = disconnected
+        let wakeRead = wake[0]
+        let thread = Thread { [weak self] in
+            self?.acceptLoop(descriptor, wake: wakeRead)
+            close(descriptor)
+            close(wakeRead)
+        }
+        thread.name = "WS Commander automation accept"
+        thread.start()
+    }
+
+    /// Stops listening, closes every connection, and removes the socket this server created.
+    public func stop() {
+        lock.lock()
+        let descriptor = listener, wake = wakeDescriptor
+        listener = -1
+        wakeDescriptor = -1
+        let open = Array(connections.values)
+        let identity = socketIdentity
+        socketIdentity = nil
+        lock.unlock()
+        guard descriptor >= 0 else { return }
+        // The accept thread owns the listener and closes it once this wakes it.
+        var byte: UInt8 = 1
+        _ = write(wake, &byte, 1)
+        close(wake)
+        var current = stat()
+        if let identity, lstat(socketURL.path, &current) == 0, current.st_mode & S_IFMT == S_IFSOCK,
+           current.st_dev == identity.0, current.st_ino == identity.1 {
+            unlink(socketURL.path)
+        }
+        open.forEach { $0.shutdownIfOpen() }
+    }
+
+    private func acceptLoop(_ descriptor: Int32, wake: Int32) {
+        while true {
+            var pollers = [pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0),
+                           pollfd(fd: wake, events: Int16(POLLIN), revents: 0)]
+            let ready = poll(&pollers, 2, -1)
+            if ready < 0, errno == EINTR { continue }
+            guard ready > 0, pollers[1].revents == 0 else { return }
+            let client = accept(descriptor, nil, nil)
+            if client < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            var uid: uid_t = 0, gid: gid_t = 0
+            guard getpeereid(client, &uid, &gid) == 0, uid == geteuid() else {
+                close(client)
+                continue
+            }
+            var enabled: Int32 = 1
+            _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+            var processID: pid_t = 0
+            var length = socklen_t(MemoryLayout<pid_t>.size)
+            _ = getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &processID, &length)
+            let connection = Connection(descriptor: client, peer: Peer(id: UUID(), processID: processID))
+            lock.lock()
+            let accepting = listener == descriptor && connections.count < maximumConnections
+            let factory = makeHandler
+            if accepting { connections[connection.peer.id] = connection }
+            lock.unlock()
+            guard accepting, let factory else {
+                connection.send(AutomationResponse.failure(id: nil, error: AutomationError(.busy, "Too many automation clients are connected.")))
+                connection.closeDescriptor()
+                continue
+            }
+            connection.handler = factory(connection.peer)
+            let thread = Thread { [weak self] in self?.readLoop(connection) }
+            thread.name = "WS Commander automation client"
+            thread.start()
+        }
+    }
+
+    private func readLoop(_ connection: Connection) {
+        var buffer = AutomationLineBuffer(maximumBytes: maximumMessageBytes)
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        reading: while true {
+            let count = chunk.withUnsafeMutableBytes { read(connection.descriptor, $0.baseAddress, $0.count) }
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { break }
+            let (lines, overflow) = buffer.append(Data(chunk[0..<count]))
+            for line in lines {
+                connection.handler?.receive(line) { [weak connection] reply in connection?.send(reply) }
+            }
+            if overflow {
+                connection.send(AutomationResponse.failure(id: nil, error: AutomationError(.invalidRequest, "The message exceeds 1 MiB.")))
+                break reading
+            }
+        }
+        connection.handler?.closed()
+        connection.handler = nil
+        lock.lock()
+        connections.removeValue(forKey: connection.peer.id)
+        let disconnected = onDisconnect
+        lock.unlock()
+        connection.closeDescriptor()
+        disconnected?(connection.peer)
+    }
+}
+
+/// A blocking client for the automation socket, used by the MCP bridge and by tests.
+public final class AutomationSocketClient: @unchecked Sendable {
+    private let descriptor: Int32
+    private var buffer = AutomationLineBuffer(maximumBytes: 64 * 1024 * 1024)
+    private var lines: [Data] = []
+    private var nextID: Int64 = 1
+    private let writeLock = NSLock()
+
+    /// Connects and checks that the endpoint runs as this user.
+    public init(socketURL: URL) throws {
+        descriptor = try SocketSupport.connect(to: socketURL.path)
+        var uid: uid_t = 0, gid: gid_t = 0
+        guard getpeereid(descriptor, &uid, &gid) == 0, uid == geteuid() else {
+            close(descriptor)
+            throw AutomationSocketError.notRunning
+        }
+    }
+
+    deinit { close(descriptor) }
+
+    public func send(line: Data) throws {
+        var message = line
+        message.append(0x0a)
+        writeLock.lock()
+        defer { writeLock.unlock() }
+        guard SocketSupport.writeAll(descriptor, message) else { throw AutomationSocketError.closed }
+    }
+
+    /// Asks the endpoint to cancel the request this client is waiting for. Safe from another thread.
+    public func cancelCurrentCall() {
+        writeLock.lock()
+        let id = nextID - 1
+        writeLock.unlock()
+        try? send(line: AutomationRequest(id: nil, method: "api.cancel", params: ["id": .int(id)]).line)
+    }
+
+    public func readLine(timeout: TimeInterval) throws -> Data {
+        let deadline = Date().addingTimeInterval(timeout)
+        var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        while lines.isEmpty {
+            let remaining = deadline.timeIntervalSinceNow
+            guard remaining > 0 else { throw AutomationSocketError.timedOut }
+            var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&poller, 1, Int32(min(remaining * 1000, Double(Int32.max - 1)).rounded(.up)))
+            if ready < 0, errno == EINTR { continue }
+            guard ready > 0 else { throw AutomationSocketError.timedOut }
+            let count = chunk.withUnsafeMutableBytes { read(descriptor, $0.baseAddress, $0.count) }
+            if count < 0, errno == EINTR { continue }
+            guard count > 0 else { throw AutomationSocketError.closed }
+            let appended = buffer.append(Data(chunk[0..<count]))
+            lines.append(contentsOf: appended.lines)
+            if appended.overflow { throw AutomationSocketError.closed }
+        }
+        return lines.removeFirst()
+    }
+
+    /// Sends one request and waits for its reply.
+    public func call(_ method: String, _ params: JSONValue = .object([:]),
+                     timeout: TimeInterval = 120) throws -> Result<JSONValue, AutomationError> {
+        writeLock.lock()
+        let id = AutomationRequestID.int(nextID)
+        nextID += 1
+        writeLock.unlock()
+        try send(line: AutomationRequest(id: id, method: method, params: params).line)
+        while true {
+            guard let reply = AutomationResponse.decode(try readLine(timeout: timeout)) else { continue }
+            if reply.id == id || reply.id == nil { return reply.outcome }
+        }
+    }
+}

@@ -18,6 +18,25 @@ public enum OperationResultLineFormatter {
 
 public enum PaneOperationKind: Sendable { case copy, move, rename, createDirectory, delete, extractFromArchive, pack }
 
+/// How an operation answers "the destination already exists". `ask` shows the conflict sheet;
+/// the other policies give the answer that sheet would give for every conflict of the operation.
+public enum PaneConflictPolicy: String, Sendable, CaseIterable {
+    case ask, skip, keepBoth, overwrite, overwriteOlder
+
+    /// The preset answer for one conflict, or nil when the user must be asked: always for `ask`,
+    /// and where the sheet would not offer the answer (Keep Both on a destination without it,
+    /// Overwrite on a file/folder clash).
+    public func presetResolution(isTypeMismatch: Bool, allowsKeepBoth: Bool) -> ConflictResolution? {
+        switch self {
+        case .ask: nil
+        case .skip: .skipAll
+        case .keepBoth: allowsKeepBoth ? .keepBothAll : nil
+        case .overwrite: isTypeMismatch ? nil : .replaceAll
+        case .overwriteOlder: isTypeMismatch ? nil : .replaceAllOlder
+        }
+    }
+}
+
 public struct PaneOperation: Sendable {
     public let id: UUID
     public let kind: PaneOperationKind
@@ -28,10 +47,12 @@ public struct PaneOperation: Sendable {
     public let settings: OperationSettings
     public let packOptions: ArchivePackOptions
     public let unpackOptions: ArchiveUnpackOptions
+    public let conflictPolicy: PaneConflictPolicy
     public init(id: UUID = UUID(), kind: PaneOperationKind, sources: [PaneEntryReference] = [], destination: PaneLocation? = nil, name: String? = nil,
                 compressionMethod: ArchiveCompressionMethod = .deflate, settings: OperationSettings = .init(),
                 packOptions: ArchivePackOptions = ArchivePackOptions(),
-                unpackOptions: ArchiveUnpackOptions = ArchiveUnpackOptions()) {
+                unpackOptions: ArchiveUnpackOptions = ArchiveUnpackOptions(),
+                conflictPolicy: PaneConflictPolicy = .ask) {
         self.id = id
         self.kind = kind
         self.sources = sources
@@ -41,11 +62,17 @@ public struct PaneOperation: Sendable {
         self.settings = settings
         self.packOptions = packOptions
         self.unpackOptions = unpackOptions
+        self.conflictPolicy = conflictPolicy
     }
     public func withSettings(_ settings: OperationSettings) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
-             packOptions: packOptions, unpackOptions: unpackOptions)
+             packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy)
+    }
+    public func withConflictPolicy(_ conflictPolicy: PaneConflictPolicy) -> Self {
+        Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
+             compressionMethod: compressionMethod, settings: settings,
+             packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy)
     }
     /// Copies sources into `destination`; a `name` gives the single source a new name there.
     public static func copy(_ sources: [PaneEntryReference], to destination: PaneLocation, named name: String? = nil) -> Self {
@@ -122,7 +149,12 @@ public struct PaneFileOperations: Sendable {
     public func perform(_ operation: PaneOperation, resolveConflict: @escaping ConflictResolver = { _ in .cancelRemaining },
                         progress: @escaping @Sendable (FileOperationProgress) -> Void = { _ in }) async -> PaneOperationReport {
         let memory = ConflictDecisionMemory()
-        let askUser = resolveConflict
+        let policy = operation.conflictPolicy
+        let askUser: ConflictResolver = { conflict in
+            if let preset = policy.presetResolution(isTypeMismatch: conflict.isTypeMismatch,
+                                                    allowsKeepBoth: conflict.allowsKeepBoth) { return preset }
+            return await resolveConflict(conflict)
+        }
         let resolveConflict: ConflictResolver = { conflict in
             await memory.resolve(isTypeMismatch: conflict.isTypeMismatch, allowsKeepBoth: conflict.allowsKeepBoth,
                                  sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo) {
