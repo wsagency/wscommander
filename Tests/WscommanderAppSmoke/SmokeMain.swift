@@ -8143,7 +8143,7 @@ private extension AppKitSmoke {
               let tabs = findView(content, identifier: "settings-tabs", as: NSTabView.self) else {
             return "Settings command did not open the full Settings window."
         }
-        let expectedPanes = ["General", "Panels", "Operations", "Viewer, Editor & Terminal", "Keyboard", "Remote", "Advanced"]
+        let expectedPanes = ["General", "Panels", "Operations", "Viewer, Editor & Terminal", "Keyboard", "Remote", "Automation", "Advanced"]
         guard tabs.tabViewItems.map(\.label) == expectedPanes else {
             return "Settings window is missing one or more approved panes."
         }

@@ -3,6 +3,7 @@
 #
 # Builds wscommander://open URLs (see ExternalOpenRequest in WscommanderCore) and hands them to
 # the app by bundle identifier. Uses only POSIX sh, od, awk and /usr/bin/open.
+# `wsc mcp` runs the MCP server helper from the same app bundle (Contents/Helpers/wsc-mcp).
 
 set -u
 
@@ -12,14 +13,17 @@ version='@WSC_VERSION@'
 usage() {
     cat <<'EOF'
 Usage: wsc [-t] [PATH [PATH]]
+       wsc mcp
 
 Open folders in WS Commander.
 
   wsc                open the current folder in the active pane
   wsc PATH           open PATH in the active pane
   wsc PATH1 PATH2    open PATH1 in the left pane and PATH2 in the right pane
+  wsc mcp            serve WS Commander's automation tools to an MCP client on
+                     standard input and output (enable Settings > Automation)
 
-A file PATH opens its folder with the file selected.
+A file PATH opens its folder with the file selected. A folder named mcp is ./mcp.
 
 Options:
   -t                 open each PATH in a new tab
@@ -87,6 +91,35 @@ encode() {
             }
         }'
 }
+
+# Runs the MCP helper that ships next to this script's bundle; never returns.
+run_mcp() {
+    script=$0
+    case $script in
+        */*) ;;
+        *) script=$(command -v -- "$script") || script=$0 ;;
+    esac
+    # Follow symbolic links (for example ~/.local/bin/wsc) to the script inside the bundle.
+    while [ -L "$script" ]; do
+        target=$(readlink "$script")
+        case $target in
+            /*) script=$target ;;
+            *) script=${script%/*}/$target ;;
+        esac
+    done
+    directory=$(CDPATH='' cd -- "${script%/*}" && pwd -P) || directory=
+    helper=$directory/../../Helpers/wsc-mcp
+    if [ -z "$directory" ] || [ ! -x "$helper" ]; then
+        printf 'wsc: the MCP helper is missing from this copy of WS Commander: %s\n' "$helper" >&2
+        exit 1
+    fi
+    exec "$helper" "$@"
+}
+
+if [ "${1-}" = mcp ]; then
+    shift
+    run_mcp "$@"
+fi
 
 new_tab=0
 while [ $# -gt 0 ]; do

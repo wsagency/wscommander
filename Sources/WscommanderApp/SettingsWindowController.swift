@@ -13,11 +13,13 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private var controls: [String: NSControl] = [:]
     private let status = NSTextField(wrappingLabelWithString: String(localized: "Changes are saved immediately.", comment: "Settings saved status."))
     private let keyboardController: KeyboardSettingsWindowController
+    private let automationController: AutomationSettingsViewController
 
-    init(settings: SettingsCoordinator, registry: CommandRegistry) {
+    init(settings: SettingsCoordinator, registry: CommandRegistry, automation: AutomationController? = nil) {
         self.settings = settings
         self.registry = registry
         keyboardController = KeyboardSettingsWindowController(settings: settings, registry: registry)
+        automationController = AutomationSettingsViewController(settings: settings, automation: automation)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
@@ -77,6 +79,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             numberRow(String(localized: "Read timeout (seconds)", comment: "Settings label for remote read timeout."), id: "remote.readTimeout", value: settings.settings.remote.readTimeout, min: 1, max: 3600),
             numberRow(String(localized: "Write timeout (seconds)", comment: "Settings label for remote write timeout."), id: "remote.writeTimeout", value: settings.settings.remote.writeTimeout, min: 1, max: 3600)
         ])
+        addTab(String(localized: "Automation", comment: "Settings tab title for the local automation API."), id: "automation", controller: automationController)
         addTab(String(localized: "Advanced", comment: "Settings tab title."), id: "advanced", controls: [
             choiceRow(String(localized: "Logging level", comment: "Settings label for logging verbosity."), id: "advanced.logLevel", titles: [String(localized: "Errors", comment: "Logging level."), String(localized: "Warnings", comment: "Logging level."), String(localized: "Information", comment: "Logging level."), String(localized: "Debug", comment: "Logging level.")], selected: logIndex(settings.settings.advanced.logLevel)),
             buttonRow(String(localized: "Reset all settings…", comment: "Button to reset all application settings."), action: #selector(confirmResetAll(_:)), identifier: "settings-reset-all")
@@ -170,6 +173,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "keyboard": String(localized: "shortcut key binding preset command conflict", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "remote": String(localized: "TLS FTP SFTP connect read write timeout", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "automation": String(localized: "automation API MCP agent script socket audit log permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "advanced": String(localized: "logging level reset", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms.")
         ]
         if let item = tabs.tabViewItems.first(where: {
@@ -411,6 +415,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     @objc private func settingsDidChange(_ notification: Notification) {
         refreshControls()
         keyboardController.refresh()
+        automationController.refresh()
         status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
     }
 

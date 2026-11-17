@@ -1,0 +1,378 @@
+import AppKit
+import WscommanderCore
+
+/// Owns the automation endpoint and routes its requests into the panes, the operation queue,
+/// and the command dispatcher. See dev-docs/decisions/0007-local-automation-api-and-mcp.md.
+@MainActor
+final class AutomationController: AutomationHost {
+    struct Client: Equatable {
+        let id: UUID
+        let processID: Int32
+        var name: String?
+    }
+
+    private final class PermissionsBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = AutomationPermissions()
+        func set(_ newValue: AutomationPermissions) { lock.lock(); value = newValue; lock.unlock() }
+        func get() -> AutomationPermissions { lock.lock(); defer { lock.unlock() }; return value }
+    }
+
+    static let stateDidChangeNotification = Notification.Name("WscommanderAutomationStateDidChange")
+
+    private weak var app: AppDelegate?
+    let socketURL: URL
+    let auditLog: AutomationAuditLog
+    private let permissions = PermissionsBox()
+    private var server: AutomationSocketServer?
+    private var dispatcher: AutomationDispatcher?
+    private(set) var clients: [Client] = []
+    /// Why the endpoint is not listening although the API is enabled.
+    private(set) var startError: String?
+
+    init(app: AppDelegate, supportDirectory: URL) {
+        self.app = app
+        socketURL = supportDirectory.appendingPathComponent("ipc", isDirectory: true).appendingPathComponent("api.sock")
+        auditLog = AutomationAuditLog(fileURL: supportDirectory.appendingPathComponent("automation-audit.jsonl"))
+        auditLog.onChange = { [weak self] in
+            Task { @MainActor [weak self] in self?.notifyStateChange() }
+        }
+    }
+
+    var isListening: Bool { server?.isRunning == true }
+
+    private func notifyStateChange() {
+        NotificationCenter.default.post(name: Self.stateDidChangeNotification, object: self)
+    }
+
+    /// Starts or stops the endpoint to match Settings > Automation.
+    func applySettings() {
+        guard let settings = app?.settingsCoordinator.settings.automation else { return }
+        permissions.set(AutomationPermissions(mutations: settings.allowMutations,
+                                              unattendedDestructive: settings.allowMutations && settings.allowUnattendedDestructive))
+        if settings.enabled { start() } else { stop() }
+        notifyStateChange()
+    }
+
+    private func start() {
+        guard server == nil else { return }
+        let permissions = permissions
+        let dispatcher = AutomationDispatcher(host: self, permissions: { permissions.get() }, auditLog: auditLog)
+        let server = AutomationSocketServer(socketURL: socketURL)
+        do {
+            try server.start(connected: { [weak self] peer in
+                Task { @MainActor [weak self] in self?.clientConnected(peer) }
+                return AutomationSession(dispatcher: dispatcher, processID: peer.processID) { [weak self] name in
+                    Task { @MainActor [weak self] in self?.clientIdentified(peer.id, as: name) }
+                }
+            }, disconnected: { [weak self] peer in
+                Task { @MainActor [weak self] in self?.clientDisconnected(peer.id) }
+            })
+            self.server = server
+            self.dispatcher = dispatcher
+            startError = nil
+            ApplicationLog.record("The automation endpoint is listening.", level: .information)
+        } catch {
+            startError = error.localizedDescription
+            ApplicationLog.record("The automation endpoint could not start.", level: .errors)
+        }
+    }
+
+    func stop() {
+        server?.stop()
+        server = nil
+        dispatcher?.shutdown()
+        dispatcher = nil
+        startError = nil
+        clients = []
+        updateIndicator()
+    }
+
+    private func clientConnected(_ peer: AutomationSocketServer.Peer) {
+        guard server != nil else { return }
+        clients.append(Client(id: peer.id, processID: peer.processID, name: nil))
+        updateIndicator()
+        notifyStateChange()
+    }
+
+    private func clientIdentified(_ id: UUID, as name: String) {
+        guard let index = clients.firstIndex(where: { $0.id == id }) else { return }
+        clients[index].name = name
+        updateIndicator()
+        notifyStateChange()
+    }
+
+    private func clientDisconnected(_ id: UUID) {
+        clients.removeAll { $0.id == id }
+        updateIndicator()
+        notifyStateChange()
+    }
+
+    func clientLabel(_ client: Client) -> String {
+        client.name ?? String.localizedStringWithFormat(String(localized: "process %1$lld"), Int64(client.processID))
+    }
+
+    /// The text shown under the main window title while automation clients are connected.
+    var indicatorText: String {
+        guard !clients.isEmpty else { return "" }
+        let names = clients.map(clientLabel).joined(separator: ", ")
+        return String.localizedStringWithFormat(String(localized: "Automation client connected: %1$@"), names)
+    }
+
+    private func updateIndicator() {
+        guard let window = app?.window else { return }
+        let text = indicatorText
+        guard window.subtitle != text else { return }
+        window.subtitle = text
+        if !text.isEmpty {
+            NSAccessibility.post(element: window, notification: .announcementRequested,
+                                 userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        }
+    }
+
+    // MARK: AutomationHost
+
+    private func readyApp() throws -> AppDelegate {
+        guard let app, app.acceptsAutomationWork else {
+            throw AutomationError(.appNotReady, "WS Commander's main window is not available.")
+        }
+        return app
+    }
+
+    private func pane(_ selector: AutomationPaneSelector, in app: AppDelegate) -> PaneViewController {
+        switch selector {
+        case .left: app.leftPane
+        case .right: app.rightPane
+        case .active: app.activePane
+        case .inactive: app.otherPane
+        }
+    }
+
+    private func state(of pane: PaneViewController, in app: AppDelegate) -> AutomationPaneState {
+        let cursor = pane.cursorEntry.flatMap { $0.name == ".." ? nil : $0 }
+        return AutomationPaneState(
+            side: pane === app.leftPane ? .left : .right,
+            isActive: pane === app.activePane,
+            location: pane.navigation.location,
+            displayPath: pane.router.displayString(for: pane.navigation.location),
+            tabs: pane.tabs.navigations.enumerated().map { index, navigation in
+                AutomationTabState(location: navigation.location,
+                                   displayPath: pane.router.displayString(for: navigation.location),
+                                   isActive: index == pane.tabs.activeIndex)
+            },
+            viewMode: pane.viewMode, sort: pane.sort, showsHiddenFiles: pane.showHiddenFiles,
+            listingGeneration: pane.listingSnapshot.generation, isLoading: pane.isListingInProgress,
+            entryCount: pane.displayedEntries.count, cursor: cursor, selectionCount: pane.selectedEntries.count,
+            capabilities: pane.currentCapabilities, connection: pane.currentConnectionState,
+            status: pane.currentStatusText
+        )
+    }
+
+    func appInfo() async -> AutomationAppInfo {
+        let info = Bundle.main.infoDictionary ?? [:]
+        return AutomationAppInfo(name: "WS Commander",
+                                 version: info["CFBundleShortVersionString"] as? String ?? "0",
+                                 build: info["CFBundleVersion"] as? String ?? "0")
+    }
+
+    func workspaceState() async throws -> AutomationWorkspaceState {
+        let app = try readyApp()
+        return AutomationWorkspaceState(active: app.activePane === app.leftPane ? .left : .right,
+                                        left: state(of: app.leftPane, in: app), right: state(of: app.rightPane, in: app))
+    }
+
+    func paneEntries(_ selector: AutomationPaneSelector) async throws -> (location: PaneLocation, entries: [PaneEntry]) {
+        let pane = pane(selector, in: try readyApp())
+        return (pane.navigation.location, pane.displayedEntries)
+    }
+
+    func paneSelection(_ selector: AutomationPaneSelector) async throws -> (cursor: PaneEntry?, entries: [PaneEntry]) {
+        let pane = pane(selector, in: try readyApp())
+        return (pane.cursorEntry.flatMap { $0.name == ".." ? nil : $0 }, pane.selectedEntries)
+    }
+
+    func list(_ location: PaneLocation) async throws -> [PaneEntry] {
+        let router = try readyApp().activePane.router
+        return try await router.list(location).entries
+    }
+
+    /// Waits until the pane has finished loading, then reports whether it shows `expected`.
+    private func settle(_ pane: PaneViewController, expecting expected: PaneLocation?, timeout: TimeInterval,
+                        in app: AppDelegate) async throws -> AutomationPaneState {
+        let deadline = Date().addingTimeInterval(timeout)
+        while pane.isListingInProgress {
+            guard Date() < deadline else {
+                throw AutomationError(.timeout, "The pane is still loading \(pane.router.displayString(for: expected ?? pane.navigation.location)).")
+            }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        if let expected, !AutomationPath.sameLocation(pane.navigation.location, expected) {
+            throw AutomationError(.navigationFailed, pane.currentStatusText)
+        }
+        return state(of: pane, in: app)
+    }
+
+    func navigate(_ selector: AutomationPaneSelector, to target: AutomationNavigationTarget, selecting name: String?,
+                  timeout: TimeInterval) async throws -> (state: AutomationPaneState, changed: Bool) {
+        let app = try readyApp()
+        let pane = pane(selector, in: app)
+        let before = pane.navigation.location
+        var expected: PaneLocation?
+        switch target {
+        case .location(let location):
+            // A local folder is addressed the way the pane itself would address it.
+            let destination: PaneLocation
+            if case .local(let url) = location { destination = .local(URL(fileURLWithPath: url.path).standardizedFileURL) }
+            else { destination = location }
+            expected = destination
+            if let name { pane.reveal(entryNamed: name, in: destination) } else { pane.goToLocation(destination) }
+        case .action(let action):
+            switch action {
+            case .up: pane.goUp()
+            case .home: pane.goHome()
+            case .back: pane.goBack()
+            case .forward: pane.goForward()
+            case .refresh: pane.refresh(selecting: name)
+            }
+        }
+        let state = try await settle(pane, expecting: expected, timeout: timeout, in: app)
+        if let name, case .action(let action) = target, action != .refresh { pane.selectEntry(named: name) }
+        return (state, !AutomationPath.sameLocation(before, state.location))
+    }
+
+    func activate(_ selector: AutomationPaneSelector) async throws -> AutomationPaneSide {
+        let app = try readyApp()
+        let pane = pane(selector, in: app)
+        pane.onActivate?()
+        pane.focusTable()
+        return app.activePane === app.leftPane ? .left : .right
+    }
+
+    func select(_ selector: AutomationPaneSelector, mode: AutomationSelectionMode, names: [String],
+                pattern: String?) async throws -> AutomationSelectionResult {
+        let pane = pane(selector, in: try readyApp())
+        var missing: [String] = []
+        switch mode {
+        case .replace: missing = pane.selectEntries(named: Set(names))
+        case .add:
+            if let pattern { pane.selectGroup(pattern: pattern, selecting: true) }
+            else { missing = pane.selectEntries(named: Set(names), extendSelection: true) }
+        case .remove:
+            if let pattern { pane.selectGroup(pattern: pattern, selecting: false) }
+            else { pane.deselectEntries(named: Set(names)) }
+        case .all: pane.selectAllVisibleEntries()
+        case .none: _ = pane.selectEntries(named: [])
+        case .invert: pane.invertSelection()
+        }
+        return AutomationSelectionResult(selected: pane.selectedEntries.map(\.name), missing: missing,
+                                         cursor: pane.cursorEntry.flatMap { $0.name == ".." ? nil : $0 })
+    }
+
+    func openTab(_ selector: AutomationPaneSelector, at location: PaneLocation?, timeout: TimeInterval) async throws -> AutomationPaneState {
+        let app = try readyApp()
+        let pane = pane(selector, in: app)
+        var destination = location
+        if case .local(let url)? = location {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                throw AutomationError(.notFound, "No such folder: \(url.path)", path: "params.location")
+            }
+            destination = .local(URL(fileURLWithPath: url.path).standardizedFileURL)
+        }
+        if let destination { pane.createTab(at: destination) } else { pane.createTab() }
+        return try await settle(pane, expecting: nil, timeout: timeout, in: app)
+    }
+
+    func closeTab(_ selector: AutomationPaneSelector, index: Int?) async throws -> AutomationPaneState {
+        let app = try readyApp()
+        let pane = pane(selector, in: app)
+        guard pane.tabs.navigations.count > 1 else {
+            throw AutomationError(.unsupportedLocation, "The last tab of a pane cannot be closed.")
+        }
+        if let index {
+            guard pane.tabs.navigations.indices.contains(index) else {
+                throw AutomationError(.notFound, "The pane has no tab with index \(index).", path: "params.index")
+            }
+            pane.closeTab(at: index)
+        } else {
+            pane.closeTab()
+        }
+        return state(of: pane, in: app)
+    }
+
+    func selectTab(_ selector: AutomationPaneSelector, index: Int, timeout: TimeInterval) async throws -> AutomationPaneState {
+        let app = try readyApp()
+        let pane = pane(selector, in: app)
+        guard pane.tabs.navigations.indices.contains(index) else {
+            throw AutomationError(.notFound, "The pane has no tab with index \(index).", path: "params.index")
+        }
+        pane.selectTab(at: index)
+        return try await settle(pane, expecting: nil, timeout: timeout, in: app)
+    }
+
+    func submit(_ submission: AutomationSubmission, confirmation: AutomationConfirmation?, client: String,
+                events: AutomationOperationEvents) async throws {
+        let app = try readyApp()
+        let enqueue = { [weak app] in
+            guard let app, app.acceptsAutomationWork else { events.declined(); return }
+            events.confirmed()
+            switch submission {
+            case .pane(let operation):
+                app.run(operation, presentsSummary: false) { events.finished(.pane($0)) }
+            case .trash(let id, let urls):
+                app.run(.trash(sources: urls), id: id, presentsSummary: false, onReport: { events.finished(.file($0)) })
+            }
+        }
+        let sources: [PaneEntryReference]
+        switch submission {
+        case .pane(let operation):
+            sources = operation.sources
+            if case .archive(let archiveURL, _)? = operation.destination, operation.kind != .extractFromArchive,
+               (try? ArchiveFormat.detect(at: archiveURL))?.isModifiable != true {
+                throw AutomationError(.unsupportedLocation, "\(archiveURL.lastPathComponent) is a read-only archive format.")
+            }
+        case .trash(_, let urls):
+            sources = urls.map(PaneEntryReference.local)
+            let groups = DeleteSelectionGrouping.group(sources, using: app.trashCapabilityProvider)
+            guard groups.immediate.isEmpty else {
+                throw AutomationError(.unsupportedLocation,
+                    "The volume \(groups.immediateVolumeNames.joined(separator: ", ")) has no Trash. Use operation.delete (tool: delete) to delete permanently.")
+            }
+        }
+        switch confirmation {
+        case nil: enqueue()
+        case .trash?: app.confirmTrash(sources, requester: client, onCancel: events.declined, onTrash: enqueue)
+        case .delete?:
+            app.confirmImmediateDeletion(sources, volumeNames: [], requester: client, onCancel: events.declined, onDelete: enqueue)
+        }
+    }
+
+    func liveOperations() async throws -> [AutomationLiveOperation] {
+        try readyApp().operationPresenter.automationOperations
+    }
+
+    func control(_ id: UUID, action: AutomationOperationAction) async throws -> Bool {
+        try await readyApp().operationPresenter.controlOperation(id, action: action)
+    }
+
+    func commands() async throws -> [AutomationCommandInfo] {
+        let dispatcher = try readyApp().commandDispatcher!
+        return dispatcher.commandRegistry.commands.filter { !$0.isMenuGroup }.map { definition in
+            AutomationCommandInfo(id: definition.id, title: dispatcher.localizedTitle(for: definition.id) ?? definition.titleKey,
+                                  category: definition.category, isAvailable: dispatcher.isAvailable(definition.id))
+        }
+    }
+
+    func runCommand(_ id: CommandID) async throws {
+        let app = try readyApp()
+        guard app.commandDispatcher.isAvailable(id) else {
+            throw AutomationError(.commandUnavailable, "\(id.rawValue) is not available for the current pane or selection.")
+        }
+        // Some commands open a sheet or dialog; the reply must not wait for the user.
+        DispatchQueue.main.async { [weak app] in _ = app?.commandDispatcher.invoke(id) }
+    }
+
+    func remoteProfiles() async throws -> [AutomationRemoteProfile] {
+        try await readyApp().automationRemoteProfiles()
+    }
+}

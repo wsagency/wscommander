@@ -136,6 +136,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var selectedEntries: [PaneEntry] {
         visibleEntries.filter { selectedIDs.contains($0.id) && $0.name != ".." }
     }
+    /// The entries the pane shows, in display order, without the `..` row.
+    var displayedEntries: [PaneEntry] { visibleEntries.filter { $0.name != ".." } }
     var orderedFileURLs: [URL] {
         visibleEntries.compactMap { entry in
             guard entry.kind == .file, case .local(let url) = entry.reference else { return nil }
@@ -1069,7 +1071,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         displayActiveTab()
     }
 
-    private func selectTab(at index: Int) {
+    func selectTab(at index: Int) {
         onActivate?()
         guard tabs.navigations.indices.contains(index), index != tabs.activeIndex else { return }
         guard tabs.switchToTab(at: index) else { return }
@@ -1325,6 +1327,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
         announceMarkedSelection()
         return names.subtracting(foundNames).sorted()
+    }
+
+    func deselectEntries(named names: Set<String>) {
+        var indexes = currentSelectedIndexes
+        for (row, entry) in visibleEntries.enumerated() where names.contains(entry.name) { indexes.remove(row) }
+        setSelectedRows(indexes)
+        announceMarkedSelection()
     }
 
     func selectAllVisibleEntries() {

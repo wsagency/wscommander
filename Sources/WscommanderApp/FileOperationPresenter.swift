@@ -269,13 +269,12 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows.contains { $0.hasUnfinishedWork && $0.transferKind.map { _ in true } == true && $0.state == .running }
     }
 
-    func run(_ operation: FileOperation, in window: NSWindow, completion: @escaping (FileOperationReport) -> Void) {
+    func run(_ operation: FileOperation, id: UUID = UUID(), in window: NSWindow, completion: @escaping (FileOperationReport) -> Void) {
         guard !isTerminating else {
             completion(FileOperationReport(items: [], wasCancelled: true))
             return
         }
         ownerWindow = window
-        let id = UUID()
         let totalItems = Self.itemCount(for: operation)
         rows.append(OperationRow(
             id: id,
@@ -637,14 +636,20 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     @objc private func toggleOperationPause(_ sender: Any?) {
-        guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
-              let queueID = rows[index].queueID else { return }
+        guard let id = operationID(from: sender), let row = rows.first(where: { $0.id == id }) else { return }
+        setRow(id, paused: !(row.state == .paused || row.individuallyPaused))
+    }
+
+    /// Pauses or resumes one operation; the task reports whether its queue accepted the control.
+    @discardableResult
+    private func setRow(_ id: UUID, paused: Bool) -> Task<Bool, Never>? {
+        guard let index = rows.firstIndex(where: { $0.id == id }), let queueID = rows[index].queueID else { return nil }
         let row = rows[index]
-        let shouldResume = row.state == .paused || row.individuallyPaused
+        let shouldResume = !paused
         rows[index].individuallyPaused = !shouldResume
         if row.state != .queued { rows[index].state = shouldResume ? .running : .paused }
         updateQueueUI()
-        enqueueSequencer.control(queueID) { [self] in
+        return enqueueSequencer.control(queueID) { [self] in
             let accepted: Bool?
             if row.usesPaneQueue {
                 if shouldResume { accepted = await paneQueue?.resume(queueID) }
@@ -659,8 +664,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     @objc private func cancelOperation(_ sender: Any?) {
-        guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
-              let queueID = rows[index].queueID, !rows[index].cancelRequested else { return }
+        guard let id = operationID(from: sender) else { return }
+        cancelRow(id)
+    }
+
+    @discardableResult
+    private func cancelRow(_ id: UUID) -> Task<Bool, Never>? {
+        guard let index = rows.firstIndex(where: { $0.id == id }),
+              let queueID = rows[index].queueID, !rows[index].cancelRequested else { return nil }
         // Operations run one at a time, so only a started operation can be waiting on a conflict.
         if rows[index].state != .queued { cancelOutstandingConflict() }
         if rows[index].state == .queued && !rows[index].usesPaneQueue { tokenRelay.remove(id) }
@@ -668,7 +679,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows[index].state = .cancelled
         updateQueueUI()
         let usesPaneQueue = rows[index].usesPaneQueue
-        enqueueSequencer.control(queueID) { [self] in
+        return enqueueSequencer.control(queueID) { [self] in
             let accepted = usesPaneQueue ? await paneQueue?.cancel(queueID) : await queue.cancel(queueID)
             await refreshQueueSnapshot()
             return accepted ?? false
@@ -676,22 +687,55 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     @objc private func removeQueuedOperation(_ sender: Any?) {
-        guard let id = operationID(from: sender), let index = rows.firstIndex(where: { $0.id == id }),
-              let queueID = rows[index].queueID, rows[index].state == .queued else { return }
+        guard let id = operationID(from: sender) else { return }
+        removeQueuedRow(id)
+    }
+
+    /// Removes a still-queued operation; the task reports whether it was removed.
+    @discardableResult
+    private func removeQueuedRow(_ id: UUID) -> Task<Bool, Never>? {
+        guard let index = rows.firstIndex(where: { $0.id == id }),
+              let queueID = rows[index].queueID, rows[index].state == .queued else { return nil }
         // An operation whose enqueue has not begun is dropped now, before it reaches its queue.
         if enqueueSequencer.dropUnenqueued(queueID) {
             forgetRemovedOperation(id)
-            return
+            return Task { true }
         }
         let usesPaneQueue = rows[index].usesPaneQueue
         let removal = enqueueSequencer.control(queueID) { [self] in
             if usesPaneQueue { return await paneQueue?.removeQueued(queueID) ?? false }
             return await queue.removeQueued(queueID)
         }
-        Task {
+        return Task {
             // It started first; show its real state instead of a stale Queued row.
-            guard await removal.value else { await refreshQueueSnapshot(); return }
+            guard await removal.value else { await refreshQueueSnapshot(); return false }
             forgetRemovedOperation(id)
+            return true
+        }
+    }
+
+    /// The rows of the Operations window, for the automation API.
+    var automationOperations: [AutomationLiveOperation] {
+        rows.map {
+            AutomationLiveOperation(id: $0.id, title: $0.title, state: $0.state, progress: $0.progress,
+                                    bytesPerSecond: $0.hasUnfinishedWork ? $0.smoothedBytesPerSecond : nil)
+        }
+    }
+
+    /// Applies an Operations-row control on behalf of the automation API, under the rules of the row's buttons.
+    func controlOperation(_ id: UUID, action: AutomationOperationAction) async -> Bool {
+        guard let row = rows.first(where: { $0.id == id }) else { return false }
+        switch action {
+        case .pause, .resume:
+            guard row.hasUnfinishedWork, row.state == .running || row.state == .paused || row.state == .queued else { return false }
+            let isPaused = row.state == .paused || row.individuallyPaused
+            if isPaused == (action == .pause) { return true }
+            return await setRow(id, paused: action == .pause)?.value ?? false
+        case .cancel:
+            guard row.hasUnfinishedWork else { return false }
+            return await cancelRow(id)?.value ?? false
+        case .remove:
+            return await removeQueuedRow(id)?.value ?? false
         }
     }
 

@@ -1,0 +1,227 @@
+import AppKit
+import WscommanderCore
+
+/// Settings > Automation: the three permission switches, the endpoint state, connected clients,
+/// and the audit log of API calls.
+@MainActor
+final class AutomationSettingsViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
+    private let settings: SettingsCoordinator
+    private weak var automation: AutomationController?
+    private let enableBox = NSButton(checkboxWithTitle: String(localized: "Enable local automation API (read and navigate)", comment: "Automation settings switch."), target: nil, action: nil)
+    private let mutationsBox = NSButton(checkboxWithTitle: String(localized: "Allow file changes (copy, move, rename, new folders, archives, Trash and delete)", comment: "Automation settings switch."), target: nil, action: nil)
+    private let unattendedBox = NSButton(checkboxWithTitle: String(localized: "Allow destructive operations without confirmation", comment: "Automation settings switch."), target: nil, action: nil)
+    private let explanation = NSTextField(wrappingLabelWithString: String(localized: "Scripts and AI agents running as you on this Mac can then read folders and drive WS Commander through a private socket; nothing listens on the network. They get the file access WS Commander has, including Full Disk Access if you granted it. Trash, delete and overwrite ask you first unless the last option is on.", comment: "Automation settings explanation."))
+    private let endpointStatus = NSTextField(wrappingLabelWithString: String(localized: "The automation API is off.", comment: "Automation endpoint status."))
+    private let clientStatus = NSTextField(wrappingLabelWithString: String(localized: "No automation client is connected.", comment: "Automation client status."))
+    private let table = NSTableView()
+    private let copyButton = NSButton(title: String(localized: "Copy MCP Configuration", comment: "Button that copies an MCP client configuration."), target: nil, action: nil)
+    private let clearButton = NSButton(title: String(localized: "Clear Log", comment: "Button that clears the automation audit log."), target: nil, action: nil)
+    private var entries: [AutomationAuditEntry] = []
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .medium
+        return formatter
+    }()
+
+    init(settings: SettingsCoordinator, automation: AutomationController?) {
+        self.settings = settings
+        self.automation = automation
+        super.init(nibName: nil, bundle: nil)
+        buildInterface()
+        refresh()
+        NotificationCenter.default.addObserver(self, selector: #selector(automationStateDidChange(_:)),
+                                               name: AutomationController.stateDidChangeNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    private func buildInterface() {
+        for (box, identifier) in [(enableBox, "settings-automation-enabled"),
+                                  (mutationsBox, "settings-automation-allowMutations"),
+                                  (unattendedBox, "settings-automation-allowUnattendedDestructive")] {
+            box.target = self
+            box.action = #selector(switchChanged(_:))
+            box.setAccessibilityIdentifier(identifier)
+        }
+        explanation.textColor = .secondaryLabelColor
+        explanation.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        endpointStatus.setAccessibilityIdentifier("settings-automation-endpoint-status")
+        endpointStatus.isSelectable = true
+        clientStatus.setAccessibilityIdentifier("settings-automation-clients")
+
+        let columns: [(String, String, CGFloat)] = [
+            ("time", String(localized: "Time", comment: "Automation audit log column."), 130),
+            ("client", String(localized: "Client", comment: "Automation audit log column."), 120),
+            ("method", String(localized: "Method", comment: "Automation audit log column."), 130),
+            ("outcome", String(localized: "Result", comment: "Automation audit log column."), 110),
+            ("target", String(localized: "Target", comment: "Automation audit log column."), 260)
+        ]
+        for (identifier, title, width) in columns {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
+            column.title = title
+            column.width = width
+            table.addTableColumn(column)
+        }
+        table.headerView = NSTableHeaderView()
+        table.dataSource = self
+        table.delegate = self
+        table.usesAlternatingRowBackgroundColors = true
+        table.setAccessibilityIdentifier("settings-automation-audit-log")
+        table.setAccessibilityLabel(String(localized: "Automation audit log", comment: "Accessibility label for the automation audit log table."))
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+
+        copyButton.target = self
+        copyButton.action = #selector(copyConfiguration(_:))
+        copyButton.setAccessibilityIdentifier("settings-automation-copy-configuration")
+        clearButton.target = self
+        clearButton.action = #selector(clearLog(_:))
+        clearButton.setAccessibilityIdentifier("settings-automation-clear-log")
+        let buttons = NSStackView(views: [copyButton, clearButton])
+        buttons.orientation = .horizontal
+        buttons.spacing = 12
+
+        let stack = NSStackView(views: [enableBox, mutationsBox, unattendedBox, explanation, endpointStatus, clientStatus, scroll, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 10
+        stack.setCustomSpacing(4, after: enableBox)
+        stack.setCustomSpacing(4, after: mutationsBox)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let root = NSView()
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12),
+            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 120),
+            explanation.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            endpointStatus.widthAnchor.constraint(equalTo: stack.widthAnchor),
+            clientStatus.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
+        view = root
+        enableBox.nextKeyView = mutationsBox
+        mutationsBox.nextKeyView = unattendedBox
+        unattendedBox.nextKeyView = table
+        table.nextKeyView = copyButton
+        copyButton.nextKeyView = clearButton
+        clearButton.nextKeyView = enableBox
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        refresh()
+    }
+
+    @objc private func automationStateDidChange(_ notification: Notification) { refresh() }
+
+    func refresh() {
+        let value = settings.settings.automation
+        enableBox.state = value.enabled ? .on : .off
+        mutationsBox.state = value.allowMutations ? .on : .off
+        unattendedBox.state = value.allowUnattendedDestructive ? .on : .off
+        mutationsBox.isEnabled = value.enabled
+        unattendedBox.isEnabled = value.enabled && value.allowMutations
+
+        if !value.enabled {
+            endpointStatus.stringValue = String(localized: "The automation API is off.", comment: "Automation endpoint status.")
+        } else if let automation, automation.isListening {
+            endpointStatus.stringValue = String.localizedStringWithFormat(
+                String(localized: "Listening on %1$@", comment: "Automation endpoint status with the socket path."), automation.socketURL.path)
+        } else if let error = automation?.startError {
+            endpointStatus.stringValue = String.localizedStringWithFormat(
+                String(localized: "The automation API could not start: %1$@", comment: "Automation endpoint status with an error."), error)
+        } else {
+            endpointStatus.stringValue = String(localized: "The automation API starts with the main window.", comment: "Automation endpoint status.")
+        }
+        let clients = automation?.clients ?? []
+        clientStatus.stringValue = clients.isEmpty
+            ? String(localized: "No automation client is connected.", comment: "Automation client status.")
+            : String.localizedStringWithFormat(
+                String(localized: "Connected clients: %1$@", comment: "Automation client status with client names."),
+                clients.map { automation?.clientLabel($0) ?? "" }.joined(separator: ", "))
+        entries = Array((automation?.auditLog.entries ?? []).suffix(200).reversed())
+        table.reloadData()
+        clearButton.isEnabled = !entries.isEmpty
+    }
+
+    @objc private func switchChanged(_ sender: NSButton) {
+        var updated = settings.settings
+        let isOn = sender.state == .on
+        if sender === enableBox {
+            updated.automation.enabled = isOn
+        } else if sender === mutationsBox {
+            updated.automation.allowMutations = isOn
+        } else {
+            if isOn, !confirmUnattendedDestructive() {
+                refresh()
+                return
+            }
+            updated.automation.allowUnattendedDestructive = isOn
+        }
+        do {
+            _ = try settings.replace(with: updated, changedKeys: [.automation])
+        } catch {
+            endpointStatus.stringValue = String.localizedStringWithFormat(
+                String(localized: "Could not save settings: %1$@", comment: "Automation settings save error."), error.localizedDescription)
+        }
+        refresh()
+    }
+
+    private func confirmUnattendedDestructive() -> Bool {
+        let alert = NSAlert()
+        alert.alertStyle = .critical
+        alert.messageText = String(localized: "Let automation clients delete and overwrite without asking?", comment: "Confirmation before allowing unattended destructive automation.")
+        alert.informativeText = String(localized: "Any script or agent running as you will be able to move items to the Trash, delete them permanently, and overwrite files without a confirmation in WS Commander.", comment: "Explanation before allowing unattended destructive automation.")
+        alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel allowing unattended destructive automation."))
+        alert.addButton(withTitle: String(localized: "Allow", comment: "Confirm allowing unattended destructive automation.")).hasDestructiveAction = true
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    /// The MCP client configuration for this copy of the app.
+    static func mcpConfiguration(bundleURL: URL = Bundle.main.bundleURL) -> String {
+        let command = bundleURL.appendingPathComponent("Contents/Resources/bin/wsc").path
+        let configuration: JSONValue = ["mcpServers": ["ws-commander": ["command": .string(command), "args": ["mcp"]]]]
+        guard let object = try? JSONSerialization.jsonObject(with: configuration.serialized),
+              let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
+            return configuration.serializedString
+        }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    @objc private func copyConfiguration(_ sender: Any?) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(Self.mcpConfiguration(), forType: .string)
+    }
+
+    @objc private func clearLog(_ sender: Any?) {
+        automation?.auditLog.clear()
+        refresh()
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        guard entries.indices.contains(row), let identifier = tableColumn?.identifier.rawValue else { return nil }
+        let entry = entries[row]
+        let text = NSTextField(labelWithString: "")
+        text.lineBreakMode = .byTruncatingMiddle
+        text.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        switch identifier {
+        case "time": text.stringValue = Self.timeFormatter.string(from: entry.date)
+        case "client": text.stringValue = entry.client
+        case "method": text.stringValue = entry.method
+        case "outcome": text.stringValue = entry.outcome
+        default: text.stringValue = entry.target
+        }
+        text.toolTip = text.stringValue
+        return text
+    }
+}

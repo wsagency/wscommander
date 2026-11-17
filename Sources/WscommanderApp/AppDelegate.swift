@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private let remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     var operationPresenter = FileOperationPresenter()
+    private(set) var automationController: AutomationController?
     var trashCapabilityProvider: any TrashCapabilityProviding = SystemTrashCapabilityProvider()
     private var operationPresentationCoordinator = OperationPresentationCoordinator()
     var showHiddenFiles = false
@@ -224,8 +225,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         NSApp.servicesProvider = servicesProvider
         NSUpdateDynamicServices()
         installMenus()
+        automationController = AutomationController(app: self, supportDirectory: support)
+        automationController?.applySettings()
         presentPendingSettingsDiagnostic()
         presentPendingRemoteProfileStoreError()
+    }
+    func applicationWillTerminate(_ notification: Notification) {
+        automationController?.stop()
     }
     func windowDidResize(_ notification: Notification) {
         if window.frame.width < 900 {
@@ -356,6 +362,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if changed.contains(.logging) {
             ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
         }
+        if changed.contains(.automation) { automationController?.applySettings() }
+    }
+
+    /// Whether the app can take automation requests that need the main window.
+    var acceptsAutomationWork: Bool { !isTerminating && window != nil && leftPane != nil && rightPane != nil }
+
+    /// Saved remote profiles without credentials, with their current connection state.
+    func automationRemoteProfiles() async -> [AutomationRemoteProfile] {
+        var result: [AutomationRemoteProfile] = []
+        for profile in (try? remoteProfileStore.load()) ?? [] {
+            let state = await remoteSessions.state(profileID: profile.id)
+            result.append(AutomationRemoteProfile(profile: profile, isConnected: state == .connected))
+        }
+        return result
     }
 
     private func presentPendingSettingsDiagnostic() {
@@ -595,7 +615,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func showSettings() {
         if settingsWindowController == nil {
             settingsWindowController = SettingsWindowController(settings: settingsCoordinator,
-                                                                registry: commandRegistry)
+                                                                registry: commandRegistry,
+                                                                automation: automationController)
         }
         settingsWindowController?.showWindow(self)
         WindowCentering.center(settingsWindowController?.window, on: window)
@@ -1875,24 +1896,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
         let shouldConfirmTrash = settings.general.confirmDestructiveOperations
         guard shouldConfirmTrash else { deleteImmediately(); return }
+        confirmTrash(references, onTrash: deleteImmediately)
+    }
+
+    /// Asks before moving items to the Trash. `requester` names an automation client that asked for it.
+    @discardableResult
+    func confirmTrash(_ sources: [PaneEntryReference], requester: String? = nil,
+                      onCancel: (() -> Void)? = nil, onTrash: @escaping () -> Void) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = selected.count == 1
-            ? String.localizedStringWithFormat(String(localized: "Move “%1$@” to Trash?"), selected[0].name)
-            : String.localizedStringWithFormat(String(localized: "Move %1$lld items to Trash?"), Int64(selected.count))
+        alert.messageText = sources.count == 1
+            ? String.localizedStringWithFormat(String(localized: "Move “%1$@” to Trash?"), deleteName(sources[0]))
+            : String.localizedStringWithFormat(String(localized: "Move %1$lld items to Trash?"), Int64(sources.count))
         alert.informativeText = String(localized: "Items can be restored from Trash.")
+        if let requester { alert.informativeText += "\n\n" + automationRequesterNote(requester) }
         alert.addButton(withTitle: String(localized: "Move to Trash"))
         alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
         alert.beginSheetModal(for: window) { response in
-            if response == .alertFirstButtonReturn { deleteImmediately() }
+            if response == .alertFirstButtonReturn { onTrash() } else { onCancel?() }
         }
+        return alert
     }
 
-    private func confirmImmediateDeletion(
+    private func automationRequesterNote(_ requester: String) -> String {
+        String.localizedStringWithFormat(String(localized: "Requested by the automation client “%1$@”."), requester)
+    }
+
+    /// Asks before deleting items permanently. `requester` names an automation client that asked for it.
+    @discardableResult
+    func confirmImmediateDeletion(
         _ sources: [PaneEntryReference],
         volumeNames: [String],
+        requester: String? = nil,
+        onCancel: (() -> Void)? = nil,
         onDelete: @escaping () -> Void
-    ) {
+    ) -> NSAlert {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = sources.count == 1
@@ -1912,12 +1950,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         } else {
             alert.informativeText = String(localized: "These items will be deleted immediately. You can't undo this action.")
         }
+        if let requester { alert.informativeText += "\n\n" + automationRequesterNote(requester) }
         let deleteButton = alert.addButton(withTitle: String(localized: "Delete"))
         deleteButton.hasDestructiveAction = true
         alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
         alert.beginSheetModal(for: window) { response in
-            if response == .alertFirstButtonReturn { onDelete() }
+            if response == .alertFirstButtonReturn { onDelete() } else { onCancel?() }
         }
+        return alert
     }
 
     private func deleteName(_ reference: PaneEntryReference) -> String {
@@ -1926,7 +1966,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         case .archive(_, let path), .remote(_, let path): (path as NSString).lastPathComponent
         }
     }
-    private func run(_ operation: PaneOperation, afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
+    /// `presentsSummary: false` (automation API operations) reports through the pane status only.
+    func run(_ operation: PaneOperation, presentsSummary: Bool = true, afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
         let operation = operation.withSettings(settingsCoordinator.settings.operations)
         operationPresenter.run(operation, in: window) { [weak self] report in
             guard let self else { return }
@@ -1946,7 +1987,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 default: nil
                 }
             }.first
-            if let unsupported = report.items.compactMap({ item -> String? in
+            if presentsSummary, let unsupported = report.items.compactMap({ item -> String? in
                 if case .unsupported(let message) = item.outcome { return message }
                 return nil
             }).first {
@@ -1959,7 +2000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 return
             }
             activePane.setStatus(cancelled ? String(localized: "Operation cancelled.", comment: "Pane status after a pane operation.") : (failures > 0 ? firstIssue ?? String(localized: "Operation finished with issues.", comment: "Pane status after a pane operation.") : String(localized: "Operation complete.", comment: "Pane status after a pane operation.")))
-            if !isTerminating {
+            if presentsSummary, !isTerminating {
                 operationPresentationCoordinator.accept(.pane(report), context: OperationContext())
                 operationPresentationCoordinator.presentNext(in: window)
             }
@@ -1967,13 +2008,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
 
-    func run(_ operation: FileOperation, afterRefresh: (() -> Void)? = nil) {
-        operationPresenter.run(operation, in: window) { [weak self] report in
+    func run(_ operation: FileOperation, id: UUID = UUID(), presentsSummary: Bool = true,
+             afterRefresh: (() -> Void)? = nil, onReport: ((FileOperationReport) -> Void)? = nil) {
+        operationPresenter.run(operation, id: id, in: window) { [weak self] report in
             guard let self else { return }
             leftPane.refresh()
             rightPane.refresh()
             afterRefresh?()
-            if !isTerminating {
+            onReport?(report)
+            if presentsSummary, !isTerminating {
                 operationPresentationCoordinator.accept(.file(report), context: OperationContext())
                 operationPresentationCoordinator.presentNext(in: window)
             }

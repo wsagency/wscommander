@@ -125,7 +125,8 @@ final class LocalizationCatalogTests: XCTestCase {
             "SearchWindowController.swift", "FileInspectorWindowController.swift", "BatchRenameWindowController.swift",
             "CommanderUtilityMenus.swift", "HotlistControllers.swift", "NetworkConnectionWindowController.swift",
             "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift", "CommandLineBarViewController.swift",
-            "UserCommandBarViewController.swift", "ExternalOpenHandling.swift", "TextEditorWindowController.swift"
+            "UserCommandBarViewController.swift", "ExternalOpenHandling.swift", "TextEditorWindowController.swift",
+            "AutomationSettingsViewController.swift"
         ]
         let patterns = [
             #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
@@ -173,7 +174,8 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommanderTableView.swift", "OperationPresentationCoordinator.swift",
             "UserCommandBarViewController.swift", "HotlistControllers.swift", "CommanderUtilityMenus.swift",
             "KeyboardSettingsWindowController.swift", "NetworkConnectionWindowController.swift", "SettingsCoordinator.swift",
-            "ExternalApplicationLauncher.swift", "PaneContextMenuController.swift", "TransferDestinationSheet.swift"
+            "ExternalApplicationLauncher.swift", "PaneContextMenuController.swift", "TransferDestinationSheet.swift",
+            "AutomationController.swift"
         ]
         let patterns = [
             #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
@@ -228,6 +230,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "BatchRenameWindowController.swift", "CommanderUtilityMenus.swift", "HotlistControllers.swift",
             "NetworkConnectionWindowController.swift", "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift",
             "CommandLineBarViewController.swift", "UserCommandBarViewController.swift", "ExternalOpenHandling.swift",
+            "AutomationController.swift", "AutomationSettingsViewController.swift",
             "AppDelegate.swift", "PaneViewController.swift", "FileOperationPresenter.swift", "CommanderWorkspaceViewController.swift",
             "ApplicationCommandRegistrar.swift", "ConnectionCommandRegistrar.swift", "FileOperationCommandRegistrar.swift",
             "PaneCommandRegistrar.swift", "UtilityCommandRegistrar.swift", "ViewCommandRegistrar.swift",
