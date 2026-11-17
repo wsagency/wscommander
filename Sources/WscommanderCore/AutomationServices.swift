@@ -340,6 +340,7 @@ public final class AutomationAuditLog: @unchecked Sendable {
     public static let maximumFileBytes = 1_048_576
     private let lock = NSLock()
     private var recent: [AutomationAuditEntry] = []
+    private var checkedRotatedLog = false
     private let capacity: Int
     public let fileURL: URL?
     /// Called on an arbitrary thread after the log changed.
@@ -382,13 +383,38 @@ public final class AutomationAuditLog: @unchecked Sendable {
         onChange?()
     }
 
-    private func append(_ entry: AutomationAuditEntry, to url: URL) {
+    /// Opens a log file for appending and returns its descriptor and size, or nil when what is at
+    /// the path is not ours to write: a symbolic link, anything but a regular file with a single
+    /// name, or a file of another user. The file is made owner-only before it is used, whatever
+    /// mode it had; `O_NONBLOCK` keeps a FIFO at the path from blocking the open.
+    private static func openLog(_ path: String, creating: Bool) -> (descriptor: Int32, size: off_t)? {
+        let descriptor = open(path, O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC | (creating ? O_CREAT : 0), 0o600)
+        guard descriptor >= 0 else { return nil }
         var info = stat()
-        if lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size >= off_t(Self.maximumFileBytes) {
-            rename(url.path, url.appendingPathExtension("1").path)
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(), info.st_nlink == 1,
+              info.st_mode & 0o7777 == 0o600 || fchmod(descriptor, 0o600) == 0 else {
+            close(descriptor)
+            return nil
         }
-        let descriptor = open(url.path, O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { return }
+        return (descriptor, info.st_size)
+    }
+
+    private func append(_ entry: AutomationAuditEntry, to url: URL) {
+        let rotatedPath = url.appendingPathExtension("1").path
+        if !checkedRotatedLog {
+            // A rotated log written by an earlier version may still be readable by others.
+            checkedRotatedLog = true
+            if let rotated = Self.openLog(rotatedPath, creating: false) { close(rotated.descriptor) }
+        }
+        guard var log = Self.openLog(url.path, creating: true) else { return }
+        if log.size >= off_t(Self.maximumFileBytes) {
+            // The file just checked (and made owner-only) becomes the rotated log.
+            close(log.descriptor)
+            rename(url.path, rotatedPath)
+            guard let fresh = Self.openLog(url.path, creating: true) else { return }
+            log = fresh
+        }
+        let descriptor = log.descriptor
         defer { close(descriptor) }
         var line = entry.json.serialized
         line.append(0x0a)

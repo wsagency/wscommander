@@ -448,6 +448,73 @@ final class AutomationHardeningTests: XCTestCase {
             XCTAssertEqual(hints[name]?["destructiveHint"], false, name)
         }
     }
+
+    // MARK: Audit log
+
+    private func mode(_ url: URL) throws -> Int {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw CocoaError(.fileNoSuchFile) }
+        return Int(info.st_mode & 0o7777)
+    }
+
+    private func record(_ log: AutomationAuditLog, _ method: String) {
+        log.record(client: "c", processID: 1, method: method, tier: "read", target: "", outcome: "ok")
+    }
+
+    func testAuditLogMakesAnExistingReadableFileOwnerOnlyBeforeWritingOrRotating() throws {
+        let url = fixture.root.appendingPathComponent("audit.jsonl")
+        let earlierRotation = url.appendingPathExtension("1")
+        try Data("{\"method\":\"earlier\"}\n".utf8).write(to: url)
+        try Data("{\"method\":\"older\"}\n".utf8).write(to: earlierRotation)
+        XCTAssertEqual(chmod(url.path, 0o644), 0)
+        XCTAssertEqual(chmod(earlierRotation.path, 0o644), 0)
+        let log = AutomationAuditLog(fileURL: url)
+        record(log, "first")
+        XCTAssertEqual(try mode(url), 0o600, "a log left readable by others is closed before it is written")
+        XCTAssertEqual(try mode(earlierRotation), 0o600, "so is the rotated log from an earlier version")
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8).split(separator: "\n").count, 2)
+
+        try Data(count: AutomationAuditLog.maximumFileBytes).write(to: url)
+        XCTAssertEqual(chmod(url.path, 0o666), 0)
+        record(log, "second")
+        let rotated = url.appendingPathExtension("1")
+        XCTAssertEqual(try mode(rotated), 0o600, "the rotated file is not left readable either")
+        XCTAssertEqual(try mode(url), 0o600)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8).split(separator: "\n").count, 1)
+    }
+
+    func testAuditLogWritesOnlyToARegularFileItOwns() throws {
+        // A folder where the log should be: nothing is written and nothing is removed.
+        let folder = fixture.root.appendingPathComponent("folder.jsonl", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let inFolder = AutomationAuditLog(fileURL: folder)
+        record(inFolder, "m")
+        XCTAssertEqual(inFolder.entries.count, 1, "the in-memory log keeps working")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+
+        // A FIFO must neither block the caller nor receive the log.
+        let fifo = fixture.root.appendingPathComponent("fifo.jsonl")
+        XCTAssertEqual(mkfifo(fifo.path, 0o644), 0)
+        let piped = AutomationAuditLog(fileURL: fifo)
+        let done = expectation(description: "record returns")
+        Thread.detachNewThread {
+            piped.record(client: "c", processID: 1, method: "m", tier: "", target: "", outcome: "ok")
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 5)
+        XCTAssertEqual(try mode(fifo), 0o644, "a file that is not the log is left as it was")
+
+        // An oversized log reached through a symbolic link is neither rotated nor written.
+        let target = fixture.root.appendingPathComponent("target.bin")
+        try Data(count: AutomationAuditLog.maximumFileBytes).write(to: target)
+        XCTAssertEqual(chmod(target.path, 0o644), 0)
+        let link = fixture.root.appendingPathComponent("link.jsonl")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+        record(AutomationAuditLog(fileURL: link), "m")
+        XCTAssertEqual(try mode(target), 0o644)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), target.path)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: link.appendingPathExtension("1").path))
+    }
 }
 
 /// A remote file system whose rename refuses an occupied name, as SFTP's does.
