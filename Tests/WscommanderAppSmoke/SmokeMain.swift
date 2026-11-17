@@ -2267,6 +2267,76 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: overwrite refused, skip applied without a sheet, Trash waited for confirmation and Cancel kept the file")
 
+        // 7b. command.run is authorized in the main-thread turn that invokes the command. A
+        // permission withdrawn in a turn that was already waiting is seen: nothing is invoked,
+        // and the caller is told so.
+        final class Standing: @unchecked Sendable { var allowed = true }
+        let standing = Standing()
+        let toggleHidden = CommandID("view.toggleHiddenFiles")
+        func showsHidden() -> Bool { appDelegate.settingsCoordinator.settings.general.showHiddenFiles }
+        let hiddenBefore = showsHidden()
+        RunLoop.main.perform(inModes: [.common]) { standing.allowed = false }
+        do {
+            try await controller.runCommand(toggleHidden, authorize: {
+                guard standing.allowed else { throw AutomationError(.permissionDenied, "revoked before the invoking turn") }
+            })
+            throw smokeFailure("command.run reported a command as invoked although its permission was withdrawn before the invoking turn.")
+        } catch let error as AutomationError where error.code == .permissionDenied {}
+        try await Task.sleep(nanoseconds: 200_000_000)
+        guard showsHidden() == hiddenBefore else {
+            throw smokeFailure("command.run invoked a command after its permission was withdrawn.")
+        }
+        try await controller.runCommand(toggleHidden, authorize: {})
+        guard showsHidden() != hiddenBefore else { throw smokeFailure("An authorized command.run did not invoke its command at once.") }
+        try await controller.runCommand(toggleHidden, authorize: {})
+        try await wait("the panes to settle after toggling hidden files") {
+            showsHidden() == hiddenBefore && !leftPane.isListingInProgress && !rightPane.isListingInProgress
+        }
+        print("SMOKE ASSERT PASS: command.run authorizes in the turn that invokes; a permission withdrawn before that turn invokes nothing")
+
+        // 7c. A rename whose new name the server cannot show to be unused always asks with a
+        // warning, also with the overwriting conflict policy an API client may set. Cancel
+        // renames nothing; Continue renames.
+        let unvouched = UnvouchedRenameFileSystem(names: ["old.txt"])
+        let unvouchedProfile = RemoteConnectionProfile(id: "smoke-unvouched-ftp", host: "127.0.0.1", username: "smoke",
+                                                       tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+            remote: RemotePaneLocationProvider(profiles: [unvouchedProfile], factory: { _ in unvouched })
+        ))
+        func warningButton(_ identifier: String) -> NSButton? {
+            window.attachedSheet?.contentView.flatMap { findView($0, identifier: identifier, as: NSButton.self) }
+        }
+        for answer in ["operation-unconfirmed-name-cancel", "operation-unconfirmed-name-continue"] {
+            let rename = PaneOperation.rename(.remote(profileID: unvouchedProfile.id, path: "/old.txt"), to: "new.txt")
+                .withConflictPolicy(.overwrite)
+            var renameReport: PaneOperationReport?
+            appDelegate.run(rename, presentsSummary: false) { renameReport = $0 }
+            try await wait("the unconfirmed-name warning sheet") { warningButton("operation-unconfirmed-name-continue") != nil }
+            let namesWhileAsking = await unvouched.names
+            guard let sheetContent = window.attachedSheet?.contentView, let button = warningButton(answer),
+                  warningButton("operation-unconfirmed-name-cancel") != nil,
+                  warningButton("operation-conflict-overwrite") == nil, warningButton("operation-conflict-skip") == nil,
+                  warningButton("operation-conflict-keep-both") == nil,
+                  labels(in: sheetContent).joined(separator: "\n").contains("“new.txt”"),
+                  labels(in: sheetContent).joined(separator: "\n").contains("might replace an existing item"),
+                  namesWhileAsking == ["old.txt"] else {
+                throw smokeFailure("The unconfirmed-name warning was incomplete, or the rename ran before it was answered.")
+            }
+            button.performClick(nil)
+            try await wait("the rename to end after the warning was answered") { renameReport != nil && window.attachedSheet == nil }
+            let names = await unvouched.names
+            if answer.hasSuffix("cancel") {
+                guard renameReport?.wasCancelled == true, names == ["old.txt"] else {
+                    throw smokeFailure("Cancel on the unconfirmed-name warning changed the server or did not cancel: \(String(describing: renameReport))")
+                }
+            } else {
+                guard renameReport?.items.map(\.outcome) == [.completed], names == ["new.txt"] else {
+                    throw smokeFailure("Continue on the unconfirmed-name warning did not rename: \(String(describing: renameReport))")
+                }
+            }
+        }
+        print("SMOKE ASSERT PASS: an FTP rename the server cannot vouch for warned first; Cancel renamed nothing, Continue renamed")
+
         // 8. A pending operation is cancelled through the API.
         let bulk = leftPath.appendingPathComponent("api-bulk", isDirectory: true)
         try FileManager.default.createDirectory(at: bulk, withIntermediateDirectories: false)
@@ -2342,7 +2412,7 @@ private final class AppKitSmoke {
                     try await runAutomationAPISmoke()
                     finishSmokePhase()
                     succeeded = true
-                    print("SMOKE PHASE PASS: api off by default, private socket, client indicator, navigation, listing, selection, refused mutations, queued copy, conflict policy, rename conflict, protected Home alias, Trash confirmation, cancellation, audit log")
+                    print("SMOKE PHASE PASS: api off by default, private socket, client indicator, navigation, listing, selection, refused mutations, queued copy, conflict policy, rename conflict, protected Home alias, Trash confirmation, same-turn command authorization, unconfirmed-name warning, cancellation, audit log")
                     fflush(stdout)
                     timer.invalidate()
                     utilityModalAutomationTimer?.invalidate()
@@ -7486,6 +7556,30 @@ private struct SmokeRemoteFileSystem: RemoteFileSystem {
     func makeDirectory(path: String) async throws {}
     func delete(path: String, isDirectory: Bool) async throws {}
     func rename(from sourcePath: String, to destinationPath: String) async throws {}
+    func disconnect() async {}
+}
+
+/// A remote that, like an FTP server without MLST and MLSD, cannot show a name to be unused:
+/// a plain rename changes nothing and says so, and only the confirmed rename goes ahead.
+private actor UnvouchedRenameFileSystem: RemoteFileSystem {
+    private(set) var names: Set<String>
+    init(names: Set<String>) { self.names = names }
+    func list(path: String) async throws -> [RemoteEntry] {
+        names.sorted().map { RemoteEntry(name: $0, isDirectory: false, isSymlink: false, size: 1, modified: nil, permissions: nil) }
+    }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func makeDirectory(path: String) async throws {}
+    func delete(path: String, isDirectory: Bool) async throws {}
+    func rename(from sourcePath: String, to destinationPath: String) async throws {
+        throw RemoteFileSystemError.absenceUnconfirmed(destinationPath)
+    }
+    func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
+        names.remove((sourcePath as NSString).lastPathComponent)
+        names.insert((destinationPath as NSString).lastPathComponent)
+    }
     func disconnect() async {}
 }
 

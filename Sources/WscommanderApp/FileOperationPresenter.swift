@@ -189,6 +189,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let isTypeMismatch: Bool
         /// False for a conflict that is never overwritten: a type clash, or a rename that cannot replace its target.
         let canOverwrite: Bool
+        /// Not a conflict: the server cannot show the rename's new name to be unused. Continue is `.replace`.
+        var warnsOfUnconfirmedName = false
     }
 
     /// Conflict requests from any operation wait here and are shown one sheet at a time.
@@ -317,6 +319,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             resolveConflict: { [weak self] conflict in
                 guard let self else { return .cancelRemaining }
                 return await self.resolve(conflict)
+            },
+            confirmUnconfirmedName: { [weak self] warning in
+                guard let self else { return false }
+                return await self.confirm(warning)
             },
             onOperationStarted: { [weak self] id in
                 Task { @MainActor [weak self] in self?.operationStarted(id) }
@@ -995,6 +1001,39 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                                      canOverwrite: conflict.canOverwrite)
     }
 
+    /// Asks before a rename whose new name the server cannot show to be unused. Every such
+    /// rename gets this sheet, also one an automation client asked for with every switch on. It
+    /// waits its turn behind other conflict sheets; cancelling the operation or quitting answers Cancel.
+    private func confirm(_ warning: PaneUnconfirmedName) async -> Bool {
+        guard !isTerminating else { return false }
+        return await conflictPrompts.request(ConflictPrompt(
+            name: warning.name, sourceInfo: nil, destinationInfo: nil,
+            allowsKeepBoth: false, isTypeMismatch: false, canOverwrite: false, warnsOfUnconfirmedName: true
+        )) == .replace
+    }
+
+    private func showUnconfirmedNameSheet(_ request: SerialPromptQueue<ConflictPrompt, ConflictResolution>.Request,
+                                          in ownerWindow: NSWindow) {
+        let name = request.prompt.name
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = String(localized: "This server cannot confirm that “\(name)” is unused")
+        alert.informativeText = String(localized: "If you continue, the rename might replace an existing item with that name.")
+        let proceed = alert.addButton(withTitle: String(localized: "Continue"))
+        proceed.setAccessibilityIdentifier("operation-unconfirmed-name-continue")
+        // Return must not confirm a rename that may replace something.
+        proceed.keyEquivalent = ""
+        let cancel = alert.addButton(withTitle: String(localized: "Cancel"))
+        cancel.setAccessibilityIdentifier("operation-unconfirmed-name-cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        visibleConflict = (request.id, alert, ownerWindow)
+        alert.beginSheetModal(for: ownerWindow) { [weak self] response in
+            guard let self, self.visibleConflict?.id == request.id else { return }
+            self.visibleConflict = nil
+            self.conflictPrompts.answer(request.id, with: response == .alertFirstButtonReturn ? .replace : .cancelRemaining)
+        }
+    }
+
     private struct ConflictChoice {
         let title: String
         let identifier: String
@@ -1017,6 +1056,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let prompt = request.prompt
         guard !isTerminating, let ownerWindow else {
             conflictPrompts.answer(request.id, with: .cancelRemaining)
+            return
+        }
+        if prompt.warnsOfUnconfirmedName {
+            showUnconfirmedNameSheet(request, in: ownerWindow)
             return
         }
         let alert = NSAlert()
