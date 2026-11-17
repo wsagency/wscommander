@@ -838,9 +838,15 @@ public struct LocalFileOperations: FileOperations {
                     try coordinateUbiquitousRead(at: source, isUbiquitous: sourceIsUbiquitous)
                 }
                 if sourceVolume == destinationVolume {
+                    try protectedLocations?.validate(source)
+                    // The path must still name the item this operation, and any conflict decision,
+                    // was about: same device, inode, and type.
+                    if let sourceInfo, !sameIdentity(try fileStat(source), sourceInfo) {
+                        throw OperationFailure.sourceChanged(source.path)
+                    }
                     if replacementDestination != nil {
-                        try protectedLocations?.validate(source)
-                        if let backup = try moveReplacingDestination(source, to: destination, expected: replacedDestinationInfo) {
+                        if let backup = try moveReplacingDestination(source, sourceInfo: sourceInfo, to: destination,
+                                                                     expected: replacedDestinationInfo) {
                             return FileOperationItemResult(
                                 source: source,
                                 destination: destination,
@@ -849,7 +855,6 @@ public struct LocalFileOperations: FileOperations {
                         }
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                     }
-                    try protectedLocations?.validate(source)
                     let renamed = renameExclusive(source, to: destination)
                     if renamed == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
                     if errno != EXDEV { throw CorePOSIXError(code: errno, path: destination.path) }
@@ -1001,12 +1006,18 @@ public struct LocalFileOperations: FileOperations {
         return nil
     }
 
-    private func moveReplacingDestination(_ source: URL, to destination: URL, expected: stat?) throws -> URL? {
+    /// Stages the source next to the destination and swaps it in. What was staged must be the
+    /// item the conflict decision was about (`sourceInfo`), whatever its path came to name while
+    /// the decision was pending; otherwise it is moved back and nothing is replaced.
+    private func moveReplacingDestination(_ source: URL, sourceInfo: stat?, to destination: URL, expected: stat?) throws -> URL? {
         let staged = stagingSibling(for: destination)
         guard renameExclusive(source, to: staged) == 0 else {
             throw CorePOSIXError(code: errno, path: source.path)
         }
         do {
+            if let sourceInfo, !sameIdentity(try fileStat(staged), sourceInfo) {
+                throw OperationFailure.sourceChanged(source.path)
+            }
             return try commitReplacement(staged, to: destination, expected: expected)
         } catch {
             if pathExists(staged), renameExclusive(staged, to: source) != 0 {

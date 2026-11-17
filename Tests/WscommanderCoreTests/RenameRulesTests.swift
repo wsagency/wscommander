@@ -135,42 +135,42 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertEqual(before["src/source-child.txt"], "source")
     }
 
-    // MARK: SFTP (stub)
-
-    private func remoteOperations(_ stub: RenameRulesRemote) -> PaneFileOperations {
-        let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)
-        return PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in stub }))
+    /// The reviewed case: the file being renamed was replaced by a populated folder while the
+    /// conflict sheet was open, and Overwrite then put that folder in place of the destination file.
+    func testLocalRenameRefusesASourceThatChangedWhileTheConflictWasOpen() async throws {
+        for (label, answer, replacementIsFolder) in [("folder-overwrite", ConflictResolution.replace, true),
+                                                     ("file-overwrite", .replace, false),
+                                                     ("folder-keep-both", .keepBoth, true)] {
+            let folder = try makeLocalCase(.fileOntoFile, label)
+            let source = folder.appendingPathComponent("src.txt")
+            let asked = ConflictLog()
+            let report = await localOperations.perform(.rename(.local(source), to: "dst.txt"), resolveConflict: { conflict in
+                asked.add(conflict)
+                try? FileManager.default.moveItem(at: source, to: folder.appendingPathComponent("old-source"))
+                if replacementIsFolder {
+                    try? FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+                    try? Data("child".utf8).write(to: source.appendingPathComponent("child.txt"))
+                } else {
+                    try? Data("another file".utf8).write(to: source)
+                }
+                return answer
+            })
+            XCTAssertEqual(asked.conflicts.map(\.canOverwrite), [true], "\(label): the sheet was about a file onto a file")
+            guard case .failed? = report.items.first?.outcome else {
+                XCTFail("\(label): the changed source was renamed: \(report.items)")
+                continue
+            }
+            var expected = ["dst.txt": "target", "old-source": "source"]
+            if replacementIsFolder {
+                expected["src.txt"] = "<dir>"
+                expected["src.txt/child.txt"] = "child"
+            } else {
+                expected["src.txt"] = "another file"
+            }
+            XCTAssertEqual(try tree(folder), expected, label)
+        }
     }
 
-    private func remoteStub(_ shape: Shape, atomicReplace: Bool) -> RenameRulesRemote {
-        RenameRulesRemote(files: Set([shape.sourceIsFolder ? nil : shape.sourceName, shape.targetIsFolder ? nil : shape.targetName].compactMap { $0 }),
-                          folders: Set([shape.sourceIsFolder ? shape.sourceName : nil, shape.targetIsFolder ? shape.targetName : nil].compactMap { $0 }),
-                          atomicReplace: atomicReplace)
-    }
-
-    func testRemoteRenameOverwritesOnlyAFileOntoAFileWithAnAtomicReplace() async throws {
-        for shape in Shape.allCases {
-            for atomicReplace in [true, false] {
-                let label = "\(shape) atomic=\(atomicReplace)"
-                let source = PaneEntryReference.remote(profileID: "srv", path: "/" + shape.sourceName)
-                let mayOverwrite = shape == .fileOntoFile && atomicReplace
-
-                var stub = remoteStub(shape, atomicReplace: atomicReplace)
-                var asked = ConflictLog()
-                let skipped = await remoteOperations(stub).perform(.rename(source, to: shape.targetName), resolveConflict: resolver(asked, .skip))
-                XCTAssertEqual(skipped.items.map(\.outcome), [.skipped], label)
-                XCTAssertEqual(asked.conflicts.map(\.canOverwrite), [mayOverwrite], label)
-                XCTAssertEqual(asked.conflicts.map(\.allowsKeepBoth), [true], label)
-                XCTAssertEqual(asked.conflicts.first?.sourceInfo?.isDirectory, shape.sourceIsFolder, label)
-                XCTAssertEqual(asked.conflicts.first?.destinationInfo?.isDirectory, shape.targetIsFolder, label)
-                var log = await stub.log
-                XCTAssertEqual(log, [], label)
-
-                stub = remoteStub(shape, atomicReplace: atomicReplace)
-                asked = ConflictLog()
-                let replaced = await remoteOperations(stub).perform(
-                    PaneOperation.rename(source, to: shape.targetName).withConflictPolicy(.overwrite), resolveConflict: resolver(asked, .replace)
-                )
     // MARK: New folder
 
     /// The reviewed case: New Folder over an existing archive folder, answered with Overwrite,
@@ -230,6 +230,42 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertEqual(try tree(folder), before)
     }
 
+    // MARK: SFTP (stub)
+
+    private func remoteOperations(_ stub: RenameRulesRemote) -> PaneFileOperations {
+        let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)
+        return PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in stub }))
+    }
+
+    private func remoteStub(_ shape: Shape, atomicReplace: Bool) -> RenameRulesRemote {
+        RenameRulesRemote(files: Set([shape.sourceIsFolder ? nil : shape.sourceName, shape.targetIsFolder ? nil : shape.targetName].compactMap { $0 }),
+                          folders: Set([shape.sourceIsFolder ? shape.sourceName : nil, shape.targetIsFolder ? shape.targetName : nil].compactMap { $0 }),
+                          atomicReplace: atomicReplace)
+    }
+
+    func testRemoteRenameOverwritesOnlyAFileOntoAFileWithAnAtomicReplace() async throws {
+        for shape in Shape.allCases {
+            for atomicReplace in [true, false] {
+                let label = "\(shape) atomic=\(atomicReplace)"
+                let source = PaneEntryReference.remote(profileID: "srv", path: "/" + shape.sourceName)
+                let mayOverwrite = shape == .fileOntoFile && atomicReplace
+
+                var stub = remoteStub(shape, atomicReplace: atomicReplace)
+                var asked = ConflictLog()
+                let skipped = await remoteOperations(stub).perform(.rename(source, to: shape.targetName), resolveConflict: resolver(asked, .skip))
+                XCTAssertEqual(skipped.items.map(\.outcome), [.skipped], label)
+                XCTAssertEqual(asked.conflicts.map(\.canOverwrite), [mayOverwrite], label)
+                XCTAssertEqual(asked.conflicts.map(\.allowsKeepBoth), [true], label)
+                XCTAssertEqual(asked.conflicts.first?.sourceInfo?.isDirectory, shape.sourceIsFolder, label)
+                XCTAssertEqual(asked.conflicts.first?.destinationInfo?.isDirectory, shape.targetIsFolder, label)
+                var log = await stub.log
+                XCTAssertEqual(log, [], label)
+
+                stub = remoteStub(shape, atomicReplace: atomicReplace)
+                asked = ConflictLog()
+                let replaced = await remoteOperations(stub).perform(
+                    PaneOperation.rename(source, to: shape.targetName).withConflictPolicy(.overwrite), resolveConflict: resolver(asked, .replace)
+                )
                 log = await stub.log
                 if mayOverwrite {
                     XCTAssertEqual(replaced.items.map(\.outcome), [.completed], label)
