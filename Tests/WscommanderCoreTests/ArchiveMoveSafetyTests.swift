@@ -93,6 +93,41 @@ final class ArchiveMoveSafetyTests: XCTestCase {
         XCTAssertEqual(kept, "NEWER VERSION, LONGER THAN THE OLD ONE")
     }
 
+    /// The reviewed case: the archive is rewritten in place, through its own inode, with another
+    /// valid archive of the same size, and its modification time is put back. Only the change
+    /// time tells the two apart.
+    func testAMoveOutOfAnArchiveKeepsTheEntryOfAnArchiveRewrittenInPlaceWithItsSizeAndTimeRestored() async throws {
+        let archive = try makeArchive("source.zip", holding: String(repeating: "A", count: 4096))
+        let other = try makeArchive("other.zip", holding: String(repeating: "B", count: 4096))
+        let replacement = try Data(contentsOf: other)
+        var info = stat()
+        XCTAssertEqual(stat(archive.path, &info), 0)
+        try XCTSkipUnless(Int(info.st_size) == replacement.count, "the two archives differ in size")
+        let times = [info.st_atimespec, info.st_mtimespec]
+        let destination = fixture.right
+        try write("OLD DEST", to: destination.appendingPathComponent("a"))
+
+        let report = await operations.perform(.move([.archive(archiveURL: archive, path: "a")], to: .local(destination)),
+                                              resolveConflict: { _ in
+            let descriptor = open(archive.path, O_WRONLY)
+            precondition(descriptor >= 0)
+            replacement.withUnsafeBytes { precondition(Darwin.write(descriptor, $0.baseAddress, $0.count) == $0.count) }
+            precondition(futimens(descriptor, times) == 0)
+            close(descriptor)
+            return .replace
+        })
+
+        var after = stat()
+        XCTAssertEqual(stat(archive.path, &after), 0)
+        XCTAssertEqual(after.st_ino, info.st_ino)
+        XCTAssertEqual(after.st_size, info.st_size)
+        XCTAssertEqual(after.st_mtimespec.tv_nsec, info.st_mtimespec.tv_nsec)
+        _ = failure(report)
+        XCTAssertEqual(try entryPaths(archive), ["a"], "the rewritten archive lost its entry")
+        let kept = try await entryText(archive, "a")
+        XCTAssertEqual(kept, String(repeating: "B", count: 4096))
+    }
+
     func testAnUndisturbedMoveOutOfAnArchiveStillRemovesTheEntry() async throws {
         let staging = fixture.root.appendingPathComponent("stage", isDirectory: true)
         try write("a", to: staging.appendingPathComponent("a"))

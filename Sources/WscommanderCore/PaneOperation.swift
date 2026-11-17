@@ -844,12 +844,16 @@ public struct PaneFileOperations: Sendable {
     }
 
     /// The archive file whose entries an operation read: device, inode, size, and modification
-    /// time. A plan, and any conflict decision behind it, holds for that version only.
+    /// and change times. A plan, and any conflict decision behind it, holds for that version
+    /// only. The change time is what shows an archive rewritten in place, through the same
+    /// inode, with a file of the same size and its modification time put back: writing to a
+    /// file and setting its times both advance it, and it cannot be set.
     private struct ArchiveVersion: Equatable {
         let device: dev_t
         let inode: ino_t
         let size: off_t
         let modified: [Int]
+        let changed: [Int]
 
         init(of url: URL) throws {
             var info = stat()
@@ -860,6 +864,7 @@ public struct PaneFileOperations: Sendable {
             inode = info.st_ino
             size = info.st_size
             modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+            changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
         }
     }
 
