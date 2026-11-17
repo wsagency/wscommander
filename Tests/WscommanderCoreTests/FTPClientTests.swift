@@ -160,7 +160,15 @@ final class FTPClientTests: XCTestCase {
         let uploadSource = root.appendingPathComponent("upload.bin")
         let uploadBytes = Data("upload round trip".utf8)
         try uploadBytes.write(to: uploadSource)
-        _ = try await client.upload(from: uploadSource, to: "/uploaded.bin")
+        // Without MLST and MLSD this server cannot show a name to be unused, so even a new name
+        // needs the decision to replace whatever may be there.
+        do {
+            _ = try await client.upload(from: uploadSource, to: "/uploaded.bin")
+            XCTFail("LIST alone must not let an upload publish without a decision")
+        } catch RemoteFileSystemError.conflict {
+            XCTAssertNil(server.file(at: "/uploaded.bin"))
+        }
+        _ = try await client.upload(from: uploadSource, to: "/uploaded.bin", conflict: .replace)
         XCTAssertEqual(server.file(at: "/uploaded.bin"), uploadBytes)
         let replacementBytes = Data("complete replacement".utf8)
         try replacementBytes.write(to: uploadSource)
@@ -234,7 +242,7 @@ final class FTPClientTests: XCTestCase {
 
 
     func testMakeDirectoryRenameAndDelete() async throws {
-        let server = try ScriptedFTPServer(files: ["/old.txt": Data("old".utf8)])
+        let server = try ScriptedFTPServer(supportsMLST: true, files: ["/old.txt": Data("old".utf8)])
         let port = try await server.start()
         defer { server.stop() }
         let client = try makeClient(port: port)
@@ -380,7 +388,7 @@ final class FTPClientTests: XCTestCase {
         try await assertRenameIsRefused(server, port: port, from: "/old.txt", to: "/.kept")
         XCTAssertTrue(server.commands.contains("SIZE /.kept"))
         XCTAssertTrue(server.commands.contains("MLSD /"))
-        XCTAssertTrue(server.commands.contains("LIST /"))
+        XCTAssertFalse(server.commands.contains("LIST /"), "LIST cannot show a name to be unused, so it is not asked")
 
         // The pane operation reports the refusal; there is nothing to ask, and nothing is overwritten.
         let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
@@ -400,19 +408,27 @@ final class FTPClientTests: XCTestCase {
     }
 
     func testRenameIsRefusedWhenTheListingWasNotFullyUnderstood() async throws {
-        // The existing file is listed in a form the parser does not know, with LIST and with MLSD.
-        for supportsMLSD in [false, true] {
-            let server = try ScriptedFTPServer(supportsMLSD: supportsMLSD, sizeAlwaysMissing: true,
-                                               unparseableInListings: ["/kept.txt"],
-                                               files: ["/old.txt": Data("old".utf8), "/kept.txt": Data("kept".utf8)])
-            let port = try await server.start()
-            defer { server.stop() }
-            try await assertRenameIsRefused(server, port: port, from: "/old.txt", to: "/kept.txt")
-        }
-        XCTAssertEqual(FTPListingParser.parseLISTListing("total 8\r\n-rw-r--r-- 1 ftp ftp 3 Jan  2 2024 a.txt\r\n\r\n").unparsedLineCount, 0)
-        XCTAssertEqual(FTPListingParser.parseLISTListing("-rw-r--r-- 1 ftp ftp 3 Jan  2 2024 a.txt\r\n?????\r\n").unparsedLineCount, 1)
-        XCTAssertEqual(FTPListingParser.parseMLSDListing("type=cdir; .\r\ntype=file;size=3; a.txt\r\n").unparsedLineCount, 0)
+        // MLST answers 550, and the existing file is listed in a form the MLSD parser does not know.
+        let server = try ScriptedFTPServer(supportsMLST: true, sizeAlwaysMissing: true,
+                                           unparseableInListings: ["/kept.txt"], mlstAlwaysMissing: true,
+                                           files: ["/old.txt": Data("old".utf8), "/kept.txt": Data("kept".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        try await assertRenameIsRefused(server, port: port, from: "/old.txt", to: "/kept.txt")
+        XCTAssertTrue(server.commands.contains("MLSD /"))
+
+        XCTAssertEqual(FTPListingParser.parseMLSDListing("type=cdir; .\r\ntype=file;size=3; a.txt\r\n\r\n").unparsedLineCount, 0)
         XCTAssertEqual(FTPListingParser.parseMLSDListing("type=file;size=3; a.txt\r\nno-separator\r\n").unparsedLineCount, 1)
+        XCTAssertEqual(FTPListingParser.parseMLSDListing("type=file;size=3; sub/a.txt\r\n").unparsedLineCount, 1,
+                       "a path is not a name in the listed folder")
+    }
+
+    func testMLSDNamesAreTakenExactlyAsSent() {
+        // Spaces and Unicode line separators belong to the name; only CR LF ends a line.
+        let names = [" kept", "kept ", "two  spaces", "kept\u{2028}", "kept\u{85}tail", "kept\u{0B}"]
+        let listing = FTPListingParser.parseMLSDListing(names.map { "type=file;size=1; \($0)\r\n" }.joined())
+        XCTAssertEqual(listing.entries.map(\.name), names)
+        XCTAssertEqual(listing.unparsedLineCount, 0)
     }
 
     func testRenameOntoADotNameNeedsBothMLSTAndMLSDToShowItUnused() async throws {
@@ -451,7 +467,7 @@ final class FTPClientTests: XCTestCase {
     }
 
     func testRenameOntoANameThatDiffersOnlyInLetterCaseIsAConflict() async throws {
-        let server = try ScriptedFTPServer(files: ["/old.txt": Data("old".utf8), "/Kept.TXT": Data("kept".utf8)])
+        let server = try ScriptedFTPServer(supportsMLST: true, files: ["/old.txt": Data("old".utf8), "/Kept.TXT": Data("kept".utf8)])
         let port = try await server.start()
         defer { server.stop() }
         let client = try makeClient(port: port)
@@ -516,6 +532,175 @@ final class FTPClientTests: XCTestCase {
         XCTAssertEqual(keptFolder.items.map(\.destination), [.remote(profileID: "profile", path: "/dir-b (2)")])
         XCTAssertEqual(server.file(at: "/dir-b (2)/inner.txt"), Data("inner a".utf8))
         XCTAssertEqual(server.file(at: "/dir-b/inner.txt"), Data("inner b".utf8), "the folders were not merged")
+    }
+
+    // MARK: Only machine-readable evidence shows a name to be unused
+
+    /// The reviewed cases: MLST is unsupported, SIZE answers 550, MLSD is rejected, and only LIST
+    /// describes the folder. LIST cannot show a name to be unused, however it is parsed.
+    func testRenameIsRefusedWhenOnlyLISTCouldShowTheNameUnused() async throws {
+        let cases: [(label: String, target: String, files: [String: Data], symlinks: [String: String])] = [
+            ("a name that ends in a space", "/kept ", ["/kept ": Data("kept".utf8)], [:]),
+            ("a name that starts with a space", "/ kept", ["/ kept": Data("kept".utf8)], [:]),
+            ("a name LIST shows as a symbolic link", "/kept", ["/kept": Data("kept".utf8)], ["/kept": "missing"]),
+            ("a name LIST does not show at all", "/new.txt", [:], [:])
+        ]
+        for testCase in cases {
+            let server = try ScriptedFTPServer(supportsMLSD: false, sizeAlwaysMissing: true, listedAsSymlinks: testCase.symlinks,
+                                               files: testCase.files.merging(["/old.txt": Data("old".utf8)]) { first, _ in first })
+            let port = try await server.start()
+            defer { server.stop() }
+            try await assertRenameIsRefused(server, port: port, from: "/old.txt", to: testCase.target)
+        }
+    }
+
+    func testRenameNeedsAnMLST550AndACompleteMLSDListingWithoutTheName() async throws {
+        // MLSD without MLST, and MLST without MLSD: one half of the evidence is not enough.
+        for (supportsMLST, supportsMLSD) in [(false, true), (true, false)] {
+            let server = try ScriptedFTPServer(supportsMLSD: supportsMLSD, supportsMLST: supportsMLST,
+                                               files: ["/old.txt": Data("old".utf8)])
+            let port = try await server.start()
+            defer { server.stop() }
+            try await assertRenameIsRefused(server, port: port, from: "/old.txt", to: "/new.txt")
+        }
+
+        // Both halves: the rename is sent, and LIST was never asked.
+        let server = try ScriptedFTPServer(supportsMLST: true, files: ["/old.txt": Data("old".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+        try await client.rename(from: "/old.txt", to: "/new name ")
+        XCTAssertEqual(server.file(at: "/new name "), Data("old".utf8))
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("LIST") }, "\(server.commands)")
+    }
+
+    func testLISTParserKeepsNamesExactlyAsListed() {
+        let entries = FTPListingParser.parseLIST(
+            "-rw-r--r-- 1 ftp ftp 4 Jan  2 2024 kept \r\n" +
+            "-rw-r--r-- 1 ftp ftp 4 Jan  2 2024  kept\r\n" +
+            "lrwxrwxrwx 1 ftp ftp 7 Jan  2 2024 link -> missing\r\n" +
+            "-rw-r--r-- 1 ftp ftp 4 Jan  2 2024 a -> b\r\n" +
+            "-rw-r--r-- 1 ftp ftp 4 Jan  2 2024 one\u{2028}name\n"
+        )
+        XCTAssertEqual(entries.map(\.name), ["kept ", " kept", "link", "a -> b", "one\u{2028}name"])
+        XCTAssertEqual(entries.map(\.isSymlink), [false, false, true, false, false])
+        let dos = FTPListingParser.parseLIST(
+            "01-02-24  03:04PM       <DIR>           lead\r\n" +
+            "12-31-23  11:59AM                 55  lead.txt\r\n" +
+            "12-31-23  11:59AM                 55 trail \r\n"
+        )
+        XCTAssertEqual(dos.map(\.name), [" lead", " lead.txt", "trail "])
+    }
+
+    private func makeUploadSource(_ text: String) throws -> URL {
+        let fixture = try AutomationFixture(self)
+        let source = fixture.left.appendingPathComponent("upload.bin")
+        try Data(text.utf8).write(to: source)
+        return source
+    }
+
+    /// The reviewed case: SIZE answers 550, MLSD is rejected, and LIST leaves the existing dot file out.
+    func testUploadDoesNotReplaceAFileTheServerCannotShowToBeAbsent() async throws {
+        let server = try ScriptedFTPServer(supportsMLSD: false, sizeAlwaysMissing: true, hiddenFromListings: ["/.kept"],
+                                           files: ["/.kept": Data("KEEP".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let source = try makeUploadSource("REPLACEMENT")
+
+        do {
+            _ = try await client.upload(from: source, to: "/.kept")
+            XCTFail("the upload was published although the server could not show .kept to be unused")
+        } catch {
+            XCTAssertEqual(error as? RemoteFileSystemError, .conflict("/.kept"))
+        }
+        let skipped = try await client.upload(from: source, to: "/.kept", conflict: .skip)
+        XCTAssertEqual(skipped, .skipped)
+        XCTAssertEqual(server.file(at: "/.kept"), Data("KEEP".utf8))
+        XCTAssertEqual(server.filePaths, ["/.kept"], "nothing was staged on the server")
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("STOR") || $0.hasPrefix("RNTO") }, "\(server.commands)")
+
+        // The pane operation asks through the conflict sheet; Skip keeps the file.
+        let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                              tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                  credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+        defer { Task { await provider.disconnect(profileID: "profile") } }
+        let hidden = source.deletingLastPathComponent().appendingPathComponent(".kept")
+        try Data("REPLACEMENT".utf8).write(to: hidden)
+        let asked = AskedConflicts()
+        let report = await PaneFileOperations(remote: provider).perform(
+            .copy([.local(hidden)], to: .remote(profileID: "profile", path: "/")),
+            resolveConflict: { conflict in await asked.add(conflict); return .skip }
+        )
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped])
+        let conflicts = await asked.conflicts
+        XCTAssertEqual(conflicts.map(\.destination), [.remote(profileID: "profile", path: "/.kept")])
+        XCTAssertEqual(server.file(at: "/.kept"), Data("KEEP".utf8))
+
+        // Overwrite is the user's decision, and then the upload replaces the file.
+        let replaced = try await client.upload(from: source, to: "/.kept", conflict: .replace)
+        XCTAssertEqual(replaced, .completed)
+        XCTAssertEqual(server.file(at: "/.kept"), Data("REPLACEMENT".utf8))
+    }
+
+    func testUploadChecksTheNameAgainBeforeItPublishesTheStagedFile() async throws {
+        // The name is free when the upload starts; another client creates it while the data arrives.
+        let server = try ScriptedFTPServer(supportsMLST: true, filesAppearingDuringUpload: ["/new.bin": Data("THEIRS".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let source = try makeUploadSource("OURS")
+
+        do {
+            _ = try await client.upload(from: source, to: "/new.bin")
+            XCTFail("the staged upload replaced a file that appeared during the transfer")
+        } catch {
+            XCTAssertEqual(error as? RemoteFileSystemError, .conflict("/new.bin"))
+        }
+        XCTAssertEqual(server.file(at: "/new.bin"), Data("THEIRS".utf8))
+        XCTAssertEqual(server.filePaths, ["/new.bin"], "the staged file was removed: \(server.commands)")
+        XCTAssertFalse(server.commands.contains("RNTO /new.bin"), "\(server.commands)")
+    }
+
+    func testUploadNeverPutsAFileInPlaceOfAFolder() async throws {
+        // With and without MLST: the folder is reported by MLST, or found in the MLSD listing.
+        for supportsMLST in [true, false] {
+            let server = try ScriptedFTPServer(supportsMLST: supportsMLST, directories: ["/kept"],
+                                               files: ["/kept/inner.txt": Data("inner".utf8)])
+            let port = try await server.start()
+            defer { server.stop() }
+            let client = try makeClient(port: port)
+            defer { Task { await client.disconnect() } }
+            let source = try makeUploadSource("FILE")
+            let untouched = server.snapshot
+            for policy in [RemoteConflictPolicy.fail, .replace] {
+                do {
+                    _ = try await client.upload(from: source, to: "/kept", conflict: policy)
+                    XCTFail("MLST \(supportsMLST) \(policy): a file was uploaded over a folder")
+                } catch {
+                    XCTAssertEqual(error as? RemoteFileSystemError, .conflict("/kept"))
+                }
+            }
+            XCTAssertEqual(server.snapshot, untouched, "MLST \(supportsMLST)")
+            XCTAssertFalse(server.commands.contains { $0.hasPrefix("STOR") || $0.hasPrefix("RNFR") }, "\(server.commands)")
+        }
+    }
+
+    func testUploadToANameShownUnusedByMLSTAndMLSDNeedsNoQuestion() async throws {
+        let server = try ScriptedFTPServer(supportsMLST: true, files: ["/other.bin": Data("other".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let source = try makeUploadSource("OURS")
+        let outcome = try await client.upload(from: source, to: "/.new")
+        XCTAssertEqual(outcome, .completed)
+        XCTAssertEqual(server.file(at: "/.new"), Data("OURS".utf8))
+        XCTAssertEqual(server.file(at: "/other.bin"), Data("other".utf8))
     }
 
     private func makeClient(port: UInt16) throws -> FTPClient {
@@ -598,6 +783,12 @@ private final class ScriptedFTPServer: @unchecked Sendable {
     private let hiddenFromListings: Set<String>
     /// Existing paths listed in a form no listing parser understands.
     private let unparseableInListings: Set<String>
+    /// MLST answers 550 for every path, although the server lists the name.
+    private let mlstAlwaysMissing: Bool
+    /// Existing paths that LIST shows as symbolic links (`name -> target`).
+    private let listedAsSymlinks: [String: String]
+    /// Files another client creates while an upload's data is still arriving.
+    private let filesAppearingDuringUpload: [String: Data]
     private var files: [String: Data]
     private var directories: Set<String> = ["/"]
     private var observedCommands: [String] = []
@@ -619,6 +810,9 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         sizeAlwaysMissing: Bool = false,
         hiddenFromListings: Set<String> = [],
         unparseableInListings: Set<String> = [],
+        mlstAlwaysMissing: Bool = false,
+        listedAsSymlinks: [String: String] = [:],
+        filesAppearingDuringUpload: [String: Data] = [:],
         directories: Set<String> = [],
         files: [String: Data] = [:]
     ) throws {
@@ -632,6 +826,9 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         self.sizeAlwaysMissing = sizeAlwaysMissing
         self.hiddenFromListings = hiddenFromListings
         self.unparseableInListings = unparseableInListings
+        self.mlstAlwaysMissing = mlstAlwaysMissing
+        self.listedAsSymlinks = listedAsSymlinks
+        self.filesAppearingDuringUpload = filesAppearingDuringUpload
         self.directories.formUnion(directories)
         self.files = files
         self.listener = try NWListener(using: .tcp, on: .any)
@@ -708,6 +905,15 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         sizeAlwaysMissing ? nil : file(at: path)?.count
     }
 
+    /// Whether MLST reports the path; false for "550".
+    fileprivate func reportsFacts(of path: String) -> Bool {
+        !mlstAlwaysMissing && (file(at: path) != nil || isDirectory(path))
+    }
+
+    fileprivate func uploadFinished() {
+        lock.withLock { for (path, data) in filesAppearingDuringUpload { files[Self.normalize(path)] = data } }
+    }
+
     fileprivate func shouldDisconnect(on command: String) -> Bool {
         disconnectOnCommand == command
     }
@@ -774,6 +980,9 @@ private final class ScriptedFTPServer: @unchecked Sendable {
                 guard path != directory, Self.parent(path) == directory, !hiddenFromListings.contains(path) else { return nil }
                 let name = (path as NSString).lastPathComponent
                 if unparseableInListings.contains(path) { return "#\(name)\r\n" }
+                if !machineReadable, let target = listedAsSymlinks[path] {
+                    return "lrwxrwxrwx 1 ftp ftp \(target.utf8.count) Jan  2 2024 \(name) -> \(target)\r\n"
+                }
                 switch (machineReadable, data) {
                 case (true, let data?): return "type=file;size=\(data.count);modify=20240102030405;perm=adfr; \(name)\r\n"
                 case (true, nil): return "type=dir;modify=20240102030405;perm=el; \(name)\r\n"
@@ -904,7 +1113,9 @@ private final class ScriptedFTPConnection: @unchecked Sendable {
                 send("502 MLST unsupported\r\n")
                 return
             }
-            if let file = server.file(at: argument) {
+            if !server.reportsFacts(of: argument) {
+                send("550 No such file or directory\r\n")
+            } else if let file = server.file(at: argument) {
                 send("250-Listing \(argument)\r\n type=file;size=\(file.count); \(argument)\r\n250 End\r\n")
             } else if server.isDirectory(argument) {
                 send("250-Listing \(argument)\r\n type=dir; \(argument)\r\n250 End\r\n")
@@ -1011,6 +1222,7 @@ private final class ScriptedFTPConnection: @unchecked Sendable {
             let dataConnection = await waitForDataConnection()
             let data = await receiveAll(from: dataConnection)
             server.storeFile(data, at: path)
+            server.uploadFinished()
             closePassiveListener()
             send("226 Upload complete\r\n")
         }
