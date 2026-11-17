@@ -760,7 +760,7 @@ private final class AppKitSmoke {
 
     }
     private func runTextEditorSmoke() throws {
-        guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
+        guard let window = application.windows.first(where: { $0.title == "WS Commander" }),
               let pane = appDelegate.leftPane,
               let content = window.contentView,
               let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self) else {
@@ -1083,7 +1083,7 @@ private final class AppKitSmoke {
         print("SMOKE ASSERT PASS: Shift+F4 created and edited a new file")
     }
     private func runDeleteNoTrashSmoke(timer: Timer) throws {
-        guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
+        guard let window = application.windows.first(where: { $0.title == "WS Commander" }),
               let pane = appDelegate.leftPane,
               let content = window.contentView,
               let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self) else {
@@ -1324,7 +1324,7 @@ private final class AppKitSmoke {
         }
     }
     private func runTransferDestinationSmoke() async throws {
-        guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+        guard let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }),
               let content = mainWindow.contentView,
               let leftPane = appDelegate.leftPane,
               let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self) else {
@@ -1563,7 +1563,7 @@ private final class AppKitSmoke {
             fixtureNames.allSatisfy { name in rightPane.listingSnapshot.entries.contains { $0.name == name } }
         }
 
-        guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }) else {
+        guard let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }) else {
             throw smokeFailure("The main application window was unavailable.")
         }
         guard let showOperations = findMenuItem(title: "Show/Hide Operations", in: application.mainMenu),
@@ -1868,7 +1868,7 @@ private final class AppKitSmoke {
     /// Copies a folder onto an existing folder through the queued presenter and answers
     /// the conflict sheet, asserting the merge keeps destination-only files.
     private func runTransferConflictsSmoke() async throws {
-        guard let window = application.windows.first(where: { $0.title == "Wscommander" }) else {
+        guard let window = application.windows.first(where: { $0.title == "WS Commander" }) else {
             throw smokeFailure("The main application window was unavailable.")
         }
         let fileManager = FileManager.default
@@ -2237,7 +2237,7 @@ private final class AppKitSmoke {
         if requestedPhase == .transferDestination {
             recordSmokePhase("transfer-destination")
             guard !isRunningTransferDestinationSmoke,
-                  application.windows.contains(where: { $0.title == "Wscommander" }),
+                  application.windows.contains(where: { $0.title == "WS Commander" }),
                   let leftPane = appDelegate.leftPane, leftPane.listingSnapshot.generation > 0,
                   !leftPane.isListingInProgress else { return }
             isRunningTransferDestinationSmoke = true
@@ -2404,7 +2404,7 @@ private final class AppKitSmoke {
             recordSmokePhase("settings")
             let started = settingsPhaseStartedAt ?? Date()
             settingsPhaseStartedAt = started
-            guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+            guard let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }),
                   let content = mainWindow.contentView,
                   let leftPane = appDelegate.leftPane, let rightPane = appDelegate.rightPane,
                   let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self) else {
@@ -2438,7 +2438,7 @@ private final class AppKitSmoke {
             recordSmokePhase("quick-filter")
             let started = paneInteractionsStartedAt ?? Date()
             paneInteractionsStartedAt = started
-            guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+            guard let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }),
                   let content = mainWindow.contentView,
                   let pane = appDelegate.leftPane, let rightPane = appDelegate.rightPane,
                   let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
@@ -2665,7 +2665,7 @@ private final class AppKitSmoke {
             recordSmokePhase("pane-interactions")
             let started = paneInteractionsStartedAt ?? Date()
             paneInteractionsStartedAt = started
-            guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+            guard let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }),
                   let content = mainWindow.contentView,
                   let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
                   let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self),
@@ -2815,7 +2815,7 @@ private final class AppKitSmoke {
         }
         recordSmokePhase(currentFullSmokePhase)
         guard Date() < deadline else {
-            let mainWindow = application.windows.first(where: { $0.title == "Wscommander" })
+            let mainWindow = application.windows.first(where: { $0.title == "WS Commander" })
             let attachedSheetTitle = mainWindow?.attachedSheet?.title ?? "none"
             let leftRows = mainWindow?.contentView.flatMap {
                 findView($0, identifier: "left-pane-table", as: CommanderTableView.self)?.numberOfRows
@@ -2845,14 +2845,14 @@ private final class AppKitSmoke {
             let treeOutline = treeController.flatMap { findView($0.view, identifier: "directory-tree-outline", as: NSOutlineView.self) }
             let treeState = "rows=\(treeOutline?.numberOfRows ?? -1) targetRow=\(treeOutline?.row(forItem: advancedCommandSubdirectory.path) ?? -1) selectedRow=\(treeOutline?.selectedRow ?? -1)"
             fputs("TREE_SMOKE_STATE stage=\(advancedComponentsStage) \(treeState) activePaneLocation=\(paneSnapshot.first.map { $0.router.displayString(for: $0.navigation.location) } ?? "missing")\n", stderr)
-            fputs("ADVANCED_COMPONENT_STATE stage=\(advancedComponentsStage) completed=\(didCompleteAdvancedComponentsSmoke) commands=\(menu(named: "Commands") != nil) view=\(menu(named: "View") != nil) controllers=\((application.windows.first(where: { $0.title == "Wscommander" })?.contentViewController as? CommanderWorkspaceViewController)?.children.map { String(describing: type(of: $0)) } ?? [])\n", stderr)
+            fputs("ADVANCED_COMPONENT_STATE stage=\(advancedComponentsStage) completed=\(didCompleteAdvancedComponentsSmoke) commands=\(menu(named: "Commands") != nil) view=\(menu(named: "View") != nil) controllers=\((application.windows.first(where: { $0.title == "WS Commander" })?.contentViewController as? CommanderWorkspaceViewController)?.children.map { String(describing: type(of: $0)) } ?? [])\n", stderr)
             fputs("SEARCH_STATE submitted=\(didSubmitSearch) revealed=\(didRevealSearchResult) restored=\(didRestoreSearchPane) openedBatch=\(didOpenBatchRename) openedInspector=\(didOpenInspector) visible=\(searchWindow?.isVisible ?? false) rows=\(searchRows) status=\(searchStatus) selections=\(paneSelections) locations=\(paneLocations)\n", stderr)
             let diagnostic = "Timed out in native smoke: tranchePrepared=\(didPrepareTrancheOneUI), groupRequested=\(didRequestSelectGroupPrompt), groupDone=\(didCompleteSelectGroupPrompt), trancheDone=\(didCheckTrancheOneUI), searchSubmitted=\(didSubmitSearch), searchReveal=\(didRevealSearchResult), searchRestore=\(didRestoreSearchPane), paneSelections=\(paneSelections), f7Prompt=\(didStartF7Prompt), f7Confirmed=\(didConfirmF7Prompt), f7Folder=\(didVerifyF7Folder), newFolderExists=\(newFolderExists), selected=\(selectedNames), leftStatus=\(leftStatus), collisionPrepared=\(didPrepareCollision), collisionPrompt=\(didStartCollisionPrompt), collisionConfirmed=\(didConfirmCollisionPrompt), collisionStatus=\(collisionStatus), sentinelUnchanged=\(markerUnchanged), parentRequest=\(didRequestCollisionGoUp), collisionDone=\(didFinishCollisionCheck), homeDone=\(didVerifyHomeVolumeSelection), quickLookOpen=\(didOpenQuickLook), quickLookClosed=\(didCloseQuickLook), indexed=\(didCompleteIndexedSearch), tabCreated=\(didCreatePaneTab), tabClosed=\(didClosePaneTab), paneLocations=\(paneLocations), paneTabs=\(paneTabs), leftRows=\(leftRows), rightRows=\(rightTableRows), sheet=\(attachedSheetTitle)"
             fail(diagnostic, timer: timer)
             return
         }
         if succeeded { return }
-        guard let window = application.windows.first(where: { $0.title == "Wscommander" }),
+        guard let window = application.windows.first(where: { $0.title == "WS Commander" }),
               let workspace = window.contentViewController as? CommanderWorkspaceViewController else { return }
         let split = workspace.splitController
         let panes = split.splitViewItems.compactMap { $0.viewController as? PaneViewController }
@@ -5163,7 +5163,7 @@ private final class AppKitSmoke {
               comparison.comparisons.contains(where: { $0.relativePath == leftUnique.lastPathComponent && $0.difference == .leftOnly }),
               comparison.comparisons.contains(where: { $0.relativePath == rightUnique.lastPathComponent && $0.difference == .rightOnly }),
               findMenuItem(title: "Compare Directories", in: application.mainMenu) != nil,
-              let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }) else {
+              let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }) else {
             fputs("SMOKE FAIL: directory comparison menu or unique-file classifications were missing.\n", stderr)
             return false
         }
@@ -5285,7 +5285,7 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: Pack/Unpack/Edit/New Text/Quick Look/Compare menu key equivalents are incorrect.\n", stderr)
             return false
         }
-        guard let window = application.windows.first(where: { $0.title == "Wscommander" }) else {
+        guard let window = application.windows.first(where: { $0.title == "WS Commander" }) else {
             fputs("SMOKE FAIL: could not find the main window for Shift-F2 routing.\n", stderr)
             return false
         }
@@ -5376,7 +5376,7 @@ private final class AppKitSmoke {
         }
         isRunningPaneInteractionSmoke = true
         defer { isRunningPaneInteractionSmoke = false }
-        guard let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+        guard let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }),
               let workspace = mainWindow.contentViewController as? CommanderWorkspaceViewController,
               let rightPane = workspace.splitController.splitViewItems.compactMap({ $0.viewController as? PaneViewController }).last,
               let rightTable = findView(mainWindow.contentView ?? NSView(), identifier: "right-pane-table", as: CommanderTableView.self),
@@ -5833,7 +5833,7 @@ private final class AppKitSmoke {
         utilityAdvanceCount += 1
         guard let left = utilityLeftDirectory, let right = utilityRightDirectory,
               let syncLeft = utilitySyncLeft, let syncRight = utilitySyncRight,
-              let mainWindow = application.windows.first(where: { $0.title == "Wscommander" }),
+              let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }),
               let content = mainWindow.contentView,
               let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
               let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self) else { return false }
@@ -8728,7 +8728,7 @@ private extension AppKitSmoke {
             let activeTable = appDelegate.activePane === panes[0] ? leftTable : rightTable
             appDelegate.application(application, open: [URL(string: "wscommander://open?path=relative")!])
             guard panes.map({ $0.navigation.location.localStandardizedURL?.path }) == before,
-                  activeTable.window?.contentView.flatMap({ findView($0, identifier: activeStatusIdentifier, as: NSTextField.self) })?.stringValue == "Rejected invalid Wscommander URL." else {
+                  activeTable.window?.contentView.flatMap({ findView($0, identifier: activeStatusIdentifier, as: NSTextField.self) })?.stringValue == "Rejected invalid WS Commander URL." else {
                 fail("An invalid Wscommander URL navigated or was not rejected.", timer: timer)
                 return
             }
@@ -9514,7 +9514,7 @@ private extension AppKitSmoke {
                 do { _ = try await GetCurrentFolderIntent().perform() } catch { readinessErrors.append(error.localizedDescription) }
                 do { _ = try await GetSelectedFilesIntent().perform() } catch { readinessErrors.append(error.localizedDescription) }
                 appDelegate.leftPane = savedLeftPane
-                guard readinessErrors.count == 2, readinessErrors.allSatisfy({ $0.contains("Open a Wscommander window") }) else {
+                guard readinessErrors.count == 2, readinessErrors.allSatisfy({ $0.contains("Open a WS Commander window") }) else {
                     throw NSError(domain: "CommanderIntentsSmoke", code: 21, userInfo: [NSLocalizedDescriptionKey: "Pane-returning intents did not report the localized workspace-readiness error: \(readinessErrors)"])
                 }
                 var current = GetCurrentFolderIntent()
