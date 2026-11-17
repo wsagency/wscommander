@@ -1081,6 +1081,75 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(state, .disconnected)
     }
 
+    func testCancelledLookupStopsWaitingForASharedCreationWhileAnotherLookupGetsTheSession() async throws {
+        let profile = RemoteConnectionProfile(id: "cancel-coalesced", host: "example.test", username: "user", protocolKind: .sftp)
+        let gate = CountingGate(), sessions = RecordingSessionFactory(), registry = RemotePaneSessionRegistry()
+        let provider = RemotePaneLocationProvider(profiles: [profile], sessions: registry) { _ in
+            await gate.pass()
+            return await sessions.make()
+        }
+        let cancelled = LookupOutcome(), survivor = LookupOutcome()
+        let first = Task { await cancelled.record { try await provider.sessionForOperation(profileID: profile.id, profile: profile) } }
+        let second = Task { await survivor.record { try await provider.sessionForOperation(profileID: profile.id, profile: profile) } }
+        defer { Task { await gate.release() } }
+        guard await Self.waitForConcurrentLookups(2, profileID: profile.id, gate: gate, registry: registry) else { return }
+        first.cancel()
+        // The factory is still blocked: the cancelled lookup must return now, not when the client arrives.
+        guard await Self.waitUntil("the cancelled lookup to return", timeout: 5, { await cancelled.value != nil }) else { return }
+        let cancelledResult = await cancelled.value
+        XCTAssertEqual(cancelledResult, "cancelled")
+        let waiting = await registry.lookupsAwaitingCreation(profileID: profile.id)
+        XCTAssertEqual(waiting, 1)
+        let pending = await survivor.value
+        XCTAssertNil(pending, "Cancelling one lookup ended another lookup's wait.")
+
+        await gate.release()
+        await second.value
+        let later = try await provider.sessionForOperation(profileID: profile.id, profile: profile)
+        let survivorResult = await survivor.value
+        XCTAssertEqual(survivorResult, "session \(ObjectIdentifier(later as AnyObject))")
+        let factoryCalls = await gate.count, created = await sessions.created
+        XCTAssertEqual(factoryCalls, 1)
+        XCTAssertEqual(created.count, 1)
+        let state = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(state, .connected)
+    }
+
+    func testCancelledLookupReturnsWhileTheSessionFactoryStallsAndTheLateClientIsKeptNotLeaked() async throws {
+        let profile = RemoteConnectionProfile(id: "cancel-stalled", host: "example.test", username: "user", protocolKind: .sftp)
+        let gate = CountingGate(), sessions = RecordingSessionFactory(), registry = RemotePaneSessionRegistry()
+        let provider = RemotePaneLocationProvider(profiles: [profile], sessions: registry) { _ in
+            await gate.pass()
+            return await sessions.make()
+        }
+        let outcome = LookupOutcome()
+        let lookup = Task { await outcome.record { try await provider.sessionForOperation(profileID: profile.id, profile: profile) } }
+        defer { Task { await gate.release() } }
+        guard await Self.waitForConcurrentLookups(1, profileID: profile.id, gate: gate, registry: registry) else { return }
+        lookup.cancel()
+        // The factory never returns on its own; without cancellation support the lookup would wait forever.
+        guard await Self.waitUntil("the cancelled lookup to return", timeout: 5, { await outcome.value != nil }) else { return }
+        let result = await outcome.value
+        XCTAssertEqual(result, "cancelled")
+        let state = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(state, .connecting)
+
+        // The creation outlives its last lookup; the client it delivers is the profile's session and Disconnect closes it.
+        await gate.release()
+        guard await Self.waitUntil("the late client to become the session", {
+            await provider.connectionState(profileID: profile.id) == .connected
+        }) else { return }
+        let later = try await provider.sessionForOperation(profileID: profile.id, profile: profile)
+        _ = try await later.list(path: "/")
+        await provider.disconnect(profileID: profile.id)
+        let created = await sessions.created
+        XCTAssertEqual(created.count, 1)
+        for client in created {
+            let disconnects = await client.disconnectCount
+            XCTAssertEqual(disconnects, 1, "The client delivered after the last lookup was cancelled was not closed by Disconnect.")
+        }
+    }
+
     func testSessionFromAConcurrentLookupCannotOverwriteSFTPAfterDisconnect() async throws {
         let executable = URL(fileURLWithPath: "/usr/libexec/sftp-server")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else {
@@ -1291,6 +1360,17 @@ private actor CountingFactory {
 }
 
 /// Counts callers of `pass()` and holds every one of them until `release()`.
+/// Records how a session lookup ended, so a test can observe a lookup that never returns without awaiting it.
+private actor LookupOutcome {
+    private(set) var value: String?
+
+    func record(_ lookup: () async throws -> any RemoteFileSystem) async {
+        do { value = "session \(ObjectIdentifier(try await lookup() as AnyObject))" }
+        catch is CancellationError { value = "cancelled" }
+        catch { value = "failed \(error)" }
+    }
+}
+
 private actor CountingGate {
     private(set) var count = 0
     private var released = false

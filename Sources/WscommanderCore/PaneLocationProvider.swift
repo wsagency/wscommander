@@ -364,9 +364,11 @@ public actor RemotePaneSessionRegistry {
     private struct PendingCreation {
         let id: Int
         let epoch: Int
-        let task: Task<RemotePaneSession, Error>
-        var lookups = 0
     }
+    /// Lookups waiting for a creation, by creation and then by lookup. Each one resumes on its own, so a cancelled
+    /// lookup returns without waiting for the client and the others keep waiting.
+    private var creationWaiters: [Int: [Int: CheckedContinuation<any RemoteFileSystem, Error>]] = [:]
+    private var nextWaiterID = 0
     public init() {}
     /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected.
     /// `reconnect` is the explicit Connect path that lifts a previous disconnect.
@@ -378,20 +380,39 @@ public actor RemotePaneSessionRegistry {
         guard !disconnectedProfiles.contains(profileID) else { throw Self.disconnectedError }
         if let session = sessions[profileID] { return session }
         let epoch = disconnectEpochs[profileID, default: 0]
-        var creation: PendingCreation
+        let creationID: Int
         if let pending = creations[profileID], pending.epoch == epoch {
-            creation = pending
+            creationID = pending.id
         } else {
             states[profileID] = .connecting
             nextCreationID += 1
-            let id = nextCreationID
-            let task = Task { try await self.createSession(profileID: profileID, profile: profile, epoch: epoch, creationID: id, factory: factory) }
-            creation = PendingCreation(id: id, epoch: epoch, task: task)
+            creationID = nextCreationID
+            creations[profileID] = PendingCreation(id: creationID, epoch: epoch)
+            creationWaiters[creationID] = [:]
+            // The creation is not cancelled with its lookups: a client that arrives after every lookup was cancelled
+            // becomes the profile's session, owned by the registry and closed by Disconnect like any other.
+            Task { await self.runCreation(profileID: profileID, profile: profile, epoch: epoch, creationID: creationID, factory: factory) }
         }
-        creation.lookups += 1
-        creations[profileID] = creation
-        defer { if creations[profileID]?.id == creation.id { creations[profileID]?.lookups -= 1 } }
-        return try await creation.task.value
+        nextWaiterID += 1
+        let waiterID = nextWaiterID
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                creationWaiters[creationID]?[waiterID] = continuation
+                if Task.isCancelled { cancelWaiter(waiterID, of: creationID) }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterID, of: creationID) }
+        }
+    }
+    private func cancelWaiter(_ waiterID: Int, of creationID: Int) {
+        creationWaiters[creationID]?.removeValue(forKey: waiterID)?.resume(throwing: CancellationError())
+    }
+    private func runCreation(profileID: String, profile: RemoteConnectionProfile, epoch: Int, creationID: Int,
+                             factory: RemotePaneLocationProvider.FileSystemFactory) async {
+        let result: Result<any RemoteFileSystem, Error>
+        do { result = .success(try await createSession(profileID: profileID, profile: profile, epoch: epoch, creationID: creationID, factory: factory)) }
+        catch { result = .failure(error) }
+        creationWaiters.removeValue(forKey: creationID)?.values.forEach { $0.resume(with: result) }
     }
     private func createSession(profileID: String, profile: RemoteConnectionProfile, epoch: Int, creationID: Int,
                                factory: RemotePaneLocationProvider.FileSystemFactory) async throws -> RemotePaneSession {
@@ -419,7 +440,9 @@ public actor RemotePaneSessionRegistry {
         return session
     }
     /// Lookups currently waiting for the profile's in-flight session creation; tests use it to hold an interleaving open.
-    func lookupsAwaitingCreation(profileID: String) -> Int { creations[profileID]?.lookups ?? 0 }
+    func lookupsAwaitingCreation(profileID: String) -> Int {
+        creations[profileID].flatMap { creationWaiters[$0.id]?.count } ?? 0
+    }
     public func disconnect(profileID: String) async {
         // Publish the disconnect before suspending so concurrent listings cannot observe or recreate the old session,
         // and end the session's generation so callers still holding it cannot reopen its transport.
