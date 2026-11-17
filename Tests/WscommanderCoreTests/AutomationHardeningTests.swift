@@ -273,6 +273,164 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertNotNil(ProtectedLocations(homeDirectory: home.path).refusal(for: fixture.root.appendingPathComponent("real").path),
                         "a folder that contains Home is protected with it")
     }
+
+    // MARK: Request limits
+
+    private func slowListing(id: Int) -> Data {
+        Data(#"{"jsonrpc":"2.0","id":\#(id),"method":"pane.list","params":{"location":{"type":"local","path":"\#(fixture.left.path)"}}}"#.utf8)
+    }
+
+    private func prepareSlowListing() {
+        host.listings[FakeAutomationHost.key(.local(URL(fileURLWithPath: fixture.left.path, isDirectory: true)))] = []
+        host.listDelay = 60
+    }
+
+    private var listCalls: Int { host.calls.filter { $0.hasPrefix("list:") }.count }
+
+    func testADuplicateOutstandingRequestIDIsRejectedAndEveryTaskIsCancelledOnClose() async throws {
+        prepareSlowListing()
+        let replies = ReplyCollector()
+        session.receive(slowListing(id: 7), reply: replies.add)
+        try await waitUntil { self.listCalls == 1 }
+        for _ in 0..<8 { session.receive(slowListing(id: 7), reply: replies.add) }
+        for _ in 0..<8 {
+            let duplicate = try await replies.next(timeout: 3)
+            XCTAssertEqual(duplicate["id"], 7)
+            XCTAssertEqual(duplicate["error"]?["data"]?["code"], "invalidRequest")
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(listCalls, 1, "a duplicate id never starts more work")
+
+        session.closed()
+        let cancelled = try await replies.next(timeout: 3)
+        XCTAssertEqual(cancelled["error"]?["data"]?["code"], "cancelled")
+        XCTAssertEqual(replies.count, 9)
+
+        // The id is free again once its request has been answered.
+        host.listDelay = 0
+        let fresh = AutomationSession(dispatcher: dispatcher, processID: 1)
+        for _ in 0..<2 {
+            fresh.receive(slowListing(id: 7), reply: replies.add)
+            let answer = try await replies.next(timeout: 3)
+            XCTAssertNotNil(answer["result"])
+        }
+    }
+
+    func testRequestsBeyondTheConnectionAndGlobalLimitsAreAnsweredBusy() async throws {
+        prepareSlowListing()
+        let perConnection = 16, runningPerConnection = 4, global = 32, runningGlobally = 8
+        let first = ReplyCollector(), second = ReplyCollector(), third = ReplyCollector()
+        let other = AutomationSession(dispatcher: dispatcher, processID: 2)
+        let last = AutomationSession(dispatcher: dispatcher, processID: 3)
+        defer { other.closed(); last.closed() }
+
+        for id in 0..<(perConnection + 3) { session.receive(slowListing(id: id), reply: first.add) }
+        for _ in 0..<3 {
+            let busy = try await first.next(timeout: 3)
+            XCTAssertEqual(busy["error"]?["data"]?["code"], "busy")
+            XCTAssertEqual(busy["error"]?["code"], .int(Int64(AutomationErrorCode.busy.rpcCode)))
+        }
+        try await waitUntil { self.listCalls == runningPerConnection }
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(listCalls, runningPerConnection, "the rest of the connection's requests wait their turn")
+
+        for id in 0..<perConnection { other.receive(slowListing(id: id), reply: second.add) }
+        try await waitUntil { self.listCalls == runningGlobally }
+        XCTAssertEqual(second.count, 0)
+        XCTAssertEqual(perConnection * 2, global)
+        last.receive(slowListing(id: 1), reply: third.add)
+        let busy = try await third.next(timeout: 3)
+        XCTAssertEqual(busy["error"]?["data"]?["code"], "busy")
+        XCTAssertEqual(listCalls, runningGlobally)
+
+        // Disconnecting ends everything the connection asked for and frees its places.
+        session.closed()
+        for _ in 0..<perConnection {
+            let cancelled = try await first.next(timeout: 5)
+            XCTAssertEqual(cancelled["error"]?["data"]?["code"], "cancelled")
+        }
+        XCTAssertEqual(first.count, perConnection + 3)
+        last.receive(slowListing(id: 2), reply: third.add)
+        try await Task.sleep(nanoseconds: 200_000_000)
+        XCTAssertEqual(third.count, 1, "a place freed by the disconnect is given to a new request")
+    }
+
+    func testCompareStopsAtItsLimitInsteadOfComparingEverything() async throws {
+        let many = fixture.left.appendingPathComponent("many", isDirectory: true)
+        try FileManager.default.createDirectory(at: many, withIntermediateDirectories: false)
+        for index in 0..<60 { try Data("x".utf8).write(to: many.appendingPathComponent(String(format: "f%03d.txt", index))) }
+        let result = try unwrapped(await call(.compareDirectories, ["left": local(fixture.left), "right": local(fixture.right),
+                                                                   "limit": 5]).value)
+        XCTAssertEqual(result["comparisons"]?.arrayValue?.count, 5)
+        XCTAssertEqual(result["truncated"], true)
+        XCTAssertEqual(result["total"], 5, "the comparison stops once the limit is known to be exceeded")
+        let complete = try unwrapped(await call(.compareDirectories, ["left": local(fixture.left), "right": local(fixture.right)]).value)
+        XCTAssertEqual(complete["truncated"], false)
+        XCTAssertEqual(complete["total"], 63)
+
+        // A tree beyond the entry budget is refused instead of being read into memory.
+        var options = AutomationFileService.CompareOptions()
+        options.maximumEntries = 10
+        XCTAssertThrowsError(try AutomationFileService.compare(left: fixture.left.path, right: fixture.right.path, options: options)) {
+            XCTAssertEqual(($0 as? AutomationError)?.code, .unsupportedLocation)
+        }
+        options.recursive = false
+        XCTAssertNoThrow(try AutomationFileService.compare(left: fixture.left.path, right: fixture.right.path, options: options))
+    }
+
+    func testCompareObservesCancellationWhileItWalks() async throws {
+        let task = Task.detached { try AutomationFileService.compare(left: "/System/Library", right: "/usr", options: .init()) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        task.cancel()
+        let started = Date()
+        do {
+            _ = try await task.value
+            XCTFail("the comparison was not cancelled")
+        } catch {
+            XCTAssertTrue(error is CancellationError, "\(error)")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    func testASearchEndsWithItsMatchesWhenItHasVisitedItsShareOfEntries() throws {
+        let many = fixture.left.appendingPathComponent("many", isDirectory: true)
+        try FileManager.default.createDirectory(at: many, withIntermediateDirectories: false)
+        for index in 0..<40 { try Data("x".utf8).write(to: many.appendingPathComponent(String(format: "f%03d.txt", index))) }
+        let sessions = AutomationSearchSessions(maximumVisitedEntries: 10)
+        let id = try sessions.start(roots: [fixture.left], criteria: SearchCriteria(namePatterns: "f*.txt"), maximumResults: 1000)
+        var result = try sessions.results(id, offset: 0, limit: 100)
+        let deadline = Date().addingTimeInterval(10)
+        while result["state"] == "running", Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+            result = try sessions.results(id, offset: 0, limit: 100)
+        }
+        XCTAssertEqual(result["state"], "finished")
+        XCTAssertEqual(result["visited"], 10)
+        XCTAssertLessThan(result["matches"]?.arrayValue?.count ?? 100, 40)
+        XCTAssertTrue(result["issues"]?.arrayValue?.first?.stringValue?.contains("10 entries") == true)
+    }
+
+    func testSearchesStartedByAConnectionStopWhenItDisconnects() async throws {
+        let replies = ReplyCollector()
+        let start = #"{"jsonrpc":"2.0","id":1,"method":"search.start","params":{"roots":[{"type":"local","path":"/System/Library"}],"name":"wsc-no-such-name-*"}}"#
+        session.receive(Data(start.utf8), reply: replies.add)
+        let searchID = try unwrapped(try await replies.next()["result"]?["searchId"])
+        let observer = AutomationSession(dispatcher: dispatcher, processID: 9)
+        func state() async -> JSONValue? {
+            await dispatcher.perform(AutomationRequest(id: .int(1), method: "search.results", params: ["searchId": searchID]),
+                                     session: observer).value?["state"]
+        }
+        let running = await state()
+        XCTAssertEqual(running, "running")
+        session.closed()
+        var final = await state()
+        let deadline = Date().addingTimeInterval(5)
+        while final == "running", Date() < deadline {
+            try await Task.sleep(nanoseconds: 20_000_000)
+            final = await state()
+        }
+        XCTAssertEqual(final, "cancelled", "a search does not outlive the connection that started it")
+    }
 }
 
 /// A remote file system whose rename refuses an occupied name, as SFTP's does.

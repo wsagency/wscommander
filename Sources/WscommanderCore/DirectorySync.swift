@@ -132,11 +132,19 @@ public struct DirectorySyncResult: Sendable {
     public let comparisons: [SyncComparison]
     /// Paths that could not be inspected without aborting the comparison.
     public let inaccessiblePaths: [String]
+    /// Whether the comparison ended early because its `stop` closure asked it to.
+    public let stoppedEarly: Bool
 
-    public init(comparisons: [SyncComparison], inaccessiblePaths: [String]) {
+    public init(comparisons: [SyncComparison], inaccessiblePaths: [String], stoppedEarly: Bool = false) {
         self.comparisons = comparisons
         self.inaccessiblePaths = inaccessiblePaths
+        self.stoppedEarly = stoppedEarly
     }
+}
+
+public enum DirectorySyncError: Error, Equatable, Sendable {
+    /// A compared tree holds more entries than the caller allowed.
+    case tooManyEntries(limit: Int)
 }
 
 /// Entry names to mark after a non-recursive directory comparison.
@@ -210,23 +218,33 @@ public struct DirectorySync: Sendable {
 
     /// Resolves each root alias, but skips symlinks encountered inside the trees.
     /// Inaccessible directories are reported without aborting the comparison.
+    ///
+    /// `maximumEntries` bounds each scanned tree; a larger tree throws
+    /// `DirectorySyncError.tooManyEntries` instead of being read into memory. `stop` is asked after
+    /// each comparison (in path order) and ends the comparison when it returns true.
     public func compare(
         left: URL,
         right: URL,
         recursive: Bool = true,
         dateTolerance: TimeInterval = 0,
         compareContents: Bool = false,
-        includePattern: String? = nil
+        includePattern: String? = nil,
+        maximumEntries: Int? = nil,
+        stop: ((SyncComparison) -> Bool)? = nil
     ) throws -> DirectorySyncResult {
         try Task.checkCancellation()
-        let leftScan = scan(left, recursive: recursive)
+        let leftScan = scan(left, recursive: recursive, maximumEntries: maximumEntries)
         try Task.checkCancellation()
-        let rightScan = scan(right, recursive: recursive)
+        let rightScan = scan(right, recursive: recursive, maximumEntries: maximumEntries)
         try Task.checkCancellation()
+        if let maximumEntries, leftScan.exceededLimit || rightScan.exceededLimit {
+            throw DirectorySyncError.tooManyEntries(limit: maximumEntries)
+        }
         let allNames = Set(leftScan.entries.keys).union(rightScan.entries.keys).sorted()
         let includedNames = filteredNames(allNames, pattern: includePattern)
         var comparisons: [SyncComparison] = []
-        comparisons.reserveCapacity(includedNames.count)
+        comparisons.reserveCapacity(stop == nil ? includedNames.count : 0)
+        var stoppedEarly = false
 
         for name in includedNames {
             try Task.checkCancellation()
@@ -242,12 +260,17 @@ public struct DirectorySync: Sendable {
                 compareContents: compareContents
             )
             comparisons.append(comparison)
+            if stop?(comparison) == true {
+                stoppedEarly = true
+                break
+            }
         }
 
         try Task.checkCancellation()
         return DirectorySyncResult(
             comparisons: comparisons,
-            inaccessiblePaths: (leftScan.inaccessible + rightScan.inaccessible).sorted()
+            inaccessiblePaths: (leftScan.inaccessible + rightScan.inaccessible).sorted(),
+            stoppedEarly: stoppedEarly
         )
     }
 
@@ -461,12 +484,13 @@ public struct DirectorySync: Sendable {
         }
     }
 
-    private func scan(_ root: URL, recursive: Bool) -> ScanResult {
+    private func scan(_ root: URL, recursive: Bool, maximumEntries: Int? = nil) -> ScanResult {
         var entries: [String: ScannedEntry] = [:]
         var inaccessible: [String] = []
+        var exceededLimit = false
 
         func visit(_ directory: URL, relativePath: String) {
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, !exceededLimit else {
                 return
             }
             let children: [URL]
@@ -482,7 +506,11 @@ public struct DirectorySync: Sendable {
             }
 
             for child in children {
-                if Task.isCancelled {
+                if Task.isCancelled || exceededLimit {
+                    return
+                }
+                if let maximumEntries, entries.count >= maximumEntries {
+                    exceededLimit = true
                     return
                 }
                 var info = stat()
@@ -530,7 +558,7 @@ public struct DirectorySync: Sendable {
             return ScanResult(entries: entries, inaccessible: inaccessible)
         }
         visit(resolvedRoot, relativePath: "")
-        return ScanResult(entries: entries, inaccessible: inaccessible)
+        return ScanResult(entries: entries, inaccessible: inaccessible, exceededLimit: exceededLimit)
     }
 }
 
@@ -544,4 +572,5 @@ private struct ScannedEntry {
 private struct ScanResult {
     let entries: [String: ScannedEntry]
     let inaccessible: [String]
+    var exceededLimit = false
 }

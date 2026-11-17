@@ -7,6 +7,103 @@ public protocol AutomationConnectionHandling: AnyObject, Sendable {
     func closed()
 }
 
+/// Bounds the requests that run at the same time and that wait for a turn, for each connection
+/// and across all of them. A request beyond the bounds is refused; it is never queued without limit.
+final class AutomationRequestGate: @unchecked Sendable {
+    struct Limits: Sendable {
+        var runningPerConnection = AutomationAPI.maximumRunningRequestsPerConnection
+        var waitingPerConnection = AutomationAPI.maximumWaitingRequestsPerConnection
+        var running = AutomationAPI.maximumRunningRequests
+        var waiting = AutomationAPI.maximumWaitingRequests
+    }
+
+    private struct Waiter {
+        let id: UInt64
+        let connection: ObjectIdentifier
+        let continuation: CheckedContinuation<Void, Error>
+    }
+
+    private let limits: Limits
+    private let lock = NSLock()
+    private var admitted: [ObjectIdentifier: Int] = [:]
+    private var running: [ObjectIdentifier: Int] = [:]
+    private var waiters: [Waiter] = []
+    private var nextWaiterID: UInt64 = 0
+
+    init(limits: Limits = Limits()) { self.limits = limits }
+
+    private var admittedCount: Int { admitted.values.reduce(0, +) }
+    private var runningCount: Int { running.values.reduce(0, +) }
+
+    private func mayRun(_ connection: ObjectIdentifier) -> Bool {
+        running[connection, default: 0] < limits.runningPerConnection && runningCount < limits.running
+    }
+
+    /// Counts a new request against the limits, or refuses it. Every admitted request must end with `leave`.
+    func admit(_ connection: ObjectIdentifier) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard admitted[connection, default: 0] < limits.runningPerConnection + limits.waitingPerConnection,
+              admittedCount < limits.running + limits.waiting else { return false }
+        admitted[connection, default: 0] += 1
+        return true
+    }
+
+    /// Waits until the admitted request may run. Throws when its task is cancelled first.
+    func waitForTurn(_ connection: ObjectIdentifier) async throws {
+        lock.lock()
+        nextWaiterID += 1
+        let id = nextWaiterID
+        lock.unlock()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                lock.lock()
+                if Task.isCancelled {
+                    lock.unlock()
+                    continuation.resume(throwing: CancellationError())
+                } else if mayRun(connection) {
+                    running[connection, default: 0] += 1
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    waiters.append(Waiter(id: id, connection: connection, continuation: continuation))
+                    lock.unlock()
+                }
+            }
+        } onCancel: {
+            lock.lock()
+            let waiter = waiters.firstIndex { $0.id == id }.map { waiters.remove(at: $0) }
+            lock.unlock()
+            waiter?.continuation.resume(throwing: CancellationError())
+        }
+    }
+
+    /// Ends an admitted request. `ran` is whether `waitForTurn` returned for it.
+    func leave(_ connection: ObjectIdentifier, ran: Bool) {
+        lock.lock()
+        func decrement(_ counts: inout [ObjectIdentifier: Int]) {
+            let remaining = counts[connection, default: 0] - 1
+            counts[connection] = remaining > 0 ? remaining : nil
+        }
+        decrement(&admitted)
+        if ran { decrement(&running) }
+        // Waiting requests start in arrival order, skipping connections that are at their own limit.
+        var ready: [Waiter] = []
+        var index = 0
+        while index < waiters.count, runningCount < limits.running {
+            if mayRun(waiters[index].connection) {
+                let waiter = waiters.remove(at: index)
+                running[waiter.connection, default: 0] += 1
+                ready.append(waiter)
+            } else {
+                index += 1
+            }
+        }
+        lock.unlock()
+        ready.forEach { $0.continuation.resume() }
+    }
+}
+
 /// One client connection: its identity and its in-flight requests.
 public final class AutomationSession: AutomationConnectionHandling, @unchecked Sendable {
     public let processID: Int32
@@ -14,6 +111,7 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
     private let lock = NSLock()
     private var name: String?
     private var tasks: [AutomationRequestID: Task<Void, Never>] = [:]
+    private var isClosed = false
     private let onIdentified: @Sendable (String) -> Void
 
     public init(dispatcher: AutomationDispatcher, processID: Int32,
@@ -40,6 +138,10 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
         onIdentified(cleaned)
     }
 
+    private enum Admission {
+        case started, closed, duplicate, busy
+    }
+
     public func receive(_ line: Data, reply: @escaping @Sendable (Data) -> Void) {
         switch AutomationRequest.decode(line) {
         case .failure(let rejection):
@@ -55,16 +157,48 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
                 }
                 return
             }
+            let gate = dispatcher.gate, connection = ObjectIdentifier(self)
             lock.lock()
-            tasks[id] = Task { [self] in
-                let outcome = await dispatcher.perform(request, session: self)
-                finished(id)
-                switch outcome {
-                case .success(let result): reply(AutomationResponse.success(id: id, result: result))
-                case .failure(let error): reply(AutomationResponse.failure(id: id, error: error))
+            let admission: Admission
+            if isClosed {
+                admission = .closed
+            } else if tasks[id] != nil {
+                // Replacing the tracked task would leave the first one running with nothing to cancel it.
+                admission = .duplicate
+            } else if !gate.admit(connection) {
+                admission = .busy
+            } else {
+                admission = .started
+                tasks[id] = Task { [self] in
+                    let outcome: Result<JSONValue, AutomationError>
+                    do {
+                        try await gate.waitForTurn(connection)
+                        outcome = await dispatcher.perform(request, session: self)
+                        gate.leave(connection, ran: true)
+                    } catch {
+                        gate.leave(connection, ran: false)
+                        outcome = .failure(AutomationError(mapping: error))
+                        dispatcher.audit(session: self, method: request.method, tier: "", params: request.params,
+                                         outcome: AutomationErrorCode.cancelled.rawValue)
+                    }
+                    finished(id)
+                    switch outcome {
+                    case .success(let result): reply(AutomationResponse.success(id: id, result: result))
+                    case .failure(let error): reply(AutomationResponse.failure(id: id, error: error))
+                    }
                 }
             }
             lock.unlock()
+            let refusal: AutomationError
+            switch admission {
+            case .started, .closed: return
+            case .duplicate:
+                refusal = AutomationError(.invalidRequest, "A request with this id is still running on this connection. Use a new id for each request.")
+            case .busy:
+                refusal = AutomationError(.busy, "Too many requests are running or waiting (at most \(AutomationAPI.maximumRunningRequestsPerConnection + AutomationAPI.maximumWaitingRequestsPerConnection) per connection and \(AutomationAPI.maximumRunningRequests + AutomationAPI.maximumWaitingRequests) in total). Wait for replies before sending more.")
+            }
+            dispatcher.audit(session: self, method: request.method, tier: "", params: request.params, outcome: refusal.code.rawValue)
+            reply(AutomationResponse.failure(id: id, error: refusal))
         }
     }
 
@@ -74,11 +208,14 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
         lock.unlock()
     }
 
+    /// Cancels every request of the connection and the searches it started. Nothing starts afterwards.
     public func closed() {
         lock.lock()
+        isClosed = true
         let pending = Array(tasks.values)
         lock.unlock()
         pending.forEach { $0.cancel() }
+        dispatcher.connectionClosed(self)
     }
 }
 
@@ -91,6 +228,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
     private let searches = AutomationSearchSessions()
     public let ledger = AutomationOperationLedger()
     private let protectedLocations: ProtectedLocations
+    let gate = AutomationRequestGate()
 
     public init(host: any AutomationHost, permissions: @escaping @Sendable () -> AutomationPermissions,
                 auditLog: AutomationAuditLog? = nil, homeDirectory: String = NSHomeDirectory()) {
@@ -102,6 +240,8 @@ public final class AutomationDispatcher: @unchecked Sendable {
 
     /// Stops background work started for clients.
     public func shutdown() { searches.stopAll() }
+
+    func connectionClosed(_ session: AutomationSession) { searches.stopAll(startedBy: ObjectIdentifier(session)) }
 
     func audit(session: AutomationSession, method: String, tier: String, params: JSONValue, outcome: String) {
         auditLog?.record(client: session.clientLabel, processID: session.processID, method: method, tier: tier,
@@ -448,7 +588,8 @@ public final class AutomationDispatcher: @unchecked Sendable {
                 maximumDepth: parameters.value["maxDepth"]?.intValue
             )
             let id = try searches.start(roots: roots, criteria: criteria,
-                                        maximumResults: parameters.int("maxResults", default: 1000))
+                                        maximumResults: parameters.int("maxResults", default: 1000),
+                                        startedBy: ObjectIdentifier(session))
             return ["searchId": .string(id.uuidString)]
 
         case .searchResults:

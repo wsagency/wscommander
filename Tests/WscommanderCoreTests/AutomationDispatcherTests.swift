@@ -470,7 +470,7 @@ final class AutomationDispatcherTests: XCTestCase {
 
         let all = try unwrapped(await call(.compareDirectories, ["left": local(fixture.left), "right": local(fixture.right),
                                                                  "includeIdentical": true, "limit": 1]).value)
-        XCTAssertEqual(all["total"], 4)
+        XCTAssertEqual(all["total"], 1, "a truncated comparison stopped at its limit and counts what it returns")
         XCTAssertEqual(all["truncated"], true)
         XCTAssertNil(all["actions"])
         let missing = await call(.compareDirectories, ["left": local(fixture.left), "right": local(fixture.root.appendingPathComponent("nope"))])

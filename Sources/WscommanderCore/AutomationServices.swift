@@ -113,7 +113,11 @@ public enum AutomationFileService {
         public var includeIdentical = false
         public var direction: SyncDirection?
         public var limit = 1000
+        /// Entries read from each folder tree before the comparison is refused as too large.
+        public var maximumEntries = AutomationFileService.maximumComparedEntries
     }
+
+    public static let maximumComparedEntries = 200_000
 
     private static func name(_ difference: SyncDifference) -> String {
         switch difference {
@@ -141,10 +145,23 @@ public enum AutomationFileService {
         }
         let leftURL = URL(fileURLWithPath: left, isDirectory: true), rightURL = URL(fileURLWithPath: right, isDirectory: true)
         let sync = DirectorySync()
-        let result = try sync.compare(left: leftURL, right: rightURL, recursive: options.recursive,
+        // The comparison ends as soon as it has one result more than fits the reply, and a tree
+        // too large to hold in memory is refused; cancellation is observed throughout.
+        var reportable = 0
+        let result: DirectorySyncResult
+        do {
+            result = try sync.compare(left: leftURL, right: rightURL, recursive: options.recursive,
                                       dateTolerance: options.dateTolerance, compareContents: options.compareContents,
-                                      includePattern: options.include)
+                                      includePattern: options.include, maximumEntries: options.maximumEntries) { comparison in
+                if options.includeIdentical || comparison.difference != .identical { reportable += 1 }
+                return reportable > options.limit
+            }
+        } catch DirectorySyncError.tooManyEntries(let limit) {
+            throw AutomationError(.unsupportedLocation,
+                "compare.directories reads at most \(limit) entries per folder tree, and these folders hold more. Compare subfolders separately, or pass \"recursive\": false.")
+        }
         let differing = result.comparisons.filter { options.includeIdentical || $0.difference != .identical }
+            .prefix(options.limit)
         var actions: JSONValue?
         if let direction = options.direction {
             let plan = sync.plan(comparisons: result.comparisons, leftRoot: leftURL, rightRoot: rightURL, direction: direction)
@@ -161,13 +178,13 @@ public enum AutomationFileService {
             })
         }
         return .compact([
-            "comparisons": .array(differing.prefix(options.limit).map {
+            "comparisons": .array(differing.map {
                 ["relativePath": .string($0.relativePath), "difference": .string(name($0.difference)),
                  "isDirectory": .bool($0.isDirectory)]
             }),
             "actions": actions,
             "total": .int(Int64(differing.count)),
-            "truncated": .bool(differing.count > options.limit),
+            "truncated": .bool(result.stoppedEarly),
             "inaccessible": .array(result.inaccessiblePaths.prefix(100).map(JSONValue.string))
         ])
     }
@@ -183,16 +200,25 @@ public final class AutomationSearchSessions: @unchecked Sendable {
         var error: String?
         var task: Task<Void, Never>?
         let startedAt = Date()
+        /// The connection that started the search; the search stops when it disconnects.
+        var owner: ObjectIdentifier?
+        var reachedVisitLimit = false
     }
 
     public static let maximumRunning = 4
     public static let maximumRetained = 16
+    /// Entries one search may visit. A search that reaches it ends with what it found.
+    public static let maximumVisitedEntries = 1_000_000
     private let lock = NSLock()
     private var sessions: [UUID: Session] = [:]
+    private let maximumVisited: Int
 
-    public init() {}
+    public init(maximumVisitedEntries: Int = AutomationSearchSessions.maximumVisitedEntries) {
+        maximumVisited = maximumVisitedEntries
+    }
 
-    public func start(roots: [URL], criteria: SearchCriteria, maximumResults: Int) throws -> UUID {
+    public func start(roots: [URL], criteria: SearchCriteria, maximumResults: Int,
+                      startedBy owner: ObjectIdentifier? = nil) throws -> UUID {
         lock.lock()
         defer { lock.unlock() }
         guard sessions.values.filter({ $0.state == "running" }).count < Self.maximumRunning else {
@@ -202,13 +228,19 @@ public final class AutomationSearchSessions: @unchecked Sendable {
               let oldest = sessions.filter({ $0.value.state != "running" }).min(by: { $0.value.startedAt < $1.value.startedAt }) {
             sessions.removeValue(forKey: oldest.key)
         }
-        let id = UUID(), session = Session(), lock = self.lock
+        let id = UUID(), session = Session(), lock = self.lock, maximumVisited = self.maximumVisited
+        session.owner = owner
         session.task = Task.detached(priority: .utility) {
             do {
                 let report = try SearchCriteria.walk(roots: roots, criteria: criteria, maximumMatches: maximumResults) { progress in
                     lock.lock()
                     session.visited = progress.visitedCount
                     if let match = progress.match { session.matches.append(match) }
+                    if progress.visitedCount >= maximumVisited, !session.reachedVisitLimit {
+                        // The walk checks for cancellation before every entry, so it ends here.
+                        session.reachedVisitLimit = true
+                        withUnsafeCurrentTask { $0?.cancel() }
+                    }
                     lock.unlock()
                 }
                 Self.finish(session, lock: lock) {
@@ -221,8 +253,13 @@ public final class AutomationSearchSessions: @unchecked Sendable {
             } catch {
                 let wasCancelled = error is CancellationError || Task.isCancelled
                 Self.finish(session, lock: lock) {
-                    session.state = wasCancelled ? "cancelled" : "failed"
-                    if !wasCancelled { session.error = error.localizedDescription }
+                    if session.reachedVisitLimit {
+                        session.state = "finished"
+                        session.issues = ["The search stopped after visiting \(maximumVisited) entries. Search a smaller folder to cover the rest."]
+                    } else {
+                        session.state = wasCancelled ? "cancelled" : "failed"
+                        if !wasCancelled { session.error = error.localizedDescription }
+                    }
                 }
             }
         }
@@ -270,6 +307,13 @@ public final class AutomationSearchSessions: @unchecked Sendable {
     public func stopAll() {
         lock.lock()
         sessions.values.forEach { $0.task?.cancel() }
+        lock.unlock()
+    }
+
+    /// Stops the searches one connection started.
+    public func stopAll(startedBy owner: ObjectIdentifier) {
+        lock.lock()
+        sessions.values.filter { $0.owner == owner }.forEach { $0.task?.cancel() }
         lock.unlock()
     }
 }

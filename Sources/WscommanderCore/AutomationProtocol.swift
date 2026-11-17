@@ -7,6 +7,12 @@ public enum AutomationAPI {
     public static let maximumConnections = 8
     /// Replies queued for one connection whose client is not reading; beyond it the client is disconnected.
     public static let maximumPendingOutputBytes = 16 * 1_048_576
+    /// Requests of one connection that run at the same time, and that wait for a turn.
+    public static let maximumRunningRequestsPerConnection = 4
+    public static let maximumWaitingRequestsPerConnection = 12
+    /// The same limits across all connections.
+    public static let maximumRunningRequests = 8
+    public static let maximumWaitingRequests = 24
     public static let socketEnvironmentKey = "WSCOMMANDER_API_SOCKET"
 
     /// `~/Library/Application Support/Wscommander/ipc/api.sock`, or the environment override.
