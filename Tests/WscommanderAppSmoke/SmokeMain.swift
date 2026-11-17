@@ -2169,6 +2169,31 @@ private final class AppKitSmoke {
             throw smokeFailure("onConflict skip did not skip silently: \(skippedStatus.serializedString)")
         }
 
+        // 6b. A rename onto a taken name is a conflict, and Home is protected under every name for it.
+        let taken = output.appendingPathComponent("api-taken.txt")
+        try Data("taken".utf8).write(to: taken)
+        try await refusal("operation.rename", ["path": local(copiedFile), "newName": "api-taken.txt", "onConflict": "overwrite"],
+                          .destructiveNotAllowed)
+        let renamed = try await value("operation.rename", ["path": local(copiedFile), "newName": "api-taken.txt", "onConflict": "skip"])
+        guard let renameID = renamed["operationId"]?.stringValue else { throw smokeFailure("The rename returned no id.") }
+        let renameStatus = try await finished(renameID)
+        guard renameStatus["items"]?.arrayValue?.first?["outcome"] == "skipped", window.attachedSheet == nil,
+              (try? Data(contentsOf: taken)) == Data("taken".utf8), FileManager.default.fileExists(atPath: copiedFile.path) else {
+            throw smokeFailure("A rename onto an existing name did not keep both files: \(renameStatus.serializedString)")
+        }
+        let homeAlias = output.appendingPathComponent("api-home-alias")
+        try FileManager.default.createSymbolicLink(atPath: homeAlias.path,
+                                                   withDestinationPath: (ownedHome as NSString).deletingLastPathComponent)
+        let aliasedHome = local(homeAlias.appendingPathComponent((ownedHome as NSString).lastPathComponent))
+        try await refusal("operation.rename", ["path": aliasedHome, "newName": "api-elsewhere"], .unsupportedLocation)
+        try await refusal("operation.trash", ["paths": [aliasedHome]], .unsupportedLocation)
+        try await refusal("operation.delete", ["paths": [local(URL(fileURLWithPath: ownedHome))]], .unsupportedLocation)
+        // unlink removes the link itself, never what it points at.
+        guard unlink(homeAlias.path) == 0, FileManager.default.fileExists(atPath: ownedHome), window.attachedSheet == nil else {
+            throw smokeFailure("The home alias could not be removed, or a refused call touched the smoke home.")
+        }
+        print("SMOKE ASSERT PASS: rename onto a taken name needs a decision (overwrite refused, skip kept both); Home is refused through a symlinked path")
+
         // 7. Trash waits for the user's confirmation, which names the client; Cancel declines it.
         let trash = try await value("operation.trash", ["paths": [local(copiedFile)]])
         guard trash["state"] == "awaitingConfirmation", let trashID = trash["operationId"]?.stringValue else {
@@ -2268,7 +2293,7 @@ private final class AppKitSmoke {
                     try await runAutomationAPISmoke()
                     finishSmokePhase()
                     succeeded = true
-                    print("SMOKE PHASE PASS: api off by default, private socket, client indicator, navigation, listing, selection, refused mutations, queued copy, conflict policy, Trash confirmation, cancellation, audit log")
+                    print("SMOKE PHASE PASS: api off by default, private socket, client indicator, navigation, listing, selection, refused mutations, queued copy, conflict policy, rename conflict, protected Home alias, Trash confirmation, cancellation, audit log")
                     fflush(stdout)
                     timer.invalidate()
                     utilityModalAutomationTimer?.invalidate()
