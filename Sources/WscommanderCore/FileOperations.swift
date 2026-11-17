@@ -1091,9 +1091,54 @@ public struct LocalFileOperations: FileOperations {
     /// taken when it was opened for reading (identity plus size and modification and
     /// change times) and, for a directory, the children copied from it. A move
     /// removes only entries recorded here that are still unchanged.
-    private struct CopiedEntry: @unchecked Sendable {
+    fileprivate struct CopiedEntry: @unchecked Sendable {
         let info: stat
         var children: [String: CopiedEntry] = [:]
+    }
+
+    /// A local move source as it was before something other than this engine read it (an
+    /// archive writer, an upload): every entry's identity, size, and modification and change
+    /// times. `removeSource` takes away only entries that still match it.
+    struct SourceSnapshot: Sendable {
+        fileprivate let entry: CopiedEntry
+    }
+
+    /// Records `source` and everything below it without following symbolic links.
+    func sourceSnapshot(of source: URL) throws -> SourceSnapshot {
+        let parent = try openDirectory(source.deletingLastPathComponent())
+        defer { _ = Darwin.close(parent) }
+        return SourceSnapshot(entry: try snapshotEntry(named: source.lastPathComponent, in: parent, url: source))
+    }
+
+    private func snapshotEntry(named name: String, in parent: Int32, url: URL) throws -> CopiedEntry {
+        var info = stat()
+        var entry = CopiedEntry(info: try statAt(parent, name: name, path: url.path, into: &info))
+        guard isDirectoryInfo(info) else { return entry }
+        let directory = name.withCString { Darwin.openat(parent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
+        guard directory >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        defer { _ = Darwin.close(directory) }
+        var opened = stat()
+        guard Darwin.fstat(directory, &opened) == 0, sameIdentity(opened, info) else {
+            throw OperationFailure.sourceChanged(url.path)
+        }
+        for child in try directoryItems(directory, url: url) {
+            entry.children[child.name] = try snapshotEntry(named: child.name, in: directory,
+                                                           url: url.appendingPathComponent(child.name))
+        }
+        return entry
+    }
+
+    /// Removes a move source that was read outside this engine, limited to the entries of
+    /// `snapshot` that are unchanged since it was taken; folders are removed only when empty.
+    /// Throws when anything stayed behind: an entry that was changed, replaced, or added.
+    func removeSource(_ source: URL, unchangedSince snapshot: SourceSnapshot) throws {
+        var retained: [String] = []
+        var hardLinks = HardLinkRemovals()
+        let parent = try openDirectory(source.deletingLastPathComponent())
+        defer { _ = Darwin.close(parent) }
+        try removeCopiedEntry(snapshot.entry, named: source.lastPathComponent, in: parent, url: source,
+                              retained: &retained, hardLinks: &hardLinks)
+        if let kept = retained.first { throw OperationFailure.sourceItemsRetained(kept) }
     }
 
     func copyWorkerCount(source: URL, destination: URL) -> Int {

@@ -39,8 +39,11 @@ public actor FTPClient: RemoteFileSystem {
         let directory = path.isEmpty ? profile.initialPath : Self.resolve(path, relativeTo: profile.initialPath)
         let safePath = try Self.safeArgument(directory)
         do {
-            let bytes = try await receiveData(command: "MLSD \(safePath)")
-            return FTPListingParser.parseMLSD(String(decoding: bytes, as: UTF8.self))
+            let text = String(decoding: try await receiveData(command: "MLSD \(safePath)"), as: UTF8.self)
+            let listing = FTPListingParser.parseMLSDListing(text)
+            // A server that answers MLSD with `ls -l` records still gets its folder shown.
+            if listing.entries.isEmpty, listing.unparsedLineCount > 0 { return FTPListingParser.parseLIST(text) }
+            return listing.entries
         } catch let error as FTPReplyError where [500, 501, 502, 504].contains(error.code) {
             do {
                 let bytes = try await receiveData(command: "LIST \(safePath)")
@@ -165,6 +168,8 @@ public actor FTPClient: RemoteFileSystem {
     /// Uploads a local regular file without overwriting unless requested. The staged upload is
     /// published under its name without a decision only while the server shows that name to be
     /// unused (see `nameEvidence`), checked before the transfer and again before the final RNTO.
+    /// With a decision to replace, what has the name is looked up again after the transfer: only
+    /// an entry the server reports as a file is moved aside, never a folder or an entry of unknown kind.
     public func upload(
         from localURL: URL,
         to remotePath: String,
@@ -199,8 +204,9 @@ public actor FTPClient: RemoteFileSystem {
             case .fail:
                 throw RemoteFileSystemError.conflict(path)
             case .replace:
-                // A file never replaces a folder: moving it aside would take its contents with it.
-                if evidence == .taken(isFolder: true) { throw RemoteFileSystemError.conflict(path) }
+                // A file replaces only a file: moving a folder aside would take its contents
+                // with it, and an entry the server does not classify may be one.
+                if case .taken(let kind) = evidence, kind != .file { throw RemoteFileSystemError.conflict(path) }
             }
         }
 
@@ -238,41 +244,49 @@ public actor FTPClient: RemoteFileSystem {
             }
             dataTask = nil
 
-            // FTP has no atomic overwrite; moving the old name aside creates a brief destination-name gap.
-            if evidence == .taken(isFolder: false) {
-                let backupPath = try Self.safeArgument(path + ".wscommander-backup-\(UUID().uuidString)")
-                let backupFromReply = try await sendCommand("RNFR \(path)")
-                try Self.require(backupFromReply, accepted: [350], path: path)
-                let backupToReply = try await sendCommand("RNTO \(backupPath)")
-                try Self.require(backupToReply, accepted: [250], path: backupPath)
-                do {
-                    let fromReply = try await sendCommand("RNFR \(stagingPath)")
-                    try Self.require(fromReply, accepted: [350], path: stagingPath)
-                    let toReply = try await sendCommand("RNTO \(path)")
-                    try Self.require(toReply, accepted: [250], path: path)
-                } catch {
-                    if controlTask != nil {
-                        let rollbackFrom = try? await sendCommand("RNFR \(backupPath)")
-                        if let rollbackFrom, rollbackFrom.code == 350 {
-                            _ = try? await sendCommand("RNTO \(path)")
-                        }
-                    }
-                    throw error
-                }
-                let deleteBackupReply = try await sendCommand("DELE \(backupPath)")
-                try Self.require(deleteBackupReply, accepted: [250, 200], path: backupPath)
-            } else {
-                // Without a decision to replace, the name must still be unused now that the data
-                // has arrived: RNTO would replace a file created in the meantime.
-                if conflict != .replace, try await nameEvidence(for: path) != .unused {
+            // The transfer may have taken long: what has the name now decides how the staged
+            // file is published, not what had it before the transfer.
+            let current = try await nameEvidence(for: path)
+            if conflict != .replace {
+                // Without a decision to replace, the name must still be unused: RNTO would
+                // replace a file created in the meantime.
+                guard current == .unused else {
                     guard conflict == .skip else { throw RemoteFileSystemError.conflict(path) }
                     await removeFTPStagingFile(stagingPath)
                     return .skipped
                 }
-                let fromReply = try await sendCommand("RNFR \(stagingPath)")
-                try Self.require(fromReply, accepted: [350], path: stagingPath)
-                let toReply = try await sendCommand("RNTO \(path)")
-                try Self.require(toReply, accepted: [250], path: path)
+                try await publishStagedFile(stagingPath, as: path)
+            } else {
+                switch current {
+                case .unused:
+                    try await publishStagedFile(stagingPath, as: path)
+                case .unconfirmed where evidence == .unconfirmed:
+                    // The server never told what has the name. RNTO replaces a file there in one
+                    // step and fails on a folder; nothing is moved aside.
+                    try await publishStagedFile(stagingPath, as: path)
+                case .taken(.file):
+                    // FTP has no atomic overwrite everywhere; moving the old file aside creates a
+                    // brief destination-name gap. The lookup above is the last command before it.
+                    let backupPath = try Self.safeArgument(path + ".wscommander-backup-\(UUID().uuidString)")
+                    try await publishStagedFile(path, as: backupPath)
+                    do {
+                        try await publishStagedFile(stagingPath, as: path)
+                    } catch {
+                        if controlTask != nil {
+                            let rollbackFrom = try? await sendCommand("RNFR \(backupPath)")
+                            if let rollbackFrom, rollbackFrom.code == 350 {
+                                _ = try? await sendCommand("RNTO \(path)")
+                            }
+                        }
+                        throw error
+                    }
+                    let deleteBackupReply = try await sendCommand("DELE \(backupPath)")
+                    try Self.require(deleteBackupReply, accepted: [250, 200], path: backupPath)
+                case .taken, .unconfirmed:
+                    // A folder, an entry of unknown kind, or a name the server could classify
+                    // before the transfer and cannot now: nothing is replaced or moved aside.
+                    throw RemoteFileSystemError.conflict(path)
+                }
             }
             return .completed
         } catch {
@@ -324,9 +338,19 @@ public actor FTPClient: RemoteFileSystem {
     /// Renames a remote path without replacing an existing destination. FTP has no exclusive
     /// rename and most servers let RNTO overwrite, so RNTO is sent only after the server has
     /// positively shown the new name to be unused (see `nameEvidence`). An occupied name is a
-    /// conflict, and a name the server cannot vouch for ends the rename. A file created on the
-    /// server between the lookup and RNTO can still be replaced.
+    /// conflict, and a name the server cannot vouch for renames nothing and is reported as
+    /// `absenceUnconfirmed`. A file created on the server after the lookup can still be replaced.
     public func rename(from sourcePath: String, to destinationPath: String) async throws {
+        try await rename(from: sourcePath, to: destinationPath, acceptingUnconfirmedName: false)
+    }
+
+    /// The rename the user confirmed although the server cannot show the new name to be unused.
+    /// The name is looked up again, and one the server does report as taken is still a conflict.
+    public func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
+        try await rename(from: sourcePath, to: destinationPath, acceptingUnconfirmedName: true)
+    }
+
+    private func rename(from sourcePath: String, to destinationPath: String, acceptingUnconfirmedName: Bool) async throws {
         await acquireOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
@@ -343,13 +367,9 @@ public actor FTPClient: RemoteFileSystem {
             case .taken:
                 throw RemoteFileSystemError.conflict(resolvedDestination)
             case .unconfirmed:
-                let name = (safeDestination as NSString).lastPathComponent
-                throw RemoteFileSystemError.unsupported(String(localized: "This server cannot confirm that “\(name)” is unused, so nothing was renamed.", bundle: .main, comment: "FTP error when the server offers no way to check a rename's new name."))
+                guard acceptingUnconfirmedName else { throw RemoteFileSystemError.absenceUnconfirmed(resolvedDestination) }
             }
-            let fromReply = try await sendCommand("RNFR \(safeSource)")
-            try Self.require(fromReply, accepted: [350], path: resolvedSource)
-            let toReply = try await sendCommand("RNTO \(safeDestination)")
-            try Self.require(toReply, accepted: [250], path: resolvedDestination)
+            try await publishStagedFile(safeSource, as: safeDestination)
         } catch {
             throw Self.normalized(error, path: destinationPath)
         }
@@ -526,17 +546,24 @@ public actor FTPClient: RemoteFileSystem {
         return value.flatMap { UInt64($0) }
     }
 
+    /// RNFR and RNTO, one after the other.
+    private func publishStagedFile(_ source: String, as destination: String) async throws {
+        let fromReply = try await sendCommand("RNFR \(source)")
+        try Self.require(fromReply, accepted: [350], path: source)
+        let toReply = try await sendCommand("RNTO \(destination)")
+        try Self.require(toReply, accepted: [250], path: destination)
+    }
+
+    /// Deletes a staged upload. The name is ours (it ends in a UUID this client made up), so
+    /// it is deleted without asking the server about it first; a server without SIZE used to
+    /// keep the staged file. A 550 can mean the server has not created the file yet after an
+    /// aborted transfer, so it is retried for a moment.
     private func removeFTPStagingFile(_ path: String) async {
         for _ in 0..<40 {
             do {
                 try await ensureConnected()
-                let sizeReply = try await sendCommand("SIZE \(path)")
-                if sizeReply.code == 213 {
-                    let deleteReply = try await sendCommand("DELE \(path)")
-                    if deleteReply.code == 250 || deleteReply.code == 200 { return }
-                } else if sizeReply.code != 550 {
-                    return
-                }
+                let deleteReply = try await sendCommand("DELE \(path)")
+                if deleteReply.code != 550 { return }
             } catch {
                 closeControlConnection()
             }
@@ -545,8 +572,9 @@ public actor FTPClient: RemoteFileSystem {
     }
     /// What the server shows about a name that an operation must not replace.
     private enum NameEvidence: Equatable {
-        /// The server reports an entry with this name.
-        case taken(isFolder: Bool)
+        /// The server reports an entry with this name. Its kind is `unknown` unless the server
+        /// says `type=file` or a folder type for it (or answers SIZE, which is for files).
+        case taken(FTPListingParser.EntryKind)
         /// `MLST` answered 550 for the name and a completely understood `MLSD` listing of its
         /// folder does not contain it, also not in another letter case.
         case unused
@@ -558,7 +586,8 @@ public actor FTPClient: RemoteFileSystem {
     /// on most servers, so a rename or an upload proceeds on its own only for `.unused`, and
     /// that needs both machine-readable answers (RFC 3659): `MLST` for the exact name answered
     /// 550, and the folder's `MLSD` listing was understood line by line and does not contain
-    /// the name, compared without regard to letter case. A 550 alone proves nothing (servers
+    /// the name, compared without regard to letter case. One record that does not follow the
+    /// MLSD grammar makes the whole listing unfit as proof. A 550 alone proves nothing (servers
     /// also send it for names they hide), and `LIST` is never consulted: its format is not
     /// specified, it leaves dot files out, and names with spaces or link targets are ambiguous.
     /// `SIZE` can only show that a file exists. `renaming` is the source of a rename; it may
@@ -569,29 +598,30 @@ public actor FTPClient: RemoteFileSystem {
         try Self.require(typeReply, accepted: [200], path: profile.host)
         let facts = try await sendCommand("MLST \(path)")
         if facts.code == 250 {
-            let text = facts.text.lowercased()
-            return .taken(isFolder: ["type=dir", "type=cdir", "type=pdir"].contains { text.contains($0) })
+            // The entry is the reply's line that starts with a space; without a valid one the kind is unknown.
+            let records = facts.lines.dropFirst().filter { $0.hasPrefix(" ") }.compactMap { FTPListingParser.parseMLSDRecord(String($0.dropFirst())) }
+            return .taken(records.count == 1 ? records[0].kind : .unknown)
         }
         let size = try await sendCommand("SIZE \(path)")
-        if size.code == 213 { return .taken(isFolder: false) }
+        if size.code == 213 { return .taken(.file) }
         for reply in [facts, size] where ![550, 500, 501, 502, 504].contains(reply.code) {
             throw FTPReplyError(code: reply.code, message: reply.text, path: path)
         }
 
         let parent = (path as NSString).deletingLastPathComponent
-        let listing: (entries: [RemoteEntry], unparsedLineCount: Int)
+        let listing: (records: [FTPListingParser.MLSDRecord], unparsedLineCount: Int)
         do {
             let bytes = try await receiveData(command: "MLSD \(try Self.safeArgument(parent.isEmpty ? "." : parent))")
-            listing = FTPListingParser.parseMLSDListing(String(decoding: bytes, as: UTF8.self))
+            listing = FTPListingParser.parseMLSDRecords(String(decoding: bytes, as: UTF8.self))
         } catch let error as FTPReplyError where [500, 501, 502, 504].contains(error.code) {
             return .unconfirmed
         }
         let sourceName = source.flatMap { ($0 as NSString).deletingLastPathComponent == parent ? ($0 as NSString).lastPathComponent : nil }
         let folded = name.precomposedStringWithCanonicalMapping.lowercased()
-        if let entry = listing.entries.first(where: {
+        if let record = listing.records.first(where: {
             $0.name == name || ($0.name != sourceName && $0.name.precomposedStringWithCanonicalMapping.lowercased() == folded)
         }) {
-            return .taken(isFolder: entry.isDirectory)
+            return .taken(record.kind)
         }
         return facts.code == 550 && listing.unparsedLineCount == 0 ? .unused : .unconfirmed
     }
@@ -876,51 +906,85 @@ public enum FTPListingParser {
         parseMLSDListing(listing).entries
     }
 
-    /// MLSD entries plus the number of lines that did not name an entry of the listed folder.
-    /// The current and parent directory lines are understood and left out. A line ends at LF,
-    /// with one CR before it removed, and the name is everything after the first space, exactly
-    /// as sent. A name that contains a slash is a path and counts as not understood, because it
-    /// cannot be compared with a name in this folder.
-    static func parseMLSDListing(_ listing: String) -> (entries: [RemoteEntry], unparsedLineCount: Int) {
+    /// What a server says an entry is. Anything but a plain file or a folder is `unknown`.
+    enum EntryKind: Equatable { case file, folder, unknown }
+
+    /// One valid MLSD record: its facts by lowercased name, and the entry's name exactly as sent.
+    struct MLSDRecord: Equatable {
+        let facts: [String: String]
+        let name: String
+
+        var type: String? { facts["type"]?.lowercased() }
+        var kind: EntryKind {
+            switch type {
+            case "file": .file
+            case "dir", "cdir", "pdir": .folder
+            default: .unknown
+            }
+        }
+    }
+
+    /// RFC 3659 `RCHAR`: the characters of a fact name; a fact value may also contain `=`.
+    private static let factCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789,.:!@#$%^&()-_+?/\\'\"")
+
+    /// Parses one record strictly by the RFC 3659 grammar: zero or more facts, each
+    /// `name=value;`, then one space, then the name (everything after that space, exactly as
+    /// sent). Nil for anything else, such as an `ls -l` line.
+    static func parseMLSDRecord(_ line: String) -> MLSDRecord? {
+        guard let separator = line.firstIndex(of: " ") else { return nil }
+        let factText = line[..<separator]
+        let name = String(line[line.index(after: separator)...])
+        guard !name.isEmpty else { return nil }
+        var facts: [String: String] = [:]
+        if !factText.isEmpty {
+            guard factText.last == ";" else { return nil }
+            for fact in factText.dropLast().split(separator: ";", omittingEmptySubsequences: false) {
+                guard let equals = fact.firstIndex(of: "="), equals != fact.startIndex else { return nil }
+                let key = fact[..<equals], value = fact[fact.index(after: equals)...]
+                guard key.unicodeScalars.allSatisfy(factCharacters.contains),
+                      value.unicodeScalars.allSatisfy({ $0 == "=" || factCharacters.contains($0) }),
+                      facts.updateValue(String(value), forKey: key.lowercased()) == nil else { return nil }
+            }
+        }
+        return MLSDRecord(facts: facts, name: name)
+    }
+
+    /// The valid records of an MLSD reply, without the current and parent directory records,
+    /// plus the number of lines that are not a valid record of an entry in the listed folder.
+    /// A line ends at LF, with one CR before it removed. A name that contains a slash is a path
+    /// and counts as not understood, because it cannot be compared with a name in this folder.
+    static func parseMLSDRecords(_ listing: String) -> (records: [MLSDRecord], unparsedLineCount: Int) {
         var unparsed = 0
-        let entries = listing.unicodeScalars.split(separator: "\n").compactMap { rawLine -> RemoteEntry? in
+        let records = listing.unicodeScalars.split(separator: "\n").compactMap { rawLine -> MLSDRecord? in
             let line = String(Substring(rawLine.last == "\r" ? rawLine.dropLast() : rawLine))
             if line.isEmpty { return nil }
-            guard let separator = line.firstIndex(of: " ") else {
+            guard let record = parseMLSDRecord(line) else {
                 unparsed += 1
                 return nil
             }
-            let facts = line[..<separator]
-            let name = String(line[line.index(after: separator)...])
-            guard !name.isEmpty else {
-                unparsed += 1
-                return nil
-            }
-            if name.contains("/") { unparsed += 1 }
-            var values: [String: String] = [:]
-            for fact in facts.split(separator: ";") {
-                guard let equals = fact.firstIndex(of: "=") else {
-                    continue
-                }
-                values[String(fact[..<equals]).lowercased()] = String(fact[fact.index(after: equals)...])
-            }
-            let type = values["type"]?.lowercased() ?? "file"
-            if type == "cdir" || type == "pdir" {
-                return nil
-            }
-            let isDirectory = type == "dir"
-            let isSymlink = type.contains("slink") || type == "symlink"
-            let size = values["size"].flatMap(UInt64.init)
+            if record.type == "cdir" || record.type == "pdir" { return nil }
+            if record.name.contains("/") { unparsed += 1 }
+            return record
+        }
+        return (records, unparsed)
+    }
+
+    /// MLSD entries plus the number of lines that did not name an entry of the listed folder
+    /// (see `parseMLSDRecords`). Only valid records become entries.
+    static func parseMLSDListing(_ listing: String) -> (entries: [RemoteEntry], unparsedLineCount: Int) {
+        let parsed = parseMLSDRecords(listing)
+        let entries = parsed.records.map { record in
+            let type = record.type ?? "file"
             return RemoteEntry(
-                name: name,
-                isDirectory: isDirectory,
-                isSymlink: isSymlink,
-                size: size,
-                modified: values["modify"].flatMap(parseMLSDDate),
-                permissions: values["perm"]
+                name: record.name,
+                isDirectory: type == "dir",
+                isSymlink: type.contains("slink") || type == "symlink",
+                size: record.facts["size"].flatMap(UInt64.init),
+                modified: record.facts["modify"].flatMap(parseMLSDDate),
+                permissions: record.facts["perm"]
             )
         }
-        return (entries, unparsed)
+        return (entries, parsed.unparsedLineCount)
     }
 
     /// Parses Unix `ls -l` and DOS/IIS LIST records for display, ignoring unrecognized lines.

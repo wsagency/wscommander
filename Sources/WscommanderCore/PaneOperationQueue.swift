@@ -28,6 +28,7 @@ public actor PaneOperationQueue {
     private var entries: [Entry] = []
     private let executor: PaneFileOperations
     private let resolveConflict: PaneFileOperations.ConflictResolver
+    private let confirmUnconfirmedName: PaneFileOperations.UnconfirmedNameConfirmation
     private var activeID: UUID?
     private var paused = false
     private var waiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
@@ -39,12 +40,14 @@ public actor PaneOperationQueue {
     public init(
         executor: PaneFileOperations,
         resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining },
+        confirmUnconfirmedName: @escaping PaneFileOperations.UnconfirmedNameConfirmation = { _ in false },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in },
         admission: OperationAdmissionOrder? = nil
     ) {
         self.executor = executor
         self.resolveConflict = resolveConflict
+        self.confirmUnconfirmedName = confirmUnconfirmedName
         self.clock = clock
         self.onOperationStarted = onOperationStarted
         self.admission = admission
@@ -140,10 +143,12 @@ public actor PaneOperationQueue {
         guard !entries[index].individuallyPaused, admission?.mayStart(entries[index].id) ?? true else { return }
         let id = entries[index].id; activeID = id; entries[index].state = .running
         let gate = entries[index].gate, operation = entries[index].operation
-        let executor = self.executor, resolve = resolveConflict
+        let executor = self.executor, resolve = resolveConflict, confirm = confirmUnconfirmedName
         onOperationStarted(id)
         entries[index].task = Task { [self] in
-            let report = await executor.perform(operation, resolveConflict: resolve) { _ = gate.recordIfPermitted($0) }
+            let report = await executor.perform(operation, resolveConflict: resolve, confirmUnconfirmedName: confirm) {
+                _ = gate.recordIfPermitted($0)
+            }
             finish(report, id: id)
         }
     }

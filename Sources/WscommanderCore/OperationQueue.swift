@@ -277,6 +277,7 @@ public actor FileOperationQueue {
     public init(
         paneOperations: PaneFileOperations,
         resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining },
+        confirmUnconfirmedName: @escaping PaneFileOperations.UnconfirmedNameConfirmation = { _ in false },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         onOperationStarted: @escaping @Sendable (UUID) -> Void = { _ in },
         admission: OperationAdmissionOrder? = nil
@@ -286,7 +287,7 @@ public actor FileOperationQueue {
         self.clock = clock
         self.admission = nil
         self.typedQueue = PaneOperationQueue(executor: paneOperations, resolveConflict: resolveConflict,
-                                             clock: clock, onOperationStarted: onOperationStarted,
+                                             confirmUnconfirmedName: confirmUnconfirmedName, clock: clock, onOperationStarted: onOperationStarted,
                                              admission: admission)
     }
 

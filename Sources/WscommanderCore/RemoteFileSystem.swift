@@ -197,6 +197,8 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
     case hostKeyChanged(String)
     case hostKeyConfirmationRequired(host: String, port: UInt16)
     case conflict(String)
+    /// The server cannot show the name at this path to be unused: it may or may not exist.
+    case absenceUnconfirmed(String)
     case invalidResponse(String)
     case unsupported(String)
     case io(String)
@@ -223,6 +225,9 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
             return String(localized: "The SSH host key for \(host):\(port) is not trusted yet.", bundle: .main, comment: "Remote file system error.")
         case .conflict(let path):
             return String(localized: "Remote or local destination already exists: \(path)", bundle: .main, comment: "Remote file system error.")
+        case .absenceUnconfirmed(let path):
+            let name = (path as NSString).lastPathComponent
+            return String(localized: "This server cannot confirm that “\(name)” is unused, so nothing was renamed.", bundle: .main, comment: "FTP error when the server offers no way to check a rename's new name.")
         case .invalidResponse(let reason):
             return String(localized: "Invalid remote protocol response: \(reason)", bundle: .main, comment: "Remote file system error.")
         case .unsupported(let reason):
@@ -261,8 +266,13 @@ public protocol RemoteFileSystem: Sendable {
     func delete(path: String, isDirectory: Bool) async throws
 
     /// Renames a remote path. An existing destination is never replaced: it is reported as
-    /// `RemoteFileSystemError.conflict`.
+    /// `RemoteFileSystemError.conflict`. A provider that cannot tell whether the new name is in
+    /// use renames nothing and throws `RemoteFileSystemError.absenceUnconfirmed`.
     func rename(from sourcePath: String, to destinationPath: String) async throws
+
+    /// Renames after the user accepted that the new name could not be shown to be unused, so
+    /// an existing item may be replaced. A name the provider does show as taken is still a conflict.
+    func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws
 
     /// Whether `renameReplacingFile` works on this connection.
     func canRenameReplacingFile() async -> Bool
@@ -275,6 +285,11 @@ public protocol RemoteFileSystem: Sendable {
     func disconnect() async
 }
 public extension RemoteFileSystem {
+    /// Providers that always know whether a name is in use have nothing to accept.
+    func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
+        try await rename(from: sourcePath, to: destinationPath)
+    }
+
     /// No atomic replacement unless the provider says so (FTP has none).
     func canRenameReplacingFile() async -> Bool { false }
 

@@ -362,6 +362,8 @@ final class FTPClientTests: XCTestCase {
 
     // MARK: Rename never replaces on FTP
 
+    /// A plain rename sends nothing and reports that the server cannot vouch for the name; only
+    /// the rename the user confirmed (`renameAcceptingUnconfirmedName`) goes ahead.
     private func assertRenameIsRefused(_ server: ScriptedFTPServer, port: UInt16, from source: String, to destination: String,
                                        file: StaticString = #filePath, line: UInt = #line) async throws {
         let client = try makeClient(port: port)
@@ -370,8 +372,10 @@ final class FTPClientTests: XCTestCase {
         do {
             try await client.rename(from: source, to: destination)
             XCTFail("the rename was sent although the server could not show \(destination) to be unused", file: file, line: line)
-        } catch RemoteFileSystemError.unsupported(let reason) {
-            XCTAssertTrue(reason.contains((destination as NSString).lastPathComponent), reason, file: file, line: line)
+        } catch RemoteFileSystemError.absenceUnconfirmed(let path) {
+            XCTAssertEqual(path, destination, file: file, line: line)
+            let reason = RemoteFileSystemError.absenceUnconfirmed(path).localizedDescription
+            XCTAssertTrue(reason.contains("“\((destination as NSString).lastPathComponent)”"), reason, file: file, line: line)
         }
         XCTAssertEqual(server.file(at: destination), before, "the existing file keeps its bytes", file: file, line: line)
         XCTAssertNotNil(server.file(at: source), file: file, line: line)
@@ -390,7 +394,8 @@ final class FTPClientTests: XCTestCase {
         XCTAssertTrue(server.commands.contains("MLSD /"))
         XCTAssertFalse(server.commands.contains("LIST /"), "LIST cannot show a name to be unused, so it is not asked")
 
-        // The pane operation reports the refusal; there is nothing to ask, and nothing is overwritten.
+        // The pane operation does not go ahead by itself, whatever its conflict policy: without
+        // the user's answer to the warning it is cancelled, and nothing is overwritten.
         let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
                                               tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
         let provider = RemotePaneLocationProvider(profiles: [profile],
@@ -401,10 +406,170 @@ final class FTPClientTests: XCTestCase {
             PaneOperation.rename(.remote(profileID: "profile", path: "/old.txt"), to: ".kept").withConflictPolicy(.overwrite),
             resolveConflict: { conflict in await asked.add(conflict); return .replace }
         )
-        guard case .failed(let reason)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
-        XCTAssertTrue(reason.contains(".kept"), reason)
+        XCTAssertTrue(report.wasCancelled, "\(report.items)")
+        let conflicts = await asked.conflicts
+        XCTAssertEqual(conflicts, [], "the warning is not a conflict a policy or the conflict sheet answers")
         XCTAssertEqual(server.file(at: "/.kept"), Data("kept".utf8))
         XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNTO") || $0.hasPrefix("DELE") })
+    }
+
+    // MARK: The warning before a rename the server cannot vouch for
+
+    /// A server without MLST and MLSD (vsftpd, for example): SIZE shows existing files, and
+    /// nothing shows a name to be unused.
+    private func listOnlyServer(files: [String: Data]) async throws -> (server: ScriptedFTPServer, operations: PaneFileOperations) {
+        let server = try ScriptedFTPServer(supportsMLSD: false, files: files)
+        let port = try await server.start()
+        addTeardownBlock { server.stop() }
+        let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                              tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                  credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+        addTeardownBlock { await provider.disconnect(profileID: "profile") }
+        return (server, PaneFileOperations(remote: provider))
+    }
+
+    private func remote(_ path: String) -> PaneEntryReference { .remote(profileID: "profile", path: path) }
+
+    func testAnFTPRenameTheServerCannotVouchForAsksAndContinueRenames() async throws {
+        let (server, operations) = try await listOnlyServer(files: ["/old.txt": Data("old".utf8)])
+        let warnings = AskedWarnings(), asked = AskedConflicts()
+
+        let report = await operations.perform(.rename(remote("/old.txt"), to: "new.txt"),
+                                              resolveConflict: { conflict in await asked.add(conflict); return .cancelRemaining },
+                                              confirmUnconfirmedName: { warning in await warnings.add(warning); return true })
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+        XCTAssertEqual(report.items.map(\.destination), [remote("/new.txt")])
+        let shown = await warnings.warnings
+        XCTAssertEqual(shown, [PaneUnconfirmedName(source: remote("/old.txt"), destination: remote("/new.txt"))])
+        XCTAssertEqual(shown.map(\.name), ["new.txt"])
+        let conflicts = await asked.conflicts
+        XCTAssertEqual(conflicts, [], "nothing has the name, so there is no conflict to ask about")
+        XCTAssertEqual(server.file(at: "/new.txt"), Data("old".utf8))
+        XCTAssertNil(server.file(at: "/old.txt"))
+    }
+
+    func testCancellingTheUnconfirmedNameWarningLeavesEverythingUnchanged() async throws {
+        let (server, operations) = try await listOnlyServer(files: ["/old.txt": Data("old".utf8), "/other.txt": Data("other".utf8)])
+        let untouched = server.snapshot
+        let warnings = AskedWarnings()
+
+        let report = await operations.perform(.rename(remote("/old.txt"), to: "new.txt"),
+                                              confirmUnconfirmedName: { warning in await warnings.add(warning); return false })
+
+        XCTAssertTrue(report.wasCancelled, "\(report.items)")
+        XCTAssertEqual(report.items.map(\.outcome), [.cancelled])
+        let shown = await warnings.warnings
+        XCTAssertEqual(shown.count, 1)
+        XCTAssertEqual(server.snapshot, untouched)
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNFR") || $0.hasPrefix("RNTO") }, "\(server.commands)")
+    }
+
+    /// The warning is the user's to answer. No conflict policy answers it, also not `overwrite`
+    /// from an API client with every switch on, and an operation nobody is asked about is cancelled.
+    func testNoConflictPolicyOrAPISwitchAnswersTheUnconfirmedNameWarning() async throws {
+        let (server, operations) = try await listOnlyServer(files: ["/old.txt": Data("old".utf8)])
+        let untouched = server.snapshot
+
+        for policy in PaneConflictPolicy.allCases {
+            let rename = PaneOperation.rename(remote("/old.txt"), to: "new.txt").withConflictPolicy(policy)
+            let asked = AskedConflicts(), warnings = AskedWarnings()
+            let unattended = await operations.perform(rename, resolveConflict: { conflict in await asked.add(conflict); return .replaceAll })
+            XCTAssertTrue(unattended.wasCancelled, "\(policy): \(unattended.items)")
+            let declined = await operations.perform(rename, resolveConflict: { conflict in await asked.add(conflict); return .replaceAll },
+                                                    confirmUnconfirmedName: { warning in await warnings.add(warning); return false })
+            XCTAssertTrue(declined.wasCancelled, "\(policy): \(declined.items)")
+            let shown = await warnings.warnings, conflicts = await asked.conflicts
+            XCTAssertEqual(shown.map(\.name), ["new.txt"], "\(policy)")
+            XCTAssertEqual(conflicts, [], "\(policy)")
+        }
+        XCTAssertEqual(server.snapshot, untouched)
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNFR") || $0.hasPrefix("RNTO") }, "\(server.commands)")
+
+        // The same request through the API, with "Allow file changes" and "Allow destructive
+        // operations without confirmation" on and `onConflict: overwrite`.
+        let host = FakeAutomationHost()
+        host.profiles = [AutomationRemoteProfile(id: "profile", protocolName: "ftp", host: "127.0.0.1", port: 21,
+                                                 username: "user", isConnected: true)]
+        let dispatcher = AutomationDispatcher(host: host, permissions: { AutomationPermissions(mutations: true, unattendedDestructive: true) },
+                                              homeDirectory: "/tmp/wsc-auto.none")
+        let session = AutomationSession(dispatcher: dispatcher, processID: 1)
+        defer { session.closed(); dispatcher.shutdown() }
+        let request = AutomationRequest(id: .int(1), method: "operation.rename", params: [
+            "path": ["type": "remote", "profile": "profile", "path": "/old.txt"], "newName": "new.txt", "onConflict": "overwrite"
+        ])
+        let accepted = await dispatcher.perform(request, session: session)
+        XCTAssertNotNil(accepted.value, String(describing: accepted.errorMessage))
+        guard case .pane(let submitted)? = host.submissions.last?.submission else { return XCTFail("nothing was submitted") }
+        XCTAssertEqual(submitted.conflictPolicy, .overwrite)
+
+        let warnings = AskedWarnings()
+        let unattended = await operations.perform(submitted, resolveConflict: { _ in .replaceAll })
+        XCTAssertTrue(unattended.wasCancelled)
+        XCTAssertEqual(server.snapshot, untouched)
+        let confirmed = await operations.perform(submitted, resolveConflict: { _ in .replaceAll },
+                                                 confirmUnconfirmedName: { warning in await warnings.add(warning); return true })
+        XCTAssertEqual(confirmed.items.map(\.outcome), [.completed])
+        let shown = await warnings.warnings
+        XCTAssertEqual(shown.map(\.name), ["new.txt"], "the API request went through the warning")
+        XCTAssertEqual(server.file(at: "/new.txt"), Data("old".utf8))
+    }
+
+    /// A name the server shows as taken is not a warning but the normal conflict: Keep Both,
+    /// Skip, and Cancel, no Overwrite on FTP. The name Keep Both picks is unproven again.
+    func testAnFTPRenameOntoANameProvenTakenFollowsTheNormalConflictRules() async throws {
+        let (server, operations) = try await listOnlyServer(files: ["/old.txt": Data("old".utf8), "/kept.txt": Data("kept".utf8)])
+        let rename = PaneOperation.rename(remote("/old.txt"), to: "kept.txt")
+        let asked = AskedConflicts(), warnings = AskedWarnings()
+
+        let skipped = await operations.perform(rename, resolveConflict: { conflict in await asked.add(conflict); return .skip },
+                                               confirmUnconfirmedName: { warning in await warnings.add(warning); return true })
+        XCTAssertEqual(skipped.items.map(\.outcome), [.skipped])
+        var conflicts = await asked.conflicts, shown = await warnings.warnings
+        XCTAssertEqual(conflicts.map(\.destination), [remote("/kept.txt")])
+        XCTAssertEqual(conflicts.map(\.canOverwrite), [false])
+        XCTAssertEqual(conflicts.map(\.allowsKeepBoth), [true])
+        XCTAssertEqual(shown, [], "a taken name is a conflict, not a warning")
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNTO") })
+
+        // Overwrite is neither offered nor obeyed.
+        let replaced = await operations.perform(rename.withConflictPolicy(.overwrite), resolveConflict: { _ in .replace },
+                                                confirmUnconfirmedName: { _ in true })
+        guard case .failed? = replaced.items.first?.outcome else { return XCTFail("\(replaced.items)") }
+        XCTAssertEqual(server.file(at: "/kept.txt"), Data("kept".utf8))
+
+        // Keep Both: the free name cannot be proven unused either, so the user is warned about it.
+        let kept = await operations.perform(rename, resolveConflict: { _ in .keepBoth },
+                                            confirmUnconfirmedName: { warning in await warnings.add(warning); return true })
+        XCTAssertEqual(kept.items.map(\.destination), [remote("/kept (2).txt")])
+        shown = await warnings.warnings
+        XCTAssertEqual(shown.map(\.name), ["kept (2).txt"])
+        XCTAssertEqual(server.file(at: "/kept (2).txt"), Data("old".utf8))
+        XCTAssertEqual(server.file(at: "/kept.txt"), Data("kept".utf8))
+        conflicts = await asked.conflicts
+        XCTAssertEqual(conflicts.count, 1)
+    }
+
+    /// The warning sheet can stay open for a long time. A file that takes the name meanwhile is
+    /// found when the rename is carried out, and is then a conflict instead of being replaced.
+    func testANameTakenWhileTheWarningWasOpenBecomesAConflict() async throws {
+        let (server, operations) = try await listOnlyServer(files: ["/old.txt": Data("old".utf8)])
+        let asked = AskedConflicts()
+
+        let report = await operations.perform(.rename(remote("/old.txt"), to: "new.txt"),
+                                              resolveConflict: { conflict in await asked.add(conflict); return .skip },
+                                              confirmUnconfirmedName: { _ in
+            server.storeFile(Data("THEIRS".utf8), at: "/new.txt")
+            return true
+        })
+
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
+        let conflicts = await asked.conflicts
+        XCTAssertEqual(conflicts.map(\.destination), [remote("/new.txt")])
+        XCTAssertEqual(server.file(at: "/new.txt"), Data("THEIRS".utf8))
+        XCTAssertEqual(server.file(at: "/old.txt"), Data("old".utf8))
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNTO") }, "\(server.commands)")
     }
 
     func testRenameIsRefusedWhenTheListingWasNotFullyUnderstood() async throws {
@@ -703,6 +868,179 @@ final class FTPClientTests: XCTestCase {
         XCTAssertEqual(server.file(at: "/other.bin"), Data("other".utf8))
     }
 
+    // MARK: Fourth review
+
+    /// The reviewed case: MLST and SIZE answer 550, and MLSD is answered with LIST records. The
+    /// records were ignored without being counted, so the listing "showed" the name to be unused.
+    func testAnMLSDReplyInLISTFormatIsNeverProofThatANameIsUnused() async throws {
+        let server = try ScriptedFTPServer(supportsMLST: true, sizeAlwaysMissing: true, mlstAlwaysMissing: true,
+                                           mlsdSendsLISTFormat: true,
+                                           files: ["/source": Data("SOURCE".utf8), "/kept": Data("KEEP".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+
+        do {
+            try await client.rename(from: "/source", to: "/kept")
+            XCTFail("the rename was sent although the MLSD reply was not an MLSD listing")
+        } catch {}
+        XCTAssertEqual(server.file(at: "/kept"), Data("KEEP".utf8), "the existing file keeps its bytes")
+        XCTAssertEqual(server.file(at: "/source"), Data("SOURCE".utf8))
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNFR") || $0.hasPrefix("RNTO") }, "\(server.commands)")
+    }
+
+    /// RFC 3659: a record is facts (`name=value;` each) followed by one space and the name.
+    func testMLSDRecordsAreValidatedAgainstTheGrammar() {
+        func unparsed(_ text: String) -> Int { FTPListingParser.parseMLSDListing(text).unparsedLineCount }
+        func names(_ text: String) -> [String] { FTPListingParser.parseMLSDListing(text).entries.map(\.name) }
+
+        let list = "-rw-r--r-- 1 ftp ftp 4 Jan  2 2024 kept\r\n-rw-r--r-- 1 ftp ftp 6 Jan  2 2024 source\r\n"
+        XCTAssertEqual(unparsed(list), 2)
+        XCTAssertEqual(names(list), [], "a LIST record is not an entry named after its tail")
+        XCTAssertEqual(unparsed("01-02-24  03:04PM       <DIR>          Folder\r\n"), 1)
+        XCTAssertEqual(unparsed("total 8\r\n"), 1)
+
+        for malformed in ["type=file;size=3 a.txt", "type=file a.txt", "type; a.txt", "=file; a.txt", "type=file;;size=3; a.txt",
+                          "size=3;garbage; a.txt", "type=file;size=3;", "a.txt"] {
+            XCTAssertEqual(unparsed(malformed + "\r\n"), 1, malformed)
+            XCTAssertEqual(names(malformed + "\r\n"), [], malformed)
+        }
+        for (valid, name) in [("type=file;size=3; a.txt", "a.txt"), ("Type=file;Size=3;Modify=20240102030405.123; a.txt", "a.txt"),
+                              (" bare name", "bare name"), ("type=file;UNIX.mode=0644;unique=fd01g1a; a  b ", "a  b "),
+                              ("type=OS.unix=slink:/target; link", "link"), ("perm=; empty value", "empty value")] {
+            XCTAssertEqual(unparsed(valid + "\r\n"), 0, valid)
+            XCTAssertEqual(names(valid + "\r\n"), [name], valid)
+        }
+        // One malformed record makes the whole listing unfit as proof, whatever else it lists.
+        XCTAssertEqual(unparsed("type=file;size=3; a.txt\r\n-rw-r--r-- 1 ftp ftp 4 Jan  2 2024 kept\r\ntype=dir; d\r\n"), 1)
+    }
+
+    /// The reviewed case: the destination was a file when the upload started and a populated
+    /// folder when the data had arrived. The folder was renamed to a hidden backup name.
+    func testAReplacingUploadNeverMovesAsideAFolderThatTookTheNameDuringTheTransfer() async throws {
+        let server = try ScriptedFTPServer(supportsMLST: true, turnsIntoFolderDuringUpload: ["/.kept"],
+                                           files: ["/.kept": Data("KEEP".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let source = try makeUploadSource("upload data")
+
+        do {
+            _ = try await client.upload(from: source, to: "/.kept", conflict: .replace)
+            XCTFail("a file was published in place of a folder")
+        } catch {
+            XCTAssertEqual(error as? RemoteFileSystemError, .conflict("/.kept"))
+        }
+        XCTAssertTrue(server.isDirectory("/.kept"), "\(server.snapshot.keys.sorted())")
+        XCTAssertEqual(server.file(at: "/.kept/inner"), Data("IRREPLACEABLE".utf8))
+        XCTAssertEqual(server.filePaths, ["/.kept/inner"], "nothing was moved aside and the staged file is gone: \(server.commands)")
+        XCTAssertFalse(server.commands.contains("RNFR /.kept"), "\(server.commands)")
+    }
+
+    /// The reviewed case: MLST reports the name without a `type` fact, and it is a folder.
+    func testAReplacingUploadRefusesADestinationWhoseKindTheServerDoesNotTell() async throws {
+        let server = try ScriptedFTPServer(supportsMLST: true, mlstOmitsType: true, directories: ["/.kept"],
+                                           files: ["/.kept/inner": Data("IRREPLACEABLE".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let source = try makeUploadSource("upload data")
+        let untouched = server.snapshot
+
+        do {
+            _ = try await client.upload(from: source, to: "/.kept", conflict: .replace)
+            XCTFail("an item of unknown kind was replaced")
+        } catch {
+            XCTAssertEqual(error as? RemoteFileSystemError, .conflict("/.kept"))
+        }
+        XCTAssertEqual(server.snapshot, untouched)
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNFR") || $0.hasPrefix("STOR") }, "\(server.commands)")
+    }
+
+    /// The reviewed case: a file appears under the name while the data arrives, and the server
+    /// has no SIZE. The cleanup asked SIZE first and gave up, leaving the staged upload behind.
+    func testALateConflictRemovesTheStagedUploadAlsoWithoutSIZE() async throws {
+        let server = try ScriptedFTPServer(supportsMLST: true, supportsSIZE: false,
+                                           filesAppearingDuringUpload: ["/.kept": Data("THEIRS".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+        let source = try makeUploadSource("upload data")
+
+        do {
+            _ = try await client.upload(from: source, to: "/.kept")
+            XCTFail("the staged upload replaced a file that appeared during the transfer")
+        } catch {
+            XCTAssertEqual(error as? RemoteFileSystemError, .conflict("/.kept"))
+        }
+        XCTAssertEqual(server.file(at: "/.kept"), Data("THEIRS".utf8))
+        XCTAssertEqual(server.filePaths, ["/.kept"], "the staged file was left behind: \(server.commands)")
+        XCTAssertTrue(server.commands.contains { $0.hasPrefix("DELE /.kept.wscommander-upload-") }, "\(server.commands)")
+    }
+
+    /// The reviewed case: on a server without MLST and MLSD an upload cannot prove its name
+    /// unused. A local file asked; an archive entry failed the item without asking.
+    func testArchiveEntriesUploadedToFTPAskPerItemLikeLocalFiles() async throws {
+        let server = try ScriptedFTPServer(supportsMLSD: false)
+        let port = try await server.start()
+        defer { server.stop() }
+        let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                              tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                  credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+        defer { Task { await provider.disconnect(profileID: "profile") } }
+        let fixture = try AutomationFixture(self)
+        let single = fixture.left.appendingPathComponent("a")
+        try Data("FROM ARCHIVE".utf8).write(to: single)
+        let tree = fixture.left.appendingPathComponent("tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: false)
+        try Data("one".utf8).write(to: tree.appendingPathComponent("one.txt"))
+        try Data("two".utf8).write(to: tree.appendingPathComponent("two.txt"))
+        try FileManager.default.createDirectory(at: tree.appendingPathComponent("sub"), withIntermediateDirectories: false)
+        try Data("dot".utf8).write(to: tree.appendingPathComponent("sub/.hidden"))
+        let archive = fixture.right.appendingPathComponent("archive.zip")
+        _ = try ZipArchiveWriter.create(from: [single, tree], at: archive)
+        let operations = PaneFileOperations(remote: provider)
+        let root = PaneLocation.remote(profileID: "profile", path: "/")
+
+        let asked = AskedConflicts()
+        let file = await operations.perform(.copy([.archive(archiveURL: archive, path: "a")], to: root),
+                                            resolveConflict: { conflict in await asked.add(conflict); return .replace })
+        XCTAssertEqual(file.items.map(\.outcome), [.completed], "\(file.items)")
+        var conflicts = await asked.conflicts
+        XCTAssertEqual(conflicts.map(\.destination), [.remote(profileID: "profile", path: "/a")])
+        XCTAssertEqual(server.file(at: "/a"), Data("FROM ARCHIVE".utf8))
+
+        // A folder: every file in it is its own question, and Skip leaves that file out.
+        let folder = await operations.perform(.copy([.archive(archiveURL: archive, path: "tree")], to: root),
+                                              resolveConflict: { conflict in
+            await asked.add(conflict)
+            return conflict.destination == .remote(profileID: "profile", path: "/tree/two.txt") ? .skip : .replace
+        })
+        XCTAssertEqual(folder.items.map(\.outcome), [.completed], "\(folder.items)")
+        conflicts = await asked.conflicts
+        XCTAssertEqual(Set(conflicts.dropFirst().map(\.destination)),
+                       [.remote(profileID: "profile", path: "/tree/one.txt"), .remote(profileID: "profile", path: "/tree/two.txt"),
+                        .remote(profileID: "profile", path: "/tree/sub/.hidden")])
+        XCTAssertEqual(server.file(at: "/tree/one.txt"), Data("one".utf8))
+        XCTAssertNil(server.file(at: "/tree/two.txt"))
+        XCTAssertEqual(server.file(at: "/tree/sub/.hidden"), Data("dot".utf8), "a dot file in a subfolder is uploaded under its own path")
+        XCTAssertEqual(server.filePaths, ["/a", "/tree/one.txt", "/tree/sub/.hidden"], "\(server.commands)")
+
+        // A move keeps the archive entry when one of its files was skipped.
+        let moved = await operations.perform(.move([.archive(archiveURL: archive, path: "tree")],
+                                                   to: .remote(profileID: "profile", path: "/tree")),
+                                             resolveConflict: { conflict in
+            conflict.destination == .remote(profileID: "profile", path: "/tree/tree/two.txt") ? .skip : .replace
+        })
+        XCTAssertEqual(moved.items.map(\.outcome), [.completed], "\(moved.items)")
+        XCTAssertTrue(try ZipArchive(url: archive).entries.contains { $0.path == "tree/two.txt" }, "the entry was removed")
+    }
+
     private func makeClient(port: UInt16) throws -> FTPClient {
         FTPClient(
             profile: RemoteConnectionProfile(
@@ -717,6 +1055,11 @@ final class FTPClientTests: XCTestCase {
         )
     }
 }
+private actor AskedWarnings {
+    private(set) var warnings: [PaneUnconfirmedName] = []
+    func add(_ warning: PaneUnconfirmedName) { warnings.append(warning) }
+}
+
 private actor AskedConflicts {
     private(set) var conflicts: [PaneFileConflict] = []
     func add(_ conflict: PaneFileConflict) { conflicts.append(conflict) }
@@ -789,6 +1132,12 @@ private final class ScriptedFTPServer: @unchecked Sendable {
     private let listedAsSymlinks: [String: String]
     /// Files another client creates while an upload's data is still arriving.
     private let filesAppearingDuringUpload: [String: Data]
+    /// Files that another client replaces with a populated folder while an upload's data arrives.
+    private let turnsIntoFolderDuringUpload: Set<String>
+    /// MLSD is accepted but answered with `ls -l` records, as a misconfigured server does.
+    private let mlsdSendsLISTFormat: Bool
+    /// MLST answers 250 without a `type` fact.
+    fileprivate let mlstOmitsType: Bool
     private var files: [String: Data]
     private var directories: Set<String> = ["/"]
     private var observedCommands: [String] = []
@@ -813,6 +1162,9 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         mlstAlwaysMissing: Bool = false,
         listedAsSymlinks: [String: String] = [:],
         filesAppearingDuringUpload: [String: Data] = [:],
+        turnsIntoFolderDuringUpload: Set<String> = [],
+        mlsdSendsLISTFormat: Bool = false,
+        mlstOmitsType: Bool = false,
         directories: Set<String> = [],
         files: [String: Data] = [:]
     ) throws {
@@ -829,6 +1181,9 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         self.mlstAlwaysMissing = mlstAlwaysMissing
         self.listedAsSymlinks = listedAsSymlinks
         self.filesAppearingDuringUpload = filesAppearingDuringUpload
+        self.turnsIntoFolderDuringUpload = turnsIntoFolderDuringUpload
+        self.mlsdSendsLISTFormat = mlsdSendsLISTFormat
+        self.mlstOmitsType = mlstOmitsType
         self.directories.formUnion(directories)
         self.files = files
         self.listener = try NWListener(using: .tcp, on: .any)
@@ -911,7 +1266,14 @@ private final class ScriptedFTPServer: @unchecked Sendable {
     }
 
     fileprivate func uploadFinished() {
-        lock.withLock { for (path, data) in filesAppearingDuringUpload { files[Self.normalize(path)] = data } }
+        lock.withLock {
+            for (path, data) in filesAppearingDuringUpload { files[Self.normalize(path)] = data }
+            for path in turnsIntoFolderDuringUpload.map(Self.normalize) {
+                files[path] = nil
+                directories.insert(path)
+                files[path + "/inner"] = Data("IRREPLACEABLE".utf8)
+            }
+        }
     }
 
     fileprivate func shouldDisconnect(on command: String) -> Bool {
@@ -965,7 +1327,7 @@ private final class ScriptedFTPServer: @unchecked Sendable {
                 }
                 return true
             }
-            guard let data = files.removeValue(forKey: source) else { return false }
+            guard !directories.contains(destination), let data = files.removeValue(forKey: source) else { return false }
             files[destination] = data
             return true
         }
@@ -980,6 +1342,7 @@ private final class ScriptedFTPServer: @unchecked Sendable {
                 guard path != directory, Self.parent(path) == directory, !hiddenFromListings.contains(path) else { return nil }
                 let name = (path as NSString).lastPathComponent
                 if unparseableInListings.contains(path) { return "#\(name)\r\n" }
+                let machineReadable = machineReadable && !mlsdSendsLISTFormat
                 if !machineReadable, let target = listedAsSymlinks[path] {
                     return "lrwxrwxrwx 1 ftp ftp \(target.utf8.count) Jan  2 2024 \(name) -> \(target)\r\n"
                 }
@@ -1118,7 +1481,7 @@ private final class ScriptedFTPConnection: @unchecked Sendable {
             } else if let file = server.file(at: argument) {
                 send("250-Listing \(argument)\r\n type=file;size=\(file.count); \(argument)\r\n250 End\r\n")
             } else if server.isDirectory(argument) {
-                send("250-Listing \(argument)\r\n type=dir; \(argument)\r\n250 End\r\n")
+                send("250-Listing \(argument)\r\n \(server.mlstOmitsType ? "size=0" : "type=dir"); \(argument)\r\n250 End\r\n")
             } else {
                 send("550 No such file or directory\r\n")
             }
