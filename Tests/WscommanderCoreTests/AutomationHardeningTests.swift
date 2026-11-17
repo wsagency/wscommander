@@ -385,6 +385,117 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: destination.appendingPathComponent("sub/x"), encoding: .utf8), "DEST")
     }
 
+    // MARK: Requests that were cancelled or lost their permission before the enqueue
+
+    /// The reviewed case: a mutating request waited for the app (`remoteProfiles`), and meanwhile
+    /// its connection closed, it was cancelled, or "Allow file changes" was turned off. It was
+    /// queued anyway. Every mutating method that waits for the app before it acts is covered.
+    func testAMutationIsNotStartedAfterItsRequestWasCancelledDisconnectedOrRevoked() async throws {
+        let remote: JSONValue = ["type": "remote", "profile": "srv", "path": "/"]
+        let remoteEntry: JSONValue = ["type": "remote", "profile": "srv", "path": "/source"]
+        let operationID = UUID()
+        let requests: [(method: AutomationMethod, params: JSONValue, heldAt: String)] = [
+            (.operationRename, ["path": remoteEntry, "newName": "target"], "remoteProfiles"),
+            (.operationCopy, ["sources": [local(fixture.file)], "destination": remote], "remoteProfiles"),
+            (.operationMove, ["sources": [local(fixture.file)], "destination": remote], "remoteProfiles"),
+            (.operationMkdir, ["parent": remote, "name": "new"], "remoteProfiles"),
+            (.operationExtract, ["archives": [local(fixture.archive)], "destination": remote], "remoteProfiles"),
+            (.operationDelete, ["paths": [remoteEntry]], "remoteProfiles"),
+            (.operationControl, ["operationId": .string(operationID.uuidString), "action": "cancel"], "liveOperations"),
+            (.commandRun, ["id": "file.copy"], "commands")
+        ]
+        for request in requests {
+            for mode in ["disconnect", "cancel", "revoke"] {
+                let label = "\(request.method.rawValue) after \(mode)"
+                let host = FakeAutomationHost(), gate = DispatchSemaphore(value: 0)
+                host.profiles = [AutomationRemoteProfile(id: "srv", protocolName: "sftp", host: "loopback.invalid", port: 22,
+                                                         username: "test", isConnected: true)]
+                host.enqueue(operationID)
+                host.gates[request.heldAt] = gate
+                let permissions = AutomationPermissionsBox(AutomationPermissions(mutations: true, unattendedDestructive: true))
+                let dispatcher = AutomationDispatcher(host: host, permissions: { permissions.get() }, homeDirectory: home.path)
+                let session = AutomationSession(dispatcher: dispatcher, processID: 1)
+                defer { session.closed(); dispatcher.shutdown() }
+                let replies = ReplyCollector()
+                session.receive(AutomationRequest(id: .int(1), method: request.method.rawValue, params: request.params).line,
+                                reply: replies.add)
+                try await waitUntil { host.calls.contains(request.heldAt) }
+
+                switch mode {
+                case "disconnect": session.closed()
+                case "cancel": session.receive(AutomationRequest(id: nil, method: "api.cancel", params: ["id": 1]).line, reply: replies.add)
+                default: permissions.set(AutomationPermissions(mutations: false, unattendedDestructive: false))
+                }
+                gate.signal()
+                let reply = try await replies.next(timeout: 5)
+                XCTAssertEqual(reply["error"]?["data"]?["code"]?.stringValue, mode == "revoke" ? "permissionDenied" : "cancelled",
+                               "\(label): \(reply.serializedString)")
+                XCTAssertEqual(host.submissions.count, 0, "\(label): the operation was queued")
+                XCTAssertFalse(host.calls.contains { $0 == "submit" || $0.hasPrefix("control:") || $0.hasPrefix("runCommand:") },
+                               "\(label): \(host.calls)")
+            }
+        }
+    }
+
+    /// The second check: the request is already inside the app's `submit` (waiting for the main
+    /// actor) when it loses its standing. The app asks again in the turn that enqueues.
+    func testAMutationIsCheckedAgainInTheTurnThatEnqueuesIt() async throws {
+        for mode in ["disconnect", "cancel", "revoke", "revoke-unattended"] {
+            let host = FakeAutomationHost(), gate = DispatchSemaphore(value: 0)
+            host.gates["submit"] = gate
+            let permissions = AutomationPermissionsBox(AutomationPermissions(mutations: true, unattendedDestructive: true))
+            let dispatcher = AutomationDispatcher(host: host, permissions: { permissions.get() }, homeDirectory: home.path)
+            let session = AutomationSession(dispatcher: dispatcher, processID: 1)
+            defer { session.closed(); dispatcher.shutdown() }
+            let replies = ReplyCollector()
+            let params: JSONValue = ["sources": [local(fixture.file)], "destination": local(fixture.right), "onConflict": "overwrite"]
+            session.receive(AutomationRequest(id: .int(1), method: "operation.copy", params: params).line, reply: replies.add)
+            try await waitUntil { host.calls.contains("submit") }
+
+            let expected: String
+            switch mode {
+            case "disconnect": session.closed(); expected = "cancelled"
+            case "cancel":
+                session.receive(AutomationRequest(id: nil, method: "api.cancel", params: ["id": 1]).line, reply: replies.add)
+                expected = "cancelled"
+            case "revoke": permissions.set(AutomationPermissions()); expected = "permissionDenied"
+            default: permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: false)); expected = "destructiveNotAllowed"
+            }
+            gate.signal()
+            let reply = try await replies.next(timeout: 5)
+            XCTAssertEqual(reply["error"]?["data"]?["code"]?.stringValue, expected, "\(mode): \(reply.serializedString)")
+            XCTAssertEqual(host.submissions.count, 0, "\(mode): the operation was queued")
+            XCTAssertEqual(host.live.count, 0, mode)
+            XCTAssertEqual(dispatcher.ledger.statuses(live: []).count, 0, "\(mode): no operation is reported for the refused request")
+        }
+    }
+
+    /// A Trash or delete confirmation can stay open for a long time. When the user finally
+    /// confirms, the request must still stand: its connection open and the switches still on.
+    func testAConfirmationAnsweredAfterTheRequestLostItsStandingQueuesNothing() async throws {
+        for method in [AutomationMethod.operationTrash, .operationDelete] {
+            for mode in ["confirmed", "disconnect", "revoke"] {
+                let label = "\(method.rawValue) \(mode)"
+                let host = FakeAutomationHost()
+                let permissions = AutomationPermissionsBox(AutomationPermissions(mutations: true, unattendedDestructive: false))
+                let dispatcher = AutomationDispatcher(host: host, permissions: { permissions.get() }, homeDirectory: home.path)
+                let session = AutomationSession(dispatcher: dispatcher, processID: 1)
+                defer { session.closed(); dispatcher.shutdown() }
+                let request = AutomationRequest(id: .int(1), method: method.rawValue, params: ["paths": [local(fixture.file)]])
+                let waiting = try unwrapped(await dispatcher.perform(request, session: session).value)
+                XCTAssertEqual(waiting["state"], "awaitingConfirmation", label)
+                let id = try unwrapped(waiting["operationId"]?.stringValue.flatMap(UUID.init(uuidString:)))
+
+                if mode == "disconnect" { session.closed() }
+                if mode == "revoke" { permissions.set(AutomationPermissions()) }
+                host.confirmLatestSubmission()
+                let state = dispatcher.ledger.status(of: id, live: host.live)?["state"]?.stringValue
+                XCTAssertEqual(host.live.count, mode == "confirmed" ? 1 : 0, label)
+                XCTAssertEqual(state, mode == "confirmed" ? "queued" : "declined", label)
+            }
+        }
+    }
+
     // MARK: Searches and disconnects
 
     func testASearchIsNotStartedForAConnectionThatClosedWhileTheRequestWaited() async throws {

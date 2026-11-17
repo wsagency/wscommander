@@ -208,6 +208,13 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
         lock.unlock()
     }
 
+    /// False once the connection has closed.
+    var isOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !isClosed
+    }
+
     /// Starts background work that belongs to this connection (a search), unless the connection
     /// has closed or the request was cancelled. `closed()` takes the same lock before it stops the
     /// connection's searches, so whatever starts here is stopped by it, and nothing starts after it.
@@ -448,14 +455,50 @@ public final class AutomationDispatcher: @unchecked Sendable {
         return references.count == 1 ? "\(kind) \(name(first))" : "\(kind) \(name(first)) (+\(references.count - 1) more)"
     }
 
-    private func submit(kind: String, _ submission: AutomationSubmission, title: String, itemCount: Int,
+    /// The check a mutating request must pass again right before it acts, because the checks
+    /// made when it arrived can be stale by then: the request may have waited for the app, for
+    /// a turn, or for the user's confirmation. The connection must be open, the request not
+    /// cancelled, "Allow file changes" still on, and, where the request relies on it
+    /// (`unattendedDestructive`), "Allow destructive operations without confirmation" still on.
+    /// Turning the API off closes every connection and withdraws both permissions.
+    private func authorization(for session: AutomationSession, method: String,
+                               unattendedDestructive: Bool = false) -> AutomationAuthorization {
+        let permissions = self.permissions
+        return {
+            guard session.isOpen, !Task.isCancelled else { throw CancellationError() }
+            let current = permissions()
+            guard current.mutations else {
+                throw AutomationError(.permissionDenied,
+                    "\(method) changes files. The user has not enabled \"Allow file changes\" in WS Commander Settings > Automation.")
+            }
+            guard !unattendedDestructive || current.unattendedDestructive else {
+                throw AutomationError(.destructiveNotAllowed,
+                    "\(method) was not started: the user turned off \"Allow destructive operations without confirmation\" in Settings > Automation.")
+            }
+        }
+    }
+
+    private func submit(_ method: AutomationMethod, kind: String, _ submission: AutomationSubmission, title: String, itemCount: Int,
                         confirmation: AutomationConfirmation?, session: AutomationSession) async throws -> JSONValue {
         let id = submission.id, ledger = self.ledger
+        // Without the third switch the request would have been refused (an overwriting conflict
+        // policy) or would wait for the user's confirmation (Trash, delete).
+        let reliesOnUnattended: Bool
+        switch submission {
+        case .pane(let operation):
+            reliesOnUnattended = operation.conflictPolicy == .overwrite || operation.conflictPolicy == .overwriteOlder
+                || (operation.kind == .delete && confirmation == nil)
+        case .trash:
+            reliesOnUnattended = confirmation == nil
+        }
+        let authorize = authorization(for: session, method: method.rawValue, unattendedDestructive: reliesOnUnattended)
+        try authorize()
         ledger.register(id: id, kind: kind, title: title, client: session.clientLabel, itemCount: itemCount,
                         awaitingConfirmation: confirmation != nil)
         do {
             try await host.submit(submission, confirmation: confirmation, client: session.clientLabel,
-                                  events: AutomationOperationEvents(confirmed: { ledger.markQueued(id) },
+                                  events: AutomationOperationEvents(authorize: authorize,
+                                                                    confirmed: { ledger.markQueued(id) },
                                                                     declined: { ledger.markDeclined(id) },
                                                                     finished: { ledger.finish(id, report: $0) }))
         } catch {
@@ -721,7 +764,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             let operation = (isMove ? PaneOperation.move(sources, to: destination, named: name).protecting(protectedLocations)
                                     : PaneOperation.copy(sources, to: destination, named: name)).withConflictPolicy(policy)
             let kind = isMove ? "move" : "copy"
-            return try await submit(kind: kind, .pane(operation), title: title(kind, sources), itemCount: sources.count,
+            return try await submit(method, kind: kind, .pane(operation), title: title(kind, sources), itemCount: sources.count,
                                     confirmation: nil, session: session)
 
         case .operationRename:
@@ -732,14 +775,14 @@ public final class AutomationDispatcher: @unchecked Sendable {
             try await checkSources([source], at: "params.path")
             try refuseProtected([source], at: "params.path")
             let operation = PaneOperation.rename(source, to: newName).withConflictPolicy(policy).protecting(protectedLocations)
-            return try await submit(kind: "rename", .pane(operation), title: title("rename", [source]),
+            return try await submit(method, kind: "rename", .pane(operation), title: title("rename", [source]),
                                     itemCount: 1, confirmation: nil, session: session)
 
         case .operationMkdir:
             let parent = try parameters.location("parent")!
             let name = try parameters.name("name")!
             try await checkDestination(parent, at: "params.parent")
-            return try await submit(kind: "mkdir", .pane(.createDirectory(named: name, in: parent)), title: "mkdir \(name)",
+            return try await submit(method, kind: "mkdir", .pane(.createDirectory(named: name, in: parent)), title: "mkdir \(name)",
                                     itemCount: 1, confirmation: nil, session: session)
 
         case .operationPack:
@@ -759,7 +802,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             let archiveName = format.archiveFilename(for: try parameters.name("name")!)
             let operation = PaneOperation.pack(sources, named: archiveName, into: destination, options: options)
                 .withConflictPolicy(policy)
-            return try await submit(kind: "pack", .pane(operation), title: "pack \(archiveName)", itemCount: 1,
+            return try await submit(method, kind: "pack", .pane(operation), title: "pack \(archiveName)", itemCount: 1,
                                     confirmation: nil, session: session)
 
         case .operationExtract:
@@ -778,7 +821,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             let options = ArchiveUnpackOptions(separateSubdirectories: parameters.bool("separateSubdirectories", default: false),
                                                fileMask: parameters.string("fileMask") ?? "*")
             let operation = PaneOperation.extract(sources, to: destination, options: options).withConflictPolicy(policy)
-            return try await submit(kind: "extract", .pane(operation), title: title("extract", sources),
+            return try await submit(method, kind: "extract", .pane(operation), title: title("extract", sources),
                                     itemCount: sources.count, confirmation: nil, session: session)
 
         case .operationTrash:
@@ -788,7 +831,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             }
             try await checkSources(paths, at: "params.paths")
             try refuseProtected(paths, at: "params.paths")
-            return try await submit(kind: "trash", .trash(id: UUID(), urls: urls, protecting: protectedLocations),
+            return try await submit(method, kind: "trash", .trash(id: UUID(), urls: urls, protecting: protectedLocations),
                                     title: title("trash", paths), itemCount: urls.count,
                                     confirmation: permissions().unattendedDestructive ? nil : .trash, session: session)
 
@@ -796,7 +839,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
             let paths = try parameters.references("paths")
             try await checkSources(paths, at: "params.paths")
             try refuseProtected(paths, at: "params.paths")
-            return try await submit(kind: "delete", .pane(PaneOperation.delete(paths).protecting(protectedLocations)),
+            return try await submit(method, kind: "delete", .pane(PaneOperation.delete(paths).protecting(protectedLocations)),
                                     title: title("delete", paths), itemCount: paths.count,
                                     confirmation: permissions().unattendedDestructive ? nil : .delete, session: session)
 
@@ -805,7 +848,11 @@ public final class AutomationDispatcher: @unchecked Sendable {
             guard ledger.status(of: id, live: try await host.liveOperations()) != nil else {
                 throw AutomationError(.notFound, "No operation with this operationId.")
             }
-            let accepted = try await host.control(id, action: AutomationOperationAction(rawValue: parameters.string("action")!)!)
+            // Reading the queue above may have taken a while; the app asks once more before it acts.
+            let authorize = authorization(for: session, method: method.rawValue)
+            try authorize()
+            let accepted = try await host.control(id, action: AutomationOperationAction(rawValue: parameters.string("action")!)!,
+                                                  authorize: authorize)
             let status = ledger.status(of: id, live: try await host.liveOperations())
             return .compact(["accepted": .bool(accepted), "operation": status])
 
@@ -822,8 +869,13 @@ public final class AutomationDispatcher: @unchecked Sendable {
             case .mutating where !permissions().mutations:
                 throw AutomationError(.permissionDenied,
                     "\(id.rawValue) can change files. The user has not enabled \"Allow file changes\" in WS Commander Settings > Automation.")
-            case .view, .mutating:
-                try await host.runCommand(id)
+            case .view:
+                try await host.runCommand(id, authorize: {})
+                return ["invoked": true]
+            case .mutating:
+                let authorize = authorization(for: session, method: id.rawValue)
+                try authorize()
+                try await host.runCommand(id, authorize: authorize)
                 return ["invoked": true]
             }
         }

@@ -283,8 +283,16 @@ public enum AutomationOperationReport: Sendable {
     }
 }
 
+/// Throws when a mutating request may no longer act: its connection has closed, it was
+/// cancelled, or the permission it needs has been turned off. The dispatcher checks this when
+/// it hands the request to the app, and the app calls it again in the same main-actor turn in
+/// which it enqueues the operation or acts on the queue, also after a confirmation sheet.
+public typealias AutomationAuthorization = @Sendable () throws -> Void
+
 /// What the app reports back about a submission.
 public struct AutomationOperationEvents: Sendable {
+    /// Called by the app immediately before it enqueues the operation.
+    public let authorize: AutomationAuthorization
     /// The user confirmed and the operation entered the queue.
     public let confirmed: @Sendable () -> Void
     /// The user declined the confirmation; nothing was queued.
@@ -312,13 +320,17 @@ public protocol AutomationHost: AnyObject, Sendable {
     func closeTab(_ pane: AutomationPaneSelector, index: Int?) async throws -> AutomationPaneState
     func selectTab(_ pane: AutomationPaneSelector, index: Int, timeout: TimeInterval) async throws -> AutomationPaneState
     /// Queues the submission, after the user's confirmation when one is required. Returns once
-    /// the operation is queued or the confirmation is showing.
+    /// the operation is queued or the confirmation is showing. `events.authorize` is called
+    /// immediately before the enqueue: without a confirmation its error ends the call, and after
+    /// a confirmation the submission is reported as declined.
     func submit(_ submission: AutomationSubmission, confirmation: AutomationConfirmation?, client: String,
                 events: AutomationOperationEvents) async throws
     func liveOperations() async throws -> [AutomationLiveOperation]
-    func control(_ id: UUID, action: AutomationOperationAction) async throws -> Bool
+    /// `authorize` is called immediately before the queue row is changed.
+    func control(_ id: UUID, action: AutomationOperationAction, authorize: AutomationAuthorization) async throws -> Bool
     func commands() async throws -> [AutomationCommandInfo]
-    func runCommand(_ id: CommandID) async throws
+    /// `authorize` is called immediately before the command is invoked.
+    func runCommand(_ id: CommandID, authorize: AutomationAuthorization) async throws
     func remoteProfiles() async throws -> [AutomationRemoteProfile]
 }
 

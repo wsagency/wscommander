@@ -48,8 +48,11 @@ final class AutomationController: AutomationHost {
     /// Starts or stops the endpoint to match Settings > Automation.
     func applySettings() {
         guard let settings = app?.settingsCoordinator.settings.automation else { return }
-        permissions.set(AutomationPermissions(mutations: settings.allowMutations,
-                                              unattendedDestructive: settings.allowMutations && settings.allowUnattendedDestructive))
+        // All three switches: with the API turned off, a request that is still on its way to the
+        // queue finds no permission left.
+        let allowsMutations = settings.enabled && settings.allowMutations
+        permissions.set(AutomationPermissions(mutations: allowsMutations,
+                                              unattendedDestructive: allowsMutations && settings.allowUnattendedDestructive))
         if settings.enabled { start() } else { stop() }
         notifyStateChange()
     }
@@ -313,8 +316,11 @@ final class AutomationController: AutomationHost {
     func submit(_ submission: AutomationSubmission, confirmation: AutomationConfirmation?, client: String,
                 events: AutomationOperationEvents) async throws {
         let app = try readyApp()
-        let enqueue = { [weak app] in
+        // Runs on the main actor, as Settings changes do: the request is checked once more (its
+        // connection, cancellation, and the current switches) in the turn that enqueues it.
+        let enqueue = { [weak app] () throws -> Void in
             guard let app, app.acceptsAutomationWork else { events.declined(); return }
+            try events.authorize()
             events.confirmed()
             switch submission {
             case .pane(let operation):
@@ -340,11 +346,17 @@ final class AutomationController: AutomationHost {
                     "The volume \(groups.immediateVolumeNames.joined(separator: ", ")) has no Trash. Use operation.delete (tool: delete) to delete permanently.")
             }
         }
+        // After a confirmation sheet nobody waits for an error: a request that may no longer run
+        // is reported like a declined one, and nothing is queued.
+        let enqueueConfirmed = {
+            do { try enqueue() } catch { events.declined() }
+        }
         switch confirmation {
-        case nil: enqueue()
-        case .trash?: app.confirmTrash(sources, requester: client, onCancel: events.declined, onTrash: enqueue)
+        case nil: try enqueue()
+        case .trash?: app.confirmTrash(sources, requester: client, onCancel: events.declined, onTrash: enqueueConfirmed)
         case .delete?:
-            app.confirmImmediateDeletion(sources, volumeNames: [], requester: client, onCancel: events.declined, onDelete: enqueue)
+            app.confirmImmediateDeletion(sources, volumeNames: [], requester: client, onCancel: events.declined,
+                                         onDelete: enqueueConfirmed)
         }
     }
 
@@ -352,8 +364,10 @@ final class AutomationController: AutomationHost {
         try readyApp().operationPresenter.automationOperations
     }
 
-    func control(_ id: UUID, action: AutomationOperationAction) async throws -> Bool {
-        try await readyApp().operationPresenter.controlOperation(id, action: action)
+    func control(_ id: UUID, action: AutomationOperationAction, authorize: AutomationAuthorization) async throws -> Bool {
+        let presenter = try readyApp().operationPresenter
+        try authorize()
+        return await presenter.controlOperation(id, action: action)
     }
 
     func commands() async throws -> [AutomationCommandInfo] {
@@ -364,11 +378,12 @@ final class AutomationController: AutomationHost {
         }
     }
 
-    func runCommand(_ id: CommandID) async throws {
+    func runCommand(_ id: CommandID, authorize: AutomationAuthorization) async throws {
         let app = try readyApp()
         guard app.commandDispatcher.isAvailable(id) else {
             throw AutomationError(.commandUnavailable, "\(id.rawValue) is not available for the current pane or selection.")
         }
+        try authorize()
         // Some commands open a sheet or dialog; the reply must not wait for the user.
         DispatchQueue.main.async { [weak app] in _ = app?.commandDispatcher.invoke(id) }
     }

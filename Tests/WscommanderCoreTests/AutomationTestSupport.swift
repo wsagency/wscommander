@@ -28,6 +28,9 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
     var listDelay: TimeInterval = 0
     /// While set, `workspaceState` does not return until the semaphore is signalled.
     var workspaceStateGate: DispatchSemaphore?
+    /// A call named here (`remoteProfiles`, `liveOperations`, `commands`, `submit`) does not
+    /// return until its semaphore is signalled.
+    var gates: [String: DispatchSemaphore] = [:]
 
     var submissions: [Submission] { lock.lock(); defer { lock.unlock() }; return storedSubmissions }
     var calls: [String] { lock.lock(); defer { lock.unlock() }; return storedCalls }
@@ -37,6 +40,14 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
         storedCalls.append(call)
         lock.unlock()
         if let failure { throw failure }
+    }
+
+    /// Holds the call like the app's main actor would: it does not notice a cancelled caller.
+    private func hold(_ call: String) async {
+        guard let gate = gates[call] else { return }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global().async { gate.wait(); continuation.resume() }
+        }
     }
 
     private func store(_ submission: Submission) {
@@ -135,9 +146,24 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
     func submit(_ submission: AutomationSubmission, confirmation: AutomationConfirmation?, client: String,
                 events: AutomationOperationEvents) async throws {
         try record("submit")
+        await hold("submit")
+        // Like the app: an unconfirmed submission is checked once more and gets its queue row at once.
+        if confirmation == nil { try events.authorize() }
         store(Submission(submission: submission, confirmation: confirmation, client: client, events: events))
-        // Like the app: an unconfirmed submission gets its queue row at once.
         if confirmation == nil { enqueue(submission.id) }
+    }
+
+    /// The user answers the confirmation sheet of the latest submission with Trash or Delete.
+    /// Like the app, a request that may no longer run is reported as declined and gets no queue row.
+    func confirmLatestSubmission() {
+        guard let latest = submissions.last else { return }
+        do {
+            try latest.events.authorize()
+            latest.events.confirmed()
+            enqueue(latest.submission.id)
+        } catch {
+            latest.events.declined()
+        }
     }
 
     func enqueue(_ id: UUID, state: FileOperationQueueState = .queued) {
@@ -150,23 +176,30 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
 
     func liveOperations() async throws -> [AutomationLiveOperation] {
         try record("liveOperations")
+        await hold("liveOperations")
         return live
     }
 
-    func control(_ id: UUID, action: AutomationOperationAction) async throws -> Bool {
+    func control(_ id: UUID, action: AutomationOperationAction, authorize: AutomationAuthorization) async throws -> Bool {
+        try authorize()
         try record("control:\(action.rawValue)")
         return true
     }
 
     func commands() async throws -> [AutomationCommandInfo] {
         try record("commands")
+        await hold("commands")
         return commandIDs.map { AutomationCommandInfo(id: CommandID($0), title: $0, category: .file, isAvailable: true) }
     }
 
-    func runCommand(_ id: CommandID) async throws { try record("runCommand:\(id.rawValue)") }
+    func runCommand(_ id: CommandID, authorize: AutomationAuthorization) async throws {
+        try authorize()
+        try record("runCommand:\(id.rawValue)")
+    }
 
     func remoteProfiles() async throws -> [AutomationRemoteProfile] {
         try record("remoteProfiles")
+        await hold("remoteProfiles")
         return profiles
     }
 }
