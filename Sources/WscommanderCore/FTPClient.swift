@@ -310,9 +310,10 @@ public actor FTPClient: RemoteFileSystem {
     }
 
     /// Renames a remote path without replacing an existing destination. FTP has no exclusive
-    /// rename and most servers let RNTO overwrite, so the destination is looked up first and an
-    /// occupied name is a conflict; a lookup that fails ends the rename. A file created on the
-    /// server between the lookup and RNTO can still be replaced.
+    /// rename and most servers let RNTO overwrite, so RNTO is sent only after the server has
+    /// positively shown the new name to be unused (see `renameDestinationExists`). An occupied
+    /// name is a conflict, and a name the server cannot vouch for ends the rename. A file created
+    /// on the server between the lookup and RNTO can still be replaced.
     public func rename(from sourcePath: String, to destinationPath: String) async throws {
         await acquireOperation()
         defer { releaseOperation() }
@@ -324,7 +325,7 @@ public actor FTPClient: RemoteFileSystem {
             let safeSource = try Self.safeArgument(resolvedSource)
             let safeDestination = try Self.safeArgument(resolvedDestination)
             guard resolvedSource != resolvedDestination else { return }
-            if try await renameDestinationExists(safeDestination) {
+            if try await renameDestinationExists(safeDestination, source: safeSource) {
                 throw RemoteFileSystemError.conflict(resolvedDestination)
             }
             let fromReply = try await sendCommand("RNFR \(safeSource)")
@@ -545,22 +546,56 @@ public actor FTPClient: RemoteFileSystem {
         return false
     }
 
-    /// Whether a rename's new name is taken. Without SIZE only the listing can answer, and
-    /// servers commonly leave dot files out of it, so such a name is refused instead of risked.
-    private func renameDestinationExists(_ path: String) async throws -> Bool {
-        let reply = try await sendCommand("SIZE \(path)")
-        if reply.code == 213 { return true }
+    /// Whether a rename's new name is taken. The name counts as unused only when all of this holds:
+    /// - a question about the name itself was answered "no such file" (`MLST` or `SIZE` → 550).
+    ///   That reply alone proves nothing: servers also send it for folders, for names they hide,
+    ///   and in ASCII mode;
+    /// - the folder's listing was understood line by line and does not contain the name, also
+    ///   not in another letter case;
+    /// - for a name starting with a dot, that listing came from `MLSD` and `MLST` gave the 550:
+    ///   `LIST` leaves dot files out by convention.
+    /// Anything else throws, so the caller never sends RNTO on a guess.
+    private func renameDestinationExists(_ path: String, source: String) async throws -> Bool {
         let name = (path as NSString).lastPathComponent
-        if reply.code != 550 {
-            guard [500, 502, 504].contains(reply.code) else {
-                throw FTPReplyError(code: reply.code, message: reply.text, path: path)
-            }
-            if name.hasPrefix(".") {
-                throw RemoteFileSystemError.unsupported(String(localized: "This server cannot confirm that “\(name)” is unused, so nothing was renamed.", bundle: .main, comment: "FTP error when the server offers no way to check a rename's new name."))
-            }
+        let typeReply = try await sendCommand("TYPE I")
+        try Self.require(typeReply, accepted: [200], path: profile.host)
+        let facts = try await sendCommand("MLST \(path)")
+        if facts.code == 250 { return true }
+        let size = try await sendCommand("SIZE \(path)")
+        if size.code == 213 { return true }
+        for reply in [facts, size] where ![550, 500, 501, 502, 504].contains(reply.code) {
+            throw FTPReplyError(code: reply.code, message: reply.text, path: path)
         }
+
         let parent = (path as NSString).deletingLastPathComponent
-        return try await listEntries(path: parent.isEmpty ? "." : parent).contains { $0.name == name }
+        let listing = try await renameListing(path: parent.isEmpty ? "." : parent)
+        // The source itself may match in another letter case: that is a case-only rename.
+        let sourceName = (source as NSString).deletingLastPathComponent == parent ? (source as NSString).lastPathComponent : nil
+        let folded = name.precomposedStringWithCanonicalMapping.lowercased()
+        if listing.entries.contains(where: {
+            $0.name == name || ($0.name != sourceName && $0.name.precomposedStringWithCanonicalMapping.lowercased() == folded)
+        }) {
+            return true
+        }
+        let namedAsAbsent = name.hasPrefix(".") ? facts.code == 550 : (facts.code == 550 || size.code == 550)
+        guard namedAsAbsent, listing.unparsedLineCount == 0, listing.isMachineReadable || !name.hasPrefix(".") else {
+            throw RemoteFileSystemError.unsupported(String(localized: "This server cannot confirm that “\(name)” is unused, so nothing was renamed.", bundle: .main, comment: "FTP error when the server offers no way to check a rename's new name."))
+        }
+        return false
+    }
+
+    /// The folder listing a rename checks its new name against, with how much of it was understood.
+    private func renameListing(path: String) async throws -> (entries: [RemoteEntry], unparsedLineCount: Int, isMachineReadable: Bool) {
+        let safePath = try Self.safeArgument(path)
+        do {
+            let bytes = try await receiveData(command: "MLSD \(safePath)")
+            let listing = FTPListingParser.parseMLSDListing(String(decoding: bytes, as: UTF8.self))
+            return (listing.entries, listing.unparsedLineCount, true)
+        } catch let error as FTPReplyError where [500, 501, 502, 504].contains(error.code) {
+            let bytes = try await receiveData(command: "LIST \(safePath)")
+            let listing = FTPListingParser.parseLISTListing(String(decoding: bytes, as: UTF8.self))
+            return (listing.entries, listing.unparsedLineCount, false)
+        }
     }
 
     private func listEntries(path: String) async throws -> [RemoteEntry] {
@@ -851,14 +886,23 @@ public actor FTPClient: RemoteFileSystem {
 public enum FTPListingParser {
     /// Parses machine-readable MLSD facts.
     public static func parseMLSD(_ listing: String) -> [RemoteEntry] {
-        listing.split(whereSeparator: \.isNewline).compactMap { rawLine in
+        parseMLSDListing(listing).entries
+    }
+
+    /// MLSD entries plus the number of lines that named no entry. The current and parent
+    /// directory lines are understood and left out.
+    static func parseMLSDListing(_ listing: String) -> (entries: [RemoteEntry], unparsedLineCount: Int) {
+        var unparsed = 0
+        let entries = listing.split(whereSeparator: \.isNewline).compactMap { rawLine -> RemoteEntry? in
             let line = String(rawLine).trimmingCharacters(in: .newlines)
             guard let separator = line.firstIndex(of: " ") else {
+                unparsed += 1
                 return nil
             }
             let facts = line[..<separator]
             let name = String(line[line.index(after: separator)...])
             guard !name.isEmpty else {
+                unparsed += 1
                 return nil
             }
             var values: [String: String] = [:]
@@ -884,17 +928,29 @@ public enum FTPListingParser {
                 permissions: values["perm"]
             )
         }
+        return (entries, unparsed)
     }
 
     /// Parses Unix `ls -l` and DOS/IIS LIST records, ignoring unrecognized lines.
     public static func parseLIST(_ listing: String) -> [RemoteEntry] {
-        listing.split(whereSeparator: \.isNewline).compactMap { rawLine in
+        parseLISTListing(listing).entries
+    }
+
+    /// LIST entries plus the number of lines that were not recognized. Blank lines and the
+    /// `total N` header of `ls -l` are understood and left out.
+    static func parseLISTListing(_ listing: String) -> (entries: [RemoteEntry], unparsedLineCount: Int) {
+        var unparsed = 0
+        let entries = listing.split(whereSeparator: \.isNewline).compactMap { rawLine -> RemoteEntry? in
             let line = String(rawLine).trimmingCharacters(in: .whitespacesAndNewlines)
-            if let unix = parseUnixLIST(line) {
-                return unix
+            if let entry = parseUnixLIST(line) ?? parseDOSLIST(line) {
+                return entry
             }
-            return parseDOSLIST(line)
+            if !line.isEmpty, firstMatch("^total \\d+$", in: line) == nil {
+                unparsed += 1
+            }
+            return nil
         }
+        return (entries, unparsed)
     }
 
     private static func parseUnixLIST(_ line: String) -> RemoteEntry? {
