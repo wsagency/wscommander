@@ -358,33 +358,68 @@ public actor RemotePaneSessionRegistry {
     /// Profiles the user disconnected; listings and operations do not reopen them until an explicit connect.
     private var disconnectedProfiles: Set<String> = []
     private var disconnectEpochs: [String: Int] = [:]
+    /// The in-flight session creation per profile, shared by every lookup that arrives while it runs.
+    private var creations: [String: PendingCreation] = [:]
+    private var nextCreationID = 0
+    private struct PendingCreation {
+        let id: Int
+        let epoch: Int
+        let task: Task<RemotePaneSession, Error>
+        var lookups = 0
+    }
     public init() {}
     /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected.
     /// `reconnect` is the explicit Connect path that lifts a previous disconnect.
     /// The returned session is valid until the next disconnect of the profile; callers may hold it across awaits.
-    public func session(profileID: String, profile: RemoteConnectionProfile, factory: RemotePaneLocationProvider.FileSystemFactory,
+    /// Concurrent lookups share one creation, so a profile has at most one session per connection generation.
+    public func session(profileID: String, profile: RemoteConnectionProfile, factory: @escaping RemotePaneLocationProvider.FileSystemFactory,
                         reconnect: Bool = false) async throws -> any RemoteFileSystem {
         if reconnect { disconnectedProfiles.remove(profileID) }
         guard !disconnectedProfiles.contains(profileID) else { throw Self.disconnectedError }
         if let session = sessions[profileID] { return session }
         let epoch = disconnectEpochs[profileID, default: 0]
-        states[profileID] = .connecting
+        var creation: PendingCreation
+        if let pending = creations[profileID], pending.epoch == epoch {
+            creation = pending
+        } else {
+            states[profileID] = .connecting
+            nextCreationID += 1
+            let id = nextCreationID
+            let task = Task { try await self.createSession(profileID: profileID, profile: profile, epoch: epoch, creationID: id, factory: factory) }
+            creation = PendingCreation(id: id, epoch: epoch, task: task)
+        }
+        creation.lookups += 1
+        creations[profileID] = creation
+        defer { if creations[profileID]?.id == creation.id { creations[profileID]?.lookups -= 1 } }
+        return try await creation.task.value
+    }
+    private func createSession(profileID: String, profile: RemoteConnectionProfile, epoch: Int, creationID: Int,
+                               factory: RemotePaneLocationProvider.FileSystemFactory) async throws -> RemotePaneSession {
         let fileSystem: any RemoteFileSystem
         do { fileSystem = try await factory(profile) }
         catch {
+            if creations[profileID]?.id == creationID { creations[profileID] = nil }
             if disconnectEpochs[profileID, default: 0] == epoch { states[profileID] = .failed(error.localizedDescription) }
             throw error
         }
+        if creations[profileID]?.id == creationID { creations[profileID] = nil }
         // A disconnect that ran while the factory was suspended wins over this creation.
         guard disconnectEpochs[profileID, default: 0] == epoch else {
             await fileSystem.disconnect()
             throw Self.disconnectedError
+        }
+        // Never keep a second client for one connection generation.
+        if let session = sessions[profileID] {
+            await fileSystem.disconnect()
+            return session
         }
         let session = RemotePaneSession(fileSystem)
         sessions[profileID] = session
         states[profileID] = .connected
         return session
     }
+    /// Lookups currently waiting for the profile's in-flight session creation; tests use it to hold an interleaving open.
+    func lookupsAwaitingCreation(profileID: String) -> Int { creations[profileID]?.lookups ?? 0 }
     public func disconnect(profileID: String) async {
         // Publish the disconnect before suspending so concurrent listings cannot observe or recreate the old session,
         // and end the session's generation so callers still holding it cannot reopen its transport.
