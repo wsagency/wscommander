@@ -1513,6 +1513,39 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: renaming onto an existing name asked first and Skip kept both files")
 
+        // F2 of a folder onto an existing folder asks too, offers no Overwrite, and never merges the two.
+        let renameFolder = leftPath.appendingPathComponent("destination-folder-a", isDirectory: true)
+        let occupiedFolder = leftPath.appendingPathComponent("destination-folder-b", isDirectory: true)
+        for (folder, child) in [(renameFolder, "a.txt"), (occupiedFolder, "b.txt")] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data(child.utf8).write(to: folder.appendingPathComponent(child))
+        }
+        func conflictButton(_ identifier: String) -> NSButton? {
+            mainWindow.attachedSheet?.contentView.flatMap { findView($0, identifier: identifier, as: NSButton.self) }
+        }
+        try await select(renameFolder.lastPathComponent)
+        generation = terminalGeneration
+        table.keyDown(with: f2Event(for: mainWindow))
+        try await wait("the F2 name sheet") { self.findEditableTextField(mainWindow.attachedSheet?.contentView) != nil }
+        guard let nameSheet = mainWindow.attachedSheet?.contentView, let nameField = findEditableTextField(nameSheet),
+              let confirmName = findButton(nameSheet, title: "Continue") else {
+            throw smokeFailure("The F2 name sheet has no name field or Continue button.")
+        }
+        nameField.stringValue = occupiedFolder.lastPathComponent
+        confirmName.performClick(nil)
+        try await wait("the folder rename conflict sheet") { conflictButton("operation-conflict-skip") != nil }
+        guard conflictButton("operation-conflict-overwrite") == nil, conflictButton("operation-conflict-overwrite-older") == nil,
+              conflictButton("operation-conflict-keep-both") != nil, let skipFolder = conflictButton("operation-conflict-skip") else {
+            throw smokeFailure("Renaming a folder onto an existing folder offered Overwrite, or no Keep Both: \(sheetText(mainWindow.attachedSheet?.contentView)).")
+        }
+        skipFolder.performClick(nil)
+        try await acknowledgeSummary(after: generation, expecting: "\(renameFolder.lastPathComponent) — Skipped")
+        guard (try? FileManager.default.contentsOfDirectory(atPath: renameFolder.path)) == ["a.txt"],
+              (try? FileManager.default.contentsOfDirectory(atPath: occupiedFolder.path)) == ["b.txt"] else {
+            throw smokeFailure("Renaming a folder onto an existing folder merged or changed the folders.")
+        }
+        print("SMOKE ASSERT PASS: F2 of a folder onto an existing folder asked without Overwrite and Skip kept the folders apart")
+
         // F6 to an edited path moves into the other pane under a new name.
         try await select(renamed.lastPathComponent)
         sheet = try await openSheet(keyCode: 97)
@@ -2181,6 +2214,22 @@ private final class AppKitSmoke {
               (try? Data(contentsOf: taken)) == Data("taken".utf8), FileManager.default.fileExists(atPath: copiedFile.path) else {
             throw smokeFailure("A rename onto an existing name did not keep both files: \(renameStatus.serializedString)")
         }
+        // A folder renamed onto an existing folder is never merged into it: Keep Both gives it a free name.
+        let folderA = output.appendingPathComponent("api-folder-a", isDirectory: true)
+        let folderB = output.appendingPathComponent("api-folder-b", isDirectory: true)
+        for (folder, child) in [(folderA, "a.txt"), (folderB, "b.txt")] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data(child.utf8).write(to: folder.appendingPathComponent(child))
+        }
+        let keptBoth = try await value("operation.rename", ["path": local(folderA), "newName": "api-folder-b", "onConflict": "keepBoth"])
+        guard let keptBothID = keptBoth["operationId"]?.stringValue else { throw smokeFailure("The folder rename returned no id.") }
+        let keptBothStatus = try await finished(keptBothID)
+        guard keptBothStatus["items"]?.arrayValue?.first?["outcome"] == "completed", window.attachedSheet == nil,
+              (try? FileManager.default.contentsOfDirectory(atPath: folderB.path)) == ["b.txt"],
+              (try? FileManager.default.contentsOfDirectory(atPath: output.appendingPathComponent("api-folder-b (2)").path)) == ["a.txt"],
+              !FileManager.default.fileExists(atPath: folderA.path) else {
+            throw smokeFailure("A folder renamed onto an existing folder was merged or lost: \(keptBothStatus.serializedString)")
+        }
         let homeAlias = output.appendingPathComponent("api-home-alias")
         try FileManager.default.createSymbolicLink(atPath: homeAlias.path,
                                                    withDestinationPath: (ownedHome as NSString).deletingLastPathComponent)
@@ -2192,7 +2241,7 @@ private final class AppKitSmoke {
         guard unlink(homeAlias.path) == 0, FileManager.default.fileExists(atPath: ownedHome), window.attachedSheet == nil else {
             throw smokeFailure("The home alias could not be removed, or a refused call touched the smoke home.")
         }
-        print("SMOKE ASSERT PASS: rename onto a taken name needs a decision (overwrite refused, skip kept both); Home is refused through a symlinked path")
+        print("SMOKE ASSERT PASS: rename onto a taken name needs a decision (overwrite refused, skip kept both, a folder is not merged); Home is refused through a symlinked path")
 
         // 7. Trash waits for the user's confirmation, which names the client; Cancel declines it.
         let trash = try await value("operation.trash", ["paths": [local(copiedFile)]])
@@ -2272,7 +2321,7 @@ private final class AppKitSmoke {
                     try await runTransferDestinationSmoke()
                     finishSmokePhase()
                     succeeded = true
-                    print("SMOKE PHASE PASS: transfer-destination F5 same-folder copy, invalid destination, Escape, Shift+F6 rename, and F6 rename into the other pane")
+                    print("SMOKE PHASE PASS: transfer-destination F5 same-folder copy, invalid destination, Escape, Shift+F6 rename, F2 onto an existing folder, and F6 rename into the other pane")
                     fflush(stdout)
                     timer.invalidate()
                     utilityModalAutomationTimer?.invalidate()
