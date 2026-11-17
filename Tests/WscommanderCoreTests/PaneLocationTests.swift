@@ -748,6 +748,83 @@ final class PaneLocationTests: XCTestCase {
         let policies = await racingFileSystem.uploadPolicies()
         XCTAssertEqual(policies, [.fail, .replace])
     }
+
+    func testListingAfterRemoteDisconnectDoesNotReopenSessionUntilExplicitConnect() async throws {
+        let profile = RemoteConnectionProfile(id: "disconnect-profile", host: "example.test", username: "user", protocolKind: .sftp)
+        let sessions = RecordingSessionFactory()
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in await sessions.make() }
+        let location = PaneLocation.remote(profileID: profile.id, path: "/")
+        _ = try await provider.list(location)
+        await provider.disconnect(profileID: profile.id)
+
+        do {
+            _ = try await provider.list(location)
+            XCTFail("A listing reopened an explicitly disconnected remote profile.")
+        } catch RemoteFileSystemError.connectionLost {}
+        let stateAfterListing = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(stateAfterListing, .disconnected)
+        let createdBeforeConnect = await sessions.created.count
+        XCTAssertEqual(createdBeforeConnect, 1)
+
+        try await provider.connect(profileID: profile.id)
+        let stateAfterConnect = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(stateAfterConnect, .connected)
+        let createdAfterConnect = await sessions.created.count
+        XCTAssertEqual(createdAfterConnect, 2)
+    }
+
+    func testListingWhileRemoteDisconnectIsInFlightSeesDisconnectedAndCreatesNoSession() async throws {
+        let profile = RemoteConnectionProfile(id: "disconnect-race", host: "example.test", username: "user", protocolKind: .sftp)
+        let disconnectGate = AsyncTestGate()
+        let sessions = RecordingSessionFactory(disconnectGate: disconnectGate)
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in await sessions.make() }
+        let location = PaneLocation.remote(profileID: profile.id, path: "/")
+        _ = try await provider.list(location)
+
+        let disconnecting = Task { await provider.disconnect(profileID: profile.id) }
+        await disconnectGate.waitUntilEntered()
+        // The old session is still closing: a pane listing must already see the disconnect.
+        let stateDuringDisconnect = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(stateDuringDisconnect, .disconnected)
+        do {
+            _ = try await provider.list(location)
+            XCTFail("A listing racing Disconnect created a replacement session.")
+        } catch RemoteFileSystemError.connectionLost {}
+        await disconnectGate.release()
+        await disconnecting.value
+
+        let finalState = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(finalState, .disconnected)
+        let created = await sessions.created
+        XCTAssertEqual(created.count, 1)
+        let disconnects = await created[0].disconnectCount
+        XCTAssertEqual(disconnects, 1)
+    }
+
+    func testRemoteDisconnectDuringSessionCreationClosesTheNewSession() async throws {
+        let profile = RemoteConnectionProfile(id: "create-race", host: "example.test", username: "user", protocolKind: .sftp)
+        let factoryGate = AsyncTestGate()
+        let sessions = RecordingSessionFactory()
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in
+            await factoryGate.enterAndWait()
+            return await sessions.make()
+        }
+        let listing = Task { try await provider.list(.remote(profileID: profile.id, path: "/")) }
+        await factoryGate.waitUntilEntered()
+        await provider.disconnect(profileID: profile.id)
+        await factoryGate.release()
+
+        do {
+            _ = try await listing.value
+            XCTFail("A session created across Disconnect was kept.")
+        } catch RemoteFileSystemError.connectionLost {}
+        let state = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(state, .disconnected)
+        let created = await sessions.created
+        XCTAssertEqual(created.count, 1)
+        let disconnects = await created[0].disconnectCount
+        XCTAssertEqual(disconnects, 1)
+    }
 }
 
 private func makePackQueue(resolveConflict: @escaping PaneFileOperations.ConflictResolver = { _ in .cancelRemaining }) -> FileOperationQueue {
@@ -813,4 +890,64 @@ private actor RaceRemoteFileSystem: RemoteFileSystem {
     func rename(from sourcePath: String, to destinationPath: String) async throws {}
     func disconnect() async {}
     func uploadPolicies() -> [RemoteConflictPolicy] { policies }
+}
+
+/// Suspends the first caller of `enterAndWait()` until `release()`; tests use it to hold an interleaving open.
+private actor AsyncTestGate {
+    private var entered = false
+    private var released = false
+    private var enteredWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        entered = true
+        enteredWaiters.forEach { $0.resume() }
+        enteredWaiters.removeAll()
+        guard !released else { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilEntered() async {
+        guard !entered else { return }
+        await withCheckedContinuation { enteredWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        releaseWaiters.forEach { $0.resume() }
+        releaseWaiters.removeAll()
+    }
+}
+
+private actor RecordingSessionFactory {
+    private let disconnectGate: AsyncTestGate?
+    private(set) var created: [DisconnectRecordingRemoteFileSystem] = []
+
+    init(disconnectGate: AsyncTestGate? = nil) { self.disconnectGate = disconnectGate }
+
+    func make() -> DisconnectRecordingRemoteFileSystem {
+        let session = DisconnectRecordingRemoteFileSystem(disconnectGate: disconnectGate)
+        created.append(session)
+        return session
+    }
+}
+
+private actor DisconnectRecordingRemoteFileSystem: RemoteFileSystem {
+    private let disconnectGate: AsyncTestGate?
+    private(set) var disconnectCount = 0
+
+    init(disconnectGate: AsyncTestGate?) { self.disconnectGate = disconnectGate }
+
+    func list(path: String) async throws -> [RemoteEntry] { [] }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func makeDirectory(path: String) async throws {}
+    func delete(path: String, isDirectory: Bool) async throws {}
+    func rename(from sourcePath: String, to destinationPath: String) async throws {}
+    func disconnect() async {
+        disconnectCount += 1
+        await disconnectGate?.enterAndWait()
+    }
 }

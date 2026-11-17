@@ -314,7 +314,7 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
     public func supports(_ location: PaneLocation) -> Bool { if case .remote = location { true } else { false } }
     public func connect(profileID: String) async throws {
         guard let profile = profiles[profileID] else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane location error or entry attribute note.")) }
-        let session = try await sessions.session(profileID: profileID, profile: profile, factory: factory)
+        let session = try await sessions.session(profileID: profileID, profile: profile, factory: factory, reconnect: true)
         _ = try await session.list(path: profile.initialPath)
     }
     public func disconnect(profileID: String) async { await sessions.disconnect(profileID: profileID) }
@@ -355,15 +355,44 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
 public actor RemotePaneSessionRegistry {
     private var sessions: [String: any RemoteFileSystem] = [:]
     private var states: [String: PaneConnectionState] = [:]
+    /// Profiles the user disconnected; listings and operations do not reopen them until an explicit connect.
+    private var disconnectedProfiles: Set<String> = []
+    private var disconnectEpochs: [String: Int] = [:]
     public init() {}
-    public func session(profileID: String, profile: RemoteConnectionProfile, factory: RemotePaneLocationProvider.FileSystemFactory) async throws -> any RemoteFileSystem {
+    /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected.
+    /// `reconnect` is the explicit Connect path that lifts a previous disconnect.
+    public func session(profileID: String, profile: RemoteConnectionProfile, factory: RemotePaneLocationProvider.FileSystemFactory,
+                        reconnect: Bool = false) async throws -> any RemoteFileSystem {
+        if reconnect { disconnectedProfiles.remove(profileID) }
+        guard !disconnectedProfiles.contains(profileID) else { throw Self.disconnectedError }
         if let session = sessions[profileID] { return session }
+        let epoch = disconnectEpochs[profileID, default: 0]
         states[profileID] = .connecting
-        do { let session = try await factory(profile); sessions[profileID] = session; states[profileID] = .connected; return session }
-        catch { states[profileID] = .failed(error.localizedDescription); throw error }
+        let session: any RemoteFileSystem
+        do { session = try await factory(profile) }
+        catch {
+            if disconnectEpochs[profileID, default: 0] == epoch { states[profileID] = .failed(error.localizedDescription) }
+            throw error
+        }
+        // A disconnect that ran while the factory was suspended wins over this creation.
+        guard disconnectEpochs[profileID, default: 0] == epoch else {
+            await session.disconnect()
+            throw Self.disconnectedError
+        }
+        sessions[profileID] = session
+        states[profileID] = .connected
+        return session
     }
     public func disconnect(profileID: String) async {
-        await sessions.removeValue(forKey: profileID)?.disconnect(); states[profileID] = .disconnected
+        // Publish the disconnect before suspending so concurrent listings cannot observe or recreate the old session.
+        let session = sessions.removeValue(forKey: profileID)
+        states[profileID] = .disconnected
+        disconnectedProfiles.insert(profileID)
+        disconnectEpochs[profileID, default: 0] += 1
+        await session?.disconnect()
+    }
+    private static var disconnectedError: RemoteFileSystemError {
+        .connectionLost(String(localized: "Remote location disconnected.", bundle: .main, comment: "Remote session error after an explicit disconnect."))
     }
     public func state(profileID: String) -> PaneConnectionState { states[profileID] ?? .disconnected }
 }
