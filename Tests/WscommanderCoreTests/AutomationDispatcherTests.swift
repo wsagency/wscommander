@@ -91,7 +91,7 @@ final class AutomationDispatcherTests: XCTestCase {
         }
         XCTAssertEqual(AutomationMethod.allCases.filter { $0.descriptor.tool == nil }, [.hello, .methods])
         XCTAssertEqual(Set(AutomationMethod.allCases.filter { $0.descriptor.destructive }),
-                       [.operationCopy, .operationMove, .operationRename, .operationMkdir, .operationPack, .operationExtract,
+                       [.operationCopy, .operationMove, .operationRename, .operationPack, .operationExtract,
                         .operationTrash, .operationDelete, .commandRun],
                        "every method that can replace or remove existing data, whatever the settings")
         XCTAssertEqual(Set(AutomationMethod.allCases.filter { $0.descriptor.tier == .mutating }),

@@ -171,6 +171,65 @@ final class RenameRulesTests: XCTestCase {
                 let replaced = await remoteOperations(stub).perform(
                     PaneOperation.rename(source, to: shape.targetName).withConflictPolicy(.overwrite), resolveConflict: resolver(asked, .replace)
                 )
+    // MARK: New folder
+
+    /// The reviewed case: New Folder over an existing archive folder, answered with Overwrite,
+    /// removed that folder's entries. An existing name means "already exists": nothing is asked.
+    func testNewFolderOverAnExistingNameNeverAsksAndNeverReplaces() async throws {
+        let archive = try makeArchive("mkdir")
+        let original = try entries(archive)
+        XCTAssertEqual(original["dir-b/b.txt"], 5)
+        for name in ["dir-b", "y.txt"] {
+            for policy in [PaneConflictPolicy.ask, .overwrite] {
+                let asked = ConflictLog()
+                let report = await localOperations.perform(
+                    PaneOperation.createDirectory(named: name, in: .archive(archiveURL: archive, innerPath: "")).withConflictPolicy(policy),
+                    resolveConflict: resolver(asked, .replace)
+                )
+                XCTAssertEqual(asked.conflicts.count, 0, "\(name) \(policy): a new folder never offers a replacement")
+                guard case .failed(let reason)? = report.items.first?.outcome else {
+                    XCTFail("\(name) \(policy): \(report.items)")
+                    continue
+                }
+                XCTAssertTrue(reason.contains(name), reason)
+                XCTAssertEqual(try entries(archive), original, "\(name) \(policy)")
+            }
+        }
+        // A free name is still created, also inside an existing folder.
+        let created = await localOperations.perform(.createDirectory(named: "new", in: .archive(archiveURL: archive, innerPath: "dir-b")))
+        XCTAssertEqual(created.items.map(\.outcome), [.completed])
+        var expected = original
+        expected["dir-b/new"] = -1
+        XCTAssertEqual(try entries(archive), expected)
+
+        // Local folders: the pane operation and the engine's own operation.
+        let folder = try makeLocalCase(.fileOntoFolder, "mkdir")
+        let before = try tree(folder)
+        for name in ["dst", "src.txt"] {
+            let asked = ConflictLog()
+            let report = await localOperations.perform(
+                PaneOperation.createDirectory(named: name, in: .local(folder)).withConflictPolicy(.overwrite),
+                resolveConflict: resolver(asked, .replace)
+            )
+            XCTAssertEqual(asked.conflicts.count, 0, name)
+            guard case .failed? = report.items.first?.outcome else {
+                XCTFail("\(name): \(report.items)")
+                continue
+            }
+            let engineAsked = ConflictLog()
+            let engine = await LocalFileOperations().perform(.createDirectory(at: folder.appendingPathComponent(name)), resolveConflict: { conflict in
+                engineAsked.add(PaneFileConflict(conflict))
+                return .replace
+            }, progress: { _ in })
+            XCTAssertEqual(engineAsked.conflicts.count, 0, "\(name): the engine offers no replacement for a new folder")
+            guard case .failed? = engine.items.first?.outcome else {
+                XCTFail("\(name): \(engine.items)")
+                continue
+            }
+        }
+        XCTAssertEqual(try tree(folder), before)
+    }
+
                 log = await stub.log
                 if mayOverwrite {
                     XCTAssertEqual(replaced.items.map(\.outcome), [.completed], label)

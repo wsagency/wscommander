@@ -205,22 +205,12 @@ public struct PaneFileOperations: Sendable {
                 case .archive(let archiveURL, let innerPath):
                     let format = try await writableArchiveFormat(at: archiveURL)
                     let path = try archiveChildPath(innerPath, name)
-                    let existing = try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil
-                    var plan = ArchiveMutationPlan()
-                    if existing {
-                        switch await resolveConflict(PaneFileConflict(
-                            source: nil, destination: .archive(archiveURL: archiveURL, path: path)
-                        )) {
-                        case .skip, .skipAll, .keepBoth, .keepBothAll:
-                            return PaneOperationReport(
-                                items: [.init(source: nil, destination: .archive(archiveURL: archiveURL, path: path),
-                                              outcome: .skipped)],
-                                wasCancelled: false
-                            )
-                        case .replace, .replaceAll, .replaceAllOlder: plan.removals.insert(path)
-                        case .cancelRemaining: throw CancellationError()
-                        }
+                    // A taken name means "already exists", as in a local folder. A new folder never
+                    // replaces an entry: removing a folder's path would remove everything in it.
+                    guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] == nil else {
+                        throw CorePOSIXError(code: EEXIST, path: path)
                     }
+                    var plan = ArchiveMutationPlan()
                     plan.directories.insert(path)
                     _ = try await modifyArchive(archiveURL, format: format, plan: plan)
                     createdDestination = .archive(archiveURL: archiveURL, path: path)

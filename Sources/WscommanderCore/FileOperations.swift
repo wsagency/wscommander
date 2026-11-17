@@ -716,7 +716,8 @@ public struct LocalFileOperations: FileOperations {
                 return FileOperationItemResult(source: source, destination: destination, outcome: .failed(error.localizedDescription))
             }
         }
-        if let destination = item.destination, !isCaseOnlyRename,
+        // A new folder never replaces anything: `mkdir` below reports a taken name.
+        if let destination = item.destination, !isCaseOnlyRename, item.kind != .createDirectory,
            let destinationInfo = try? fileStat(destination) {
             let isTransfer = item.kind == .copy || item.kind == .move
             if isTransfer, let source = item.source, let sourceInfo,

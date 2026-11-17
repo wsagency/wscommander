@@ -563,11 +563,12 @@ final class AutomationHardeningTests: XCTestCase {
                   let name = tool["name"]?.stringValue, let annotations = tool["annotations"] else { return nil }
             return (name, annotations)
         })
-        for name in ["copy", "move", "rename", "create_directory", "pack", "extract", "trash", "delete", "run_command"] {
+        for name in ["copy", "move", "rename", "pack", "extract", "trash", "delete", "run_command"] {
             XCTAssertEqual(hints[name]?["destructiveHint"], true, "\(name) can replace or remove existing data")
             XCTAssertEqual(hints[name]?["readOnlyHint"], false, name)
         }
-        for name in ["get_state", "list_directory", "navigate_pane", "select_entries", "control_operation"] {
+        // A new folder only adds: a taken name fails and nothing is replaced, also inside an archive.
+        for name in ["get_state", "list_directory", "navigate_pane", "select_entries", "control_operation", "create_directory"] {
             XCTAssertEqual(hints[name]?["destructiveHint"], false, name)
         }
     }
@@ -710,3 +711,4 @@ final class ConflictLog: @unchecked Sendable {
     func add(_ conflict: PaneFileConflict) { lock.lock(); stored.append(conflict); lock.unlock() }
     var conflicts: [PaneFileConflict] { lock.lock(); defer { lock.unlock() }; return stored }
 }
+        XCTAssertEqual(hints["create_directory"]?["readOnlyHint"], false)
