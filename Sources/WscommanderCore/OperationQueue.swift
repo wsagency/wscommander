@@ -234,9 +234,13 @@ public actor FileOperationQueue {
         var task: Task<Void, Never>?
         let gate: ProgressGate
         var speedEstimator = TransferSpeedEstimator()
+        /// See `enqueue(_:id:mayStart:)`.
+        let mayStart: (@Sendable () -> Bool)?
 
-        init(id: UUID, operation: FileOperation, paused: Bool, clock: @escaping @Sendable () -> TimeInterval) {
+        init(id: UUID, operation: FileOperation, paused: Bool, clock: @escaping @Sendable () -> TimeInterval,
+             mayStart: (@Sendable () -> Bool)?) {
             self.id = id
+            self.mayStart = mayStart
             self.speedEstimator = TransferSpeedEstimator(clock: clock)
             self.operation = operation
             self.gate = ProgressGate(paused: paused, initialProgress: FileOperationProgress(
@@ -259,19 +263,24 @@ public actor FileOperationQueue {
     private let clock: @Sendable () -> TimeInterval
     private let admission: OperationAdmissionOrder?
     private var observesAdmission = false
+    private let onOperationWithdrawn: @Sendable (UUID) -> Void
 
     /// Queues sharing an `admission` order start their operations in combined enqueue order.
+    /// `onOperationWithdrawn` is called, before the queue starts anything else, for an operation
+    /// that ended without being performed because it was withdrawn or refused at its start.
     public init(
         operations: any FileOperations,
         resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution = { _ in .cancelRemaining },
         clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        admission: OperationAdmissionOrder? = nil
+        admission: OperationAdmissionOrder? = nil,
+        onOperationWithdrawn: @escaping @Sendable (UUID) -> Void = { _ in }
     ) {
         self.operations = operations
         self.resolveConflict = resolveConflict
         self.clock = clock
         self.admission = admission
         self.typedQueue = nil
+        self.onOperationWithdrawn = onOperationWithdrawn
     }
 
     public init(
@@ -286,6 +295,7 @@ public actor FileOperationQueue {
         self.resolveConflict = { _ in .cancelRemaining }
         self.clock = clock
         self.admission = nil
+        self.onOperationWithdrawn = { _ in }
         self.typedQueue = PaneOperationQueue(executor: paneOperations, resolveConflict: resolveConflict,
                                              confirmUnconfirmedName: confirmUnconfirmedName, clock: clock, onOperationStarted: onOperationStarted,
                                              admission: admission)
@@ -297,8 +307,11 @@ public actor FileOperationQueue {
     }
 
     /// Enqueues with a caller-provided ID that must be unique among retained entries.
+    /// `mayStart` is asked immediately before the operation starts, however long it waited: an
+    /// operation it refuses ends as cancelled without being performed. Automation API operations
+    /// pass the check of the switches they were allowed under, which the user may turn off meanwhile.
     @discardableResult
-    public func enqueue(_ operation: FileOperation, id: UUID) -> UUID {
+    public func enqueue(_ operation: FileOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil) -> UUID {
         if let admission {
             if !observesAdmission {
                 observesAdmission = true
@@ -306,7 +319,7 @@ public actor FileOperationQueue {
             }
             admission.register(id)
         }
-        entries.append(Entry(id: id, operation: operation, paused: isPaused, clock: clock))
+        entries.append(Entry(id: id, operation: operation, paused: isPaused, clock: clock, mayStart: mayStart))
         startNextIfPossible()
         return id
     }
@@ -317,9 +330,9 @@ public actor FileOperationQueue {
         return await typedQueue.enqueue(operation)
     }
     @discardableResult
-    public func enqueue(_ operation: PaneOperation, id: UUID) async -> UUID {
+    public func enqueue(_ operation: PaneOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil) async -> UUID {
         guard let typedQueue else { preconditionFailure("Initialize with paneOperations before enqueuing a PaneOperation") }
-        return await typedQueue.enqueue(operation, id: id)
+        return await typedQueue.enqueue(operation, id: id, mayStart: mayStart)
     }
     public func paneSnapshot() async -> PaneOperationQueueSnapshot? { await typedQueue?.snapshot() }
     public func discardPaneCompletedEntries() async { await typedQueue?.discardCompletedEntries() }
@@ -422,6 +435,26 @@ public actor FileOperationQueue {
         return true
     }
 
+    /// Ends an operation that has not started, as cancelled. A started operation is left alone
+    /// and false is returned: withdrawing an authorization does not stop running work.
+    @discardableResult
+    public func withdrawQueued(_ id: UUID) async -> Bool {
+        if let typedQueue { return await typedQueue.withdrawQueued(id) }
+        guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .queued else { return false }
+        withdraw(at: i)
+        startNextIfPossible()
+        return true
+    }
+
+    private func withdraw(at i: Int) {
+        let id = entries[i].id
+        entries[i].state = .cancelled
+        entries[i].report = FileOperationReport(items: [], wasCancelled: true)
+        entries[i].gate.cancel()
+        onOperationWithdrawn(id)
+        resumeTerminalWaiters(for: id)
+    }
+
     @discardableResult
     public func cancel(_ id: UUID) async -> Bool {
         if let typedQueue { return await typedQueue.cancel(id) }
@@ -446,6 +479,12 @@ public actor FileOperationQueue {
     private func startNextIfPossible() {
         guard !isPaused, activeID == nil, let i = entries.firstIndex(where: { $0.state == .queued }) else { return }
         guard !entries[i].individuallyPaused, admission?.mayStart(entries[i].id) ?? true else { return }
+        // Asked here, in the step that starts it: what allowed the operation when it was queued
+        // may have been withdrawn while it waited.
+        if let mayStart = entries[i].mayStart, !mayStart() {
+            withdraw(at: i)
+            return startNextIfPossible()
+        }
         let id = entries[i].id
         activeID = id
         entries[i].state = .running

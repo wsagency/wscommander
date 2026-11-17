@@ -57,6 +57,60 @@ final class OperationQueueControlTests: XCTestCase {
         XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active")])
     }
 
+    func testAnOperationRefusedAtItsStartEndsCancelledWithoutBeingPerformed() async {
+        let operations = ControlledOperations()
+        let withdrawn = WithdrawnOperations()
+        let queue = FileOperationQueue(operations: operations, onOperationWithdrawn: { withdrawn.add($0) })
+        let permitted = PermissionFlag()
+        let active = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/active")))
+        let refused = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/refused")), id: UUID(), mayStart: { permitted.value })
+        let next = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/next")), id: UUID(), mayStart: { true })
+        await waitForCount(1, operations: operations)
+
+        // Turned off while the operation waits; the queue asks when it would start it.
+        permitted.value = false
+        await operations.releaseNext()
+        await waitForCount(2, operations: operations)
+
+        let refusedRow = await queue.snapshot().operations.first { $0.id == refused }
+        XCTAssertEqual(refusedRow?.state, .cancelled)
+        XCTAssertEqual(refusedRow?.report?.wasCancelled, true)
+        XCTAssertEqual(withdrawn.ids, [refused])
+        let nextState = await queue.snapshot().operations.first { $0.id == next }?.state
+        XCTAssertEqual(nextState, .running)
+        await operations.releaseNext()
+        await queue.waitUntilFinished(next)
+        await queue.waitUntilFinished(active)
+        let startedPaths = await operations.paths()
+        XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active"), URL(fileURLWithPath: "/next")])
+    }
+
+    func testWithdrawingEndsAQueuedOperationAndLeavesARunningOneAlone() async {
+        let operations = ControlledOperations()
+        let withdrawn = WithdrawnOperations()
+        let queue = FileOperationQueue(operations: operations, onOperationWithdrawn: { withdrawn.add($0) })
+        let active = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/active")))
+        let queued = await queue.enqueue(.createDirectory(at: URL(fileURLWithPath: "/queued")))
+        await waitForCount(1, operations: operations)
+
+        let withdrewActive = await queue.withdrawQueued(active)
+        XCTAssertFalse(withdrewActive, "a running operation is not withdrawn")
+        let withdrewQueued = await queue.withdrawQueued(queued)
+        XCTAssertTrue(withdrewQueued)
+        let again = await queue.withdrawQueued(queued)
+        XCTAssertFalse(again)
+
+        let activeState = await queue.snapshot().operations.first { $0.id == active }?.state
+        let queuedState = await queue.snapshot().operations.first { $0.id == queued }?.state
+        XCTAssertEqual(activeState, .running)
+        XCTAssertEqual(queuedState, .cancelled)
+        XCTAssertEqual(withdrawn.ids, [queued])
+        await operations.releaseNext()
+        await eventually { await queue.snapshot().operations.first(where: { $0.id == active })?.state == .completed }
+        let startedPaths = await operations.paths()
+        XCTAssertEqual(startedPaths, [URL(fileURLWithPath: "/active")])
+    }
+
     func testRemovingIndividuallyPausedQueuedHeadRestartsFIFO() async {
         let operations = ControlledOperations()
         let queue = FileOperationQueue(operations: operations)
@@ -122,6 +176,22 @@ final class PaneOperationQueueControlTests: XCTestCase {
         let startedIDs = await started.ids()
         XCTAssertEqual(startedIDs, [active, next])
     }
+}
+
+private final class PermissionFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = true
+    var value: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return flag }
+        set { lock.lock(); flag = newValue; lock.unlock() }
+    }
+}
+
+private final class WithdrawnOperations: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: [UUID] = []
+    var ids: [UUID] { lock.lock(); defer { lock.unlock() }; return stored }
+    func add(_ id: UUID) { lock.lock(); stored.append(id); lock.unlock() }
 }
 
 private actor PaneQueueConflictGate {

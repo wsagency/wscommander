@@ -342,6 +342,12 @@ public enum AutomationMainTurn {
 public struct AutomationOperationEvents: Sendable {
     /// Called by the app immediately before it enqueues the operation.
     public let authorize: AutomationAuthorization
+    /// Whether the operation, once it has its queue row, may still start: the switches the
+    /// request was allowed under are still on. The app asks it when a switch is turned off, to
+    /// withdraw operations that have not started, and hands it to the queue, which asks it
+    /// again immediately before it starts the operation. Unlike `authorize` it does not ask
+    /// for the connection or the request, which a queued operation outlives.
+    public let mayStart: @Sendable () -> Bool
     /// The user confirmed and the operation entered the queue.
     public let confirmed: @Sendable () -> Void
     /// The user declined the confirmation; nothing was queued.

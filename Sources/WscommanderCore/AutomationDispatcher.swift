@@ -518,11 +518,16 @@ public final class AutomationDispatcher: @unchecked Sendable {
         }
         let authorize = authorization(for: session, method: method.rawValue, unattendedDestructive: reliesOnUnattended)
         try authorize()
+        let permissions = self.permissions
+        let mayStart: @Sendable () -> Bool = {
+            let current = permissions()
+            return current.mutations && (!reliesOnUnattended || current.unattendedDestructive)
+        }
         ledger.register(id: id, kind: kind, title: title, client: session.clientLabel, itemCount: itemCount,
                         awaitingConfirmation: confirmation != nil)
         do {
             try await host.submit(submission, confirmation: confirmation, client: session.clientLabel,
-                                  events: AutomationOperationEvents(authorize: authorize,
+                                  events: AutomationOperationEvents(authorize: authorize, mayStart: mayStart,
                                                                     confirmed: { ledger.markQueued(id) },
                                                                     declined: { ledger.markDeclined(id) },
                                                                     finished: { ledger.finish(id, report: $0) }))

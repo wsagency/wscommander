@@ -24,6 +24,8 @@ public actor PaneOperationQueue {
         var report: PaneOperationReport?
         var speedEstimator = TransferSpeedEstimator()
         var task: Task<Void, Never>?
+        /// See `enqueue(_:id:mayStart:)`.
+        var mayStart: (@Sendable () -> Bool)?
     }
     private var entries: [Entry] = []
     private let executor: PaneFileOperations
@@ -53,7 +55,10 @@ public actor PaneOperationQueue {
         self.admission = admission
     }
     @discardableResult public func enqueue(_ operation: PaneOperation) -> UUID { enqueue(operation, id: operation.id) }
-    @discardableResult public func enqueue(_ operation: PaneOperation, id: UUID) -> UUID {
+    /// `mayStart` is asked immediately before the operation starts, however long it waited: an
+    /// operation it refuses ends as cancelled without running. Automation API operations pass
+    /// the check of the switches they were allowed under, which the user may turn off meanwhile.
+    @discardableResult public func enqueue(_ operation: PaneOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil) -> UUID {
         if let admission {
             if !observesAdmission {
                 observesAdmission = true
@@ -64,6 +69,7 @@ public actor PaneOperationQueue {
         let progress = FileOperationProgress(completedItems: 0, totalItems: operation.itemCount, currentPath: nil, bytesCopied: 0)
         var entry = Entry(id: id, operation: operation, gate: ProgressGate(paused: paused, initialProgress: progress))
         entry.speedEstimator = TransferSpeedEstimator(clock: clock)
+        entry.mayStart = mayStart
         entries.append(entry)
         startNext(); return id
     }
@@ -129,18 +135,34 @@ public actor PaneOperationQueue {
         guard let index = entries.firstIndex(where: { $0.id == id }), !Self.terminal(entries[index].state) else { return false }
         entries[index].gate.cancel()
         if let task = entries[index].task { task.cancel() }
-        else {
-            entries[index].state = .cancelled
-            entries[index].report = PaneOperationReport(items: entries[index].operation.sources.map { .init(source: $0, destination: nil, outcome: .cancelled) }, wasCancelled: true)
-            complete(id); startNext()
-        }
+        else { endUnstarted(at: index); startNext() }
         return true
+    }
+    /// Ends an operation that has not started, as cancelled. A started operation is left alone
+    /// and false is returned: withdrawing an authorization does not stop running work.
+    public func withdrawQueued(_ id: UUID) -> Bool {
+        guard let index = entries.firstIndex(where: { $0.id == id }), entries[index].state == .queued else { return false }
+        entries[index].gate.cancel()
+        endUnstarted(at: index); startNext()
+        return true
+    }
+    private func endUnstarted(at index: Int) {
+        entries[index].state = .cancelled
+        entries[index].report = PaneOperationReport(items: entries[index].operation.sources.map { .init(source: $0, destination: nil, outcome: .cancelled) }, wasCancelled: true)
+        complete(entries[index].id)
     }
     public func discardCompletedEntries() { entries.removeAll { Self.terminal($0.state) } }
     public func discardCompletedEntry(_ id: UUID) { entries.removeAll { $0.id == id && Self.terminal($0.state) } }
     private func startNext() {
         guard !paused, activeID == nil, let index = entries.firstIndex(where: { $0.state == .queued }) else { return }
         guard !entries[index].individuallyPaused, admission?.mayStart(entries[index].id) ?? true else { return }
+        // Asked here, in the step that starts it: what allowed the operation when it was queued
+        // may have been withdrawn while it waited.
+        if let mayStart = entries[index].mayStart, !mayStart() {
+            entries[index].gate.cancel()
+            endUnstarted(at: index)
+            return startNext()
+        }
         let id = entries[index].id; activeID = id; entries[index].state = .running
         let gate = entries[index].gate, operation = entries[index].operation
         let executor = self.executor, resolve = resolveConflict, confirm = confirmUnconfirmedName

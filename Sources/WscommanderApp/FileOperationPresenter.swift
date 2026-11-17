@@ -130,6 +130,25 @@ private final class OperationTokenRelay: @unchecked Sendable {
     }
 }
 
+/// Whether an automation API operation that waits in the queue may still start. The queue asks
+/// immediately before it starts the operation; the presenter asks when a switch is turned off.
+/// Once the answer was no it stays no: a switch turned off and on again does not bring a
+/// withdrawn operation back.
+private final class StartPermission: @unchecked Sendable {
+    private let lock = NSLock()
+    private var withdrawn = false
+    private let holds: @Sendable () -> Bool
+
+    init(_ holds: @escaping @Sendable () -> Bool) { self.holds = holds }
+
+    func stillHolds() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if !withdrawn && !holds() { withdrawn = true }
+        return !withdrawn
+    }
+}
+
 private struct TrackedFileOperations: FileOperations {
     let base: any FileOperations
     let relay: OperationTokenRelay
@@ -178,6 +197,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var hasUnfinishedWork = true
         var cancelRequested = false
         var individuallyPaused = false
+        /// Set for automation API operations.
+        var startPermission: StartPermission?
     }
     var onActivityChange: (() -> Void)?
 
@@ -266,26 +287,33 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private lazy var queue = FileOperationQueue(operations: trackedOperations, resolveConflict: { [weak self] conflict in
         guard let self else { return .cancelRemaining }
         return await self.resolve(conflict)
-    }, admission: admissionOrder)
+    }, admission: admissionOrder, onOperationWithdrawn: { [weak self, tokenRelay] id in
+        // The operation is never performed, so it must not take the next performed one's place.
+        tokenRelay.remove(id)
+        Task { @MainActor [weak self] in self?.operationFinished(id, report: FileOperationReport(items: [], wasCancelled: true)) }
+    })
 
     var hasPendingOperations: Bool { rows.contains(where: \.hasUnfinishedWork) }
     var isTransferRunning: Bool {
         rows.contains { $0.hasUnfinishedWork && $0.transferKind.map { _ in true } == true && $0.state == .running }
     }
 
-    func run(_ operation: FileOperation, id: UUID = UUID(), in window: NSWindow, completion: @escaping (FileOperationReport) -> Void) {
+    /// `mayStart` is given for automation API operations: see `withdrawUnpermittedOperations`.
+    func run(_ operation: FileOperation, id: UUID = UUID(), in window: NSWindow, mayStart: (@Sendable () -> Bool)? = nil,
+             completion: @escaping (FileOperationReport) -> Void) {
         guard !isTerminating else {
             completion(FileOperationReport(items: [], wasCancelled: true))
             return
         }
         ownerWindow = window
         let totalItems = Self.itemCount(for: operation)
+        let permission = mayStart.map(StartPermission.init)
         rows.append(OperationRow(
             id: id,
             title: Self.title(for: operation),
             totalItems: totalItems,
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
-            queueID: id
+            queueID: id, startPermission: permission
         ))
         completions[id] = completion
         progressRegistry.register(id)
@@ -309,7 +337,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 return
             }
             if isQueuePaused { await queue.pause() }
-            _ = await queue.enqueue(operation, id: id)
+            _ = await queue.enqueue(operation, id: id, mayStart: permission.map { permission in { permission.stillHolds() } })
             await refreshQueueSnapshot()
         }
     }
@@ -392,7 +420,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
     }
 
-    func run(_ operation: PaneOperation, in window: NSWindow, completion: @escaping (PaneOperationReport) -> Void) {
+    /// `mayStart` is given for automation API operations: see `withdrawUnpermittedOperations`.
+    func run(_ operation: PaneOperation, in window: NSWindow, mayStart: (@Sendable () -> Bool)? = nil,
+             completion: @escaping (PaneOperationReport) -> Void) {
         guard !isTerminating, let paneQueue else {
             completion(PaneOperationReport(items: [], wasCancelled: true))
             return
@@ -405,10 +435,12 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         case .copy, .move: transferKind = operation.kind
         default: transferKind = nil
         }
+        let permission = mayStart.map(StartPermission.init)
         rows.append(OperationRow(
             id: id, title: Self.title(for: operation), totalItems: totalItems,
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
-            transferKind: transferKind, destination: operation.destination, queueID: id, usesPaneQueue: true
+            transferKind: transferKind, destination: operation.destination, queueID: id, usesPaneQueue: true,
+            startPermission: permission
         ))
         paneCompletions[id] = completion
         pruneDisplayedHistory()
@@ -428,7 +460,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 return
             }
             if isQueuePaused { await paneQueue.pause() }
-            _ = await paneQueue.enqueue(operation, id: id)
+            _ = await paneQueue.enqueue(operation, id: id, mayStart: permission.map { permission in { permission.stillHolds() } })
             // The chain orders enqueues only; monitoring lasts until the operation ends.
             Task { [weak self] in await self?.monitorPaneOperation(id) }
         }
@@ -732,6 +764,25 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             guard await removal.value else { await refreshQueueSnapshot(); return false }
             forgetRemovedOperation(id)
             return true
+        }
+    }
+
+    /// Withdraws every automation API operation that has not started and no longer has the
+    /// permission it was queued under. Called in the main-thread turn in which a switch in
+    /// Settings > Automation was turned off. Each such row's permission is asked here, which
+    /// settles its answer for good; its queue asks the same permission immediately before it
+    /// would start the operation, and is told here to end it now. A running operation continues,
+    /// and operations the user started carry no permission and are never touched.
+    func withdrawUnpermittedOperations() {
+        for row in rows where row.hasUnfinishedWork {
+            guard let permission = row.startPermission, !permission.stillHolds(), let queueID = row.queueID else { continue }
+            let usesPaneQueue = row.usesPaneQueue
+            // After the row's enqueue, like a row control; an operation that started first stays.
+            enqueueSequencer.control(queueID) { [self] in
+                let withdrawn = usesPaneQueue ? await paneQueue?.withdrawQueued(queueID) : await queue.withdrawQueued(queueID)
+                await refreshQueueSnapshot()
+                return withdrawn ?? false
+            }
         }
     }
 

@@ -604,6 +604,120 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertTrue(try body(of: "func control(").contains("permitted: { (try? authorize()) != nil }"))
     }
 
+    // MARK: Queued operations and switches turned off
+
+    /// The reviewed case: an authorized operation has its queue row and waits behind other work,
+    /// the user turns its permission off, and the operation started anyway.
+    func testAQueuedOperationDoesNotStartAfterItsPermissionWasTurnedOff() async throws {
+        let all = AutomationPermissions(mutations: true, unattendedDestructive: true)
+        let cases: [(label: String, onConflict: String, after: AutomationPermissions, starts: Bool)] = [
+            ("nothing turned off", "ask", all, true),
+            ("file changes off", "ask", AutomationPermissions(), false),
+            ("the API off", "overwrite", AutomationPermissions(), false),
+            ("destructive off, relied on", "overwrite", AutomationPermissions(mutations: true), false),
+            ("destructive off, not relied on", "skip", AutomationPermissions(mutations: true), true)
+        ]
+        for (index, test) in cases.enumerated() {
+            permissions.set(all)
+            let destination = fixture.right.appendingPathComponent("case-\(index)", isDirectory: true)
+            try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+            let copy = await call(.operationCopy, ["sources": [local(fixture.file)], "destination": local(destination),
+                                                   "onConflict": .string(test.onConflict)])
+            XCTAssertNotNil(copy.value, String(describing: copy.errorMessage))
+            let operation = try lastPaneOperation()
+            let events = try XCTUnwrap(host.submissions.last?.events)
+
+            // The operation waits in a paused queue, as it would behind other work.
+            let queue = PaneOperationQueue(executor: paneOperations)
+            await queue.pause()
+            let id = await queue.enqueue(operation, id: operation.id, mayStart: events.mayStart)
+            permissions.set(test.after)
+            await queue.resume()
+            await queue.waitUntilFinished(id)
+
+            let row = await queue.snapshot().operations.first { $0.id == id }
+            let copied = FileManager.default.fileExists(atPath: destination.appendingPathComponent("a.txt").path)
+            XCTAssertEqual(copied, test.starts, test.label)
+            XCTAssertEqual(row?.state, test.starts ? .completed : .cancelled, test.label)
+            XCTAssertEqual(row?.report?.wasCancelled, !test.starts, test.label)
+        }
+
+        // Withdrawn when the switch is turned off, the operation stays ended when it is turned on again.
+        permissions.set(all)
+        let destination = fixture.right.appendingPathComponent("withdrawn", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        _ = await call(.operationCopy, ["sources": [local(fixture.file)], "destination": local(destination)])
+        let operation = try lastPaneOperation()
+        let queue = PaneOperationQueue(executor: paneOperations)
+        await queue.pause()
+        let id = await queue.enqueue(operation, id: operation.id, mayStart: try XCTUnwrap(host.submissions.last?.events.mayStart))
+        permissions.set(AutomationPermissions())
+        let withdrawn = await queue.withdrawQueued(id)
+        XCTAssertTrue(withdrawn)
+        permissions.set(all)
+        await queue.resume()
+        await queue.waitUntilFinished(id)
+        let state = await queue.snapshot().operations.first { $0.id == id }?.state
+        XCTAssertEqual(state, .cancelled)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: destination.appendingPathComponent("a.txt").path))
+        let finished = await queue.withdrawQueued(id)
+        XCTAssertFalse(finished)
+    }
+
+    /// Trash and delete: an unattended one relies on the third switch, a confirmed one only on
+    /// "Allow file changes".
+    func testAQueuedTrashOrDeleteMayStartOnlyWhileItsSwitchesAreOn() async throws {
+        for method in [AutomationMethod.operationTrash, .operationDelete] {
+            permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
+            let unattended = await call(method, ["paths": [local(fixture.file)]])
+            XCTAssertEqual(unattended.value?["state"], "queued", method.rawValue)
+            let unattendedMayStart = try XCTUnwrap(host.submissions.last?.events.mayStart)
+            XCTAssertTrue(unattendedMayStart())
+            permissions.set(AutomationPermissions(mutations: true))
+            XCTAssertFalse(unattendedMayStart(), "\(method.rawValue) relied on the switch that is now off")
+
+            let confirmed = await call(method, ["paths": [local(fixture.file)]])
+            XCTAssertEqual(confirmed.value?["state"], "awaitingConfirmation", method.rawValue)
+            let confirmedMayStart = try XCTUnwrap(host.submissions.last?.events.mayStart)
+            XCTAssertTrue(confirmedMayStart(), "the user confirmed it, so it does not need the third switch")
+            permissions.set(AutomationPermissions())
+            XCTAssertFalse(confirmedMayStart(), method.rawValue)
+        }
+    }
+
+    /// The app is not part of this bundle, so its part is read as source: the turn that turns a
+    /// switch off withdraws the queued operations, every API operation is queued with its
+    /// check, and a withdrawal never cancels work that already runs.
+    func testTheAppWithdrawsQueuedOperationsInTheTurnThatTurnsASwitchOff() throws {
+        func source(_ name: String) throws -> String {
+            try String(contentsOf: URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+                .appendingPathComponent("../../Sources/WscommanderApp/\(name)").standardizedFileURL, encoding: .utf8)
+        }
+        func body(of signature: String, in source: String) throws -> String {
+            let start = try XCTUnwrap(source.range(of: signature), signature)
+            let rest = source[start.upperBound...]
+            return String(rest[..<(rest.range(of: "\n    func ")?.lowerBound ?? rest.endIndex)])
+        }
+        let controller = try source("AutomationController.swift")
+        let apply = try body(of: "func applySettings(", in: controller)
+        let set = try XCTUnwrap(apply.range(of: "permissions.set("))
+        let withdraw = try XCTUnwrap(apply.range(of: "operationPresenter.withdrawUnpermittedOperations()"))
+        XCTAssertLessThan(set.lowerBound, withdraw.lowerBound)
+        for hop in ["DispatchQueue", "Task {", "Task.detached", "await "] {
+            XCTAssertFalse(apply[..<withdraw.upperBound].contains(hop), "applySettings hops with \(hop) before it withdraws")
+        }
+        let submit = try body(of: "func submit(", in: controller)
+        XCTAssertEqual(submit.components(separatedBy: "mayStart: events.mayStart").count - 1, 2, "both kinds of submission carry the check")
+        XCTAssertEqual(submit.components(separatedBy: "app.run(").count - 1, 2)
+
+        let presenter = try source("FileOperationPresenter.swift")
+        let withdrawal = try body(of: "func withdrawUnpermittedOperations(", in: presenter)
+        XCTAssertTrue(withdrawal.contains("stillHolds()"))
+        XCTAssertEqual(withdrawal.components(separatedBy: "withdrawQueued(queueID)").count - 1, 2)
+        XCTAssertFalse(withdrawal.contains("cancel("), "a withdrawal never cancels an operation that runs")
+        XCTAssertEqual(presenter.components(separatedBy: "mayStart: permission.map").count - 1, 2, "both queues are handed the check")
+    }
+
     /// A Trash or delete confirmation can stay open for a long time. When the user finally
     /// confirms, the request must still stand: its connection open and the switches still on.
     func testAConfirmationAnsweredAfterTheRequestLostItsStandingQueuesNothing() async throws {

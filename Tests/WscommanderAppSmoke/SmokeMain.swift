@@ -2373,6 +2373,47 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: a pause withdrawn before it reached the queue was refused; operation.control cancelled a pending copy (\(copiedParts) of 64 parts copied)")
 
+        // 8b. An operation a client queued that has not started is withdrawn when its switch is
+        // turned off, and stays withdrawn when the switch is turned on again. The operation that
+        // runs continues, and an operation the user queued is not touched.
+        let withdrawOutput = targetPath.appendingPathComponent("api-withdraw-output", isDirectory: true)
+        try FileManager.default.createDirectory(at: withdrawOutput, withIntermediateDirectories: false)
+        let waitingSource = leftPath.appendingPathComponent("api-withdrawn.txt")
+        let userSource = leftPath.appendingPathComponent("api-user-queued.txt")
+        try Data("queued by a client".utf8).write(to: waitingSource)
+        try Data("queued by the user".utf8).write(to: userSource)
+        let runningCopy = try await value("operation.copy", ["sources": [local(bulk)], "destination": local(withdrawOutput)])
+        let waitingCopy = try await value("operation.copy", ["sources": [local(waitingSource)], "destination": local(withdrawOutput)])
+        guard let runningID = runningCopy["operationId"]?.stringValue, let waitingID = waitingCopy["operationId"]?.stringValue else {
+            throw smokeFailure("The copies queued for the withdrawal check returned no id.")
+        }
+        var userReport: PaneOperationReport?
+        appDelegate.run(PaneOperation.copy([.local(userSource)], to: .local(withdrawOutput)), presentsSummary: false) { userReport = $0 }
+        var runningState: String?
+        try await wait("the first queued copy to start") {
+            runningState = appDelegate.operationPresenter.automationOperations
+                .first { $0.id.uuidString == runningID }.map { String(describing: $0.state) }
+            return runningState == "running"
+        }
+        try setAutomation { $0.allowMutations = false }
+        try setAutomation { $0.allowMutations = true }
+        let withdrawnCopy = try await finished(waitingID)
+        let continuedCopy = try await finished(runningID)
+        try await wait("the user's queued copy to finish") { userReport != nil }
+        let continuedParts = (try? FileManager.default.contentsOfDirectory(atPath: withdrawOutput.appendingPathComponent("api-bulk").path).count) ?? 0
+        guard withdrawnCopy["state"] == "cancelled",
+              !FileManager.default.fileExists(atPath: withdrawOutput.appendingPathComponent("api-withdrawn.txt").path) else {
+            throw smokeFailure("A copy that was still queued started after its permission was turned off: \(withdrawnCopy.serializedString)")
+        }
+        guard continuedCopy["state"] == "completed", continuedParts == 64 else {
+            throw smokeFailure("The copy that was already running did not continue: \(continuedCopy.serializedString), \(continuedParts) parts")
+        }
+        guard userReport?.items.map(\.outcome) == [.completed],
+              FileManager.default.fileExists(atPath: withdrawOutput.appendingPathComponent("api-user-queued.txt").path) else {
+            throw smokeFailure("An operation the user queued was affected by the withdrawal: \(String(describing: userReport))")
+        }
+        print("SMOKE ASSERT PASS: turning file changes off withdrew the client's queued copy for good; the running copy and the user's queued copy finished")
+
         // 9. Every call is in the audit log; turning the API off removes the endpoint and the indicator.
         let entries = controller.auditLog.entries
         guard entries.contains(where: { $0.method == "operation.trash" && $0.outcome == "permissionDenied" && $0.client == "api-smoke" }),
