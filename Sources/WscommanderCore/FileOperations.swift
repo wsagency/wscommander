@@ -1128,20 +1128,30 @@ public struct LocalFileOperations: FileOperations {
         return entry
     }
 
+    /// What one operation's own unlinks did to hard-linked files, kept across the removals of
+    /// all its source roots. Two names of one file can be separate roots (two selected entries
+    /// packed into one archive): removing the first changes the file's change time, and the
+    /// second, recorded before, counts as unchanged only with the first removal on record.
+    final class OwnUnlinks: @unchecked Sendable {
+        fileprivate var hardLinks = HardLinkRemovals()
+        init() {}
+    }
+
     /// Removes a move source that was read outside this engine, limited to the entries of
     /// `snapshot` that are unchanged since it was taken; folders are removed only when empty.
     /// Throws when anything stayed behind: an entry that was changed, replaced, or added.
     /// With `protecting` (automation API operations) the source and every folder below it is
-    /// checked before each entry is taken out of it (see `removeCopiedEntry`).
+    /// checked before each entry is taken out of it (see `removeCopiedEntry`). `ownUnlinks`
+    /// is shared by the roots of one operation and used by one removal at a time.
     func removeSource(_ source: URL, unchangedSince snapshot: SourceSnapshot,
-                      protecting protectedLocations: ProtectedLocations? = nil) throws {
+                      protecting protectedLocations: ProtectedLocations? = nil,
+                      ownUnlinks: OwnUnlinks = OwnUnlinks()) throws {
         var retained: [String] = []
-        var hardLinks = HardLinkRemovals()
         try protectedLocations?.validate(source)
         let parent = try openDirectory(source.deletingLastPathComponent())
         defer { _ = Darwin.close(parent) }
         try removeCopiedEntry(snapshot.entry, named: source.lastPathComponent, in: parent, url: source,
-                              retained: &retained, hardLinks: &hardLinks, protecting: protectedLocations)
+                              retained: &retained, hardLinks: &ownUnlinks.hardLinks, protecting: protectedLocations)
         if let kept = retained.first { throw OperationFailure.sourceItemsRetained(kept) }
     }
 

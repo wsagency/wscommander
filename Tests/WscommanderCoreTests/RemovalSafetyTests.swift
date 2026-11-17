@@ -136,6 +136,54 @@ final class RemovalSafetyTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("kept.txt"), encoding: .utf8), "stays")
     }
 
+    // MARK: Hard links
+
+    /// The reviewed case: two names of one file, selected separately and packed into one archive
+    /// that removes its sources. Removing the first name changes the file's change time, and the
+    /// second name, recorded before, was taken for a file that changed.
+    func testPackThatMovesItsSourcesRemovesTwoSeparatelySelectedHardLinks() async throws {
+        let folder = fixture.left.appendingPathComponent("links", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let first = folder.appendingPathComponent("x"), second = folder.appendingPathComponent("y")
+        try Data("HARDLINK".utf8).write(to: first)
+        XCTAssertEqual(link(first.path, second.path), 0)
+
+        let report = await PaneFileOperations(remote: RemotePaneLocationProvider(profiles: []))
+            .perform(.pack([.local(first), .local(second)], named: "links", into: .local(fixture.right),
+                           options: ArchivePackOptions(moveSources: true)))
+
+        XCTAssertTrue(report.succeeded, "\(report.items)")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), [])
+        let archived = Set(try ZipArchive(url: fixture.right.appendingPathComponent("links.zip")).entries.map(\.path))
+        XCTAssertEqual(archived, ["x", "y"])
+    }
+
+    /// Sharing what the operation's own unlinks did must not hide a change made by someone else.
+    func testPackThatMovesItsSourcesKeepsAHardLinkChangedAfterItWasArchived() async throws {
+        let folder = fixture.left.appendingPathComponent("links", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let first = folder.appendingPathComponent("x"), second = folder.appendingPathComponent("y")
+        try Data("HARDLINK".utf8).write(to: first)
+        XCTAssertEqual(link(first.path, second.path), 0)
+        let changed = Once()
+
+        let report = await PaneFileOperations(remote: RemotePaneLocationProvider(profiles: []))
+            .perform(.pack([.local(first), .local(second)], named: "links", into: .local(fixture.right),
+                           options: ArchivePackOptions(moveSources: true)),
+                     progress: { _ in
+                         changed.run {
+                             guard let handle = try? FileHandle(forWritingTo: second) else { return }
+                             try? handle.write(contentsOf: Data("NEWER111".utf8))
+                             try? handle.close()
+                         }
+                     })
+
+        XCTAssertTrue(changed.used, "the archive writer reported no progress")
+        XCTAssertFalse(report.succeeded, "\(report.items)")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["x", "y"],
+                       "a file changed after it was recorded was removed")
+        XCTAssertEqual(try String(contentsOf: second, encoding: .utf8), "NEWER111")
+    }
 }
 
 /// Watches a folder and, once an entry has been taken out of it, moves `home` aside, moves the
@@ -178,6 +226,19 @@ private final class RelocationDuringRemoval: @unchecked Sendable {
     func wait() -> Int? {
         done.wait()
         return entriesLeft
+    }
+}
+
+private final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ran = false
+    var used: Bool { lock.lock(); defer { lock.unlock() }; return ran }
+    func run(_ body: () -> Void) {
+        lock.lock()
+        let first = !ran
+        ran = true
+        lock.unlock()
+        if first { body() }
     }
 }
 

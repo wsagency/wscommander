@@ -451,7 +451,8 @@ public struct PaneFileOperations: Sendable {
                         )
                         var outcome: PaneOperationOutcome = commit.created && !skipped ? .completed : .skipped
                         if commit.created && options.moveSources && !skipped,
-                           let failure = removePackedSource(sourceURL, commit: commit, protecting: operation.protectedLocations) {
+                           let failure = removePackedSource(sourceURL, commit: commit, protecting: operation.protectedLocations,
+                                                            ownUnlinks: .init()) {
                             outcome = .failed(failure)
                         }
                         results.append(.init(source: sourceReference,
@@ -472,11 +473,16 @@ public struct PaneFileOperations: Sendable {
                     results.append(.init(source: nil, destination: commit.created ? .local(archiveURL) : nil,
                                          outcome: commit.created ? .completed : .skipped))
                     if commit.created && options.moveSources {
+                        // The sources were all recorded before the archive was written, so two of
+                        // them can be names of one file: what removing one does to it is kept
+                        // for the removal of the other.
+                        let ownUnlinks = LocalFileOperations.OwnUnlinks()
                         for (sourceReference, sourceURL) in zip(operation.sources, sources)
                         where !Self.shouldPreservePackSource(
                             sourceURL, options: options, skippedSymlinks: commit.skippedSymlinks
                         ) {
-                            if let failure = removePackedSource(sourceURL, commit: commit, protecting: operation.protectedLocations) {
+                            if let failure = removePackedSource(sourceURL, commit: commit, protecting: operation.protectedLocations,
+                                                                ownUnlinks: ownUnlinks) {
                                 results.append(.init(source: sourceReference, destination: nil, outcome: .failed(failure)))
                             }
                         }
@@ -668,9 +674,10 @@ public struct PaneFileOperations: Sendable {
     /// checked against the protected locations once more, because its path may name something
     /// else by now, and so is every folder of it that the removal holds open while it empties it.
     private func removeLocalSource(_ url: URL, unchangedSince snapshot: LocalFileOperations.SourceSnapshot,
-                                   protecting protectedLocations: ProtectedLocations?) throws {
+                                   protecting protectedLocations: ProtectedLocations?,
+                                   ownUnlinks: LocalFileOperations.OwnUnlinks = .init()) throws {
         // The engine asks again for the source and for every folder it empties below it.
-        try localEngine.removeSource(url, unchangedSince: snapshot, protecting: protectedLocations)
+        try localEngine.removeSource(url, unchangedSince: snapshot, protecting: protectedLocations, ownUnlinks: ownUnlinks)
     }
 
     /// Removes an extraction's staging folder. An automation API operation removes it like its
@@ -685,10 +692,11 @@ public struct PaneFileOperations: Sendable {
 
     /// Removes a packed source; returns why something of it was kept, or nil.
     private func removePackedSource(_ url: URL, commit: ArchiveCommitResult,
-                                    protecting protectedLocations: ProtectedLocations?) -> String? {
+                                    protecting protectedLocations: ProtectedLocations?,
+                                    ownUnlinks: LocalFileOperations.OwnUnlinks) -> String? {
         guard let snapshot = commit.sourceSnapshots[url] else { return nil }
         do {
-            try removeLocalSource(url, unchangedSince: snapshot, protecting: protectedLocations)
+            try removeLocalSource(url, unchangedSince: snapshot, protecting: protectedLocations, ownUnlinks: ownUnlinks)
             return nil
         } catch {
             return error.localizedDescription
