@@ -600,6 +600,8 @@ final class AutomationHardeningTests: XCTestCase {
         // The one deferred step is the command invocation, and its check travels with it.
         XCTAssertTrue(try body(of: "func runCommand(").contains("AutomationMainTurn.perform(check:"))
         XCTAssertFalse(try body(of: "func submit(").contains("await "), "submit authorizes and enqueues without suspending")
+        // A row control reaches its queue in a later turn, so the authorization goes with it.
+        XCTAssertTrue(try body(of: "func control(").contains("permitted: { (try? authorize()) != nil }"))
     }
 
     /// A Trash or delete confirmation can stay open for a long time. When the user finally

@@ -2349,6 +2349,21 @@ private final class AppKitSmoke {
         ))
         let pending = try await value("operation.copy", ["sources": [local(bulk)], "destination": local(output)])
         guard let pendingID = pending["operationId"]?.stringValue else { throw smokeFailure("The bulk copy returned no id.") }
+        // A control whose request loses its standing after the authorized turn, before the
+        // control reaches the queue, changes nothing there.
+        guard let pendingUUID = UUID(uuidString: pendingID) else { throw smokeFailure("The bulk copy id is not a UUID.") }
+        let controlStanding = Standing()
+        DispatchQueue.main.async { controlStanding.allowed = false }
+        do {
+            _ = try await controller.control(pendingUUID, action: .pause, authorize: {
+                guard controlStanding.allowed else { throw AutomationError(.permissionDenied, "revoked before the control reached the queue") }
+            })
+            throw smokeFailure("operation.control paused an operation although its permission was withdrawn before the control reached the queue.")
+        } catch let error as AutomationError where error.code == .permissionDenied {}
+        let unpaused = try await value("operation.status", ["operationId": .string(pendingID)])
+        guard unpaused["state"] == "running" || unpaused["state"] == "queued" else {
+            throw smokeFailure("A refused pause left the operation \(unpaused["state"]?.stringValue ?? "?").")
+        }
         let control = try await value("operation.control", ["operationId": .string(pendingID), "action": "cancel"])
         guard control["accepted"] == true else { throw smokeFailure("operation.control did not accept the cancellation.") }
         let cancelled = try await finished(pendingID)
@@ -2356,7 +2371,7 @@ private final class AppKitSmoke {
         guard cancelled["state"] == "cancelled", copiedParts < 64 else {
             throw smokeFailure("The bulk copy was not cancelled: \(cancelled.serializedString), \(copiedParts) parts copied.")
         }
-        print("SMOKE ASSERT PASS: operation.control cancelled a pending copy (\(copiedParts) of 64 parts copied)")
+        print("SMOKE ASSERT PASS: a pause withdrawn before it reached the queue was refused; operation.control cancelled a pending copy (\(copiedParts) of 64 parts copied)")
 
         // 9. Every call is in the audit log; turning the API off removes the endpoint and the indicator.
         let entries = controller.auditLog.entries

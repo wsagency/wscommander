@@ -364,13 +364,15 @@ final class AutomationController: AutomationHost {
         try readyApp().operationPresenter.automationOperations
     }
 
-    func control(_ id: UUID, action: AutomationOperationAction, authorize: AutomationAuthorization) async throws -> Bool {
+    func control(_ id: UUID, action: AutomationOperationAction, authorize: @escaping AutomationAuthorization) async throws -> Bool {
         let presenter = try readyApp().operationPresenter
-        // The row changes in this turn (Paused, Cancelled, removed), before the first suspension
-        // inside `controlOperation`; the queue is told afterwards, in order with the row's
-        // other controls.
+        // The row changes in this turn. The queue is told in a later one, in order with the
+        // row's enqueue and its earlier controls, and the request is asked again there: a
+        // request that lost its standing in between changes nothing in the queue.
         try authorize()
-        return await presenter.controlOperation(id, action: action)
+        let accepted = await presenter.controlOperation(id, action: action, permitted: { (try? authorize()) != nil })
+        if !accepted { try authorize() }
+        return accepted
     }
 
     func commands() async throws -> [AutomationCommandInfo] {

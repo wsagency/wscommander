@@ -649,8 +649,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     /// Pauses or resumes one operation; the task reports whether its queue accepted the control.
+    /// `permitted` (automation API controls) is asked again in the turn that sends the control
+    /// to the queue, which can be later than this call; a refusal puts the row back.
     @discardableResult
-    private func setRow(_ id: UUID, paused: Bool) -> Task<Bool, Never>? {
+    private func setRow(_ id: UUID, paused: Bool, permitted: (() -> Bool)? = nil) -> Task<Bool, Never>? {
         guard let index = rows.firstIndex(where: { $0.id == id }), let queueID = rows[index].queueID else { return nil }
         let row = rows[index]
         let shouldResume = !paused
@@ -658,6 +660,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         if row.state != .queued { rows[index].state = shouldResume ? .running : .paused }
         updateQueueUI()
         return enqueueSequencer.control(queueID) { [self] in
+            if let permitted, !permitted() {
+                if let index = rows.firstIndex(where: { $0.id == id }) { rows[index].individuallyPaused = row.individuallyPaused }
+                await refreshQueueSnapshot()
+                return false
+            }
             let accepted: Bool?
             if row.usesPaneQueue {
                 if shouldResume { accepted = await paneQueue?.resume(queueID) }
@@ -677,7 +684,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     @discardableResult
-    private func cancelRow(_ id: UUID) -> Task<Bool, Never>? {
+    private func cancelRow(_ id: UUID, permitted: (() -> Bool)? = nil) -> Task<Bool, Never>? {
         guard let index = rows.firstIndex(where: { $0.id == id }),
               let queueID = rows[index].queueID, !rows[index].cancelRequested else { return nil }
         // Operations run one at a time, so only a started operation can be waiting on a conflict.
@@ -688,6 +695,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         updateQueueUI()
         let usesPaneQueue = rows[index].usesPaneQueue
         return enqueueSequencer.control(queueID) { [self] in
+            if let permitted, !permitted() {
+                if let index = rows.firstIndex(where: { $0.id == id }) { rows[index].cancelRequested = false }
+                await refreshQueueSnapshot()
+                return false
+            }
             let accepted = usesPaneQueue ? await paneQueue?.cancel(queueID) : await queue.cancel(queueID)
             await refreshQueueSnapshot()
             return accepted ?? false
@@ -701,7 +713,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     /// Removes a still-queued operation; the task reports whether it was removed.
     @discardableResult
-    private func removeQueuedRow(_ id: UUID) -> Task<Bool, Never>? {
+    private func removeQueuedRow(_ id: UUID, permitted: (() -> Bool)? = nil) -> Task<Bool, Never>? {
         guard let index = rows.firstIndex(where: { $0.id == id }),
               let queueID = rows[index].queueID, rows[index].state == .queued else { return nil }
         // An operation whose enqueue has not begun is dropped now, before it reaches its queue.
@@ -711,6 +723,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
         let usesPaneQueue = rows[index].usesPaneQueue
         let removal = enqueueSequencer.control(queueID) { [self] in
+            if let permitted, !permitted() { return false }
             if usesPaneQueue { return await paneQueue?.removeQueued(queueID) ?? false }
             return await queue.removeQueued(queueID)
         }
@@ -730,20 +743,23 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
     }
 
-    /// Applies an Operations-row control on behalf of the automation API, under the rules of the row's buttons.
-    func controlOperation(_ id: UUID, action: AutomationOperationAction) async -> Bool {
+    /// Applies an Operations-row control on behalf of the automation API, under the rules of the
+    /// row's buttons. The caller has authorized the request in this turn; a control reaches its
+    /// queue in a later turn, in order with the row's enqueue and earlier controls, and
+    /// `permitted` is asked again there, directly before the queue is told.
+    func controlOperation(_ id: UUID, action: AutomationOperationAction, permitted: @escaping () -> Bool) async -> Bool {
         guard let row = rows.first(where: { $0.id == id }) else { return false }
         switch action {
         case .pause, .resume:
             guard row.hasUnfinishedWork, row.state == .running || row.state == .paused || row.state == .queued else { return false }
             let isPaused = row.state == .paused || row.individuallyPaused
             if isPaused == (action == .pause) { return true }
-            return await setRow(id, paused: action == .pause)?.value ?? false
+            return await setRow(id, paused: action == .pause, permitted: permitted)?.value ?? false
         case .cancel:
             guard row.hasUnfinishedWork else { return false }
-            return await cancelRow(id)?.value ?? false
+            return await cancelRow(id, permitted: permitted)?.value ?? false
         case .remove:
-            return await removeQueuedRow(id)?.value ?? false
+            return await removeQueuedRow(id, permitted: permitted)?.value ?? false
         }
     }
 

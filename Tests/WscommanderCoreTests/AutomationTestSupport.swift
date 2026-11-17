@@ -183,7 +183,7 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
         return live
     }
 
-    func control(_ id: UUID, action: AutomationOperationAction, authorize: AutomationAuthorization) async throws -> Bool {
+    func control(_ id: UUID, action: AutomationOperationAction, authorize: @escaping AutomationAuthorization) async throws -> Bool {
         try authorize()
         try record("control:\(action.rawValue)")
         return true

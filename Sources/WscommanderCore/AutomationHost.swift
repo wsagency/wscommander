@@ -375,8 +375,9 @@ public protocol AutomationHost: AnyObject, Sendable {
     func submit(_ submission: AutomationSubmission, confirmation: AutomationConfirmation?, client: String,
                 events: AutomationOperationEvents) async throws
     func liveOperations() async throws -> [AutomationLiveOperation]
-    /// `authorize` is called immediately before the queue row is changed.
-    func control(_ id: UUID, action: AutomationOperationAction, authorize: AutomationAuthorization) async throws -> Bool
+    /// `authorize` is called immediately before the queue row is changed, and again in the turn
+    /// that sends the control to the queue.
+    func control(_ id: UUID, action: AutomationOperationAction, authorize: @escaping AutomationAuthorization) async throws -> Bool
     func commands() async throws -> [AutomationCommandInfo]
     /// `authorize` is called in the main-thread turn that invokes the command, directly before
     /// the invocation. Returns once the command has been invoked or refused, without waiting
