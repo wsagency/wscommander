@@ -294,6 +294,61 @@ final class FTPClientTests: XCTestCase {
         }
     }
 
+    func testRenameRefusesAnExistingDestinationWithoutSendingRNTO() async throws {
+        let server = try ScriptedFTPServer(files: ["/old.txt": Data("old".utf8), "/kept.txt": Data("kept".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+        defer { Task { await client.disconnect() } }
+
+        do {
+            try await client.rename(from: "/old.txt", to: "/kept.txt")
+            XCTFail("a rename onto an existing remote file must be refused")
+        } catch {
+            XCTAssertEqual(error as? RemoteFileSystemError, .conflict("/kept.txt"))
+        }
+        XCTAssertEqual(server.file(at: "/kept.txt"), Data("kept".utf8), "the existing file keeps its bytes")
+        XCTAssertEqual(server.file(at: "/old.txt"), Data("old".utf8))
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNFR") || $0.hasPrefix("RNTO") })
+    }
+
+    func testPaneRenameOntoAnExistingFTPFileGoesThroughConflictResolution() async throws {
+        let server = try ScriptedFTPServer(files: ["/old.txt": Data("old".utf8), "/kept.txt": Data("kept".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                              tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                  credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+        defer { Task { await provider.disconnect(profileID: "profile") } }
+        let operations = PaneFileOperations(remote: provider)
+        let rename = PaneOperation.rename(.remote(profileID: "profile", path: "/old.txt"), to: "kept.txt")
+        let asked = AskedConflicts()
+
+        let skipped = await operations.perform(rename, resolveConflict: { conflict in
+            await asked.add(conflict)
+            return .skip
+        })
+        XCTAssertEqual(skipped.items.map(\.outcome), [.skipped])
+        let conflicts = await asked.conflicts
+        XCTAssertEqual(conflicts.map(\.destination), [.remote(profileID: "profile", path: "/kept.txt")])
+        XCTAssertEqual(server.file(at: "/kept.txt"), Data("kept".utf8))
+        XCTAssertEqual(server.file(at: "/old.txt"), Data("old".utf8))
+
+        // The queue's default answer, and a client's "skip" policy, never reach RNTO either.
+        let cancelled = await operations.perform(rename)
+        XCTAssertTrue(cancelled.wasCancelled)
+        let preset = await operations.perform(rename.withConflictPolicy(.skip), resolveConflict: { _ in .replace })
+        XCTAssertEqual(preset.items.map(\.outcome), [.skipped])
+        XCTAssertEqual(server.file(at: "/kept.txt"), Data("kept".utf8))
+        XCTAssertFalse(server.commands.contains { $0.hasPrefix("RNTO") })
+
+        let replaced = await operations.perform(rename, resolveConflict: { _ in .replace })
+        XCTAssertEqual(replaced.items.map(\.outcome), [.completed])
+        XCTAssertEqual(server.file(at: "/kept.txt"), Data("old".utf8), "only the user's Overwrite replaces the file")
+        XCTAssertNil(server.file(at: "/old.txt"))
+    }
+
     private func makeClient(port: UInt16) throws -> FTPClient {
         FTPClient(
             profile: RemoteConnectionProfile(
@@ -308,6 +363,11 @@ final class FTPClientTests: XCTestCase {
         )
     }
 }
+private actor AskedConflicts {
+    private(set) var conflicts: [PaneFileConflict] = []
+    func add(_ conflict: PaneFileConflict) { conflicts.append(conflict) }
+}
+
 private actor AsyncSignal {
     private var continuation: CheckedContinuation<Void, Never>?
     private var isSignalled = false

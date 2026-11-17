@@ -571,9 +571,12 @@ public final class AutomationDispatcher: @unchecked Sendable {
         case .operationRename:
             let source = try parameters.reference("path")!
             let newName = try parameters.name("newName")!
+            let policy = parameters.conflictPolicy()
+            try checkConflictPolicy(policy)
             try await checkSources([source], at: "params.path")
             try refuseProtected([source], at: "params.path")
-            return try await submit(kind: "rename", .pane(.rename(source, to: newName)), title: title("rename", [source]),
+            let operation = PaneOperation.rename(source, to: newName).withConflictPolicy(policy)
+            return try await submit(kind: "rename", .pane(operation), title: title("rename", [source]),
                                     itemCount: 1, confirmation: nil, session: session)
 
         case .operationMkdir:

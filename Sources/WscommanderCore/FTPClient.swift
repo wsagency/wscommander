@@ -309,7 +309,10 @@ public actor FTPClient: RemoteFileSystem {
         }
     }
 
-    /// Renames a remote path.
+    /// Renames a remote path without replacing an existing destination. FTP has no exclusive
+    /// rename and most servers let RNTO overwrite, so the destination is looked up first and an
+    /// occupied name is a conflict; a lookup that fails ends the rename. A file created on the
+    /// server between the lookup and RNTO can still be replaced.
     public func rename(from sourcePath: String, to destinationPath: String) async throws {
         await acquireOperation()
         defer { releaseOperation() }
@@ -320,6 +323,10 @@ public actor FTPClient: RemoteFileSystem {
             let resolvedDestination = Self.resolve(destinationPath, relativeTo: profile.initialPath)
             let safeSource = try Self.safeArgument(resolvedSource)
             let safeDestination = try Self.safeArgument(resolvedDestination)
+            guard resolvedSource != resolvedDestination else { return }
+            if try await renameDestinationExists(safeDestination) {
+                throw RemoteFileSystemError.conflict(resolvedDestination)
+            }
             let fromReply = try await sendCommand("RNFR \(safeSource)")
             try Self.require(fromReply, accepted: [350], path: resolvedSource)
             let toReply = try await sendCommand("RNTO \(safeDestination)")
@@ -536,6 +543,24 @@ public actor FTPClient: RemoteFileSystem {
         }
         try Self.require(reply, accepted: [213], path: path)
         return false
+    }
+
+    /// Whether a rename's new name is taken. Without SIZE only the listing can answer, and
+    /// servers commonly leave dot files out of it, so such a name is refused instead of risked.
+    private func renameDestinationExists(_ path: String) async throws -> Bool {
+        let reply = try await sendCommand("SIZE \(path)")
+        if reply.code == 213 { return true }
+        let name = (path as NSString).lastPathComponent
+        if reply.code != 550 {
+            guard [500, 502, 504].contains(reply.code) else {
+                throw FTPReplyError(code: reply.code, message: reply.text, path: path)
+            }
+            if name.hasPrefix(".") {
+                throw RemoteFileSystemError.unsupported(String(localized: "This server cannot confirm that “\(name)” is unused, so nothing was renamed.", bundle: .main, comment: "FTP error when the server offers no way to check a rename's new name."))
+            }
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        return try await listEntries(path: parent.isEmpty ? "." : parent).contains { $0.name == name }
     }
 
     private func listEntries(path: String) async throws -> [RemoteEntry] {

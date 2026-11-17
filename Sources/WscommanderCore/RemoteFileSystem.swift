@@ -260,7 +260,8 @@ public protocol RemoteFileSystem: Sendable {
     /// Deletes a remote file or an empty remote directory.
     func delete(path: String, isDirectory: Bool) async throws
 
-    /// Renames a remote path.
+    /// Renames a remote path. An existing destination is never replaced: it is reported as
+    /// `RemoteFileSystemError.conflict`.
     func rename(from sourcePath: String, to destinationPath: String) async throws
 
     /// Closes the remote control connection.

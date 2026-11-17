@@ -210,12 +210,46 @@ public struct PaneFileOperations: Sendable {
                 switch source {
                 case .local(let url):
                     let target = url.deletingLastPathComponent().appendingPathComponent(name)
-                    try FileManager.default.moveItem(at: url, to: target)
-                    results.append(.init(source: source, destination: .local(target), outcome: .completed))
+                    // The same engine path as a same-folder move: an occupied name is a conflict, a
+                    // folder merges into an existing folder, and Overwrite never removes a folder.
+                    let report = await configuredLocalOperations(operation.settings).perform(
+                        .moveItem(source: url, destination: target),
+                        resolveConflict: { await resolveConflict(PaneFileConflict($0)) }, progress: { _ in }
+                    )
+                    try check(report)
+                    let item = report.items.first
+                    results.append(.init(source: source, destination: item?.destination.map(PaneEntryReference.local) ?? .local(target),
+                                         outcome: item?.outcome == .skipped ? .skipped : .completed))
                 case .remote(let id, let path):
-                    let target = (path as NSString).deletingLastPathComponent + "/" + name
-                    try await remoteFileSystem(id).rename(from: path, to: target)
-                    results.append(.init(source: source, destination: .remote(profileID: id, path: target), outcome: .completed))
+                    let target = Self.join((path as NSString).deletingLastPathComponent, name)
+                    let destination = PaneEntryReference.remote(profileID: id, path: target)
+                    guard target != path else {
+                        results.append(.init(source: source, destination: source, outcome: .completed))
+                        break
+                    }
+                    let fileSystem = try await remoteFileSystem(id)
+                    do {
+                        try await fileSystem.rename(from: path, to: target)
+                    } catch RemoteFileSystemError.conflict {
+                        switch await resolveConflict(PaneFileConflict(source: source, destination: destination)) {
+                        case .skip, .skipAll, .keepBoth, .keepBothAll:
+                            results.append(.init(source: source, destination: nil, outcome: .skipped))
+                        case .replace, .replaceAll, .replaceAllOlder:
+                            // No provider renames over an existing entry in one step, so the approved
+                            // file is removed first. A folder is never removed to make room.
+                            let occupant = try await fileSystem.list(path: (target as NSString).deletingLastPathComponent)
+                                .first { $0.name == name }
+                            guard let occupant, !occupant.isDirectory else {
+                                throw PaneOperationFailure.failed(String(localized: "“\(name)” is a folder or could not be checked, so it was not replaced. Delete it first, or choose another name.", bundle: .main, comment: "Pane operation error when a remote rename would replace a folder."))
+                            }
+                            try await fileSystem.delete(path: target, isDirectory: false)
+                            try await fileSystem.rename(from: path, to: target)
+                        case .cancelRemaining: throw CancellationError()
+                        }
+                    }
+                    if !results.contains(where: { $0.source == source }) {
+                        results.append(.init(source: source, destination: destination, outcome: .completed))
+                    }
                 case .archive(let archiveURL, let sourcePath):
                     let format = try await writableArchiveFormat(at: archiveURL)
                     let entries = try archiveMutationEntryMap(at: archiveURL, format: format)
