@@ -422,29 +422,44 @@ public struct LocalFileOperations: FileOperations {
     private let operationSettings: OperationSettings
     /// Names that a caller's wider batch writes into the destination directory.
     private let batchReservedNames: Set<String>
+    /// Set for automation API operations: a source that is about to be renamed, moved away, or
+    /// removed is checked against these locations immediately before each of those steps.
+    private let protectedLocations: ProtectedLocations?
     private let conflictResolutionGate = ConflictResolutionGate()
 
     public init(capabilities: any FileSystemCapabilities = DarwinFileSystemCapabilities()) {
         self.capabilities = capabilities
         operationSettings = .init()
         batchReservedNames = []
+        protectedLocations = nil
     }
 
-    private init(capabilities: any FileSystemCapabilities, settings: OperationSettings, batchReservedNames: Set<String>) {
+    private init(capabilities: any FileSystemCapabilities, settings: OperationSettings, batchReservedNames: Set<String>,
+                 protectedLocations: ProtectedLocations?) {
         self.capabilities = capabilities
         operationSettings = settings
         self.batchReservedNames = batchReservedNames
+        self.protectedLocations = protectedLocations
     }
 
     func withSettings(_ settings: OperationSettings) -> LocalFileOperations {
-        LocalFileOperations(capabilities: capabilities, settings: settings, batchReservedNames: batchReservedNames)
+        LocalFileOperations(capabilities: capabilities, settings: settings, batchReservedNames: batchReservedNames,
+                            protectedLocations: protectedLocations)
     }
 
     /// Keep Both names also avoid `names`, which other items of the caller's batch
     /// write into the same destination directory through separate `perform` calls.
     func reservingNames(_ names: Set<String>) -> LocalFileOperations {
         LocalFileOperations(capabilities: capabilities, settings: operationSettings,
-                            batchReservedNames: Set(names.map(foldedName)))
+                            batchReservedNames: Set(names.map(foldedName)), protectedLocations: protectedLocations)
+    }
+
+    /// Checks every move or rename source against `protectedLocations` again immediately before
+    /// it is renamed, moved away, or removed, because a path can come to name a protected folder
+    /// while the operation waits for a conflict decision.
+    func protecting(_ protectedLocations: ProtectedLocations?) -> LocalFileOperations {
+        LocalFileOperations(capabilities: capabilities, settings: operationSettings,
+                            batchReservedNames: batchReservedNames, protectedLocations: protectedLocations)
     }
 
     public func perform(
@@ -690,6 +705,7 @@ public struct LocalFileOperations: FileOperations {
                 }
                 if isCaseOnlyRename {
                     do {
+                        try protectedLocations?.validate(source)
                         try renameCaseOnly(source, to: destination)
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                     } catch let failure as PartialCaseRenameFailure {
@@ -822,6 +838,7 @@ public struct LocalFileOperations: FileOperations {
                 }
                 if sourceVolume == destinationVolume {
                     if replacementDestination != nil {
+                        try protectedLocations?.validate(source)
                         if let backup = try moveReplacingDestination(source, to: destination, expected: replacedDestinationInfo) {
                             return FileOperationItemResult(
                                 source: source,
@@ -831,6 +848,7 @@ public struct LocalFileOperations: FileOperations {
                         }
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                     }
+                    try protectedLocations?.validate(source)
                     let renamed = renameExclusive(source, to: destination)
                     if renamed == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
                     if errno != EXDEV { throw CorePOSIXError(code: errno, path: destination.path) }
@@ -838,6 +856,7 @@ public struct LocalFileOperations: FileOperations {
                 var bytesCopied: Int64 = 0
                 let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 let copied: CopiedEntry
+                try protectedLocations?.validate(source)
                 do {
                     let throttle = CopyProgressThrottle(completedItems: completedItems, totalItems: totalItems, currentPath: source.path, progress: progress)
                     let moveSourceInfo = try sourceInfo ?? fileStat(source)
@@ -877,6 +896,7 @@ public struct LocalFileOperations: FileOperations {
                 var retained: [String] = []
                 var hardLinks = HardLinkRemovals()
                 do {
+                    try protectedLocations?.validate(source)
                     let sourceParent = try openDirectory(source.deletingLastPathComponent())
                     defer { _ = Darwin.close(sourceParent) }
                     try removeCopiedEntry(copied, named: source.lastPathComponent, in: sourceParent, url: source,
@@ -1722,6 +1742,8 @@ extension LocalFileOperations {
         let state: MergeState
         let resolve: @Sendable (FileConflict) async -> ConflictResolution
         let progress: @Sendable (Int64) -> Void
+        /// Throws when the merged source has become a protected location (automation API moves).
+        let checkSource: () throws -> Void
     }
 
     /// Merges a directory into an existing directory: absent entries are transferred,
@@ -1755,15 +1777,19 @@ extension LocalFileOperations {
             guard Darwin.fstat(sourceDirectory, &opened) == 0, sameIdentity(opened, sourceInfo) else {
                 throw OperationFailure.sourceChanged(source.path)
             }
+            let protected = isMove ? protectedLocations : nil
+            try protected?.validate(source)
             let context = MergeContext(isMove: isMove, sameVolume: sameVolume, coordinatesReads: coordinatesReads,
                                        copy: copy, state: state,
-                                       resolve: resolveConflict, progress: { throttle.report(bytesCopied: $0) })
+                                       resolve: resolveConflict, progress: { throttle.report(bytesCopied: $0) },
+                                       checkSource: { try protected?.validate(source) })
             try await withTaskCancellationHandler {
                 try await mergeContents(of: source, sourceDirectory, into: destination, destinationDirectory, context: context)
             } onCancel: {
                 copy.cancellation.cancel()
             }
             throttle.finish()
+            try protected?.validate(source)
             if isMove && !removeEmptySourceDirectory(source, expected: sourceInfo) && state.skipped == 0
                 && state.retained.isEmpty {
                 // Nothing was skipped, so the source root holds entries that appeared during the move.
@@ -1898,6 +1924,7 @@ extension LocalFileOperations {
             try await mergeContents(of: childSource, childSourceDirectory,
                                     into: childDestination, childDestinationDirectory, context: context)
             if context.isMove {
+                try context.checkSource()
                 // rmdir semantics: a directory that still holds skipped entries stays.
                 var current = stat()
                 if child.name.withCString({ Darwin.fstatat(sourceDirectory, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0,
@@ -1917,6 +1944,7 @@ extension LocalFileOperations {
         let childSource = source.appendingPathComponent(child.name)
         let output = destination.appendingPathComponent(name)
         if context.isMove && context.sameVolume {
+            try context.checkSource()
             let renamed = child.name.withCString { sourceName in
                 name.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
             }
@@ -1958,6 +1986,7 @@ extension LocalFileOperations {
         let stagedName = stagingSibling(for: childDestination).lastPathComponent
         let removeStaged = { _ = stagedName.withCString { Darwin.unlinkat(destinationDirectory, $0, 0) } }
         if context.isMove && context.sameVolume {
+            try context.checkSource()
             let staged = child.name.withCString { sourceName in
                 stagedName.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
             }
@@ -2050,6 +2079,7 @@ extension LocalFileOperations {
         guard context.isMove else { return }
         try context.copy.cancellation.check()
         do {
+            try context.checkSource()
             try removeCopiedEntry(copied, named: child.name, in: sourceDirectory, url: source.appendingPathComponent(child.name),
                                   retained: &context.state.retained, hardLinks: &context.state.hardLinks)
         }

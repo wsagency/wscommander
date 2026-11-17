@@ -233,8 +233,9 @@ public struct PaneFileOperations: Sendable {
                     try operation.protectedLocations?.validate(url)
                     let target = url.deletingLastPathComponent().appendingPathComponent(name)
                     // An occupied name is always a conflict and is never merged into. Only a file
-                    // renamed onto a file may overwrite.
-                    let report = await configuredLocalOperations(operation.settings).perform(
+                    // renamed onto a file may overwrite; the engine checks the source against the
+                    // protected locations again right before it renames.
+                    let report = await configuredLocalOperations(operation.settings, protecting: operation.protectedLocations).perform(
                         .rename(source: url, destination: target),
                         resolveConflict: { await resolveConflict(PaneFileConflict($0)) }, progress: { _ in }
                     )
@@ -400,7 +401,9 @@ public struct PaneFileOperations: Sendable {
                         let skipped = Self.shouldPreservePackSource(
                             sourceURL, options: options, skippedSymlinks: commit.skippedSymlinks
                         )
-                        if commit.created && options.moveSources && !skipped { try await delete(sourceReference) }
+                        if commit.created && options.moveSources && !skipped {
+                            try await delete(sourceReference, protecting: operation.protectedLocations)
+                        }
                         results.append(.init(source: sourceReference,
                                              destination: commit.created ? .local(archiveURL) : nil,
                                              outcome: commit.created && !skipped ? .completed : .skipped))
@@ -421,7 +424,7 @@ public struct PaneFileOperations: Sendable {
                         where !Self.shouldPreservePackSource(
                             sourceURL, options: options, skippedSymlinks: commit.skippedSymlinks
                         ) {
-                            try await delete(sourceReference)
+                            try await delete(sourceReference, protecting: operation.protectedLocations)
                         }
                     }
                     results.append(.init(source: nil, destination: commit.created ? .local(archiveURL) : nil,
@@ -463,18 +466,18 @@ public struct PaneFileOperations: Sendable {
                     let target = try await copy(
                         source, destination: targetDestination, settings: operation.settings,
                         conflict: resolveConflict, unpackOptions: unpackOptions, move: operation.kind == .move,
-                        batchNames: batchNames, targetName: targetName
+                        batchNames: batchNames, targetName: targetName, protecting: operation.protectedLocations
                     ) { transferred in
                         progress(reporter.transferred(transferred, index: index, path: label(source)))
                     }
                     if target.skipped {
                         results.append(.init(source: source, destination: nil, outcome: .skipped))
                     } else {
-                        results.append(.init(source: source, destination: target.reference, outcome: .completed))
                         if case .move = operation.kind, !target.sourceHandled, target.fullyTransferred {
                             // Cross-provider moves are copy-then-delete; source deletion occurs only after a completed copy.
-                            try await delete(source)
+                            try await delete(source, protecting: operation.protectedLocations)
                         }
+                        results.append(.init(source: source, destination: target.reference, outcome: .completed))
                     }
                     progress(reporter.completed(index: index + 1, path: label(source)))
                 }
@@ -796,9 +799,9 @@ public struct PaneFileOperations: Sendable {
         /// conflict inside a merged folder), so a move must keep the source.
         var fullyTransferred = true
     }
-    private func configuredLocalOperations(_ settings: OperationSettings,
-                                           reserving names: Set<String> = []) -> any FileOperations {
-        (local as? LocalFileOperations)?.withSettings(settings).reservingNames(names) ?? local
+    private func configuredLocalOperations(_ settings: OperationSettings, reserving names: Set<String> = [],
+                                           protecting protectedLocations: ProtectedLocations? = nil) -> any FileOperations {
+        (local as? LocalFileOperations)?.withSettings(settings).reservingNames(names).protecting(protectedLocations) ?? local
     }
     private static func conflictInfo(_ entry: RemoteEntry) -> ConflictItemInfo {
         ConflictItemInfo(isDirectory: entry.isDirectory, size: entry.isDirectory ? nil : entry.size.map { Int64(clamping: $0) },
@@ -816,6 +819,7 @@ public struct PaneFileOperations: Sendable {
         move: Bool = false,
         batchNames: Set<String> = [],
         targetName: String? = nil,
+        protecting protectedLocations: ProtectedLocations? = nil,
         progress: @escaping @Sendable (UInt64) -> Void
     ) async throws -> CopyResult {
         let localOperations = configuredLocalOperations(settings)
@@ -836,7 +840,7 @@ public struct PaneFileOperations: Sendable {
             case (false, _): op = .copyItem(source: sourceURL, destination: target)
             case (true, _): op = .moveItem(source: sourceURL, destination: target)
             }
-            let report = await configuredLocalOperations(settings, reserving: batchNames).perform(op, resolveConflict: { fileConflict in
+            let report = await configuredLocalOperations(settings, reserving: batchNames, protecting: protectedLocations).perform(op, resolveConflict: { fileConflict in
                 await conflict(PaneFileConflict(fileConflict))
             }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
             try check(report)
@@ -968,9 +972,13 @@ public struct PaneFileOperations: Sendable {
         // list() creates/obtains the session lazily; a zero-side-effect profile handshake is not exposed.
         return try await remote.sessionForOperation(profileID: id, profile: profile)
     }
-    private func delete(_ source: PaneEntryReference) async throws {
+    /// Removes a move or pack source after its copy completed. A local source is checked against
+    /// the protected locations once more, because its path may name something else by now.
+    private func delete(_ source: PaneEntryReference, protecting protectedLocations: ProtectedLocations?) async throws {
         switch source {
-        case .local(let url): try FileManager.default.removeItem(at: url)
+        case .local(let url):
+            try protectedLocations?.validate(url)
+            try FileManager.default.removeItem(at: url)
         case .remote(let id, let path):
             let parent = (path as NSString).deletingLastPathComponent; let name = (path as NSString).lastPathComponent
             let item = try await remoteFileSystem(id).list(path: parent).first { $0.name == name }

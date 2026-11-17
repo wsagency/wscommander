@@ -241,6 +241,91 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.right.appendingPathComponent("item").path))
     }
 
+    /// Queues `method` for `<scratch>/work/item`, then runs it with a resolver that turns
+    /// `<scratch>/work` into a link to Home's parent before it answers Keep Both.
+    private func runWhileThePathBecomesHome(_ method: AutomationMethod, _ params: (JSONValue) -> JSONValue) async throws {
+        permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
+        let work = fixture.root.appendingPathComponent("work", isDirectory: true)
+        let item = work.appendingPathComponent("item", isDirectory: true)
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        try Data("occupied".utf8).write(to: work.appendingPathComponent("taken"))
+        try Data("occupied".utf8).write(to: fixture.right.appendingPathComponent("item"))
+        let queued = await call(method, params(local(item)))
+        XCTAssertNotNil(queued.value, String(describing: queued.errorMessage))
+
+        let asked = ConflictLog()
+        let report = await paneOperations.perform(try lastPaneOperation(), resolveConflict: { [self] conflict in
+            asked.add(conflict)
+            _ = try? redirectWorkFolderToHome()
+            return .keepBoth
+        })
+        XCTAssertEqual(asked.conflicts.count, 1, "the operation reached its conflict decision")
+        guard case .failed(let reason)? = report.items.first?.outcome else {
+            return XCTFail("\(method.rawValue) ran against Home: \(report.items)")
+        }
+        XCTAssertTrue(reason.contains("home folder"), reason)
+        XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("document.txt"), encoding: .utf8), "keep")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.root.appendingPathComponent("real").path), ["item"])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.right.path), ["item"])
+        XCTAssertEqual(try String(contentsOf: fixture.right.appendingPathComponent("item"), encoding: .utf8), "occupied")
+    }
+
+    /// The reviewed case: the source's parent became a link to Home's parent while the conflict
+    /// sheet was open, and Keep Both then renamed Home.
+    func testAPathThatBecomesHomeDuringAConflictWaitIsNotRenamed() async throws {
+        try await runWhileThePathBecomesHome(.operationRename) { ["path": $0, "newName": "taken"] }
+    }
+
+    func testAPathThatBecomesHomeDuringAConflictWaitIsNotMoved() async throws {
+        let destination = local(fixture.right)
+        try await runWhileThePathBecomesHome(.operationMove) { ["sources": [$0], "destination": destination] }
+    }
+
+    func testACrossVolumeMoveChecksProtectedLocationsBeforeItRemovesTheSource() async throws {
+        permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
+        let item = fixture.root.appendingPathComponent("work/item", isDirectory: true)
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        let move = await call(.operationMove, ["sources": [local(item)], "destination": local(fixture.right)])
+        XCTAssertNotNil(move.value, String(describing: move.errorMessage))
+        let operation = try lastPaneOperation()
+
+        // The first progress report comes after the pane layer's own check and before the copy.
+        let redirected = ConflictLog()
+        let crossVolume = PaneFileOperations(local: LocalFileOperations(capabilities: OtherVolumeCapabilities(prefix: fixture.right.path)),
+                                             remote: RemotePaneLocationProvider(profiles: []))
+        let report = await crossVolume.perform(operation, progress: { [self] _ in
+            guard redirected.conflicts.isEmpty else { return }
+            redirected.add(PaneFileConflict(source: nil, destination: .local(item)))
+            _ = try? redirectWorkFolderToHome()
+        })
+        guard case .failed(let reason)? = report.items.first?.outcome else { return XCTFail("Home was moved away: \(report.items)") }
+        XCTAssertTrue(reason.contains("home folder"), reason)
+        XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("document.txt"), encoding: .utf8), "keep")
+    }
+
+    func testAMoveToAnotherProviderChecksProtectedLocationsBeforeItDeletesTheSource() async throws {
+        permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
+        let item = fixture.root.appendingPathComponent("work/item", isDirectory: true)
+        try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
+        host.profiles = [AutomationRemoteProfile(id: "srv", protocolName: "sftp", host: "example.invalid", port: 22,
+                                                 username: "u", isConnected: true)]
+        host.listings[FakeAutomationHost.key(.remote(profileID: "srv", path: "/"))] = []
+        let move = await call(.operationMove, ["sources": [local(item)],
+                                               "destination": ["type": "remote", "profile": "srv", "path": "/"]])
+        XCTAssertNotNil(move.value, String(describing: move.errorMessage))
+        let operation = try lastPaneOperation()
+
+        // The upload finishes, and by then the source path names Home.
+        let remote = UploadHookFileSystem { [self] in _ = try? redirectWorkFolderToHome() }
+        let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)
+        let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in remote }))
+        let report = await operations.perform(operation)
+        XCTAssertEqual(report.items.count, 1, "\(report.items)")
+        guard case .failed(let reason)? = report.items.first?.outcome else { return XCTFail("Home was deleted: \(report.items)") }
+        XCTAssertTrue(reason.contains("home folder"), reason)
+        XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("document.txt"), encoding: .utf8), "keep")
+    }
+
     func testTrashChecksProtectedLocationsAgainWhenItRuns() async throws {
         let item = fixture.root.appendingPathComponent("work/item", isDirectory: true)
         try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)
@@ -517,6 +602,31 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), target.path)
         XCTAssertFalse(FileManager.default.fileExists(atPath: link.appendingPathExtension("1").path))
     }
+}
+
+/// Reports the folder `prefix` as a different volume, so a move into it copies and then removes.
+private struct OtherVolumeCapabilities: FileSystemCapabilities {
+    let prefix: String
+    func volumeIdentifier(for url: URL) throws -> UInt64 { url.path == prefix || url.path.hasPrefix(prefix + "/") ? 2 : 1 }
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool { false }
+}
+
+/// A remote that accepts every upload and runs a hook when one has finished.
+private actor UploadHookFileSystem: RemoteFileSystem {
+    private let afterUpload: @Sendable () -> Void
+    init(afterUpload: @escaping @Sendable () -> Void) { self.afterUpload = afterUpload }
+    func list(path: String) async throws -> [RemoteEntry] { [] }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        afterUpload()
+        return .completed
+    }
+    func makeDirectory(path: String) async throws {}
+    func delete(path: String, isDirectory: Bool) async throws {}
+    func rename(from sourcePath: String, to destinationPath: String) async throws {}
+    func disconnect() async {}
 }
 
 /// A remote file system whose rename refuses an occupied name, as SFTP's does.
