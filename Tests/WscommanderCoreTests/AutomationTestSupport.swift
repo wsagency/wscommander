@@ -26,6 +26,8 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
     var failure: Error?
     /// How long `list` takes, to exercise cancellation.
     var listDelay: TimeInterval = 0
+    /// While set, `workspaceState` does not return until the semaphore is signalled.
+    var workspaceStateGate: DispatchSemaphore?
 
     var submissions: [Submission] { lock.lock(); defer { lock.unlock() }; return storedSubmissions }
     var calls: [String] { lock.lock(); defer { lock.unlock() }; return storedCalls }
@@ -64,6 +66,12 @@ final class FakeAutomationHost: AutomationHost, @unchecked Sendable {
 
     func workspaceState() async throws -> AutomationWorkspaceState {
         try record("workspaceState")
+        if let gate = workspaceStateGate {
+            // The app answers on the main actor and does not notice a cancelled caller.
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().async { gate.wait(); continuation.resume() }
+            }
+        }
         return AutomationWorkspaceState(active: .left, left: paneState(.left), right: paneState(.right))
     }
 

@@ -326,6 +326,42 @@ final class AutomationHardeningTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: home.appendingPathComponent("document.txt"), encoding: .utf8), "keep")
     }
 
+    // MARK: Searches and disconnects
+
+    func testASearchIsNotStartedForAConnectionThatClosedWhileTheRequestWaited() async throws {
+        host.paneLocation = .local(fixture.left)
+        let gate = DispatchSemaphore(value: 0)
+        host.workspaceStateGate = gate
+        let replies = ReplyCollector()
+        session.receive(Data(#"{"jsonrpc":"2.0","id":1,"method":"search.start","params":{"pane":"left"}}"#.utf8), reply: replies.add)
+        try await waitUntil { self.host.calls.contains("workspaceState") }
+
+        session.closed()
+        gate.signal()
+        let reply = try await replies.next(timeout: 5)
+        XCTAssertEqual(reply["error"]?["data"]?["code"], "cancelled", reply.serializedString)
+        XCTAssertNil(reply["result"]?["searchId"], "a search created after the connection's cleanup has no owner to stop it")
+        XCTAssertEqual(dispatcher.searches.activeCount, 0)
+
+        // A request cancelled while it waited starts nothing either; the connection stays usable.
+        let open = AutomationSession(dispatcher: dispatcher, processID: 7)
+        defer { open.closed() }
+        let before = host.calls.filter { $0 == "workspaceState" }.count
+        open.receive(Data(#"{"jsonrpc":"2.0","id":2,"method":"search.start","params":{"pane":"left"}}"#.utf8), reply: replies.add)
+        try await waitUntil { self.host.calls.filter { $0 == "workspaceState" }.count == before + 1 }
+        open.receive(Data(#"{"jsonrpc":"2.0","method":"api.cancel","params":{"id":2}}"#.utf8), reply: replies.add)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        gate.signal()
+        let cancelled = try await replies.next(timeout: 5)
+        XCTAssertEqual(cancelled["error"]?["data"]?["code"], "cancelled", cancelled.serializedString)
+        XCTAssertEqual(dispatcher.searches.activeCount, 0)
+
+        host.workspaceStateGate = nil
+        open.receive(Data(#"{"jsonrpc":"2.0","id":3,"method":"search.start","params":{"pane":"left"}}"#.utf8), reply: replies.add)
+        let started = try await replies.next(timeout: 5)
+        XCTAssertNotNil(started["result"]?["searchId"]?.stringValue, started.serializedString)
+    }
+
     func testTrashChecksProtectedLocationsAgainWhenItRuns() async throws {
         let item = fixture.root.appendingPathComponent("work/item", isDirectory: true)
         try FileManager.default.createDirectory(at: item, withIntermediateDirectories: true)

@@ -310,6 +310,13 @@ public final class AutomationSearchSessions: @unchecked Sendable {
         lock.unlock()
     }
 
+    /// Searches that have not ended or been stopped.
+    var activeCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return sessions.values.filter { $0.state == "running" && $0.task?.isCancelled == false }.count
+    }
+
     /// Stops the searches one connection started.
     public func stopAll(startedBy owner: ObjectIdentifier) {
         lock.lock()

@@ -208,6 +208,16 @@ public final class AutomationSession: AutomationConnectionHandling, @unchecked S
         lock.unlock()
     }
 
+    /// Starts background work that belongs to this connection (a search), unless the connection
+    /// has closed or the request was cancelled. `closed()` takes the same lock before it stops the
+    /// connection's searches, so whatever starts here is stopped by it, and nothing starts after it.
+    func startOwnedWork<T>(_ start: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isClosed, !Task.isCancelled else { throw CancellationError() }
+        return try start()
+    }
+
     /// Cancels every request of the connection and the searches it started. Nothing starts afterwards.
     public func closed() {
         lock.lock()
@@ -225,7 +235,7 @@ public final class AutomationDispatcher: @unchecked Sendable {
     private let host: any AutomationHost
     private let permissions: @Sendable () -> AutomationPermissions
     private let auditLog: AutomationAuditLog?
-    private let searches = AutomationSearchSessions()
+    let searches = AutomationSearchSessions()
     public let ledger = AutomationOperationLedger()
     private let protectedLocations: ProtectedLocations
     let gate = AutomationRequestGate()
@@ -587,9 +597,12 @@ public final class AutomationDispatcher: @unchecked Sendable {
                 },
                 maximumDepth: parameters.value["maxDepth"]?.intValue
             )
-            let id = try searches.start(roots: roots, criteria: criteria,
-                                        maximumResults: parameters.int("maxResults", default: 1000),
-                                        startedBy: ObjectIdentifier(session))
+            // Reading the pane state above may have taken a while: the connection can be gone by now.
+            let id = try session.startOwnedWork {
+                try searches.start(roots: roots, criteria: criteria,
+                                   maximumResults: parameters.int("maxResults", default: 1000),
+                                   startedBy: ObjectIdentifier(session))
+            }
             return ["searchId": .string(id.uuidString)]
 
         case .searchResults:
