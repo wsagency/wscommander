@@ -12,6 +12,7 @@ Design and rationale: [ADR 0007](decisions/0007-local-automation-api-and-mcp.md)
 - Requests on one connection run concurrently, up to 4 at a time; 12 more wait their turn. Across all connections 8 run and 24 wait. A request beyond these limits is answered `busy` at once. Wait for a reply before sending a request that depends on it.
 - A request `id` must not be reused while its request is unanswered; a duplicate is answered `invalidRequest`.
 - Closing the connection cancels its unanswered requests and stops the searches it started; a `search.start` that has not been answered yet starts no search. Operations already queued stay in the app's queue.
+- A request that changes files is checked twice: when it arrives, and again in the moment the app queues the operation (or changes a queue row, or invokes a command). The second check covers what changed while the request waited: a closed connection or an `api.cancel` ends it with `cancelled`, and a switch that was turned off ends it with `permissionDenied` or `destructiveNotAllowed`. Nothing is queued in those cases.
 - Read your replies: a connection with more than 16 MiB of unread replies is closed.
 
 ```sh
@@ -33,7 +34,7 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \
 
 **Entry:** `{"name","kind":"file|directory|symbolicLink","size"?,"modified"? (ISO 8601),"attributes"?,"path":TypedPath}`.
 
-**Operation status:** `{"operationId","kind","title","origin":"api|user","client"?,"state","progress":{"completedItems","totalItems","bytes","currentPath"?},"bytesPerSecond"?,"items"?:[{"source"?,"destination"?,"outcome","message"?}],"itemsTruncated"?}`. `state` is `awaitingConfirmation`, `declined`, `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`, or `removed`. `items` is present once the operation has ended (at most 500).
+**Operation status:** `{"operationId","kind","title","origin":"api|user","client"?,"state","progress":{"completedItems","totalItems","bytes","currentPath"?},"bytesPerSecond"?,"items"?:[{"source"?,"destination"?,"outcome","message"?}],"itemsTruncated"?}`. `state` is `awaitingConfirmation`, `declined`, `queued`, `running`, `paused`, `completed`, `failed`, `cancelled`, or `removed`. `declined` means nothing was queued: the user declined the confirmation, or confirmed after the client had disconnected or after "Allow file changes" was turned off. `items` is present once the operation has ended (at most 500).
 
 ## Permission tiers
 
@@ -76,7 +77,7 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 | `operation.copy` | `copy` | mutating, destructive | `sources:[TypedPath]`, `destination:TypedPath`, `name?` (single source), `onConflict?` (`ask`, `skip`, `keepBoth`, `overwrite`, `overwriteOlder`) | status |
 | `operation.move` | `move` | mutating, destructive | as copy | status |
 | `operation.rename` | `rename` | mutating, destructive | `path`, `newName`, `onConflict?` | status |
-| `operation.mkdir` | `create_directory` | mutating, destructive | `parent:TypedPath`, `name` | status |
+| `operation.mkdir` | `create_directory` | mutating | `parent:TypedPath`, `name` | status |
 | `operation.pack` | `pack` | mutating, destructive | `sources:[local]`, `destination` (local folder), `name`, `format?` (`zip`, `tar`, `tarGzip`, `tarXZ`, `tarBzip2`, `sevenZip`), `compression?` (`deflate`, `store`), `onConflict?` | status |
 | `operation.extract` | `extract` | mutating, destructive | `archives:[local]`, `destination`, `separateSubdirectories?`, `fileMask?`, `onConflict?` | status |
 | `operation.trash` | `trash` | mutating, destructive | `paths:[local]` | status (`awaitingConfirmation` unless unattended) |
@@ -84,7 +85,7 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 | `operation.control` | `control_operation` | mutating | `operationId`, `action:"pause|resume|cancel|remove"` | `accepted`, `operation` (status) |
 | `command.run` | `run_command` | per command | `id` | `invoked` |
 
-`operation.copy`/`move` with archive sources extract those entries; with an archive destination they add to a writable archive. `operation.extract` unpacks whole archive files. Pack never removes its sources through the API. Sources of one call must all be local, all in one archive, or all on one remote profile; transfers between two remote locations are not supported. A rename onto a name that is already taken is always a conflict (`onConflict`, default `ask`); see [Rename onto an existing name](#rename-onto-an-existing-name). `create_directory` is marked destructive because a conflict inside an archive can be answered with Overwrite. `/`, top-level folders, volume roots, the home folder, and the folders that contain it are refused as move, rename, trash, or delete targets, also when they are named through a symbolic link or another alias (a symbolic link to such a folder is itself an ordinary entry). The sources are checked again when the operation runs, immediately before each step that renames, moves away, or removes a source (also after a conflict decision, and before the source removal that ends a cross-volume or cross-provider move); an operation whose source has become a protected location fails that item. This protection is API-only: operations the user starts in the app are not checked against it. `operation.control` acts on queue rows; an operation that is still `awaitingConfirmation` can only be answered by the user. `search.start` searches the local filesystem (not inside archives), at most four searches run at a time, and a search ends after visiting 1,000,000 entries (reported in `issues`). `command.run` returns as soon as the command is dispatched; a command that opens a dialog waits for the user there.
+`operation.copy`/`move` with archive sources extract those entries; with an archive destination they add to a writable archive. `operation.extract` unpacks whole archive files. Pack never removes its sources through the API. Sources of one call must all be local, all in one archive, or all on one remote profile; transfers between two remote locations are not supported. A rename onto a name that is already taken is always a conflict (`onConflict`, default `ask`); see [Rename onto an existing name](#rename-onto-an-existing-name). `operation.mkdir` only adds: a name that is already taken, by a file or a folder, fails the item (also inside an archive); nothing is asked and nothing is replaced, so `create_directory` is not marked destructive. `/`, top-level folders, volume roots, the home folder, and the folders that contain it are refused as move, rename, trash, or delete targets, also when they are named through a symbolic link or another alias (a symbolic link to such a folder is itself an ordinary entry). The sources are checked again when the operation runs, immediately before each step that renames, moves away, or removes a source (also after a conflict decision, and before the source removal that ends a cross-volume or cross-provider move); an operation whose source has become a protected location fails that item. This protection is API-only: operations the user starts in the app are not checked against it. `operation.control` acts on queue rows; an operation that is still `awaitingConfirmation` can only be answered by the user. `search.start` searches the local filesystem (not inside archives), at most four searches run at a time, and a search ends after visiting 1,000,000 entries (reported in `issues`). `command.run` returns as soon as the command is dispatched; a command that opens a dialog waits for the user there.
 
 ## Rename onto an existing name
 
@@ -92,13 +93,19 @@ Trash and delete additionally wait for the user's confirmation sheet, and `onCon
 
 | Location | File onto file | File onto folder, folder onto file, folder onto folder |
 |---|---|---|
-| Local | Overwrite (staged swap, destination identity re-checked), Keep Both, Skip | Keep Both, Skip |
-| Archive (writable) | Overwrite (the archive is rewritten to a staged copy), Keep Both, Skip | Keep Both, Skip |
+| Local | Overwrite (staged swap, source and destination identity re-checked), Keep Both, Skip | Keep Both, Skip |
+| Archive (writable) | Overwrite (the archive is rewritten to a staged copy, only while it is still the file the entries were read from), Keep Both, Skip | Keep Both, Skip |
 | SFTP with `posix-rename@openssh.com` | Overwrite (one atomic request), Keep Both, Skip | Keep Both, Skip |
 | SFTP without the extension | Keep Both, Skip | Keep Both, Skip |
 | FTP | Keep Both, Skip | Keep Both, Skip |
 
-FTP has no rename that refuses an existing name. A rename (also the one Keep Both performs) is sent only when the server has shown the new name to be unused: `MLST` or `SIZE` answered 550 for the name, the folder's listing was understood completely and does not contain the name in any letter case, and for a name starting with a dot the listing came from `MLSD` and the 550 from `MLST`. Otherwise the item fails with “This server cannot confirm that … is unused” and nothing is renamed.
+A conflict answer holds for what was there when the question was asked. Before the rename is carried out, the source and the item that has the name must still be the same items (device, inode, and type for local entries; for an archive, the same archive file by device, inode, size, and modification time, with both entries still of the same kind). Otherwise the item fails and nothing is renamed or replaced.
+
+FTP has no rename that refuses an existing name. A rename (also the one Keep Both performs) is sent only when the server has shown the new name to be unused with both machine-readable answers: `MLST` answered 550 for the exact name, and the folder's `MLSD` listing was understood completely and does not contain the name in any letter case. `LIST` and a 550 from `SIZE` are never such proof. Otherwise the item fails with “This server cannot confirm that … is unused” and nothing is renamed.
+
+## Uploads to FTP
+
+An upload (`operation.copy`/`move` to an FTP location) publishes its staged file under the final name without a decision only under the same proof, checked before the transfer and again before the final rename. On a server that cannot give it, the upload is a conflict even when the name may be new: `ask` shows the conflict sheet, `skip` skips the item, `keepBoth` falls back to asking (remote destinations have no Keep Both), and `overwrite` replaces a file that is there. A file is never uploaded in place of a folder; that item fails.
 
 ## Errors
 
