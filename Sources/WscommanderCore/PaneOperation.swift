@@ -389,8 +389,13 @@ public struct PaneFileOperations: Sendable {
                     try Task.checkCancellation()
                     switch source {
                     case .local(let url):
-                        try operation.protectedLocations?.validate(url)
-                        try FileManager.default.removeItem(at: url)
+                        // An automation API delete works on folders it holds open and asks where
+                        // each of them is before it takes an entry out of it.
+                        if let protected = operation.protectedLocations {
+                            try localEngine.removeItem(url, protecting: protected)
+                        } else {
+                            try FileManager.default.removeItem(at: url)
+                        }
                     case .remote(let id, let path):
                         // RemoteEntry metadata determines directory-ness without converting the reference to a URL.
                         let parent = (path as NSString).deletingLastPathComponent
@@ -659,12 +664,23 @@ public struct PaneFileOperations: Sendable {
     private var localEngine: LocalFileOperations { (local as? LocalFileOperations) ?? LocalFileOperations() }
 
     /// Removes a local move source, limited to the entries that are unchanged since `snapshot`
-    /// was taken, which was before the archive writer or the upload read them. The path is
-    /// checked against the protected locations once more, because it may name something else by now.
+    /// was taken, which was before the archive writer or the upload read them. The source is
+    /// checked against the protected locations once more, because its path may name something
+    /// else by now, and so is every folder of it that the removal holds open while it empties it.
     private func removeLocalSource(_ url: URL, unchangedSince snapshot: LocalFileOperations.SourceSnapshot,
                                    protecting protectedLocations: ProtectedLocations?) throws {
-        try protectedLocations?.validate(url)
-        try localEngine.removeSource(url, unchangedSince: snapshot)
+        // The engine asks again for the source and for every folder it empties below it.
+        try localEngine.removeSource(url, unchangedSince: snapshot, protecting: protectedLocations)
+    }
+
+    /// Removes an extraction's staging folder. An automation API operation removes it like its
+    /// sources, through folders it holds open and asks about before each entry it takes out.
+    private func removeStaging(_ staging: URL, protecting protectedLocations: ProtectedLocations?) {
+        if let protectedLocations {
+            try? localEngine.removeItem(staging, protecting: protectedLocations)
+        } else {
+            try? FileManager.default.removeItem(at: staging)
+        }
     }
 
     /// Removes a packed source; returns why something of it was kept, or nil.
@@ -1019,7 +1035,7 @@ public struct PaneFileOperations: Sendable {
             let version = try ArchiveVersion(of: archiveURL)
             let staging = folder.appendingPathComponent(".wscommander-extract-\(UUID().uuidString)",
                                                         isDirectory: true)
-            defer { try? FileManager.default.removeItem(at: staging) }
+            defer { removeStaging(staging, protecting: protectedLocations) }
             try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
                 progress(amount)
             }
@@ -1054,7 +1070,7 @@ public struct PaneFileOperations: Sendable {
             let version = try ArchiveVersion(of: archiveURL)
             let staging = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
-            defer { try? FileManager.default.removeItem(at: staging) }
+            defer { removeStaging(staging, protecting: protectedLocations) }
             try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
                 progress(amount)
             }
