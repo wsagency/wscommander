@@ -105,45 +105,109 @@ public final class AutomationSocketServer: @unchecked Sendable {
         public let processID: Int32
     }
 
+    /// One accepted connection. Replies are queued and written by the connection's own thread, so
+    /// no caller ever waits for a client to read: not a request's task, and not `stop()`.
     private final class Connection: @unchecked Sendable {
         let descriptor: Int32
         let peer: Peer
-        let writeLock = NSLock()
+        private let maximumPendingBytes: Int
+        /// Guards the fields below. It is never held across a call that can block.
+        private let state = NSCondition()
+        private var pending: [Data] = []
+        private var pendingBytes = 0
+        /// No more output is accepted or written; the socket has been shut down.
+        private var isShutDown = false
+        /// The queue is being flushed before the connection closes.
+        private var isFinishing = false
+        private var writerHasExited = false
         var handler: (any AutomationConnectionHandling)?
-        var isClosed = false
 
-        init(descriptor: Int32, peer: Peer) {
+        init(descriptor: Int32, peer: Peer, maximumPendingBytes: Int) {
             self.descriptor = descriptor
             self.peer = peer
+            self.maximumPendingBytes = maximumPendingBytes
         }
 
+        func startWriter() {
+            let thread = Thread { [self] in writeLoop() }
+            thread.name = "WS Commander automation client output"
+            thread.start()
+        }
+
+        /// Queues one reply. A client that lets more than the limit pile up is disconnected.
         func send(_ line: Data) {
             var message = line
             message.append(0x0a)
-            writeLock.lock()
-            if !isClosed, !SocketSupport.writeAll(descriptor, message) { _ = shutdown(descriptor, SHUT_RDWR) }
-            writeLock.unlock()
-        }
-
-        func shutdownIfOpen() {
-            writeLock.lock()
-            if !isClosed { _ = shutdown(descriptor, SHUT_RDWR) }
-            writeLock.unlock()
-        }
-
-        func closeDescriptor() {
-            writeLock.lock()
-            if !isClosed {
-                isClosed = true
-                close(descriptor)
+            state.lock()
+            defer { state.unlock() }
+            guard !isShutDown, !isFinishing else { return }
+            guard pendingBytes + message.count <= maximumPendingBytes else {
+                shutDownLocked()
+                return
             }
-            writeLock.unlock()
+            pending.append(message)
+            pendingBytes += message.count
+            state.broadcast()
+        }
+
+        private func writeLoop() {
+            while true {
+                state.lock()
+                while pending.isEmpty, !isShutDown, !isFinishing { state.wait() }
+                guard !isShutDown, !pending.isEmpty else { break }
+                let message = pending.removeFirst()
+                state.unlock()
+                // Blocks while the client is not reading; shutdown(2) from another thread ends it.
+                let written = SocketSupport.writeAll(descriptor, message)
+                state.lock()
+                if !isShutDown { pendingBytes -= message.count }
+                if !written { shutDownLocked() }
+                state.unlock()
+            }
+            writerHasExited = true
+            state.broadcast()
+            state.unlock()
+        }
+
+        /// The descriptor stays open until `close`, so shutting it down here is always safe.
+        private func shutDownLocked() {
+            guard !isShutDown else { return }
+            isShutDown = true
+            pending.removeAll()
+            pendingBytes = 0
+            _ = shutdown(descriptor, SHUT_RDWR)
+            state.broadcast()
+        }
+
+        /// Ends the connection at once: wakes its reader and its writer. Never blocks.
+        func shutDown() {
+            state.lock()
+            shutDownLocked()
+            state.unlock()
+        }
+
+        /// Called once by the reader when it is done. With `flushing`, replies already queued get
+        /// a moment to reach a client that is still reading. Closes the descriptor after the
+        /// writer has left it.
+        func close(flushing: Bool) {
+            state.lock()
+            if flushing {
+                isFinishing = true
+                state.broadcast()
+                let deadline = Date().addingTimeInterval(2)
+                while !writerHasExited, state.wait(until: deadline) {}
+            }
+            shutDownLocked()
+            while !writerHasExited { state.wait() }
+            state.unlock()
+            Darwin.close(descriptor)
         }
     }
 
     public let socketURL: URL
     private let maximumConnections: Int
     private let maximumMessageBytes: Int
+    private let maximumPendingOutputBytes: Int
     private let lock = NSLock()
     private var listener: Int32 = -1
     /// Written to wake the accept thread, which then closes the listener.
@@ -154,10 +218,12 @@ public final class AutomationSocketServer: @unchecked Sendable {
     private var onDisconnect: (@Sendable (Peer) -> Void)?
 
     public init(socketURL: URL, maximumConnections: Int = AutomationAPI.maximumConnections,
-                maximumMessageBytes: Int = AutomationAPI.maximumMessageBytes) {
+                maximumMessageBytes: Int = AutomationAPI.maximumMessageBytes,
+                maximumPendingOutputBytes: Int = AutomationAPI.maximumPendingOutputBytes) {
         self.socketURL = socketURL
         self.maximumConnections = maximumConnections
         self.maximumMessageBytes = maximumMessageBytes
+        self.maximumPendingOutputBytes = maximumPendingOutputBytes
     }
 
     deinit { stop() }
@@ -233,7 +299,9 @@ public final class AutomationSocketServer: @unchecked Sendable {
         thread.start()
     }
 
-    /// Stops listening, closes every connection, and removes the socket this server created.
+    /// Stops listening, disconnects every client, and removes the socket this server created.
+    /// Returns without waiting for any client: a connection whose client is not reading is shut
+    /// down under it, and its threads finish on their own.
     public func stop() {
         lock.lock()
         let descriptor = listener, wake = wakeDescriptor
@@ -253,7 +321,7 @@ public final class AutomationSocketServer: @unchecked Sendable {
            current.st_dev == identity.0, current.st_ino == identity.1 {
             unlink(socketURL.path)
         }
-        open.forEach { $0.shutdownIfOpen() }
+        open.forEach { $0.shutDown() }
     }
 
     private func acceptLoop(_ descriptor: Int32, wake: Int32) {
@@ -279,18 +347,23 @@ public final class AutomationSocketServer: @unchecked Sendable {
             var processID: pid_t = 0
             var length = socklen_t(MemoryLayout<pid_t>.size)
             _ = getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &processID, &length)
-            let connection = Connection(descriptor: client, peer: Peer(id: UUID(), processID: processID))
+            let connection = Connection(descriptor: client, peer: Peer(id: UUID(), processID: processID),
+                                        maximumPendingBytes: maximumPendingOutputBytes)
             lock.lock()
             let accepting = listener == descriptor && connections.count < maximumConnections
             let factory = makeHandler
             if accepting { connections[connection.peer.id] = connection }
             lock.unlock()
             guard accepting, let factory else {
-                connection.send(AutomationResponse.failure(id: nil, error: AutomationError(.busy, "Too many automation clients are connected.")))
-                connection.closeDescriptor()
+                // One short line into the empty buffer of a new socket cannot block.
+                var refusal = AutomationResponse.failure(id: nil, error: AutomationError(.busy, "Too many automation clients are connected."))
+                refusal.append(0x0a)
+                _ = SocketSupport.writeAll(client, refusal)
+                close(client)
                 continue
             }
             connection.handler = factory(connection.peer)
+            connection.startWriter()
             let thread = Thread { [weak self] in self?.readLoop(connection) }
             thread.name = "WS Commander automation client"
             thread.start()
@@ -300,6 +373,7 @@ public final class AutomationSocketServer: @unchecked Sendable {
     private func readLoop(_ connection: Connection) {
         var buffer = AutomationLineBuffer(maximumBytes: maximumMessageBytes)
         var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+        var refusedMessage = false
         reading: while true {
             let count = chunk.withUnsafeMutableBytes { read(connection.descriptor, $0.baseAddress, $0.count) }
             if count < 0, errno == EINTR { continue }
@@ -310,6 +384,7 @@ public final class AutomationSocketServer: @unchecked Sendable {
             }
             if overflow {
                 connection.send(AutomationResponse.failure(id: nil, error: AutomationError(.invalidRequest, "The message exceeds 1 MiB.")))
+                refusedMessage = true
                 break reading
             }
         }
@@ -319,7 +394,8 @@ public final class AutomationSocketServer: @unchecked Sendable {
         connections.removeValue(forKey: connection.peer.id)
         let disconnected = onDisconnect
         lock.unlock()
-        connection.closeDescriptor()
+        // Only the refusal of an oversized message still has to reach the client.
+        connection.close(flushing: refusedMessage)
         disconnected?(connection.peer)
     }
 }

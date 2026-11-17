@@ -5,6 +5,8 @@ public enum AutomationAPI {
     public static let version = 1
     public static let maximumMessageBytes = 1_048_576
     public static let maximumConnections = 8
+    /// Replies queued for one connection whose client is not reading; beyond it the client is disconnected.
+    public static let maximumPendingOutputBytes = 16 * 1_048_576
     public static let socketEnvironmentKey = "WSCOMMANDER_API_SOCKET"
 
     /// `~/Library/Application Support/Wscommander/ipc/api.sock`, or the environment override.
