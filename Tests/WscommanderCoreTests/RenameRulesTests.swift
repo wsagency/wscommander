@@ -410,6 +410,52 @@ final class RenameRulesTests: XCTestCase {
         }
     }
 
+    /// The reviewed case: while the sheet about a file onto a file was open, the archive was
+    /// replaced by one in which the new name is a populated folder, and Overwrite removed it.
+    func testArchiveRenameRefusesAnArchiveThatChangedWhileTheConflictWasOpen() async throws {
+        for (label, answer) in [("overwrite", ConflictResolution.replace), ("keep-both", .keepBoth)] {
+            let archive = try makeArchive("swap-\(label)")
+            // An archive in which the new name, y.txt, is a folder with a child.
+            let staging = fixture.right.appendingPathComponent("stage-swapped-\(label)", isDirectory: true)
+            try FileManager.default.createDirectory(at: staging.appendingPathComponent("y.txt"), withIntermediateDirectories: true)
+            try Data("x-contents".utf8).write(to: staging.appendingPathComponent("x.txt"))
+            try Data("irreplaceable".utf8).write(to: staging.appendingPathComponent("y.txt/child.txt"))
+            let replacement = fixture.right.appendingPathComponent("swapped-\(label).zip")
+            _ = try ZipArchiveWriter.create(from: ["x.txt", "y.txt"].map(staging.appendingPathComponent), at: replacement)
+            let swapped = try entries(replacement)
+            XCTAssertEqual(swapped, ["x.txt": 10, "y.txt": -1, "y.txt/child.txt": 13])
+
+            let asked = ConflictLog()
+            let report = await localOperations.perform(.rename(.archive(archiveURL: archive, path: "x.txt"), to: "y.txt"),
+                                                       resolveConflict: { conflict in
+                asked.add(conflict)
+                // Another process puts a different archive in place while the sheet is open.
+                XCTAssertEqual(Darwin.rename(replacement.path, archive.path), 0)
+                return answer
+            })
+            XCTAssertEqual(asked.conflicts.map(\.canOverwrite), [true], "\(label): the sheet was about a file onto a file")
+            guard case .failed(let reason)? = report.items.first?.outcome else {
+                XCTFail("\(label): the changed archive was rewritten: \(report.items)")
+                continue
+            }
+            XCTAssertTrue(reason.contains(archive.lastPathComponent), reason)
+            XCTAssertEqual(try entries(archive), swapped, "\(label): the folder and its child are still there")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.right.path).filter { $0.hasPrefix(".wscommander-") }, [],
+                           "\(label): no staged copy is left behind")
+        }
+
+        // An archive that only changed in place (same file, new modification time) is refused too.
+        let archive = try makeArchive("touched")
+        let original = try entries(archive)
+        let report = await localOperations.perform(.rename(.archive(archiveURL: archive, path: "x.txt"), to: "y.txt"),
+                                                   resolveConflict: { _ in
+            try? FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_000_000_000)], ofItemAtPath: archive.path)
+            return .replace
+        })
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertEqual(try entries(archive), original)
+    }
+
     /// The reviewed case: a file renamed onto a populated archive folder removed the folder's child.
     func testArchiveFileRenamedOntoAPopulatedFolderKeepsTheFoldersChild() async throws {
         let archive = try makeArchive("review")

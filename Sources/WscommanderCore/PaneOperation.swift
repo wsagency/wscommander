@@ -205,6 +205,7 @@ public struct PaneFileOperations: Sendable {
                 case .archive(let archiveURL, let innerPath):
                     let format = try await writableArchiveFormat(at: archiveURL)
                     let path = try archiveChildPath(innerPath, name)
+                    let version = try ArchiveVersion(of: archiveURL)
                     // A taken name means "already exists", as in a local folder. A new folder never
                     // replaces an entry: removing a folder's path would remove everything in it.
                     guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] == nil else {
@@ -212,7 +213,7 @@ public struct PaneFileOperations: Sendable {
                     }
                     var plan = ArchiveMutationPlan()
                     plan.directories.insert(path)
-                    _ = try await modifyArchive(archiveURL, format: format, plan: plan)
+                    _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
                     createdDestination = .archive(archiveURL: archiveURL, path: path)
                 }
                 results.append(.init(source: nil, destination: createdDestination, outcome: .completed))
@@ -289,6 +290,9 @@ public struct PaneFileOperations: Sendable {
                     }
                 case .archive(let archiveURL, let sourcePath):
                     let format = try await writableArchiveFormat(at: archiveURL)
+                    // The conflict decision below is about these entries, so the rewrite is
+                    // committed only while the archive file is still this version.
+                    let version = try ArchiveVersion(of: archiveURL)
                     let entries = try archiveMutationEntryMap(at: archiveURL, format: format)
                     guard let sourceEntry = entries[sourcePath] else {
                         throw ArchiveError.invalidArchive("archive entry not found: \(sourcePath)")
@@ -310,23 +314,36 @@ public struct PaneFileOperations: Sendable {
                             destinationInfo: ConflictItemInfo(isDirectory: occupant.isDirectory, size: nil, modificationDate: nil),
                             allowsKeepBoth: true, allowsOverwrite: !sourceEntry.isDirectory && !occupant.isDirectory
                         )
+                        /// The answer was given for the entries shown: both must still be there
+                        /// as the same kind of item, in the same version of the archive file.
+                        func entriesAfterDecision() throws -> [String: ArchiveMutationEntry] {
+                            let current = try archiveMutationEntryMap(at: archiveURL, format: format)
+                            guard try ArchiveVersion(of: archiveURL) == version,
+                                  current[sourcePath]?.isDirectory == sourceEntry.isDirectory,
+                                  current[targetPath]?.isDirectory == occupant.isDirectory else {
+                                throw Self.archiveChanged(archiveURL)
+                            }
+                            return current
+                        }
                         switch await resolveConflict(conflict) {
                         case .skip, .skipAll:
                             results.append(.init(source: source, destination: nil, outcome: .skipped))
                         case .keepBoth, .keepBothAll:
+                            let current = try entriesAfterDecision()
                             let free = ConflictNaming.keepBothName(for: name, isDirectory: sourceEntry.isDirectory) {
-                                entries[parentPath.isEmpty ? $0 : parentPath + "/" + $0] != nil
+                                current[parentPath.isEmpty ? $0 : parentPath + "/" + $0] != nil
                             }
                             targetPath = try archiveChildPath(parentPath, free)
                         case .replace, .replaceAll, .replaceAllOlder:
                             guard conflict.canOverwrite else { throw PaneOperationFailure.failed(Self.renameCannotReplace(name)) }
+                            _ = try entriesAfterDecision()
                             plan.removals.insert(targetPath)
                         case .cancelRemaining: throw CancellationError()
                         }
                     }
                     if !results.contains(where: { $0.source == source }) {
                         plan.renames[sourcePath] = targetPath
-                        _ = try await modifyArchive(archiveURL, format: format, plan: plan)
+                        _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
                         results.append(.init(source: source,
                                              destination: .archive(archiveURL: archiveURL, path: targetPath),
                                              outcome: .completed))
@@ -347,12 +364,13 @@ public struct PaneFileOperations: Sendable {
                         try await remoteFileSystem(id).delete(path: path, isDirectory: entry?.isDirectory ?? false)
                     case .archive(let archiveURL, let path):
                         let format = try await writableArchiveFormat(at: archiveURL)
+                        let version = try ArchiveVersion(of: archiveURL)
                         guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil else {
                             throw ArchiveError.invalidArchive("archive entry not found: \(path)")
                         }
                         var plan = ArchiveMutationPlan()
                         plan.removals.insert(path)
-                        _ = try await modifyArchive(archiveURL, format: format, plan: plan)
+                        _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
                     }
                     progress(reporter.completed(index: index + 1, path: label(source)))
                     results.append(.init(source: source, destination: nil, outcome: .completed))
@@ -701,6 +719,7 @@ public struct PaneFileOperations: Sendable {
         let candidates = try archiveAdditionPaths(from: sourceURL, destinationPath: destinationPath)
         guard !candidates.isEmpty else { return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath), skipped: true) }
 
+        let version = try ArchiveVersion(of: archiveURL)
         var existing: [String: ArchiveMutationEntry] = [:]
         for entry in try archiveMutationEntries(at: archiveURL, format: format) {
             let path = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -738,19 +757,48 @@ public struct PaneFileOperations: Sendable {
             ArchiveAddition(source: sourceURL, path: destinationPath,
                             includeSubdirectories: true, excludedPaths: exclusions)
         ], removals: removals)
-        let result = try await modifyArchive(archiveURL, format: format, plan: plan) { _, bytes, _ in
+        let result = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version) { _, bytes, _ in
             progress(bytes)
         }
         return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath),
                           skipped: !result.skippedSymlinks.isEmpty)
     }
 
+    /// The archive file whose entries an operation read: device, inode, size, and modification
+    /// time. A plan, and any conflict decision behind it, holds for that version only.
+    private struct ArchiveVersion: Equatable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modified: [Int]
+
+        init(of url: URL) throws {
+            var info = stat()
+            guard url.withUnsafeFileSystemRepresentation({ path in path.map { stat($0, &info) } ?? -1 }) == 0 else {
+                throw CorePOSIXError(code: errno, path: url.path)
+            }
+            device = info.st_dev
+            inode = info.st_ino
+            size = info.st_size
+            modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
+        }
+    }
+
+    /// Rewrites the archive to a staged copy and puts it in place. `version` is the archive file
+    /// the plan was made from; the archive must be that version before it is read and still be
+    /// it when the rewrite is put in place, so an archive replaced or changed meanwhile (for
+    /// example while a conflict sheet was open) is left as it is.
     private func modifyArchive(
         _ archiveURL: URL,
         format: ArchiveFormat?,
         plan: ArchiveMutationPlan,
+        expecting version: ArchiveVersion,
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void = { _, _, _ in }
     ) async throws -> ArchiveCreationResult {
+        func requireUnchanged() throws {
+            guard (try? ArchiveVersion(of: archiveURL)) == version else { throw Self.archiveChanged(archiveURL) }
+        }
+        try requireUnchanged()
         guard let backend = try await ArchiveDirectoryCache().writableBackend(at: archiveURL), backend.isWritable else {
             throw ExternalArchiveError.readOnly(archiveURL.lastPathComponent)
         }
@@ -770,6 +818,7 @@ public struct PaneFileOperations: Sendable {
         }
         try Task.checkCancellation()
         try verifyArchive(at: stagedURL, format: format)
+        try requireUnchanged()
         let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
             archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
                 guard let sourcePath, let destinationPath else { return Int32(-1) }
@@ -796,6 +845,9 @@ public struct PaneFileOperations: Sendable {
     private static func conflictInfo(_ entry: RemoteEntry) -> ConflictItemInfo {
         ConflictItemInfo(isDirectory: entry.isDirectory, size: entry.isDirectory ? nil : entry.size.map { Int64(clamping: $0) },
                          modificationDate: entry.modified)
+    }
+    private static func archiveChanged(_ archiveURL: URL) -> PaneOperationFailure {
+        .failed(String(localized: "“\(archiveURL.lastPathComponent)” changed while the operation was waiting, so it was not modified.", bundle: .main, comment: "Pane operation error when an archive file was replaced or changed between reading its entries and rewriting it. The placeholder is the archive's file name."))
     }
     private static func renameCannotReplace(_ name: String) -> String {
         String(localized: "“\(name)” already exists and a rename cannot replace it here. Choose another name.", bundle: .main, comment: "Pane operation error when a rename was told to overwrite a folder, or a file on a provider that cannot replace it safely.")
@@ -975,12 +1027,13 @@ public struct PaneFileOperations: Sendable {
             try await remoteFileSystem(id).delete(path: path, isDirectory: item?.isDirectory ?? false)
         case .archive(let archiveURL, let path):
             let format = try await writableArchiveFormat(at: archiveURL)
+            let version = try ArchiveVersion(of: archiveURL)
             guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil else {
                 throw ArchiveError.invalidArchive("archive entry not found: \(path)")
             }
             var plan = ArchiveMutationPlan()
             plan.removals.insert(path)
-            _ = try await modifyArchive(archiveURL, format: format, plan: plan)
+            _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
         }
     }
     /// Accepts only fully completed or skipped items; partial output, failure, or
