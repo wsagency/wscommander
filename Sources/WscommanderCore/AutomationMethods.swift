@@ -285,9 +285,8 @@ public enum AutomationMethod: String, CaseIterable, Sendable {
                                          "action": choice("What to do.", AutomationOperationAction.allCases.map(\.rawValue))],
                                         required: ["operationId", "action"])),
         .commandRun: entry(.view, tool: "run_command", title: "Run Command",
-                           "Run a built-in WS Commander command by id, as if the user chose it (see list_commands). Commands that change files need the user's file-change permission and may open a dialog for the user; commands that launch applications, run shell text, or delete are not available here.",
-                           object(["id": string("A command id such as navigation.refresh.", minLength: 1, maxLength: 128)], required: ["id"]),
-                           destructive: true)
+                           "Run a built-in WS Commander command by id, as if the user chose it (see list_commands). Only commands that cannot change files are available: navigation, view, selection, tab, sorting, and window commands. Commands that create, change, move, rename, link, trash, or delete anything are refused whatever the settings say; use copy, move, rename, create_directory, pack, extract, trash, and delete instead.",
+                           object(["id": string("A command id such as navigation.refresh.", minLength: 1, maxLength: 128)], required: ["id"]))
     ]
 }
 
@@ -315,30 +314,39 @@ public enum AutomationArchive {
     public static let packFormats: [ArchiveFormat] = [.zip, .tar, .tarGzip, .tarXZ, .tarBzip2, .sevenZip]
 }
 
-/// Which registry commands `command.run` may invoke. Commands that are not listed are denied.
+/// Which registry commands `command.run` may invoke: an allow-list. A command is on it only
+/// when it cannot change a file: it navigates, changes what a pane or the Lister shows,
+/// changes the selection, a tab, or the sorting, or shows a window. Everything else is
+/// denied, and a command that is not classified here is denied too.
+///
+/// A command that creates, changes, moves, renames, links, trashes, or deletes anything is
+/// never invoked for a client, whatever the switches say. Invoked through the registry it
+/// would run as the user's own work: outside the request's permission, which can be withdrawn
+/// while the work waits or runs, and without the API's protected locations. The file changes
+/// a client may ask for are the `operation.*` methods, which carry both.
 public enum AutomationCommandPolicy: String, Sendable {
-    case view, mutating, denied
+    case view, denied
 
     public static func policy(for id: CommandID) -> AutomationCommandPolicy {
-        if viewCommands.contains(id.rawValue) { return .view }
-        if mutatingCommands.contains(id.rawValue) { return .mutating }
-        return .denied
+        allowedCommands.contains(id.rawValue) ? .view : .denied
     }
 
-    /// Commands whose reason for being denied is worth telling the client.
+    /// What a client is told about a denied command.
     public static func denialHint(for id: CommandID) -> String {
-        switch id.rawValue {
-        case "file.trash": "Use operation.trash (tool: trash)."
-        case "file.deletePermanently": "Use operation.delete (tool: delete)."
-        case "pane.open": "Opening an entry can run it. Use pane.navigate for folders."
-        case _ where utilityCommands.contains(id.rawValue):
-            "This utility is not available through automation: it changes files outside the operation queue. Use it in WS Commander."
-        default: "This command is not available to automation clients."
+        if let tool = dedicatedTools[id.rawValue] {
+            return "It is not available through automation; use the dedicated tool: \(tool)."
         }
+        if id.rawValue == "pane.open" {
+            return "It is not available through automation: opening an entry can run it. Use pane.navigate for folders."
+        }
+        if fileChangingCommands.contains(id.rawValue) {
+            return "It is not available through automation; use the dedicated tool where there is one (operation.copy, operation.move, operation.rename, operation.mkdir, operation.pack, operation.extract, operation.trash, operation.delete). This command has none: use it in WS Commander."
+        }
+        return "It is not available through automation."
     }
 
-    /// Change only what WS Commander shows.
-    static let viewCommands: Set<String> = [
+    /// The allow-list. Each changes only what WS Commander shows.
+    static let allowedCommands: Set<String> = [
         "application.about", "navigation.openLocation", "search.find",
         "pane.newTab", "pane.closeTab", "pane.selectAll", "pane.selectGroup", "pane.unselectGroup",
         "navigation.back", "navigation.forward", "navigation.goParent", "navigation.goHome", "navigation.refresh",
@@ -360,42 +368,53 @@ public enum AutomationCommandPolicy: String, Sendable {
         "lister.fontIncrease", "lister.fontDecrease", "lister.fontReset", "lister.reload"
     ]
 
-    /// Start a file change (usually through the command's own dialog) or replace the clipboard.
-    static let mutatingCommands: Set<String> = [
-        "file.copy", "file.move", "file.downloadNow", "archive.pack", "archive.unpack",
-        "file.rename", "file.renameInPlace",
-        "file.createFolder",
+    /// The commands that have an `operation.*` method, and that method.
+    static let dedicatedTools: [String: String] = [
+        "file.copy": "operation.copy (tool: copy)",
+        "file.move": "operation.move (tool: move)",
+        "file.rename": "operation.rename (tool: rename)",
+        "file.renameInPlace": "operation.rename (tool: rename)",
+        "file.createFolder": "operation.mkdir (tool: create_directory)",
+        "archive.pack": "operation.pack (tool: pack)",
+        "archive.unpack": "operation.extract (tool: extract)",
+        "file.trash": "operation.trash (tool: trash)",
+        "file.deletePermanently": "operation.delete (tool: delete)"
+    ]
+
+    /// Can create, change, move, rename, link, trash, or delete a file, or start that through
+    /// a dialog or the clipboard: the transfer and archive commands, the clipboard commands (a
+    /// cut or copy is carried out by a paste, as the user's own work), every utility, the
+    /// download commands, and the commands that write a selection to a file.
+    static let fileChangingCommands: Set<String> = Set(dedicatedTools.keys).union([
+        "file.downloadNow", "file.removeDownload", "file.newTextFile",
         "file.cutClipboard", "file.copyClipboard", "file.pasteClipboard", "file.pasteMove",
-        "utility.createChecksums", "utility.verifyChecksums",
-        "utility.compareContent", "utility.changeAttributes", "utility.createSymbolicLink",
-        "utility.createHardLink",
-        "utility.synchronizeDirectories", "utility.findDuplicates",
-        "mark.copyNames", "mark.copyPaths", "mark.copyDetails", "mark.saveSelection"
-    ]
-
-    /// Write files themselves, outside the operation queue and without its staging, conflict,
-    /// and permission checks: split, combine, encode, decode, and batch rename with its undo
-    /// (which runs without a dialog). They are for the user, in the app.
-    static let utilityCommands: Set<String> = [
+        "file.batchRename", "file.undoLastBatchRename",
         "utility.splitFile", "utility.combineFiles", "utility.encodeFile", "utility.decodeFile",
-        "file.batchRename", "file.undoLastBatchRename"
-    ]
+        "utility.createChecksums", "utility.verifyChecksums", "utility.compareContent",
+        "utility.changeAttributes", "utility.createSymbolicLink", "utility.createHardLink",
+        "utility.synchronizeDirectories", "utility.findDuplicates",
+        "mark.copyNames", "mark.copyPaths", "mark.copyDetails", "mark.saveSelection",
+        "edit.undo", "edit.redo"
+    ])
 
-    /// Never available: quit and window close, commands that can launch an application or a shell
-    /// (the viewer and editor may be external applications), menus that track the mouse, remote
-    /// connections, destructive commands, commands that only work inside another window, and
-    /// the utilities above.
-    static let deniedCommands: Set<String> = utilityCommands.union([
+    /// Denied for another reason: quit and window close, commands that can launch an
+    /// application or a shell (the viewer and editor may be external applications), menus
+    /// that track the mouse, remote connections, the hotlist (which is stored), and commands
+    /// that only work inside another window.
+    static let otherDeniedCommands: Set<String> = [
         "application.quit", "window.close", "settings.open", "navigation.openHotlist",
-        "file.inspect", "file.edit", "file.newTextFile", "file.revealFinder", "file.removeDownload",
+        "file.inspect", "file.edit", "file.revealFinder",
         "search.openResult", "directoryChooser.choose", "directoryChooser.cancel",
         "net.connectServer", "net.disconnect", "remote.connect", "remote.connectSaved", "remote.disconnect",
-        "file.trash", "file.deletePermanently", "file.openTerminal", "file.share", "edit.undo", "edit.redo",
+        "file.openTerminal", "file.share",
         "pane.leftVolumeMenu", "pane.rightVolumeMenu", "pane.open",
         "navigation.hotlistMenu", "navigation.hotlistEntry", "navigation.hotlistAddCurrent", "navigation.hotlistConfigure",
         "commandPalette.show", "commandPalette.execute", "commandPalette.cancel",
         "commandLine.historyPrevious", "commandLine.historyNext", "commandLine.execute", "commandLine.cancel",
         "commandLine.insertCurrentName", "commandLine.insertCurrentPath",
         "userCommandEditor.save", "userCommandEditor.cancel"
-    ])
+    ]
+
+    /// Every command that is not on the allow-list, by its reason.
+    static let deniedCommands: Set<String> = fileChangingCommands.union(otherDeniedCommands)
 }

@@ -469,7 +469,8 @@ final class AutomationMCPServerTests: XCTestCase {
         XCTAssertEqual(byName["navigate_pane"]?["destructiveHint"], false)
         XCTAssertEqual(byName["control_operation"]?["destructiveHint"], false)
         XCTAssertEqual(byName["create_directory"]?["destructiveHint"], false)
-        for destructive in ["copy", "move", "rename", "pack", "extract", "trash", "delete", "run_command"] {
+        XCTAssertEqual(byName["run_command"]?["destructiveHint"], false)
+        for destructive in ["copy", "move", "rename", "pack", "extract", "trash", "delete"] {
             XCTAssertEqual(byName[destructive]?["destructiveHint"], true, destructive)
         }
 

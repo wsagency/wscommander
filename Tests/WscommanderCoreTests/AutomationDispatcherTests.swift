@@ -92,7 +92,7 @@ final class AutomationDispatcherTests: XCTestCase {
         XCTAssertEqual(AutomationMethod.allCases.filter { $0.descriptor.tool == nil }, [.hello, .methods])
         XCTAssertEqual(Set(AutomationMethod.allCases.filter { $0.descriptor.destructive }),
                        [.operationCopy, .operationMove, .operationRename, .operationPack, .operationExtract,
-                        .operationTrash, .operationDelete, .commandRun],
+                        .operationTrash, .operationDelete],
                        "every method that can replace or remove existing data, whatever the settings")
         XCTAssertEqual(Set(AutomationMethod.allCases.filter { $0.descriptor.tier == .mutating }),
                        [.operationCopy, .operationMove, .operationRename, .operationMkdir, .operationPack,
@@ -841,31 +841,57 @@ final class AutomationDispatcherTests: XCTestCase {
     // MARK: Commands
 
     func testCommandPolicyClassifiesEveryBuiltInCommandExactlyOnce() {
-        let view = AutomationCommandPolicy.viewCommands, mutating = AutomationCommandPolicy.mutatingCommands
-        let denied = AutomationCommandPolicy.deniedCommands
-        XCTAssertTrue(view.isDisjoint(with: mutating) && view.isDisjoint(with: denied) && mutating.isDisjoint(with: denied))
+        let allowed = AutomationCommandPolicy.allowedCommands
+        let changing = AutomationCommandPolicy.fileChangingCommands, other = AutomationCommandPolicy.otherDeniedCommands
+        XCTAssertTrue(allowed.isDisjoint(with: changing) && allowed.isDisjoint(with: other) && changing.isDisjoint(with: other))
         let registered = Set(BuiltInCommands.definitions.map(\.id.rawValue))
-        let classified = view.union(mutating).union(denied)
+        let classified = allowed.union(AutomationCommandPolicy.deniedCommands)
         XCTAssertEqual(registered.subtracting(classified), [], "classify new commands in AutomationCommandPolicy")
         XCTAssertEqual(classified.subtracting(registered), [], "the policy names commands that no longer exist")
+        // A command is allowed only by being on the allow-list: one that nobody classified is denied.
         XCTAssertEqual(AutomationCommandPolicy.policy(for: "brand.new"), .denied, "unlisted commands are denied")
+        for definition in BuiltInCommands.definitions {
+            XCTAssertEqual(AutomationCommandPolicy.policy(for: definition.id), allowed.contains(definition.id.rawValue) ? .view : .denied,
+                           definition.id.rawValue)
+        }
         for id in ["pane.open", "file.trash", "file.deletePermanently", "commandLine.execute", "commandPalette.execute",
                    "application.quit", "file.openTerminal", "file.edit", "file.inspect", "userCommandEditor.save",
                    "remote.connect", "window.close"] {
             XCTAssertEqual(AutomationCommandPolicy.policy(for: CommandID(id)), .denied, id)
         }
         XCTAssertEqual(AutomationCommandPolicy.policy(for: "navigation.refresh"), .view)
-        XCTAssertEqual(AutomationCommandPolicy.policy(for: "file.copy"), .mutating)
+        // Nothing that can change a file is on the allow-list: no transfer, archive, clipboard,
+        // or utility command, and nothing from the File, Edit, and Utilities categories but
+        // tabs and selection.
+        for definition in BuiltInCommands.definitions where allowed.contains(definition.id.rawValue) {
+            let id = definition.id.rawValue
+            XCTAssertFalse(id.hasPrefix("file.") || id.hasPrefix("archive.") || id.hasPrefix("utility.") || id.hasPrefix("edit."), id)
+            XCTAssertNotEqual(definition.category, .utilities, id)
+            XCTAssertNotEqual(definition.category, .file, id)
+            XCTAssertNotEqual(definition.category, .remote, id)
+        }
+        for id in ["file.copy", "file.move", "file.rename", "file.createFolder", "archive.pack", "archive.unpack",
+                   "utility.changeAttributes", "utility.createSymbolicLink", "utility.createHardLink",
+                   "utility.synchronizeDirectories", "utility.findDuplicates", "utility.createChecksums",
+                   "mark.saveSelection", "file.pasteClipboard"] {
+            XCTAssertEqual(AutomationCommandPolicy.policy(for: CommandID(id)), .denied, id)
+        }
+        for (command, tool) in AutomationCommandPolicy.dedicatedTools {
+            XCTAssertTrue(registered.contains(command), command)
+            let method = String(tool.prefix { $0 != " " })
+            XCTAssertNotNil(AutomationMethod(rawValue: method), "\(command) names a method that does not exist: \(tool)")
+        }
     }
 
-    func testRunCommandFollowsThePolicyAndThePermission() async throws {
+    func testRunCommandFollowsThePolicyWhateverThePermission() async throws {
         permissions.set(AutomationPermissions(mutations: false, unattendedDestructive: false))
         let view = await call(.commandRun, ["id": "navigation.refresh"])
         XCTAssertEqual(view.value, ["invoked": true])
         XCTAssertEqual(audit.entries.last?.tier, "view")
-        let mutating = await call(.commandRun, ["id": "file.copy"])
-        XCTAssertEqual(mutating.errorCode, .permissionDenied)
-        XCTAssertEqual(audit.entries.last?.tier, "mutating")
+        let copy = await call(.commandRun, ["id": "file.copy"])
+        XCTAssertEqual(copy.errorCode, .commandUnavailable)
+        XCTAssertTrue(copy.errorMessage?.contains("operation.copy") == true, copy.errorMessage ?? "")
+        XCTAssertEqual(audit.entries.last?.tier, "denied")
         let trash = await call(.commandRun, ["id": "file.trash"])
         XCTAssertEqual(trash.errorCode, .commandUnavailable)
         XCTAssertTrue(trash.errorMessage?.contains("operation.trash") == true)
@@ -876,13 +902,14 @@ final class AutomationDispatcherTests: XCTestCase {
         XCTAssertEqual(host.calls.filter { $0.hasPrefix("runCommand") }, ["runCommand:navigation.refresh"])
 
         permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
-        let allowed = await call(.commandRun, ["id": "file.copy"])
-        XCTAssertNotNil(allowed.value)
-        let stillDenied = await call(.commandRun, ["id": "file.trash"])
-        XCTAssertEqual(stillDenied.errorCode, .commandUnavailable, "no permission unlocks a denied command")
+        for id in ["file.copy", "file.trash"] {
+            let stillDenied = await call(.commandRun, ["id": .string(id)])
+            XCTAssertEqual(stillDenied.errorCode, .commandUnavailable, "no permission unlocks a denied command: \(id)")
+        }
+        XCTAssertEqual(host.calls.filter { $0.hasPrefix("runCommand") }, ["runCommand:navigation.refresh"])
 
         let listed = try unwrapped(await call(.commandList).value?["commands"]?.arrayValue)
-        XCTAssertEqual(listed.map { $0["automation"]?.stringValue }, ["view", "mutating", "denied", "denied"])
+        XCTAssertEqual(listed.map { $0["automation"]?.stringValue }, ["view", "denied", "denied", "denied"])
     }
 
     /// Split, combine, encode, decode, and batch rename with its undo write files themselves,

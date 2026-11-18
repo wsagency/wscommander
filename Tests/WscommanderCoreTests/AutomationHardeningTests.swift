@@ -401,8 +401,7 @@ final class AutomationHardeningTests: XCTestCase {
             (.operationMkdir, ["parent": remote, "name": "new"], "remoteProfiles"),
             (.operationExtract, ["archives": [local(fixture.archive)], "destination": remote], "remoteProfiles"),
             (.operationDelete, ["paths": [remoteEntry]], "remoteProfiles"),
-            (.operationControl, ["operationId": .string(operationID.uuidString), "action": "cancel"], "liveOperations"),
-            (.commandRun, ["id": "file.copy"], "commands")
+            (.operationControl, ["operationId": .string(operationID.uuidString), "action": "cancel"], "liveOperations")
         ]
         for request in requests {
             for mode in ["disconnect", "cancel", "revoke"] {
@@ -473,9 +472,11 @@ final class AutomationHardeningTests: XCTestCase {
     /// The reviewed case: `command.run` passed its authorization and the app invoked the command
     /// in a later turn of the main thread. What happened in between went unnoticed. The app now
     /// asks in the turn that invokes, where the request's task is not the current task: the
-    /// authorization must answer there too, for a view command as well as a mutating one.
+    /// authorization must answer there too. `command.run` invokes view commands only, which
+    /// need no switch beyond the API being on; a command that changes files is refused before
+    /// it reaches the app.
     func testACommandIsNotInvokedAfterItsRequestLostItsStandingBeforeTheInvokingTurn() async throws {
-        for command in ["file.copy", "navigation.refresh"] {
+        for command in ["navigation.refresh"] {
             for mode in ["invoked", "disconnect", "cancel", "revoke"] {
                 let label = "\(command) \(mode)"
                 let host = FakeAutomationHost(), gate = DispatchSemaphore(value: 0)
@@ -498,7 +499,7 @@ final class AutomationHardeningTests: XCTestCase {
                 case "revoke":
                     permissions.set(AutomationPermissions())
                     // A view command needs no switch beyond the API being on.
-                    expected = command == "file.copy" ? "permissionDenied" : nil
+                    expected = nil
                 default: break
                 }
                 gate.signal()
@@ -981,12 +982,13 @@ final class AutomationHardeningTests: XCTestCase {
                   let name = tool["name"]?.stringValue, let annotations = tool["annotations"] else { return nil }
             return (name, annotations)
         })
-        for name in ["copy", "move", "rename", "pack", "extract", "trash", "delete", "run_command"] {
+        for name in ["copy", "move", "rename", "pack", "extract", "trash", "delete"] {
             XCTAssertEqual(hints[name]?["destructiveHint"], true, "\(name) can replace or remove existing data")
             XCTAssertEqual(hints[name]?["readOnlyHint"], false, name)
         }
         // A new folder only adds: a taken name fails and nothing is replaced, also inside an archive.
-        for name in ["get_state", "list_directory", "navigate_pane", "select_entries", "control_operation", "create_directory"] {
+        // run_command invokes only commands that cannot change files.
+        for name in ["get_state", "list_directory", "navigate_pane", "select_entries", "control_operation", "create_directory", "run_command"] {
             XCTAssertEqual(hints[name]?["destructiveHint"], false, name)
         }
         XCTAssertEqual(hints["create_directory"]?["readOnlyHint"], false)

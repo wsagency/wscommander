@@ -899,22 +899,14 @@ public final class AutomationDispatcher: @unchecked Sendable {
             }
             let policy = AutomationCommandPolicy.policy(for: id)
             tier = policy.rawValue
-            switch policy {
-            case .denied:
+            // An allow-list: only a command that cannot change files is invoked, and no switch
+            // unlocks another one.
+            guard policy == .view else {
                 throw AutomationError(.commandUnavailable, "\(id.rawValue) cannot be run through the API. \(AutomationCommandPolicy.denialHint(for: id))")
-            case .mutating where !permissions().mutations:
-                throw AutomationError(.permissionDenied,
-                    "\(id.rawValue) can change files. The user has not enabled \"Allow file changes\" in WS Commander Settings > Automation.")
-            case .view:
-                // No switch beyond "Enable", but turning that off closes the connection.
-                try await host.runCommand(id, authorize: authorization(for: session, method: id.rawValue, mutations: false))
-                return ["invoked": true]
-            case .mutating:
-                let authorize = authorization(for: session, method: id.rawValue)
-                try authorize()
-                try await host.runCommand(id, authorize: authorize)
-                return ["invoked": true]
             }
+            // No switch beyond "Enable", but turning that off closes the connection.
+            try await host.runCommand(id, authorize: authorization(for: session, method: id.rawValue, mutations: false))
+            return ["invoked": true]
         }
     }
 }
