@@ -906,7 +906,8 @@ public struct LocalFileOperations: FileOperations {
                     let sourceParent = try openDirectory(source.deletingLastPathComponent())
                     defer { _ = Darwin.close(sourceParent) }
                     try removeCopiedEntry(copied, named: source.lastPathComponent, in: sourceParent, url: source,
-                                          retained: &retained, hardLinks: &hardLinks, protecting: protectedLocations)
+                                          retained: &retained, hardLinks: &hardLinks,
+                                          protecting: protectedLocations.map(HeldFolderProtection.init))
                 } catch {
                     return FileOperationItemResult(source: source, destination: destination, outcome: .partialOutput(destination, String(localized: "Copy completed, but source removal failed: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
                 }
@@ -1194,7 +1195,8 @@ public struct LocalFileOperations: FileOperations {
         let parent = try openDirectory(source.deletingLastPathComponent())
         defer { _ = Darwin.close(parent) }
         try removeCopiedEntry(snapshot.entry, named: source.lastPathComponent, in: parent, url: source,
-                              retained: &retained, hardLinks: &ownUnlinks.hardLinks, protecting: protectedLocations)
+                              retained: &retained, hardLinks: &ownUnlinks.hardLinks,
+                              protecting: protectedLocations.map(HeldFolderProtection.init))
         if let kept = retained.first { throw OperationFailure.sourceItemsRetained(kept) }
     }
 
@@ -1204,33 +1206,40 @@ public struct LocalFileOperations: FileOperations {
     /// onto a protected location while it was being emptied, or whose path names something
     /// else by now, ends the deletion with what is left in place.
     func removeItem(_ url: URL, protecting protectedLocations: ProtectedLocations) throws {
-        try protectedLocations.validate(url)
-        let parent = try openDirectory(url.deletingLastPathComponent())
-        defer { _ = Darwin.close(parent) }
-        try removeEntry(named: url.lastPathComponent, in: parent, url: url, protecting: protectedLocations, checkParent: {})
+        try removeItem(url, protecting: HeldFolderProtection(protectedLocations))
     }
 
-    private func removeEntry(named name: String, in parent: Int32, url: URL, protecting protectedLocations: ProtectedLocations,
+    func removeItem(_ url: URL, protecting protection: HeldFolderProtection) throws {
+        try protection.locations.validate(url)
+        let parent = try openDirectory(url.deletingLastPathComponent())
+        defer { _ = Darwin.close(parent) }
+        try removeEntry(named: url.lastPathComponent, in: parent, url: url, protecting: protection, checkParent: {})
+    }
+
+    /// `url` is only made for a folder and for an error: one is needed per entry otherwise.
+    private func removeEntry(named name: String, in parent: Int32, url: @autoclosure () -> URL,
+                             protecting protectedLocations: HeldFolderProtection,
                              checkParent: () throws -> Void) throws {
         try Task.checkCancellation()
         var info = stat()
-        _ = try statAt(parent, name: name, path: url.path, into: &info)
+        _ = try statAt(parent, name: name, path: url().path, into: &info)
         guard isDirectoryInfo(info) else {
             try checkParent()
-            guard name.withCString({ Darwin.unlinkat(parent, $0, 0) }) == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+            guard name.withCString({ Darwin.unlinkat(parent, $0, 0) }) == 0 else { throw CorePOSIXError(code: errno, path: url().path) }
             return
         }
+        let url = url()
         let directory = name.withCString { Darwin.openat(parent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
         guard directory >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
         defer { _ = Darwin.close(directory) }
         var opened = stat()
         guard Darwin.fstat(directory, &opened) == 0, sameIdentity(opened, info) else { throw OperationFailure.sourceChanged(url.path) }
+        let checkDirectory = { try validateHeldSource(directory, at: url, protecting: protectedLocations) }
         for child in try directoryItems(directory, url: url) {
             try removeEntry(named: child.name, in: directory, url: url.appendingPathComponent(child.name),
-                            protecting: protectedLocations,
-                            checkParent: { try validateHeldSource(directory, at: url, protecting: protectedLocations) })
+                            protecting: protectedLocations, checkParent: checkDirectory)
         }
-        try validateHeldSource(directory, at: url, protecting: protectedLocations)
+        try checkDirectory()
         try checkParent()
         var current = stat()
         guard name.withCString({ Darwin.fstatat(parent, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0, sameIdentity(current, opened) else {
@@ -1825,24 +1834,24 @@ public struct LocalFileOperations: FileOperations {
     /// is that question for `parent`, asked directly before `name` is unlinked or removed. A
     /// folder is removed only while its name still is the folder that was emptied, so a folder
     /// that took its place stays. A tiny window between the final check and the unlink is irreducible.
-    private func removeCopiedEntry(_ entry: CopiedEntry, named name: String, in parent: Int32, url: URL,
+    private func removeCopiedEntry(_ entry: CopiedEntry, named name: String, in parent: Int32, url: @autoclosure () -> URL,
                                    retained: inout [String], hardLinks: inout HardLinkRemovals,
-                                   protecting protectedLocations: ProtectedLocations?,
+                                   protecting protectedLocations: HeldFolderProtection?,
                                    checkParent: () throws -> Void = {}) throws {
         try Task.checkCancellation()
         var current = stat()
         guard name.withCString({ Darwin.fstatat(parent, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0 else {
             if errno == ENOENT { return }
-            throw CorePOSIXError(code: errno, path: url.path)
+            throw CorePOSIXError(code: errno, path: url().path)
         }
         guard sameIdentity(current, entry.info) else {
-            retained.append(url.path)
+            retained.append(url().path)
             return
         }
         guard isDirectoryInfo(current) else {
             guard sameContentVersion(current, entry.info)
                     || hardLinks.changedOnlyByOwnUnlinks(current: current, copied: entry.info) else {
-                retained.append(url.path)
+                retained.append(url().path)
                 return
             }
             // Another name keeps a hard-linked file's inode alive; a descriptor observes
@@ -1852,7 +1861,7 @@ public struct LocalFileOperations: FileOperations {
             defer { if observer >= 0 { _ = Darwin.close(observer) } }
             try checkParent()
             guard name.withCString({ Darwin.unlinkat(parent, $0, 0) }) == 0 else {
-                throw CorePOSIXError(code: errno, path: url.path)
+                throw CorePOSIXError(code: errno, path: url().path)
             }
             var afterUnlink = stat()
             if observer >= 0, Darwin.fstat(observer, &afterUnlink) == 0, sameIdentity(afterUnlink, current) {
@@ -1860,6 +1869,7 @@ public struct LocalFileOperations: FileOperations {
             }
             return
         }
+        let url = url()
         let directory = name.withCString { Darwin.openat(parent, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
         guard directory >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
         defer { _ = Darwin.close(directory) }
@@ -1869,14 +1879,15 @@ public struct LocalFileOperations: FileOperations {
             return
         }
         let retainedBefore = retained.count
+        let checkDirectory = {
+            if let protectedLocations { try validateHeldSource(directory, at: url, protecting: protectedLocations) }
+        }
         for (childName, child) in entry.children {
             try removeCopiedEntry(child, named: childName, in: directory, url: url.appendingPathComponent(childName),
                                   retained: &retained, hardLinks: &hardLinks, protecting: protectedLocations,
-                                  checkParent: {
-                                      if let protectedLocations { try validateHeldSource(directory, at: url, protecting: protectedLocations) }
-                                  })
+                                  checkParent: checkDirectory)
         }
-        if let protectedLocations { try validateHeldSource(directory, at: url, protecting: protectedLocations) }
+        try checkDirectory()
         try checkParent()
         // The name must still be the folder that was emptied: one that took its place stays.
         guard name.withCString({ Darwin.fstatat(parent, $0, &current, AT_SYMLINK_NOFOLLOW) }) == 0, sameIdentity(current, opened) else {
@@ -1923,7 +1934,7 @@ extension LocalFileOperations {
         let checkSource: (_ directory: Int32, _ url: URL) throws -> Void
         /// The locations `checkSource` asks about; the removal of a copied subfolder asks the
         /// same of every folder it holds open below the merged one.
-        let protectedLocations: ProtectedLocations?
+        let protectedLocations: HeldFolderProtection?
     }
 
     /// Merges a directory into an existing directory: absent entries are transferred,
@@ -1957,8 +1968,8 @@ extension LocalFileOperations {
             guard Darwin.fstat(sourceDirectory, &opened) == 0, sameIdentity(opened, sourceInfo) else {
                 throw OperationFailure.sourceChanged(source.path)
             }
-            let protected = isMove ? protectedLocations : nil
-            try protected?.validate(source)
+            let protected = isMove ? protectedLocations.map(HeldFolderProtection.init) : nil
+            try protected?.locations.validate(source)
             let context = MergeContext(isMove: isMove, sameVolume: sameVolume, coordinatesReads: coordinatesReads,
                                        copy: copy, state: state,
                                        resolve: resolveConflict, progress: { throttle.report(bytesCopied: $0) },
@@ -2293,13 +2304,25 @@ extension LocalFileOperations {
     /// with its old path created again. The entries a step takes out are those of the held
     /// directory: it must not be a protected location where it is now (`F_GETPATH`), and its
     /// path must still name it (same device, inode, and type).
-    private func validateHeldSource(_ directory: Int32, at url: URL, protecting protectedLocations: ProtectedLocations) throws {
+    ///
+    /// This is asked before every entry that is taken out, so it has to be cheap. Where the held
+    /// directory is now, and what the home folder's path resolves to, are read every time. The
+    /// protected locations themselves (the entries of `/`, the volumes, the folders above the home
+    /// folder) are read only for a location that was not found unprotected before with the same
+    /// home folder: whether a location is protected depends on nothing else that a program
+    /// without root rights can change, except a volume mounted over it, and then the path no
+    /// longer names the held directory, which is checked every time as well.
+    private func validateHeldSource(_ directory: Int32, at url: URL, protecting protection: HeldFolderProtection) throws {
         var held = stat()
-        var location = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        guard Darwin.fstat(directory, &held) == 0, Darwin.fcntl(directory, F_GETPATH, &location) == 0 else {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard Darwin.fstat(directory, &held) == 0, Darwin.fcntl(directory, F_GETPATH, &buffer) == 0 else {
             throw OperationFailure.sourceChanged(url.path)
         }
-        try protectedLocations.validate(URL(fileURLWithPath: String(cString: location), isDirectory: true))
+        let location = String(cString: buffer), home = protection.locations.resolvedHomeDirectory
+        if !protection.foundUnprotected(location, home: home) {
+            try protection.locations.validate(URL(fileURLWithPath: location, isDirectory: true))
+            protection.noteUnprotected(location, home: home)
+        }
         guard let current = try? fileStat(url), sameIdentity(current, held) else {
             throw OperationFailure.sourceChanged(url.path)
         }

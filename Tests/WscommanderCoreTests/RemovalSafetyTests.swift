@@ -136,6 +136,25 @@ final class RemovalSafetyTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("kept.txt"), encoding: .utf8), "stays")
     }
 
+    /// Every entry is preceded by a check of where its folder is now. That check used to read
+    /// the protected locations (the entries of `/`, the volumes, the folders above Home) again
+    /// for each entry, which made a guarded removal six times slower than a plain one. They are
+    /// read once per location the folder is found at.
+    func testAGuardedRemovalReadsTheProtectedLocationsOncePerFolderAndNotPerEntry() throws {
+        let tree = fixture.root.appendingPathComponent("many", isDirectory: true)
+        try FileManager.default.createDirectory(at: tree.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        for index in 0..<400 {
+            try Data().write(to: tree.appendingPathComponent("f\(index)"))
+            try Data().write(to: tree.appendingPathComponent("sub/g\(index)"))
+        }
+        let protection = HeldFolderProtection(protected)
+
+        try LocalFileOperations().removeItem(tree, protecting: protection)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
+        XCTAssertEqual(protection.fullLookups, 2, "one lookup for each of the two folders, not one for each of the 801 entries")
+    }
+
     // MARK: Hard links
 
     /// The reviewed case: two names of one file, selected separately and packed into one archive

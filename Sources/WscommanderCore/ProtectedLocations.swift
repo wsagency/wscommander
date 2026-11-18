@@ -32,6 +32,9 @@ public struct ProtectedLocations: Sendable, Equatable {
         self.homeDirectory = homeDirectory
     }
 
+    /// The home folder's path with every symbolic link in it resolved, as it is now.
+    var resolvedHomeDirectory: String { Self.resolved(homeDirectory) ?? homeDirectory }
+
     private static func resolved(_ path: String) -> String? {
         var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
         return realpath(path, &buffer) == nil ? nil : String(cString: buffer)
@@ -78,7 +81,7 @@ public struct ProtectedLocations: Sendable, Equatable {
 
     /// `refusal(for:)` for several paths, reading the protected locations once.
     public func refusals(for paths: [String]) -> [Refusal?] {
-        let home = Self.resolved(homeDirectory) ?? homeDirectory
+        let home = resolvedHomeDirectory
         let homeAncestors = Set(Self.ancestors(of: home))
         var identities: Set<Identity>?
         return paths.map { path in
@@ -104,5 +107,31 @@ public struct ProtectedLocations: Sendable, Equatable {
     /// Throws the refusal for a local entry that is about to be renamed, moved, or deleted.
     public func validate(_ url: URL) throws {
         if let refusal = refusal(for: url.path) { throw refusal }
+    }
+}
+
+/// The protected locations of one automation API operation, together with the locations its
+/// checks of held folders already found unprotected (see `LocalFileOperations.validateHeldSource`).
+/// Used by one removal or merge at a time.
+final class HeldFolderProtection {
+    let locations: ProtectedLocations
+    private var unprotected: Set<String> = []
+    /// How often the protected locations were read in full.
+    private(set) var fullLookups = 0
+
+    init(_ locations: ProtectedLocations) { self.locations = locations }
+
+    private static func key(_ location: String, _ home: String) -> String { home + "\0" + location }
+
+    /// Whether `location` was found unprotected before while the home folder resolved to `home`.
+    func foundUnprotected(_ location: String, home: String) -> Bool {
+        unprotected.contains(Self.key(location, home))
+    }
+
+    func noteUnprotected(_ location: String, home: String) {
+        // One entry per folder that is being emptied; a deep tree does not need them all at once.
+        fullLookups += 1
+        if unprotected.count >= 256 { unprotected.removeAll(keepingCapacity: true) }
+        unprotected.insert(Self.key(location, home))
     }
 }
