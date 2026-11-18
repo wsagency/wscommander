@@ -2542,7 +2542,12 @@ private final class AppKitSmoke {
         }
         func webViewIsMounted() -> Bool { findView(listerContent, identifier: "inspector-web-view", as: WKWebView.self) != nil }
         try await wait("the Lister to show a.txt") { listerMode.selectedSegment == 0 && listerText.string.contains("plain text for the lister") }
-        _ = try await value("command.run", ["id": "lister.nextFile"])
+        // Whichever way the pane is sorted, one step leads from a.txt to its HTML sibling.
+        let listerOrder = leftPane.orderedFileURLs.map(\.lastPathComponent)
+        guard let textIndex = listerOrder.firstIndex(of: "a.txt"), let pageIndex = listerOrder.firstIndex(of: "b.html") else {
+            throw smokeFailure("The pane does not list the Lister fixtures: \(listerOrder)")
+        }
+        _ = try await value("command.run", ["id": pageIndex > textIndex ? "lister.nextFile" : "lister.previousFile"])
         try await wait("the HTML sibling a client moved to, shown as its source") {
             lister.window?.title.contains("b.html") == true && listerMode.selectedSegment == 0
                 && listerText.string.contains("<h1>api lister page</h1>")
