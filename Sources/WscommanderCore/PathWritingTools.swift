@@ -57,12 +57,22 @@ enum PathWritingTool {
 ///
 /// The archive is decompressed into a file this process creates and holds open. That file has
 /// no name by the time the data arrives, so nothing can be put in its place. gzip and bzip2 are
-/// decompressed by `/usr/bin/gzip` and `/usr/bin/bzip2`, whose standard output is that
-/// descriptor; xz is decoded in this process. The TAR in it is then read by `TarArchive`
-/// through the same descriptor, which creates every entry itself and records it.
+/// decompressed by `/usr/bin/gzip` and `/usr/bin/bzip2`, whose standard output is a pipe that
+/// this process copies into that file; xz is decoded in this process. The TAR in it is then
+/// read by `TarArchive` through the same descriptor, which creates every entry itself and
+/// records it.
+///
+/// The decompressed file is as large as the archive expands to, and nothing in it has been
+/// looked at when it is written: it is held to `ExpansionBudget.shared` while it arrives, and
+/// counts against that budget for as long as this reader holds it.
 struct CompressedTarReader {
     let archive: TarArchive
     private let file: FileHandle
+    private let lease: ExpansionBudget.Lease
+
+    /// The most entries the index of a decompressed archive may have. Each one is a record
+    /// in memory, and a decompressed file of the budget's size has room for 16 million headers.
+    static let entryLimit = 1_000_000
 
     init(url: URL, format: ArchiveFormat) throws {
         let stream: ArchiveFormat
@@ -86,8 +96,9 @@ struct CompressedTarReader {
             throw CorePOSIXError(code: code, path: plain.path)
         }
         file = FileHandle(fileDescriptor: reading, closeOnDealloc: true)
-        try CompressedStreamArchiveReader.decompress(url, format: stream, into: descriptor)
-        archive = try TarArchive(reading: file, url: url)
+        lease = ExpansionBudget.shared.lease(for: url)
+        try CompressedStreamArchiveReader.decompress(url, format: stream, into: descriptor, lease: lease)
+        archive = try TarArchive(reading: file, url: url, entryLimit: Self.entryLimit)
         // Names that are not UTF-8 are extracted by bsdtar only, as a whole archive.
         guard !archive.entries.contains(where: { $0.path.contains("\u{fffd}") }) else {
             throw PathWritingTool.Refused(use: .extract, archive: url)

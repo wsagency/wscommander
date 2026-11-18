@@ -56,6 +56,15 @@ public struct TarArchive: Sendable {
     public let entries: [TarEntry]
     private let archiveSize: UInt64
 
+    /// The most a GNU long name or long link record may hold. It is read into memory whole,
+    /// and no file system takes a path of this length (`PATH_MAX` is 1024).
+    static let longNameLimit: UInt64 = 1024 * 1024
+    /// The most a PAX extended header may hold. It is read into memory whole; this leaves
+    /// room for the extended attributes that tar on other systems stores there.
+    static let paxHeaderLimit: UInt64 = 8 * 1024 * 1024
+    /// The PAX records the reader uses.
+    private static let paxKeys: Set<String> = ["path", "linkpath", "size", "mtime"]
+
     public init(url: URL) throws {
         self.url = url
         let handle = try FileHandle(forReadingFrom: url)
@@ -67,10 +76,12 @@ public struct TarArchive: Sendable {
     /// Indexes the TAR in a file the caller holds open. `url` only names it; nothing is read
     /// by that path, and the entries are extracted through the same descriptor
     /// (`extract(_:from:to:conflict:progress:)`).
-    init(reading handle: FileHandle, url: URL) throws {
+    /// `entryLimit` bounds the index, which is held in memory: a file that was decompressed
+    /// for this can hold many more headers than the archive it came from has bytes.
+    init(reading handle: FileHandle, url: URL, entryLimit: Int? = nil) throws {
         self.url = url
         archiveSize = try handle.seekToEnd()
-        entries = try Self.readEntries(from: handle, size: archiveSize)
+        entries = try Self.readEntries(from: handle, size: archiveSize, entryLimit: entryLimit)
     }
 
     public func children(of path: String) -> [TarEntry] {
@@ -176,7 +187,7 @@ public struct TarArchive: Sendable {
         return ArchiveExtractionResult(extracted: extracted, skipped: skipped)
     }
 
-    private static func readEntries(from handle: FileHandle, size: UInt64) throws -> [TarEntry] {
+    private static func readEntries(from handle: FileHandle, size: UInt64, entryLimit: Int? = nil) throws -> [TarEntry] {
         var result: [TarEntry] = []
         var offset: UInt64 = 0
         var pendingLongName: String?
@@ -193,23 +204,36 @@ public struct TarArchive: Sendable {
             let headerPath = prefix.isEmpty ? headerName : prefix + "/" + headerName
             let rawSize = try number(block, 124, 12)
             let dataOffset = offset + 512
-            guard rawSize <= size - min(size, dataOffset) else { throw TarArchiveError.invalidArchive("entry extends past end of file") }
             let type = block[156]
             var effectivePAX = globalPAX
             effectivePAX.merge(localPAX, uniquingKeysWith: { _, local in local })
-            let dataSize = effectivePAX["size"].flatMap(UInt64.init) ?? rawSize
-            let paddedSize = ((rawSize + 511) / 512) * 512
+            // A record that is read into memory whole is as long as its header says, and no
+            // longer than its kind may be. A PAX `size` gives the length of an entry's data
+            // in the archive in place of the header's field, so the next header follows that
+            // data: two entries never share bytes, and an archive extracts to no more than it holds.
+            let recordLimit: UInt64? = switch type {
+            case 76, 75: longNameLimit
+            case 120, 103: paxHeaderLimit
+            default: nil
+            }
+            let dataSize = recordLimit == nil ? effectivePAX["size"].flatMap(UInt64.init) ?? rawSize : rawSize
+            guard dataSize <= size - min(size, dataOffset) else { throw TarArchiveError.invalidArchive("entry extends past end of file") }
+            if let recordLimit, dataSize > recordLimit {
+                throw TarArchiveError.invalidArchive(type == 76 || type == 75 ? "long name record is too large" : "pax header is too large")
+            }
+            let paddedSize = ((dataSize + 511) / 512) * 512
             guard dataOffset <= size, paddedSize <= size - dataOffset else {
                 throw TarArchiveError.invalidArchive("truncated entry data")
             }
-            let metadata = [UInt8(76), UInt8(75), UInt8(120), UInt8(103)].contains(type)
-                ? try readData(from: handle, offset: dataOffset, size: rawSize)
-                : Data()
+            let metadata = recordLimit == nil ? Data() : try readData(from: handle, offset: dataOffset, size: dataSize)
             switch type {
             case 0, 48, 53, 50, 49, 55:
                 var path = effectivePAX["path"] ?? pendingLongName ?? headerPath
                 if path.hasPrefix("./") { path.removeFirst(2) }
                 let safePath = try safeRelative(path)
+                if let entryLimit, result.count >= entryLimit {
+                    throw TarArchiveError.invalidArchive("more than \(entryLimit) entries")
+                }
                 let directory = type == 53 || path.hasSuffix("/")
                 let symlink = type == 50 || type == 49
                 let linkTarget = symlink ? (effectivePAX["linkpath"] ?? field(block, 157, 100)) : nil
@@ -306,8 +330,10 @@ public struct TarArchive: Sendable {
                 throw TarArchiveError.invalidArchive("malformed pax attribute")
             }
             let key = String(decoding: data[payloadStart..<equals], as: UTF8.self)
-            let value = String(decoding: data[(equals + 1)..<payloadEnd], as: UTF8.self)
-            attributes[key] = value
+            // Only what the reader uses is kept: a global header's records stay for the whole archive.
+            if paxKeys.contains(key) {
+                attributes[key] = String(decoding: data[(equals + 1)..<payloadEnd], as: UTF8.self)
+            }
             offset += length
         }
         return attributes

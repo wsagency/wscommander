@@ -66,30 +66,40 @@ enum ProcessGroupRunner {
     /// Runs the tool with its standard output in a new file at `outputURL`, which must be
     /// unused. The file is created here, so it is this process's by its descriptor, and it is
     /// recorded in the work folder the running task creates entries for (`StagedEntry`).
+    /// `admit` is asked as in `runToDescriptor`, with the length of a piece and the file's descriptor.
     static func runToFile(
         executable: String,
         arguments: [String],
         outputURL: URL,
-        errorLimit: Int = 64 * 1024
+        errorLimit: Int = 64 * 1024,
+        admitting admit: (@Sendable (Int, Int32) throws -> Void)? = nil
     ) throws {
         let output = try StagedEntry.createFile(at: outputURL).descriptor
         defer { _ = close(output) }
-        try check(try runToDescriptor(executable: executable, arguments: arguments, output: output, errorLimit: errorLimit))
+        try check(try runToDescriptor(executable: executable, arguments: arguments, output: output, errorLimit: errorLimit,
+                                      admitting: admit.map { admit in { try admit($0, output) } }))
     }
 
     /// Runs the tool with its standard output in the file `output` holds open. The caller
     /// created that file and keeps the descriptor: what the tool wrote is in that file,
     /// whatever its name holds by now. Like `runCaptured`, this leaves the exit status to
     /// the caller.
+    ///
+    /// With `admit`, the tool is not given the file: its standard output is a pipe, and this
+    /// process writes what arrives into the file, after `admit` was asked for every piece
+    /// with its length. When `admit` throws, nothing more is written, the tool's process group
+    /// is killed, and the error is thrown from here. That is how a decompressor's output is
+    /// held to a budget (`ExpansionBudget`).
     static func runToDescriptor(
         executable: String,
         arguments: [String],
         output: Int32,
-        errorLimit: Int = 64 * 1024
+        errorLimit: Int = 64 * 1024,
+        admitting admit: (@Sendable (Int) throws -> Void)? = nil
     ) throws -> ProcessGroupRunnerResult {
         try execute(executable: executable, arguments: arguments, workingDirectory: nil,
                     timeout: nil, progressResetTimeout: nil, terminationGracePeriod: 0.5,
-                    outputLimit: 0, errorLimit: errorLimit, output: output)
+                    outputLimit: 0, errorLimit: errorLimit, output: output, admitting: admit)
     }
 
     private static func execute(
@@ -101,7 +111,8 @@ enum ProcessGroupRunner {
         terminationGracePeriod: TimeInterval,
         outputLimit: Int,
         errorLimit: Int,
-        output: Int32?
+        output: Int32?,
+        admitting admit: (@Sendable (Int) throws -> Void)? = nil
     ) throws -> ProcessGroupRunnerResult {
         try Task.checkCancellation()
         // Every descriptor opened here is closed on every way out of this function, from the
@@ -113,10 +124,11 @@ enum ProcessGroupRunner {
         let stdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
         guard stdin >= 0 else { throw ProcessGroupRunnerError.launch(posixLaunchReason(errno)) }
         owned.append(stdin)
-        let stdout = output == nil ? try makePipe() : nil
+        // The tool writes into the caller's file itself only when nothing counts its output.
+        let stdout = output == nil || admit != nil ? try makePipe() : nil
         if let stdout { owned += [stdout.readDescriptor, stdout.writeDescriptor] }
         let stdoutFile: Int32
-        if let output {
+        if let output, stdout == nil {
             // A copy for the child; the caller keeps its own.
             stdoutFile = fcntl(output, F_DUPFD_CLOEXEC, 0)
             guard stdoutFile >= 0 else { throw ProcessGroupRunnerError.launch(posixLaunchReason(errno)) }
@@ -134,7 +146,14 @@ enum ProcessGroupRunner {
         closeDescriptors([stdin, stdoutWrite, stderr.writeDescriptor])
         owned = []
 
-        let stdoutCapture = stdout.map { BoundedPipeCapture(descriptor: $0.readDescriptor, limit: outputLimit) }
+        var sink: (@Sendable (UnsafeRawBufferPointer) throws -> Void)?
+        if let output, let admit {
+            sink = { bytes in
+                try admit(bytes.count)
+                try writeAll(bytes, to: output)
+            }
+        }
+        let stdoutCapture = stdout.map { BoundedPipeCapture(descriptor: $0.readDescriptor, limit: outputLimit, sink: sink) }
         let stderrCapture = BoundedPipeCapture(descriptor: stderr.readDescriptor, limit: errorLimit)
         if let stdoutCapture {
             DispatchQueue.global(qos: .utility).async { stdoutCapture.readToEnd() }
@@ -148,7 +167,15 @@ enum ProcessGroupRunner {
         while true {
             if Task.isCancelled {
                 _ = terminateAndWait(processID, gracePeriod: terminationGracePeriod)
+                // Nothing is written into the caller's file after this returns.
+                if admit != nil { stdoutCapture?.waitUntilFinished() }
                 throw CancellationError()
+            }
+            // The output was refused, or could not be written: the tool is not left running.
+            if let refusal = stdoutCapture?.sinkFailure {
+                _ = terminateAndWait(processID, gracePeriod: terminationGracePeriod)
+                stdoutCapture?.waitUntilFinished()
+                throw refusal
             }
             let now = Date()
             let mostRecentOutput = max(stdoutCapture?.lastActivity ?? startedAt, stderrCapture.lastActivity)
@@ -161,14 +188,18 @@ enum ProcessGroupRunner {
             let result = waitpid(processID, &status, WNOHANG)
             if result == processID { break }
             if result < 0, errno != EINTR {
+                let code = errno
                 _ = terminateAndWait(processID, gracePeriod: terminationGracePeriod)
-                throw ProcessGroupRunnerError.failed(String(cString: strerror(errno)))
+                if admit != nil { stdoutCapture?.waitUntilFinished() }
+                throw ProcessGroupRunnerError.failed(String(cString: strerror(code)))
             }
             usleep(10_000)
         }
 
         stdoutCapture?.waitUntilFinished()
         stderrCapture.waitUntilFinished()
+        // A tool that ended by itself in the same moment is reported like one that was killed.
+        if let refusal = stdoutCapture?.sinkFailure { throw refusal }
         let truncated = stdoutCapture?.exceededLimit == true || stderrCapture.exceededLimit
         let result = ProcessGroupRunnerResult(
             standardOutput: stdoutCapture?.data ?? Data(),
@@ -311,6 +342,16 @@ enum ProcessGroupRunner {
         for descriptor in descriptors where descriptor >= 0 { _ = close(descriptor) }
     }
 
+    private static func writeAll(_ bytes: UnsafeRawBufferPointer, to descriptor: Int32) throws {
+        var written = 0
+        while written < bytes.count {
+            let count = write(descriptor, bytes.baseAddress! + written, bytes.count - written)
+            if count > 0 { written += count } else if count < 0, errno == EINTR { continue } else {
+                throw ProcessGroupRunnerError.failed(String(cString: strerror(count < 0 ? errno : EIO)))
+            }
+        }
+    }
+
     private static func decodeExitStatus(_ status: Int32) -> Int32 {
         guard status >= 0 else { return status }
         let signal = status & 0x7f
@@ -327,9 +368,19 @@ private final class BoundedPipeCapture: @unchecked Sendable {
     private var captured = Data()
     private var didExceed = false
     private var lastActivityAt = Date()
-    init(descriptor: Int32, limit: Int) {
+    /// Takes what arrives in place of the capture. Its first error ends the reading.
+    private let sink: (@Sendable (UnsafeRawBufferPointer) throws -> Void)?
+    private var failure: Error?
+    init(descriptor: Int32, limit: Int, sink: (@Sendable (UnsafeRawBufferPointer) throws -> Void)? = nil) {
         self.descriptor = descriptor
         self.limit = max(0, limit)
+        self.sink = sink
+    }
+
+    var sinkFailure: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return failure
     }
 
     var data: Data {
@@ -361,6 +412,21 @@ private final class BoundedPipeCapture: @unchecked Sendable {
             if count < 0 {
                 if errno == EINTR { continue }
                 return
+            }
+            if let sink {
+                do {
+                    try buffer.withUnsafeBytes { try sink(UnsafeRawBufferPointer(rebasing: $0[..<count])) }
+                } catch {
+                    // The pipe is closed on the way out, which also stops a tool that writes on.
+                    lock.lock()
+                    failure = error
+                    lock.unlock()
+                    return
+                }
+                lock.lock()
+                lastActivityAt = Date()
+                lock.unlock()
+                continue
             }
             lock.lock()
             lastActivityAt = Date()

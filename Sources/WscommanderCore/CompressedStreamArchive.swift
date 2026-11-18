@@ -63,17 +63,21 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
             throw CorePOSIXError(code: errno, path: output.path)
         }
 
+        // An automation API operation's output is held to its budget, until the stream has
+        // been written. An operation the user started has none, and is written as before.
+        let lease = ExpansionBudget.current?.lease(for: url)
         do {
             let size: UInt64
             if format == .xz {
-                size = try decodeXZ(to: output, path: relativePath, progress: progress)
+                size = try decodeXZ(to: output, path: relativePath, lease: lease, progress: progress)
             } else {
                 let tool = format == .gzip ? "/usr/bin/gzip" : "/usr/bin/bzip2"
                 guard FileManager.default.isExecutableFile(atPath: tool) else {
                     throw ArchiveProviderError.unsupportedFormat(format.rawValue)
                 }
                 try ProcessGroupRunner.runToFile(
-                    executable: tool, arguments: ["-dc", "--", url.path], outputURL: output
+                    executable: tool, arguments: ["-dc", "--", url.path], outputURL: output,
+                    admitting: lease.map { lease in { try lease.admit($0, into: $1) } }
                 )
                 size = (try? FileManager.default.attributesOfItem(atPath: output.path)[.size] as? NSNumber)?
                     .uint64Value ?? 0
@@ -93,20 +97,25 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
     }
 
     /// Decompresses the gzip, xz, or bzip2 stream at `url` into the file `descriptor` holds
-    /// open, which the caller created. gzip and bzip2 are decompressed by the system's tools,
-    /// whose standard output is that descriptor; xz is decoded in this process. Nothing is
-    /// written by a path.
-    static func decompress(_ url: URL, format: ArchiveFormat, into descriptor: Int32) throws {
+    /// open, which the caller created. gzip and bzip2 are decompressed by the system's tools;
+    /// xz is decoded in this process. Nothing is written by a path.
+    ///
+    /// Every piece is asked for from `lease` before it is written, also what a tool produces:
+    /// its standard output is then a pipe that this process copies into the file, so that a
+    /// tool cannot write past the budget while nobody looks. Without a lease the tool's
+    /// standard output is the descriptor itself.
+    static func decompress(_ url: URL, format: ArchiveFormat, into descriptor: Int32, lease: ExpansionBudget.Lease? = nil) throws {
         switch format {
         case .xz:
-            _ = try decodeXZ(url, into: descriptor, outputPath: url.path, path: url.lastPathComponent, progress: nil,
+            _ = try decodeXZ(url, into: descriptor, outputPath: url.path, path: url.lastPathComponent, lease: lease, progress: nil,
                              requiringOneStream: true)
         case .gzip, .bzip2:
             let tool = format == .gzip ? "/usr/bin/gzip" : "/usr/bin/bzip2"
             guard FileManager.default.isExecutableFile(atPath: tool) else {
                 throw ArchiveProviderError.unsupportedFormat(format.rawValue)
             }
-            let run = try ProcessGroupRunner.runToDescriptor(executable: tool, arguments: ["-dc", "--", url.path], output: descriptor)
+            let run = try ProcessGroupRunner.runToDescriptor(executable: tool, arguments: ["-dc", "--", url.path], output: descriptor,
+                                                             admitting: lease.map { lease in { try lease.admit($0, into: descriptor) } })
             let message = String(decoding: run.standardError, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
             // bsdtar pads an archive it writes to its standard output with zero bytes. gzip
             // decompresses the stream, says that it ignored what follows it, and exits with 2.
@@ -122,13 +131,14 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
     private func decodeXZ(
         to output: URL,
         path: String,
+        lease: ExpansionBudget.Lease?,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> UInt64 {
         let outputDescriptor = open(output.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard outputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: output.path) }
         defer { _ = close(outputDescriptor) }
         StagedEntry.created(StagedEntry.identity(of: outputDescriptor))
-        return try Self.decodeXZ(url, into: outputDescriptor, outputPath: output.path, path: path, progress: progress)
+        return try Self.decodeXZ(url, into: outputDescriptor, outputPath: output.path, path: path, lease: lease, progress: progress)
     }
 
     private static func decodeXZ(
@@ -136,6 +146,7 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
         into outputDescriptor: Int32,
         outputPath: String,
         path: String,
+        lease: ExpansionBudget.Lease?,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?,
         requiringOneStream: Bool = false
     ) throws -> UInt64 {
@@ -185,6 +196,7 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
             let status = compression_stream_process(&stream, flags)
             let produced = bufferSize - stream.dst_size
             if produced > 0 {
+                try lease?.admit(produced, into: outputDescriptor)
                 var offset = 0
                 while offset < produced {
                     try Task.checkCancellation()
