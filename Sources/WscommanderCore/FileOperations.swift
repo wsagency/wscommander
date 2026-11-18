@@ -1220,6 +1220,9 @@ public struct LocalFileOperations: FileOperations {
         return OperationFailure.stagedFileKept(error is CancellationError ? nil : error.localizedDescription, leftover)
     }
 
+    /// The failure of a publication whose staged name no longer holds what the operation staged.
+    static var stagedEntryChanged: Error { OperationFailure.stagedEntryChanged }
+
     /// The failure of an overwrite whose destination is no longer what the answer was given for,
     /// after the question about it was asked again as often as it is (`askedAgain` times).
     static func destinationChanged(_ destination: URL, askedAgain: Int = 0) -> Error {

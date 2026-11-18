@@ -907,3 +907,83 @@ private final class FilteringTransport: SFTPByteTransport, @unchecked Sendable {
         return SFTPPacket(type: packet.type, id: packet.id, payload: payload)
     }
 }
+
+/// The one helper every cleanup goes through.
+final class StagedEntryTests: XCTestCase {
+    private var root: URL!
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: "/tmp/wsc-r9-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    }
+
+    override func tearDown() {
+        guard root.path.hasPrefix("/tmp/wsc-r9-") else { return }
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    func testAFileIsRemovedOnlyWhileItsNameHoldsTheFileThatWasCreated() throws {
+        let staged = root.appendingPathComponent("staged")
+        let (descriptor, created) = try StagedEntry.createFile(at: staged)
+        close(descriptor)
+        XCTAssertThrowsError(try StagedEntry.createFile(at: staged), "a staged file is created only under an unused name")
+
+        // Nothing recorded: nothing is removed.
+        XCTAssertEqual(StagedEntry.remove(staged, created: nil), StagedEntry.kept(at: staged.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: staged.path))
+
+        // Another file under the name stays.
+        try FileManager.default.moveItem(at: staged, to: root.appendingPathComponent("saved"))
+        try Data("THEIRS".utf8).write(to: staged)
+        XCTAssertEqual(StagedEntry.remove(staged, created: created), StagedEntry.kept(at: staged.path))
+        XCTAssertEqual(try String(contentsOf: staged, encoding: .utf8), "THEIRS")
+
+        // The file itself goes, and a name that holds nothing is nothing to report.
+        try FileManager.default.removeItem(at: staged)
+        try FileManager.default.moveItem(at: root.appendingPathComponent("saved"), to: staged)
+        XCTAssertNil(StagedEntry.remove(staged, created: created))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+        XCTAssertNil(StagedEntry.remove(staged, created: created))
+    }
+
+    func testAFolderIsEmptiedThroughItselfAndALinkInItIsNotFollowed() throws {
+        let outside = root.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
+        try Data("KEEP".utf8).write(to: outside.appendingPathComponent("kept"))
+        let staged = root.appendingPathComponent("staging", isDirectory: true)
+        let created = try StagedEntry.createFolder(at: staged)
+        try FileManager.default.createDirectory(at: staged.appendingPathComponent("a/b"), withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: staged.appendingPathComponent("a/b/file"))
+        try FileManager.default.createSymbolicLink(at: staged.appendingPathComponent("a/link"), withDestinationURL: outside)
+
+        // A folder that took the name stays, with what is in it.
+        let saved = root.appendingPathComponent("saved", isDirectory: true)
+        try FileManager.default.moveItem(at: staged, to: saved)
+        try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: false)
+        try Data("THEIRS".utf8).write(to: staged.appendingPathComponent("theirs"))
+        XCTAssertEqual(StagedEntry.remove(staged, created: created), StagedEntry.kept(at: staged.path))
+        XCTAssertEqual(try String(contentsOf: staged.appendingPathComponent("theirs"), encoding: .utf8), "THEIRS")
+
+        try FileManager.default.removeItem(at: staged)
+        try FileManager.default.moveItem(at: saved, to: staged)
+        XCTAssertNil(StagedEntry.remove(staged, created: created))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+        XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("kept"), encoding: .utf8), "KEEP")
+    }
+
+    func testAWorkshopHandsItsOutputOverWithoutReplacingAnything() throws {
+        let staged = root.appendingPathComponent(".staged")
+        var work = try StagedEntry.Workshop(for: staged)
+        try Data("OUTPUT".utf8).write(to: work.output)
+        let file = try work.deliver()
+        XCTAssertEqual(StagedEntry.identity(at: staged), file)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [".staged"])
+
+        // The staged name is taken: nothing is replaced, and nothing of the workshop stays.
+        work = try StagedEntry.Workshop(for: staged)
+        try Data("SECOND".utf8).write(to: work.output)
+        XCTAssertThrowsError(try work.deliver())
+        XCTAssertEqual(try String(contentsOf: staged, encoding: .utf8), "OUTPUT")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [".staged"])
+    }
+}

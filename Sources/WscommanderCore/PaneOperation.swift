@@ -1003,9 +1003,7 @@ public struct PaneFileOperations: Sendable {
             }
             try requireUnchanged()
             // What took the staged name meanwhile is not put in the archive's place.
-            guard let staged, StagedEntry.identity(at: stagedURL) == staged else {
-                throw PaneOperationFailure.failed(StagedEntry.kept(at: stagedURL.path))
-            }
+            guard let staged, StagedEntry.identity(at: stagedURL) == staged else { throw LocalFileOperations.stagedEntryChanged }
             let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
                 archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
                     guard let sourcePath, let destinationPath else { return Int32(-1) }
