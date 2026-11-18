@@ -2162,7 +2162,7 @@ private final class AppKitSmoke {
         try await refusal("operation.trash", ["paths": [local(marker)]], .permissionDenied)
         try await refusal("operation.delete", ["paths": [local(marker)]], .permissionDenied)
         try await refusal("operation.copy", ["sources": [local(marker)], "destination": local(targetPath)], .permissionDenied)
-        try await refusal("command.run", ["id": "file.copy"], .permissionDenied)
+        try await refusal("command.run", ["id": "file.copy"], .commandUnavailable)
         try await refusal("command.run", ["id": "file.trash"], .commandUnavailable)
         guard FileManager.default.fileExists(atPath: marker.path), window.attachedSheet == nil,
               appDelegate.operationPresenter.automationOperations.count == rowsBefore else {
@@ -2172,15 +2172,31 @@ private final class AppKitSmoke {
 
         // 5. A copy goes through the operation queue and is visible in the Operations window.
         try setAutomation { $0.allowMutations = true }
-        // The utilities that write files themselves stay with the user, also with "Allow file changes" on.
-        for utility in ["utility.splitFile", "utility.combineFiles", "utility.encodeFile", "utility.decodeFile",
+        // command.run is an allow-list of commands that cannot change files. Everything that
+        // can stays with the user, also with "Allow file changes" on: the transfer commands,
+        // every utility, attributes, links, sync, duplicates, and the clipboard.
+        let rowsBeforeCommands = appDelegate.operationPresenter.automationOperations.count
+        for command in ["file.copy", "file.move", "file.rename", "file.createFolder", "archive.pack", "archive.unpack",
+                        "file.pasteClipboard", "file.cutClipboard", "mark.saveSelection",
+                        "utility.splitFile", "utility.combineFiles", "utility.encodeFile", "utility.decodeFile",
+                        "utility.createChecksums", "utility.verifyChecksums", "utility.compareContent",
+                        "utility.changeAttributes", "utility.createSymbolicLink", "utility.createHardLink",
+                        "utility.synchronizeDirectories", "utility.findDuplicates",
                         "file.batchRename", "file.undoLastBatchRename"] {
-            try await refusal("command.run", ["id": .string(utility)], .commandUnavailable)
+            try await refusal("command.run", ["id": .string(command)], .commandUnavailable)
         }
-        guard window.attachedSheet == nil else {
-            throw smokeFailure("A utility that is refused through command.run opened a sheet.")
+        guard window.attachedSheet == nil, FileManager.default.fileExists(atPath: marker.path),
+              appDelegate.operationPresenter.automationOperations.count == rowsBeforeCommands,
+              !FileManager.default.fileExists(atPath: targetPath.appendingPathComponent("left-marker.txt").path) else {
+            throw smokeFailure("A command that is refused through command.run opened a sheet, queued an operation, or moved a file.")
         }
-        print("SMOKE ASSERT PASS: split, combine, encode, decode, and batch rename with its undo are refused through command.run")
+        let listedCommands = try await value("command.list")["commands"]?.arrayValue ?? []
+        guard !listedCommands.isEmpty, listedCommands.allSatisfy({ ["view", "denied"].contains($0["automation"]?.stringValue ?? "") }),
+              listedCommands.first(where: { $0["id"] == "file.move" })?["automation"] == "denied",
+              listedCommands.first(where: { $0["id"] == "navigation.refresh" })?["automation"] == "view" else {
+            throw smokeFailure("command.list does not report the allow-list.")
+        }
+        print("SMOKE ASSERT PASS: file.move, the utilities, attributes, links, sync, and duplicates are refused through command.run")
         let output = targetPath.appendingPathComponent("api-output", isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
         _ = try await value("command.run", ["id": "window.showOperations"])
@@ -2200,6 +2216,36 @@ private final class AppKitSmoke {
             throw smokeFailure("The queued copy did not complete cleanly: \(copyStatus.serializedString)")
         }
         print("SMOKE ASSERT PASS: operation.copy ran through the queue with an Operations row and no summary sheet")
+
+        // 5b. An API operation starts no program that writes by path. A format only bsdtar
+        // unpacks is refused, a compressed TAR is read without it, and both leave nothing behind.
+        let archiveOutput = targetPath.appendingPathComponent("api-archive-output", isDirectory: true)
+        try FileManager.default.createDirectory(at: archiveOutput, withIntermediateDirectories: false)
+        let refusedExtract = try await value("operation.extract", ["archives": [local(cpioArchiveURL)], "destination": local(archiveOutput)])
+        guard let refusedExtractID = refusedExtract["operationId"]?.stringValue else { throw smokeFailure("operation.extract returned no id.") }
+        let refusedExtractStatus = try await finished(refusedExtractID)
+        guard refusedExtractStatus["state"] == "failed",
+              refusedExtractStatus["items"]?.arrayValue?.first?["message"]?.stringValue?.contains("through automation") == true,
+              ((try? FileManager.default.contentsOfDirectory(atPath: archiveOutput.path)) ?? ["?"]).isEmpty else {
+            throw smokeFailure("An API extraction that needs bsdtar was not refused cleanly: \(refusedExtractStatus.serializedString)")
+        }
+        let extracted = try await value("operation.extract", ["archives": [local(tarGzipArchiveURL)], "destination": local(archiveOutput)])
+        guard let extractedID = extracted["operationId"]?.stringValue else { throw smokeFailure("operation.extract returned no id.") }
+        let extractedStatus = try await finished(extractedID)
+        guard extractedStatus["state"] == "completed",
+              (try? Data(contentsOf: archiveOutput.appendingPathComponent("archive-source/archive-payload.txt"))) == Data("archive smoke payload".utf8),
+              (try? FileManager.default.contentsOfDirectory(atPath: archiveOutput.path)) == ["archive-source"], window.attachedSheet == nil else {
+            throw smokeFailure("An API extraction of a compressed TAR did not complete cleanly: \(extractedStatus.serializedString)")
+        }
+        let tarGzipBefore = try Data(contentsOf: tarGzipArchiveURL)
+        try await refusal("operation.copy", ["sources": [local(marker)],
+                                             "destination": ["type": "archive", "archive": .string(tarGzipArchiveURL.path), "path": ""]],
+                          .unsupportedLocation)
+        guard (try? Data(contentsOf: tarGzipArchiveURL)) == tarGzipBefore, window.attachedSheet == nil else {
+            throw smokeFailure("A refused API change of a compressed TAR changed the archive or opened a sheet.")
+        }
+        try FileManager.default.removeItem(at: archiveOutput)
+        print("SMOKE ASSERT PASS: an API extraction that needs bsdtar is refused, a compressed TAR is extracted without it, and is not rewritten")
 
         // 6. Overwriting needs the unattended switch; skip answers a conflict without a sheet.
         try await refusal("operation.copy", ["sources": [local(marker)], "destination": local(output), "onConflict": "overwrite"],
