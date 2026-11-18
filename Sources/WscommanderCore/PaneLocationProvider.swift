@@ -314,8 +314,7 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
     public func supports(_ location: PaneLocation) -> Bool { if case .remote = location { true } else { false } }
     public func connect(profileID: String) async throws {
         guard let profile = profiles[profileID] else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane location error or entry attribute note.")) }
-        let session = try await sessions.session(profileID: profileID, profile: profile, factory: factory, reconnect: true)
-        _ = try await session.list(path: profile.initialPath)
+        try await sessions.connect(profileID: profileID, profile: profile, factory: factory)
     }
     public func disconnect(profileID: String) async { await sessions.disconnect(profileID: profileID) }
     public func connectionState(profileID: String) async -> PaneConnectionState { await sessions.state(profileID: profileID) }
@@ -370,8 +369,8 @@ public actor RemotePaneSessionRegistry {
     private var creationWaiters: [Int: [Int: CheckedContinuation<any RemoteFileSystem, Error>]] = [:]
     private var nextWaiterID = 0
     public init() {}
-    /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected.
-    /// `reconnect` is the explicit Connect path that lifts a previous disconnect.
+    /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected
+    /// or its last Connect failed. `reconnect` is the explicit Connect path (`connect`) that lifts that.
     /// The returned session is valid until the next disconnect of the profile; callers may hold it across awaits.
     /// Concurrent lookups share one creation, so a profile has at most one session per connection generation.
     public func session(profileID: String, profile: RemoteConnectionProfile, factory: @escaping RemotePaneLocationProvider.FileSystemFactory,
@@ -403,6 +402,35 @@ public actor RemotePaneSessionRegistry {
         } onCancel: {
             Task { await self.cancelWaiter(waiterID, of: creationID) }
         }
+    }
+    /// The explicit Connect. It lifts a previous Disconnect, and the profile counts as connected
+    /// only when the first listing worked: the clients open their transport on their first
+    /// call, so a session that was merely created has connected to nothing. A Connect that
+    /// fails (no client, a refused password, an unknown host key, a cancelled dialog) closes
+    /// the session it made and leaves the profile disconnected. Otherwise every later lookup,
+    /// which includes an operation that was queued before a Disconnect and is resumed now,
+    /// would get that session and open a connection the user did not get.
+    public func connect(profileID: String, profile: RemoteConnectionProfile,
+                        factory: @escaping RemotePaneLocationProvider.FileSystemFactory) async throws {
+        let hadSession = sessions[profileID] != nil
+        do {
+            let session = try await session(profileID: profileID, profile: profile, factory: factory, reconnect: true)
+            _ = try await session.list(path: profile.initialPath)
+        } catch {
+            // A session that was there before this Connect is other work's, and stays.
+            if !hadSession { await connectFailed(profileID: profileID, error: error) }
+            throw error
+        }
+    }
+    private func connectFailed(profileID: String, error: Error) async {
+        let session = sessions.removeValue(forKey: profileID)
+        let wasDisconnected = !disconnectedProfiles.insert(profileID).inserted
+        // A Disconnect that ran meanwhile has already ended this generation.
+        guard session != nil || !wasDisconnected else { return }
+        session?.invalidate()
+        disconnectEpochs[profileID, default: 0] += 1
+        states[profileID] = .failed(error.localizedDescription)
+        await session?.closeWhenIdle()
     }
     private func cancelWaiter(_ waiterID: Int, of creationID: Int) {
         creationWaiters[creationID]?.removeValue(forKey: waiterID)?.resume(throwing: CancellationError())
