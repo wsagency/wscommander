@@ -164,6 +164,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         tabStripAdapter = PaneTabStripAdapter(paneID: paneID)
         branchViewAdapter.onStart = { [weak self] in
             guard let self else { return }
+            listingError = nil
             sourceEntries = []
             visibleEntries = []
             visibleStatistics = PaneEntryStatistics()
