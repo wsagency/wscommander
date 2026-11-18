@@ -162,6 +162,9 @@ public struct LocalDirectoryListing: DirectoryListing {
     public init() {}
 
     public func list(_ directory: URL) async throws -> [FileEntry] {
+        // A caller that is already cancelled gets no listing: the detached task below could
+        // otherwise finish a short one before the cancellation reaches it.
+        try Task.checkCancellation()
         let task = Task.detached(priority: .userInitiated) {
             try Task.checkCancellation()
             do {

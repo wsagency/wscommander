@@ -436,7 +436,12 @@ final class LocalDirectoryListingParityTests: XCTestCase {
         let emptyEntries = try await LocalDirectoryListing().list(directory)
         XCTAssertTrue(emptyEntries.isEmpty)
 
-        let task = Task { try await LocalDirectoryListing().list(directory) }
+        // The listing is asked for by a task that is cancelled by then, however the two are
+        // scheduled. Before, the task could list the empty folder before `cancel()` ran.
+        let task = Task {
+            while !Task.isCancelled { await Task.yield() }
+            return try await LocalDirectoryListing().list(directory)
+        }
         task.cancel()
         do {
             _ = try await task.value
