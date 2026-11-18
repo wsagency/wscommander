@@ -147,7 +147,9 @@ public actor FTPClient: RemoteFileSystem {
             if let dataTask {
                 await abortDataTransfer(dataTask)
             }
-            throw Self.normalized(error, path: remotePath)
+            // A partial download is removed; when it cannot be, the error says where it remains.
+            let failure = Self.normalized(error, path: remotePath)
+            throw complete ? failure : LocalFileOperations.discarding(staging, after: failure)
         }
     }
 

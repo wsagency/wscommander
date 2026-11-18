@@ -212,12 +212,14 @@ public actor SFTPClient: RemoteFileSystem {
             try RemoteDownload.publish(staging, as: destination, replacing: existing)
             return .completed
         } catch {
+            // A partial download is removed; when it cannot be, the error says where it remains.
             if error is CancellationError || Task.isCancelled {
                 await terminateAfterCancellation(handlesToClose: [handle])
-                throw CancellationError()
+                throw complete ? CancellationError() : LocalFileOperations.discarding(staging, after: CancellationError())
             }
             await closeHandleAfterFailure(handle)
-            throw Self.normalized(error, from: transport, path: remotePath)
+            let failure = Self.normalized(error, from: transport, path: remotePath)
+            throw complete ? failure : LocalFileOperations.discarding(staging, after: failure)
         }
     }
 

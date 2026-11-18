@@ -344,18 +344,21 @@ enum RemoteDownload {
     /// Publishes the finished staged file. A name that was free must still be free, and a file
     /// that is replaced must still be `existing`, the file the download was told to replace,
     /// with nothing written to it since: a file that took the name during the transfer, or
-    /// newer content, is never overwritten. The staged file does not outlive the call.
+    /// newer content, is never overwritten. The staged file does not outlive the call, unless
+    /// it cannot be removed: the error then says where it remains.
     static func publish(_ staging: URL, as destination: URL, replacing existing: LocalFileOperations.EntryVersion?) throws {
-        let installed: Bool
+        let installation: LocalFileOperations.Installation
         do {
-            installed = try LocalFileOperations().install(staging, at: destination, replacing: existing)
+            installation = try LocalFileOperations().install(staging, at: destination, replacing: existing)
         } catch {
             throw RemoteFileSystemError.io(error.localizedDescription)
         }
-        guard installed else {
-            _ = unlink(staging.path)
-            throw RemoteFileSystemError.conflict(destination.path)
-        }
+        guard installation != .installed else { return }
+        // The clients have nobody to ask again. A staged file that cannot be removed is named.
+        let refusal: Error = installation == .nameTaken ? RemoteFileSystemError.conflict(destination.path)
+            : RemoteFileSystemError.io(LocalFileOperations.destinationChanged(destination).localizedDescription)
+        guard let leftover = LocalFileOperations.leftover(afterRemoving: staging) else { throw refusal }
+        throw RemoteFileSystemError.io("\(refusal.localizedDescription) \(leftover)")
     }
 }
 

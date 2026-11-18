@@ -464,6 +464,134 @@ final class FileConflictMergeTests: XCTestCase {
         XCTAssertEqual(try stagingLeftovers(in: destinationDirectory), [])
     }
 
+    // MARK: - A destination that changed after the answer
+
+    /// The reviewed case: while the sheet is open, only the destination's permissions or an
+    /// extended attribute (a Finder tag) change. Size, content, and modification time are the
+    /// same, but the change time is not, and it is what tells a file rewritten in place with its
+    /// modification time put back. The item used to fail. It is asked again, about the
+    /// destination as it is now, and Replace then replaces it.
+    func testOverwriteAsksAgainAfterAMetadataOnlyChangeAndThenReplaces() async throws {
+        for (change, operation) in [("chmod", "copy"), ("xattr", "copy"), ("chmod", "move"), ("xattr", "rename")] {
+            let folder = try makeTree("\(change)-\(operation)", [:])
+            let source = try makeTree("\(change)-\(operation)/in/a", contents: "incoming file")
+            let target = try makeTree("\(change)-\(operation)/out/a", contents: "old file")
+            let recorder = ConflictRecorder()
+            let request: FileOperation = switch operation {
+            case "copy": .copy(sources: [source], destinationDirectory: target.deletingLastPathComponent())
+            case "move": .move(sources: [source], destinationDirectory: target.deletingLastPathComponent())
+            default: .rename(source: source, destination: target)
+            }
+
+            let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(request, resolveConflict: { conflict in
+                if !conflict.isAskedAgain {
+                    if change == "chmod" { precondition(chmod(target.path, 0o600) == 0) }
+                    else { precondition(setxattr(target.path, "com.apple.metadata:wsc-test", "tag", 3, 0, 0) == 0) }
+                }
+                return recorder.answer(conflict, .replace)
+            }, progress: { _ in })
+
+            let label = "\(change) during \(operation)"
+            XCTAssertEqual(recorder.conflicts.map(\.isAskedAgain), [false, true], label)
+            XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(label): \(report.items)")
+            XCTAssertEqual(try read(folder, "out/a"), "incoming file", label)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: source.path), operation == "copy", label)
+            XCTAssertEqual(try stagingLeftovers(in: target.deletingLastPathComponent()), [], label)
+        }
+    }
+
+    /// The protection the change time gives is kept: content written to the destination after
+    /// the answer is asked about with its new size, and stays when the answer is then Skip.
+    func testOverwriteAsksAgainAboutContentWrittenAfterTheAnswerAndSkipKeepsIt() async throws {
+        let source = try makeTree("in/a", contents: "incoming file")
+        let target = try makeTree("out/a", contents: "old file")
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: target.deletingLastPathComponent()),
+            resolveConflict: { conflict in
+                guard !conflict.isAskedAgain else { return recorder.answer(conflict, .skip) }
+                try! Data("newer work, written while the sheet was open".utf8).write(to: target)
+                return recorder.answer(conflict, .replace)
+            }, progress: { _ in })
+
+        XCTAssertEqual(recorder.conflicts.map(\.isAskedAgain), [false, true])
+        XCTAssertEqual(recorder.conflicts.map(\.destinationInfo?.size), [8, 44], "the second question does not show the destination as it is now")
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "newer work, written while the sheet was open")
+        XCTAssertEqual(try stagingLeftovers(in: target.deletingLastPathComponent()), [])
+    }
+
+    /// "Apply to all" answers conflicts nobody looked at. It does not answer for a destination
+    /// that changed after such an answer: that one is shown.
+    func testOverwriteAllDoesNotAnswerForADestinationThatChangedAfterIt() async throws {
+        let first = try makeTree("in/a", contents: "incoming a"), second = try makeTree("in/b", contents: "incoming b")
+        let out = try makeTree("out", ["a": "old a", "b": "old b"])
+        let recorder = ConflictRecorder()
+        let changed = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [first, second], destinationDirectory: out),
+            resolveConflict: { conflict in recorder.answer(conflict, conflict.isAskedAgain ? .skip : .replaceAll) },
+            progress: { progress in
+                // Once b's bytes are staged: the remembered answer for b has been given by then.
+                guard progress.currentPath == second.path, progress.bytesCopied > 0, changed.conflicts.isEmpty else { return }
+                _ = changed.answer(FileConflict(source: nil, destination: out), .skip)
+                try! Data("b, edited after Overwrite All".utf8).write(to: out.appendingPathComponent("b"))
+            })
+
+        XCTAssertEqual(recorder.conflicts.map { "\($0.destination.lastPathComponent) \($0.isAskedAgain)" }, ["a false", "b true"],
+                       "the destination that changed was replaced on the strength of an earlier Overwrite All")
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .skipped], "\(report.items)")
+        XCTAssertEqual(try read(out, "a"), "incoming a")
+        XCTAssertEqual(try read(out, "b"), "b, edited after Overwrite All")
+        XCTAssertEqual(try stagingLeftovers(in: out), [])
+    }
+
+    /// The same inside a merged folder, for a copy and for both kinds of move.
+    func testAMergeAsksAgainAboutAFileThatChangedAfterTheAnswer() async throws {
+        for (kind, capabilities) in [("copy", SameVolumeNoClone() as any FileSystemCapabilities), ("move", SameVolumeNoClone()),
+                                     ("cross-volume move", TwoVolumes(sourcePrefix: root.appendingPathComponent("\("cross-volume move")/source").path))] {
+            let source = try makeTree("\(kind)/source/docs", ["a": "incoming file"])
+            let destination = try makeTree("\(kind)/destination/docs", ["a": "old file"])
+            let recorder = ConflictRecorder()
+            let request: FileOperation = kind == "copy"
+                ? .copy(sources: [source], destinationDirectory: destination.deletingLastPathComponent())
+                : .move(sources: [source], destinationDirectory: destination.deletingLastPathComponent())
+
+            let report = await LocalFileOperations(capabilities: capabilities).perform(request, resolveConflict: { conflict in
+                if !conflict.isAskedAgain { precondition(chmod(destination.appendingPathComponent("a").path, 0o600) == 0) }
+                return recorder.answer(conflict, .replace)
+            }, progress: { _ in })
+
+            XCTAssertEqual(recorder.conflicts.map(\.isAskedAgain), [false, true], kind)
+            XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(kind): \(report.items)")
+            XCTAssertEqual(try read(destination, "a"), "incoming file", kind)
+            XCTAssertEqual(FileManager.default.fileExists(atPath: source.appendingPathComponent("a").path), kind == "copy", kind)
+            XCTAssertEqual(try stagingLeftovers(in: destination), [], kind)
+        }
+    }
+
+    /// A destination that changes after every answer ends the item; it is not asked about for ever.
+    func testADestinationThatChangesAfterEveryAnswerFailsTheItemAndIsKept() async throws {
+        let source = try makeTree("in/a", contents: "incoming file")
+        let target = try makeTree("out/a", contents: "old file")
+        let recorder = ConflictRecorder()
+
+        let report = await LocalFileOperations(capabilities: SameVolumeNoClone()).perform(
+            .copy(sources: [source], destinationDirectory: target.deletingLastPathComponent()),
+            resolveConflict: { conflict in
+                try! Data("written after question \(recorder.conflicts.count + 1)".utf8).write(to: target)
+                return recorder.answer(conflict, .replace)
+            }, progress: { _ in })
+
+        XCTAssertEqual(recorder.conflicts.count, 4, "one question and three repetitions")
+        guard case .failed(let reason) = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertTrue(reason.contains("changed again after each answer"), reason)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "written after question 4")
+        XCTAssertEqual(try stagingLeftovers(in: target.deletingLastPathComponent()), [])
+    }
+
     func testKeepBothDoesNotCollideWithAnotherIncomingName() async throws {
         let source = try makeTree("source/docs", ["a.txt": "first", "a (2).txt": "second"])
         let destination = try makeTree("destination/docs", ["a.txt": "original"])

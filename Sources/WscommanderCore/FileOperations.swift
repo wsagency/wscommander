@@ -260,15 +260,21 @@ public struct FileConflict: Sendable, Equatable {
     public let destinationInfo: ConflictItemInfo?
     /// False when the operation never replaces this destination: a rename onto a folder.
     public let allowsOverwrite: Bool
+    /// This conflict was answered with Replace before, and the destination is no longer what
+    /// that answer was given for: another entry has the name, or the entry changed, if only in
+    /// its permissions or attributes. It is described here as it is now. No answer remembered
+    /// for "all remaining conflicts" applies to it.
+    public let isAskedAgain: Bool
 
     public init(source: URL?, destination: URL,
                 sourceInfo: ConflictItemInfo? = nil, destinationInfo: ConflictItemInfo? = nil,
-                allowsOverwrite: Bool = true) {
+                allowsOverwrite: Bool = true, isAskedAgain: Bool = false) {
         self.source = source
         self.destination = destination
         self.sourceInfo = sourceInfo
         self.destinationInfo = destinationInfo
         self.allowsOverwrite = allowsOverwrite
+        self.isAskedAgain = isAskedAgain
     }
 
     /// A file and a directory share the name; neither may replace the other.
@@ -293,16 +299,18 @@ public final class ConflictDecisionMemory: @unchecked Sendable {
     /// no earlier "all" decision covers this conflict. Conflicts that cannot be
     /// overwritten (`isTypeMismatch`: a type clash, or a destination the operation
     /// never replaces) are never covered by a remembered overwrite decision, and an
-    /// unknown date never satisfies "overwrite older".
+    /// unknown date never satisfies "overwrite older". With `askingAgain` (a conflict whose
+    /// destination changed after it was answered) nothing remembered applies: it is asked.
     public func resolve(
         isTypeMismatch: Bool,
         allowsKeepBoth: Bool,
         sourceInfo: ConflictItemInfo?,
         destinationInfo: ConflictItemInfo?,
+        askingAgain: Bool = false,
         ask: () async -> ConflictResolution
     ) async -> ConflictResolution {
         lock.lock()
-        let remembered = sticky
+        let remembered = askingAgain ? nil : sticky
         lock.unlock()
         let older = Self.sourceIsNewer(sourceInfo, destinationInfo)
         switch remembered {
@@ -339,7 +347,8 @@ public final class ConflictDecisionMemory: @unchecked Sendable {
     public func resolve(_ conflict: FileConflict,
                         using handler: (FileConflict) async -> ConflictResolution) async -> ConflictResolution {
         await resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: true,
-                      sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo) {
+                      sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
+                      askingAgain: conflict.isAskedAgain) {
             await handler(conflict)
         }
     }
@@ -670,8 +679,20 @@ public struct LocalFileOperations: FileOperations {
         resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
         progress: @escaping @Sendable (FileOperationProgress) -> Void,
         completedItems: Int,
-        totalItems: Int
+        totalItems: Int,
+        askedAgain: Int = 0
     ) async -> FileOperationItemResult {
+        let request = item
+        /// A Replace answer holds for the destination as it was when it was given. When the
+        /// name holds something else by the time the replacement is ready (another entry, or
+        /// the same one changed, if only in its permissions or attributes, which the change
+        /// time cannot tell from rewritten content), the item starts over: the conflict is
+        /// asked again about what is there now. A destination that keeps changing fails the item.
+        let mayAskAgain = askedAgain < Self.repeatedQuestions
+        func askAgain() async -> FileOperationItemResult {
+            await perform(request, reservedNames: reservedNames, resolveConflict: resolveConflict, progress: progress,
+                          completedItems: completedItems, totalItems: totalItems, askedAgain: askedAgain + 1)
+        }
         var item = item
         let streamingBuffer = CopyContext()
         var sourceInfo: stat?
@@ -731,7 +752,7 @@ public struct LocalFileOperations: FileOperations {
             let conflict = FileConflict(source: item.source, destination: destination,
                                         sourceInfo: sourceInfo.map(ConflictItemInfo.init),
                                         destinationInfo: ConflictItemInfo(destinationInfo),
-                                        allowsOverwrite: !renamesOntoFolder)
+                                        allowsOverwrite: !renamesOntoFolder, isAskedAgain: askedAgain > 0)
             switch await resolveConflict(conflict) {
             case .skip, .skipAll:
                 return FileOperationItemResult(source: item.source, destination: destination, outcome: .skipped)
@@ -815,6 +836,9 @@ public struct LocalFileOperations: FileOperations {
                             outcome: .partialOutput(backup, String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                         )
                     }
+                } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
+                    try? FileManager.default.removeItem(at: output)
+                    return await askAgain()
                 } catch let failure as CopyFailure {
                     if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
                     let outcome: FileOperationOutcome = replacementDestination == nil
@@ -823,6 +847,7 @@ public struct LocalFileOperations: FileOperations {
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 } catch {
                     if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
+                    let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
                     let outcome = replacementDestination.map { _ in replacementFailure(destination, error: error) } ?? partialOrFailure(error, output: destination)
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 }
@@ -891,8 +916,12 @@ public struct LocalFileOperations: FileOperations {
                             outcome: .partialOutput(backup, String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                         )
                     }
+                } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
+                    try? FileManager.default.removeItem(at: output)
+                    return await askAgain()
                 } catch {
                     if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
+                    let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
                     let outcome = replacementDestination.map { _ in replacementFailure(destination, error: error) } ?? partialOrFailure(error, output: destination)
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 }
@@ -928,7 +957,11 @@ public struct LocalFileOperations: FileOperations {
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .completed)
         } catch is CancellationError {
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .cancelled)
+        } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
+            // A move within the volume: the source was put back under its name.
+            return await askAgain()
         } catch {
+            let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
             let message: String
             if case .trash = item.kind, let source = item.source,
                let noTrashMessage = TrashOperationFailure.noTrashMessage(for: error, itemURL: source) {
@@ -941,6 +974,9 @@ public struct LocalFileOperations: FileOperations {
         }
 
     }
+    /// How often a conflict is asked again because its destination changed after the answer.
+    static let repeatedQuestions = 3
+
     private func stagingSibling(for destination: URL) -> URL {
         destination.deletingLastPathComponent().appendingPathComponent(".wscommander-replace-\(UUID().uuidString)")
     }
@@ -1026,28 +1062,71 @@ public struct LocalFileOperations: FileOperations {
     /// this engine produced (a download, a new archive), under `destination`.
     ///
     /// `expected` is what the name held when the decision was made. Nil means the name was free:
-    /// the file is installed only if it still is, and false is returned when it is taken now, with
-    /// the staged file left for the caller. Otherwise it is the file the user agreed to replace:
-    /// it is replaced only while it is still that file in that state, so an entry that took its
-    /// name, or content written to it since, is never lost. From there on the staged name is not
-    /// the caller's any more: it is installed, removed when nothing was replaced, or, when the
-    /// displaced entry could not be removed, holds that entry, which the error names.
-    func install(_ staged: URL, at destination: URL, replacing expected: EntryVersion?) throws -> Bool {
+    /// the file is installed only if it still is. Otherwise it is the file the user agreed to
+    /// replace: it is replaced only while it is still that file in that state, so an entry that
+    /// took its name, or content written to it since, is never lost.
+    ///
+    /// When the file is not installed because the name holds something else than the decision
+    /// was made about (`nameTaken`, `destinationChanged`), the staged file stays the caller's,
+    /// to ask again and try once more. In every other case the staged name is not the caller's
+    /// any more: the file is installed; or the call throws and the staged file was removed, or
+    /// the error says where it remains (also when it holds the displaced entry).
+    func install(_ staged: URL, at destination: URL, replacing expected: EntryVersion?) throws -> Installation {
         guard let expected else {
-            if renameExclusive(staged, to: destination) == 0 { return true }
-            guard errno == EEXIST else { throw CorePOSIXError(code: errno, path: destination.path) }
-            return false
+            if renameExclusive(staged, to: destination) == 0 { return .installed }
+            guard errno == EEXIST else {
+                throw Self.discarding(staged, after: CorePOSIXError(code: errno, path: destination.path))
+            }
+            return .nameTaken
         }
         let backup: URL?
         do {
             guard expected.isRegularFile else { throw OperationFailure.typeMismatch }
             backup = try commitReplacement(staged, to: destination, expected: expected.info)
+        } catch OperationFailure.destinationChanged {
+            return .destinationChanged
         } catch {
-            _ = staged.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } }
-            throw error
+            throw Self.discarding(staged, after: error)
         }
         if let backup { throw OperationFailure.previousDestinationKept(backup.path) }
-        return true
+        return .installed
+    }
+
+    /// What `install` did with a staged file.
+    enum Installation {
+        case installed
+        /// The name was free when the decision was made and is taken now.
+        case nameTaken
+        /// The name holds another entry than the one that was to be replaced, or that entry changed.
+        case destinationChanged
+    }
+
+    /// Removes a staged file that is not going to be installed. Nil when it is gone; when it
+    /// cannot be removed (its folder stopped being writable, for example), a sentence naming it.
+    static func leftover(afterRemoving staged: URL) -> String? {
+        let removed = staged.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 }
+        guard removed != 0, errno != ENOENT else { return nil }
+        return String(localized: "A temporary file could not be removed and remains at \(staged.path).", bundle: .main, comment: "Added to an operation's failure when the hidden file it wrote next to the destination could not be deleted. The placeholder is the file's full path.")
+    }
+
+    /// The error to report after `staged` was not installed: `error`, with where the staged
+    /// file remains when it could not be removed.
+    static func discarding(_ staged: URL, after error: Error) -> Error {
+        guard let leftover = leftover(afterRemoving: staged) else { return error }
+        return OperationFailure.stagedFileKept(error is CancellationError ? nil : error.localizedDescription, leftover)
+    }
+
+    /// The failure of an overwrite whose destination is no longer what the answer was given for,
+    /// after the question about it was asked again as often as it is (`askedAgain` times).
+    static func destinationChanged(_ destination: URL, askedAgain: Int = 0) -> Error {
+        askedAgain > 0 ? OperationFailure.destinationKeptChanging(destination.path) : OperationFailure.destinationChanged(destination.path)
+    }
+
+    /// `error`, or what to report instead when it is the last of several refusals to replace a
+    /// destination that changed after each answer.
+    private func afterRepeatedQuestions(_ error: Error, askedAgain: Int) -> Error {
+        guard askedAgain > 0, case .destinationChanged(let path)? = error as? OperationFailure else { return error }
+        return OperationFailure.destinationKeptChanging(path)
     }
 
     /// Stages the source next to the destination and swaps it in. What was staged must be the
@@ -2038,34 +2117,48 @@ extension LocalFileOperations {
         var reservedNames = Set(children.map { foldedName($0.name) })
 
         // Ask about clashes first so decisions precede bulk work in this directory.
-        for (child, existing) in clashes {
-            try context.copy.cancellation.check()
-            let childSource = source.appendingPathComponent(child.name)
-            let childDestination = destination.appendingPathComponent(child.name)
-            let conflict = FileConflict(source: childSource, destination: childDestination,
-                                        sourceInfo: ConflictItemInfo(child.info),
-                                        destinationInfo: ConflictItemInfo(existing))
-            switch await context.resolve(conflict) {
-            case .skip, .skipAll:
-                context.state.skipped += 1
-            case .cancelRemaining:
-                throw CancellationError()
-            case .keepBoth, .keepBothAll:
-                let name = ConflictNaming.keepBothName(for: child.name, isDirectory: isDirectoryInfo(child.info)) { candidate in
-                    var taken = stat()
-                    return reservedNames.contains(foldedName(candidate))
-                        || candidate.withCString { Darwin.fstatat(destinationDirectory, $0, &taken, AT_SYMLINK_NOFOLLOW) } == 0
+        for (child, scanned) in clashes {
+            var existing = scanned
+            var askedAgain = 0
+            // Asked again when the destination is no longer what a Replace answer was given for.
+            question: while true {
+                try context.copy.cancellation.check()
+                let childSource = source.appendingPathComponent(child.name)
+                let childDestination = destination.appendingPathComponent(child.name)
+                let conflict = FileConflict(source: childSource, destination: childDestination,
+                                            sourceInfo: ConflictItemInfo(child.info),
+                                            destinationInfo: ConflictItemInfo(existing), isAskedAgain: askedAgain > 0)
+                switch await context.resolve(conflict) {
+                case .skip, .skipAll:
+                    context.state.skipped += 1
+                case .cancelRemaining:
+                    throw CancellationError()
+                case .keepBoth, .keepBothAll:
+                    let name = ConflictNaming.keepBothName(for: child.name, isDirectory: isDirectoryInfo(child.info)) { candidate in
+                        var taken = stat()
+                        return reservedNames.contains(foldedName(candidate))
+                            || candidate.withCString { Darwin.fstatat(destinationDirectory, $0, &taken, AT_SYMLINK_NOFOLLOW) } == 0
+                    }
+                    reservedNames.insert(foldedName(name))
+                    try transferChild(child, as: name, from: sourceDirectory, source: source,
+                                      to: destinationDirectory, destination: destination, context: context)
+                case .replace, .replaceAll, .replaceAllOlder:
+                    if conflict.isTypeMismatch {
+                        context.state.failures.append(String(localized: "\(childDestination.path): \(OperationFailure.typeMismatch.localizedDescription)", bundle: .main, comment: "File operation item failure."))
+                    } else if try replaceChild(child, replacing: existing, from: sourceDirectory, source: source,
+                                               to: destinationDirectory, destination: destination, context: context,
+                                               mayAskAgain: askedAgain < Self.repeatedQuestions) == .destinationChanged {
+                        askedAgain += 1
+                        if child.name.withCString({ Darwin.fstatat(destinationDirectory, $0, &existing, AT_SYMLINK_NOFOLLOW) }) == 0 {
+                            continue question
+                        }
+                        guard errno == ENOENT else { throw CorePOSIXError(code: errno, path: childDestination.path) }
+                        // Nothing has the name any more, so nothing is replaced.
+                        try transferChild(child, as: child.name, from: sourceDirectory, source: source,
+                                          to: destinationDirectory, destination: destination, context: context)
+                    }
                 }
-                reservedNames.insert(foldedName(name))
-                try transferChild(child, as: name, from: sourceDirectory, source: source,
-                                  to: destinationDirectory, destination: destination, context: context)
-            case .replace, .replaceAll, .replaceAllOlder:
-                if conflict.isTypeMismatch {
-                    context.state.failures.append(String(localized: "\(childDestination.path): \(OperationFailure.typeMismatch.localizedDescription)", bundle: .main, comment: "File operation item failure."))
-                } else {
-                    try replaceChild(child, replacing: existing, from: sourceDirectory, source: source,
-                                     to: destinationDirectory, destination: destination, context: context)
-                }
+                break
             }
         }
 
@@ -2166,13 +2259,22 @@ extension LocalFileOperations {
         try finishCopiedChild(child, copied: copied, output: output, from: sourceDirectory, source: source, context: context)
     }
 
+    private enum ChildReplacement {
+        /// Replaced, or failed with the failure recorded.
+        case settled
+        /// Nothing was replaced, because the destination is no longer the entry the decision was
+        /// made about; the source is where it was and nothing staged is left.
+        case destinationChanged
+    }
+
     /// Replaces a destination file through a staged sibling so a failed or cancelled
     /// overwrite leaves the existing destination intact. The swap only proceeds while
-    /// the destination is still the entry the decision was made about.
+    /// the destination is still the entry the decision was made about; with `mayAskAgain`
+    /// a destination that is not is reported back instead of recorded as a failure.
     private func replaceChild(_ child: CopyDirectoryItem, replacing existing: stat,
                               from sourceDirectory: Int32, source: URL,
                               to destinationDirectory: Int32, destination: URL,
-                              context: MergeContext) throws {
+                              context: MergeContext, mayAskAgain: Bool) throws -> ChildReplacement {
         try context.copy.cancellation.check()
         let childSource = source.appendingPathComponent(child.name)
         let childDestination = destination.appendingPathComponent(child.name)
@@ -2185,7 +2287,7 @@ extension LocalFileOperations {
             }
             guard staged == 0 else {
                 context.state.failures.append(replacementFailureMessage(CorePOSIXError(code: errno, path: childSource.path)))
-                return
+                return .settled
             }
             do {
                 var moved = stat()
@@ -2206,9 +2308,10 @@ extension LocalFileOperations {
                     context.state.failures.append(String(localized: "The source could not be restored after a failed replacement; it remains at \(destination.appendingPathComponent(stagedName).path).", bundle: .main, comment: "File operation item failure."))
                 }
                 try context.copy.cancellation.check()
-                context.state.failures.append(replacementFailureMessage(error))
+                if restored == 0, mayAskAgain, case .destinationChanged? = error as? OperationFailure { return .destinationChanged }
+                context.state.failures.append(replacementFailureMessage(afterRepeatedQuestions(error, askedAgain: mayAskAgain ? 0 : 1)))
             }
-            return
+            return .settled
         }
         let copied: CopiedEntry
         do {
@@ -2226,7 +2329,7 @@ extension LocalFileOperations {
                 removeStaged()
                 let verificationFailure = String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure.")
                 context.state.failures.append(String(localized: "\(childDestination.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure."))
-                return
+                return .settled
             }
             if let backup = try commitReplacement(in: destinationDirectory, staged: stagedName, destination: child.name,
                                                   destinationURL: childDestination, expected: existing) {
@@ -2236,10 +2339,12 @@ extension LocalFileOperations {
             removeStaged()
             try context.copy.cancellation.check()
             if error is CancellationError { throw error }
-            context.state.failures.append(replacementFailureMessage(error))
-            return
+            if mayAskAgain, case .destinationChanged? = error as? OperationFailure { return .destinationChanged }
+            context.state.failures.append(replacementFailureMessage(afterRepeatedQuestions(error, askedAgain: mayAskAgain ? 0 : 1)))
+            return .settled
         }
         try removeTransferredSource(child, copied: copied, from: sourceDirectory, source: source, context: context)
+        return .settled
     }
 
     /// Verifies a completed copy when requested, then removes the move source.
@@ -2423,13 +2528,18 @@ private enum OperationFailure: Error, LocalizedError {
     case typeMismatch
     case renameOntoFolder
     case destinationChanged(String)
+    case destinationKeptChanging(String)
     case previousDestinationKept(String)
+    /// What failed, if anything did, and the sentence that names the staged file that remains.
+    case stagedFileKept(String?, String)
     case sourceChanged(String)
     case sourceItemsRetained(String)
 
     var errorDescription: String? {
         switch self {
         case .destinationChanged(let path): return String(localized: "The destination changed while the conflict decision was pending, so it was not replaced: \(path)", bundle: .main, comment: "File operation error when an overwrite target was replaced by another item before the overwrite.")
+        case .stagedFileKept(let reason, let leftover): return reason.map { "\($0) \(leftover)" } ?? leftover
+        case .destinationKeptChanging(let path): return String(localized: "The destination changed again after each answer about it, so it was not replaced: \(path)", bundle: .main, comment: "File operation error when an overwrite target changed after the conflict was answered, was asked about again, and changed again each time.")
         case .previousDestinationKept(let path): return String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(path).", bundle: .main, comment: "File operation item failure.")
         case .sourceChanged(let path): return String(localized: "The source changed during the transfer, so it was kept: \(path)", bundle: .main, comment: "File operation error when a move source no longer matches the item that was copied.")
         case .sourceItemsRetained(let path): return String(localized: "Some items were left in the source because they changed during the move: \(path)", bundle: .main, comment: "Partial move result when source entries changed or appeared after they were copied, so they were not removed.")

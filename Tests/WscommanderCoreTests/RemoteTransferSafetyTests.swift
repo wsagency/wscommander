@@ -42,7 +42,8 @@ final class RemoteTransferSafetyTests: XCTestCase {
     // MARK: Approved overwrite of a local destination
 
     /// The reviewed case: the user approves replacing a local file, and while the download runs
-    /// that file is moved aside and another one is created under its name.
+    /// that file is moved aside and another one is created under its name. The answer was not
+    /// about that file: it is asked about, and kept when the answer is not Replace.
     func testADownloadDoesNotReplaceADestinationThatWasReplacedDuringTheTransfer() async throws {
         try Data("APPROVED OLD".utf8).write(to: local)
         let local = local, aside = destination.appendingPathComponent("approved-aside")
@@ -50,13 +51,14 @@ final class RemoteTransferSafetyTests: XCTestCase {
             precondition(rename(local.path, aside.path) == 0)
             try! Data("NEW IRREPLACEABLE LOCAL DATA".utf8).write(to: local)
         })
+        let answers = ReplaceUnlessAskedAgain()
 
-        let report = await operations(remote).perform(copy, resolveConflict: { _ in .replace })
+        let report = await operations(remote).perform(copy, resolveConflict: { answers.answer($0) })
 
         XCTAssertEqual(read(local), "NEW IRREPLACEABLE LOCAL DATA", "a file the user never saw was overwritten")
         XCTAssertEqual(read(aside), "APPROVED OLD")
-        let reason = failure(report)
-        XCTAssertTrue(reason?.contains("remote.bin") == true, reason ?? "")
+        XCTAssertEqual(answers.askedAgain, [false, true], "the file that took the name was not asked about")
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
         try assertNoStagedFiles(in: destination)
     }
 
@@ -65,16 +67,65 @@ final class RemoteTransferSafetyTests: XCTestCase {
         try Data("APPROVED OLD".utf8).write(to: local)
         let local = local, aside = destination.appendingPathComponent("approved-aside")
         let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)])
+        let answers = ReplaceUnlessAskedAgain()
 
-        let report = await operations(remote).perform(copy, resolveConflict: { _ in
-            precondition(rename(local.path, aside.path) == 0)
-            try! Data("NEW IRREPLACEABLE LOCAL DATA".utf8).write(to: local)
-            return .replace
+        let report = await operations(remote).perform(copy, resolveConflict: { conflict in
+            if !conflict.isAskedAgain {
+                precondition(rename(local.path, aside.path) == 0)
+                try! Data("NEW IRREPLACEABLE LOCAL DATA".utf8).write(to: local)
+            }
+            return answers.answer(conflict)
         })
 
         XCTAssertEqual(read(local), "NEW IRREPLACEABLE LOCAL DATA")
-        _ = failure(report)
+        XCTAssertEqual(read(aside), "APPROVED OLD")
+        XCTAssertEqual(answers.askedAgain, [false, true])
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
         try assertNoStagedFiles(in: destination)
+    }
+
+    /// A destination that changes after every answer is not asked about for ever, and is not replaced.
+    func testADownloadGivesUpOnADestinationThatChangesAfterEveryAnswer() async throws {
+        try Data("OLD".utf8).write(to: local)
+        let local = local
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)])
+        let asked = Counter()
+
+        let report = await operations(remote).perform(copy, resolveConflict: { _ in
+            try! Data("WRITTEN AFTER QUESTION \(asked.increment())".utf8).write(to: local)
+            return .replace
+        })
+
+        XCTAssertEqual(asked.value, 1 + LocalFileOperations.repeatedQuestions)
+        XCTAssertEqual(read(local), "WRITTEN AFTER QUESTION \(asked.value)")
+        let reason = failure(report)
+        XCTAssertTrue(reason?.contains("remote.bin") == true, reason ?? "")
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// The reviewed case: only the destination's permissions, or an extended attribute such as a
+    /// Finder tag, change while the download runs. The change time cannot tell that from
+    /// rewritten content, so the answer no longer holds; the item used to fail. It is asked
+    /// again, and Replace then replaces the file.
+    func testADownloadAsksAgainWhenOnlyTheDestinationsMetadataChangedAndReplaceThenReplaces() async throws {
+        for change in ["chmod", "xattr"] {
+            try? FileManager.default.removeItem(at: local)
+            try Data("APPROVED OLD".utf8).write(to: local)
+            let local = local
+            let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)], duringDownload: {
+                if change == "chmod" { precondition(chmod(local.path, 0o640) == 0) }
+                else { precondition(setxattr(local.path, "com.apple.metadata:wsc-test", "tag", 3, 0, 0) == 0) }
+            })
+            let questions = AskedConflicts()
+
+            let report = await operations(remote).perform(copy, resolveConflict: { await questions.add($0); return .replace })
+
+            let asked = await questions.conflicts
+            XCTAssertEqual(asked.map(\.isAskedAgain), [false, true], change)
+            XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(change): \(report.items)")
+            XCTAssertEqual(read(local), "REMOTE", change)
+            try assertNoStagedFiles(in: destination)
+        }
     }
 
     func testADownloadStillReplacesTheDestinationThatWasApproved() async throws {
@@ -117,10 +168,13 @@ final class RemoteTransferSafetyTests: XCTestCase {
             try! handle.close()
         })
 
-        let report = await operations(remote).perform(copy, resolveConflict: { _ in .replace })
+        let answers = ReplaceUnlessAskedAgain()
+
+        let report = await operations(remote).perform(copy, resolveConflict: { answers.answer($0) })
 
         XCTAssertEqual(read(local), "NEWER WORK!!", "content written after the approval was overwritten")
-        _ = failure(report)
+        XCTAssertEqual(answers.askedAgain, [false, true])
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
         try assertNoStagedFiles(in: destination)
     }
 
@@ -145,13 +199,15 @@ final class RemoteTransferSafetyTests: XCTestCase {
         // Through the pane layer, which records what the user approved.
         let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", remoteRoot.path]))
         let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+        let answers = ReplaceUnlessAskedAgain()
         let report = await operations.perform(.copy([.remote(profileID: "srv", path: source.path)], to: .local(destination)),
-                                              resolveConflict: { _ in .replace },
+                                              resolveConflict: { answers.answer($0) },
                                               progress: { if $0.bytesCopied > 0 { swap() } })
         await client.disconnect()
         XCTAssertEqual(swapped.value > 0, true, "the download reported no progress")
         XCTAssertEqual(read(local), "NEW IRREPLACEABLE LOCAL DATA", "a file the user never saw was overwritten")
-        _ = failure(report)
+        XCTAssertEqual(answers.askedAgain, [false, true])
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
         try assertNoStagedFiles(in: destination)
 
         // And the client by itself, told to replace what is there when the download begins.
@@ -180,10 +236,11 @@ final class RemoteTransferSafetyTests: XCTestCase {
         let source = fixture.left.appendingPathComponent("big.bin")
         try Data(repeating: 7, count: 2 * 1024 * 1024).write(to: source)
         let once = Counter()
+        let answers = ReplaceUnlessAskedAgain()
 
         let report = await PaneFileOperations(remote: RemotePaneLocationProvider(profiles: []))
             .perform(.pack([.local(source)], named: "packed", into: .local(destination)),
-                     resolveConflict: { _ in .replace },
+                     resolveConflict: { answers.answer($0) },
                      progress: { _ in
                          guard once.increment() == 1 else { return }
                          precondition(rename(archive.path, aside.path) == 0)
@@ -193,8 +250,122 @@ final class RemoteTransferSafetyTests: XCTestCase {
         XCTAssertGreaterThan(once.value, 0, "the archive writer reported no progress")
         XCTAssertEqual(read(archive), "NEW IRREPLACEABLE ARCHIVE", "a file the user never saw was overwritten")
         XCTAssertEqual(read(aside), "APPROVED OLD ARCHIVE")
-        _ = failure(report)
+        XCTAssertEqual(answers.askedAgain, [false, true], "the file that took the archive's name was not asked about")
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
         try assertNoStagedFiles(in: destination)
+    }
+
+    /// An automation client's `overwrite` policy answers conflicts without the sheet. It does
+    /// not answer for a destination that changed after it did: that question goes to the user.
+    func testAnOverwritePolicyDoesNotAnswerForADestinationThatChangedDuringTheTransfer() async throws {
+        try Data("OLD".utf8).write(to: local)
+        let local = local
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)], duringDownload: {
+            try! Data("WRITTEN DURING THE DOWNLOAD".utf8).write(to: local)
+        })
+        let questions = AskedConflicts()
+
+        let report = await operations(remote).perform(copy.withConflictPolicy(.overwrite),
+                                                      resolveConflict: { await questions.add($0); return .skip })
+
+        let asked = await questions.conflicts
+        XCTAssertEqual(asked.map(\.isAskedAgain), [true], "the policy answered for a file nobody decided about")
+        XCTAssertEqual(read(local), "WRITTEN DURING THE DOWNLOAD")
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
+        try assertNoStagedFiles(in: destination)
+    }
+
+    // MARK: A download that cannot be published
+
+    /// The reviewed case: the name is free, and the destination folder stops being writable
+    /// while the download runs. The staged file cannot be published, and cannot be removed
+    /// either. It stayed behind, hidden, and the failure did not mention it.
+    func testADownloadThatCannotBePublishedOrRemovedNamesTheStagedFile() async throws {
+        let folder = destination.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { chmod(folder.path, 0o700) }
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)], afterDownload: {
+            precondition(chmod(folder.path, 0o500) == 0)
+        })
+
+        let report = await operations(remote).perform(.copy([.remote(profileID: "srv", path: "/remote.bin")], to: .local(folder)))
+
+        chmod(folder.path, 0o700)
+        let staged = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(staged.count, 1, "\(staged)")
+        let reason = try XCTUnwrap(failure(report))
+        XCTAssertTrue(reason.contains(folder.appendingPathComponent(staged.first ?? "?").path),
+                      "the failure does not say where the downloaded data remains: \(reason)")
+    }
+
+    /// The same through the real SFTP client, called directly: its own staged file is named when
+    /// the folder stops being writable while the data arrives.
+    func testAnSFTPDownloadThatCannotBePublishedOrRemovedNamesItsStagedFile() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path), "\(server.path) is unavailable")
+        let source = fixture.left.appendingPathComponent("remote.bin")
+        try Data(repeating: 65, count: 1_048_576).write(to: source)
+        let folder = destination.appendingPathComponent("locked-sftp", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { chmod(folder.path, 0o700) }
+        let profile = RemoteConnectionProfile(id: "srv", host: "127.0.0.1", username: "fixture", protocolKind: .sftp,
+                                              initialPath: fixture.left.path)
+        let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", fixture.left.path]))
+        let locked = Counter()
+
+        var failure: Error?
+        do {
+            _ = try await client.download(from: source.path, to: folder.appendingPathComponent("remote.bin")) { progress in
+                guard progress.bytesTransferred > 0, locked.increment() == 1 else { return }
+                precondition(chmod(folder.path, 0o500) == 0)
+            }
+        } catch { failure = error }
+        await client.disconnect()
+
+        chmod(folder.path, 0o700)
+        let staged = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+        XCTAssertEqual(staged.count, 1, "\(staged)")
+        let reason = try XCTUnwrap(failure).localizedDescription
+        XCTAssertTrue(reason.contains(folder.appendingPathComponent(staged.first ?? "?").path),
+                      "the failure does not say where the downloaded data remains: \(reason)")
+    }
+
+    /// The same failure with the folder writable again by the time of the cleanup: nothing stays.
+    func testADownloadThatCannotBePublishedIsRemovedWhenItCanBe() async throws {
+        let folder = destination.appendingPathComponent("blocked", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        // A folder under the name refuses the exclusive rename with something else than "exists".
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)], afterDownload: {
+            try! FileManager.default.createDirectory(at: folder.appendingPathComponent("remote.bin/inner"), withIntermediateDirectories: true)
+        })
+
+        let report = await operations(remote).perform(.copy([.remote(profileID: "srv", path: "/remote.bin")], to: .local(folder)),
+                                                      resolveConflict: { _ in .skip })
+
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path), ["remote.bin"], "a staged file was left behind")
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
+    }
+
+    /// A conflict that is skipped after the data arrived, in a folder that no longer lets the
+    /// staged file be removed, used to end as "skipped" with the file left behind.
+    func testASkippedLateConflictNamesAStagedFileItCannotRemove() async throws {
+        let folder = destination.appendingPathComponent("locked-late", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { chmod(folder.path, 0o700) }
+        let remote = MemoryRemote(files: ["/remote.bin": Data("REMOTE".utf8)], afterDownload: {
+            try! Data("ARRIVED DURING THE DOWNLOAD".utf8).write(to: folder.appendingPathComponent("remote.bin"))
+            precondition(chmod(folder.path, 0o500) == 0)
+        })
+
+        let report = await operations(remote).perform(.copy([.remote(profileID: "srv", path: "/remote.bin")], to: .local(folder)),
+                                                      resolveConflict: { _ in .skip })
+
+        chmod(folder.path, 0o700)
+        let staged = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix(".wscommander-") }
+        XCTAssertEqual(staged.count, 1)
+        let reason = try XCTUnwrap(failure(report))
+        XCTAssertTrue(reason.contains(folder.appendingPathComponent(staged.first ?? "?").path), reason)
+        XCTAssertEqual(read(folder.appendingPathComponent("remote.bin")), "ARRIVED DURING THE DOWNLOAD")
     }
 
     // MARK: Move from a remote
@@ -420,6 +591,25 @@ final class RemoteTransferSafetyTests: XCTestCase {
     }
 }
 
+/// Answers Replace, and Skip when the conflict comes back because its destination changed.
+private final class ReplaceUnlessAskedAgain: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flags: [Bool] = []
+    /// `isAskedAgain` of every question, in order.
+    var askedAgain: [Bool] { lock.lock(); defer { lock.unlock() }; return flags }
+    func answer(_ conflict: PaneFileConflict) -> ConflictResolution {
+        lock.lock()
+        flags.append(conflict.isAskedAgain)
+        lock.unlock()
+        return conflict.isAskedAgain ? .skip : .replace
+    }
+}
+
+private actor AskedConflicts {
+    private(set) var conflicts: [PaneFileConflict] = []
+    func add(_ conflict: PaneFileConflict) { conflicts.append(conflict) }
+}
+
 private final class Counter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
@@ -434,6 +624,8 @@ private actor MemoryRemote: RemoteFileSystem {
     private(set) var renames = 0
     private(set) var downloadsStarted = 0
     private let duringDownload: @Sendable () -> Void
+    /// Runs when the downloaded file is in place under the name the caller gave.
+    private let afterDownload: @Sendable () -> Void
     /// Files another client writes once a download's data has been sent.
     private let writtenByOthersAfterDownload: [String: Data]
     /// Bytes another client appends, through a handle it holds, to the file that was downloaded.
@@ -443,11 +635,13 @@ private actor MemoryRemote: RemoteFileSystem {
     private let renameFailure: RemoteFileSystemError?
 
     init(files: [String: Data], duringDownload: @escaping @Sendable () -> Void = {},
+         afterDownload: @escaping @Sendable () -> Void = {},
          writtenByOthersAfterDownload: [String: Data] = [:], appendedToSourceAfterDownload: Data? = nil,
          downloadFailure: RemoteFileSystemError? = nil, downloadWaitsForCancellation: Bool = false,
          renameFailure: RemoteFileSystemError? = nil) {
         self.files = files
         self.duringDownload = duringDownload
+        self.afterDownload = afterDownload
         self.writtenByOthersAfterDownload = writtenByOthersAfterDownload
         self.appendedToSourceAfterDownload = appendedToSourceAfterDownload
         self.downloadFailure = downloadFailure
@@ -480,6 +674,7 @@ private actor MemoryRemote: RemoteFileSystem {
         if let downloadFailure { throw downloadFailure }
         try data.write(to: localURL, options: .atomic)
         progress(RemoteTransferProgress(path: remotePath, bytesTransferred: UInt64(data.count), totalBytes: UInt64(data.count)))
+        afterDownload()
         return .completed
     }
 

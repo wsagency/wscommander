@@ -212,6 +212,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let canOverwrite: Bool
         /// Not a conflict: the server cannot show the rename's new name to be unused. Continue is `.replace`.
         var warnsOfUnconfirmedName = false
+        /// The destination changed after an Overwrite answer, so the conflict is shown again.
+        var isAskedAgain = false
     }
 
     /// Conflict requests from any operation wait here and are shown one sheet at a time.
@@ -1055,7 +1057,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         await presentConflict(named: conflict.destination.lastPathComponent,
                               sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
                               allowsKeepBoth: true, isTypeMismatch: conflict.isTypeMismatch,
-                              canOverwrite: conflict.canOverwrite)
+                              canOverwrite: conflict.canOverwrite, isAskedAgain: conflict.isAskedAgain)
     }
     private func resolve(_ conflict: PaneFileConflict) async -> ConflictResolution {
         let target: String = switch conflict.destination {
@@ -1065,7 +1067,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         return await presentConflict(named: target,
                                      sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
                                      allowsKeepBoth: conflict.allowsKeepBoth, isTypeMismatch: conflict.isTypeMismatch,
-                                     canOverwrite: conflict.canOverwrite)
+                                     canOverwrite: conflict.canOverwrite, isAskedAgain: conflict.isAskedAgain)
     }
 
     /// Asks before a rename whose new name the server cannot show to be unused. Every such
@@ -1111,11 +1113,13 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     /// Queues one conflict behind any earlier conflict sheet. "Apply to all" turns Overwrite/Skip/Keep Both
     /// into the operation-wide variant; Overwrite All Older is always operation-wide.
     private func presentConflict(named name: String, sourceInfo: ConflictItemInfo?, destinationInfo: ConflictItemInfo?,
-                                 allowsKeepBoth: Bool, isTypeMismatch: Bool, canOverwrite: Bool) async -> ConflictResolution {
+                                 allowsKeepBoth: Bool, isTypeMismatch: Bool, canOverwrite: Bool,
+                                 isAskedAgain: Bool) async -> ConflictResolution {
         guard !isTerminating else { return .cancelRemaining }
         return await conflictPrompts.request(ConflictPrompt(
             name: name, sourceInfo: sourceInfo, destinationInfo: destinationInfo,
-            allowsKeepBoth: allowsKeepBoth, isTypeMismatch: isTypeMismatch, canOverwrite: canOverwrite
+            allowsKeepBoth: allowsKeepBoth, isTypeMismatch: isTypeMismatch, canOverwrite: canOverwrite,
+            isAskedAgain: isAskedAgain
         ))
     }
 
@@ -1141,6 +1145,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             explanation = String(localized: "“%1$@” already exists at the destination. Choose whether to overwrite it, skip this item, keep both items, or cancel the remaining operation.")
         }
         alert.informativeText = String.localizedStringWithFormat(explanation, prompt.name)
+        if prompt.isAskedAgain {
+            alert.messageText = String(localized: "The existing item changed")
+            alert.informativeText = String(localized: "The item at the destination changed after you chose to overwrite it, so nothing was replaced. Its current details are shown below.")
+                + "\n\n" + alert.informativeText
+        }
         alert.accessoryView = Self.conflictDetailsView(source: prompt.sourceInfo, destination: prompt.destinationInfo)
         alert.showsSuppressionButton = true
         alert.suppressionButton?.title = String(localized: "Apply to all remaining conflicts in this operation")

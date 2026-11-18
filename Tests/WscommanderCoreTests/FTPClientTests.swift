@@ -224,13 +224,14 @@ final class FTPClientTests: XCTestCase {
                                               tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
         let provider = RemotePaneLocationProvider(profiles: [profile],
                                                   credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+        // The file that took the name is asked about; the answer for it here is Skip.
         let report = await PaneFileOperations(remote: provider)
-            .perform(.copy([remote("/source")], to: .local(root)), resolveConflict: { _ in .replace })
+            .perform(.copy([remote("/source")], to: .local(root)), resolveConflict: { $0.isAskedAgain ? .skip : .replace })
         await provider.disconnect(profileID: "profile")
         XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "NEW IRREPLACEABLE LOCAL DATA",
                        "a file the user never saw was overwritten")
         XCTAssertEqual(try String(contentsOf: aside, encoding: .utf8), "APPROVED LOCAL OLD")
-        guard case .failed? = report.items.first?.outcome else { return XCTFail("the download reported \(report.items)") }
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
 
         // And the client by itself, told to replace what is there when the download begins.
         try FileManager.default.removeItem(at: aside)

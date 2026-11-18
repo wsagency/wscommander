@@ -126,18 +126,22 @@ public struct PaneFileConflict: Sendable, Equatable {
     /// False when the operation never replaces this destination: a rename involving a folder, or
     /// a rename where the provider cannot replace a file in one atomic step.
     public let allowsOverwrite: Bool
+    /// See `FileConflict.isAskedAgain`: the destination changed after this conflict was answered
+    /// with Replace, so it is asked again, and no remembered answer applies to it.
+    public let isAskedAgain: Bool
     public init(source: PaneEntryReference?, destination: PaneEntryReference,
                 sourceInfo: ConflictItemInfo? = nil, destinationInfo: ConflictItemInfo? = nil,
-                allowsKeepBoth: Bool = false, allowsOverwrite: Bool = true) {
+                allowsKeepBoth: Bool = false, allowsOverwrite: Bool = true, isAskedAgain: Bool = false) {
         self.source = source; self.destination = destination
         self.sourceInfo = sourceInfo; self.destinationInfo = destinationInfo
         self.allowsKeepBoth = allowsKeepBoth
         self.allowsOverwrite = allowsOverwrite
+        self.isAskedAgain = isAskedAgain
     }
     init(_ conflict: FileConflict) {
         self.init(source: conflict.source.map(PaneEntryReference.local), destination: .local(conflict.destination),
                   sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo, allowsKeepBoth: true,
-                  allowsOverwrite: conflict.allowsOverwrite)
+                  allowsOverwrite: conflict.allowsOverwrite, isAskedAgain: conflict.isAskedAgain)
     }
     public var isTypeMismatch: Bool {
         guard let sourceInfo, let destinationInfo else { return false }
@@ -196,13 +200,16 @@ public struct PaneFileOperations: Sendable {
         let memory = ConflictDecisionMemory()
         let policy = operation.conflictPolicy
         let askUser: ConflictResolver = { conflict in
-            if let preset = policy.presetResolution(isTypeMismatch: !conflict.canOverwrite,
-                                                    allowsKeepBoth: conflict.allowsKeepBoth) { return preset }
+            // The policy answers a conflict as it is found. One whose destination changed after
+            // that answer is the user's to decide: nobody chose to replace what is there now.
+            if !conflict.isAskedAgain, let preset = policy.presetResolution(isTypeMismatch: !conflict.canOverwrite,
+                                                                            allowsKeepBoth: conflict.allowsKeepBoth) { return preset }
             return await resolveConflict(conflict)
         }
         let resolveConflict: ConflictResolver = { conflict in
             await memory.resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: conflict.allowsKeepBoth,
-                                 sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo) {
+                                 sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
+                                 askingAgain: conflict.isAskedAgain) {
                 await askUser(conflict)
             }
         }
@@ -560,12 +567,14 @@ public struct PaneFileOperations: Sendable {
         resolveConflict: @escaping ConflictResolver,
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void
     ) async throws -> ArchiveCommitResult {
+        var askedAgain = 0
         while true {
             try Task.checkCancellation()
             // A decision to replace is about the file that has the name now, as it is now.
             let existing = try localEngine.entryVersion(at: archiveURL)
             if existing != nil {
-                switch await resolveConflict(PaneFileConflict(source: sourceReference, destination: .local(archiveURL))) {
+                switch await resolveConflict(PaneFileConflict(source: sourceReference, destination: .local(archiveURL),
+                                                              isAskedAgain: askedAgain > 0)) {
                 case .skip, .skipAll, .keepBoth, .keepBothAll: return ArchiveCommitResult(created: false, skippedSymlinks: [])
                 case .replace, .replaceAll, .replaceAllOlder: try Task.checkCancellation()
                 case .cancelRemaining: throw CancellationError()
@@ -574,7 +583,6 @@ public struct PaneFileOperations: Sendable {
             let stagingURL = archiveURL.deletingLastPathComponent()
                 .appendingPathComponent(".wscommander-pack-\(UUID().uuidString).\(options.format.filenameExtension)")
             var ownsStaged = true
-            defer { if ownsStaged { try? FileManager.default.removeItem(at: stagingURL) } }
             // Sources that are removed afterwards are recorded now, before the writer reads them.
             var snapshots: [URL: LocalFileOperations.SourceSnapshot] = [:]
             if options.moveSources {
@@ -601,16 +609,29 @@ public struct PaneFileOperations: Sendable {
                 try Task.checkCancellation()
                 try verifyArchive(at: stagingURL, format: options.format)
                 // The archive replaces only the file the decision was about, in the state it had
-                // then; a name that was free must still be free.
+                // then; a name that was free must still be free. Otherwise the question is asked
+                // (again) on the next loop, about what has the name now.
                 ownsStaged = false
-                if try localEngine.install(stagingURL, at: archiveURL, replacing: existing) {
+                switch try localEngine.install(stagingURL, at: archiveURL, replacing: existing) {
+                case .installed:
                     return ArchiveCommitResult(created: true, skippedSymlinks: creationResult.skippedSymlinks,
                                                sourceSnapshots: snapshots)
+                case .nameTaken:
+                    break
+                case .destinationChanged:
+                    guard askedAgain < LocalFileOperations.repeatedQuestions else {
+                        throw LocalFileOperations.discarding(stagingURL, after: LocalFileOperations.destinationChanged(archiveURL, askedAgain: askedAgain))
+                    }
+                    askedAgain += 1
                 }
                 ownsStaged = true
             } catch ArchiveError.conflict {
                 // A path created after the existence check is resolved on the next loop before retry.
+            } catch {
+                // An archive that is not published is removed, or the failure says where it remains.
+                throw ownsStaged ? LocalFileOperations.discarding(stagingURL, after: error) : error
             }
+            if let leftover = LocalFileOperations.leftover(afterRemoving: stagingURL) { throw PaneOperationFailure.failed(leftover) }
         }
     }
 
@@ -1164,10 +1185,11 @@ public struct PaneFileOperations: Sendable {
     /// Looks at the local name a transfer writes to and, when it is taken, asks. Nil means the
     /// entry that has it is kept. A decision to replace is recorded with the entry as it is
     /// before the question, which is what the user decides about.
-    private func localDestination(_ target: URL, source: PaneEntryReference,
+    /// `askingAgain`: an earlier answer was Replace, and the entry changed after it was given.
+    private func localDestination(_ target: URL, source: PaneEntryReference, askingAgain: Bool = false,
                                   conflict: ConflictResolver) async throws -> LocalDestination? {
         guard let existing = try localEngine.entryVersion(at: target) else { return .free }
-        switch await conflict(PaneFileConflict(source: source, destination: .local(target))) {
+        switch await conflict(PaneFileConflict(source: source, destination: .local(target), isAskedAgain: askingAgain)) {
         case .skip, .skipAll, .keepBoth, .keepBothAll: return nil
         case .replace, .replaceAll, .replaceAllOlder: return .replacing(existing)
         case .cancelRemaining: throw CancellationError()
@@ -1178,7 +1200,9 @@ public struct PaneFileOperations: Sendable {
     /// in the target's folder and is published by the local engine: a free name must still be
     /// free, and a file that is replaced must still be the file the decision was made about, in
     /// the state it had then. Whatever took or changed the name during the transfer is not
-    /// overwritten: a name that was free is asked about, a replaced or changed file fails the item.
+    /// overwritten: the conflict is asked (again) about what has the name now, and the staged
+    /// file is published against that answer. A file that is not published is removed; when it
+    /// cannot be removed, the item fails with a message that says where it remains.
     /// With `verifying`, the staged file is compared with the remote one before it is published.
     private func download(_ remotePath: String, to target: URL, as destination: LocalDestination, source: PaneEntryReference,
                           fileSystem: any RemoteFileSystem, verifying: Bool, conflict: ConflictResolver,
@@ -1189,19 +1213,35 @@ public struct PaneFileOperations: Sendable {
         }
         let staged = target.deletingLastPathComponent().appendingPathComponent(".wscommander-download-\(UUID().uuidString)")
         var ownsStaged = true
-        defer { if ownsStaged { _ = unlink(staged.path) } }
-        _ = try await fileSystem.download(from: remotePath, to: staged, conflict: .fail) { progress($0.bytesTransferred) }
-        if verifying, !(try await remoteFileMatchesLocal(path: remotePath, localURL: staged, fileSystem: fileSystem)) {
-            throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the downloaded copy.", bundle: .main, comment: "Pane operation error."))
-        }
-        while true {
-            let approved: LocalFileOperations.EntryVersion? = if case .replacing(let version) = destination { version } else { nil }
-            // From here the staged name belongs to the engine, unless it reports the name as taken.
-            ownsStaged = false
-            if try localEngine.install(staged, at: target, replacing: approved) { return .completed }
-            ownsStaged = true
-            guard let next = try await localDestination(target, source: source, conflict: conflict) else { return .skipped }
-            destination = next
+        do {
+            _ = try await fileSystem.download(from: remotePath, to: staged, conflict: .fail) { progress($0.bytesTransferred) }
+            if verifying, !(try await remoteFileMatchesLocal(path: remotePath, localURL: staged, fileSystem: fileSystem)) {
+                throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the downloaded copy.", bundle: .main, comment: "Pane operation error."))
+            }
+            var askedAgain = 0
+            while true {
+                let approved: LocalFileOperations.EntryVersion? = if case .replacing(let version) = destination { version } else { nil }
+                // From here the staged name belongs to the engine, unless it hands it back.
+                ownsStaged = false
+                let installation = try localEngine.install(staged, at: target, replacing: approved)
+                if installation == .installed { return .completed }
+                ownsStaged = true
+                if installation == .destinationChanged {
+                    guard askedAgain < LocalFileOperations.repeatedQuestions else {
+                        throw LocalFileOperations.destinationChanged(target, askedAgain: askedAgain)
+                    }
+                    askedAgain += 1
+                }
+                guard let next = try await localDestination(target, source: source, askingAgain: installation == .destinationChanged,
+                                                            conflict: conflict) else {
+                    ownsStaged = false
+                    if let leftover = LocalFileOperations.leftover(afterRemoving: staged) { throw PaneOperationFailure.failed(leftover) }
+                    return .skipped
+                }
+                destination = next
+            }
+        } catch {
+            throw ownsStaged ? LocalFileOperations.discarding(staged, after: error) : error
         }
     }
 

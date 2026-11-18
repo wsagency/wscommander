@@ -1739,7 +1739,11 @@
     "Automation client connected: %1$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Povezan klijent za automatizaciju: %1$@" } } } },
     "Requested by the automation client “%1$@”." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zatražio klijent za automatizaciju „%1$@”." } } } },
     "Automation" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Automatizacija" } } } },
-    "automation API MCP agent script socket audit log permissions" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "automatizacija API MCP agent skripta utičnica zapisnik dopuštenja" } } } }
+    "automation API MCP agent script socket audit log permissions" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "automatizacija API MCP agent skripta utičnica zapisnik dopuštenja" } } } },
+    "A temporary file could not be removed and remains at %@." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Privremenu datoteku nije bilo moguće ukloniti; ostala je na lokaciji %@." } } } },
+    "The existing item changed" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Postojeća stavka se promijenila" } } } },
+    "The item at the destination changed after you chose to overwrite it, so nothing was replaced. Its current details are shown below." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Stavka na odredištu promijenila se nakon što ste odabrali prepisivanje pa ništa nije zamijenjeno. Njezini trenutačni podaci prikazani su u nastavku." } } } },
+    "The destination changed again after each answer about it, so it was not replaced: %@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odredište se nakon svakog odgovora ponovno promijenilo pa nije zamijenjeno: %@" } } } }
   },
   "version" : "1.0"
 }
