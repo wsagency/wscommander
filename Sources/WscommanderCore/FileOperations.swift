@@ -843,14 +843,12 @@ public struct LocalFileOperations: FileOperations {
                     if operationSettings.verifyCopiesWithChecksum {
                         do {
                             guard try copiedContentMatches(source, output) else {
-                                try? FileManager.default.removeItem(at: output)
                                 return FileOperationItemResult(source: source, destination: destination,
-                                                              outcome: .failed(String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure.")))
+                                                              outcome: .failed(afterDiscarding(output, String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure."))))
                             }
                         } catch {
-                            try? FileManager.default.removeItem(at: output)
                             return FileOperationItemResult(source: source, destination: destination,
-                                                          outcome: .failed(String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
+                                                          outcome: .failed(afterDiscarding(output, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))))
                         }
                     }
                     if replacementDestination != nil { try confirmReplacement(of: destination) }
@@ -862,22 +860,23 @@ public struct LocalFileOperations: FileOperations {
                             outcome: .partialOutput(backup, String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                         )
                     }
-                } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
-                    try? FileManager.default.removeItem(at: output)
-                    return await askAgain()
-                } catch OperationFailure.answerWithdrawn {
-                    try? FileManager.default.removeItem(at: output)
-                    return await askAgain(becauseItChanged: false)
-                } catch let failure as CopyFailure {
-                    if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
-                    let outcome: FileOperationOutcome = replacementDestination == nil
-                        ? .partialOutput(failure.partialDirectory, failure.error.localizedDescription)
-                        : replacementFailure(destination, error: failure.error)
-                    return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 } catch {
-                    if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
-                    let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
-                    let outcome = replacementDestination.map { _ in replacementFailure(destination, error: error) } ?? partialOrFailure(error, output: destination)
+                    // A staged replacement that is not put in place is removed. When it cannot be
+                    // removed, the item fails and says where it remains, whatever ended it.
+                    let leftover = replacementDestination == nil ? nil : discard(output)
+                    if leftover == nil, let again = askingAgain(after: error, isReplacement: replacementDestination != nil, mayAskAgain: mayAskAgain) {
+                        return await askAgain(becauseItChanged: again)
+                    }
+                    let outcome: FileOperationOutcome
+                    if let failure = error as? CopyFailure {
+                        outcome = replacementDestination == nil
+                            ? .partialOutput(failure.partialDirectory, failure.error.localizedDescription)
+                            : replacementFailure(destination, error: failure.error, leftover: leftover)
+                    } else {
+                        let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
+                        outcome = replacementDestination.map { _ in replacementFailure(destination, error: error, leftover: leftover) }
+                            ?? partialOrFailure(error, output: destination)
+                    }
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 }
             case .move, .rename:
@@ -910,6 +909,8 @@ public struct LocalFileOperations: FileOperations {
                         }
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                     }
+                    // Coordinating an iCloud source can take long: the permission is asked again after it.
+                    try OperationAuthority.current?.requireFileChanges()
                     let renamed = renameExclusive(source, to: destination)
                     if renamed == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
                     if errno != EXDEV { throw CorePOSIXError(code: errno, path: destination.path) }
@@ -928,14 +929,12 @@ public struct LocalFileOperations: FileOperations {
                     if operationSettings.verifyCopiesWithChecksum {
                         do {
                             guard try copiedContentMatches(source, output) else {
-                                try? FileManager.default.removeItem(at: output)
                                 return FileOperationItemResult(source: source, destination: destination,
-                                                              outcome: .failed(String(localized: "SHA-256 verification failed; the source was kept.", bundle: .main, comment: "File operation item failure.")))
+                                                              outcome: .failed(afterDiscarding(output, String(localized: "SHA-256 verification failed; the source was kept.", bundle: .main, comment: "File operation item failure."))))
                             }
                         } catch {
-                            try? FileManager.default.removeItem(at: output)
                             return FileOperationItemResult(source: source, destination: destination,
-                                                          outcome: .failed(String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
+                                                          outcome: .failed(afterDiscarding(output, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))))
                         }
                     }
                     if replacementDestination != nil { try confirmReplacement(of: destination) }
@@ -947,16 +946,14 @@ public struct LocalFileOperations: FileOperations {
                             outcome: .partialOutput(backup, String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
                         )
                     }
-                } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
-                    try? FileManager.default.removeItem(at: output)
-                    return await askAgain()
-                } catch OperationFailure.answerWithdrawn {
-                    try? FileManager.default.removeItem(at: output)
-                    return await askAgain(becauseItChanged: false)
                 } catch {
-                    if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
+                    let leftover = replacementDestination == nil ? nil : discard(output)
+                    if leftover == nil, let again = askingAgain(after: error, isReplacement: replacementDestination != nil, mayAskAgain: mayAskAgain) {
+                        return await askAgain(becauseItChanged: again)
+                    }
                     let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
-                    let outcome = replacementDestination.map { _ in replacementFailure(destination, error: error) } ?? partialOrFailure(error, output: destination)
+                    let outcome = replacementDestination.map { _ in replacementFailure(destination, error: error, leftover: leftover) }
+                        ?? partialOrFailure(error, output: destination)
                     return FileOperationItemResult(source: source, destination: destination, outcome: outcome)
                 }
                 if Task.isCancelled {
@@ -1008,7 +1005,7 @@ public struct LocalFileOperations: FileOperations {
             } else {
                 message = error.localizedDescription
             }
-            let outcome = replacementDestination.map { _ in replacementFailure(item.destination!, error: error) } ?? .failed(message)
+            let outcome = replacementDestination.map { _ in replacementFailure(item.destination!, error: error, leftover: nil) } ?? .failed(message)
             return FileOperationItemResult(source: item.source, destination: item.destination, outcome: outcome)
         }
 
@@ -1022,6 +1019,29 @@ public struct LocalFileOperations: FileOperations {
     private func confirmReplacement(of destination: URL) throws {
         do { try OperationAuthority.confirmReplacement(of: destination.path) }
         catch is OperationAuthority.AnswerWithdrawn { throw OperationFailure.answerWithdrawn }
+    }
+
+    /// Whether the conflict is asked again after `error` ended a replacement, and whether that
+    /// is because the destination changed; nil when the item fails with `error`.
+    private func askingAgain(after error: Error, isReplacement: Bool, mayAskAgain: Bool) -> Bool? {
+        switch error as? OperationFailure {
+        case .destinationChanged? where isReplacement && mayAskAgain: return true
+        case .answerWithdrawn?: return false
+        default: return nil
+        }
+    }
+
+    /// Removes something this operation wrote and does not keep: a staged replacement that was
+    /// not put in place, or a copy that was not accepted. Nil when it is gone; when it cannot
+    /// be removed (its folder stopped being writable, for example), a sentence that names it.
+    private func discard(_ output: URL) -> String? {
+        try? FileManager.default.removeItem(at: output)
+        return pathExists(output) ? Self.stagedFileRemains(at: output.path) : nil
+    }
+
+    /// `message`, followed by where `output` remains when it could not be removed.
+    private func afterDiscarding(_ output: URL, _ message: String) -> String {
+        discard(output).map { "\(message) \($0)" } ?? message
     }
 
     private func stagingSibling(for destination: URL) -> URL {
@@ -1153,7 +1173,28 @@ public struct LocalFileOperations: FileOperations {
     static func leftover(afterRemoving staged: URL) -> String? {
         let removed = staged.withUnsafeFileSystemRepresentation { path in path.map { Darwin.unlink($0) } ?? -1 }
         guard removed != 0, errno != ENOENT else { return nil }
-        return String(localized: "A temporary file could not be removed and remains at \(staged.path).", bundle: .main, comment: "Added to an operation's failure when the hidden file it wrote next to the destination could not be deleted. The placeholder is the file's full path.")
+        return stagedFileRemains(at: staged.path)
+    }
+
+    /// The sentence that names a staged file an operation could not remove, local or on a server.
+    static func stagedFileRemains(at path: String) -> String {
+        String(localized: "A temporary file could not be removed and remains at \(path).", bundle: .main, comment: "Added to an operation's failure when the hidden file it wrote next to the destination could not be deleted. The placeholder is the file's full path.")
+    }
+
+    /// Nil when nothing has the path of a staging folder any more; otherwise the sentence that
+    /// names the folder an operation could not remove.
+    static func leftover(ofFolder staging: URL) -> String? {
+        var info = stat()
+        guard lstat(staging.path, &info) == 0 else { return nil }
+        return String(localized: "A temporary folder could not be removed and remains at \(staging.path).", bundle: .main, comment: "Added to an operation's failure when the hidden folder it worked in next to an archive or a destination could not be deleted. The placeholder is the folder's full path.")
+    }
+
+    /// Removes the staging folder an operation worked in. Returns what to report: `error`, with
+    /// where the folder remains when it could not be removed; nil when there is nothing to report.
+    static func discardingFolder(_ staging: URL, after error: Error?) -> Error? {
+        try? FileManager.default.removeItem(at: staging)
+        guard let leftover = leftover(ofFolder: staging) else { return error }
+        return OperationFailure.stagedFileKept(error.flatMap { $0 is CancellationError ? nil : $0.localizedDescription }, leftover)
     }
 
     /// The error to report after `staged` was not installed: `error`, with where the staged
@@ -1206,9 +1247,12 @@ public struct LocalFileOperations: FileOperations {
         if let output, pathExists(output) { return .partialOutput(output, error.localizedDescription) }
         return .failed(error.localizedDescription)
     }
-    private func replacementFailure(_ destination: URL, error: Error) -> FileOperationOutcome {
-        if Task.isCancelled { return .cancelled }
-        return .failed(String(localized: "Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))
+    /// `leftover` names a staged replacement that could not be removed; it is reported also
+    /// when the operation was cancelled.
+    private func replacementFailure(_ destination: URL, error: Error, leftover: String?) -> FileOperationOutcome {
+        if Task.isCancelled { return leftover.map(FileOperationOutcome.failed) ?? .cancelled }
+        let message = String(localized: "Replacement was not committed; the existing destination was preserved: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")
+        return .failed(leftover.map { "\(message) \($0)" } ?? message)
     }
 
     private func isUbiquitousSource(_ source: URL) -> Bool {
@@ -2051,6 +2095,8 @@ extension LocalFileOperations {
         var transferred = 0
         var skipped = 0
         var failures: [String] = []
+        /// Staged replacements that could not be removed; reported also when the merge is cancelled.
+        var leftovers: [String] = []
         /// Source paths a move kept because they changed or appeared after they were copied.
         var retained: [String] = []
         var hardLinks = HardLinkRemovals()
@@ -2127,16 +2173,18 @@ extension LocalFileOperations {
             }
         } catch is CancellationError {
             throttle.finish()
-            return FileOperationItemResult(source: source, destination: destination, outcome: .cancelled)
+            return FileOperationItemResult(source: source, destination: destination,
+                                          outcome: state.leftovers.first.map(FileOperationOutcome.failed) ?? .cancelled)
         } catch {
             throttle.finish()
             state.failures.append(error.localizedDescription)
         }
         if Task.isCancelled {
-            return FileOperationItemResult(source: source, destination: destination, outcome: .cancelled)
+            return FileOperationItemResult(source: source, destination: destination,
+                                          outcome: state.leftovers.first.map(FileOperationOutcome.failed) ?? .cancelled)
         }
         let outcome: FileOperationOutcome
-        if let failure = state.failures.first {
+        if let failure = state.leftovers.first ?? state.failures.first {
             outcome = .failed(failure)
         } else if let kept = state.retained.first {
             outcome = .partialOutput(destination, OperationFailure.sourceItemsRetained(kept).localizedDescription)
@@ -2341,7 +2389,13 @@ extension LocalFileOperations {
         let childSource = source.appendingPathComponent(child.name)
         let childDestination = destination.appendingPathComponent(child.name)
         let stagedName = stagingSibling(for: childDestination).lastPathComponent
-        let removeStaged = { _ = stagedName.withCString { Darwin.unlinkat(destinationDirectory, $0, 0) } }
+        /// Removes the staged copy; when it cannot be removed, records where it remains.
+        let removeStaged = { () -> Bool in
+            guard stagedName.withCString({ Darwin.unlinkat(destinationDirectory, $0, 0) }) != 0, errno != ENOENT else { return true }
+            let message = self.replacementFailureMessage(CorePOSIXError(code: errno, path: childDestination.path))
+            context.state.leftovers.append("\(message) \(Self.stagedFileRemains(at: destination.appendingPathComponent(stagedName).path))")
+            return false
+        }
         if context.isMove && context.sameVolume {
             try context.checkSource(sourceDirectory, source)
             do { try confirmReplacement(of: childDestination) } catch OperationFailure.answerWithdrawn { return .answerWithdrawn }
@@ -2389,7 +2443,7 @@ extension LocalFileOperations {
             try context.copy.cancellation.check()
             if operationSettings.verifyCopiesWithChecksum,
                try !copiedContentMatches(childSource, destination.appendingPathComponent(stagedName)) {
-                removeStaged()
+                _ = removeStaged()
                 let verificationFailure = String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure.")
                 context.state.failures.append(String(localized: "\(childDestination.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure."))
                 return .settled
@@ -2400,11 +2454,12 @@ extension LocalFileOperations {
                 context.state.failures.append(String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
             }
         } catch {
-            removeStaged()
+            let removed = removeStaged()
             try context.copy.cancellation.check()
             if error is CancellationError { throw error }
-            if case .answerWithdrawn? = error as? OperationFailure { return .answerWithdrawn }
-            if mayAskAgain, case .destinationChanged? = error as? OperationFailure { return .destinationChanged }
+            // The conflict is asked again only when nothing staged is left.
+            if removed, case .answerWithdrawn? = error as? OperationFailure { return .answerWithdrawn }
+            if removed, mayAskAgain, case .destinationChanged? = error as? OperationFailure { return .destinationChanged }
             context.state.failures.append(replacementFailureMessage(afterRepeatedQuestions(error, askedAgain: mayAskAgain ? 0 : 1)))
             return .settled
         }
@@ -2420,14 +2475,12 @@ extension LocalFileOperations {
             let matches: Bool
             do { matches = try copiedContentMatches(childSource, output) }
             catch {
-                try? FileManager.default.removeItem(at: output)
-                context.state.failures.append(String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))
+                context.state.failures.append(afterDiscarding(output, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
                 return
             }
             guard matches else {
-                try? FileManager.default.removeItem(at: output)
                 let verificationFailure = String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure.")
-                context.state.failures.append(String(localized: "\(output.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure."))
+                context.state.failures.append(afterDiscarding(output, String(localized: "\(output.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure.")))
                 return
             }
         }

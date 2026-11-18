@@ -105,18 +105,26 @@ enum ArchiveMutator {
     ) throws -> ArchiveCreationResult {
         let root = stagedURL.deletingLastPathComponent()
             .appendingPathComponent(".wscommander-modify-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try ArchiveStagingDirectory.prepare(root)
-        let archive = try BsdtarArchiveReader(url: archiveURL, format: format)
-        _ = try archive.extract(nil, to: root, conflict: .fail, progress: progress)
-        try apply(plan, in: root)
-        let sources = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-        return try BsdtarArchiveWriter.create(
-            from: sources,
-            at: stagedURL,
-            options: ArchivePackOptions(format: format),
-            progress: progress
-        )
+        // The folder is next to the archive. When it cannot be removed afterwards, the rewrite
+        // fails and the error says where it remains.
+        let result: ArchiveCreationResult
+        do {
+            try ArchiveStagingDirectory.prepare(root)
+            let archive = try BsdtarArchiveReader(url: archiveURL, format: format)
+            _ = try archive.extract(nil, to: root, conflict: .fail, progress: progress)
+            try apply(plan, in: root)
+            let sources = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+            result = try BsdtarArchiveWriter.create(
+                from: sources,
+                at: stagedURL,
+                options: ArchivePackOptions(format: format),
+                progress: progress
+            )
+        } catch {
+            throw LocalFileOperations.discardingFolder(root, after: error) ?? error
+        }
+        if let kept = LocalFileOperations.discardingFolder(root, after: nil) { throw kept }
+        return result
     }
 
     private static func apply(_ plan: ArchiveMutationPlan, in root: URL) throws {
