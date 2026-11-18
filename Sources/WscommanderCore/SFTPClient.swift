@@ -1049,8 +1049,16 @@ public actor SFTPClient: RemoteFileSystem {
     /// for directly before every request of this.
     ///
     /// The staged file is given its name only while the staged name holds what was sent
-    /// (`publish`); where the old file is set aside first, that is compared before the old
-    /// file is renamed. The file that was set aside is deleted only while its backup name still
+    /// (`publish`). Where the old file is set aside first, that is compared twice: before the
+    /// old file is renamed, so that nothing is set aside for an upload that is gone, and again
+    /// when that rename has been answered, directly before the rename that publishes. The
+    /// request that sets the old file aside is a wait like any other: another client can put
+    /// its own file under the staged name while its answer is on the way. On a server without
+    /// a digest extension both comparisons read the staged file back, so **a replacing upload
+    /// to a server that has neither `posix-rename@openssh.com` nor a digest extension
+    /// transfers the file three times.**
+    ///
+    /// The file that was set aside is deleted only while its backup name still
     /// holds it, which takes a digest from the server (`check-file`); otherwise it stays, and
     /// the error names it. When the staged file cannot be put in place, the old file gets its
     /// name back on the same evidence, with a rename that replaces nothing; otherwise the
@@ -1088,10 +1096,11 @@ public actor SFTPClient: RemoteFileSystem {
             throw await afterRestoring(unanswered.destination, to: destination, setAside: setAside, answered: false, error: unanswered.failure)
         }
         do {
-            // Asked again where the server answers with a digest. Where the file was read back,
-            // it is not read a second time while the destination's name is unused: the request
-            // that set the old file aside lies between that comparison and this rename.
-            try await publish(stagingPath, sentFrom: localURL, as: destination, comparing: hasDigestExtension, before: requirePermission)
+            // Compared again, now that the old file has been set aside: with the server's
+            // digest, or by reading the staged file back. What took the staged name while that
+            // request was answered is not published; the old file then gets its name back
+            // where the server identifies it, and otherwise stays under its backup name.
+            try await publish(stagingPath, sentFrom: localURL, as: destination, before: requirePermission)
         } catch {
             throw await afterRestoring(backupPath, to: destination, setAside: setAside, answered: true, error: error)
         }
@@ -1115,10 +1124,8 @@ public actor SFTPClient: RemoteFileSystem {
     /// `requirePermission` is asked after it. A file put under the staged name between the
     /// comparison and the request is published.
     private func publish(_ stagingPath: String, sentFrom localURL: URL, as destination: String, usePosixOverwrite: Bool = false,
-                         comparing: Bool = true, before requirePermission: () throws -> Void) async throws {
-        if comparing {
-            guard try await holdsUpload(stagingPath, sentFrom: localURL) else { throw RemoteFileSystemError.stagedUploadReplaced }
-        }
+                         before requirePermission: () throws -> Void) async throws {
+        guard try await holdsUpload(stagingPath, sentFrom: localURL) else { throw RemoteFileSystemError.stagedUploadReplaced }
         try requirePermission()
         try await renameRemote(stagingPath, to: destination, usePosixOverwrite: usePosixOverwrite)
     }
@@ -1131,9 +1138,6 @@ public actor SFTPClient: RemoteFileSystem {
             return false
         }
     }
-
-    /// Whether the server computes digests (`check-file`, `md5-hash`), so that a file can be compared without reading it.
-    private var hasDigestExtension: Bool { serverExtensions.contains("check-file") || serverExtensions.contains("md5-hash") }
 
     /// Gives the file an upload set aside its name back, when the upload is not put in place,
     /// and returns what to report: `error`, with where the file is when it did not get its
