@@ -536,7 +536,12 @@ public struct PaneFileOperations: Sendable {
                         if case .move = operation.kind, !target.sourceHandled, target.fullyTransferred {
                             // Cross-provider moves are copy-then-delete; the source is removed only after a
                             // completed copy, and only as the copy read it.
-                            try await target.removeSource?()
+                            do {
+                                try await target.removeSource?()
+                            } catch let stopped as OperationAuthority.Revoked {
+                                // The copy is there; say so, and that the source is too.
+                                throw PaneOperationFailure.failed(Self.sourceKept(label(source), reason: stopped.localizedDescription))
+                            }
                         }
                         results.append(.init(source: source, destination: target.reference, outcome: .completed))
                     }

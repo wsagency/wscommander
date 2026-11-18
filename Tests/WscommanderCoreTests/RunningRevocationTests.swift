@@ -312,6 +312,9 @@ final class RunningRevocationTests: XCTestCase {
         let files = await remote.files
         XCTAssertEqual(files.keys.sorted(), ["/a", "/b"], "the remote source was deleted, or left under its staged name")
         XCTAssertTrue(stopped(row.report?.items.last?.outcome), "\(String(describing: row.report?.items))")
+        if case .failed(let reason)? = row.report?.items.last?.outcome {
+            XCTAssertTrue(reason.contains("“a” was copied, but its source was kept"), reason)
+        }
 
         // Between volumes, into an archive, and Pack with "move to archive".
         for kind in ["cross-volume", "archive", "pack"] {
