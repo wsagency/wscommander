@@ -8,6 +8,8 @@ public actor SFTPClient: RemoteFileSystem {
     private var initialized = false
     private var canonicalInitialPath: String?
     private var supportsPosixRename = false
+    /// The extensions the server named in its VERSION packet.
+    private var serverExtensions: Set<String> = []
     private var nextRequestID: UInt32 = 1
     private var handles = Set<Data>()
     private var operationInProgress = false
@@ -186,13 +188,10 @@ public actor SFTPClient: RemoteFileSystem {
 
         let handle = try await openFile(path, flags: SFTPOpenFlags.read)
         do {
-            try await readFile(
-                handle: handle,
-                path: remotePath,
-                size: totalSize,
-                outputDescriptor: outputDescriptor,
-                progress: progress
-            )
+            let descriptor = outputDescriptor
+            try await readFile(handle: handle, path: remotePath, size: totalSize, progress: progress) { data, offset in
+                try Self.pwriteAll(descriptor, data: data, offset: offset)
+            }
             try Task.checkCancellation()
             try await closeHandle(handle)
             var stagedInfo = Darwin.stat()
@@ -377,6 +376,116 @@ public actor SFTPClient: RemoteFileSystem {
         try await renameRemote(source, to: destination, usePosixOverwrite: true)
     }
 
+    /// Reads the remote file with the same pipelined requests as a download and compares each
+    /// piece with the local file as it arrives. Nothing is stored; the first difference ends it.
+    public func content(of remotePath: String, equals localURL: URL) async throws -> Bool {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let path = try resolve(remotePath)
+        let attributes = try await attributes(path: path, requestType: .stat)
+        guard let totalSize = attributes.size else {
+            throw RemoteFileSystemError.invalidResponse("SFTP STAT did not report the file size.")
+        }
+        let local = try LocalComparison(localURL)
+        defer { local.close() }
+        guard local.size == totalSize, !attributes.isDirectory else { return false }
+        let handle = try await openFile(path, flags: SFTPOpenFlags.read)
+        do {
+            try await readFile(handle: handle, path: remotePath, size: totalSize, progress: { _ in }) { data, offset in
+                guard try local.has(data, at: offset) else { throw ContentDiffers() }
+            }
+            try Task.checkCancellation()
+            try await closeHandle(handle)
+            return true
+        } catch {
+            if error is CancellationError || Task.isCancelled {
+                await terminateAfterCancellation(handlesToClose: [handle])
+                throw CancellationError()
+            }
+            // Answers to requests that are still outstanding would be taken for later replies.
+            if error is ContentDiffers {
+                await terminateAfterCancellation(handlesToClose: [handle])
+                return false
+            }
+            await closeHandleAfterFailure(handle)
+            throw Self.normalized(error, from: transport, path: remotePath)
+        }
+    }
+
+    private struct ContentDiffers: Error {}
+
+    /// A digest of the whole file computed by the server, through the `check-file` or the
+    /// `md5-hash` extension (draft-ietf-secsh-filexfer-extensions), where the server names one in
+    /// its VERSION packet. OpenSSH's server has neither. A reply that is not a single digest of
+    /// a known algorithm counts as none.
+    public func contentDigest(of path: String) async throws -> RemoteContentDigest? {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureInitialized()
+        let remotePath = try resolve(path)
+        do {
+            if serverExtensions.contains("check-file") {
+                // One hash over the whole file: offset 0, length 0 (to the end), block size 0.
+                let names: [(String, ChecksumAlgorithm)] = [("sha256", .sha256), ("sha512", .sha512), ("sha384", .sha384),
+                                                             ("sha1", .sha1), ("md5", .md5), ("crc32", .crc32)]
+                let response = try await sendExtendedRequest("check-file-name") { packet in
+                    packet.putString(remotePath)
+                    packet.putString(names.map(\.0).joined(separator: ","))
+                    packet.putUInt64(0)
+                    packet.putUInt64(0)
+                    packet.putUInt32(0)
+                }
+                if response.type == SFTPMessageType.extendedReply {
+                    var reader = SFTPPacketReader(response.payload)
+                    let kind = String(decoding: try reader.readString(), as: UTF8.self)
+                    let used = String(decoding: try reader.readString(), as: UTF8.self).lowercased()
+                    if kind == "check-file", let algorithm = names.first(where: { $0.0 == used })?.1,
+                       let digest = RemoteContentDigest(algorithm: algorithm, bytes: reader.remaining) {
+                        return digest
+                    }
+                }
+            }
+            if serverExtensions.contains("md5-hash") {
+                // Offset 0 and length 0 are the whole file; an empty quick-check hash skips that check.
+                let response = try await sendExtendedRequest("md5-hash") { packet in
+                    packet.putString(remotePath)
+                    packet.putUInt64(0)
+                    packet.putUInt64(0)
+                    packet.putString(Data())
+                }
+                if response.type == SFTPMessageType.extendedReply {
+                    var reader = SFTPPacketReader(response.payload)
+                    let kind = String(decoding: try reader.readString(), as: UTF8.self)
+                    if kind == "md5-hash", let digest = RemoteContentDigest(algorithm: .md5, bytes: try reader.readString()) {
+                        return digest
+                    }
+                }
+            }
+            return nil
+        } catch RemoteFileSystemError.invalidResponse {
+            // A reply this client cannot read is no digest; the caller reads the file instead.
+            return nil
+        } catch {
+            throw Self.normalized(error, from: transport, path: remotePath)
+        }
+    }
+
+    private func sendExtendedRequest(_ name: String, encode: (inout SFTPPacketBuilder) -> Void) async throws -> SFTPPacket {
+        let requestID = allocateRequestID()
+        var packet = SFTPPacketBuilder(type: SFTPMessageType.extended, id: requestID)
+        packet.putString(name)
+        encode(&packet)
+        try await transport.writePacket(packet.packet())
+        let response = try await transport.readPacket()
+        guard response.id == requestID else {
+            throw RemoteFileSystemError.invalidResponse("SFTP response request id did not match.")
+        }
+        return response
+    }
+
     /// Resolves a path with SFTP REALPATH.
     public func realPath(path: String) async throws -> String {
         await acquireOperation()
@@ -419,9 +528,11 @@ public actor SFTPClient: RemoteFileSystem {
             guard version == 3 else {
                 throw RemoteFileSystemError.unsupported("SFTP version \(version) is not supported.")
             }
+            serverExtensions = []
             while versionReader.hasRemaining {
                 let extensionName = String(decoding: try versionReader.readString(), as: UTF8.self)
                 _ = try versionReader.readString()
+                serverExtensions.insert(extensionName)
                 if extensionName == "posix-rename@openssh.com" {
                     supportsPosixRename = true
                 }
@@ -559,12 +670,14 @@ public actor SFTPClient: RemoteFileSystem {
         canonicalInitialPath = nil
     }
 
+    /// Reads `size` bytes of an open file with pipelined requests and hands each piece, with
+    /// its offset, to `receive`; pieces can arrive out of order.
     private func readFile(
         handle: Data,
         path: String,
         size: UInt64,
-        outputDescriptor: Int32,
-        progress: @escaping @Sendable (RemoteTransferProgress) -> Void
+        progress: @escaping @Sendable (RemoteTransferProgress) -> Void,
+        receive: (Data, UInt64) throws -> Void
     ) async throws {
         let chunkSize: UInt32 = 64 * 1024
         let maximumOutstanding = 4
@@ -600,7 +713,7 @@ public actor SFTPClient: RemoteFileSystem {
             guard !data.isEmpty, data.count <= Int(request.requested) else {
                 throw RemoteFileSystemError.invalidResponse("SFTP READ returned an invalid data length.")
             }
-            try Self.pwriteAll(outputDescriptor, data: data, offset: request.offset)
+            try receive(data, request.offset)
             bytesReceived += UInt64(data.count)
             progress(RemoteTransferProgress(
                 path: path,
@@ -1444,6 +1557,7 @@ private enum SFTPMessageType {
     static let stat: UInt8 = 17
     static let rename: UInt8 = 18
     static let extended: UInt8 = 200
+    static let extendedReply: UInt8 = 201
     static let status: UInt8 = 101
     static let handle: UInt8 = 102
     static let data: UInt8 = 103
@@ -1552,6 +1666,8 @@ private struct SFTPPacketReader {
     private let data: Data
     private var offset = 0
     var hasRemaining: Bool { offset < data.count }
+    /// Everything after what was read so far.
+    var remaining: Data { data.subdata(in: offset..<data.count) }
 
     init(_ data: Data) {
         self.data = data

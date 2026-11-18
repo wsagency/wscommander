@@ -1071,7 +1071,7 @@ public struct PaneFileOperations: Sendable {
                 // Without the rename nothing shows that the file under the name is still the one
                 // that was downloaded, so it is not deleted.
                 guard let claim else { throw PaneOperationFailure.failed(Self.sourceKept(path, reason: Self.couldNotSetAside)) }
-                try await removeClaimedSource(claim)
+                try await removeClaimedSource(claim, downloadedTo: target)
             })
         case (.archive(let archiveURL, let path), .local(let folder)):
             // The entries are extracted from this version of the archive file; a move removes
@@ -1338,13 +1338,28 @@ public struct PaneFileOperations: Sendable {
     }
 
     /// Ends a move from a remote, once its local copy is in place, by deleting the source under
-    /// the name it was set aside as. Where the listing shows that name, the file must still have
-    /// the kind, size, and time the source was listed with: one that was written to through a
-    /// handle opened before it was set aside is put back, not deleted. A source that is not
-    /// deleted gets its name back. The delete runs outside the operation's task, like the rename.
-    private func removeClaimedSource(_ claim: RemoteClaim) async throws {
+    /// the name it was set aside as.
+    ///
+    /// A staged name is a name like any other: another client can rename the file away and put
+    /// a different one there, with the same size and time, while the download runs. So before
+    /// the delete, the file that has the staged name must be shown to have the content that
+    /// was downloaded (`stagedFile(_:matches:)`), and, where the listing shows it, the kind,
+    /// size, and time the source was listed with. A file that fails either, or cannot be
+    /// compared, is not deleted: it gets the source's name back, and the item fails as
+    /// "copied, but its source was kept". What remains open is the time between that
+    /// comparison and the delete request. The delete runs outside the operation's task, like the rename.
+    private func removeClaimedSource(_ claim: RemoteClaim, downloadedTo local: URL) async throws {
         do {
             try OperationAuthority.current?.requireFileChanges()
+            let sameContent: Bool
+            do {
+                sameContent = try await stagedFile(claim, matches: local)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw PaneOperationFailure.failed(Self.sourceKept(claim.path, reason: Self.couldNotCompare(error)))
+            }
+            guard sameContent else { throw PaneOperationFailure.failed(Self.sourceKept(claim.path, reason: Self.contentDiffers)) }
             if let listed = claim.listed, let current = try await remoteEntry(claim.stagedPath, fileSystem: claim.fileSystem),
                current.isDirectory != listed.isDirectory || current.isSymlink != listed.isSymlink
                 || current.size != listed.size || current.modified != listed.modified {
@@ -1363,6 +1378,25 @@ public struct PaneFileOperations: Sendable {
         }
     }
 
+    /// Whether the file that has the staged name now has the content of `local`, the published
+    /// copy of what was downloaded. The server is asked for a digest of the file where it can
+    /// compute one (SFTP `check-file` or `md5-hash`, FTP `HASH`, `XSHA256`, `XMD5`, `XCRC`, and
+    /// the like); the local file is hashed with the same algorithm. Otherwise the staged file is
+    /// read back in full and compared byte for byte as it arrives, so a move from such a server
+    /// (OpenSSH's is one) transfers the file twice. Nothing is stored for the comparison.
+    private func stagedFile(_ claim: RemoteClaim, matches local: URL) async throws -> Bool {
+        if let digest = try await claim.fileSystem.contentDigest(of: claim.stagedPath) {
+            return try digest.matches(local)
+        }
+        return try await claim.fileSystem.content(of: claim.stagedPath, equals: local)
+    }
+
+    private static var contentDiffers: String {
+        String(localized: "the file on the server no longer has the content that was downloaded.", bundle: .main, comment: "Reason, used after a colon, why a move from a remote server kept its source: the file under the temporary name was replaced or changed during the move.")
+    }
+    private static func couldNotCompare(_ error: Error) -> String {
+        String(localized: "its content on the server could not be compared with the downloaded copy (\(error.localizedDescription)).", bundle: .main, comment: "Reason, used after a colon, why a move from a remote server kept its source: reading the file back, or asking the server for its checksum, failed. The placeholder is the underlying error.")
+    }
     private static var couldNotSetAside: String {
         String(localized: "this server could not set it aside for the move.", bundle: .main, comment: "Reason, used after a colon, why a move from a remote server kept its source: the server did not rename the file to a temporary name first.")
     }

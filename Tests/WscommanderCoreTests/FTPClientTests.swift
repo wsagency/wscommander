@@ -285,6 +285,82 @@ final class FTPClientTests: XCTestCase {
         }
     }
 
+    /// Before a move deletes the file it set aside, it compares that file with what it
+    /// downloaded: through the server's digest command where FEAT names one, and by reading the
+    /// file a second time elsewhere. A digest that does not match keeps the source.
+    func testAMoveFromFTPComparesTheStagedFileWithItsDigestOrReadsItBack() async throws {
+        let cases: [(features: [String], command: String?, wrong: Bool)] = [
+            ([" HASH SHA-256*;SHA-1;MD5"], "HASH", false), ([" HASH MD5*"], "HASH", false),
+            ([" XSHA256", " XCRC filename;start;end"], "XSHA256", false), ([" XCRC"], "XCRC", false), ([" XMD5"], "XMD5", false),
+            ([], nil, false), ([" HASH SHA-256*"], "HASH", true), ([" XCRC"], "XCRC", true)
+        ]
+        for test in cases {
+            let root = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+            defer { if root.path.hasPrefix("/tmp/wsc-ftp-") { try? FileManager.default.removeItem(at: root) } }
+            let server = try ScriptedFTPServer(supportsMLST: true, digestFeatures: test.features, digestsAreWrong: test.wrong,
+                                               files: ["/source": Data("REMOTE".utf8)])
+            let port = try await server.start()
+            defer { server.stop() }
+            let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                                  tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+            let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                      credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+
+            let report = await PaneFileOperations(remote: provider).perform(.move([remote("/source")], to: .local(root)))
+            await provider.disconnect(profileID: "profile")
+
+            let label = "\(test.features) wrong: \(test.wrong)"
+            let commands = server.commands
+            XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("source"), encoding: .utf8), "REMOTE", label)
+            XCTAssertEqual(commands.filter { $0.hasPrefix("RETR ") }.count, test.command == nil ? 2 : 1, "\(label): \(commands)")
+            if let command = test.command {
+                XCTAssertEqual(commands.filter { $0.hasPrefix(command + " /.wscommander-move-") }.count, 1, "\(label): \(commands)")
+            }
+            if test.wrong {
+                XCTAssertEqual(server.filePaths, ["/source"], "\(label): the source was deleted although its digest did not match")
+                XCTAssertFalse(commands.contains { $0.hasPrefix("DELE ") }, label)
+                guard case .failed(let reason)? = report.items.first?.outcome else { return XCTFail("\(label): \(report.items)") }
+                XCTAssertTrue(reason.contains("was copied, but its source was kept"), reason)
+            } else {
+                XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(label): \(report.items)")
+                XCTAssertEqual(server.filePaths, [], label)
+                let delete = commands.lastIndex { $0.hasPrefix("DELE ") }, compared = commands.lastIndex { $0.hasPrefix((test.command ?? "RETR") + " ") }
+                XCTAssertTrue(delete != nil && compared != nil && compared! < delete!, "\(label): the comparison did not come before the delete: \(commands)")
+            }
+        }
+    }
+
+    /// The comparing read: the file is retrieved and compared as it arrives, a difference ends
+    /// the transfer, and the client goes on working afterwards.
+    func testComparingARemoteFileWithALocalOneReadsItWithoutStoringIt() async throws {
+        let root = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { if root.path.hasPrefix("/tmp/wsc-ftp-") { try? FileManager.default.removeItem(at: root) } }
+        let bytes = Data((0..<400_000).map { UInt8(truncatingIfNeeded: $0 &* 7) })
+        var lastByteDiffers = bytes
+        lastByteDiffers[lastByteDiffers.count - 1] ^= 1
+        var firstByteDiffers = bytes
+        firstByteDiffers[0] ^= 1
+        let local = root.appendingPathComponent("local.bin")
+        try bytes.write(to: local)
+        let server = try ScriptedFTPServer(files: ["/same": bytes, "/last": lastByteDiffers, "/first": firstByteDiffers,
+                                                   "/longer": bytes + Data([1]), "/shorter": bytes.dropLast(), "/empty": Data()])
+        let port = try await server.start()
+        defer { server.stop() }
+        let client = try makeClient(port: port)
+
+        for (path, expected) in [("/same", true), ("/last", false), ("/first", false), ("/longer", false), ("/shorter", false),
+                                 ("/empty", false), ("/same", true)] {
+            let equal = try await client.content(of: path, equals: local)
+            XCTAssertEqual(equal, expected, path)
+        }
+        let listed = try await client.list(path: "/").count
+        XCTAssertEqual(listed, 6, "the client does not work any more after a comparison that ended early")
+        await client.disconnect()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), ["local.bin"], "the comparison stored something")
+    }
+
     /// A move that is cancelled while the data arrives gives the source its name back, over a
     /// control connection whose transfer was just aborted.
     func testACancelledMoveFromFTPGivesTheSourceItsNameBack() async throws {
@@ -1260,6 +1336,10 @@ private final class ScriptedFTPServer: @unchecked Sendable {
     fileprivate let mlstOmitsType: Bool
     /// Runs when a RETR is about to send the file's bytes.
     fileprivate let beforeFileData: @Sendable () -> Void
+    /// More lines for the FEAT reply, such as ` HASH SHA-256*;MD5` or ` XCRC`; the server answers those commands.
+    fileprivate let digestFeatures: [String]
+    /// The digest commands answer for other content than the file has.
+    fileprivate let digestsAreWrong: Bool
     private var files: [String: Data]
     private var directories: Set<String> = ["/"]
     private var observedCommands: [String] = []
@@ -1288,6 +1368,8 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         mlsdSendsLISTFormat: Bool = false,
         mlstOmitsType: Bool = false,
         beforeFileData: @escaping @Sendable () -> Void = {},
+        digestFeatures: [String] = [],
+        digestsAreWrong: Bool = false,
         directories: Set<String> = [],
         files: [String: Data] = [:]
     ) throws {
@@ -1308,6 +1390,8 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         self.mlsdSendsLISTFormat = mlsdSendsLISTFormat
         self.mlstOmitsType = mlstOmitsType
         self.beforeFileData = beforeFileData
+        self.digestFeatures = digestFeatures
+        self.digestsAreWrong = digestsAreWrong
         self.directories.formUnion(directories)
         self.files = files
         self.listener = try NWListener(using: .tcp, on: .any)
@@ -1398,6 +1482,16 @@ private final class ScriptedFTPServer: @unchecked Sendable {
                 files[path + "/inner"] = Data("IRREPLACEABLE".utf8)
             }
         }
+    }
+
+    /// The digest of the file at `path` as lowercase hexadecimal; nil when there is no such file.
+    fileprivate func digest(of path: String, _ algorithm: ChecksumAlgorithm) -> String? {
+        guard var data = file(at: path) else { return nil }
+        if digestsAreWrong { data.append(0) }
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("wsc-ftp-digest-\(UUID().uuidString)")
+        guard (try? data.write(to: scratch)) != nil else { return nil }
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        return try? FileChecksums.digest(scratch, algorithm: algorithm)
     }
 
     fileprivate func shouldDisconnect(on command: String) -> Bool {
@@ -1501,6 +1595,7 @@ private final class ScriptedFTPConnection: @unchecked Sendable {
     private var pendingDataConnection: NWConnection?
     private var dataConnectionWaiter: CheckedContinuation<NWConnection, Never>?
     private var renameSource: String?
+    private var hashAlgorithm = "SHA-1"
 
     init(server: ScriptedFTPServer, connection: NWConnection, queue: DispatchQueue) {
         self.server = server
@@ -1552,9 +1647,27 @@ private final class ScriptedFTPConnection: @unchecked Sendable {
         case "PASS":
             send(server.matchesPassword(argument) ? "230 Logged in\r\n" : "530 Login incorrect\r\n")
         case "FEAT":
-            send("211-Features\r\n UTF8\r\n MLST type*;size*;modify*;perm*;\r\n MLSD\r\n EPSV\r\n211 End\r\n")
+            let more = server.digestFeatures.map { $0 + "\r\n" }.joined()
+            send("211-Features\r\n UTF8\r\n MLST type*;size*;modify*;perm*;\r\n MLSD\r\n EPSV\r\n\(more)211 End\r\n")
         case "OPTS":
+            if argument.uppercased().hasPrefix("HASH ") { hashAlgorithm = String(argument.dropFirst(5)) }
             send("200 UTF8 enabled\r\n")
+        case "HASH", "XSHA256", "XSHA1", "XMD5", "XCRC":
+            guard server.digestFeatures.contains(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix(command) }) else {
+                send("502 Command unsupported\r\n")
+                return
+            }
+            let algorithm: ChecksumAlgorithm = switch command == "HASH" ? hashAlgorithm : command {
+            case "SHA-256", "XSHA256": .sha256
+            case "MD5", "XMD5": .md5
+            case "XCRC": .crc32
+            default: .sha1
+            }
+            guard let digest = server.digest(of: argument, algorithm), let size = server.file(at: argument)?.count else {
+                send("550 File not found\r\n")
+                return
+            }
+            send(command == "HASH" ? "213 \(hashAlgorithm) 0-\(max(0, size - 1)) \(digest) \(argument)\r\n" : "250 \(digest.uppercased())\r\n")
         case "TYPE":
             send("200 Binary type set\r\n")
         case "EPSV":

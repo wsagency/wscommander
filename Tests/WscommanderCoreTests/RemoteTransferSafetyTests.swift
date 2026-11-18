@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -460,9 +461,9 @@ final class RemoteTransferSafetyTests: XCTestCase {
         try assertNoStagedFiles(in: destination)
     }
 
-    /// The file that was set aside is still compared with what the listing showed before: one
-    /// that grew while it was downloaded is put back, not deleted.
-    func testAMoveFromARemoteKeepsASourceTheListingShowsChangedAfterTheDownload() async throws {
+    /// A file that grew through a handle another program held, after it was downloaded, is
+    /// put back, not deleted.
+    func testAMoveFromARemoteKeepsASourceThatWasWrittenToAfterTheDownload() async throws {
         let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], appendedToSourceAfterDownload: Data("-MORE".utf8))
 
         let report = await operations(remote).perform(move)
@@ -471,7 +472,189 @@ final class RemoteTransferSafetyTests: XCTestCase {
         let files = await remote.files
         XCTAssertEqual(text(files), ["/remote.bin": "AAAA-MORE"], "the changed source was deleted or left under its staged name")
         let reason = failure(report)
-        XCTAssertTrue(reason?.contains("/remote.bin") == true, reason ?? "")
+        XCTAssertTrue(reason?.contains("was copied, but its source was kept") == true, reason ?? "")
+    }
+
+    /// The reviewed case. While the download runs, another client renames the file the move set
+    /// aside to a name of its own and creates a different file under the staged name, with the
+    /// same size and the same listed time. The move deleted that file and reported success.
+    func testAMoveDoesNotDeleteAFileThatTookTheStagedNameDuringTheDownload() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], replacingStagedSourceDuringDownload: Data("BBBB".utf8))
+
+        let report = await operations(remote).perform(move)
+
+        XCTAssertEqual(read(local), "AAAA")
+        let files = await remote.files
+        XCTAssertEqual(text(files), ["/saved-original": "AAAA", "/remote.bin": "BBBB"],
+                       "the file that took the staged name was deleted, or was not given the source's name")
+        let reason = failure(report)
+        XCTAssertTrue(reason?.contains("“remote.bin” was copied, but its source was kept") == true, reason ?? "")
+        try assertNoStagedFiles(in: destination)
+    }
+
+    /// The same, with the source's own name taken as well: nothing is renamed over anything,
+    /// the file stays under the staged name, and the failure names it.
+    func testAFileThatTookTheStagedNameStaysThereWhenTheSourceNameIsTakenToo() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)],
+                                  writtenByOthersAfterDownload: ["/remote.bin": Data("CCCC".utf8)],
+                                  replacingStagedSourceDuringDownload: Data("BBBB".utf8))
+
+        let report = await operations(remote).perform(move)
+
+        let files = await remote.files
+        let staged = files.keys.filter { $0.hasPrefix("/.wscommander-move-") }
+        XCTAssertEqual(staged.count, 1, "\(files.keys)")
+        XCTAssertEqual(Set(text(files).values), ["AAAA", "BBBB", "CCCC"], "something was deleted or replaced: \(text(files))")
+        XCTAssertEqual(files["/remote.bin"], Data("CCCC".utf8))
+        let reason = failure(report)
+        XCTAssertTrue(staged.first.map { reason?.contains(String($0.dropFirst())) == true } == true, reason ?? "")
+    }
+
+    /// A server that computes a digest is asked for it, and the file is not read a second time.
+    func testAMoveComparesWithTheServersDigestWhereThereIsOne() async throws {
+        for algorithm in [ChecksumAlgorithm.sha256, .md5, .crc32] {
+            try? FileManager.default.removeItem(at: local)
+            let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], digestAlgorithm: algorithm)
+            let report = await operations(remote).perform(move)
+            XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(algorithm): \(report.items)")
+            let files = await remote.files, downloads = await remote.downloadsStarted
+            XCTAssertEqual(files, [:], "\(algorithm)")
+            XCTAssertEqual(downloads, 1, "\(algorithm): the file was read back although the server has a digest")
+        }
+
+        try FileManager.default.removeItem(at: local)
+        let replaced = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], digestAlgorithm: .sha256,
+                                    replacingStagedSourceDuringDownload: Data("BBBB".utf8))
+        let report = await operations(replaced).perform(move)
+        let files = await replaced.files
+        XCTAssertEqual(text(files), ["/saved-original": "AAAA", "/remote.bin": "BBBB"])
+        _ = failure(report)
+    }
+
+    /// Without a digest the staged file is read back: a second transfer of the file.
+    func testAMoveReadsTheStagedFileBackWhereTheServerHasNoDigest() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)])
+        let report = await operations(remote).perform(move)
+        XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+        let downloads = await remote.downloadsStarted
+        XCTAssertEqual(downloads, 2)
+    }
+
+    /// When the staged file can be neither hashed by the server nor read back, nothing shows
+    /// what it holds: the source is kept under its name.
+    func testAMoveKeepsASourceItCannotCompare() async throws {
+        let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], failingDownloadsAfterTheFirst: .io("the connection dropped"))
+
+        let report = await operations(remote).perform(move)
+
+        XCTAssertEqual(read(local), "AAAA")
+        let files = await remote.files
+        XCTAssertEqual(text(files), ["/remote.bin": "AAAA"])
+        let reason = failure(report)
+        XCTAssertTrue(reason?.contains("was copied, but its source was kept") == true && reason?.contains("the connection dropped") == true, reason ?? "")
+    }
+
+    /// The reviewed case through the real SFTP client and `/usr/libexec/sftp-server`, which has
+    /// no digest request: the staged file is replaced by a new one of the same size and time at
+    /// the first progress report of the download.
+    func testAnSFTPMoveDoesNotDeleteAFileThatTookTheStagedNameDuringTheDownload() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path), "\(server.path) is unavailable")
+        let served = fixture.left.appendingPathComponent("served", isDirectory: true)
+        try FileManager.default.createDirectory(at: served, withIntermediateDirectories: false)
+        let source = served.appendingPathComponent("remote.bin"), saved = served.appendingPathComponent("original-saved")
+        let bytes = Data(repeating: 65, count: 4 * 1_048_576)
+        try bytes.write(to: source)
+        var original = stat()
+        XCTAssertEqual(stat(source.path, &original), 0)
+        let modified = Date(timeIntervalSince1970: TimeInterval(original.st_mtimespec.tv_sec))
+        let profile = RemoteConnectionProfile(id: "srv", host: "127.0.0.1", username: "fixture", protocolKind: .sftp, initialPath: served.path)
+        let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", served.path]))
+        let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+        let replaced = Counter()
+
+        let report = await operations.perform(.move([.remote(profileID: "srv", path: source.path)], to: .local(destination)), progress: { progress in
+            guard progress.bytesCopied > 0, replaced.increment() == 1 else { return }
+            let name = try! FileManager.default.contentsOfDirectory(atPath: served.path).first { $0.hasPrefix(".wscommander-move-") }!
+            let staged = served.appendingPathComponent(name)
+            precondition(rename(staged.path, saved.path) == 0)
+            try! Data(repeating: 66, count: bytes.count).write(to: staged)
+            try! FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: staged.path)
+        })
+        await client.disconnect()
+
+        XCTAssertEqual(replaced.value > 0, true, "the download reported no progress")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: served.path).sorted(), ["original-saved", "remote.bin"],
+                       "the file that took the staged name was deleted, or left under it")
+        XCTAssertEqual(try Data(contentsOf: source), Data(repeating: 66, count: bytes.count), "the other client's file")
+        XCTAssertEqual(try Data(contentsOf: saved), bytes)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("remote.bin")), bytes)
+        let reason = failure(report)
+        XCTAssertTrue(reason?.contains("“remote.bin” was copied, but its source was kept") == true, reason ?? "")
+    }
+
+    /// The comparing read through the real SFTP server: equal, different in one byte at either
+    /// end, and of another length; the client goes on working after a difference.
+    func testAnSFTPComparisonReadsTheRemoteFileWithoutStoringIt() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path), "\(server.path) is unavailable")
+        let served = fixture.left.appendingPathComponent("served", isDirectory: true)
+        try FileManager.default.createDirectory(at: served, withIntermediateDirectories: false)
+        let bytes = Data((0..<700_000).map { UInt8(truncatingIfNeeded: $0 &* 13) })
+        var lastByteDiffers = bytes
+        lastByteDiffers[lastByteDiffers.count - 1] ^= 1
+        var firstByteDiffers = bytes
+        firstByteDiffers[0] ^= 1
+        for (name, data) in [("same", bytes), ("last", lastByteDiffers), ("first", firstByteDiffers), ("longer", bytes + Data([1])), ("empty", Data())] {
+            try data.write(to: served.appendingPathComponent(name))
+        }
+        try bytes.write(to: local)
+        let profile = RemoteConnectionProfile(id: "srv", host: "127.0.0.1", username: "fixture", protocolKind: .sftp, initialPath: served.path)
+        let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", served.path]))
+
+        for (name, expected) in [("same", true), ("last", false), ("first", false), ("longer", false), ("empty", false), ("same", true)] {
+            let equal = try await client.content(of: served.appendingPathComponent(name).path, equals: local)
+            XCTAssertEqual(equal, expected, name)
+        }
+        let listed = try await client.list(path: served.path).count
+        XCTAssertEqual(listed, 5)
+        await client.disconnect()
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["remote.bin"], "the comparison stored something")
+    }
+
+    /// An SFTP server that offers `check-file` is asked for a digest, and the move then reads
+    /// the file once. OpenSSH's server does not offer it, so the test answers the request in
+    /// its place, in front of the real server.
+    func testAnSFTPMoveUsesCheckFileWhereTheServerOffersIt() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path), "\(server.path) is unavailable")
+        let served = fixture.left.appendingPathComponent("served", isDirectory: true)
+        try FileManager.default.createDirectory(at: served, withIntermediateDirectories: false)
+        let bytes = Data((0..<300_000).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        let profile = RemoteConnectionProfile(id: "srv", host: "127.0.0.1", username: "fixture", protocolKind: .sftp, initialPath: served.path)
+
+        for (offered, expectedOpens) in [("check-file", 1), ("md5-hash", 1), (nil, 2)] {
+            let source = served.appendingPathComponent("remote.bin")
+            try bytes.write(to: source)
+            try? FileManager.default.removeItem(at: local)
+            let transport = DigestingSFTPTransport(base: SFTPProcessTransport(executableURL: server, arguments: ["-d", served.path]), offering: offered)
+            let client = SFTPClient(profile: profile, transport: transport)
+            let digest = try await client.contentDigest(of: source.path)
+            switch offered {
+            case "check-file": XCTAssertEqual(digest, RemoteContentDigest(algorithm: .sha256, bytes: Data(SHA256.hash(data: bytes))))
+            case "md5-hash": XCTAssertEqual(digest, RemoteContentDigest(algorithm: .md5, bytes: Data(Insecure.MD5.hash(data: bytes))))
+            default: XCTAssertNil(digest, "OpenSSH's server has no digest request")
+            }
+
+            let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+            let report = await operations.perform(.move([.remote(profileID: "srv", path: source.path)], to: .local(destination)))
+            await client.disconnect()
+
+            XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(offered ?? "none"): \(report.items)")
+            XCTAssertEqual(try Data(contentsOf: local), bytes)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: served.path), [])
+            XCTAssertEqual(transport.opens, expectedOpens, "\(offered ?? "no extension"): how often the file was opened for reading")
+        }
     }
 
     /// The same through the real SFTP client and `/usr/libexec/sftp-server`: a file written to
@@ -633,12 +816,19 @@ private actor MemoryRemote: RemoteFileSystem {
     private let downloadFailure: RemoteFileSystemError?
     private let downloadWaitsForCancellation: Bool
     private let renameFailure: RemoteFileSystemError?
+    /// The algorithm of the digest the server computes; nil for a server without one.
+    private let digestAlgorithm: ChecksumAlgorithm?
+    /// While a move's source is downloaded from its staged name, another client renames it to
+    /// `/saved-original` and puts this file under the staged name.
+    private let replacingStagedSourceDuringDownload: Data?
+    private let failingDownloadsAfterTheFirst: RemoteFileSystemError?
 
     init(files: [String: Data], duringDownload: @escaping @Sendable () -> Void = {},
          afterDownload: @escaping @Sendable () -> Void = {},
          writtenByOthersAfterDownload: [String: Data] = [:], appendedToSourceAfterDownload: Data? = nil,
          downloadFailure: RemoteFileSystemError? = nil, downloadWaitsForCancellation: Bool = false,
-         renameFailure: RemoteFileSystemError? = nil) {
+         renameFailure: RemoteFileSystemError? = nil, digestAlgorithm: ChecksumAlgorithm? = nil,
+         replacingStagedSourceDuringDownload: Data? = nil, failingDownloadsAfterTheFirst: RemoteFileSystemError? = nil) {
         self.files = files
         self.duringDownload = duringDownload
         self.afterDownload = afterDownload
@@ -647,6 +837,18 @@ private actor MemoryRemote: RemoteFileSystem {
         self.downloadFailure = downloadFailure
         self.downloadWaitsForCancellation = downloadWaitsForCancellation
         self.renameFailure = renameFailure
+        self.digestAlgorithm = digestAlgorithm
+        self.replacingStagedSourceDuringDownload = replacingStagedSourceDuringDownload
+        self.failingDownloadsAfterTheFirst = failingDownloadsAfterTheFirst
+    }
+
+    func contentDigest(of path: String) async throws -> RemoteContentDigest? {
+        guard let digestAlgorithm else { return nil }
+        guard let data = files[path] else { throw RemoteFileSystemError.notFound(path) }
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("wsc-digest-\(UUID().uuidString)")
+        try data.write(to: scratch)
+        defer { try? FileManager.default.removeItem(at: scratch) }
+        return RemoteContentDigest(algorithm: digestAlgorithm, hexadecimal: try FileChecksums.digest(scratch, algorithm: digestAlgorithm))
     }
 
     func list(path: String) async throws -> [RemoteEntry] {
@@ -660,6 +862,11 @@ private actor MemoryRemote: RemoteFileSystem {
                   progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
         guard let data = files[remotePath] else { throw RemoteFileSystemError.notFound(remotePath) }
         downloadsStarted += 1
+        if downloadsStarted > 1, let failingDownloadsAfterTheFirst { throw failingDownloadsAfterTheFirst }
+        if downloadsStarted == 1, let replacement = replacingStagedSourceDuringDownload, remotePath.hasPrefix("/.wscommander-move-") {
+            files["/saved-original"] = data
+            files[remotePath] = replacement
+        }
         if FileManager.default.fileExists(atPath: localURL.path) {
             if conflict == .skip { return .skipped }
             if conflict == .fail { throw RemoteFileSystemError.conflict(localURL.path) }
@@ -670,7 +877,7 @@ private actor MemoryRemote: RemoteFileSystem {
             throw RemoteFileSystemError.conflict(localURL.path)
         }
         for (path, data) in writtenByOthersAfterDownload { files[path] = data }
-        if let appendedToSourceAfterDownload { files[remotePath] = data + appendedToSourceAfterDownload }
+        if downloadsStarted == 1, let appendedToSourceAfterDownload { files[remotePath] = data + appendedToSourceAfterDownload }
         if let downloadFailure { throw downloadFailure }
         try data.write(to: localURL, options: .atomic)
         progress(RemoteTransferProgress(path: remotePath, bytesTransferred: UInt64(data.count), totalBytes: UInt64(data.count)))
@@ -700,4 +907,68 @@ private actor MemoryRemote: RemoteFileSystem {
     }
 
     func disconnect() async {}
+}
+
+/// The real SFTP server with one more extension: it names `offering` (`check-file` or `md5-hash`)
+/// in its VERSION packet, and this transport answers that request itself from the served file.
+/// Counts how often a file is opened.
+private final class DigestingSFTPTransport: SFTPByteTransport, @unchecked Sendable {
+    private let base: any SFTPByteTransport
+    private let offering: String?
+    private let lock = NSLock()
+    private var answers: [SFTPPacket] = []
+    private var openCount = 0
+    var opens: Int { lock.lock(); defer { lock.unlock() }; return openCount }
+    var stderrText: String { base.stderrText }
+
+    init(base: any SFTPByteTransport, offering: String?) {
+        self.base = base
+        self.offering = offering
+    }
+
+    func start() async throws { try await base.start() }
+    func close() async { await base.close() }
+
+    private static func string(_ value: Data) -> Data {
+        withUnsafeBytes(of: UInt32(value.count).bigEndian) { Data($0) } + value
+    }
+
+    func writePacket(_ packet: Data) async throws {
+        // length (4), type (1), request id (4), then the request.
+        let type = packet[packet.startIndex + 4]
+        func field(at offset: inout Int) -> Data {
+            let length = packet.subdata(in: offset..<(offset + 4)).reduce(0) { ($0 << 8) | Int($1) }
+            defer { offset += 4 + length }
+            return packet.subdata(in: (offset + 4)..<(offset + 4 + length))
+        }
+        if type == 3 { lock.lock(); openCount += 1; lock.unlock() }
+        if type == 200, let offering {
+            let id = packet.subdata(in: 5..<9).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+            var offset = 9
+            let name = String(decoding: field(at: &offset), as: UTF8.self)
+            if name == "check-file-name" || name == "md5-hash" {
+                precondition(name.hasPrefix(offering), "the client sent a request the server did not offer")
+                let bytes = try Data(contentsOf: URL(fileURLWithPath: String(decoding: field(at: &offset), as: UTF8.self)))
+                let payload = name == "md5-hash"
+                    ? Self.string(Data("md5-hash".utf8)) + Self.string(Data(Insecure.MD5.hash(data: bytes)))
+                    : Self.string(Data("check-file".utf8)) + Self.string(Data("sha256".utf8)) + Data(SHA256.hash(data: bytes))
+                lock.lock()
+                answers.append(SFTPPacket(type: 201, id: id, payload: payload))
+                lock.unlock()
+                return
+            }
+        }
+        try await base.writePacket(packet)
+    }
+
+    func readPacket() async throws -> SFTPPacket {
+        lock.lock()
+        let answer = answers.isEmpty ? nil : answers.removeFirst()
+        lock.unlock()
+        if let answer { return answer }
+        let packet = try await base.readPacket()
+        guard packet.type == 2, let offering else { return packet }
+        return SFTPPacket(type: packet.type, id: packet.id,
+                          payload: packet.payload + Self.string(Data(offering.utf8)) + Self.string(Data("1".utf8)))
+    }
 }

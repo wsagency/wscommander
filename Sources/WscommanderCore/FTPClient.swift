@@ -10,6 +10,8 @@ public actor FTPClient: RemoteFileSystem {
     private var controlTask: URLSessionStreamTask?
     private var controlBuffer = Data()
     private var supportsUTF8 = false
+    /// The lines of the server's FEAT reply, in upper case.
+    private var features: [String] = []
     private var protectsData = false
     private var activeDataTask: URLSessionStreamTask?
     private var operationInProgress = false
@@ -365,6 +367,92 @@ public actor FTPClient: RemoteFileSystem {
         }
     }
 
+    /// Retrieves the remote file and compares the data with the local file as it arrives.
+    /// Nothing is stored; the first difference aborts the transfer.
+    public func content(of remotePath: String, equals localURL: URL) async throws -> Bool {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        let safePath = try Self.safeArgument(Self.resolve(remotePath, relativeTo: profile.initialPath))
+        let local = try LocalComparison(localURL)
+        defer { local.close() }
+        var dataTask: URLSessionStreamTask?
+        do {
+            let transferTask = try await beginDataTransfer(command: "RETR \(safePath)")
+            dataTask = transferTask
+            var received: UInt64 = 0
+            while true {
+                try Task.checkCancellation()
+                let chunk = try await readStream(transferTask)
+                if !chunk.data.isEmpty {
+                    guard try local.has(chunk.data, at: received) else {
+                        await abortDataTransfer(transferTask)
+                        return false
+                    }
+                    received += UInt64(chunk.data.count)
+                }
+                if chunk.atEOF { break }
+            }
+            try await finishDataTransfer(transferTask)
+            return received == local.size
+        } catch {
+            if let dataTask { await abortDataTransfer(dataTask) }
+            throw Self.normalized(error, path: remotePath)
+        }
+    }
+
+    /// A digest of the whole file computed by the server, with a command its FEAT reply names:
+    /// `HASH` (draft-bryan-ftpext-hash, answered `213 <algorithm> <range> <digest> <name>`), or
+    /// one of `XSHA256`, `XSHA512`, `XSHA1`, `XMD5`, `XCRC` (answered `250 <digest>`). The
+    /// strongest algorithm the server offers is used. A reply that does not contain exactly one
+    /// digest of that algorithm counts as none.
+    public func contentDigest(of path: String) async throws -> RemoteContentDigest? {
+        await acquireOperation()
+        defer { releaseOperation() }
+        try Task.checkCancellation()
+        try await ensureConnected()
+        do {
+            let resolvedPath = Self.resolve(path, relativeTo: profile.initialPath)
+            let safePath = try Self.safeArgument(resolvedPath)
+            let typeReply = try await sendCommand("TYPE I")
+            try Self.require(typeReply, accepted: [200], path: profile.host)
+            if let offered = features.first(where: { $0 == "HASH" || $0.hasPrefix("HASH ") }) {
+                let algorithms = offered.dropFirst(4).split(separator: ";").map {
+                    $0.trimmingCharacters(in: CharacterSet(charactersIn: " *"))
+                }
+                let names: [(String, ChecksumAlgorithm)] = [("SHA-256", .sha256), ("SHA-512", .sha512), ("SHA-1", .sha1),
+                                                             ("MD5", .md5), ("CRC32", .crc32)]
+                if let (name, algorithm) = names.first(where: { algorithms.contains($0.0) }),
+                   try await sendCommand("OPTS HASH \(name)").code == 200 {
+                    let reply = try await sendCommand("HASH \(safePath)")
+                    // "213 SHA-256 0-<last byte> <digest> <name>": the algorithm asked for, from the first byte on.
+                    let words = reply.text.split(separator: " ", omittingEmptySubsequences: true)
+                    if reply.code == 213, words.count >= 4, words[1].uppercased() == name, words[2].hasPrefix("0-"),
+                       let digest = RemoteContentDigest(algorithm: algorithm, hexadecimal: String(words[3])) {
+                        return digest
+                    }
+                }
+            }
+            // The X commands take optional offsets after the name, and servers disagree about
+            // quoting, so a path with a space or a quote is not sent to them.
+            if !resolvedPath.contains(" "), !resolvedPath.contains("\"") {
+                let commands: [(String, ChecksumAlgorithm)] = [("XSHA256", .sha256), ("XSHA512", .sha512), ("XSHA1", .sha1),
+                                                                ("XMD5", .md5), ("XCRC", .crc32)]
+                for (command, algorithm) in commands where features.contains(where: { $0 == command || $0.hasPrefix(command + " ") }) {
+                    let reply = try await sendCommand("\(command) \(safePath)")
+                    if [213, 250].contains(reply.code), reply.lines.count == 1,
+                       let digest = RemoteContentDigest(algorithm: algorithm, replyText: String(reply.text.dropFirst(3))) {
+                        return digest
+                    }
+                }
+            }
+            return nil
+        } catch {
+            throw Self.normalized(error, path: path)
+        }
+    }
+
     /// Sends QUIT when possible and closes the control connection.
     public func disconnect() async {
         await acquireOperation()
@@ -413,6 +501,7 @@ public actor FTPClient: RemoteFileSystem {
             if featureReply.code == 211 {
                 let normalizedFeatures = featureReply.lines.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 supportsUTF8 = normalizedFeatures.contains { $0 == "utf8" || $0 == "utf-8" || $0.hasPrefix("utf8 ") }
+                features = normalizedFeatures.map { $0.uppercased() }
             }
             if supportsUTF8 {
                 let utf8Reply = try await sendCommand("OPTS UTF8 ON")
@@ -738,6 +827,7 @@ public actor FTPClient: RemoteFileSystem {
         controlTask?.cancel()
         controlTask = nil
         controlBuffer.removeAll(keepingCapacity: false)
+        features = []
         supportsUTF8 = false
         protectsData = false
     }

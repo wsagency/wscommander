@@ -238,6 +238,56 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+/// A digest of a remote file's whole content that the server computed.
+public struct RemoteContentDigest: Sendable, Equatable {
+    public let algorithm: ChecksumAlgorithm
+    /// Lowercase hexadecimal.
+    public let hexadecimal: String
+
+    /// The algorithms a server is asked for, strongest first. A CRC is the last resort: it
+    /// tells a different file apart, not one that was made to match.
+    public static let preferredAlgorithms: [ChecksumAlgorithm] = [.sha256, .sha512, .sha384, .sha1, .md5, .crc32]
+
+    private static func length(of algorithm: ChecksumAlgorithm) -> Int? {
+        switch algorithm {
+        case .crc32: 8
+        case .md5: 32
+        case .sha1: 40
+        case .sha256: 64
+        case .sha384: 96
+        case .sha512: 128
+        case .sha3_256, .sha3_512, .blake3: nil
+        }
+    }
+
+    /// Nil unless `hexadecimal` is a digest of that algorithm's length.
+    public init?(algorithm: ChecksumAlgorithm, hexadecimal: String) {
+        let value = hexadecimal.lowercased()
+        guard value.utf8.count == Self.length(of: algorithm), value.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {
+            return nil
+        }
+        self.algorithm = algorithm
+        self.hexadecimal = value
+    }
+
+    init?(algorithm: ChecksumAlgorithm, bytes: Data) {
+        self.init(algorithm: algorithm, hexadecimal: bytes.map { String(format: "%02x", $0) }.joined())
+    }
+
+    /// The only word of `text` that is a digest of this algorithm's length, as in `250 <digest>`.
+    init?(algorithm: ChecksumAlgorithm, replyText text: String) {
+        let candidates = text.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\n" })
+            .compactMap { RemoteContentDigest(algorithm: algorithm, hexadecimal: String($0)) }
+        guard candidates.count == 1 else { return nil }
+        self = candidates[0]
+    }
+
+    /// Whether the local file has this digest.
+    public func matches(_ localURL: URL) throws -> Bool {
+        try FileChecksums.digest(localURL, algorithm: algorithm) == hexadecimal
+    }
+}
+
 /// Operations required by a remote pane.
 public protocol RemoteFileSystem: Sendable {
     /// Lists immediate entries at a remote path.
@@ -281,10 +331,32 @@ public protocol RemoteFileSystem: Sendable {
     /// a folder, and the destination is never deleted first. Providers without such a step throw.
     func renameReplacingFile(from sourcePath: String, to destinationPath: String) async throws
 
+    /// A digest of the whole file at `path` that the server computes itself, so that a remote
+    /// file can be compared with a local copy without reading it back. Nil when the server
+    /// offers no such command or its answer cannot be used.
+    func contentDigest(of path: String) async throws -> RemoteContentDigest?
+
+    /// Reads the remote file at `path` in full and tells whether it has exactly the bytes of
+    /// the local file. The clients compare as the data arrives and store nothing.
+    func content(of path: String, equals localURL: URL) async throws -> Bool
+
     /// Closes the remote control connection.
     func disconnect() async
 }
 public extension RemoteFileSystem {
+    /// Providers without a server-side digest: the file has to be read back.
+    func contentDigest(of path: String) async throws -> RemoteContentDigest? { nil }
+
+    /// Providers without a comparing read: the file is downloaded to a temporary file first.
+    func content(of path: String, equals localURL: URL) async throws -> Bool {
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-compare-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard try await download(from: path, to: temporary, conflict: .fail, progress: { _ in }) == .completed else {
+            throw RemoteFileSystemError.io(String(localized: "Remote checksum verification could not read the copied file.", bundle: .main, comment: "Pane operation error."))
+        }
+        return FileManager.default.contentsEqual(atPath: temporary.path, andPath: localURL.path)
+    }
+
     /// Providers that always know whether a name is in use have nothing to accept.
     func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
         try await rename(from: sourcePath, to: destinationPath)
@@ -323,6 +395,43 @@ public extension RemoteFileSystem {
             conflict: .fail,
             progress: progress
         )
+    }
+}
+
+/// A local file that arriving remote data is compared with.
+final class LocalComparison {
+    private let descriptor: Int32
+    private var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+    let size: UInt64
+
+    /// Opens the regular file at `url` without following a symbolic link.
+    init(_ url: URL) throws {
+        descriptor = url.withUnsafeFileSystemRepresentation { path in path.map { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) } ?? -1 }
+        guard descriptor >= 0 else { throw RemoteFileSystemError.io(String(cString: strerror(errno))) }
+        var info = stat()
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
+            _ = Darwin.close(descriptor)
+            throw RemoteFileSystemError.io(String(cString: strerror(EINVAL)))
+        }
+        size = UInt64(max(0, info.st_size))
+    }
+
+    func close() { _ = Darwin.close(descriptor) }
+
+    /// Whether the file has exactly `data` at `offset`.
+    func has(_ data: Data, at offset: UInt64) throws -> Bool {
+        guard offset + UInt64(data.count) <= size else { return false }
+        if buffer.count < data.count { buffer = [UInt8](repeating: 0, count: data.count) }
+        var read = 0
+        while read < data.count {
+            let count = buffer.withUnsafeMutableBytes { pread(descriptor, $0.baseAddress! + read, data.count - read, off_t(offset) + off_t(read)) }
+            if count > 0 { read += count }
+            else if count == 0 { return false }
+            else if errno != EINTR { throw RemoteFileSystemError.io(String(cString: strerror(errno))) }
+        }
+        return data.withUnsafeBytes { remote in
+            buffer.withUnsafeBytes { local in memcmp(remote.baseAddress, local.baseAddress, data.count) == 0 }
+        }
     }
 }
 

@@ -1744,7 +1744,9 @@
     "The existing item changed" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Postojeća stavka se promijenila" } } } },
     "The item at the destination changed after you chose to overwrite it, so nothing was replaced. Its current details are shown below." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Stavka na odredištu promijenila se nakon što ste odabrali prepisivanje pa ništa nije zamijenjeno. Njezini trenutačni podaci prikazani su u nastavku." } } } },
     "The destination changed again after each answer about it, so it was not replaced: %@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odredište se nakon svakog odgovora ponovno promijenilo pa nije zamijenjeno: %@" } } } },
-    "Stopped: permission revoked. A permission this operation needs was turned off in Settings > Automation while it was running." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zaustavljeno: dopuštenje je opozvano. Dopuštenje koje ova operacija treba isključeno je u Postavke > Automatizacija dok se izvodila." } } } }
+    "Stopped: permission revoked. A permission this operation needs was turned off in Settings > Automation while it was running." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zaustavljeno: dopuštenje je opozvano. Dopuštenje koje ova operacija treba isključeno je u Postavke > Automatizacija dok se izvodila." } } } },
+    "the file on the server no longer has the content that was downloaded." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "datoteka na poslužitelju više nema sadržaj koji je preuzet." } } } },
+    "its content on the server could not be compared with the downloaded copy (%@)." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "njezin sadržaj na poslužitelju nije bilo moguće usporediti s preuzetom kopijom (%@)." } } } }
   },
   "version" : "1.0"
 }
