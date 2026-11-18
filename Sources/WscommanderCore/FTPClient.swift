@@ -815,8 +815,8 @@ public actor FTPClient: RemoteFileSystem {
     /// What the staged name holds, compared with the local file the upload read. An upload that
     /// arrived in full must have exactly the file's content: by a cryptographic digest from
     /// the server where it has one, otherwise read back and compared byte for byte. An upload
-    /// that was interrupted must be a beginning of the file, read back, and not empty: an empty
-    /// file under the name could be anyone's.
+    /// that was interrupted must be a beginning of the file, read back: nothing that is not
+    /// in the local file is deleted with it.
     private func stagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async throws -> StagedUpload {
         if arrived, let digest = try await serverDigest(of: path) {
             return (try? digest.matches(localURL)) == true ? .ours : .other
@@ -847,7 +847,7 @@ public actor FTPClient: RemoteFileSystem {
             await abortDataTransfer(transferTask)
             throw error
         }
-        return (arrived ? received == local.size : received > 0) ? .ours : .other
+        return !arrived || received == local.size ? .ours : .other
     }
 
     /// What the server shows about a name that an operation must not replace.

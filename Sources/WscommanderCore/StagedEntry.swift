@@ -167,6 +167,15 @@ enum StagedEntry {
         return nil
     }
 
+    /// What to report about the staged entry at `url` after something else tried to remove it:
+    /// nil when nothing has the name any more; otherwise the sentence that names what stayed.
+    static func leftover(at url: URL, created: Identity?) -> String? {
+        var info = stat()
+        guard url.withUnsafeFileSystemRepresentation({ $0.map { lstat($0, &info) } ?? -1 }) == 0 else { return nil }
+        guard let created, Identity(info) == created else { return kept(at: url.path) }
+        return remains(at: url.path, isFolder: info.st_mode & S_IFMT == S_IFDIR)
+    }
+
     /// Removes the file a descriptor of this process created at `name` in `parent`, while the
     /// name still holds that file.
     static func unlink(_ name: String, in parent: Int32, createdBy descriptor: Int32) {

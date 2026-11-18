@@ -723,10 +723,11 @@ public struct PaneFileOperations: Sendable {
     /// without the operation's authority, also after it was stopped. Returns a sentence that
     /// names what is still under the folder's name.
     private func removeStaging(_ staging: URL, created: StagedEntry.Identity?, protecting protectedLocations: ProtectedLocations?) -> String? {
-        if let protectedLocations, let created, StagedEntry.identity(at: staging) == created {
+        guard let protectedLocations else { return StagedEntry.remove(staging, created: created) }
+        if let created, StagedEntry.identity(at: staging) == created {
             OperationAuthority.$current.withValue(nil) { try? localEngine.removeItem(staging, protecting: protectedLocations, created: created) }
         }
-        return StagedEntry.remove(staging, created: created)
+        return StagedEntry.leftover(at: staging, created: created)
     }
 
     /// Creates the extraction folder `staging`, runs `body`, which works in it, and removes the

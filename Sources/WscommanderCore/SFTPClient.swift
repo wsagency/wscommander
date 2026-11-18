@@ -1156,14 +1156,14 @@ public actor SFTPClient: RemoteFileSystem {
     /// read. An upload that arrived in full must have exactly the file's content: by a
     /// cryptographic digest from the server where it has one, otherwise read back and compared
     /// byte for byte. An upload that was interrupted must be a beginning of the file, read
-    /// back, and not empty: an empty file under the name could be anyone's. Throws `notFound`
-    /// when nothing has the name.
+    /// back: nothing that is not in the local file is deleted with it. Throws `notFound` when
+    /// nothing has the name.
     private func isStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async throws -> Bool {
         let attributes = try await attributes(path: path, requestType: .lstat)
         let local = try LocalComparison(localURL)
         defer { local.close() }
         guard !attributes.isDirectory, !attributes.isSymlink, let size = attributes.size,
-              arrived ? size == local.size : size > 0 && size <= local.size else { return false }
+              arrived ? size == local.size : size <= local.size else { return false }
         if arrived, let digest = try await serverDigest(of: path) { return try digest.matches(localURL) }
         let handle = try await openFile(path, flags: SFTPOpenFlags.read)
         do {
