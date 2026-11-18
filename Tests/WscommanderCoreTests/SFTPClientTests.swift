@@ -294,7 +294,7 @@ final class SFTPClientTests: XCTestCase {
         } catch is CancellationError {
             XCTAssertEqual(try Data(contentsOf: destination), original)
             let leftovers = try FileManager.default.contentsOfDirectory(atPath: root.path)
-                .filter { $0.hasPrefix("replace.bin.wscommander-upload-") }
+                .filter { $0.hasPrefix(".ws-") }
             XCTAssertTrue(leftovers.isEmpty)
         }
         await client.disconnect()

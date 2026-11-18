@@ -271,6 +271,8 @@ public struct PaneFileOperations: Sendable {
                         } catch RemoteFileSystemError.absenceUnconfirmed {
                             let warning = PaneUnconfirmedName(source: source, destination: .remote(profileID: id, path: newPath))
                             guard await confirmUnconfirmedName(warning) else { throw CancellationError() }
+                            // The warning can stay open for long: `fileSystem` asks the
+                            // operation's permission again before it renames.
                             try await fileSystem.renameAcceptingUnconfirmedName(from: path, to: newPath)
                         }
                     }
@@ -317,7 +319,10 @@ public struct PaneFileOperations: Sendable {
                                                  outcome: .completed))
                         case .replace, .replaceAll, .replaceAllOlder:
                             guard conflict.canOverwrite else { throw PaneOperationFailure.failed(Self.renameCannotReplace(name)) }
-                            try await fileSystem.renameReplacingFile(from: path, to: target)
+                            // An Overwrite the operation's policy gave is asked for again
+                            // directly before the request; one it may no longer give ends the item.
+                            do { try await fileSystem.renameReplacingFile(from: path, to: target) }
+                            catch is OperationAuthority.AnswerWithdrawn { throw OperationAuthority.Revoked() }
                             results.append(.init(source: source, destination: destination, outcome: .completed))
                         case .cancelRemaining: throw CancellationError()
                         }
@@ -339,6 +344,7 @@ public struct PaneFileOperations: Sendable {
                         break
                     }
                     var plan = ArchiveMutationPlan()
+                    var replaced: [PaneEntryReference] = []
                     if let occupant = entries[targetPath] {
                         // The archive is rewritten to a staged copy, so replacing a file is safe. A
                         // folder is never replaced or merged into: its entries would be removed.
@@ -372,12 +378,13 @@ public struct PaneFileOperations: Sendable {
                             guard conflict.canOverwrite else { throw PaneOperationFailure.failed(Self.renameCannotReplace(name)) }
                             _ = try entriesAfterDecision()
                             plan.removals.insert(targetPath)
+                            replaced.append(conflict.destination)
                         case .cancelRemaining: throw CancellationError()
                         }
                     }
                     if !results.contains(where: { $0.source == source }) {
                         plan.renames[sourcePath] = targetPath
-                        _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
+                        _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version, replacing: replaced)
                         results.append(.init(source: source,
                                              destination: .archive(archiveURL: archiveURL, path: targetPath),
                                              outcome: .completed))
@@ -400,8 +407,10 @@ public struct PaneFileOperations: Sendable {
                         // RemoteEntry metadata determines directory-ness without converting the reference to a URL.
                         let parent = (path as NSString).deletingLastPathComponent
                         let name = (path as NSString).lastPathComponent
-                        let entry = try await remoteFileSystem(id).list(path: parent).first { $0.name == name }
-                        try await remoteFileSystem(id).delete(path: path, isDirectory: entry?.isDirectory ?? false)
+                        let fileSystem = try await remoteFileSystem(id)
+                        let entry = try await fileSystem.list(path: parent).first { $0.name == name }
+                        // The listing can take long: `fileSystem` asks the permission again before it deletes.
+                        try await fileSystem.delete(path: path, isDirectory: entry?.isDirectory ?? false)
                     case .archive(let archiveURL, let path):
                         let format = try await writableArchiveFormat(at: archiveURL)
                         let version = try ArchiveVersion(of: archiveURL)
@@ -410,7 +419,7 @@ public struct PaneFileOperations: Sendable {
                         }
                         var plan = ArchiveMutationPlan()
                         plan.removals.insert(path)
-                        _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
+                        _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version, isRequestedRemoval: true)
                     }
                     progress(reporter.completed(index: index + 1, path: label(source)))
                     results.append(.init(source: source, destination: nil, outcome: .completed))
@@ -585,6 +594,8 @@ public struct PaneFileOperations: Sendable {
                 case .replace, .replaceAll, .replaceAllOlder: try Task.checkCancellation()
                 case .cancelRemaining: throw CancellationError()
                 }
+                // The conflict sheet can stay open for long: the permission is asked again after it.
+                try OperationAuthority.current?.requireFileChanges()
             }
             let stagingURL = archiveURL.deletingLastPathComponent()
                 .appendingPathComponent(".wscommander-pack-\(UUID().uuidString).\(options.format.filenameExtension)")
@@ -702,13 +713,31 @@ public struct PaneFileOperations: Sendable {
     }
 
     /// Removes an extraction's staging folder. An automation API operation removes it like its
-    /// sources, through folders it holds open and asks about before each entry it takes out.
-    private func removeStaging(_ staging: URL, protecting protectedLocations: ProtectedLocations?) {
+    /// sources, through folders it holds open and asks about before each entry it takes out;
+    /// the folder is the operation's own, so this is done without the operation's authority,
+    /// also after it was stopped. Returns a sentence that names the folder when it is still there.
+    private func removeStaging(_ staging: URL, protecting protectedLocations: ProtectedLocations?) -> String? {
         if let protectedLocations {
-            try? localEngine.removeItem(staging, protecting: protectedLocations)
+            OperationAuthority.$current.withValue(nil) { try? localEngine.removeItem(staging, protecting: protectedLocations) }
         } else {
             try? FileManager.default.removeItem(at: staging)
         }
+        return LocalFileOperations.leftover(ofFolder: staging)
+    }
+
+    /// Runs `body`, which works in the extraction folder `staging`, and removes the folder
+    /// afterwards. A folder that cannot be removed fails the item, after what `body` threw.
+    private func usingStaging<T>(_ staging: URL, protecting protectedLocations: ProtectedLocations?,
+                                 _ body: () async throws -> T) async throws -> T {
+        let result: T
+        do {
+            result = try await body()
+        } catch {
+            guard let leftover = removeStaging(staging, protecting: protectedLocations) else { throw error }
+            throw PaneOperationFailure.failed(error is CancellationError ? leftover : "\(error.localizedDescription) \(leftover)")
+        }
+        if let leftover = removeStaging(staging, protecting: protectedLocations) { throw PaneOperationFailure.failed(leftover) }
+        return result
     }
 
     /// Removes a packed source; returns why something of it was kept, or nil.
@@ -917,17 +946,21 @@ public struct PaneFileOperations: Sendable {
     /// Rewrites the archive to a staged copy and puts it in place. `version` is the archive file
     /// the plan was made from; the archive must be that version before it is read and still be
     /// it when the rewrite is put in place, so an archive replaced or changed meanwhile (for
-    /// example while a conflict sheet was open) is left as it is.
+    /// example while a conflict sheet was open) is left as it is. `isRequestedRemoval`: the
+    /// plan carries out a delete the request itself asked for, which needs the permission a
+    /// removal needs. A staged copy that is not put in place is removed; when it cannot be
+    /// removed, the error says where it remains.
     private func modifyArchive(
         _ archiveURL: URL,
         format: ArchiveFormat?,
         plan: ArchiveMutationPlan,
         expecting version: ArchiveVersion,
         replacing replaced: [PaneEntryReference] = [],
+        isRequestedRemoval: Bool = false,
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void = { _, _, _ in }
     ) async throws -> ArchiveCreationResult {
         func requireUnchanged() throws {
-            try OperationAuthority.current?.requireFileChanges()
+            if isRequestedRemoval { try OperationAuthority.current?.requireRemoval() } else { try OperationAuthority.current?.requireFileChanges() }
             guard (try? ArchiveVersion(of: archiveURL)) == version else { throw Self.archiveChanged(archiveURL) }
         }
         try requireUnchanged()
@@ -939,33 +972,37 @@ public struct PaneFileOperations: Sendable {
         let extensionPart = suffix.isEmpty || suffix.utf8.count > 32 ? "" : ".\(suffix)"
         let stagedURL = archiveURL.deletingLastPathComponent()
             .appendingPathComponent(".wscommander-modify-\(UUID().uuidString)\(extensionPart)")
-        defer { try? FileManager.default.removeItem(at: stagedURL) }
         let rewriteTask = Task.detached(priority: .userInitiated) {
             try backend.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
                                 plan: plan, progress: progress)
         }
-        let result = try await withTaskCancellationHandler {
-            try await rewriteTask.value
-        } onCancel: {
-            rewriteTask.cancel()
-        }
-        try Task.checkCancellation()
-        try verifyArchive(at: stagedURL, format: format)
-        // `replaced` are entries an Overwrite answer takes out. The rewrite can take long: in an
-        // automation API operation an answer its policy gave must still be one it may give.
-        for entry in replaced {
-            do { try OperationAuthority.confirmReplacement(of: OperationAuthority.key(for: entry)) }
-            catch is OperationAuthority.AnswerWithdrawn { throw OperationAuthority.Revoked() }
-        }
-        try requireUnchanged()
-        let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
-            archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
-                guard let sourcePath, let destinationPath else { return Int32(-1) }
-                return renamex_np(sourcePath, destinationPath, 0)
+        do {
+            let result = try await withTaskCancellationHandler {
+                try await rewriteTask.value
+            } onCancel: {
+                rewriteTask.cancel()
             }
+            try Task.checkCancellation()
+            try verifyArchive(at: stagedURL, format: format)
+            // `replaced` are entries an Overwrite answer takes out. The rewrite can take long: in
+            // an automation API operation an answer nobody gave for the entry must still be one
+            // that may be given.
+            for entry in replaced {
+                do { try OperationAuthority.confirmReplacement(of: OperationAuthority.key(for: entry)) }
+                catch is OperationAuthority.AnswerWithdrawn { throw OperationAuthority.Revoked() }
+            }
+            try requireUnchanged()
+            let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
+                archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
+                    guard let sourcePath, let destinationPath else { return Int32(-1) }
+                    return renamex_np(sourcePath, destinationPath, 0)
+                }
+            }
+            guard status == 0 else { throw CorePOSIXError(code: errno, path: archiveURL.path) }
+            return result
+        } catch {
+            throw LocalFileOperations.discarding(stagedURL, after: error)
         }
-        guard status == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        return result
     }
 
     private struct CopyResult {
@@ -1088,53 +1125,55 @@ public struct PaneFileOperations: Sendable {
             let version = try ArchiveVersion(of: archiveURL)
             let staging = folder.appendingPathComponent(".wscommander-extract-\(UUID().uuidString)",
                                                         isDirectory: true)
-            defer { removeStaging(staging, protecting: protectedLocations) }
-            try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
-                progress(amount)
-            }
-            let stagedSources: [URL]
-            let target: URL
-            if path.isEmpty {
-                stagedSources = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
-                target = folder
-            } else {
-                let selected = staging.appendingPathComponent(path)
-                guard FileManager.default.fileExists(atPath: selected.path) else {
-                    throw ArchiveError.invalidArchive("archive entry not found: \(path)")
+            return try await usingStaging(staging, protecting: protectedLocations) {
+                try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
+                    progress(amount)
                 }
-                stagedSources = [selected]
-                target = folder.appendingPathComponent(selected.lastPathComponent)
+                let stagedSources: [URL]
+                let target: URL
+                if path.isEmpty {
+                    stagedSources = try FileManager.default.contentsOfDirectory(at: staging, includingPropertiesForKeys: nil)
+                    target = folder
+                } else {
+                    let selected = staging.appendingPathComponent(path)
+                    guard FileManager.default.fileExists(atPath: selected.path) else {
+                        throw ArchiveError.invalidArchive("archive entry not found: \(path)")
+                    }
+                    stagedSources = [selected]
+                    target = folder.appendingPathComponent(selected.lastPathComponent)
+                }
+                // A move installs the staged entries by moving them, so anything a merge
+                // skipped stays in staging and the archive source is then kept.
+                let op: FileOperation = move ? .move(sources: stagedSources, destinationDirectory: folder)
+                    : .copy(sources: stagedSources, destinationDirectory: folder)
+                let report = await localOperations.perform(op, resolveConflict: { fileConflict in
+                    await conflict(PaneFileConflict(fileConflict))
+                }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
+                try check(report)
+                let skipped = report.items.allSatisfy { $0.outcome == .skipped }
+                let fullyTransferred = !move || !stagedSources.contains {
+                    (try? FileManager.default.attributesOfItem(atPath: $0.path)) != nil
+                }
+                return CopyResult(reference: .local(target), skipped: skipped, fullyTransferred: fullyTransferred,
+                                  removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) })
             }
-            // A move installs the staged entries by moving them, so anything a merge
-            // skipped stays in staging and the archive source is then kept.
-            let op: FileOperation = move ? .move(sources: stagedSources, destinationDirectory: folder)
-                : .copy(sources: stagedSources, destinationDirectory: folder)
-            let report = await localOperations.perform(op, resolveConflict: { fileConflict in
-                await conflict(PaneFileConflict(fileConflict))
-            }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
-            try check(report)
-            let skipped = report.items.allSatisfy { $0.outcome == .skipped }
-            let fullyTransferred = !move || !stagedSources.contains {
-                (try? FileManager.default.attributesOfItem(atPath: $0.path)) != nil
-            }
-            return CopyResult(reference: .local(target), skipped: skipped, fullyTransferred: fullyTransferred,
-                              removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) })
         case (.archive(let archiveURL, let path), .remote(let id, let remotePath)):
             let version = try ArchiveVersion(of: archiveURL)
             let staging = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
-            defer { removeStaging(staging, protecting: protectedLocations) }
-            try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
-                progress(amount)
+            return try await usingStaging(staging, protecting: protectedLocations) {
+                try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
+                    progress(amount)
+                }
+                let targetPath = path.isEmpty ? remotePath : Self.join(remotePath, (path as NSString).lastPathComponent)
+                let root = path.isEmpty ? staging : staging.appendingPathComponent(path)
+                let uploaded = try await uploadTree(root, to: targetPath, profileID: id, source: source, settings: settings,
+                                                    createRoot: !path.isEmpty, conflict: conflict, progress: progress)
+                // A file left out after a skipped conflict was not uploaded, so a move keeps the entry.
+                return CopyResult(reference: .remote(profileID: id, path: targetPath),
+                                  skipped: uploaded.completed == 0 && uploaded.skipped > 0, fullyTransferred: uploaded.skipped == 0,
+                                  removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) })
             }
-            let targetPath = path.isEmpty ? remotePath : Self.join(remotePath, (path as NSString).lastPathComponent)
-            let root = path.isEmpty ? staging : staging.appendingPathComponent(path)
-            let uploaded = try await uploadTree(root, to: targetPath, profileID: id, source: source, settings: settings,
-                                                createRoot: !path.isEmpty, conflict: conflict, progress: progress)
-            // A file left out after a skipped conflict was not uploaded, so a move keeps the entry.
-            return CopyResult(reference: .remote(profileID: id, path: targetPath),
-                              skipped: uploaded.completed == 0 && uploaded.skipped > 0, fullyTransferred: uploaded.skipped == 0,
-                              removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) })
         case (.local(let sourceURL), .archive(let archiveURL, let innerPath)):
             return try await addToArchive(
                 sourceURL, archiveURL: archiveURL, innerPath: innerPath,
@@ -1188,10 +1227,13 @@ public struct PaneFileOperations: Sendable {
         case .archive: return false
         }
     }
-    private func remoteFileSystem(_ id: String) async throws -> any RemoteFileSystem {
+    /// The provider's session, with the running operation's authority attached: every request
+    /// that changes something is refused in the step that makes it once the permission is gone.
+    private func remoteFileSystem(_ id: String) async throws -> AuthorizedRemoteFileSystem {
         guard let profile = remote.profile(profileID: id) else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane operation error.")) }
+        let authority = OperationAuthority.current
         // list() creates/obtains the session lazily; a zero-side-effect profile handshake is not exposed.
-        return try await remote.sessionForOperation(profileID: id, profile: profile)
+        return AuthorizedRemoteFileSystem(base: try await remote.sessionForOperation(profileID: id, profile: profile), authority: authority)
     }
     private func remoteEntry(_ path: String, fileSystem: any RemoteFileSystem) async throws -> RemoteEntry? {
         let name = (path as NSString).lastPathComponent
@@ -1274,13 +1316,14 @@ public struct PaneFileOperations: Sendable {
         }
     }
 
-    /// Asked immediately before a local file is replaced on an Overwrite answer (`existing` is
-    /// that file; nil when nothing is replaced, which is the transfer finishing). In an
-    /// automation API operation the answer can have lost what it rested on while the data
-    /// arrived: the operation must still be allowed to change files, or it stops here; and an
-    /// answer its policy gave must still be one it may give, or false is returned and the
-    /// conflict is asked again.
+    /// Asked immediately before a staged file is published under `target` (`existing` is the
+    /// file an Overwrite answer replaces; nil when the name is free). The data took its time to
+    /// arrive, and in an automation API operation the permission can have gone meanwhile: the
+    /// operation must still be allowed to change files, or it stops here and the staged file is
+    /// not published; and an Overwrite answer nobody gave for this file must still be one that
+    /// may be given, or false is returned and the conflict is asked again.
     private func mayReplace(_ existing: LocalFileOperations.EntryVersion?, at target: URL) throws -> Bool {
+        try OperationAuthority.current?.requireFileChanges()
         guard existing != nil else { return true }
         do { try OperationAuthority.confirmReplacement(of: target.path) }
         catch is OperationAuthority.AnswerWithdrawn { return false }
@@ -1289,57 +1332,66 @@ public struct PaneFileOperations: Sendable {
 
     /// The remote source of a move, set aside under a name this operation chose.
     private struct RemoteClaim {
-        let fileSystem: any RemoteFileSystem
+        let fileSystem: AuthorizedRemoteFileSystem
         let path: String
         let stagedPath: String
         /// What the listing showed under the source's own name before it was set aside.
         let listed: RemoteEntry?
     }
 
-    /// Sets the remote source of a move aside: renames it to a unique hidden name in its own
-    /// folder (`StagingName`), with the provider's rename that replaces nothing. The move then downloads from
-    /// that name and deletes that name, so what it deletes is the file it downloaded, whatever
-    /// is written to the source's own name meanwhile. A file's listed size and time are no such
-    /// evidence: another file with the same ones can have taken the name.
+    /// Sets the remote source of a move aside: renames it to a hidden name of this operation's
+    /// own in its folder (`StagingName`), with the provider's rename that replaces nothing. The
+    /// move then downloads from that name and deletes that name, so what it deletes is the file
+    /// it downloaded, whatever is written to the source's own name meanwhile. A file's listed
+    /// size and time are no such evidence: another file with the same ones can have taken the name.
     ///
-    /// Nil means the provider did not rename it (it has no rename, refused it, or is an FTP
-    /// server that cannot show the staged name to be unused): the move then copies and keeps
-    /// the source. When the connection failed before the answer arrived, the source may or may
-    /// not have been renamed, and the move stops and says where to look. The rename runs
-    /// outside the operation's task: it is one request, and a cancellation that interrupted it
-    /// would leave the same doubt.
-    private func claimRemoteSource(_ path: String, fileSystem: any RemoteFileSystem) async throws -> RemoteClaim? {
+    /// A staged name that is in use is noticed by the rename, and the next one is tried. Nil
+    /// means the provider did not rename the source under any of them (it has no rename,
+    /// refused it, or is an FTP server that cannot show the staged name to be unused): the move
+    /// then copies and keeps the source. When the connection failed before the answer arrived,
+    /// the source may or may not have been renamed, and the move stops and says where to look.
+    /// The rename runs outside the operation's task: it is one request, and a cancellation that
+    /// interrupted it would leave the same doubt. The operation's permission goes with it.
+    private func claimRemoteSource(_ path: String, fileSystem: AuthorizedRemoteFileSystem) async throws -> RemoteClaim? {
         let listed = try await remoteEntry(path, fileSystem: fileSystem)
         guard listed?.isDirectory != true else { return nil }
-        // A bounded name: a long file name still fits the server's limit with the prefix added.
-        let staged = Self.join((path as NSString).deletingLastPathComponent,
-                               StagingName.prefixed(".wscommander-move-", name: (path as NSString).lastPathComponent))
-        let claim = RemoteClaim(fileSystem: fileSystem, path: path, stagedPath: staged, listed: listed)
-        try Task.checkCancellation()
-        do {
-            try await Task.detached { try await fileSystem.rename(from: path, to: staged) }.value
-        } catch let error as RemoteFileSystemError {
-            switch error {
-            case .unsupported, .absenceUnconfirmed, .permissionDenied, .conflict, .notFound, .io: return nil
-            default: throw PaneOperationFailure.failed(Self.sourceLeftStaged(claim, reason: error.localizedDescription))
+        let parent = (path as NSString).deletingLastPathComponent
+        var candidates = StagingName.exclusiveCandidates(replacing: (path as NSString).lastPathComponent)[...]
+        while let name = candidates.popFirst() {
+            let claim = RemoteClaim(fileSystem: fileSystem, path: path, stagedPath: Self.join(parent, name), listed: listed)
+            try Task.checkCancellation()
+            do {
+                try await Task.detached { try await fileSystem.rename(from: path, to: claim.stagedPath) }.value
+            } catch RemoteFileSystemError.conflict {
+                continue
+            } catch RemoteFileSystemError.permissionDenied, RemoteFileSystemError.notFound, RemoteFileSystemError.io {
+                // Refused. A shorter name may still fit where this one made the path too long.
+                candidates = candidates.drop(while: { $0.utf8.count >= name.utf8.count })
+                continue
+            } catch RemoteFileSystemError.unsupported, RemoteFileSystemError.absenceUnconfirmed {
+                return nil
+            } catch let stopped as OperationAuthority.Revoked {
+                throw stopped
+            } catch {
+                throw PaneOperationFailure.failed(Self.sourceLeftStaged(claim, reason: error.localizedDescription))
             }
-        } catch {
-            throw PaneOperationFailure.failed(Self.sourceLeftStaged(claim, reason: error.localizedDescription))
+            if Task.isCancelled {
+                try await restoreRemoteSource(claim)
+                throw CancellationError()
+            }
+            return claim
         }
-        if Task.isCancelled {
-            try await restoreRemoteSource(claim)
-            throw CancellationError()
-        }
-        return claim
+        return nil
     }
 
     /// Gives a source that was set aside its name back, when the move ends without removing it.
     /// The rename replaces nothing: if the name was taken meanwhile, or the rename fails, the
     /// source stays under its staged name and the error says so, after what ended the move
-    /// (`failure`). It runs outside the operation's task, so a cancelled move gives the name back too.
+    /// (`failure`). It runs outside the operation's task, so a cancelled move gives the name back
+    /// too, and without the operation's authority, so a move that was stopped does as well.
     private func restoreRemoteSource(_ claim: RemoteClaim, after failure: Error? = nil) async throws {
         do {
-            try await Task.detached { try await claim.fileSystem.rename(from: claim.stagedPath, to: claim.path) }.value
+            try await Task.detached { try await claim.fileSystem.base.rename(from: claim.stagedPath, to: claim.path) }.value
         } catch {
             let reasons = [failure, error].compactMap { $0 is CancellationError ? nil : $0?.localizedDescription }
             throw PaneOperationFailure.failed(Self.sourceLeftStaged(claim, reason: reasons.joined(separator: " ")))
@@ -1356,10 +1408,14 @@ public struct PaneFileOperations: Sendable {
     /// size, and time the source was listed with. A file that fails either, or cannot be
     /// compared, is not deleted: it gets the source's name back, and the item fails as
     /// "copied, but its source was kept". What remains open is the time between that
-    /// comparison and the delete request. The delete runs outside the operation's task, like the rename.
+    /// comparison and the delete request. The delete runs outside the operation's task, like
+    /// the rename. The comparison can take as long as the transfer did, so an automation API
+    /// operation's permission is asked again after it: by `claim.fileSystem` in the step that
+    /// makes the delete request, and by the provider directly before it sends it. A move that
+    /// was stopped gives the source its name back like one that failed.
     private func removeClaimedSource(_ claim: RemoteClaim, downloadedTo local: URL) async throws {
         do {
-            try OperationAuthority.current?.requireFileChanges()
+            try claim.fileSystem.authority?.requireFileChanges()
             let sameContent: Bool
             do {
                 sameContent = try await stagedFile(claim, matches: local)
@@ -1491,12 +1547,18 @@ private extension PaneFileOperations {
     private func remoteFileDigest(_ path: String, fileSystem: any RemoteFileSystem) async throws -> String {
         let temporary = FileManager.default.temporaryDirectory
             .appendingPathComponent("wscommander-verify-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let outcome = try await fileSystem.download(from: path, to: temporary, conflict: .fail, progress: { _ in })
-        guard outcome == .completed else {
-            throw PaneOperationFailure.failed(String(localized: "Remote checksum verification could not read the copied file.", bundle: .main, comment: "Pane operation error."))
+        let digest: String
+        do {
+            let outcome = try await fileSystem.download(from: path, to: temporary, conflict: .fail, progress: { _ in })
+            guard outcome == .completed else {
+                throw PaneOperationFailure.failed(String(localized: "Remote checksum verification could not read the copied file.", bundle: .main, comment: "Pane operation error."))
+            }
+            digest = try Checksums.sha256(of: temporary).sha256
+        } catch {
+            throw LocalFileOperations.discarding(temporary, after: error)
         }
-        return try Checksums.sha256(of: temporary).sha256
+        if let leftover = LocalFileOperations.leftover(afterRemoving: temporary) { throw PaneOperationFailure.failed(leftover) }
+        return digest
     }
 
     private func localFileMatchesRemote(_ localURL: URL, path: String,
@@ -1585,7 +1647,11 @@ private extension PaneFileOperations {
 /// The policy answers each conflict when it is found and its answer is never remembered, so an
 /// automation API operation's `overwrite` is used only while "Allow destructive operations
 /// without confirmation" is still on at that conflict; after that the user is asked. An "apply
-/// to all" Overwrite the user gave while that switch was on does not outlast it either.
+/// to all" Overwrite the user gave while that switch was on does not outlast it either: it is
+/// forgotten for the conflicts that follow, and for a file it was already applied to it is a
+/// grant the authority asks for again immediately before that file is replaced, like an answer
+/// of the policy. An "apply to all" the user gave while the switch was off never rested on it
+/// and stays the user's answer.
 private final class ConflictAnswers: @unchecked Sendable {
     private let policy: PaneConflictPolicy
     private let authority: OperationAuthority?
@@ -1593,6 +1659,8 @@ private final class ConflictAnswers: @unchecked Sendable {
     private let memory = ConflictDecisionMemory()
     private let lock = NSLock()
     private var hadUnattended: Bool
+    /// The remembered "apply to all" Overwrite was given while unattended overwriting was allowed.
+    private var rememberedWhileUnattended = false
 
     init(policy: PaneConflictPolicy, authority: OperationAuthority?, ask: @escaping PaneFileOperations.ConflictResolver) {
         self.policy = policy
@@ -1603,16 +1671,44 @@ private final class ConflictAnswers: @unchecked Sendable {
 
     func resolve(_ conflict: PaneFileConflict) async -> ConflictResolution {
         if lostUnattended() { memory.forgetOverwrite() }
-        return await memory.resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: conflict.allowsKeepBoth,
-                                    sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
-                                    askingAgain: conflict.isAskedAgain) {
+        let key = OperationAuthority.key(for: conflict.destination)
+        let answeredNow = Flag()
+        let answer = await memory.resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: conflict.allowsKeepBoth,
+                                          sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
+                                          askingAgain: conflict.isAskedAgain) {
+            answeredNow.set()
             // The policy answers a conflict as it is found. One whose destination changed after
             // that answer is the user's to decide: nobody chose to replace what is there now.
             if !conflict.isAskedAgain, let answer = self.policyAnswer(for: conflict) { return answer }
             let answer = await self.ask(conflict)
-            self.authority?.noteUserAnswer(for: OperationAuthority.key(for: conflict.destination))
+            self.authority?.noteUserAnswer(for: key)
+            if answer == .replaceAll || answer == .replaceAllOlder { self.remember(whileUnattended: self.authority?.mayActUnattended() ?? false) }
             return answer
         }
+        // Nobody was asked about this file: the answer is the remembered "apply to all".
+        if let authority, !answeredNow.isSet, answer == .replace {
+            if rememberedUnattended() { authority.noteUnattendedAnswer(for: key) } else { authority.noteUserAnswer(for: key) }
+        }
+        return answer
+    }
+
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = false
+        var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+        func set() { lock.lock(); value = true; lock.unlock() }
+    }
+
+    private func remember(whileUnattended: Bool) {
+        lock.lock()
+        rememberedWhileUnattended = whileUnattended
+        lock.unlock()
+    }
+
+    private func rememberedUnattended() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return rememberedWhileUnattended
     }
 
     /// Whether unattended overwriting was allowed when this was last asked and is not any more.

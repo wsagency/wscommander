@@ -272,7 +272,7 @@ final class FTPClientTests: XCTestCase {
                 XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
                 XCTAssertEqual(server.filePaths, ["/other"], "the source or its staged name stayed on the server")
                 XCTAssertEqual(renames.count, 1)
-                XCTAssertTrue(renames.first?.hasPrefix("RNTO /.wscommander-move-") == true, "\(renames)")
+                XCTAssertTrue(renames.first?.hasPrefix("RNTO /.ws-") == true, "\(renames)")
                 let staged = renames.first.map { String($0.dropFirst(5)) } ?? ""
                 XCTAssertTrue(server.commands.contains("RETR \(staged)") && server.commands.contains("DELE \(staged)"), "\(server.commands)")
             } else {
@@ -315,7 +315,7 @@ final class FTPClientTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("source"), encoding: .utf8), "REMOTE", label)
             XCTAssertEqual(commands.filter { $0.hasPrefix("RETR ") }.count, test.command == nil ? 2 : 1, "\(label): \(commands)")
             if let command = test.command {
-                XCTAssertEqual(commands.filter { $0.hasPrefix(command + " /.wscommander-move-") }.count, 1, "\(label): \(commands)")
+                XCTAssertEqual(commands.filter { $0.hasPrefix(command + " /.ws-") }.count, 1, "\(label): \(commands)")
             }
             if test.wrong {
                 XCTAssertEqual(server.filePaths, ["/source"], "\(label): the source was deleted although its digest did not match")
@@ -464,7 +464,7 @@ final class FTPClientTests: XCTestCase {
             XCTAssertEqual(server.file(at: "/replace.bin"), original)
             XCTAssertEqual(server.filePaths, ["/replace.bin"], "\(server.commands)")
             XCTAssertTrue(
-                server.commands.contains { $0.hasPrefix("DELE /replace.bin.wscommander-upload-") },
+                server.commands.contains { $0.hasPrefix("DELE /.ws-") },
                 "Cleanup commands: \(server.commands.suffix(6))"
             )
         }
@@ -1210,7 +1210,7 @@ final class FTPClientTests: XCTestCase {
         }
         XCTAssertEqual(server.file(at: "/.kept"), Data("THEIRS".utf8))
         XCTAssertEqual(server.filePaths, ["/.kept"], "the staged file was left behind: \(server.commands)")
-        XCTAssertTrue(server.commands.contains { $0.hasPrefix("DELE /.kept.wscommander-upload-") }, "\(server.commands)")
+        XCTAssertTrue(server.commands.contains { $0.hasPrefix("DELE /.ws-") }, "\(server.commands)")
     }
 
     /// The reviewed case: on a server without MLST and MLSD an upload cannot prove its name

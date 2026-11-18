@@ -502,7 +502,7 @@ final class RemoteTransferSafetyTests: XCTestCase {
         let report = await operations(remote).perform(move)
 
         let files = await remote.files
-        let staged = files.keys.filter { $0.hasPrefix("/.wscommander-move-") }
+        let staged = files.keys.filter { $0.hasPrefix("/.ws-") }
         XCTAssertEqual(staged.count, 1, "\(files.keys)")
         XCTAssertEqual(Set(text(files).values), ["AAAA", "BBBB", "CCCC"], "something was deleted or replaced: \(text(files))")
         XCTAssertEqual(files["/remote.bin"], Data("CCCC".utf8))
@@ -575,7 +575,7 @@ final class RemoteTransferSafetyTests: XCTestCase {
 
         let report = await operations.perform(.move([.remote(profileID: "srv", path: source.path)], to: .local(destination)), progress: { progress in
             guard progress.bytesCopied > 0, replaced.increment() == 1 else { return }
-            let name = try! FileManager.default.contentsOfDirectory(atPath: served.path).first { $0.hasPrefix(".wscommander-move-") }!
+            let name = try! FileManager.default.contentsOfDirectory(atPath: served.path).first { $0.hasPrefix(".ws-") }!
             let staged = served.appendingPathComponent(name)
             precondition(rename(staged.path, saved.path) == 0)
             try! Data(repeating: 66, count: bytes.count).write(to: staged)
@@ -713,23 +713,33 @@ final class RemoteTransferSafetyTests: XCTestCase {
 
     // MARK: Staged names
 
+    /// A staged name takes the place of a name in its folder: it is never longer than a name of
+    /// ten bytes or more, so the staged path fits wherever the file's own path does.
     func testStagedNamesFitWhereverTheNameItselfFits() {
-        let long = String(repeating: "x", count: 230), accented = String(repeating: "ž", count: 110), short = "report.txt"
-        for name in [long, accented, short, String(repeating: "y", count: 255), String(repeating: "界", count: 85), ""] {
-            let moved = StagingName.prefixed(".wscommander-move-", name: name)
-            let uploaded = StagingName.suffixed(name, ".wscommander-upload-\(UUID().uuidString)")
-            for staged in [moved, uploaded] {
-                XCTAssertLessThanOrEqual(staged.utf8.count, max(name.utf8.count, 143), staged)
-                XCTAssertLessThanOrEqual(staged.utf8.count, StagingName.longestComponent, staged)
-                XCTAssertFalse(staged.contains("\u{FFFD}"), "a character was cut in two: \(staged)")
+        let long = String(repeating: "x", count: 230), accented = String(repeating: "ž", count: 110)
+        for name in [long, accented, "report.txt", "0123456789", String(repeating: "y", count: 255), String(repeating: "界", count: 85)] {
+            let exclusive = StagingName.exclusiveCandidates(replacing: name), unique = StagingName.unique(replacing: name)
+            for staged in exclusive + [unique] {
+                XCTAssertLessThanOrEqual(staged.utf8.count, name.utf8.count, "\(staged) for \(name)")
+                XCTAssertTrue(staged.hasPrefix(".ws-"), staged)
+                XCTAssertNil(staged.dropFirst(4).first { !"abcdefghijklmnopqrstuvwxyz234567".contains($0) }, staged)
             }
-            XCTAssertTrue(moved.hasPrefix(".wscommander-move-"), moved)
-            XCTAssertNotEqual(moved, StagingName.prefixed(".wscommander-move-", name: name), "two staged names for one file are the same")
+            XCTAssertTrue(exclusive.allSatisfy { $0.utf8.count == 10 }, "\(exclusive)")
+            XCTAssertEqual(Set(exclusive).count, exclusive.count, "two staged names for one file are the same")
+            XCTAssertEqual(unique.utf8.count, min(20, name.utf8.count), unique)
+            XCTAssertNotEqual(unique, StagingName.unique(replacing: name))
         }
-        // A short name is kept whole, in the form it always had.
-        XCTAssertTrue(StagingName.prefixed(".wscommander-move-", name: short).hasSuffix("-report.txt"))
-        XCTAssertTrue(StagingName.suffixed(short, ".wscommander-upload-ID").hasPrefix("report.txt.wscommander-upload-"))
-        XCTAssertEqual(StagingName.suffixed(remotePath: "/dir with space/\u{301}a.bin", ".tmp"), "/dir with space/\u{301}a.bin.tmp")
+        // A shorter name: ten bytes first, and then, where the server refuses those, names as
+        // long as the name itself. Only a name of one byte has no staged name of its length.
+        for (name, shortest) in [("x", 2), ("ab", 2), ("a.txt", 5), ("ž", 2), ("123456789", 9), ("", 2)] {
+            let exclusive = StagingName.exclusiveCandidates(replacing: name)
+            XCTAssertEqual(exclusive.map(\.utf8.count), [10, 10, shortest, shortest], name)
+            XCTAssertTrue(exclusive.allSatisfy { $0.hasPrefix(".") }, "\(exclusive)")
+            // Where the step replaces what has the name, only the long random form is used.
+            XCTAssertEqual(StagingName.unique(replacing: name).utf8.count, 10, name)
+        }
+        XCTAssertEqual(StagingName.sibling(ofRemotePath: "/dir with space/\u{301}a.bin", named: ".ws-abcdef"), "/dir with space/.ws-abcdef")
+        XCTAssertEqual(StagingName.sibling(ofRemotePath: "/a.bin", named: ".ws-abcdef"), "/.ws-abcdef")
     }
 
     /// The reviewed case: a 230-byte name is valid on the server, and the staged name, with its
@@ -863,7 +873,7 @@ private actor MemoryRemote: RemoteFileSystem {
         guard let data = files[remotePath] else { throw RemoteFileSystemError.notFound(remotePath) }
         downloadsStarted += 1
         if downloadsStarted > 1, let failingDownloadsAfterTheFirst { throw failingDownloadsAfterTheFirst }
-        if downloadsStarted == 1, let replacement = replacingStagedSourceDuringDownload, remotePath.hasPrefix("/.wscommander-move-") {
+        if downloadsStarted == 1, let replacement = replacingStagedSourceDuringDownload, remotePath.hasPrefix("/.ws-") {
             files["/saved-original"] = data
             files[remotePath] = replacement
         }

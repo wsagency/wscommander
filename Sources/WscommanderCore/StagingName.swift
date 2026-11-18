@@ -1,44 +1,58 @@
 import Foundation
 
-/// Names for the temporary entries an operation creates next to a file it works on.
+/// Names for the temporary entries an operation creates on a server, next to the file it works on.
 ///
-/// A staged name is never longer than the name it is made from, or than 143 bytes when that
-/// name is shorter, and never longer than 255 bytes: a folder that holds the name holds its
-/// staged name too, whatever its limit is (255 bytes on APFS, ext4, XFS and NTFS, 143 on
-/// eCryptfs). Lengths are UTF-8 bytes, which is what the remote protocols and the stricter file
-/// systems count, and a name is cut between characters.
+/// A staged name takes the place of a file's own name in the same folder, so it has two limits
+/// to keep: the folder's limit for one name, and the server's limit for the whole path, which
+/// the client cannot ask for. A staged name that is no longer than the name it stands in for
+/// keeps both wherever the file's own path is valid. The names are therefore short and random
+/// and carry nothing of the file's name: `.ws-` and random characters, ten bytes at least.
+/// Lengths are UTF-8 bytes, which is what the protocols count.
 enum StagingName {
-    static let longestComponent = 255
-    private static let alwaysAllowedLength = 143
+    static let prefix = ".ws-"
+    /// RFC 4648 base32 in lower case, which stays one name on a server that folds case.
+    private static let alphabet = Array("abcdefghijklmnopqrstuvwxyz234567".utf8)
 
-    private static func limit(for name: String) -> Int {
-        min(longestComponent, max(name.utf8.count, alwaysAllowedLength))
+    private static func random(_ count: Int) -> String {
+        var generator = SystemRandomNumberGenerator()
+        return String(decoding: (0..<count).map { _ in alphabet[Int.random(in: 0..<alphabet.count, using: &generator)] }, as: UTF8.self)
     }
 
-    /// The beginning of `name`, as many whole characters as fit into `bytes`.
-    private static func beginning(of name: String, bytes: Int) -> String {
-        var kept = ""
-        for character in name {
-            guard kept.utf8.count + character.utf8.count <= bytes else { break }
-            kept.append(character)
+    /// Names to try, in this order, for an entry that is put there by a step that replaces
+    /// nothing (a rename that refuses a taken name, an exclusive create). Such a step notices
+    /// a name that is in use, so six random characters are enough: `.ws-xxxxxx`, ten bytes,
+    /// never longer than a name of ten bytes or more. For a shorter name those ten bytes make
+    /// the path longer than one the server is known to accept; if it refuses them, the names
+    /// that follow are a dot and random characters, as long as the name itself (two bytes for
+    /// a name of one). They are tried last because nothing tells them from a user's own files.
+    static func exclusiveCandidates(replacing name: String) -> [String] {
+        let length = name.utf8.count
+        let compact = (0..<(length < 10 ? 2 : 4)).map { _ in prefix + random(6) }
+        var shorter: [String] = []
+        // Random names that differ from each other and, in any letter case, from the name itself.
+        for _ in 0..<64 where length < 10 && shorter.count < 2 {
+            let candidate = "." + random(max(1, length - 1))
+            if candidate != name.lowercased(), !shorter.contains(candidate) { shorter.append(candidate) }
         }
-        return kept
+        return compact.filter { $0 != name.lowercased() } + shorter
     }
 
-    /// `<prefix><16 hexadecimal digits>-<name>`, with as much of `name` as fits.
-    static func prefixed(_ prefix: String, name: String) -> String {
-        let head = prefix + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased() + "-"
-        return head + beginning(of: name, bytes: limit(for: name) - head.utf8.count)
+    /// A name for an entry that is put there by a step that replaces what has the name (FTP's
+    /// `STOR` and `RNTO`), where only the name's randomness keeps it apart from every other
+    /// entry: `.ws-` and as many random characters as keep it no longer than `name`, six at
+    /// least and sixteen at most.
+    static func unique(replacing name: String) -> String {
+        prefix + random(min(16, max(6, name.utf8.count - prefix.utf8.count)))
     }
 
-    /// `<name><suffix>`, with as much of `name` as fits; `suffix` carries what makes it unique.
-    static func suffixed(_ name: String, _ suffix: String) -> String {
-        beginning(of: name, bytes: limit(for: name) - suffix.utf8.count) + suffix
+    /// `unique` next to the remote entry at `path`.
+    static func uniqueSibling(ofRemotePath path: String) -> String {
+        sibling(ofRemotePath: path, named: unique(replacing: (path as NSString).lastPathComponent))
     }
 
-    /// `suffixed` for the last component of a remote path.
-    static func suffixed(remotePath path: String, _ suffix: String) -> String {
-        let name = (path as NSString).lastPathComponent
-        return String(decoding: path.utf8.dropLast(name.utf8.count), as: UTF8.self) + suffixed(name, suffix)
+    /// `path` with its last component replaced by `name`.
+    static func sibling(ofRemotePath path: String, named name: String) -> String {
+        let last = (path as NSString).lastPathComponent
+        return String(decoding: path.utf8.dropLast(last.utf8.count), as: UTF8.self) + name
     }
 }

@@ -262,11 +262,12 @@ public actor SFTPClient: RemoteFileSystem {
             }
         }
 
-        let stagingPath = StagingName.suffixed(remotePath: path, ".wscommander-upload-\(UUID().uuidString)")
-        let handle = try await openFile(
-            stagingPath,
-            flags: SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive
-        )
+        // The turn on the connection and the lookup took their time: an automation API
+        // operation that lost its permission meanwhile does not begin this file.
+        try OperationAuthority.current?.requireFileChanges()
+        let (stagingPath, handle) = try await exclusively(replacing: path) { candidate in
+            try await self.openFile(candidate, flags: SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive)
+        }
         do {
             try await writeFile(
                 handle: handle,
@@ -284,15 +285,34 @@ public actor SFTPClient: RemoteFileSystem {
             )
             return .completed
         } catch {
+            // A staged upload that is not published is deleted; when it cannot be, the error
+            // says where it remains, also for a cancelled upload.
             if error is CancellationError || Task.isCancelled {
                 await terminateAfterCancellation(handlesToClose: [handle])
-                await cleanupRemoteStagingFile(stagingPath)
+                guard await cleanupRemoteStagingFile(stagingPath) else { throw RemoteFileSystemError.stagedUploadKept(at: stagingPath, after: nil) }
                 throw CancellationError()
             }
             await closeHandleAfterFailure(handle)
-            await cleanupRemoteStagingFile(stagingPath)
-            throw Self.normalized(error, from: transport, path: remotePath)
+            let failure = Self.normalized(error, from: transport, path: remotePath)
+            guard await cleanupRemoteStagingFile(stagingPath) else { throw RemoteFileSystemError.stagedUploadKept(at: stagingPath, after: failure) }
+            throw failure
         }
+    }
+
+    /// Puts an entry next to `path` under a staged name, with `create`, a request that refuses a
+    /// name that is in use. The server answers a taken name, and a path that is too long, with
+    /// the same general failure, so after one the next name is tried (`StagingName`).
+    private func exclusively<T>(replacing path: String, _ create: (String) async throws -> T) async throws -> (path: String, value: T) {
+        var refusal: Error = RemoteFileSystemError.conflict(path)
+        for name in StagingName.exclusiveCandidates(replacing: (path as NSString).lastPathComponent) {
+            let candidate = StagingName.sibling(ofRemotePath: path, named: name)
+            do {
+                return (candidate, try await create(candidate))
+            } catch RemoteFileSystemError.io(let reason) {
+                refusal = RemoteFileSystemError.io(reason)
+            }
+        }
+        throw refusal
     }
 
     /// Creates a remote directory with MKDIR.
@@ -302,6 +322,8 @@ public actor SFTPClient: RemoteFileSystem {
         try Task.checkCancellation()
         try await ensureInitialized()
         let remotePath = try resolve(path)
+        // After the wait for the connection: an automation API operation's permission.
+        try OperationAuthority.current?.requireFileChanges()
         let response = try await sendRequest(type: .makeDirectory) { packet in
             packet.putString(remotePath)
             packet.putEmptyAttributes()
@@ -317,6 +339,8 @@ public actor SFTPClient: RemoteFileSystem {
         try await ensureInitialized()
         let remotePath = try resolve(path)
         let type: SFTPRequestType = isDirectory ? .removeDirectory : .remove
+        // After the wait for the connection: an automation API operation's permission.
+        try OperationAuthority.current?.requireRemoval()
         let response = try await sendRequest(type: type) { packet in
             packet.putString(remotePath)
         }
@@ -337,6 +361,8 @@ public actor SFTPClient: RemoteFileSystem {
         } catch RemoteFileSystemError.notFound {
             // The destination does not exist; continue with the SFTP v3 RENAME request.
         }
+        // After the lookup: an automation API operation's permission, directly before the request.
+        try OperationAuthority.current?.requireFileChanges()
         let response = try await sendRequest(type: .rename) { packet in
             packet.putString(source)
             packet.putString(destination)
@@ -373,6 +399,9 @@ public actor SFTPClient: RemoteFileSystem {
         } catch RemoteFileSystemError.notFound {
             // The destination went away; the rename no longer replaces anything.
         }
+        // After the lookups, directly before the request: an automation API operation must
+        // still be allowed to change files, and to replace this file on the answer it has.
+        try OperationAuthority.confirmReplacement(of: destinationPath)
         try await renameRemote(source, to: destination, usePosixOverwrite: true)
     }
 
@@ -992,18 +1021,29 @@ public actor SFTPClient: RemoteFileSystem {
         destination: String,
         replacingExisting: Bool
     ) async throws {
-        // The data has arrived; an automation API operation asks before the existing file goes.
+        // The data has arrived; an automation API operation asks before it publishes the file,
+        // and before an existing file goes.
+        try OperationAuthority.current?.requireFileChanges()
         if replacingExisting { try OperationAuthority.confirmReplacement(of: destination) }
         if replacingExisting && !supportsPosixRename {
-            let backupPath = StagingName.suffixed(remotePath: destination, ".wscommander-backup-\(UUID().uuidString)")
-            try await renameRemote(destination, to: backupPath)
+            let backupPath = try await exclusively(replacing: destination) { candidate in
+                try await self.renameRemote(destination, to: candidate)
+            }.path
             do {
+                try OperationAuthority.current?.requireFileChanges()
                 try await renameRemote(stagingPath, to: destination)
             } catch {
-                try? await renameRemote(backupPath, to: destination)
+                // The file that was set aside gets its name back, also when the operation was
+                // stopped; when it does not, the error says where it is.
+                guard (try? await renameRemote(backupPath, to: destination)) != nil else {
+                    throw RemoteFileSystemError.existingFileSetAside(at: backupPath, after: error)
+                }
                 throw error
             }
-            try await removeRemoteFile(backupPath)
+            // The replacement is in place. Its old version goes without another question: it
+            // is what the answer that was confirmed above was about.
+            do { try await removeRemoteFile(backupPath) }
+            catch { throw RemoteFileSystemError.previousFileKept(at: backupPath) }
             return
         }
         try await renameRemote(
@@ -1041,7 +1081,9 @@ public actor SFTPClient: RemoteFileSystem {
         }
         try Self.requireSuccess(response, path: path)
     }
-    private func cleanupRemoteStagingFile(_ path: String) async {
+    /// Deletes a staged upload over a fresh connection. False when the file may still be on the
+    /// server: it could not be reached, or refused. The pre-existing destination is untouched.
+    private func cleanupRemoteStagingFile(_ path: String) async -> Bool {
         await transport.close()
         initialized = false
         canonicalInitialPath = nil
@@ -1049,8 +1091,11 @@ public actor SFTPClient: RemoteFileSystem {
         do {
             try await ensureInitialized()
             try await removeRemoteFile(path)
+            return true
+        } catch RemoteFileSystemError.notFound {
+            return true
         } catch {
-            // The transport may be unavailable; the pre-existing destination is still untouched.
+            return false
         }
     }
 

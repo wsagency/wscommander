@@ -46,7 +46,7 @@ final class ReviewedCasesTests: XCTestCase {
         let once = Flag()
         let report = await operations.perform(.move([.remote(profileID: "r", path: source.path)], to: .local(dst)), progress: { progress in
             guard progress.bytesCopied > 0, once.set() else { return }
-            let name = try! FileManager.default.contentsOfDirectory(atPath: served.path).first { $0.hasPrefix(".wscommander-move-") }!
+            let name = try! FileManager.default.contentsOfDirectory(atPath: served.path).first { $0.hasPrefix(".ws") }!
             precondition(rename(served.appendingPathComponent(name).path, saved.path) == 0)
             try! Data(repeating: 66, count: bytes.count).write(to: served.appendingPathComponent(name))
             try! FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: served.appendingPathComponent(name).path)

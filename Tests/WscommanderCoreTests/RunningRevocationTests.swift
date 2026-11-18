@@ -205,17 +205,24 @@ final class RunningRevocationTests: XCTestCase {
         }
         let sources = ["a", "b", "c"].map { PaneEntryReference.local(fixture.left.appendingPathComponent($0)) }
         let questions = PaneQuestions(), permissions = permissions!, noDestructive = noDestructive
+        // The progress counts the whole operation: b's own bytes have been copied, under the
+        // answer remembered from a, once it is past what a alone accounts for.
+        let copiedWithA = Int64("incoming a".utf8.count), revoked = Flag()
 
         let report = await OperationAuthority.$current.withValue(authority()) {
             await localOperations.perform(.copy(sources, to: .local(destination)), resolveConflict: { conflict in
-                // Overwrite All for a; then the switch is turned off, and c is answered with Skip.
+                // Overwrite All for a; then the switch is turned off, and b and c are answered with Skip.
                 let answer = questions.answer(conflict, conflict.destination == .local(self.destination.appendingPathComponent("a")) ? .replaceAll : .skip)
                 return answer
             }, progress: { progress in
-                if progress.currentPath == self.fixture.left.appendingPathComponent("b").path, progress.bytesCopied > 0 { permissions.set(noDestructive) }
+                guard progress.currentPath == self.fixture.left.appendingPathComponent("b").path, progress.bytesCopied > copiedWithA,
+                      revoked.set() else { return }
+                XCTAssertEqual(questions.destinations, ["a"], "b was asked about before its copy: the switch was not turned off during its transfer")
+                permissions.set(noDestructive)
             })
         }
 
+        XCTAssertTrue(revoked.isSet, "the switch was never turned off: b's copy reported no bytes of its own")
         XCTAssertEqual(questions.destinations, ["a", "b", "c"], "b's copy was in flight and is asked for again; c is asked about")
         XCTAssertEqual(["a", "b", "c"].map { read(destination.appendingPathComponent($0)) }, ["incoming a", "old b", "old c"])
         XCTAssertEqual(report.items.map(\.outcome), [.completed, .skipped, .skipped])
@@ -234,18 +241,20 @@ final class RunningRevocationTests: XCTestCase {
 
     // MARK: "Allow file changes" and the API
 
+    /// The download that was in flight arrived under a staged name. Publishing it is a change
+    /// to the folder like any other, after a wait: it is not published, and nothing staged stays.
     func testARunningBatchStopsBeforeItsNextItemOnceFileChangesAreOff() async throws {
         for policy in [PaneConflictPolicy.overwrite, .ask] {
             permissions.set(everything)
-            try? FileManager.default.removeItem(at: destination.appendingPathComponent("a"))
             let asked = PaneQuestions()
             let row = try await runHoldingTheFirstTransfer(try twoDownloads(policy: policy), remote: HeldRemote(), authority: authority(),
                                                            asked: asked, answer: .replace) { permissions.set(nothing) }
 
-            XCTAssertEqual(read(destination.appendingPathComponent("a")), "NEW A", "the transfer to a free name may finish")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), ["b"],
+                           "the download that was in flight was published, or its staged file stayed")
             XCTAssertEqual(read(destination.appendingPathComponent("b")), "OLD IRREPLACEABLE B", policy.rawValue)
             XCTAssertEqual(asked.destinations, [], "a stopped operation asks nothing")
-            XCTAssertEqual(row.report?.items.first?.outcome, .completed)
+            XCTAssertTrue(stopped(row.report?.items.first?.outcome), "\(String(describing: row.report?.items))")
             XCTAssertTrue(stopped(row.report?.items.last?.outcome), "\(String(describing: row.report?.items))")
             XCTAssertEqual(row.report?.items.count, 2)
             XCTAssertEqual(row.report?.wasCancelled, false)
@@ -300,7 +309,9 @@ final class RunningRevocationTests: XCTestCase {
         }
     }
 
-    /// A move copies and then removes its source. The copy may finish; the source stays.
+    /// A move copies and then removes its source. A copy that is written under its final name
+    /// may finish, and the source stays. A download arrives under a staged name and is not
+    /// published once the permission is gone.
     func testAMoveKeepsItsSourceOnceFileChangesAreOff() async throws {
         // From a remote: the source was set aside and gets its name back.
         let remote = HeldRemote()
@@ -308,13 +319,11 @@ final class RunningRevocationTests: XCTestCase {
         let row = try await runHoldingTheFirstTransfer(
             PaneOperation.move([.remote(profileID: "srv", path: "/a")], to: .local(destination)),
             remote: remote, authority: authority(), asked: asked, answer: .replace) { permissions.set(nothing) }
-        XCTAssertEqual(read(destination.appendingPathComponent("a")), "NEW A")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: destination.path), [],
+                       "the download was published after the permission was turned off, or its staged file stayed")
         let files = await remote.files
         XCTAssertEqual(files.keys.sorted(), ["/a", "/b"], "the remote source was deleted, or left under its staged name")
         XCTAssertTrue(stopped(row.report?.items.last?.outcome), "\(String(describing: row.report?.items))")
-        if case .failed(let reason)? = row.report?.items.last?.outcome {
-            XCTAssertTrue(reason.contains("“a” was copied, but its source was kept"), reason)
-        }
 
         // Between volumes, into an archive, and Pack with "move to archive".
         for kind in ["cross-volume", "archive", "pack"] {
@@ -458,6 +467,14 @@ private final class PaneQuestions: @unchecked Sendable {
         lock.unlock()
         return resolution
     }
+}
+
+/// Set once; `set()` tells whether this call was the one that set it.
+private final class Flag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    var isSet: Bool { lock.lock(); defer { lock.unlock() }; return value }
+    func set() -> Bool { lock.lock(); defer { lock.unlock() }; let first = !value; value = true; return first }
 }
 
 private final class Counter: @unchecked Sendable {

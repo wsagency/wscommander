@@ -238,6 +238,36 @@ public enum RemoteFileSystemError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
+extension RemoteFileSystemError {
+    /// This error with `note` added, for what an operation left on the server: a lost connection
+    /// stays a lost connection, everything else becomes a plain failure with both texts.
+    func adding(_ note: String) -> RemoteFileSystemError {
+        switch self {
+        case .connectionLost(let reason): .connectionLost("\(reason) \(note)")
+        default: .io("\(localizedDescription) \(note)")
+        }
+    }
+
+    /// What to report after `failure` when the staged upload at `path` could not be deleted.
+    static func stagedUploadKept(at path: String, after failure: Error?) -> RemoteFileSystemError {
+        let remains = LocalFileOperations.stagedFileRemains(at: path)
+        guard let failure else { return .io(remains) }
+        return ((failure as? RemoteFileSystemError) ?? .io(failure.localizedDescription)).adding(remains)
+    }
+
+    /// What to report after `failure` when the file an upload set aside to replace could not
+    /// be given its name back and is still at `path`.
+    static func existingFileSetAside(at path: String, after failure: Error) -> RemoteFileSystemError {
+        ((failure as? RemoteFileSystemError) ?? .io(failure.localizedDescription))
+            .adding(String(localized: "The existing file was set aside and could not be put back; it remains at \(path).", bundle: .main, comment: "Added to an upload's failure when the file it was replacing was renamed to a temporary name and could not be renamed back. The placeholder is the file's full path on the server."))
+    }
+
+    /// What to report when the replaced file's old version could not be deleted and is still at `path`.
+    static func previousFileKept(at path: String) -> RemoteFileSystemError {
+        .io(String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(path).", bundle: .main, comment: "File operation item failure."))
+    }
+}
+
 /// A digest of a remote file's whole content that the server computed.
 public struct RemoteContentDigest: Sendable, Equatable {
     public let algorithm: ChecksumAlgorithm
