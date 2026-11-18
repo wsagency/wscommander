@@ -216,6 +216,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var warnsOfUnconfirmedName = false
         /// The destination changed after an Overwrite answer, so the conflict is shown again.
         var isAskedAgain = false
+        /// An upload onto a file on a server that cannot replace a file safely.
+        var serverCannotReplace = false
     }
 
     /// Conflict requests from any operation wait here and are shown one sheet at a time.
@@ -1078,7 +1080,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         return await presentConflict(named: target,
                                      sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
                                      allowsKeepBoth: conflict.allowsKeepBoth, isTypeMismatch: conflict.isTypeMismatch,
-                                     canOverwrite: conflict.canOverwrite, isAskedAgain: conflict.isAskedAgain)
+                                     canOverwrite: conflict.canOverwrite, isAskedAgain: conflict.isAskedAgain,
+                                     serverCannotReplace: conflict.serverCannotReplace)
     }
 
     /// Asks before a rename whose new name the server cannot show to be unused. Every such
@@ -1125,12 +1128,12 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     /// into the operation-wide variant; Overwrite All Older is always operation-wide.
     private func presentConflict(named name: String, sourceInfo: ConflictItemInfo?, destinationInfo: ConflictItemInfo?,
                                  allowsKeepBoth: Bool, isTypeMismatch: Bool, canOverwrite: Bool,
-                                 isAskedAgain: Bool) async -> ConflictResolution {
+                                 isAskedAgain: Bool, serverCannotReplace: Bool = false) async -> ConflictResolution {
         guard !isTerminating else { return .cancelRemaining }
         return await conflictPrompts.request(ConflictPrompt(
             name: name, sourceInfo: sourceInfo, destinationInfo: destinationInfo,
             allowsKeepBoth: allowsKeepBoth, isTypeMismatch: isTypeMismatch, canOverwrite: canOverwrite,
-            isAskedAgain: isAskedAgain
+            isAskedAgain: isAskedAgain, serverCannotReplace: serverCannotReplace
         ))
     }
 
@@ -1150,6 +1153,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let explanation: String
         if prompt.isTypeMismatch {
             explanation = String(localized: "“%1$@” already exists at the destination as a different kind of item. A file and a folder cannot replace each other.")
+        } else if prompt.serverCannotReplace {
+            explanation = String(localized: "“%1$@” already exists, and this server cannot replace a file safely. Choose whether to skip this item, keep both items, or cancel.")
         } else if !prompt.canOverwrite {
             explanation = String(localized: "“%1$@” already exists and a rename cannot replace it here. Choose whether to skip this item, keep both items, or cancel.")
         } else {

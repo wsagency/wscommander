@@ -47,6 +47,11 @@ final class TenthReviewCasesTests: XCTestCase {
         return SFTPProcessTransport(executableURL: executable, arguments: ["-d", served.path])
     }
 
+    /// The server with `check-file` added: it computes a digest of a file by its name.
+    private func digestServer(_ served: URL) throws -> any SFTPByteTransport {
+        FilteringTransport(base: try sftpServer(served), hidingPosixRename: false, offeringCheckFile: true, onRequest: { _ in })
+    }
+
     private func reason(_ outcome: PaneOperationOutcome?) -> String {
         if case .failed(let reason)? = outcome { return reason }
         return ""
@@ -138,13 +143,14 @@ final class TenthReviewCasesTests: XCTestCase {
     }
 
     /// The same on an SFTP server without `posix-rename@openssh.com`: the request that
-    /// publishes the staged upload is refused after the backup was swapped.
+    /// publishes the staged upload is refused after the backup was swapped. The server
+    /// computes digests; without them it gets no replacing upload since the twelfth review.
     func testItem2AnSFTPRollbackDoesNotRestoreAFileThatTookTheBackupName() async throws {
         let served = try folder("served"), local = try file("input", upload), final = served.appendingPathComponent("final")
         try old.write(to: final)
         let theirs = theirs, old = old, swapped = Names()
         // SSH_FXP_RENAME is 18: the first sets the old file aside, the second publishes.
-        let transport = ScriptedSFTPTransport(base: try sftpServer(served), hidingPosixRename: true) { type, count in
+        let transport = ScriptedSFTPTransport(base: try digestServer(served), hidingPosixRename: true) { type, count in
             guard type == 18, count == 2 else { return .forward }
             if let backup = (try? FileManager.default.contentsOfDirectory(at: served, includingPropertiesForKeys: nil))?
                 .first(where: { (try? Data(contentsOf: $0)) == old }),
@@ -207,12 +213,13 @@ final class TenthReviewCasesTests: XCTestCase {
         }
     }
 
-    /// The same on an SFTP server without `posix-rename@openssh.com`: the connection is lost
-    /// after the server renamed the old file aside and before its answer is read.
+    /// The same on an SFTP server without `posix-rename@openssh.com`, which computes digests:
+    /// the connection is lost after the server renamed the old file aside and before its
+    /// answer is read.
     func testItem3AnSFTPBackupRenameWhoseReplyIsLostNamesTheBackup() async throws {
         let served = try folder("served"), local = try file("input", upload), final = served.appendingPathComponent("final")
         try old.write(to: final)
-        let transport = ScriptedSFTPTransport(base: try sftpServer(served), hidingPosixRename: true) { type, count in
+        let transport = ScriptedSFTPTransport(base: try digestServer(served), hidingPosixRename: true) { type, count in
             type == 18 && count == 1 ? .loseReply : .forward
         }
         let client = SFTPClient(profile: sftpProfile(served), transport: transport)

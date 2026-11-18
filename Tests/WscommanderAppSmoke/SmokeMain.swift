@@ -2392,6 +2392,46 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: an FTP rename the server cannot vouch for warned first; Cancel renamed nothing, Continue renamed")
 
+        // 7d. An upload onto a file on a server that cannot replace a file safely (an SFTP
+        // server with neither posix-rename nor a checksum extension): the sheet offers Keep
+        // Both, Skip, and Cancel, and no Overwrite. Keep Both uploads under a free name. A
+        // client's `overwrite` gets no sheet and fails with the reason.
+        let noReplace = NoReplaceUploadFileSystem(names: ["report.txt"])
+        let noReplaceProfile = RemoteConnectionProfile(id: "smoke-no-replace-sftp", host: "127.0.0.1", username: "smoke", protocolKind: .sftp)
+        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+            remote: RemotePaneLocationProvider(profiles: [noReplaceProfile], factory: { _ in noReplace })
+        ))
+        let noReplaceSource = leftPath.appendingPathComponent("api-no-replace", isDirectory: true)
+        try FileManager.default.createDirectory(at: noReplaceSource, withIntermediateDirectories: false)
+        try Data("upload".utf8).write(to: noReplaceSource.appendingPathComponent("report.txt"))
+        let noReplaceUpload = PaneOperation.copy([.local(noReplaceSource.appendingPathComponent("report.txt"))],
+                                                 to: .remote(profileID: noReplaceProfile.id, path: "/"))
+        var keptReport: PaneOperationReport?
+        appDelegate.run(noReplaceUpload, presentsSummary: false) { keptReport = $0 }
+        try await wait("the conflict sheet of an upload the server cannot replace") { warningButton("operation-conflict-keep-both") != nil }
+        guard let noReplaceSheet = window.attachedSheet?.contentView, let keepBothUpload = warningButton("operation-conflict-keep-both"),
+              warningButton("operation-conflict-overwrite") == nil, warningButton("operation-conflict-overwrite-older") == nil,
+              warningButton("operation-conflict-skip") != nil, warningButton("operation-conflict-cancel") != nil,
+              labels(in: noReplaceSheet).joined(separator: "\n").contains("“report.txt” already exists, and this server cannot replace a file safely") else {
+            throw smokeFailure("The conflict sheet of an upload the server cannot replace offered Overwrite, or lacked Keep Both, Skip, Cancel, or its explanation.")
+        }
+        keepBothUpload.performClick(nil)
+        try await wait("the upload under a free name") { keptReport != nil && window.attachedSheet == nil }
+        let namesAfterKeepBoth = await noReplace.names
+        guard keptReport?.items.map(\.outcome) == [.completed], namesAfterKeepBoth == ["report (2).txt", "report.txt"],
+              await noReplace.replacements == 0 else {
+            throw smokeFailure("Keep Both did not upload under a free name: \(String(describing: keptReport)), \(namesAfterKeepBoth)")
+        }
+        var refusedReport: PaneOperationReport?
+        appDelegate.run(noReplaceUpload.withConflictPolicy(.overwrite), presentsSummary: false) { refusedReport = $0 }
+        try await wait("the refused overwriting upload to end") { refusedReport != nil }
+        guard window.attachedSheet == nil, case .failed(let noReplaceReason)? = refusedReport?.items.first?.outcome,
+              noReplaceReason.contains("this server cannot replace a file safely"), await noReplace.replacements == 0,
+              await noReplace.names == namesAfterKeepBoth else {
+            throw smokeFailure("An overwriting upload to a server that cannot replace was not refused with its reason: \(String(describing: refusedReport))")
+        }
+        print("SMOKE ASSERT PASS: an upload onto a file on a server that cannot replace offered Keep Both, Skip, Cancel; Keep Both uploaded report (2).txt; an overwrite policy failed with the reason")
+
         // 8. A pending operation is cancelled through the API.
         let bulk = leftPath.appendingPathComponent("api-bulk", isDirectory: true)
         try FileManager.default.createDirectory(at: bulk, withIntermediateDirectories: false)
@@ -7842,6 +7882,36 @@ private actor UnvouchedRenameFileSystem: RemoteFileSystem {
         names.remove((sourcePath as NSString).lastPathComponent)
         names.insert((destinationPath as NSString).lastPathComponent)
     }
+    func disconnect() async {}
+}
+
+/// A remote that, like an SFTP server with neither `posix-rename@openssh.com` nor a checksum
+/// extension, cannot replace a file with an upload: it says so, and an upload to a name that
+/// is taken is a conflict.
+private actor NoReplaceUploadFileSystem: RemoteFileSystem {
+    private(set) var names: Set<String>
+    private(set) var replacements = 0
+    init(names: Set<String>) { self.names = names }
+    func list(path: String) async throws -> [RemoteEntry] {
+        names.sorted().map { RemoteEntry(name: $0, isDirectory: false, isSymlink: false, size: 1, modified: nil, permissions: nil) }
+    }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        let name = (remotePath as NSString).lastPathComponent
+        if conflict == .replace { replacements += 1 }
+        guard !names.contains(name) else {
+            if conflict == .skip { return .skipped }
+            throw RemoteFileSystemError.conflict(remotePath)
+        }
+        names.insert(name)
+        return .completed
+    }
+    func makeDirectory(path: String) async throws {}
+    func delete(path: String, isDirectory: Bool) async throws {}
+    func rename(from sourcePath: String, to destinationPath: String) async throws {}
+    func canReplaceUploadedFile() async -> Bool { false }
     func disconnect() async {}
 }
 

@@ -526,6 +526,13 @@ final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
     func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
         try await admitted { try await self.fileSystem.renameAcceptingUnconfirmedName(from: sourcePath, to: destinationPath) }
     }
+    /// After Disconnect the client is not asked, which would open its transport again; the
+    /// upload itself is refused then.
+    func canReplaceUploadedFile() async -> Bool {
+        guard (try? admit()) != nil else { return true }
+        defer { leave() }
+        return await fileSystem.canReplaceUploadedFile()
+    }
     /// False after Disconnect, without asking the client: asking would open its transport again.
     func canRenameReplacingFile() async -> Bool {
         guard (try? admit()) != nil else { return false }

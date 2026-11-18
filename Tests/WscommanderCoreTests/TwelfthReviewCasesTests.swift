@@ -177,6 +177,7 @@ final class TwelfthReviewCasesTests: XCTestCase {
         func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
             requests.append("renameAccepting \(sourcePath)")
         }
+        func canReplaceUploadedFile() async -> Bool { requests.append("canReplaceUploadedFile"); return false }
         func canRenameReplacingFile() async -> Bool { requests.append("canRenameReplacingFile"); return true }
         func renameReplacingFile(from sourcePath: String, to destinationPath: String) async throws {
             requests.append("renameReplacing \(sourcePath)")
@@ -335,9 +336,11 @@ final class TwelfthReviewCasesTests: XCTestCase {
         XCTAssertTrue(equal)
         try await session.renameReplacingFile(from: "/dest/a", to: "/dest/old.txt")
         try await session.renameAcceptingUnconfirmedName(from: "/dest/a", to: "/dest/b")
+        let replacesUploads = await session.canReplaceUploadedFile()
+        XCTAssertFalse(replacesUploads, "the session answered for the client that an upload can replace a file")
         let forwarded = await server.requests
         XCTAssertEqual(forwarded, ["canRenameReplacingFile", "digest /dest/old.txt", "compare /dest/old.txt",
-                                   "renameReplacing /dest/a", "renameAccepting /dest/a"])
+                                   "renameReplacing /dest/a", "renameAccepting /dest/a", "canReplaceUploadedFile"])
 
         await provider.disconnect(profileID: profile.id)
         func refused(_ name: String, _ request: () async throws -> Void) async {
@@ -360,6 +363,7 @@ final class TwelfthReviewCasesTests: XCTestCase {
         await refused("content") { _ = try await session.content(of: "/dest/old.txt", equals: local) }
         let canReplaceAfter = await session.canRenameReplacingFile()
         XCTAssertFalse(canReplaceAfter)
+        _ = await session.canReplaceUploadedFile()
         let after = await server.requests
         XCTAssertEqual(after, forwarded, "a request reached the client after Disconnect")
     }

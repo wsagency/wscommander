@@ -54,6 +54,8 @@ struct AuthorizedRemoteFileSystem: RemoteFileSystem {
         try await changing { try await base.renameAcceptingUnconfirmedName(from: sourcePath, to: destinationPath) }
     }
 
+    func canReplaceUploadedFile() async -> Bool { await base.canReplaceUploadedFile() }
+
     func canRenameReplacingFile() async -> Bool { await base.canRenameReplacingFile() }
 
     /// Replaces the file at `destinationPath`: an Overwrite answer nobody gave for that file

@@ -74,13 +74,17 @@ final class EleventhReviewCasesTests: XCTestCase {
         return docs
     }
 
-    // MARK: Finding 2. The SFTP fallback compares the staged upload again after the set-aside
+    // MARK: Finding 2. The SFTP fallback does not publish what took the staged name
 
     /// The reviewer's case (`sftp-gap.swift`), against the real `sftp-server` with
-    /// `posix-rename@openssh.com` hidden. The upload replaces a file, so the old file is renamed
-    /// aside first. When the server has carried that rename out, and before its answer reaches
-    /// the client, another client moves the verified staged upload away and puts its own file
-    /// under the staged name. At d764c1c the next request renamed that file to the final name.
+    /// `posix-rename@openssh.com` hidden. The upload replaces a file, so the old file would be
+    /// renamed aside first. When the server has carried that rename out, and before its answer
+    /// reaches the client, another client moves the verified staged upload away and puts its
+    /// own file under the staged name. At d764c1c the next request renamed that file to the
+    /// final name. The eleventh review's fix compared the staged file a second time; the
+    /// twelfth review showed that a comparison by reading it back can be passed in the same
+    /// way, so this server, which has no digest either, now gets no replacing upload at all
+    /// (`TwelfthReviewDataSafetyTests`): nothing is staged, set aside, or swapped.
     func testFinding2TheSFTPFallbackDoesNotPublishAFileThatTookTheStagedNameWhileTheSetAsideWasAnswered() async throws {
         let served = try folder("served"), source = try file("final", upload), final = served.appendingPathComponent("final")
         try old.write(to: final)
@@ -96,20 +100,11 @@ final class EleventhReviewCasesTests: XCTestCase {
         let report = await operations.perform(.move([.local(source)], to: .remote(profileID: "r", path: served.path)).withConflictPolicy(.overwrite))
         await client.disconnect()
 
-        let stage = try XCTUnwrap(swapped.stage, "the staged upload was never swapped: \(report.items)")
-        XCTAssertNotEqual(try? Data(contentsOf: final), theirs, "another client's file was published under the final name: \(report.items)")
+        XCTAssertNil(swapped.stage, "a file was staged on a server that cannot replace: \(report.items)")
+        XCTAssertEqual(try? Data(contentsOf: final), old, "the destination was changed: \(report.items)")
+        XCTAssertEqual(names(in: served), ["final"], "\(report.items)")
         XCTAssertEqual(try? Data(contentsOf: source), upload, "the local source of the move was removed: \(report.items)")
-        // Everything is kept: the other client's file under the staged name, the upload where
-        // that client moved it, and the old file, under its own name or its backup name.
-        XCTAssertEqual(try? Data(contentsOf: served.appendingPathComponent(stage)), theirs, "\(report.items)")
-        XCTAssertEqual(try? Data(contentsOf: served.appendingPathComponent("saved-upload")), upload)
-        let holdsOld = names(in: served).filter { (try? Data(contentsOf: served.appendingPathComponent($0))) == old }
-        XCTAssertEqual(holdsOld.count, 1, "the old file is gone: \(names(in: served)) \(report.items)")
-        let failure = reason(report.items.first?.outcome)
-        XCTAssertFalse(failure.isEmpty, "the move reported success: \(report.items)")
-        if let kept = holdsOld.first, kept != "final" {
-            XCTAssertTrue(failure.contains(kept), "the name the old file was left under is not given: \(failure)")
-        }
+        XCTAssertTrue(reason(report.items.first?.outcome).contains("cannot replace a file safely"), "\(report.items)")
     }
 
     // MARK: Decision A. run_command is an allow-list of commands that cannot change files

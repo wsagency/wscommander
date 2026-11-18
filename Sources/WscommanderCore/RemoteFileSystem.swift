@@ -280,6 +280,13 @@ extension RemoteFileSystemError {
         .io(String(localized: "The uploaded file is no longer under its temporary name on the server, so nothing was put in place.", bundle: .main, comment: "Upload failure: another client of the server renamed or replaced the hidden temporary file while it was uploaded, so the upload was not given its final name."))
     }
 
+    /// The failure of an upload that was told to replace a file on a server that cannot do
+    /// that safely (`RemoteFileSystem.canReplaceUploadedFile`). Nothing was sent or changed.
+    static func replacementUnsupported(_ path: String) -> RemoteFileSystemError {
+        let name = (path as NSString).lastPathComponent
+        return .io(String(localized: "“\(name)” already exists and was not replaced: this server cannot replace a file safely. It offers neither an atomic rename nor a checksum of a file. Upload under another name, or skip the item.", bundle: .main, comment: "Upload failure on an SFTP server that has neither posix-rename@openssh.com nor a checksum extension, when the upload was told to overwrite an existing file. The placeholder is the file's name."))
+    }
+
     /// The sentence for an upload whose final rename was sent and not answered, when the
     /// server does not show where the file is.
     static func uploadMayBeInPlace(at path: String) -> String {
@@ -483,6 +490,12 @@ public protocol RemoteFileSystem: Sendable {
     /// an existing item may be replaced. A name the provider does show as taken is still a conflict.
     func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws
 
+    /// Whether an upload with `RemoteConflictPolicy.replace` can replace a file on this
+    /// connection. False for a server that would have to publish the upload without evidence
+    /// that it is the upload; such an upload is refused, and the question about an existing
+    /// file offers another name in place of Overwrite.
+    func canReplaceUploadedFile() async -> Bool
+
     /// Whether `renameReplacingFile` works on this connection.
     func canRenameReplacingFile() async -> Bool
 
@@ -525,6 +538,9 @@ public extension RemoteFileSystem {
     func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
         try await rename(from: sourcePath, to: destinationPath)
     }
+
+    /// Providers replace an uploaded file's destination unless they say otherwise.
+    func canReplaceUploadedFile() async -> Bool { true }
 
     /// No atomic replacement unless the provider says so (FTP has none).
     func canRenameReplacingFile() async -> Bool { false }

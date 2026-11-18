@@ -835,10 +835,12 @@ final class NinthReviewFollowUpTests: XCTestCase {
         XCTAssertTrue(failure.contains(name), failure)
     }
 
-    /// A server without `posix-rename@openssh.com` and without a digest: the old file is set
-    /// aside, the upload takes its name, and the old file stays under its backup name, because
-    /// nothing shows that the name still holds it.
-    func testAnSFTPBackupIsKeptWhereNothingShowsItToBeTheFileThatWasSetAside() async throws {
+    /// A server without `posix-rename@openssh.com` and without a digest. Until the twelfth
+    /// review the old file was set aside there, the upload took its name, and the old file
+    /// stayed under its backup name. Such a server cannot show, directly before the rename
+    /// that publishes, that the staged name still holds the upload, so the replacing upload is
+    /// now refused before anything is sent: the file keeps its name and nothing else is there.
+    func testAnSFTPReplacementIsRefusedWhereNothingShowsWhatTheStagedNameHolds() async throws {
         let served = try folder("served"), local = try file("input", upload), final = served.appendingPathComponent("final")
         try old.write(to: final)
         let client = try sftp(served, hidingPosixRename: true)
@@ -847,49 +849,39 @@ final class NinthReviewFollowUpTests: XCTestCase {
         do { _ = try await client.upload(from: local, to: final.path, conflict: .replace) } catch { failure = error.localizedDescription }
         await client.disconnect()
 
-        XCTAssertEqual(try Data(contentsOf: final), upload, failure)
-        let others = try FileManager.default.contentsOfDirectory(atPath: served.path).filter { $0 != "final" }
-        XCTAssertEqual(others.count, 1, "\(others)")
-        XCTAssertEqual(try others.map { try Data(contentsOf: served.appendingPathComponent($0)) }, [old])
-        XCTAssertTrue(others.allSatisfy { failure.contains($0) }, failure)
+        XCTAssertEqual(try Data(contentsOf: final), old, failure)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: served.path), ["final"])
+        XCTAssertTrue(failure.contains("cannot replace a file safely"), failure)
     }
 
     /// On a server without `posix-rename@openssh.com` the permission is turned off while the
     /// request that sets the old file aside awaits its reply: the upload is not published. The
-    /// old file gets its name back where the server's digest shows that the backup name still
-    /// holds it; on a server without a digest it stays under that name, and the error names it.
+    /// old file gets its name back, because the server's digest shows that the backup name
+    /// still holds it. (A server without a digest sets nothing aside: see the test above.)
     func testAnSFTPReplacementThatIsStoppedGivesTheOldFileItsNameBack() async throws {
-        for offeringCheckFile in [true, false] {
-            let served = try folder("served-\(offeringCheckFile)"), final = served.appendingPathComponent("final")
-            let local = root.appendingPathComponent("input")
-            try upload.write(to: local)
-            try old.write(to: final)
-            let allowed = Switch()
-            // SSH_FXP_RENAME is 18: the first one sets the old file aside.
-            let client = try sftp(served, hidingPosixRename: true, offeringCheckFile: offeringCheckFile) { if $0 == 18 { allowed.turnOff() } }
-            let authority = OperationAuthority(permissions: { AutomationPermissions(mutations: allowed.isOn, unattendedDestructive: true) })
+        let served = try folder("served"), final = served.appendingPathComponent("final")
+        let local = root.appendingPathComponent("input")
+        try upload.write(to: local)
+        try old.write(to: final)
+        let allowed = Switch()
+        // SSH_FXP_RENAME is 18: the first one sets the old file aside.
+        let client = try sftp(served, hidingPosixRename: true, offeringCheckFile: true) { if $0 == 18 { allowed.turnOff() } }
+        let authority = OperationAuthority(permissions: { AutomationPermissions(mutations: allowed.isOn, unattendedDestructive: true) })
 
-            var failure = ""
-            do {
-                _ = try await OperationAuthority.$current.withValue(authority) { try await client.upload(from: local, to: final.path, conflict: .replace) }
-                XCTFail("the upload was published after the permission was turned off")
-            } catch {
-                failure = error.localizedDescription
-                if offeringCheckFile { XCTAssertTrue(error is OperationAuthority.Revoked, "\(error)") }
-            }
-            await client.disconnect()
-
-            XCTAssertFalse(allowed.isOn)
-            XCTAssertTrue(failure.contains("Stopped: permission revoked"), failure)
-            let names = try FileManager.default.contentsOfDirectory(atPath: served.path)
-            XCTAssertEqual(names.count, 1, "\(names)")
-            XCTAssertEqual(try names.map { try Data(contentsOf: served.appendingPathComponent($0)) }, [old])
-            if offeringCheckFile {
-                XCTAssertEqual(names, ["final"])
-            } else {
-                XCTAssertTrue(names.allSatisfy { $0 != "final" && failure.contains($0) }, "\(names): \(failure)")
-            }
+        var failure = ""
+        do {
+            _ = try await OperationAuthority.$current.withValue(authority) { try await client.upload(from: local, to: final.path, conflict: .replace) }
+            XCTFail("the upload was published after the permission was turned off")
+        } catch {
+            failure = error.localizedDescription
+            XCTAssertTrue(error is OperationAuthority.Revoked, "\(error)")
         }
+        await client.disconnect()
+
+        XCTAssertFalse(allowed.isOn)
+        XCTAssertTrue(failure.contains("Stopped: permission revoked"), failure)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: served.path), ["final"])
+        XCTAssertEqual(try Data(contentsOf: final), old)
     }
 }
 
@@ -897,19 +889,23 @@ final class NinthReviewFollowUpTests: XCTestCase {
 /// `posix-rename@openssh.com` out of the server's VERSION packet. With `offeringCheckFile` the
 /// VERSION packet names `check-file`, and this transport answers that request itself, with the
 /// SHA-256 of the served file (a failure when there is none).
-private final class FilteringTransport: SFTPByteTransport, @unchecked Sendable {
+final class FilteringTransport: SFTPByteTransport, @unchecked Sendable {
     private let base: any SFTPByteTransport
     private let hidingPosixRename: Bool
     private let offeringCheckFile: Bool
+    /// The extension is named, and every request for a digest is answered with a failure.
+    private let refusingCheckFile: Bool
     private let onRequest: @Sendable (UInt8) -> Void
     private let lock = NSLock()
     private var answers: [SFTPPacket] = []
     var stderrText: String { base.stderrText }
 
-    init(base: any SFTPByteTransport, hidingPosixRename: Bool, offeringCheckFile: Bool = false, onRequest: @escaping @Sendable (UInt8) -> Void) {
+    init(base: any SFTPByteTransport, hidingPosixRename: Bool, offeringCheckFile: Bool = false, refusingCheckFile: Bool = false,
+         onRequest: @escaping @Sendable (UInt8) -> Void) {
         self.base = base
         self.hidingPosixRename = hidingPosixRename
         self.offeringCheckFile = offeringCheckFile
+        self.refusingCheckFile = refusingCheckFile
         self.onRequest = onRequest
     }
 
@@ -936,7 +932,7 @@ private final class FilteringTransport: SFTPByteTransport, @unchecked Sendable {
                 let id = bytes.subdata(in: 5..<9).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
                 let path = String(decoding: field(at: &offset), as: UTF8.self)
                 let answer: SFTPPacket
-                if let content = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+                if !refusingCheckFile, let content = try? Data(contentsOf: URL(fileURLWithPath: path)) {
                     answer = SFTPPacket(type: 201, id: id, payload: Self.string(Data("check-file".utf8)) + Self.string(Data("sha256".utf8))
                                         + Data(SHA256.hash(data: content)))
                 } else {

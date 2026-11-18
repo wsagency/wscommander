@@ -129,14 +129,19 @@ public struct PaneFileConflict: Sendable, Equatable {
     /// See `FileConflict.isAskedAgain`: the destination changed after this conflict was answered
     /// with Replace, so it is asked again, and no remembered answer applies to it.
     public let isAskedAgain: Bool
+    /// An upload onto a file on a server that cannot replace a file safely
+    /// (`RemoteFileSystem.canReplaceUploadedFile`): Overwrite is not an answer, Keep Both is.
+    public let serverCannotReplace: Bool
     public init(source: PaneEntryReference?, destination: PaneEntryReference,
                 sourceInfo: ConflictItemInfo? = nil, destinationInfo: ConflictItemInfo? = nil,
-                allowsKeepBoth: Bool = false, allowsOverwrite: Bool = true, isAskedAgain: Bool = false) {
+                allowsKeepBoth: Bool = false, allowsOverwrite: Bool = true, isAskedAgain: Bool = false,
+                serverCannotReplace: Bool = false) {
         self.source = source; self.destination = destination
         self.sourceInfo = sourceInfo; self.destinationInfo = destinationInfo
-        self.allowsKeepBoth = allowsKeepBoth
-        self.allowsOverwrite = allowsOverwrite
+        self.allowsKeepBoth = allowsKeepBoth || serverCannotReplace
+        self.allowsOverwrite = allowsOverwrite && !serverCannotReplace
         self.isAskedAgain = isAskedAgain
+        self.serverCannotReplace = serverCannotReplace
     }
     init(_ conflict: FileConflict) {
         self.init(source: conflict.source.map(PaneEntryReference.local), destination: .local(conflict.destination),
@@ -1108,21 +1113,25 @@ public struct PaneFileOperations: Sendable {
                               sourceHandled: move)
         case (.local(let sourceURL), .remote(let id, let path)):
             let target = Self.join(path, sourceURL.lastPathComponent)
-            let destination = PaneEntryReference.remote(profileID: id, path: target)
-            let policy = try await remotePolicy(source, target: destination, callback: conflict)
+            var existing: UploadDecision?
+            if try await destinationExists(.remote(profileID: id, path: target)) {
+                existing = try await uploadDecision(source, profileID: id, path: target, fileSystem: try await remoteFileSystem(id),
+                                                    callback: conflict)
+            }
             // The conflict sheet can stay open for long: the permission is asked again after it.
             try OperationAuthority.current?.requireFileChanges()
             let fs = try await remoteFileSystem(id)
             // A move removes its source afterwards: record it now, before the upload reads it.
             let snapshot = move ? try localEngine.sourceSnapshot(of: sourceURL) : nil
-            let out = try await performRemoteTransfer(source: source, destination: destination, policy: policy, callback: conflict) { policy in
-                try await fs.upload(from: sourceURL, to: target, conflict: policy) { progress($0.bytesTransferred) }
+            let out = try await performRemoteTransfer(source: source, profileID: id, target: target, decision: existing,
+                                                      fileSystem: fs, callback: conflict) { path, policy in
+                try await fs.upload(from: sourceURL, to: path, conflict: policy) { progress($0.bytesTransferred) }
             }
-            if out == .completed && settings.verifyCopiesWithChecksum,
-               !(try await localFileMatchesRemote(sourceURL, path: target, fileSystem: fs)) {
+            if out.outcome == .completed && settings.verifyCopiesWithChecksum,
+               !(try await localFileMatchesRemote(sourceURL, path: out.path, fileSystem: fs)) {
                 throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote copy.", bundle: .main, comment: "Pane operation error."))
             }
-            return CopyResult(reference: destination, skipped: out == .skipped, removeSource: snapshot.map { snapshot in
+            return CopyResult(reference: .remote(profileID: id, path: out.path), skipped: out.outcome == .skipped, removeSource: snapshot.map { snapshot in
                 { @Sendable in try removeLocalSource(sourceURL, unchangedSince: snapshot, protecting: protectedLocations) }
             })
         case (.remote(let id, let path), .local(let folder)):
@@ -1228,38 +1237,83 @@ public struct PaneFileOperations: Sendable {
         case (_, .archive): throw PaneOperationFailure.unsupported(String(localized: "Copying this source into an archive location is unsupported", bundle: .main, comment: "Pane operation error."))
         }
     }
+    /// What an upload does with a file that has its name.
+    private enum UploadDecision {
+        case skip, replace
+        /// The upload goes to a free name next to the file (`name (2).ext`), which stays.
+        case keepBoth
+    }
+
+    /// Asks about the file at `path`, which an upload would replace. Where the server cannot
+    /// replace a file safely (`canReplaceUploadedFile`), Overwrite is not offered and Keep Both
+    /// is; a conflict policy that asks for Overwrite fails the item there, and nobody is asked.
+    private func uploadDecision(_ source: PaneEntryReference, profileID: String, path: String,
+                                fileSystem: any RemoteFileSystem, callback: ConflictResolver) async throws -> UploadDecision {
+        let replaceable = await fileSystem.canReplaceUploadedFile()
+        let conflict = PaneFileConflict(source: source, destination: .remote(profileID: profileID, path: path),
+                                        serverCannotReplace: !replaceable)
+        switch await callback(conflict) {
+        case .skip, .skipAll: return .skip
+        case .keepBoth, .keepBothAll: return conflict.allowsKeepBoth ? .keepBoth : .skip
+        case .replace, .replaceAll, .replaceAllOlder:
+            guard conflict.canOverwrite else { throw RemoteFileSystemError.replacementUnsupported(path) }
+            return .replace
+        case .cancelRemaining: throw CancellationError()
+        }
+    }
+
+    /// Uploads to `target` with `transfer`, which is given the path and what to do with a file
+    /// that has it. `decision` is the answer about a file that was found there beforehand.
+    /// Returns the outcome with the path the file was given: Keep Both uploads to a free name.
     private func performRemoteTransfer(
         source: PaneEntryReference,
-        destination: PaneEntryReference,
-        policy: RemoteConflictPolicy,
+        profileID: String,
+        target: String,
+        decision: UploadDecision? = nil,
+        fileSystem: any RemoteFileSystem,
         callback: ConflictResolver,
-        transfer: @escaping @Sendable (RemoteConflictPolicy) async throws -> RemoteTransferOutcome
-    ) async throws -> RemoteTransferOutcome {
-        var policy = policy
+        transfer: @escaping @Sendable (String, RemoteConflictPolicy) async throws -> RemoteTransferOutcome
+    ) async throws -> (outcome: RemoteTransferOutcome, path: String) {
+        var decision = decision
+        var taken: Set<String> = []
         // Asked again when the client refuses to replace on an answer the operation's policy
         // gave and may no longer give (the upload ran in between): the user then decides.
         for _ in 0...LocalFileOperations.repeatedQuestions {
             do {
-                return try await transfer(policy)
+                switch decision {
+                case .skip?: return (try await transfer(target, .skip), target)
+                case .keepBoth?: return try await uploadKeepingBoth(target, taken: &taken, fileSystem: fileSystem, transfer: transfer)
+                case .replace?: return (try await transfer(target, .replace), target)
+                case nil: return (try await transfer(target, .fail), target)
+                }
             } catch RemoteFileSystemError.conflict {
-                guard policy == .fail else { throw RemoteFileSystemError.conflict(label(destination)) }
+                guard decision == nil else { throw RemoteFileSystemError.conflict(target) }
             } catch is OperationAuthority.AnswerWithdrawn {}
-            switch await callback(PaneFileConflict(source: source, destination: destination)) {
-            case .skip, .skipAll, .keepBoth, .keepBothAll: return .skipped
-            case .replace, .replaceAll, .replaceAllOlder: policy = .replace
-            case .cancelRemaining: throw CancellationError()
-            }
+            decision = try await uploadDecision(source, profileID: profileID, path: target, fileSystem: fileSystem, callback: callback)
+            // Asked because the transfer was refused: Skip leaves it at that.
+            if decision == .skip { return (.skipped, target) }
         }
         throw OperationAuthority.Revoked()
     }
 
-    private func remotePolicy(_ source: PaneEntryReference, target: PaneEntryReference, callback: ConflictResolver) async throws -> RemoteConflictPolicy {
-        guard try await destinationExists(target) else { return .fail }
-        switch await callback(PaneFileConflict(source: source, destination: target)) {
-        case .skip, .skipAll, .keepBoth, .keepBothAll: return .skip
-        case .replace, .replaceAll, .replaceAllOlder: return .replace
-        case .cancelRemaining: throw CancellationError()
+    /// Uploads under the first name of the form `name (2).ext` that the folder does not have.
+    /// The upload itself refuses a name that is taken, so a name that was taken meanwhile is
+    /// the next one's turn.
+    private func uploadKeepingBoth(
+        _ target: String, taken: inout Set<String>, fileSystem: any RemoteFileSystem,
+        transfer: @Sendable (String, RemoteConflictPolicy) async throws -> RemoteTransferOutcome
+    ) async throws -> (outcome: RemoteTransferOutcome, path: String) {
+        let parent = (target as NSString).deletingLastPathComponent, name = (target as NSString).lastPathComponent
+        taken.formUnion(try await fileSystem.list(path: parent).map(\.name))
+        for _ in 0..<64 {
+            let path = Self.join(parent, ConflictNaming.keepBothName(for: name, isDirectory: false) { taken.contains($0) })
+            do {
+                return (try await transfer(path, .fail), path)
+            } catch RemoteFileSystemError.conflict {
+                taken.insert((path as NSString).lastPathComponent)
+            }
         }
+        throw RemoteFileSystemError.conflict(target)
     }
 
     private func destinationExists(_ destination: PaneEntryReference) async throws -> Bool {
@@ -1721,12 +1775,12 @@ private extension PaneFileOperations {
                 }
                 return
             }
-            let outcome = try await performRemoteTransfer(source: source, destination: .remote(profileID: profileID, path: remotePath),
-                                                          policy: .fail, callback: conflict) { policy in
-                try await fs.upload(from: item, to: remotePath, conflict: policy) { progress($0.bytesTransferred) }
+            let uploaded = try await performRemoteTransfer(source: source, profileID: profileID, target: remotePath,
+                                                           fileSystem: fs, callback: conflict) { path, policy in
+                try await fs.upload(from: item, to: path, conflict: policy) { progress($0.bytesTransferred) }
             }
-            guard outcome == .completed else { skipped += 1; return }
-            if settings.verifyCopiesWithChecksum, !(try await localFileMatchesRemote(item, path: remotePath, fileSystem: fs)) {
+            guard uploaded.outcome == .completed else { skipped += 1; return }
+            if settings.verifyCopiesWithChecksum, !(try await localFileMatchesRemote(item, path: uploaded.path, fileSystem: fs)) {
                 throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote extraction.", bundle: .main, comment: "Pane operation error."))
             }
             completed += 1
@@ -1817,6 +1871,9 @@ private final class ConflictAnswers: @unchecked Sendable {
 
     /// The policy's answer for this one conflict, or nil when the user must be asked.
     private func policyAnswer(for conflict: PaneFileConflict) -> ConflictResolution? {
+        // A client that asked for Overwrite where the server cannot replace a file gets no
+        // sheet in its place: the answer is passed on, and the upload fails the item with it.
+        if conflict.serverCannotReplace, policy == .overwrite || policy == .overwriteOlder { return .replace }
         switch policy.presetResolution(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: conflict.allowsKeepBoth) {
         case nil: return nil
         case .skipAll?: return .skip
