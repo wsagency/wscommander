@@ -901,6 +901,48 @@ final class ThirteenthReviewArchiveBudgetTests: XCTestCase {
         XCTAssertEqual(roomy.held, 0)
     }
 
+    func testArchiveDeliveryWithoutCloningChecksTheDestinationReserve() async throws {
+        let archive = try zeroZip("delivery.zip", mebibytes: 1)
+        let destination = root.appendingPathComponent("delivery", isDirectory: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+        let operation = PaneOperation.copy([.archive(archiveURL: archive, path: "")], to: .local(destination))
+            .withSettings(OperationSettings(cloneEnabled: false))
+        let payloadSize = UInt64(Self.mebibyte)
+        let reserve = payloadSize
+        let limited = ExpansionBudget(limit: 3 * payloadSize, reserve: reserve, freeSpace: { descriptor in
+            var path = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+            guard fcntl(descriptor, F_GETPATH, &path) == 0 else { return nil }
+            let inExtractionFolder = String(cString: path).contains("/.wscommander-extract-")
+            return inExtractionFolder ? reserve + payloadSize : reserve
+        })
+
+        let refused = await perform(operation, budget: limited)
+        XCTAssertTrue(reason(refused.items.first?.outcome).contains("expands beyond the allowed size"), "\(refused.items)")
+        XCTAssertEqual(names(in: destination), [])
+        XCTAssertEqual(limited.held, 0)
+
+        let oneCopy = ExpansionBudget(limit: payloadSize, reserve: reserve, freeSpace: { _ in reserve + payloadSize })
+        let overBudget = await perform(operation, budget: oneCopy)
+        XCTAssertTrue(reason(overBudget.items.first?.outcome).contains("expands beyond the allowed size"), "\(overBudget.items)")
+        XCTAssertEqual(names(in: destination), [])
+        XCTAssertEqual(oneCopy.held, 0)
+
+        let roomy = ExpansionBudget(limit: 3 * payloadSize, reserve: reserve, freeSpace: { _ in reserve + payloadSize })
+        let delivered = await perform(operation, budget: roomy)
+        XCTAssertEqual(delivered.items.map(\.outcome), [.completed], "\(delivered.items)")
+        let target = destination.appendingPathComponent("zeros.bin")
+        XCTAssertEqual(size(target), Self.mebibyte)
+        XCTAssertEqual(roomy.held, 0)
+
+        let previousContents = Data("existing file".utf8)
+        try previousContents.write(to: target)
+        let replacement = await perform(operation.withConflictPolicy(.overwrite), budget: limited)
+        XCTAssertTrue(reason(replacement.items.first?.outcome).contains("expands beyond the allowed size"), "\(replacement.items)")
+        XCTAssertEqual(try Data(contentsOf: target), previousContents)
+        XCTAssertEqual(names(in: destination), ["zeros.bin"])
+        XCTAssertEqual(limited.held, 0)
+    }
+
     /// A plain TAR's entries are asked for as well, in an automation API operation.
     func testB2AnAutomationExtractionOfATarIsHeldToTheBudget() throws {
         let packed = root.appendingPathComponent("packed", isDirectory: true)

@@ -611,14 +611,12 @@ public struct LocalFileOperations: FileOperations {
     }
 
     private final class CopyContext: @unchecked Sendable {
-        let cancellation: CopyCancellation
+        let cancellation = CopyCancellation()
         /// Every entry this copy created, as it was created. A copy that is not kept is taken
         /// away entry by entry: what is in its folders and is not on this record stays.
-        let contents: StagedEntry.Manifest
-        init(cancellation: CopyCancellation = CopyCancellation(), contents: StagedEntry.Manifest = StagedEntry.Manifest()) {
-            self.cancellation = cancellation
-            self.contents = contents
-        }
+        let contents = StagedEntry.Manifest()
+        /// The automation extraction lease, captured before copying on worker threads.
+        let extractionLease = ExpansionBudget.extraction
     }
 
     /// The entry a copy created under its output name, recorded when it is created: cleanup
@@ -1845,7 +1843,11 @@ public struct LocalFileOperations: FileOperations {
         let fileChildren = children.filter { !isDirectoryInfo($0.1.info) }
         let workQueue = CopyDirectoryWorkQueue(fileChildren)
         let queue = OperationQueue()
-        let workerCount = min(copyWorkerCount(sourceDescriptor: sourceDirectory, destinationDescriptor: destinationDirectory), fileChildren.count)
+        // A budgeted copy checks the space needed for a whole file before writing.
+        // Let the next worker measure free space only after that copy has finished.
+        let workerLimit = streamingBuffer.extractionLease == nil
+            ? copyWorkerCount(sourceDescriptor: sourceDirectory, destinationDescriptor: destinationDirectory) : 1
+        let workerCount = min(workerLimit, fileChildren.count)
         queue.maxConcurrentOperationCount = max(1, workerCount)
         for _ in 0..<workerCount {
             queue.addOperation { [self] in
@@ -1858,7 +1860,7 @@ public struct LocalFileOperations: FileOperations {
                             destinationParent: destinationDirectory, destinationName: child.name,
                             sourceParentURL: source, destinationParentURL: destination,
                             sourceInfo: child.info, allowClone: false, verifiesIdentity: false,
-                            streamingBuffer: CopyContext(cancellation: streamingBuffer.cancellation, contents: streamingBuffer.contents),
+                            streamingBuffer: streamingBuffer,
                             bytesCopied: &childBytesCopied, progress: progress
                         )
                         workerResults.record(copied, at: index)
@@ -1992,11 +1994,14 @@ public struct LocalFileOperations: FileOperations {
         created.identity = StagedEntry.identity(of: destinationDescriptor)
         streamingBuffer.contents.record(created.identity)
         var keepOutput = false
+        let deliveryLease = streamingBuffer.extractionLease?.leaseForDelivery()
         defer {
             // An unfinished file is removed while its name still holds the file that was created here.
             if !keepOutput { StagedEntry.unlink(destinationName, in: destinationParent, createdBy: destinationDescriptor) }
             _ = Darwin.close(destinationDescriptor)
+            withExtendedLifetime(deliveryLease) {}
         }
+        try deliveryLease?.admit(Int(clamping: sourceInfo.st_size), into: destinationDescriptor)
 
         if sourceInfo.st_size <= 64 * 1024 {
             let hasUserXattrs = hasCopyableExtendedAttributes(sourceDescriptor)

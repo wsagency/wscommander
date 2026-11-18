@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- API archive extraction now checks the destination volume's free space before copying a staged file into place. That copy counts toward the same budget until the write finishes, including when filesystem clones are disabled.
 - Thirteenth review, and a decision about uploads to FTP and SFTP servers. **Uploads:** until now every upload to a server without checksum commands, which includes OpenSSH's SFTP server, was read back before it was put in place, so each file was transferred twice. What is checked now depends on the server and on what the upload does, in the app and through the automation API alike:
 
   | | Server computes a checksum of a file | Server computes none (OpenSSH) |

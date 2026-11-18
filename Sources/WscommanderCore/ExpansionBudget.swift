@@ -103,6 +103,10 @@ final class ExpansionBudget: @unchecked Sendable {
 
         deinit { budget.release(bytes) }
 
+        /// Counts a file being copied out of the extraction folder and checks the space on
+        /// its destination volume independently of the space checked during extraction.
+        func leaseForDelivery() -> Lease { Lease(budget: budget, archive: archive) }
+
         /// Asked before `count` more bytes are written to the file `descriptor` holds open.
         /// Throws `Exceeded`, and takes nothing, when they do not fit.
         func admit(_ count: Int, into descriptor: Int32) throws {
