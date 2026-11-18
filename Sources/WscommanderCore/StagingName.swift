@@ -6,8 +6,9 @@ import Foundation
 /// to keep: the folder's limit for one name, and the server's limit for the whole path, which
 /// the client cannot ask for. A staged name that is no longer than the name it stands in for
 /// keeps both wherever the file's own path is valid. The names are therefore short and random
-/// and carry nothing of the file's name: `.ws-` and random characters, ten bytes at least.
-/// Lengths are UTF-8 bytes, which is what the protocols count.
+/// and carry nothing of the file's name: `.ws-` and random characters, ten bytes or more, which
+/// is longer than the file's name only when that has fewer than ten bytes. For those names see
+/// `exclusiveCandidates`. Lengths are UTF-8 bytes, which is what the protocols count.
 enum StagingName {
     static let prefix = ".ws-"
     /// RFC 4648 base32 in lower case, which stays one name on a server that folds case.
