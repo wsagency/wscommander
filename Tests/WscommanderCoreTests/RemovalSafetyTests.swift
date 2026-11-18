@@ -58,7 +58,9 @@ final class RemovalSafetyTests: XCTestCase {
         guard case .failed(let reason)? = report.items.last?.outcome else {
             return XCTFail("the operation did not fail: \(report.items)", file: file, line: line)
         }
-        XCTAssertTrue(reason.contains("home folder"), reason, file: file, line: line)
+        // Which check notices first depends on timing: the held folder is at Home's path, or
+        // the source's path no longer names the held folder. Both stop the removal.
+        XCTAssertTrue(reason.contains("home folder") || reason.contains("The source changed"), reason, file: file, line: line)
     }
 
     /// The reviewed case: the source cleanup that ends a move into a ZIP.
