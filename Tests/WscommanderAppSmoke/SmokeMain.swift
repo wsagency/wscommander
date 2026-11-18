@@ -2443,7 +2443,8 @@ private final class AppKitSmoke {
             throw smokeFailure("The copies queued for the withdrawal check returned no id.")
         }
         var userReport: PaneOperationReport?
-        appDelegate.run(PaneOperation.copy([.local(userSource)], to: .local(withdrawOutput)), presentsSummary: false) { userReport = $0 }
+        let userCopy = PaneOperation.copy([.local(userSource)], to: .local(withdrawOutput))
+        appDelegate.run(userCopy, presentsSummary: false) { userReport = $0 }
         var runningState: String?
         try await wait("the first queued copy to start") {
             runningState = appDelegate.operationPresenter.automationOperations
@@ -2452,6 +2453,18 @@ private final class AppKitSmoke {
         }
         try setAutomation { $0.allowMutations = false }
         try setAutomation { $0.allowMutations = true }
+        // A client reads the user's operation and controls none of it.
+        let userStatus = try await value("operation.status", ["operationId": .string(userCopy.id.uuidString)])
+        guard userStatus["origin"] == "user" else {
+            throw smokeFailure("The user's queued copy is not reported as the user's: \(userStatus.serializedString)")
+        }
+        for action in ["pause", "resume", "cancel", "remove"] {
+            let outcome = try await call("operation.control", ["operationId": .string(userCopy.id.uuidString), "action": .string(action)])
+            guard case .failure(let error) = outcome, error.code == .permissionDenied,
+                  error.message.contains("not started through automation") else {
+                throw smokeFailure("operation.control \(action) on the user's operation was not refused: \(outcome)")
+            }
+        }
         let withdrawnCopy = try await finished(waitingID)
         let continuedCopy = try await finished(runningID)
         try await wait("the user's queued copy to finish") { userReport != nil }
@@ -2468,7 +2481,7 @@ private final class AppKitSmoke {
               FileManager.default.fileExists(atPath: withdrawOutput.appendingPathComponent("api-user-queued.txt").path) else {
             throw smokeFailure("An operation the user queued was affected by the withdrawal: \(String(describing: userReport))")
         }
-        print("SMOKE ASSERT PASS: turning file changes off withdrew the client's queued copy for good and stopped its running copy (\(continuedParts) of 64 parts copied); the user's queued copy finished")
+        print("SMOKE ASSERT PASS: turning file changes off withdrew the client's queued copy for good and stopped its running copy (\(continuedParts) of 64 parts copied); the user's queued copy, which operation.control refused to pause, resume, cancel, or remove, finished")
 
         // 8c. A running operation with `onConflict: overwrite` loses that answer when "Allow
         // destructive operations without confirmation" is turned off: the conflict it meets
@@ -2506,6 +2519,56 @@ private final class AppKitSmoke {
             throw smokeFailure("Skip in the sheet of the revoked overwrite did not keep the file: \(revokedStatus.serializedString)")
         }
         print("SMOKE ASSERT PASS: a running overwrite-policy copy asked through the conflict sheet once the destructive switch was turned off; Skip kept the file")
+
+        // 8d. The Lister through command.run. Next File, Previous File, and Reload stay
+        // available, and the file a client chose is shown by WS Commander alone: an HTML sibling
+        // as its source, never in WebKit or Quick Look. Web, Preview, Quick Look, and the Quick
+        // View pane are refused. The user's own choice of Web mode works as before.
+        let listerFolder = targetPath.appendingPathComponent("api-lister", isDirectory: true)
+        try FileManager.default.createDirectory(at: listerFolder, withIntermediateDirectories: false)
+        try Data("plain text for the lister".utf8).write(to: listerFolder.appendingPathComponent("a.txt"))
+        try Data("<!doctype html><html><body><h1>api lister page</h1><script>document.title = 'script ran'</script></body></html>".utf8)
+            .write(to: listerFolder.appendingPathComponent("b.html"))
+        _ = try await value("pane.navigate", ["pane": "left", "location": local(listerFolder)])
+        _ = try await value("pane.activate", ["pane": "left"])
+        _ = try await value("pane.select", ["pane": "left", "mode": "replace", "names": ["a.txt"]])
+        // The user opens the Lister (F3); a client cannot.
+        try await refusal("command.run", ["id": "file.inspect"], .commandUnavailable)
+        guard appDelegate.commandDispatcher.invoke("file.inspect"), let lister = appDelegate.fileInspectorWindowController,
+              let listerContent = lister.window?.contentView,
+              let listerMode = findView(listerContent, identifier: "inspector-mode", as: NSSegmentedControl.self),
+              let listerText = findView(listerContent, identifier: "inspector-text-view", as: NSTextView.self) else {
+            throw smokeFailure("The Lister did not open for a.txt.")
+        }
+        func webViewIsMounted() -> Bool { findView(listerContent, identifier: "inspector-web-view", as: WKWebView.self) != nil }
+        try await wait("the Lister to show a.txt") { listerMode.selectedSegment == 0 && listerText.string.contains("plain text for the lister") }
+        _ = try await value("command.run", ["id": "lister.nextFile"])
+        try await wait("the HTML sibling a client moved to, shown as its source") {
+            lister.window?.title.contains("b.html") == true && listerMode.selectedSegment == 0
+                && listerText.string.contains("<h1>api lister page</h1>")
+        }
+        guard lister.showsAutomationChosenFile, !webViewIsMounted() else {
+            throw smokeFailure("The Lister gave an HTML file a client moved to to WebKit.")
+        }
+        for command in ["lister.modeWeb", "lister.modePreview", "view.quickLook", "view.quickViewPane"] {
+            try await refusal("command.run", ["id": .string(command)], .commandUnavailable)
+        }
+        _ = try await value("command.run", ["id": "lister.reload"])
+        try await wait("the HTML file a client reloaded, shown as its source") {
+            listerMode.selectedSegment == 0 && listerText.string.contains("<h1>api lister page</h1>")
+        }
+        guard !webViewIsMounted() else { throw smokeFailure("A client's reload put an HTML file into WebKit.") }
+        // The user chooses Web mode: that works as before. A client's reload then leaves it.
+        guard appDelegate.commandDispatcher.invoke("lister.modeWeb") else { throw smokeFailure("The user could not choose Web mode.") }
+        try await wait("Web mode the user chose") { listerMode.selectedSegment == 4 && webViewIsMounted() && !lister.showsAutomationChosenFile }
+        _ = try await value("command.run", ["id": "lister.reload"])
+        try await wait("the source again after a client reloaded the page the user had in Web mode") {
+            listerMode.selectedSegment == 0 && !webViewIsMounted() && listerText.string.contains("<h1>api lister page</h1>")
+        }
+        _ = try await value("command.run", ["id": "lister.close"])
+        try await wait("the Lister to close") { lister.window?.isVisible != true }
+        _ = try await value("pane.navigate", ["pane": "left", "location": local(leftPath)])
+        print("SMOKE ASSERT PASS: an HTML file a client moved to or reloaded in the Lister is shown as its source; Web, Preview, and Quick Look are refused through command.run; the user's Web mode is unchanged")
 
         // 9. Every call is in the audit log; turning the API off removes the endpoint and the indicator.
         let entries = controller.auditLog.entries
