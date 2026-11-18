@@ -348,6 +348,10 @@ public struct AutomationOperationEvents: Sendable {
     /// again immediately before it starts the operation. Unlike `authorize` it does not ask
     /// for the connection or the request, which a queued operation outlives.
     public let mayStart: @Sendable () -> Bool
+    /// What the operation may still do once it runs. The app hands it to the queue with the
+    /// operation, and asks it when a switch is turned off, so that a permission that was off
+    /// once stays withdrawn for a running operation as well.
+    public let authority: OperationAuthority
     /// The user confirmed and the operation entered the queue.
     public let confirmed: @Sendable () -> Void
     /// The user declined the confirmation; nothing was queued.

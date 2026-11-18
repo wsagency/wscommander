@@ -804,7 +804,7 @@ public actor SFTPClient: RemoteFileSystem {
         from transport: any SFTPByteTransport,
         path: String
     ) -> Error {
-        if error is CancellationError {
+        if error is CancellationError || error is OperationAuthority.Revoked || error is OperationAuthority.AnswerWithdrawn {
             return error
         }
         if let reason = processLaunchFailureReason(error) {
@@ -879,6 +879,8 @@ public actor SFTPClient: RemoteFileSystem {
         destination: String,
         replacingExisting: Bool
     ) async throws {
+        // The data has arrived; an automation API operation asks before the existing file goes.
+        if replacingExisting { try OperationAuthority.confirmReplacement(of: destination) }
         if replacingExisting && !supportsPosixRename {
             let backupPath = StagingName.suffixed(remotePath: destination, ".wscommander-backup-\(UUID().uuidString)")
             try await renameRemote(destination, to: backupPath)

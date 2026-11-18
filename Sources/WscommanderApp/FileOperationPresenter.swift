@@ -199,6 +199,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var individuallyPaused = false
         /// Set for automation API operations.
         var startPermission: StartPermission?
+        /// Set for automation API operations: what the operation may still do while it runs.
+        var authority: OperationAuthority?
     }
     var onActivityChange: (() -> Void)?
 
@@ -300,8 +302,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows.contains { $0.hasUnfinishedWork && $0.transferKind.map { _ in true } == true && $0.state == .running }
     }
 
-    /// `mayStart` is given for automation API operations: see `withdrawUnpermittedOperations`.
+    /// `mayStart` and `authority` are given for automation API operations: see `withdrawUnpermittedOperations`.
     func run(_ operation: FileOperation, id: UUID = UUID(), in window: NSWindow, mayStart: (@Sendable () -> Bool)? = nil,
+             authority: OperationAuthority? = nil,
              completion: @escaping (FileOperationReport) -> Void) {
         guard !isTerminating else {
             completion(FileOperationReport(items: [], wasCancelled: true))
@@ -315,7 +318,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             title: Self.title(for: operation),
             totalItems: totalItems,
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
-            queueID: id, startPermission: permission
+            queueID: id, startPermission: permission, authority: authority
         ))
         completions[id] = completion
         progressRegistry.register(id)
@@ -339,7 +342,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 return
             }
             if isQueuePaused { await queue.pause() }
-            _ = await queue.enqueue(operation, id: id, mayStart: permission.map { permission in { permission.stillHolds() } })
+            _ = await queue.enqueue(operation, id: id, mayStart: permission.map { permission in { permission.stillHolds() } },
+                                    authority: authority)
             await refreshQueueSnapshot()
         }
     }
@@ -422,8 +426,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
     }
 
-    /// `mayStart` is given for automation API operations: see `withdrawUnpermittedOperations`.
+    /// `mayStart` and `authority` are given for automation API operations: see `withdrawUnpermittedOperations`.
     func run(_ operation: PaneOperation, in window: NSWindow, mayStart: (@Sendable () -> Bool)? = nil,
+             authority: OperationAuthority? = nil,
              completion: @escaping (PaneOperationReport) -> Void) {
         guard !isTerminating, let paneQueue else {
             completion(PaneOperationReport(items: [], wasCancelled: true))
@@ -442,7 +447,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             id: id, title: Self.title(for: operation), totalItems: totalItems,
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
             transferKind: transferKind, destination: operation.destination, queueID: id, usesPaneQueue: true,
-            startPermission: permission
+            startPermission: permission, authority: authority
         ))
         paneCompletions[id] = completion
         pruneDisplayedHistory()
@@ -462,7 +467,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 return
             }
             if isQueuePaused { await paneQueue.pause() }
-            _ = await paneQueue.enqueue(operation, id: id, mayStart: permission.map { permission in { permission.stillHolds() } })
+            _ = await paneQueue.enqueue(operation, id: id, mayStart: permission.map { permission in { permission.stillHolds() } },
+                                        authority: authority)
             // The chain orders enqueues only; monitoring lasts until the operation ends.
             Task { [weak self] in await self?.monitorPaneOperation(id) }
         }
@@ -773,10 +779,13 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     /// permission it was queued under. Called in the main-thread turn in which a switch in
     /// Settings > Automation was turned off. Each such row's permission is asked here, which
     /// settles its answer for good; its queue asks the same permission immediately before it
-    /// would start the operation, and is told here to end it now. A running operation continues,
-    /// and operations the user started carry no permission and are never touched.
+    /// would start the operation, and is told here to end it now. A running operation is not
+    /// cancelled: its authority is asked here too, which settles what it has lost, and it stops
+    /// before its next change, or asks before its next overwrite, by itself (`OperationAuthority`).
+    /// Operations the user started carry no permission and are never touched.
     func withdrawUnpermittedOperations() {
         for row in rows where row.hasUnfinishedWork {
+            _ = row.authority?.mayActUnattended()
             guard let permission = row.startPermission, !permission.stillHolds(), let queueID = row.queueID else { continue }
             let usesPaneQueue = row.usesPaneQueue
             // After the row's enqueue, like a row control; an operation that started first stays.

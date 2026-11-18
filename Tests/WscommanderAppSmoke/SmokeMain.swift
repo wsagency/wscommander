@@ -2375,7 +2375,7 @@ private final class AppKitSmoke {
 
         // 8b. An operation a client queued that has not started is withdrawn when its switch is
         // turned off, and stays withdrawn when the switch is turned on again. The operation that
-        // runs continues, and an operation the user queued is not touched.
+        // runs stops before its next change, and an operation the user queued is not touched.
         let withdrawOutput = targetPath.appendingPathComponent("api-withdraw-output", isDirectory: true)
         try FileManager.default.createDirectory(at: withdrawOutput, withIntermediateDirectories: false)
         let waitingSource = leftPath.appendingPathComponent("api-withdrawn.txt")
@@ -2405,14 +2405,52 @@ private final class AppKitSmoke {
               !FileManager.default.fileExists(atPath: withdrawOutput.appendingPathComponent("api-withdrawn.txt").path) else {
             throw smokeFailure("A copy that was still queued started after its permission was turned off: \(withdrawnCopy.serializedString)")
         }
-        guard continuedCopy["state"] == "completed", continuedParts == 64 else {
-            throw smokeFailure("The copy that was already running did not continue: \(continuedCopy.serializedString), \(continuedParts) parts")
+        guard continuedCopy["state"] == "failed", continuedParts < 64,
+              continuedCopy["items"]?.arrayValue?.first?["message"]?.stringValue?.contains("Stopped: permission revoked") == true else {
+            throw smokeFailure("The copy that was already running did not stop when file changes were turned off: \(continuedCopy.serializedString), \(continuedParts) parts")
         }
         guard userReport?.items.map(\.outcome) == [.completed],
               FileManager.default.fileExists(atPath: withdrawOutput.appendingPathComponent("api-user-queued.txt").path) else {
             throw smokeFailure("An operation the user queued was affected by the withdrawal: \(String(describing: userReport))")
         }
-        print("SMOKE ASSERT PASS: turning file changes off withdrew the client's queued copy for good; the running copy and the user's queued copy finished")
+        print("SMOKE ASSERT PASS: turning file changes off withdrew the client's queued copy for good and stopped its running copy (\(continuedParts) of 64 parts copied); the user's queued copy finished")
+
+        // 8c. A running operation with `onConflict: overwrite` loses that answer when "Allow
+        // destructive operations without confirmation" is turned off: the conflict it meets
+        // afterwards opens the conflict sheet, and nothing is overwritten without the user.
+        let revokeOutput = targetPath.appendingPathComponent("api-revoke-output", isDirectory: true)
+        try FileManager.default.createDirectory(at: revokeOutput, withIntermediateDirectories: false)
+        let revokeFirst = leftPath.appendingPathComponent("api-revoke-first.txt")
+        let revokeSecond = leftPath.appendingPathComponent("api-revoke-second.txt")
+        let revokeKept = revokeOutput.appendingPathComponent("api-revoke-second.txt")
+        try Data("first".utf8).write(to: revokeFirst)
+        try Data("incoming".utf8).write(to: revokeSecond)
+        try Data("existing".utf8).write(to: revokeKept)
+        try setAutomation { $0.allowUnattendedDestructive = true }
+        let overwriting = try await value("operation.copy", ["sources": [local(revokeFirst), local(revokeSecond)],
+                                                             "destination": local(revokeOutput), "onConflict": "overwrite"])
+        guard let overwritingID = overwriting["operationId"]?.stringValue else { throw smokeFailure("The overwriting copy returned no id.") }
+        try await wait("the overwriting copy to start") {
+            appDelegate.operationPresenter.automationOperations.first { $0.id.uuidString == overwritingID }?.state == .running
+        }
+        try setAutomation { $0.allowUnattendedDestructive = false }
+        try await wait("the conflict sheet of the copy whose overwrite permission was turned off") {
+            warningButton("operation-conflict-skip") != nil
+        }
+        guard (try? Data(contentsOf: revokeKept)) == Data("existing".utf8),
+              FileManager.default.fileExists(atPath: revokeOutput.appendingPathComponent("api-revoke-first.txt").path),
+              warningButton("operation-conflict-overwrite") != nil, let skipRevoked = warningButton("operation-conflict-skip") else {
+            throw smokeFailure("The running copy overwrote a file after its overwrite permission was turned off, or did not finish the file before it.")
+        }
+        skipRevoked.performClick(nil)
+        let revokedStatus = try await finished(overwritingID)
+        try await wait("the conflict sheet of the revoked overwrite to close") { window.attachedSheet == nil }
+        guard revokedStatus["state"] == "completed",
+              revokedStatus["items"]?.arrayValue?.compactMap({ $0["outcome"]?.stringValue }) == ["completed", "skipped"],
+              (try? Data(contentsOf: revokeKept)) == Data("existing".utf8) else {
+            throw smokeFailure("Skip in the sheet of the revoked overwrite did not keep the file: \(revokedStatus.serializedString)")
+        }
+        print("SMOKE ASSERT PASS: a running overwrite-policy copy asked through the conflict sheet once the destructive switch was turned off; Skip kept the file")
 
         // 9. Every call is in the audit log; turning the API off removes the endpoint and the indicator.
         let entries = controller.auditLog.entries

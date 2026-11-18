@@ -344,6 +344,13 @@ public final class ConflictDecisionMemory: @unchecked Sendable {
         }
     }
 
+    /// Forgets an "apply to all" Overwrite answer, so the next conflict is asked about.
+    func forgetOverwrite() {
+        lock.lock()
+        if sticky == .replace || sticky == .replaceOlder { sticky = nil }
+        lock.unlock()
+    }
+
     public func resolve(_ conflict: FileConflict,
                         using handler: (FileConflict) async -> ConflictResolution) async -> ConflictResolution {
         await resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: true,
@@ -353,7 +360,7 @@ public final class ConflictDecisionMemory: @unchecked Sendable {
         }
     }
 
-    private static func sourceIsNewer(_ source: ConflictItemInfo?, _ destination: ConflictItemInfo?) -> Bool? {
+    static func sourceIsNewer(_ source: ConflictItemInfo?, _ destination: ConflictItemInfo?) -> Bool? {
         guard let sourceDate = source?.modificationDate, let destinationDate = destination?.modificationDate else { return nil }
         return sourceDate > destinationDate
     }
@@ -528,6 +535,16 @@ public struct LocalFileOperations: FileOperations {
     private final class CopyCancellation: @unchecked Sendable {
         private let lock = NSLock()
         private var cancelled = false
+        /// The automation API operation this copy belongs to; read here because the copy's
+        /// worker threads are not part of the operation's task.
+        private let authority = OperationAuthority.current
+
+        /// Before the next file or folder is begun: the one that is being copied may finish
+        /// after the operation's permission was turned off, the next one is not started.
+        func checkMayBegin() throws {
+            try check()
+            try authority?.requireFileChanges()
+        }
 
         func cancel() {
             lock.lock()
@@ -682,6 +699,12 @@ public struct LocalFileOperations: FileOperations {
         totalItems: Int,
         askedAgain: Int = 0
     ) async -> FileOperationItemResult {
+        // An automation API operation whose permission was turned off does not begin another item.
+        if let stopped = OperationAuthority.current.flatMap({ authority -> Error? in
+            do { try item.kind == .trash ? authority.requireRemoval() : authority.requireFileChanges(); return nil } catch { return error }
+        }) {
+            return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .failed(stopped.localizedDescription))
+        }
         let request = item
         /// A Replace answer holds for the destination as it was when it was given. When the
         /// name holds something else by the time the replacement is ready (another entry, or
@@ -689,9 +712,9 @@ public struct LocalFileOperations: FileOperations {
         /// time cannot tell from rewritten content), the item starts over: the conflict is
         /// asked again about what is there now. A destination that keeps changing fails the item.
         let mayAskAgain = askedAgain < Self.repeatedQuestions
-        func askAgain() async -> FileOperationItemResult {
+        func askAgain(becauseItChanged: Bool = true) async -> FileOperationItemResult {
             await perform(request, reservedNames: reservedNames, resolveConflict: resolveConflict, progress: progress,
-                          completedItems: completedItems, totalItems: totalItems, askedAgain: askedAgain + 1)
+                          completedItems: completedItems, totalItems: totalItems, askedAgain: askedAgain + (becauseItChanged ? 1 : 0))
         }
         var item = item
         let streamingBuffer = CopyContext()
@@ -783,6 +806,8 @@ public struct LocalFileOperations: FileOperations {
 
         do {
             try Task.checkCancellation()
+            // A conflict sheet can stay open for long: the permission is asked again after it.
+            if item.kind != .trash { try OperationAuthority.current?.requireFileChanges() }
             switch item.kind {
             case .copy:
                 guard let source = item.source, let destination = item.destination else { throw OperationFailure.invalidRequest }
@@ -828,6 +853,7 @@ public struct LocalFileOperations: FileOperations {
                                                           outcome: .failed(String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
                         }
                     }
+                    if replacementDestination != nil { try confirmReplacement(of: destination) }
                     if replacementDestination != nil,
                        let backup = try commitReplacement(output, to: destination, expected: replacedDestinationInfo) {
                         return FileOperationItemResult(
@@ -839,6 +865,9 @@ public struct LocalFileOperations: FileOperations {
                 } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
                     try? FileManager.default.removeItem(at: output)
                     return await askAgain()
+                } catch OperationFailure.answerWithdrawn {
+                    try? FileManager.default.removeItem(at: output)
+                    return await askAgain(becauseItChanged: false)
                 } catch let failure as CopyFailure {
                     if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
                     let outcome: FileOperationOutcome = replacementDestination == nil
@@ -870,6 +899,7 @@ public struct LocalFileOperations: FileOperations {
                         throw OperationFailure.sourceChanged(source.path)
                     }
                     if replacementDestination != nil {
+                        try confirmReplacement(of: destination)
                         if let backup = try moveReplacingDestination(source, sourceInfo: sourceInfo, to: destination,
                                                                      expected: replacedDestinationInfo) {
                             return FileOperationItemResult(
@@ -908,6 +938,7 @@ public struct LocalFileOperations: FileOperations {
                                                           outcome: .failed(String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
                         }
                     }
+                    if replacementDestination != nil { try confirmReplacement(of: destination) }
                     if replacementDestination != nil,
                        let backup = try commitReplacement(output, to: destination, expected: replacedDestinationInfo) {
                         return FileOperationItemResult(
@@ -919,6 +950,9 @@ public struct LocalFileOperations: FileOperations {
                 } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
                     try? FileManager.default.removeItem(at: output)
                     return await askAgain()
+                } catch OperationFailure.answerWithdrawn {
+                    try? FileManager.default.removeItem(at: output)
+                    return await askAgain(becauseItChanged: false)
                 } catch {
                     if replacementDestination != nil { try? FileManager.default.removeItem(at: output) }
                     let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
@@ -931,6 +965,8 @@ public struct LocalFileOperations: FileOperations {
                 var retained: [String] = []
                 var hardLinks = HardLinkRemovals()
                 do {
+                    // The copy may finish after the permission was turned off; the source then stays.
+                    try OperationAuthority.current?.requireFileChanges()
                     try protectedLocations?.validate(source)
                     let sourceParent = try openDirectory(source.deletingLastPathComponent())
                     defer { _ = Darwin.close(sourceParent) }
@@ -949,6 +985,7 @@ public struct LocalFileOperations: FileOperations {
                 try makeDirectory(destination, mode: 0o755)
             case .trash:
                 guard let source = item.source else { throw OperationFailure.invalidRequest }
+                try OperationAuthority.current?.requireRemoval()
                 try item.protectedLocations?.validate(source)
                 var resultingURL: NSURL?
                 try FileManager.default.trashItem(at: source, resultingItemURL: &resultingURL)
@@ -960,6 +997,8 @@ public struct LocalFileOperations: FileOperations {
         } catch OperationFailure.destinationChanged where replacementDestination != nil && mayAskAgain {
             // A move within the volume: the source was put back under its name.
             return await askAgain()
+        } catch OperationFailure.answerWithdrawn {
+            return await askAgain(becauseItChanged: false)
         } catch {
             let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
             let message: String
@@ -976,6 +1015,14 @@ public struct LocalFileOperations: FileOperations {
     }
     /// How often a conflict is asked again because its destination changed after the answer.
     static let repeatedQuestions = 3
+
+    /// Asked immediately before a file is replaced on an Overwrite answer, in an automation API
+    /// operation: the operation must still be allowed to change files, and an answer its
+    /// policy gave must still be one it may give. Otherwise the conflict is asked again.
+    private func confirmReplacement(of destination: URL) throws {
+        do { try OperationAuthority.confirmReplacement(of: destination.path) }
+        catch is OperationAuthority.AnswerWithdrawn { throw OperationFailure.answerWithdrawn }
+    }
 
     private func stagingSibling(for destination: URL) -> URL {
         destination.deletingLastPathComponent().appendingPathComponent(".wscommander-replace-\(UUID().uuidString)")
@@ -1270,6 +1317,7 @@ public struct LocalFileOperations: FileOperations {
                       protecting protectedLocations: ProtectedLocations? = nil,
                       ownUnlinks: OwnUnlinks = OwnUnlinks()) throws {
         var retained: [String] = []
+        try OperationAuthority.current?.requireFileChanges()
         try protectedLocations?.validate(source)
         let parent = try openDirectory(source.deletingLastPathComponent())
         defer { _ = Darwin.close(parent) }
@@ -1289,6 +1337,7 @@ public struct LocalFileOperations: FileOperations {
     }
 
     func removeItem(_ url: URL, protecting protection: HeldFolderProtection) throws {
+        try OperationAuthority.current?.requireRemoval()
         try protection.locations.validate(url)
         let parent = try openDirectory(url.deletingLastPathComponent())
         defer { _ = Darwin.close(parent) }
@@ -1313,7 +1362,12 @@ public struct LocalFileOperations: FileOperations {
         defer { _ = Darwin.close(directory) }
         var opened = stat()
         guard Darwin.fstat(directory, &opened) == 0, sameIdentity(opened, info) else { throw OperationFailure.sourceChanged(url.path) }
-        let checkDirectory = { try validateHeldSource(directory, at: url, protecting: protectedLocations) }
+        // Asked before every entry: the operation's permission, and where this folder is now.
+        let authority = OperationAuthority.current
+        let checkDirectory = {
+            try authority?.requireRemoval()
+            try validateHeldSource(directory, at: url, protecting: protectedLocations)
+        }
         for child in try directoryItems(directory, url: url) {
             try removeEntry(named: child.name, in: directory, url: url.appendingPathComponent(child.name),
                             protecting: protectedLocations, checkParent: checkDirectory)
@@ -1545,7 +1599,7 @@ public struct LocalFileOperations: FileOperations {
         verifiesIdentity: Bool = true,
         streamingBuffer: CopyContext, bytesCopied: inout Int64, progress: @escaping @Sendable (Int64) -> Void
     ) throws -> CopiedEntry {
-        try streamingBuffer.cancellation.check()
+        try streamingBuffer.cancellation.checkMayBegin()
         var discoveredInfo = stat()
         let info = try sourceInfo ?? statAt(sourceParent, name: sourceName,
                                             path: filePath(sourceParentURL, sourceName), into: &discoveredInfo)
@@ -1958,7 +2012,10 @@ public struct LocalFileOperations: FileOperations {
             return
         }
         let retainedBefore = retained.count
+        // Asked before every entry: the operation's permission, and where this folder is now.
+        let authority = OperationAuthority.current
         let checkDirectory = {
+            try authority?.requireFileChanges()
             if let protectedLocations { try validateHeldSource(directory, at: url, protecting: protectedLocations) }
         }
         for (childName, child) in entry.children {
@@ -2053,6 +2110,7 @@ extension LocalFileOperations {
                                        copy: copy, state: state,
                                        resolve: resolveConflict, progress: { throttle.report(bytesCopied: $0) },
                                        checkSource: { directory, url in
+                                           try OperationAuthority.current?.requireFileChanges()
                                            if let protected { try validateHeldSource(directory, at: url, protecting: protected) }
                                        }, protectedLocations: protected)
             try await withTaskCancellationHandler {
@@ -2093,7 +2151,7 @@ extension LocalFileOperations {
     private func mergeContents(of source: URL, _ sourceDirectory: Int32,
                                into destination: URL, _ destinationDirectory: Int32,
                                context: MergeContext) async throws {
-        try context.copy.cancellation.check()
+        try context.copy.cancellation.checkMayBegin()
         let children = try readingSource(source, context) { try directoryItems(sourceDirectory, url: source) }
         var absent: [(Int, CopyDirectoryItem)] = []
         var clashes: [(CopyDirectoryItem, stat)] = []
@@ -2145,10 +2203,12 @@ extension LocalFileOperations {
                 case .replace, .replaceAll, .replaceAllOlder:
                     if conflict.isTypeMismatch {
                         context.state.failures.append(String(localized: "\(childDestination.path): \(OperationFailure.typeMismatch.localizedDescription)", bundle: .main, comment: "File operation item failure."))
-                    } else if try replaceChild(child, replacing: existing, from: sourceDirectory, source: source,
-                                               to: destinationDirectory, destination: destination, context: context,
-                                               mayAskAgain: askedAgain < Self.repeatedQuestions) == .destinationChanged {
-                        askedAgain += 1
+                    } else {
+                        let replacement = try replaceChild(child, replacing: existing, from: sourceDirectory, source: source,
+                                                           to: destinationDirectory, destination: destination, context: context,
+                                                           mayAskAgain: askedAgain < Self.repeatedQuestions)
+                        if replacement == .settled { break }
+                        if replacement == .destinationChanged { askedAgain += 1 }
                         if child.name.withCString({ Darwin.fstatat(destinationDirectory, $0, &existing, AT_SYMLINK_NOFOLLOW) }) == 0 {
                             continue question
                         }
@@ -2226,7 +2286,7 @@ extension LocalFileOperations {
                                from sourceDirectory: Int32, source: URL,
                                to destinationDirectory: Int32, destination: URL,
                                context: MergeContext) throws {
-        try context.copy.cancellation.check()
+        try context.copy.cancellation.checkMayBegin()
         let childSource = source.appendingPathComponent(child.name)
         let output = destination.appendingPathComponent(name)
         if context.isMove && context.sameVolume {
@@ -2265,6 +2325,8 @@ extension LocalFileOperations {
         /// Nothing was replaced, because the destination is no longer the entry the decision was
         /// made about; the source is where it was and nothing staged is left.
         case destinationChanged
+        /// Nothing was replaced, because the operation's policy gave the answer and may no longer.
+        case answerWithdrawn
     }
 
     /// Replaces a destination file through a staged sibling so a failed or cancelled
@@ -2275,13 +2337,14 @@ extension LocalFileOperations {
                               from sourceDirectory: Int32, source: URL,
                               to destinationDirectory: Int32, destination: URL,
                               context: MergeContext, mayAskAgain: Bool) throws -> ChildReplacement {
-        try context.copy.cancellation.check()
+        try context.copy.cancellation.checkMayBegin()
         let childSource = source.appendingPathComponent(child.name)
         let childDestination = destination.appendingPathComponent(child.name)
         let stagedName = stagingSibling(for: childDestination).lastPathComponent
         let removeStaged = { _ = stagedName.withCString { Darwin.unlinkat(destinationDirectory, $0, 0) } }
         if context.isMove && context.sameVolume {
             try context.checkSource(sourceDirectory, source)
+            do { try confirmReplacement(of: childDestination) } catch OperationFailure.answerWithdrawn { return .answerWithdrawn }
             let staged = child.name.withCString { sourceName in
                 stagedName.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
             }
@@ -2331,6 +2394,7 @@ extension LocalFileOperations {
                 context.state.failures.append(String(localized: "\(childDestination.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure."))
                 return .settled
             }
+            try confirmReplacement(of: childDestination)
             if let backup = try commitReplacement(in: destinationDirectory, staged: stagedName, destination: child.name,
                                                   destinationURL: childDestination, expected: existing) {
                 context.state.failures.append(String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(backup.path).", bundle: .main, comment: "File operation item failure."))
@@ -2339,6 +2403,7 @@ extension LocalFileOperations {
             removeStaged()
             try context.copy.cancellation.check()
             if error is CancellationError { throw error }
+            if case .answerWithdrawn? = error as? OperationFailure { return .answerWithdrawn }
             if mayAskAgain, case .destinationChanged? = error as? OperationFailure { return .destinationChanged }
             context.state.failures.append(replacementFailureMessage(afterRepeatedQuestions(error, askedAgain: mayAskAgain ? 0 : 1)))
             return .settled
@@ -2529,6 +2594,8 @@ private enum OperationFailure: Error, LocalizedError {
     case renameOntoFolder
     case destinationChanged(String)
     case destinationKeptChanging(String)
+    /// The operation's policy answered Overwrite and may no longer; never shown, the conflict is asked again.
+    case answerWithdrawn
     case previousDestinationKept(String)
     /// What failed, if anything did, and the sentence that names the staged file that remains.
     case stagedFileKept(String?, String)
@@ -2539,6 +2606,7 @@ private enum OperationFailure: Error, LocalizedError {
         switch self {
         case .destinationChanged(let path): return String(localized: "The destination changed while the conflict decision was pending, so it was not replaced: \(path)", bundle: .main, comment: "File operation error when an overwrite target was replaced by another item before the overwrite.")
         case .stagedFileKept(let reason, let leftover): return reason.map { "\($0) \(leftover)" } ?? leftover
+        case .answerWithdrawn: return OperationAuthority.Revoked().localizedDescription
         case .destinationKeptChanging(let path): return String(localized: "The destination changed again after each answer about it, so it was not replaced: \(path)", bundle: .main, comment: "File operation error when an overwrite target changed after the conflict was answered, was asked about again, and changed again each time.")
         case .previousDestinationKept(let path): return String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(path).", bundle: .main, comment: "File operation item failure.")
         case .sourceChanged(let path): return String(localized: "The source changed during the transfer, so it was kept: \(path)", bundle: .main, comment: "File operation error when a move source no longer matches the item that was copied.")

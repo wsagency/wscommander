@@ -234,13 +234,15 @@ public actor FileOperationQueue {
         var task: Task<Void, Never>?
         let gate: ProgressGate
         var speedEstimator = TransferSpeedEstimator()
-        /// See `enqueue(_:id:mayStart:)`.
+        /// See `enqueue(_:id:mayStart:authority:)`.
         let mayStart: (@Sendable () -> Bool)?
+        let authority: OperationAuthority?
 
         init(id: UUID, operation: FileOperation, paused: Bool, clock: @escaping @Sendable () -> TimeInterval,
-             mayStart: (@Sendable () -> Bool)?) {
+             mayStart: (@Sendable () -> Bool)?, authority: OperationAuthority?) {
             self.id = id
             self.mayStart = mayStart
+            self.authority = authority ?? mayStart.map(OperationAuthority.init(holds:))
             self.speedEstimator = TransferSpeedEstimator(clock: clock)
             self.operation = operation
             self.gate = ProgressGate(paused: paused, initialProgress: FileOperationProgress(
@@ -310,8 +312,11 @@ public actor FileOperationQueue {
     /// `mayStart` is asked immediately before the operation starts, however long it waited: an
     /// operation it refuses ends as cancelled without being performed. Automation API operations
     /// pass the check of the switches they were allowed under, which the user may turn off meanwhile.
+    /// `authority` is what the operation may still do once it runs (`OperationAuthority`): it is
+    /// asked before each item, so a Trash request stops when its permission is turned off.
     @discardableResult
-    public func enqueue(_ operation: FileOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil) -> UUID {
+    public func enqueue(_ operation: FileOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil,
+                        authority: OperationAuthority? = nil) -> UUID {
         if let admission {
             if !observesAdmission {
                 observesAdmission = true
@@ -319,7 +324,7 @@ public actor FileOperationQueue {
             }
             admission.register(id)
         }
-        entries.append(Entry(id: id, operation: operation, paused: isPaused, clock: clock, mayStart: mayStart))
+        entries.append(Entry(id: id, operation: operation, paused: isPaused, clock: clock, mayStart: mayStart, authority: authority))
         startNextIfPossible()
         return id
     }
@@ -330,9 +335,10 @@ public actor FileOperationQueue {
         return await typedQueue.enqueue(operation)
     }
     @discardableResult
-    public func enqueue(_ operation: PaneOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil) async -> UUID {
+    public func enqueue(_ operation: PaneOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil,
+                        authority: OperationAuthority? = nil) async -> UUID {
         guard let typedQueue else { preconditionFailure("Initialize with paneOperations before enqueuing a PaneOperation") }
-        return await typedQueue.enqueue(operation, id: id, mayStart: mayStart)
+        return await typedQueue.enqueue(operation, id: id, mayStart: mayStart, authority: authority)
     }
     public func paneSnapshot() async -> PaneOperationQueueSnapshot? { await typedQueue?.snapshot() }
     public func discardPaneCompletedEntries() async { await typedQueue?.discardCompletedEntries() }
@@ -492,9 +498,12 @@ public actor FileOperationQueue {
         let operation = entries[i].operation
         let operations = self.operations
         let resolveConflict = self.resolveConflict
+        let authority = entries[i].authority
         entries[i].task = Task { [self] in
-            let report = await operations.perform(operation, resolveConflict: resolveConflict) { progress in
-                _ = gate.recordIfPermitted(progress)
+            let report = await OperationAuthority.$current.withValue(authority) {
+                await operations.perform(operation, resolveConflict: resolveConflict) { progress in
+                    _ = gate.recordIfPermitted(progress)
+                }
             }
             finish(report, for: id)
         }

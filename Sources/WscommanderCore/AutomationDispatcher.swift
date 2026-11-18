@@ -509,12 +509,16 @@ public final class AutomationDispatcher: @unchecked Sendable {
         // Without the third switch the request would have been refused (an overwriting conflict
         // policy) or would wait for the user's confirmation (Trash, delete).
         let reliesOnUnattended: Bool
+        // A Trash or delete the user did not confirm needs the third switch for each removal.
+        let removesUnattended: Bool
         switch submission {
         case .pane(let operation):
+            removesUnattended = operation.kind == .delete && confirmation == nil
             reliesOnUnattended = operation.conflictPolicy == .overwrite || operation.conflictPolicy == .overwriteOlder
-                || (operation.kind == .delete && confirmation == nil)
+                || removesUnattended
         case .trash:
-            reliesOnUnattended = confirmation == nil
+            removesUnattended = confirmation == nil
+            reliesOnUnattended = removesUnattended
         }
         let authorize = authorization(for: session, method: method.rawValue, unattendedDestructive: reliesOnUnattended)
         try authorize()
@@ -528,6 +532,8 @@ public final class AutomationDispatcher: @unchecked Sendable {
         do {
             try await host.submit(submission, confirmation: confirmation, client: session.clientLabel,
                                   events: AutomationOperationEvents(authorize: authorize, mayStart: mayStart,
+                                                                    authority: OperationAuthority(permissions: permissions,
+                                                                                                  removesUnattended: removesUnattended),
                                                                     confirmed: { ledger.markQueued(id) },
                                                                     declined: { ledger.markDeclined(id) },
                                                                     finished: { ledger.finish(id, report: $0) }))

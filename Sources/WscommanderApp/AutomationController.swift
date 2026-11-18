@@ -54,7 +54,8 @@ final class AutomationController: AutomationHost {
         permissions.set(AutomationPermissions(mutations: allowsMutations,
                                               unattendedDestructive: allowsMutations && settings.allowUnattendedDestructive))
         // In this same turn: an operation a client queued under a switch that is now off, and
-        // that has not started, is withdrawn. What already runs continues.
+        // that has not started, is withdrawn. One that runs stops before its next change, or
+        // asks before its next overwrite, also when the switch is turned on again.
         app?.operationPresenter.withdrawUnpermittedOperations()
         if settings.enabled { start() } else { stop() }
         notifyStateChange()
@@ -327,10 +328,10 @@ final class AutomationController: AutomationHost {
             events.confirmed()
             switch submission {
             case .pane(let operation):
-                app.run(operation, presentsSummary: false, mayStart: events.mayStart) { events.finished(.pane($0)) }
+                app.run(operation, presentsSummary: false, mayStart: events.mayStart, authority: events.authority) { events.finished(.pane($0)) }
             case .trash(let id, let urls, let protecting):
                 app.run(.trash(sources: urls, protecting: protecting), id: id, presentsSummary: false,
-                        mayStart: events.mayStart, onReport: { events.finished(.file($0)) })
+                        mayStart: events.mayStart, authority: events.authority, onReport: { events.finished(.file($0)) })
             }
         }
         let sources: [PaneEntryReference]

@@ -197,27 +197,16 @@ public struct PaneFileOperations: Sendable {
     public func perform(_ operation: PaneOperation, resolveConflict: @escaping ConflictResolver = { _ in .cancelRemaining },
                         confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation = { _ in false },
                         progress: @escaping @Sendable (FileOperationProgress) -> Void = { _ in }) async -> PaneOperationReport {
-        let memory = ConflictDecisionMemory()
-        let policy = operation.conflictPolicy
-        let askUser: ConflictResolver = { conflict in
-            // The policy answers a conflict as it is found. One whose destination changed after
-            // that answer is the user's to decide: nobody chose to replace what is there now.
-            if !conflict.isAskedAgain, let preset = policy.presetResolution(isTypeMismatch: !conflict.canOverwrite,
-                                                                            allowsKeepBoth: conflict.allowsKeepBoth) { return preset }
-            return await resolveConflict(conflict)
-        }
-        let resolveConflict: ConflictResolver = { conflict in
-            await memory.resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: conflict.allowsKeepBoth,
-                                 sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
-                                 askingAgain: conflict.isAskedAgain) {
-                await askUser(conflict)
-            }
-        }
+        // Set for an automation API operation: what it may still do is asked again as it runs.
+        let authority = OperationAuthority.current
+        let answers = ConflictAnswers(policy: operation.conflictPolicy, authority: authority, ask: resolveConflict)
+        let resolveConflict: ConflictResolver = { await answers.resolve($0) }
         var results: [PaneOperationItemResult] = []
         let total = operation.itemCount
         let reporter = PaneOperationProgressReporter(totalItems: total, deliver: progress)
         do {
             try Task.checkCancellation()
+            try authority?.requireFileChanges()
             switch operation.kind {
             case .createDirectory:
                 guard let destination = operation.destination, let name = operation.name else {
@@ -303,7 +292,10 @@ public struct PaneFileOperations: Sendable {
                             sourceInfo: sourceEntry.map(Self.conflictInfo), destinationInfo: occupant.map(Self.conflictInfo),
                             allowsKeepBoth: true, allowsOverwrite: canReplace
                         )
-                        switch await resolveConflict(conflict) {
+                        let decision = await resolveConflict(conflict)
+                        // The sheet can stay open for long: the permission is asked again after it.
+                        try authority?.requireFileChanges()
+                        switch decision {
                         case .skip, .skipAll:
                             results.append(.init(source: source, destination: nil, outcome: .skipped))
                         case .keepBoth, .keepBothAll:
@@ -394,6 +386,7 @@ public struct PaneFileOperations: Sendable {
             case .delete:
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
+                    try authority?.requireRemoval()
                     switch source {
                     case .local(let url):
                         // An automation API delete works on folders it holds open and asks where
@@ -443,6 +436,7 @@ public struct PaneFileOperations: Sendable {
                 if options.separateArchives {
                     for (index, pair) in zip(operation.sources, sources).enumerated() {
                         try Task.checkCancellation()
+                        try authority?.requireFileChanges()
                         let (sourceReference, sourceURL) = pair
                         let archiveURL = destinationFolder.appendingPathComponent(
                             options.format.archiveFilename(for: sourceURL.lastPathComponent)
@@ -516,6 +510,7 @@ public struct PaneFileOperations: Sendable {
                 })
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
+                    try authority?.requireFileChanges()
                     if operation.kind == .move, case .local(let url) = source {
                         try operation.protectedLocations?.validate(url)
                     }
@@ -555,6 +550,12 @@ public struct PaneFileOperations: Sendable {
         } catch {
             let source = operation.sources.dropFirst(results.count).first
             results.append(.init(source: source, destination: nil, outcome: .failed(error.localizedDescription)))
+            // An operation that stopped because its permission was turned off says so for every
+            // item it did not get to.
+            if authority?.isStopped == true {
+                let stopped = OperationAuthority.Revoked().localizedDescription
+                results += operation.sources.dropFirst(results.count).map { .init(source: $0, destination: nil, outcome: .failed(stopped)) }
+            }
         }
         return PaneOperationReport(items: results, wasCancelled: false)
     }
@@ -611,6 +612,7 @@ public struct PaneFileOperations: Sendable {
                 // The archive replaces only the file the decision was about, in the state it had
                 // then; a name that was free must still be free. Otherwise the question is asked
                 // (again) on the next loop, about what has the name now.
+                guard try mayReplace(existing, at: archiveURL) else { throw ArchiveError.conflict(archiveURL.path) }
                 ownsStaged = false
                 switch try localEngine.install(stagingURL, at: archiveURL, replacing: existing) {
                 case .installed:
@@ -870,7 +872,8 @@ public struct PaneFileOperations: Sendable {
         ], removals: removals)
         // A move removes its source afterwards: record it now, before the archive reads it.
         let snapshot = move ? try localEngine.sourceSnapshot(of: sourceURL) : nil
-        let result = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version) { _, bytes, _ in
+        let replaced = removals.map { PaneEntryReference.archive(archiveURL: archiveURL, path: $0.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) }
+        let result = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version, replacing: replaced) { _, bytes, _ in
             progress(bytes)
         }
         // Entries left out after a skipped conflict are not in the archive, so the source stays.
@@ -915,9 +918,11 @@ public struct PaneFileOperations: Sendable {
         format: ArchiveFormat?,
         plan: ArchiveMutationPlan,
         expecting version: ArchiveVersion,
+        replacing replaced: [PaneEntryReference] = [],
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void = { _, _, _ in }
     ) async throws -> ArchiveCreationResult {
         func requireUnchanged() throws {
+            try OperationAuthority.current?.requireFileChanges()
             guard (try? ArchiveVersion(of: archiveURL)) == version else { throw Self.archiveChanged(archiveURL) }
         }
         try requireUnchanged()
@@ -941,6 +946,12 @@ public struct PaneFileOperations: Sendable {
         }
         try Task.checkCancellation()
         try verifyArchive(at: stagedURL, format: format)
+        // `replaced` are entries an Overwrite answer takes out. The rewrite can take long: in an
+        // automation API operation an answer its policy gave must still be one it may give.
+        for entry in replaced {
+            do { try OperationAuthority.confirmReplacement(of: OperationAuthority.key(for: entry)) }
+            catch is OperationAuthority.AnswerWithdrawn { throw OperationAuthority.Revoked() }
+        }
         try requireUnchanged()
         let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
             archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
@@ -1131,16 +1142,22 @@ public struct PaneFileOperations: Sendable {
         callback: ConflictResolver,
         transfer: @escaping @Sendable (RemoteConflictPolicy) async throws -> RemoteTransferOutcome
     ) async throws -> RemoteTransferOutcome {
-        do {
-            return try await transfer(policy)
-        } catch RemoteFileSystemError.conflict {
-            guard policy == .fail else { throw RemoteFileSystemError.conflict(label(destination)) }
+        var policy = policy
+        // Asked again when the client refuses to replace on an answer the operation's policy
+        // gave and may no longer give (the upload ran in between): the user then decides.
+        for _ in 0...LocalFileOperations.repeatedQuestions {
+            do {
+                return try await transfer(policy)
+            } catch RemoteFileSystemError.conflict {
+                guard policy == .fail else { throw RemoteFileSystemError.conflict(label(destination)) }
+            } catch is OperationAuthority.AnswerWithdrawn {}
             switch await callback(PaneFileConflict(source: source, destination: destination)) {
             case .skip, .skipAll, .keepBoth, .keepBothAll: return .skipped
-            case .replace, .replaceAll, .replaceAllOlder: return try await transfer(.replace)
+            case .replace, .replaceAll, .replaceAllOlder: policy = .replace
             case .cancelRemaining: throw CancellationError()
             }
         }
+        throw OperationAuthority.Revoked()
     }
 
     private func remotePolicy(_ source: PaneEntryReference, target: PaneEntryReference, callback: ConflictResolver) async throws -> RemoteConflictPolicy {
@@ -1221,11 +1238,14 @@ public struct PaneFileOperations: Sendable {
             var askedAgain = 0
             while true {
                 let approved: LocalFileOperations.EntryVersion? = if case .replacing(let version) = destination { version } else { nil }
-                // From here the staged name belongs to the engine, unless it hands it back.
-                ownsStaged = false
-                let installation = try localEngine.install(staged, at: target, replacing: approved)
-                if installation == .installed { return .completed }
-                ownsStaged = true
+                var installation = LocalFileOperations.Installation.nameTaken
+                if try mayReplace(approved, at: target) {
+                    // From here the staged name belongs to the engine, unless it hands it back.
+                    ownsStaged = false
+                    installation = try localEngine.install(staged, at: target, replacing: approved)
+                    if installation == .installed { return .completed }
+                    ownsStaged = true
+                }
                 if installation == .destinationChanged {
                     guard askedAgain < LocalFileOperations.repeatedQuestions else {
                         throw LocalFileOperations.destinationChanged(target, askedAgain: askedAgain)
@@ -1243,6 +1263,19 @@ public struct PaneFileOperations: Sendable {
         } catch {
             throw ownsStaged ? LocalFileOperations.discarding(staged, after: error) : error
         }
+    }
+
+    /// Asked immediately before a local file is replaced on an Overwrite answer (`existing` is
+    /// that file; nil when nothing is replaced, which is the transfer finishing). In an
+    /// automation API operation the answer can have lost what it rested on while the data
+    /// arrived: the operation must still be allowed to change files, or it stops here; and an
+    /// answer its policy gave must still be one it may give, or false is returned and the
+    /// conflict is asked again.
+    private func mayReplace(_ existing: LocalFileOperations.EntryVersion?, at target: URL) throws -> Bool {
+        guard existing != nil else { return true }
+        do { try OperationAuthority.confirmReplacement(of: target.path) }
+        catch is OperationAuthority.AnswerWithdrawn { return false }
+        return true
     }
 
     /// The remote source of a move, set aside under a name this operation chose.
@@ -1311,6 +1344,7 @@ public struct PaneFileOperations: Sendable {
     /// deleted gets its name back. The delete runs outside the operation's task, like the rename.
     private func removeClaimedSource(_ claim: RemoteClaim) async throws {
         do {
+            try OperationAuthority.current?.requireFileChanges()
             if let listed = claim.listed, let current = try await remoteEntry(claim.stagedPath, fileSystem: claim.fileSystem),
                current.isDirectory != listed.isDirectory || current.isSymlink != listed.isSymlink
                 || current.size != listed.size || current.modified != listed.modified {
@@ -1476,6 +1510,7 @@ private extension PaneFileOperations {
         var completed = 0, skipped = 0
         func upload(_ item: URL, to remotePath: String, isRoot: Bool) async throws {
             try Task.checkCancellation()
+            try OperationAuthority.current?.requireFileChanges()
             var info = stat()
             guard lstat(item.path, &info) == 0 else {
                 throw PaneOperationFailure.failed(String(localized: "Extracted staging path is missing", bundle: .main, comment: "Pane operation error."))
@@ -1501,6 +1536,70 @@ private extension PaneFileOperations {
         return (completed, skipped)
     }
 }
+/// Answers the conflicts of one operation: with its policy, with what the user answered for
+/// "all remaining conflicts", or by asking.
+///
+/// The policy answers each conflict when it is found and its answer is never remembered, so an
+/// automation API operation's `overwrite` is used only while "Allow destructive operations
+/// without confirmation" is still on at that conflict; after that the user is asked. An "apply
+/// to all" Overwrite the user gave while that switch was on does not outlast it either.
+private final class ConflictAnswers: @unchecked Sendable {
+    private let policy: PaneConflictPolicy
+    private let authority: OperationAuthority?
+    private let ask: PaneFileOperations.ConflictResolver
+    private let memory = ConflictDecisionMemory()
+    private let lock = NSLock()
+    private var hadUnattended: Bool
+
+    init(policy: PaneConflictPolicy, authority: OperationAuthority?, ask: @escaping PaneFileOperations.ConflictResolver) {
+        self.policy = policy
+        self.authority = authority
+        self.ask = ask
+        hadUnattended = authority?.mayActUnattended() ?? false
+    }
+
+    func resolve(_ conflict: PaneFileConflict) async -> ConflictResolution {
+        if lostUnattended() { memory.forgetOverwrite() }
+        return await memory.resolve(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: conflict.allowsKeepBoth,
+                                    sourceInfo: conflict.sourceInfo, destinationInfo: conflict.destinationInfo,
+                                    askingAgain: conflict.isAskedAgain) {
+            // The policy answers a conflict as it is found. One whose destination changed after
+            // that answer is the user's to decide: nobody chose to replace what is there now.
+            if !conflict.isAskedAgain, let answer = self.policyAnswer(for: conflict) { return answer }
+            let answer = await self.ask(conflict)
+            self.authority?.noteUserAnswer(for: OperationAuthority.key(for: conflict.destination))
+            return answer
+        }
+    }
+
+    /// Whether unattended overwriting was allowed when this was last asked and is not any more.
+    private func lostUnattended() -> Bool {
+        guard let authority else { return false }
+        let allowed = authority.mayActUnattended()
+        lock.lock()
+        defer { lock.unlock() }
+        defer { hadUnattended = allowed }
+        return hadUnattended && !allowed
+    }
+
+    /// The policy's answer for this one conflict, or nil when the user must be asked.
+    private func policyAnswer(for conflict: PaneFileConflict) -> ConflictResolution? {
+        switch policy.presetResolution(isTypeMismatch: !conflict.canOverwrite, allowsKeepBoth: conflict.allowsKeepBoth) {
+        case nil: return nil
+        case .skipAll?: return .skip
+        case .keepBothAll?: return .keepBoth
+        case .replaceAll?, .replaceAllOlder?:
+            // Without the user, and so only while that is still allowed.
+            guard authority?.mayActUnattended() ?? true else { return nil }
+            if policy == .overwriteOlder,
+               ConflictDecisionMemory.sourceIsNewer(conflict.sourceInfo, conflict.destinationInfo) != true { return .skip }
+            authority?.noteUnattendedAnswer(for: OperationAuthority.key(for: conflict.destination))
+            return .replace
+        case let other?: return other
+        }
+    }
+}
+
 private enum PaneOperationFailure: Error, LocalizedError {
     case unsupported(String), failed(String)
     var errorDescription: String? { switch self { case .unsupported(let value), .failed(let value): value } }

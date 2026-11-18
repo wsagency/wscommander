@@ -24,8 +24,9 @@ public actor PaneOperationQueue {
         var report: PaneOperationReport?
         var speedEstimator = TransferSpeedEstimator()
         var task: Task<Void, Never>?
-        /// See `enqueue(_:id:mayStart:)`.
+        /// See `enqueue(_:id:mayStart:authority:)`.
         var mayStart: (@Sendable () -> Bool)?
+        var authority: OperationAuthority?
     }
     private var entries: [Entry] = []
     private let executor: PaneFileOperations
@@ -58,7 +59,11 @@ public actor PaneOperationQueue {
     /// `mayStart` is asked immediately before the operation starts, however long it waited: an
     /// operation it refuses ends as cancelled without running. Automation API operations pass
     /// the check of the switches they were allowed under, which the user may turn off meanwhile.
-    @discardableResult public func enqueue(_ operation: PaneOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil) -> UUID {
+    /// `authority` is what the operation may still do once it runs, asked before each later
+    /// change (`OperationAuthority`); an operation with a start permission and no authority of
+    /// its own stops before its next change when that permission no longer holds.
+    @discardableResult public func enqueue(_ operation: PaneOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil,
+                                           authority: OperationAuthority? = nil) -> UUID {
         if let admission {
             if !observesAdmission {
                 observesAdmission = true
@@ -70,6 +75,7 @@ public actor PaneOperationQueue {
         var entry = Entry(id: id, operation: operation, gate: ProgressGate(paused: paused, initialProgress: progress))
         entry.speedEstimator = TransferSpeedEstimator(clock: clock)
         entry.mayStart = mayStart
+        entry.authority = authority ?? mayStart.map(OperationAuthority.init(holds:))
         entries.append(entry)
         startNext(); return id
     }
@@ -166,10 +172,13 @@ public actor PaneOperationQueue {
         let id = entries[index].id; activeID = id; entries[index].state = .running
         let gate = entries[index].gate, operation = entries[index].operation
         let executor = self.executor, resolve = resolveConflict, confirm = confirmUnconfirmedName
+        let authority = entries[index].authority
         onOperationStarted(id)
         entries[index].task = Task { [self] in
-            let report = await executor.perform(operation, resolveConflict: resolve, confirmUnconfirmedName: confirm) {
-                _ = gate.recordIfPermitted($0)
+            let report = await OperationAuthority.$current.withValue(authority) {
+                await executor.perform(operation, resolveConflict: resolve, confirmUnconfirmedName: confirm) {
+                    _ = gate.recordIfPermitted($0)
+                }
             }
             finish(report, id: id)
         }

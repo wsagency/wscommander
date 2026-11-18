@@ -245,6 +245,8 @@ public actor FTPClient: RemoteFileSystem {
                 }
                 try await publishStagedFile(stagingPath, as: path)
             } else {
+                // The data has arrived; an automation API operation asks before an existing file goes.
+                if current != .unused { try OperationAuthority.confirmReplacement(of: path) }
                 switch current {
                 case .unused:
                     try await publishStagedFile(stagingPath, as: path)
@@ -747,7 +749,7 @@ public actor FTPClient: RemoteFileSystem {
     }
 
     private static func normalized(_ error: Error, path: String) -> Error {
-        if error is CancellationError {
+        if error is CancellationError || error is OperationAuthority.Revoked || error is OperationAuthority.AnswerWithdrawn {
             return error
         }
         if Task.isCancelled {

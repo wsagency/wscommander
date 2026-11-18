@@ -1967,11 +1967,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
     /// `presentsSummary: false` (automation API operations) reports through the pane status only.
-    /// `mayStart` (automation API operations) is asked again before the queue starts the operation.
+    /// `mayStart` (automation API operations) is asked again before the queue starts the operation,
+    /// and `authority` before each later change the running operation makes.
     func run(_ operation: PaneOperation, presentsSummary: Bool = true, mayStart: (@Sendable () -> Bool)? = nil,
+             authority: OperationAuthority? = nil,
              afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
         let operation = operation.withSettings(settingsCoordinator.settings.operations)
-        operationPresenter.run(operation, in: window, mayStart: mayStart) { [weak self] report in
+        operationPresenter.run(operation, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
             guard let self else { return }
             leftPane.refresh()
             rightPane.refresh()
@@ -2011,9 +2013,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
 
     func run(_ operation: FileOperation, id: UUID = UUID(), presentsSummary: Bool = true,
-             mayStart: (@Sendable () -> Bool)? = nil,
+             mayStart: (@Sendable () -> Bool)? = nil, authority: OperationAuthority? = nil,
              afterRefresh: (() -> Void)? = nil, onReport: ((FileOperationReport) -> Void)? = nil) {
-        operationPresenter.run(operation, id: id, in: window, mayStart: mayStart) { [weak self] report in
+        operationPresenter.run(operation, id: id, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
             guard let self else { return }
             leftPane.refresh()
             rightPane.refresh()
