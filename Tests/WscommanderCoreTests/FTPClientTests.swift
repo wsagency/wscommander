@@ -331,6 +331,41 @@ final class FTPClientTests: XCTestCase {
         }
     }
 
+    /// An automation API upload whose `overwrite` policy answered before the transfer asks again
+    /// before the server's file is moved aside, when unattended overwriting was turned off while
+    /// the data was sent. Skip keeps the file and removes the staged upload.
+    func testAnFTPUploadAsksBeforeItReplacesOnceUnattendedOverwritingIsOff() async throws {
+        let server = try ScriptedFTPServer(supportsMLST: true, files: ["/report.bin": Data("OLD REMOTE".utf8)])
+        let port = try await server.start()
+        defer { server.stop() }
+        let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                              tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        let provider = RemotePaneLocationProvider(profiles: [profile],
+                                                  credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+        let folder = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { if folder.path.hasPrefix("/tmp/wsc-ftp-") { try? FileManager.default.removeItem(at: folder) } }
+        let source = folder.appendingPathComponent("report.bin")
+        try Data(repeating: 0x4e, count: 300_000).write(to: source)
+        let permissions = AutomationPermissionsBox(AutomationPermissions(mutations: true, unattendedDestructive: true))
+        let authority = OperationAuthority(permissions: { permissions.get() })
+        let asked = AskedConflicts()
+
+        let report = await OperationAuthority.$current.withValue(authority) {
+            await PaneFileOperations(remote: provider).perform(
+                PaneOperation.copy([.local(source)], to: .remote(profileID: "profile", path: "/")).withConflictPolicy(.overwrite),
+                resolveConflict: { await asked.add($0); return .skip },
+                progress: { if $0.bytesCopied > 0 { permissions.set(AutomationPermissions(mutations: true)) } })
+        }
+        await provider.disconnect(profileID: "profile")
+
+        let questions = await asked.conflicts
+        XCTAssertEqual(questions.map(\.destination), [remote("/report.bin")], "the file on the server was replaced without a question")
+        XCTAssertEqual(server.file(at: "/report.bin"), Data("OLD REMOTE".utf8))
+        XCTAssertEqual(server.filePaths, ["/report.bin"], "the staged upload stayed: \(server.commands.suffix(6))")
+        XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
+    }
+
     /// The comparing read: the file is retrieved and compared as it arrives, a difference ends
     /// the transfer, and the client goes on working afterwards.
     func testComparingARemoteFileWithALocalOneReadsItWithoutStoringIt() async throws {

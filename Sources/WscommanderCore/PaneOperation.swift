@@ -1034,6 +1034,8 @@ public struct PaneFileOperations: Sendable {
             let target = Self.join(path, sourceURL.lastPathComponent)
             let destination = PaneEntryReference.remote(profileID: id, path: target)
             let policy = try await remotePolicy(source, target: destination, callback: conflict)
+            // The conflict sheet can stay open for long: the permission is asked again after it.
+            try OperationAuthority.current?.requireFileChanges()
             let fs = try await remoteFileSystem(id)
             // A move removes its source afterwards: record it now, before the upload reads it.
             let snapshot = move ? try localEngine.sourceSnapshot(of: sourceURL) : nil
@@ -1054,6 +1056,8 @@ public struct PaneFileOperations: Sendable {
             guard let approval = try await localDestination(target, source: source, conflict: conflict) else {
                 return CopyResult(reference: destination, skipped: true)
             }
+            // The conflict sheet can stay open for long: the permission is asked again after it.
+            try OperationAuthority.current?.requireFileChanges()
             let fs = try await remoteFileSystem(id)
             // A move sets its source aside first and downloads it from there.
             let claim = move ? try await claimRemoteSource(path, fileSystem: fs) : nil

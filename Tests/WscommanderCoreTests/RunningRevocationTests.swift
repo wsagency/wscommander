@@ -166,6 +166,37 @@ final class RunningRevocationTests: XCTestCase {
         }
     }
 
+    /// The same through the real SFTP and FTP clients: the upload's data has arrived under a
+    /// staged name when the switch is turned off, and the file on the server is asked about
+    /// before the staged upload takes its name. Skip keeps it and leaves nothing staged.
+    func testARealUploadAsksBeforeItReplacesOnceTheDestructiveSwitchIsOff() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path), "\(server.path) is unavailable")
+        let served = fixture.root.appendingPathComponent("served", isDirectory: true)
+        try FileManager.default.createDirectory(at: served, withIntermediateDirectories: false)
+        let source = fixture.left.appendingPathComponent("big.bin")
+        try Data(repeating: 65, count: 2 * 1_048_576).write(to: source)
+        try Data("OLD REMOTE".utf8).write(to: served.appendingPathComponent("big.bin"))
+        let profile = RemoteConnectionProfile(id: "srv", host: "127.0.0.1", username: "fixture", protocolKind: .sftp, initialPath: served.path)
+        let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", served.path]))
+        let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+        let upload = PaneOperation.copy([.local(source)], to: .remote(profileID: "srv", path: served.path)).withConflictPolicy(.overwrite)
+
+        for answer in [ConflictResolution.skip, .replace] {
+            permissions.set(everything)
+            let questions = PaneQuestions(), permissions = permissions!, noDestructive = noDestructive
+            let report = await OperationAuthority.$current.withValue(authority()) {
+                await operations.perform(upload, resolveConflict: { questions.answer($0, answer) },
+                                         progress: { if $0.bytesCopied > 0 { permissions.set(noDestructive) } })
+            }
+            XCTAssertEqual(questions.destinations, ["big.bin"], "\(answer)")
+            XCTAssertEqual(report.items.map(\.outcome), [answer == .skip ? .skipped : .completed], "\(answer): \(report.items)")
+            XCTAssertEqual(try Data(contentsOf: served.appendingPathComponent("big.bin")).count, answer == .skip ? 10 : 2 * 1_048_576, "\(answer)")
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: served.path), ["big.bin"], "a staged upload stayed on the server")
+        }
+        await client.disconnect()
+    }
+
     /// "Apply to all" the user chose while unattended overwriting was allowed does not outlast it.
     func testAnApplyToAllOverwriteIsAskedAgainOnceTheDestructiveSwitchIsOff() async throws {
         for name in ["a", "b", "c"] {
