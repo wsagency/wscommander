@@ -111,6 +111,8 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
         guard extractAll ? !chosen.isEmpty : !patterns.isEmpty else {
             return ArchiveExtractionResult(extracted: [], skipped: [])
         }
+        // bsdtar writes by path: an automation API operation does not start it.
+        try PathWritingTool.requireUserOperation(to: .extract, url)
         var arguments = ["-xf", url.path, "-C", destination.path, "--no-same-owner", "--no-same-permissions"]
         if extractAll, entries.contains(where: \.isLatin1FallbackName) {
             arguments.append("--options=hdrcharset=ISO-8859-1")

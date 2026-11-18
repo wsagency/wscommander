@@ -124,6 +124,9 @@ enum ArchiveMutator {
         plan: ArchiveMutationPlan,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveCreationResult {
+        // bsdtar extracts the archive by path, and packs the folder by path: an automation API
+        // operation does neither.
+        try PathWritingTool.requireUserOperation(to: .change, archiveURL)
         // The folder is next to the archive. It is removed afterwards with what was recorded
         // in it; when it stays, the rewrite fails and the error names it.
         let root = stagedURL.deletingLastPathComponent()

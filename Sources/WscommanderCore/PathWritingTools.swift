@@ -1,0 +1,103 @@
+import Darwin
+import Foundation
+
+/// The rule for programs that are given a path to write to: bsdtar extracting an archive, and
+/// an external archiver extracting or changing one.
+///
+/// What such a program writes cannot be recorded as it is created. It is recorded when the
+/// program has exited, by what the archive lists (`StagedEntry.Folder.adopt`), so an entry that
+/// another program puts in the place of one the tool has written, at any time while the tool
+/// runs, is taken for the tool's: it is handed over, or removed. That is not a check followed
+/// by its step; it is open for as long as the tool runs.
+///
+/// **An automation API operation therefore never starts such a program.** It is refused here,
+/// in the statement before the program would be started, with an error that names the archive.
+/// What an API operation may do with archives is what this process does itself, through
+/// descriptors it holds: ZIP and TAR (read, extracted, and rewritten in this process), a
+/// compressed TAR (`CompressedTarReader`), a gzip, xz, or bzip2 stream (written to a file this
+/// process created), and a new compressed TAR or 7z archive that bsdtar writes to its standard
+/// output (`BsdtarArchiveWriter`). Operations the user starts in the app are not asked.
+enum PathWritingTool {
+    /// What an operation was about to do with the archive.
+    enum Use: Sendable { case extract, change }
+
+    /// The refusal: the program was not started, and nothing was created or changed.
+    struct Refused: Error, LocalizedError, Equatable, Sendable {
+        let use: Use
+        let archive: URL
+        var errorDescription: String? { PathWritingTool.refusal(of: use, archive) }
+    }
+
+    /// Set for a task that an automation API operation starts for its work and that does not
+    /// inherit the operation's task-local values (an archive rewrite runs detached).
+    @TaskLocal static var startedByAutomation = false
+
+    /// Whether the running task works for an automation API operation.
+    static var isAutomated: Bool { OperationAuthority.current != nil || startedByAutomation }
+
+    /// Called directly before a program that writes by path would be started for `archive`.
+    static func requireUserOperation(to use: Use, _ archive: URL) throws {
+        guard isAutomated else { return }
+        throw Refused(use: use, archive: archive)
+    }
+
+    static func refusal(of use: Use, _ archive: URL) -> String {
+        let name = archive.lastPathComponent
+        switch use {
+        case .extract:
+            return String(localized: "“\(name)” cannot be extracted through automation: its format is unpacked by a separate program that writes the files itself. Extract it in WS Commander.", bundle: .main, comment: "Operation failure when an automation API operation would need bsdtar or an external archiver to extract an archive by path. The placeholder is the archive's file name.")
+        case .change:
+            return String(localized: "“\(name)” cannot be changed through automation: its format is rewritten by a separate program that writes the files itself. Change it in WS Commander.", bundle: .main, comment: "Operation failure when an automation API operation would need bsdtar or an external archiver to rewrite an archive by path. The placeholder is the archive's file name.")
+        }
+    }
+}
+
+/// A compressed TAR (`.tar.gz`, `.tar.xz`, `.tar.bz2`) read without a program that writes by
+/// path, for automation API operations.
+///
+/// The archive is decompressed into a file this process creates and holds open. That file has
+/// no name by the time the data arrives, so nothing can be put in its place. gzip and bzip2 are
+/// decompressed by `/usr/bin/gzip` and `/usr/bin/bzip2`, whose standard output is that
+/// descriptor; xz is decoded in this process. The TAR in it is then read by `TarArchive`
+/// through the same descriptor, which creates every entry itself and records it.
+struct CompressedTarReader {
+    let archive: TarArchive
+    private let file: FileHandle
+
+    init(url: URL, format: ArchiveFormat) throws {
+        let stream: ArchiveFormat
+        switch format {
+        case .tarGzip: stream = .gzip
+        case .tarXZ: stream = .xz
+        case .tarBzip2: stream = .bzip2
+        default: throw ArchiveProviderError.unsupportedFormat(format.rawValue)
+        }
+        let plain = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-untar-\(UUID().uuidString)")
+        // The file is not an entry of the folder the running task extracts into.
+        let descriptor = try StagedEntry.$recording.withValue(nil) { try StagedEntry.createFile(at: plain).descriptor }
+        let reading = plain.withUnsafeFileSystemRepresentation { $0.map { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) } ?? -1 }
+        // Its name goes while it still holds the file created here; the descriptors keep the file.
+        let isCreated = reading >= 0 && StagedEntry.identity(of: reading) == StagedEntry.identity(of: descriptor)
+        StagedEntry.unlink(plain, createdBy: descriptor)
+        defer { _ = close(descriptor) }
+        guard isCreated else {
+            let code = reading >= 0 ? EIO : errno
+            if reading >= 0 { _ = close(reading) }
+            throw CorePOSIXError(code: code, path: plain.path)
+        }
+        file = FileHandle(fileDescriptor: reading, closeOnDealloc: true)
+        try CompressedStreamArchiveReader.decompress(url, format: stream, into: descriptor)
+        archive = try TarArchive(reading: file, url: url)
+        // Names that are not UTF-8 are extracted by bsdtar only, as a whole archive.
+        guard !archive.entries.contains(where: { $0.path.contains("\u{fffd}") }) else {
+            throw PathWritingTool.Refused(use: .extract, archive: url)
+        }
+    }
+
+    /// Extracts `selected` (nil: everything) into `destination` and records what it creates
+    /// in the folder the running task works for.
+    func extract(_ selected: [TarEntry]?, to destination: URL,
+                 progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws -> ArchiveExtractionResult {
+        try archive.extract(selected, from: file.fileDescriptor, to: destination, conflict: .fail, progress: progress)
+    }
+}

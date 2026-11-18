@@ -844,15 +844,33 @@ public struct PaneFileOperations: Sendable {
         return base.isEmpty ? name : base + "/" + name
     }
 
+    /// A move out of an archive removes the entry afterwards. An automation API operation
+    /// that will be refused that removal (`writableArchiveFormat`) is refused before it
+    /// extracts anything, instead of copying and then keeping the entry.
+    private func requireRemovableEntry(in archiveURL: URL, for move: Bool) async throws {
+        if move, PathWritingTool.isAutomated { _ = try await writableArchiveFormat(at: archiveURL) }
+    }
+
     private func writableArchiveFormat(at archiveURL: URL) async throws -> ArchiveFormat? {
         let cache = ArchiveDirectoryCache()
         let format = try await cache.format(at: archiveURL)
-        guard let backend = try await cache.writableBackend(at: archiveURL), backend.isWritable else {
+        func readOnly() throws -> Error {
             guard let definition = try ArchiveBackendRegistry.shared.definition(for: archiveURL) else {
-                throw PaneOperationFailure.unsupported(String(localized: "This archive format is read-only.", bundle: .main, comment: "Pane operation error."))
+                return PaneOperationFailure.unsupported(String(localized: "This archive format is read-only.", bundle: .main, comment: "Pane operation error."))
             }
-            throw ExternalArchiveError.readOnly(definition.displayName)
+            return ExternalArchiveError.readOnly(definition.displayName)
         }
+        // An automation API operation changes only the archives this process rewrites itself,
+        // ZIP and TAR. A compressed TAR and an external archiver's format are rewritten by a
+        // program that writes by path; that is refused here, before anything is asked or
+        // created, and before an archiver is started to list the archive.
+        if PathWritingTool.isAutomated, format != .zip, format != .tar {
+            guard try format?.isModifiable == true || ArchiveBackendRegistry.shared.definition(for: archiveURL)?.isWritable == true else {
+                throw try readOnly()
+            }
+            throw PathWritingTool.Refused(use: .change, archive: archiveURL)
+        }
+        guard let backend = try await cache.writableBackend(at: archiveURL), backend.isWritable else { throw try readOnly() }
         return format
     }
 
@@ -976,9 +994,15 @@ public struct PaneFileOperations: Sendable {
         let extensionPart = suffix.isEmpty || suffix.utf8.count > 32 ? "" : ".\(suffix)"
         let stagedURL = archiveURL.deletingLastPathComponent()
             .appendingPathComponent(".wscommander-modify-\(UUID().uuidString)\(extensionPart)")
+        // The rewrite runs in a task of its own, which does not have this operation's authority:
+        // it is told that it works for an automation API operation, which starts no program
+        // that writes by path (`PathWritingTool`).
+        let automated = PathWritingTool.isAutomated
         let rewriteTask = Task.detached(priority: .userInitiated) {
-            try backend.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
-                                plan: plan, progress: progress)
+            try PathWritingTool.$startedByAutomation.withValue(automated) {
+                try backend.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
+                                    plan: plan, progress: progress)
+            }
         }
         /// The rewritten archive as it was created; only that file is published or removed.
         var staged: StagedEntry.Identity?
@@ -1133,6 +1157,7 @@ public struct PaneFileOperations: Sendable {
             // The entries are extracted from this version of the archive file; a move removes
             // them from the archive only while it is still this version.
             let version = try ArchiveVersion(of: archiveURL)
+            try await requireRemovableEntry(in: archiveURL, for: move)
             let staging = folder.appendingPathComponent(".wscommander-extract-\(UUID().uuidString)",
                                                         isDirectory: true)
             return try await usingStaging(staging, protecting: protectedLocations) { extraction in
@@ -1173,6 +1198,7 @@ public struct PaneFileOperations: Sendable {
             }
         case (.archive(let archiveURL, let path), .remote(let id, let remotePath)):
             let version = try ArchiveVersion(of: archiveURL)
+            try await requireRemovableEntry(in: archiveURL, for: move)
             let staging = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
             return try await usingStaging(staging, protecting: protectedLocations) { extraction in
@@ -1563,7 +1589,28 @@ private extension PaneFileOperations {
                 throw ProcessGroupRunnerError.failed(String(localized: "Compressed stream entry not found: \(path)", bundle: .main, comment: "Pane operation error."))
             }
             _ = try archive.extract(selected, to: staging, conflict: .fail, progress: progress)
+        case let format? where PathWritingTool.isAutomated && [.tarGzip, .tarXZ, .tarBzip2].contains(format):
+            // An automation API operation does not start bsdtar to extract by path: the
+            // archive is decompressed into a file this process holds, and read from there.
+            let reader = try CompressedTarReader(url: archiveURL, format: format)
+            let selected = selectArchiveEntries(
+                reader.archive.entries, path: path, mask: options.fileMask,
+                entryPath: { $0.path }, isDirectory: { $0.isDirectory }
+            )
+            let mask = options.fileMask.trimmingCharacters(in: .whitespacesAndNewlines)
+            let whole = path.isEmpty && (mask.isEmpty || mask == "*")
+            guard whole || !selected.isEmpty else {
+                throw ProcessGroupRunnerError.failed(String(localized: "Archive entry not found: \(path)", bundle: .main, comment: "Pane operation error."))
+            }
+            _ = try reader.extract(whole ? nil : selected, to: staging, progress: progress)
         default:
+            // Every other format but ZIP and TAR is unpacked by bsdtar or an external archiver,
+            // by path. An automation API operation is refused before one is started, also to
+            // list the archive.
+            if PathWritingTool.isAutomated, format != .zip, format != .tar,
+               try format != nil || ArchiveBackendRegistry.shared.definition(for: archiveURL) != nil {
+                throw PathWritingTool.Refused(use: .extract, archive: archiveURL)
+            }
             guard let archive = try await cache.backend(at: archiveURL) else {
                 throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
             }

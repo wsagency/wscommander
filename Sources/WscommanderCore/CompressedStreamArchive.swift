@@ -92,18 +92,56 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
         }
     }
 
+    /// Decompresses the gzip, xz, or bzip2 stream at `url` into the file `descriptor` holds
+    /// open, which the caller created. gzip and bzip2 are decompressed by the system's tools,
+    /// whose standard output is that descriptor; xz is decoded in this process. Nothing is
+    /// written by a path.
+    static func decompress(_ url: URL, format: ArchiveFormat, into descriptor: Int32) throws {
+        switch format {
+        case .xz:
+            _ = try decodeXZ(url, into: descriptor, outputPath: url.path, path: url.lastPathComponent, progress: nil,
+                             requiringOneStream: true)
+        case .gzip, .bzip2:
+            let tool = format == .gzip ? "/usr/bin/gzip" : "/usr/bin/bzip2"
+            guard FileManager.default.isExecutableFile(atPath: tool) else {
+                throw ArchiveProviderError.unsupportedFormat(format.rawValue)
+            }
+            let run = try ProcessGroupRunner.runToDescriptor(executable: tool, arguments: ["-dc", "--", url.path], output: descriptor)
+            let message = String(decoding: run.standardError, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            // bsdtar pads an archive it writes to its standard output with zero bytes. gzip
+            // decompresses the stream, says that it ignored what follows it, and exits with 2.
+            let ignoredPadding = format == .gzip && run.exitStatus == 2 && message.hasSuffix("trailing garbage ignored")
+            guard run.exitStatus == 0 || ignoredPadding, !run.timedOut else {
+                throw ArchiveError.invalidArchive(message.isEmpty ? "\(format.rawValue) decoding failed" : message)
+            }
+        default:
+            throw ArchiveProviderError.unsupportedFormat(format.rawValue)
+        }
+    }
+
     private func decodeXZ(
         to output: URL,
         path: String,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> UInt64 {
-        let inputDescriptor = open(url.path, O_RDONLY)
-        guard inputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
-        defer { _ = close(inputDescriptor) }
         let outputDescriptor = open(output.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard outputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: output.path) }
         defer { _ = close(outputDescriptor) }
         StagedEntry.created(StagedEntry.identity(of: outputDescriptor))
+        return try Self.decodeXZ(url, into: outputDescriptor, outputPath: output.path, path: path, progress: progress)
+    }
+
+    private static func decodeXZ(
+        _ url: URL,
+        into outputDescriptor: Int32,
+        outputPath: String,
+        path: String,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)?,
+        requiringOneStream: Bool = false
+    ) throws -> UInt64 {
+        let inputDescriptor = open(url.path, O_RDONLY)
+        guard inputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        defer { _ = close(inputDescriptor) }
 
         let bufferSize = 64 * 1024
         let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
@@ -153,7 +191,7 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
                     let count = Darwin.write(outputDescriptor, outputBuffer.advanced(by: offset), produced - offset)
                     if count < 0 {
                         if errno == EINTR { continue }
-                        throw CorePOSIXError(code: errno, path: output.path)
+                        throw CorePOSIXError(code: errno, path: outputPath)
                     }
                     guard count > 0 else { throw ArchiveError.invalidArchive("xz output write made no progress") }
                     offset += count
@@ -167,6 +205,23 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
                 throw ArchiveError.invalidArchive("xz decoding failed")
             } else if stream.src_size == previousSourceSize && produced == 0 {
                 throw ArchiveError.invalidArchive(inputFinished ? "truncated xz stream" : "xz decoder made no progress")
+            }
+        }
+        // The decoder stops at the end of the first stream. What follows it may only be
+        // padding: a second stream would be left out without a word.
+        if requiringOneStream {
+            var rest = UnsafeBufferPointer(start: stream.src_ptr, count: stream.src_size)
+            while true {
+                guard rest.allSatisfy({ $0 == 0 }) else {
+                    throw ArchiveError.invalidArchive("the xz file has more than one stream")
+                }
+                let count = Darwin.read(inputDescriptor, inputBuffer, bufferSize)
+                if count < 0 {
+                    if errno == EINTR { rest = UnsafeBufferPointer(start: nil, count: 0); continue }
+                    throw CorePOSIXError(code: errno, path: url.path)
+                }
+                if count == 0 { break }
+                rest = UnsafeBufferPointer(start: UnsafePointer(inputBuffer), count: count)
             }
         }
         return outputBytes

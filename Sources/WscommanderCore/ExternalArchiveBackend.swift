@@ -87,6 +87,8 @@ struct ExternalArchiveBackend: ArchiveBackend {
     func extract(paths: [String]?, to destination: URL, conflict: ArchiveConflictPolicy,
                  progress: (@Sendable (String, UInt64, UInt64) -> Void)?,
                  fileManager: FileManager) throws -> ArchiveExtractionResult {
+        // The archiver writes by path: an automation API operation does not start it.
+        try PathWritingTool.requireUserOperation(to: .extract, archiveURL)
         let selected = paths.map { Array(Set($0.map { $0.hasSuffix("/") ? String($0.dropLast()) : $0 })).sorted() }
         guard (selected ?? []).allSatisfy(Self.safeRelativePath) else {
             throw ExternalArchiveError.unsafePath("selected path")
@@ -184,6 +186,8 @@ struct ExternalArchiveBackend: ArchiveBackend {
         guard definition.templates.add != nil, definition.templates.delete != nil else {
             throw ExternalArchiveError.readOnly(definition.displayName)
         }
+        // The archiver changes a copy of the archive by its path: an automation API operation does not start it.
+        try PathWritingTool.requireUserOperation(to: .change, archiveURL)
         let output = try StagedEntry.Workshop(for: stagedURL)
         var result: ArchiveCreationResult
         do {

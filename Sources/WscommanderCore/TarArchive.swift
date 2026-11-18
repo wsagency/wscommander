@@ -64,6 +64,15 @@ public struct TarArchive: Sendable {
         entries = try Self.readEntries(from: handle, size: archiveSize)
     }
 
+    /// Indexes the TAR in a file the caller holds open. `url` only names it; nothing is read
+    /// by that path, and the entries are extracted through the same descriptor
+    /// (`extract(_:from:to:conflict:progress:)`).
+    init(reading handle: FileHandle, url: URL) throws {
+        self.url = url
+        archiveSize = try handle.seekToEnd()
+        entries = try Self.readEntries(from: handle, size: archiveSize)
+    }
+
     public func children(of path: String) -> [TarEntry] {
         let prefix = path.isEmpty ? "" : path.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/"
         var immediate: [String: TarEntry] = [:]
@@ -88,15 +97,27 @@ public struct TarArchive: Sendable {
         conflict: ArchiveConflictPolicy,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveExtractionResult {
+        let sourceDescriptor = open(url.path, O_RDONLY | O_CLOEXEC)
+        guard sourceDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        defer { _ = close(sourceDescriptor) }
+        return try extract(selected, from: sourceDescriptor, to: destination, conflict: conflict, progress: progress)
+    }
+
+    /// Extracts from the archive file `sourceDescriptor` holds open, which is the file the
+    /// entries were indexed from.
+    func extract(
+        _ selected: [TarEntry]?,
+        from sourceDescriptor: Int32,
+        to destination: URL,
+        conflict: ArchiveConflictPolicy,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)?
+    ) throws -> ArchiveExtractionResult {
         let chosen = selected ?? entries
         try ArchiveStagingDirectory.prepare(destination)
         let root = destination.standardizedFileURL
         var extracted: [String] = []
         var skipped: [String] = []
         var seen = Set<String>()
-        let sourceDescriptor = open(url.path, O_RDONLY | O_CLOEXEC)
-        guard sourceDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
-        defer { _ = close(sourceDescriptor) }
 
         for entry in chosen {
             try Task.checkCancellation()

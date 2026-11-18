@@ -338,9 +338,16 @@ final class AutomationController: AutomationHost {
         switch submission {
         case .pane(let operation):
             sources = operation.sources
-            if case .archive(let archiveURL, _)? = operation.destination, operation.kind != .extractFromArchive,
-               (try? ArchiveFormat.detect(at: archiveURL))?.isModifiable != true {
-                throw AutomationError(.unsupportedLocation, "\(archiveURL.lastPathComponent) is a read-only archive format.")
+            if case .archive(let archiveURL, _)? = operation.destination, operation.kind != .extractFromArchive {
+                let format = try? ArchiveFormat.detect(at: archiveURL)
+                guard format?.isModifiable == true else {
+                    throw AutomationError(.unsupportedLocation, "\(archiveURL.lastPathComponent) is a read-only archive format.")
+                }
+                // The engine refuses this as well, in the step that would start the program.
+                guard format == .zip || format == .tar else {
+                    throw AutomationError(.unsupportedLocation,
+                        "\(archiveURL.lastPathComponent) cannot be changed through automation: a compressed TAR is rewritten by a separate program that writes the files itself. Only ZIP and TAR archives can be changed through the API.")
+                }
             }
         case .trash(_, let urls, _):
             sources = urls.map(PaneEntryReference.local)
