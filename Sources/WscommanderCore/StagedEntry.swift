@@ -363,6 +363,14 @@ enum StagedEntry {
         recordTree(named: name, in: parent, device: info.st_dev, into: contents)
     }
 
+    /// The same for the entry at `url`.
+    static func recordTree(at url: URL, into contents: Manifest) {
+        let parent = openFolder(url.deletingLastPathComponent(), followingLinks: true)
+        guard parent >= 0 else { return }
+        defer { _ = close(parent) }
+        recordTree(named: url.lastPathComponent, in: parent, into: contents)
+    }
+
     private static func recordTree(named name: String, in parent: Int32, device: dev_t, into contents: Manifest) {
         var info = stat()
         guard name.withCString({ fstatat(parent, $0, &info, AT_SYMLINK_NOFOLLOW) }) == 0, info.st_dev == device else { return }

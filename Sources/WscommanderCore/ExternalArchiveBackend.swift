@@ -467,6 +467,9 @@ struct ExternalArchiveBackend: ArchiveBackend {
                 // What is set aside; only that entry is put back or removed afterwards.
                 let displaced = StagedEntry.identity(at: target)
                 try fileManager.moveItem(at: target, to: backup)
+                // With what is in it when it has been moved aside, if it is a folder.
+                let displacedContents = StagedEntry.Manifest()
+                if StagedEntry.identity(at: backup) == displaced { StagedEntry.recordTree(at: backup, into: displacedContents) }
                 do {
                     try fileManager.moveItem(at: item, to: target)
                 } catch {
@@ -478,7 +481,7 @@ struct ExternalArchiveBackend: ArchiveBackend {
                     try fileManager.moveItem(at: backup, to: target)
                     throw moveError
                 }
-                _ = StagedEntry.remove(backup, created: displaced)
+                _ = StagedEntry.remove(backup, created: displaced, contents: displacedContents)
                 moved.append(relative)
                 return
             }

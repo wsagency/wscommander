@@ -317,8 +317,10 @@ public enum BsdtarArchiveWriter: ArchiveWriter {
         let (descriptor, created) = try StagedEntry.createFile(at: stagedURL, mode: 0o644)
         defer { _ = close(descriptor) }
         do {
-            try ProcessGroupRunner.runToDescriptor(executable: "/usr/bin/tar", arguments: arguments, output: descriptor,
-                                                   errorLimit: 1024 * 1024)
+            // As before, the archive is judged by what was written, not by the tool's exit status.
+            let run = try ProcessGroupRunner.runToDescriptor(executable: "/usr/bin/tar", arguments: arguments, output: descriptor,
+                                                             errorLimit: 1024 * 1024)
+            if run.outputTruncated { throw ProcessGroupRunnerError.outputTooLarge }
             try Task.checkCancellation()
             // The format is read from the file that was written, not from what has its name.
             let written = try StagedEntry.openCreated(stagedURL, created)

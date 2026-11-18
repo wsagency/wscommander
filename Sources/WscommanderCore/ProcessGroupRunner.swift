@@ -74,22 +74,22 @@ enum ProcessGroupRunner {
     ) throws {
         let output = try StagedEntry.createFile(at: outputURL).descriptor
         defer { _ = close(output) }
-        try runToDescriptor(executable: executable, arguments: arguments, output: output, errorLimit: errorLimit)
+        try check(try runToDescriptor(executable: executable, arguments: arguments, output: output, errorLimit: errorLimit))
     }
 
     /// Runs the tool with its standard output in the file `output` holds open. The caller
     /// created that file and keeps the descriptor: what the tool wrote is in that file,
-    /// whatever its name holds by now.
+    /// whatever its name holds by now. Like `runCaptured`, this leaves the exit status to
+    /// the caller.
     static func runToDescriptor(
         executable: String,
         arguments: [String],
         output: Int32,
         errorLimit: Int = 64 * 1024
-    ) throws {
-        let result = try execute(executable: executable, arguments: arguments, workingDirectory: nil,
-                                 timeout: nil, progressResetTimeout: nil, terminationGracePeriod: 0.5,
-                                 outputLimit: 0, errorLimit: errorLimit, output: output)
-        try check(result)
+    ) throws -> ProcessGroupRunnerResult {
+        try execute(executable: executable, arguments: arguments, workingDirectory: nil,
+                    timeout: nil, progressResetTimeout: nil, terminationGracePeriod: 0.5,
+                    outputLimit: 0, errorLimit: errorLimit, output: output)
     }
 
     private static func execute(
