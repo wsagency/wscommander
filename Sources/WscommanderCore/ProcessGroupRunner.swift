@@ -104,34 +104,35 @@ enum ProcessGroupRunner {
         output: Int32?
     ) throws -> ProcessGroupRunnerResult {
         try Task.checkCancellation()
+        // Every descriptor opened here is closed on every way out of this function, from the
+        // statement after the one that opened it. After the spawn the ends the tool reads and
+        // writes are closed, and each end this process reads is handed to its reader, which
+        // closes it.
+        var owned: [Int32] = []
+        defer { closeDescriptors(owned) }
         let stdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
         guard stdin >= 0 else { throw ProcessGroupRunnerError.launch(posixLaunchReason(errno)) }
-        defer { _ = close(stdin) }
+        owned.append(stdin)
         let stdout = output == nil ? try makePipe() : nil
+        if let stdout { owned += [stdout.readDescriptor, stdout.writeDescriptor] }
         let stdoutFile: Int32
         if let output {
             // A copy for the child; the caller keeps its own.
             stdoutFile = fcntl(output, F_DUPFD_CLOEXEC, 0)
             guard stdoutFile >= 0 else { throw ProcessGroupRunnerError.launch(posixLaunchReason(errno)) }
+            owned.append(stdoutFile)
         } else {
             stdoutFile = -1
         }
         let stderr = try makePipe()
-        let stdoutRead = stdout?.readDescriptor ?? -1
+        owned += [stderr.readDescriptor, stderr.writeDescriptor]
         let stdoutWrite = stdout?.writeDescriptor ?? stdoutFile
-        let closeAfterSpawn = [stdin, stdoutRead, stdoutWrite, stderr.readDescriptor, stderr.writeDescriptor]
-        let processID: pid_t
-        do {
-            processID = try spawnProcess(executable: executable, arguments: arguments,
+        let processID = try spawnProcess(executable: executable, arguments: arguments,
                                          stdinDescriptor: stdin, stdoutDescriptor: stdoutWrite,
                                          stderrDescriptor: stderr.writeDescriptor,
-                                         closeInChild: closeAfterSpawn, workingDirectory: workingDirectory)
-        } catch {
-            closeDescriptors(closeAfterSpawn)
-            throw error
-        }
-        if stdoutWrite >= 0 { close(stdoutWrite) }
-        close(stderr.writeDescriptor)
+                                         closeInChild: owned, workingDirectory: workingDirectory)
+        closeDescriptors([stdin, stdoutWrite, stderr.writeDescriptor])
+        owned = []
 
         let stdoutCapture = stdout.map { BoundedPipeCapture(descriptor: $0.readDescriptor, limit: outputLimit) }
         let stderrCapture = BoundedPipeCapture(descriptor: stderr.readDescriptor, limit: errorLimit)
@@ -307,7 +308,7 @@ enum ProcessGroupRunner {
     }
 
     private static func closeDescriptors(_ descriptors: [Int32]) {
-        for descriptor in descriptors { _ = close(descriptor) }
+        for descriptor in descriptors where descriptor >= 0 { _ = close(descriptor) }
     }
 
     private static func decodeExitStatus(_ status: Int32) -> Int32 {
