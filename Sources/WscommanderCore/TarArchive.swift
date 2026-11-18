@@ -163,8 +163,13 @@ public struct TarArchive: Sendable {
                 StagedEntry.unlink(target, createdBy: outputDescriptor)
                 throw error
             }
+            // The time is set through the descriptor that created the file. Its path may hold
+            // another entry by now, a symbolic link among them, whose time a call by path would change.
             if let date = entry.modificationDate {
-                try? FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: target.path)
+                let whole = date.timeIntervalSince1970.rounded(.down)
+                let modified = timespec(tv_sec: Int(whole), tv_nsec: Int((date.timeIntervalSince1970 - whole) * 1_000_000_000))
+                var times = [timespec(tv_sec: 0, tv_nsec: Int(UTIME_OMIT)), modified]
+                _ = futimens(outputDescriptor, &times)
             }
             extracted.append(entry.path)
         }
