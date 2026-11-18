@@ -369,13 +369,12 @@ public actor RemotePaneSessionRegistry {
     private var creationWaiters: [Int: [Int: CheckedContinuation<any RemoteFileSystem, Error>]] = [:]
     private var nextWaiterID = 0
     public init() {}
-    /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected
-    /// or its last Connect failed. `reconnect` is the explicit Connect path (`connect`) that lifts that.
+    /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected,
+    /// its last Connect failed, or a Connect is under way. Only `connect` lifts that, and only when it got in.
     /// The returned session is valid until the next disconnect of the profile; callers may hold it across awaits.
     /// Concurrent lookups share one creation, so a profile has at most one session per connection generation.
-    public func session(profileID: String, profile: RemoteConnectionProfile, factory: @escaping RemotePaneLocationProvider.FileSystemFactory,
-                        reconnect: Bool = false) async throws -> any RemoteFileSystem {
-        if reconnect { disconnectedProfiles.remove(profileID) }
+    public func session(profileID: String, profile: RemoteConnectionProfile,
+                        factory: @escaping RemotePaneLocationProvider.FileSystemFactory) async throws -> any RemoteFileSystem {
         guard !disconnectedProfiles.contains(profileID) else { throw Self.disconnectedError }
         if let session = sessions[profileID] { return session }
         let epoch = disconnectEpochs[profileID, default: 0]
@@ -403,34 +402,80 @@ public actor RemotePaneSessionRegistry {
             Task { await self.cancelWaiter(waiterID, of: creationID) }
         }
     }
-    /// The explicit Connect. It lifts a previous Disconnect, and the profile counts as connected
-    /// only when the first listing worked: the clients open their transport on their first
-    /// call, so a session that was merely created has connected to nothing. A Connect that
+    /// A Connect that has not got in yet, with the session it made once it has one.
+    private struct ConnectAttempt {
+        let id: Int
+        var session: RemotePaneSession?
+    }
+    /// The Connect under way per profile. The session it works with is its own until its first
+    /// listing has succeeded: no lookup is given it before that.
+    private var connecting: [String: ConnectAttempt] = [:]
+    private var nextConnectID = 0
+
+    /// The explicit Connect. It lifts a previous Disconnect, and only when it gets in: the
+    /// clients open their transport on their first call, so a session that was merely created
+    /// has connected to nothing. Until the first listing has worked, the session belongs to
+    /// this Connect alone. The profile stays "connecting" and refuses every lookup, which
+    /// includes an operation that was queued before a Disconnect and is resumed now: it would
+    /// otherwise change the server through a connection the user did not get. A Connect that
     /// fails (no client, a refused password, an unknown host key, a cancelled dialog) closes
-    /// the session it made and leaves the profile disconnected. Otherwise every later lookup,
-    /// which includes an operation that was queued before a Disconnect and is resumed now,
-    /// would get that session and open a connection the user did not get.
+    /// the session it made, and only that one, and leaves the profile disconnected. A Connect
+    /// that a Disconnect or a later Connect overtook closes its own session and changes nothing
+    /// else: the profile's state and session are the later one's.
     public func connect(profileID: String, profile: RemoteConnectionProfile,
                         factory: @escaping RemotePaneLocationProvider.FileSystemFactory) async throws {
-        let hadSession = sessions[profileID] != nil
+        // A session that is there, or that a lookup is creating, is other work's: the listing
+        // goes through it. One that was there before this Connect stays when the listing fails.
+        if !disconnectedProfiles.contains(profileID), sessions[profileID] != nil || creations[profileID] != nil {
+            let hadSession = sessions[profileID] != nil
+            let session = try await session(profileID: profileID, profile: profile, factory: factory)
+            do {
+                _ = try await session.list(path: profile.initialPath)
+            } catch {
+                if !hadSession, let made = session as? RemotePaneSession { await connectFailed(profileID: profileID, session: made, error: error) }
+                throw error
+            }
+            return
+        }
+        nextConnectID += 1
+        let attempt = nextConnectID
+        connecting[profileID]?.session?.invalidate()
+        connecting[profileID] = ConnectAttempt(id: attempt)
+        disconnectedProfiles.insert(profileID)
+        states[profileID] = .connecting
+        var made: RemotePaneSession?
         do {
-            let session = try await session(profileID: profileID, profile: profile, factory: factory, reconnect: true)
+            let session = RemotePaneSession(try await factory(profile))
+            made = session
+            guard connecting[profileID]?.id == attempt else { throw Self.disconnectedError }
+            connecting[profileID]?.session = session
             _ = try await session.list(path: profile.initialPath)
+            guard connecting[profileID]?.id == attempt else { throw Self.disconnectedError }
+            connecting[profileID] = nil
+            disconnectedProfiles.remove(profileID)
+            sessions[profileID] = session
+            states[profileID] = .connected
         } catch {
-            // A session that was there before this Connect is other work's, and stays.
-            if !hadSession { await connectFailed(profileID: profileID, error: error) }
+            if connecting[profileID]?.id == attempt {
+                connecting[profileID] = nil
+                states[profileID] = .failed(error.localizedDescription)
+            }
+            made?.invalidate()
+            await made?.closeWhenIdle()
             throw error
         }
     }
-    private func connectFailed(profileID: String, error: Error) async {
-        let session = sessions.removeValue(forKey: profileID)
-        let wasDisconnected = !disconnectedProfiles.insert(profileID).inserted
-        // A Disconnect that ran meanwhile has already ended this generation.
-        guard session != nil || !wasDisconnected else { return }
-        session?.invalidate()
-        disconnectEpochs[profileID, default: 0] += 1
-        states[profileID] = .failed(error.localizedDescription)
-        await session?.closeWhenIdle()
+    /// Ends the generation of `session`, which a Connect's failed listing went through, when it
+    /// is still the profile's session. A session that took its place meanwhile is not touched.
+    private func connectFailed(profileID: String, session: RemotePaneSession, error: Error) async {
+        if sessions[profileID] === session {
+            sessions[profileID] = nil
+            disconnectedProfiles.insert(profileID)
+            disconnectEpochs[profileID, default: 0] += 1
+            states[profileID] = .failed(error.localizedDescription)
+        }
+        session.invalidate()
+        await session.closeWhenIdle()
     }
     private func cancelWaiter(_ waiterID: Int, of creationID: Int) {
         creationWaiters[creationID]?.removeValue(forKey: waiterID)?.resume(throwing: CancellationError())
@@ -476,6 +521,8 @@ public actor RemotePaneSessionRegistry {
         // and end the session's generation so callers still holding it cannot reopen its transport.
         let session = sessions.removeValue(forKey: profileID)
         session?.invalidate()
+        // A Connect under way is overtaken: its session takes no further call, and that Connect closes it.
+        connecting.removeValue(forKey: profileID)?.session?.invalidate()
         states[profileID] = .disconnected
         disconnectedProfiles.insert(profileID)
         disconnectEpochs[profileID, default: 0] += 1
