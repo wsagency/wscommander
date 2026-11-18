@@ -1402,6 +1402,13 @@ public struct LocalFileOperations: FileOperations {
         return SourceSnapshot(entry: try snapshotEntry(named: source.lastPathComponent, in: parent, url: source))
     }
 
+    /// Whether `source` is still the entry `snapshot` recorded, with the size and the
+    /// modification and change times it had then. Folders are not looked into.
+    func isUnchanged(_ source: URL, since snapshot: SourceSnapshot) -> Bool {
+        guard let current = try? fileStat(source) else { return false }
+        return sameIdentity(current, snapshot.entry.info) && sameContentVersion(current, snapshot.entry.info)
+    }
+
     private func snapshotEntry(named name: String, in parent: Int32, url: URL) throws -> CopiedEntry {
         var info = stat()
         var entry = CopiedEntry(info: try statAt(parent, name: name, path: url.path, into: &info))

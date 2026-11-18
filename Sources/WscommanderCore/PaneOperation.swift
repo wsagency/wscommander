@@ -175,7 +175,13 @@ public struct PaneUnconfirmedName: Sendable, Equatable {
     }
 }
 
-public enum PaneOperationOutcome: Sendable, Equatable { case completed, skipped, failed(String), cancelled, unsupported(String) }
+public enum PaneOperationOutcome: Sendable, Equatable {
+    case completed, skipped, failed(String), cancelled, unsupported(String)
+    /// A move that copied the item and kept its source, with the sentence that says why: the
+    /// destination is a server that computes no digest of a file, so nothing shows that the
+    /// upload is what is there. The copy is in place, and the operation goes on with its next item.
+    case copied(String)
+}
 public struct PaneOperationItemResult: Sendable, Equatable {
     public let source: PaneEntryReference?
     public let destination: PaneEntryReference?
@@ -546,6 +552,9 @@ public struct PaneFileOperations: Sendable {
                     }
                     if target.skipped {
                         results.append(.init(source: source, destination: nil, outcome: .skipped))
+                    } else if case .move = operation.kind, let kept = target.sourceKept {
+                        // The move only copied: the source stays, and the item says so.
+                        results.append(.init(source: source, destination: target.reference, outcome: .copied(kept)))
                     } else {
                         if case .move = operation.kind, !target.sourceHandled, target.fullyTransferred {
                             // Cross-provider moves are copy-then-delete; the source is removed only after a
@@ -1063,6 +1072,9 @@ public struct PaneFileOperations: Sendable {
         /// entry only from the archive file in the version it was extracted from, local entries
         /// only while they are unchanged since they were recorded before the copy.
         var removeSource: (@Sendable () async throws -> Void)?
+        /// Set for a move that only copied, with the sentence that says why the source is
+        /// kept (`uploadedCopyKeepsSource`). Nothing is removed then.
+        var sourceKept: String?
     }
     private func configuredLocalOperations(_ settings: OperationSettings, reserving names: Set<String> = [],
                                            protecting protectedLocations: ProtectedLocations? = nil) -> any FileOperations {
@@ -1138,9 +1150,17 @@ public struct PaneFileOperations: Sendable {
                !(try await localFileMatchesRemote(sourceURL, path: out.path, fileSystem: fs)) {
                 throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote copy.", bundle: .main, comment: "Pane operation error."))
             }
+            // A move removes its source only on the server's digest of what is under the name
+            // now. That comparison reads the source, whose path may name something else by now.
+            var kept: String?
+            if move, out.outcome == .completed {
+                try protectedLocations?.validate(sourceURL)
+                kept = try await uploadedCopyKeepsSource(sourceURL, at: out.path, named: sourceURL.lastPathComponent,
+                                                         unchangedSince: snapshot, fileSystem: fs)
+            }
             return CopyResult(reference: .remote(profileID: id, path: out.path), skipped: out.outcome == .skipped, removeSource: snapshot.map { snapshot in
                 { @Sendable in try removeLocalSource(sourceURL, unchangedSince: snapshot, protecting: protectedLocations) }
-            })
+            }, sourceKept: kept)
         case (.remote(let id, let path), .local(let folder)):
             let target = folder.appendingPathComponent((path as NSString).lastPathComponent)
             let destination = PaneEntryReference.local(target)
@@ -1228,12 +1248,15 @@ public struct PaneFileOperations: Sendable {
                 // Only what the extraction put in the folder is uploaded.
                 let uploaded = try await StagedEntry.$delivering.withValue(extraction) {
                     try await uploadTree(root, to: targetPath, profileID: id, source: source, settings: settings,
-                                         createRoot: !path.isEmpty, conflict: conflict, progress: progress)
+                                         createRoot: !path.isEmpty, forMove: move, conflict: conflict, progress: progress)
                 }
                 // A file left out after a skipped conflict was not uploaded, so a move keeps the entry.
+                // So does a move whose uploads the server gives no digest of: it only copied.
+                let name = path.isEmpty ? archiveURL.lastPathComponent : (path as NSString).lastPathComponent
                 return CopyResult(reference: .remote(profileID: id, path: targetPath),
                                   skipped: uploaded.completed == 0 && uploaded.skipped > 0, fullyTransferred: uploaded.skipped == 0,
-                                  removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) })
+                                  removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) },
+                                  sourceKept: uploaded.unverified ? Self.copiedOnly(name) : nil)
             }
         case (.local(let sourceURL), .archive(let archiveURL, let innerPath)):
             return try await addToArchive(
@@ -1578,6 +1601,53 @@ public struct PaneFileOperations: Sendable {
         return try await claim.fileSystem.content(of: claim.stagedPath, equals: local)
     }
 
+    /// Whether a move that uploaded `localURL` to `path` keeps its source: nil when the source
+    /// may be removed, and otherwise the sentence that says why it stays.
+    ///
+    /// A move to a server removes its source, a local file or an archive entry, only when
+    /// the server shows that the name has what was uploaded: by a cryptographic digest it
+    /// computes of the file under the final name (SFTP `check-file` or `md5-hash`; FTP
+    /// `HASH`, `XSHA256`, `XSHA512`, `XSHA1`, `XMD5`), which is compared with the same digest
+    /// of the local file. The client compares the staged upload before it publishes it; this
+    /// asks about the published name, after the rename. A file that differs keeps the source
+    /// and fails the item.
+    ///
+    /// **A server that computes no digest, which includes OpenSSH's, gets a copy only.** The
+    /// upload is in place and the source stays: nothing is read back, because a read-back
+    /// compares a handle while the name can be given to another file, and a source must not
+    /// be removed on that. The item ends as `PaneOperationOutcome.copied` and the operation
+    /// goes on. This holds for F6 and for the automation API's `operation.move` alike.
+    private func uploadedCopyKeepsSource(_ localURL: URL, at path: String, named name: String,
+                                         unchangedSince snapshot: LocalFileOperations.SourceSnapshot? = nil,
+                                         fileSystem: any RemoteFileSystem) async throws -> String? {
+        let digest: RemoteContentDigest?
+        do {
+            digest = try await fileSystem.contentDigest(of: path)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw PaneOperationFailure.failed(Self.sourceKept(name, reason: Self.uploadNotCompared(error)))
+        }
+        guard let digest, digest.isEvidenceOfContent else { return Self.copiedOnly(name) }
+        guard try digest.matches(localURL) else {
+            // A source that was changed after it was read differs for that reason.
+            if let snapshot, !localEngine.isUnchanged(localURL, since: snapshot) {
+                throw PaneOperationFailure.failed(Self.sourceChanged(localURL.path))
+            }
+            throw PaneOperationFailure.failed(Self.sourceKept(name, reason: Self.uploadDiffers))
+        }
+        return nil
+    }
+
+    private static func copiedOnly(_ name: String) -> String {
+        String(localized: "“\(name)” was copied; its source was kept because the server cannot verify the upload.", bundle: .main, comment: "Result of a move to an FTP or SFTP server that offers no checksum of a file: the item was uploaded, and the local source or archive entry was deliberately not removed. The placeholder is the item's name.")
+    }
+    private static var uploadDiffers: String {
+        String(localized: "the file on the server and the source no longer have the same content.", bundle: .main, comment: "Reason, used after a colon, why a move to a remote server kept its source: the server's checksum of the uploaded file differs from the local file's.")
+    }
+    private static func uploadNotCompared(_ error: Error) -> String {
+        String(localized: "its content on the server could not be compared with the source (\(error.localizedDescription)).", bundle: .main, comment: "Reason, used after a colon, why a move to a remote server kept its source: asking the server for the uploaded file's checksum failed. The placeholder is the underlying error.")
+    }
     private static var contentDiffers: String {
         String(localized: "the file on the server no longer has the content that was downloaded.", bundle: .main, comment: "Reason, used after a colon, why a move from a remote server kept its source: the file under the temporary name was replaced or changed during the move.")
     }
@@ -1757,12 +1827,15 @@ private extension PaneFileOperations {
 
     /// Uploads an extracted entry. Every file of a folder is an item of its own: a conflict the provider reports is asked
     /// about through `conflict`, exactly like a local file's upload. Returns how many files
-    /// were uploaded and how many were left out.
+    /// were uploaded and how many were left out. With `forMove`, every uploaded file is
+    /// compared with the server's digest of it (`uploadedCopyKeepsSource`); `unverified`
+    /// tells that the server gave none for at least one, so that the move only copied.
     func uploadTree(_ root: URL, to destination: String, profileID: String, source: PaneEntryReference,
-                    settings: OperationSettings, createRoot: Bool = true, conflict: @escaping ConflictResolver,
-                    progress: @escaping @Sendable (UInt64) -> Void) async throws -> (completed: Int, skipped: Int) {
+                    settings: OperationSettings, createRoot: Bool = true, forMove: Bool = false,
+                    conflict: @escaping ConflictResolver,
+                    progress: @escaping @Sendable (UInt64) -> Void) async throws -> (completed: Int, skipped: Int, unverified: Bool) {
         let fs = try await remoteFileSystem(profileID)
-        var completed = 0, skipped = 0
+        var completed = 0, skipped = 0, unverified = false
         func upload(_ item: URL, to remotePath: String, isRoot: Bool) async throws {
             try Task.checkCancellation()
             try OperationAuthority.current?.requireFileChanges()
@@ -1790,10 +1863,15 @@ private extension PaneFileOperations {
             if settings.verifyCopiesWithChecksum, !(try await localFileMatchesRemote(item, path: uploaded.path, fileSystem: fs)) {
                 throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote extraction.", bundle: .main, comment: "Pane operation error."))
             }
+            // Once the server has given no digest, the entry stays whatever the next file's is.
+            if forMove, !unverified,
+               try await uploadedCopyKeepsSource(item, at: uploaded.path, named: item.lastPathComponent, fileSystem: fs) != nil {
+                unverified = true
+            }
             completed += 1
         }
         try await upload(root, to: destination, isRoot: true)
-        return (completed, skipped)
+        return (completed, skipped, unverified)
     }
 }
 /// Answers the conflicts of one operation: with its policy, with what the user answered for

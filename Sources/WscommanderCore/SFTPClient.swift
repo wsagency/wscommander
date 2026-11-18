@@ -384,19 +384,21 @@ public actor SFTPClient: RemoteFileSystem {
         }
     }
 
-    /// Whether an upload can replace a file on this server without publishing something else.
-    ///
-    /// With `posix-rename@openssh.com` the staged upload takes the name in one request. Without
-    /// it the old file is renamed aside first, and the staged upload is renamed to the name
-    /// afterwards, by its path. Only a digest the server computes for that path, asked for
-    /// directly before the rename, shows that the path still holds the upload: reading the
-    /// staged file back compares the file a handle was opened on, for as long as the transfer
-    /// takes, while another client can put its own file under the staged name. So a server
-    /// that has neither the extension nor a digest (`check-file`, `md5-hash`) gets no
-    /// replacing upload: it is refused before anything is sent.
-    private var canReplaceFiles: Bool {
-        supportsPosixRename || serverExtensions.contains("check-file") || serverExtensions.contains("md5-hash")
+    /// Whether the server names an extension that computes a digest of a file (`check-file`,
+    /// `md5-hash`). OpenSSH's server names neither.
+    private var namesDigest: Bool {
+        serverExtensions.contains("check-file") || serverExtensions.contains("md5-hash")
     }
+
+    /// Whether an upload can replace a file on this server.
+    ///
+    /// With `posix-rename@openssh.com` the staged upload takes the name in one request, and
+    /// the old file is never without its name. Without it the old file is renamed aside first,
+    /// and the staged upload is renamed to the name afterwards, by its path. Only a digest the
+    /// server computes for that path, asked for directly before the rename, shows that the
+    /// path still holds the upload. So a server that has neither the extension nor a digest
+    /// (`check-file`, `md5-hash`) gets no replacing upload: it is refused before anything is sent.
+    private var canReplaceFiles: Bool { supportsPosixRename || namesDigest }
 
     /// See `canReplaceFiles`. True when the connection cannot be made: the upload then fails with that.
     public func canReplaceUploadedFile() async -> Bool {
@@ -1064,6 +1066,20 @@ public actor SFTPClient: RemoteFileSystem {
         return descriptor
     }
 
+    /// What shows that a staged name holds what the upload sent, where the server gives no
+    /// digest of it. A digest the server does give is always compared (`isStagedUpload`).
+    private enum StagedEvidence {
+        /// Nothing else: a name the server gives no digest for is not shown to hold the upload.
+        case digest
+        /// Nothing is compared. An upload to a name that was unused publishes its staged file
+        /// as it is: it replaces nothing, and reading it back would send every file twice.
+        case digestIfOffered
+        /// The file is read back and compared byte for byte. A swap of the staged name after
+        /// that comparison's handle was opened is not seen: the accepted residual of a
+        /// replacement, and of a cleanup, on a server without digests.
+        case digestOrReadBack
+    }
+
     /// Publishes the staged upload under `destination`. With `replacingExisting` that replaces a
     /// file on an Overwrite answer: in one request where the server has
     /// `posix-rename@openssh.com`. Elsewhere the old file is renamed to a name of its own
@@ -1071,15 +1087,19 @@ public actor SFTPClient: RemoteFileSystem {
     /// operation the permission, and an Overwrite answer nobody gave for this file, are asked
     /// for directly before every request of this.
     ///
-    /// The staged file is given its name only while the staged name holds what was sent
-    /// (`publish`). Where the old file is set aside first, that is compared twice: before the
-    /// old file is renamed, so that nothing is set aside for an upload that is gone, and again
-    /// when that rename has been answered, directly before the rename that publishes. The
-    /// request that sets the old file aside is a wait like any other: another client can put
-    /// its own file under the staged name while its answer is on the way. Both comparisons
-    /// are the server's digest of the staged name, never a read-back, which would take as long
-    /// as a transfer and compare a handle instead of the name (`canReplaceFiles`); a server
-    /// that gives none is refused in `upload`, and here again before anything is renamed.
+    /// What is compared before the staged file gets its name (`publish`):
+    ///
+    /// - *A name that was unused:* the server's digest of the staged name where it gives one,
+    ///   and nothing where it gives none. Nothing is read back, and nothing is replaced.
+    /// - *A file that is replaced with `posix-rename`:* the server's digest, or, on a server
+    ///   without one, the staged file read back and compared. Another client that swaps the
+    ///   staged name during that read-back has its file put in the old file's place; that is
+    ///   accepted for such a server and documented (ADR 0007).
+    /// - *A file that is replaced without `posix-rename`:* the server's digest, twice: before
+    ///   the old file is renamed aside, so that nothing is set aside for an upload that is
+    ///   gone, and again when that rename has been answered, directly before the rename that
+    ///   publishes. A server that gives none is refused in `upload`, and here again before
+    ///   anything is renamed.
     ///
     /// The file that was set aside is deleted only while its backup name still
     /// holds it, by the digest that was recorded before it was renamed; otherwise it stays, and
@@ -1101,14 +1121,14 @@ public actor SFTPClient: RemoteFileSystem {
         try requirePermission()
         guard replacingExisting && !supportsPosixRename else {
             try await publish(stagingPath, sentFrom: localURL, as: destination, usePosixOverwrite: replacingExisting,
-                              before: requirePermission)
+                              evidence: replacingExisting ? .digestOrReadBack : .digestIfOffered, before: requirePermission)
             return
         }
         // What identifies the old file is recorded before it is renamed: without it the file
         // could be neither put back nor removed afterwards, so nothing is renamed.
         guard let setAside = try await serverDigest(of: destination) else { throw RemoteFileSystemError.replacementUnsupported(destination) }
         // The old file is not set aside for an upload that is no longer under its staged name.
-        guard try await holdsUpload(stagingPath, sentFrom: localURL, byDigest: true) else { throw RemoteFileSystemError.stagedUploadReplaced }
+        guard try await holdsUpload(stagingPath, sentFrom: localURL, evidence: .digest) else { throw RemoteFileSystemError.stagedUploadReplaced }
         try requirePermission()
         // The name the old file is renamed to is on record with the request
         // (`UnansweredRename`): its answer may never arrive.
@@ -1125,7 +1145,7 @@ public actor SFTPClient: RemoteFileSystem {
             // digest. What took the staged name while that request was answered is not
             // published; the old file then gets its name back where its backup name still
             // holds it, and otherwise stays under that name.
-            try await publish(stagingPath, sentFrom: localURL, as: destination, byDigest: true, before: requirePermission)
+            try await publish(stagingPath, sentFrom: localURL, as: destination, evidence: .digest, before: requirePermission)
         } catch {
             throw await afterRestoring(backupPath, to: destination, setAside: setAside, answered: true, error: error)
         }
@@ -1139,27 +1159,29 @@ public actor SFTPClient: RemoteFileSystem {
         }
     }
 
-    /// Gives the staged upload the name `destination`, and only while the staged name holds
-    /// what this upload sent: the name was created by a request that refuses a taken one, but
-    /// another client of the server can rename the staged file away and put its own there
-    /// while the data arrives, and SFTP gives a file no identity. So the content is compared
-    /// (`isStagedUpload`: a cryptographic digest from the server, or the file read back)
-    /// directly before the request. **An upload to a server without a digest extension, which
-    /// includes OpenSSH's, therefore transfers each file twice.** The comparison is a wait:
-    /// `requirePermission` is asked after it. A file put under the staged name between the
-    /// comparison and the request is published. With `byDigest` only the server's digest
-    /// counts, and a server that gives none publishes nothing.
+    /// Gives the staged upload the name `destination`. The name was created by a request that
+    /// refuses a taken one, but another client of the server can rename the staged file away
+    /// and put its own there while the data arrives, and SFTP gives a file no identity. So
+    /// where the server computes a digest, the staged name must have the digest of what was
+    /// sent, asked for directly before the request. Where it computes none, `evidence` says
+    /// what is done instead (`StagedEvidence`): nothing for a name that was unused, a
+    /// read-back for a file that is replaced. The comparison is a wait: `requirePermission` is
+    /// asked after it. A file put under the staged name between the comparison and the request
+    /// is published.
     private func publish(_ stagingPath: String, sentFrom localURL: URL, as destination: String, usePosixOverwrite: Bool = false,
-                         byDigest: Bool = false, before requirePermission: () throws -> Void) async throws {
-        guard try await holdsUpload(stagingPath, sentFrom: localURL, byDigest: byDigest) else { throw RemoteFileSystemError.stagedUploadReplaced }
-        try requirePermission()
+                         evidence: StagedEvidence, before requirePermission: () throws -> Void) async throws {
+        // A server that names no digest extension is not asked about a name that was unused.
+        if evidence != .digestIfOffered || namesDigest {
+            guard try await holdsUpload(stagingPath, sentFrom: localURL, evidence: evidence) else { throw RemoteFileSystemError.stagedUploadReplaced }
+            try requirePermission()
+        }
         try await renameRemote(stagingPath, to: destination, usePosixOverwrite: usePosixOverwrite)
     }
 
     /// Whether the staged name holds what the upload sent in full; false also when nothing has the name.
-    private func holdsUpload(_ stagingPath: String, sentFrom localURL: URL, byDigest: Bool = false) async throws -> Bool {
+    private func holdsUpload(_ stagingPath: String, sentFrom localURL: URL, evidence: StagedEvidence) async throws -> Bool {
         do {
-            return try await isStagedUpload(stagingPath, sentFrom: localURL, arrived: true, byDigest: byDigest)
+            return try await isStagedUpload(stagingPath, sentFrom: localURL, arrived: true, evidence: evidence)
         } catch RemoteFileSystemError.notFound {
             return false
         }
@@ -1254,7 +1276,11 @@ public actor SFTPClient: RemoteFileSystem {
     /// Deletes a staged upload that is not published, over a fresh connection, and only while
     /// its name still holds what this upload sent: the name was created by a request that
     /// refuses a taken one, but another client can rename the staged file away and put its own
-    /// there, and SFTP gives a file no identity. Tells what became of it: deleted; nothing
+    /// there, and SFTP gives a file no identity. A server that computes digests is asked for
+    /// one, also for an upload that was interrupted, and nothing is read back. A server that
+    /// computes none has the file read back; another client that swaps the staged name during
+    /// that read-back has its file deleted, which is accepted for such a server and documented
+    /// (ADR 0007). Tells what became of it: deleted; nothing
     /// under the name any more; or something stayed, with the sentence to report: what has
     /// the name is not, or cannot be shown to be, the upload and was kept, or the upload could
     /// not be deleted. The pre-existing destination is untouched. This is cleanup of the
@@ -1271,7 +1297,9 @@ public actor SFTPClient: RemoteFileSystem {
         supportsPosixRename = false
         do {
             try await ensureInitialized()
-            guard try await isStagedUpload(path, sentFrom: localURL, arrived: arrived) else { return .left(StagedEntry.kept(at: path)) }
+            guard try await isStagedUpload(path, sentFrom: localURL, arrived: arrived, evidence: .digestOrReadBack) else {
+                return .left(StagedEntry.kept(at: path))
+            }
             try await removeRemoteFile(path)
             return .removed
         } catch RemoteFileSystemError.notFound {
@@ -1282,20 +1310,25 @@ public actor SFTPClient: RemoteFileSystem {
     }
 
     /// Whether the staged name holds what the upload sent, compared with the local file it
-    /// read. An upload that arrived in full must have exactly the file's content: by a
-    /// cryptographic digest from the server where it has one, otherwise read back and compared
-    /// byte for byte. An upload that was interrupted must be a beginning of the file, read
-    /// back: nothing that is not in the local file is deleted with it. Throws `notFound` when
-    /// nothing has the name. With `byDigest` the file is not read back: a name the server
-    /// gives no digest for is not shown to hold the upload.
-    private func isStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool, byDigest: Bool = false) async throws -> Bool {
+    /// read. An upload that arrived in full must have exactly the file's content, and one that
+    /// was interrupted must be a beginning of the file: nothing that is not in the local file
+    /// is deleted with it. A server that computes a cryptographic digest is asked for the
+    /// staged file's, which is compared with the digest of the local file over the staged
+    /// file's length; nothing is read back then. Where the server gives none, `evidence`
+    /// decides: the name is not shown to hold the upload, it is taken at its word, or the file
+    /// is read back and compared byte for byte. Throws `notFound` when nothing has the name.
+    private func isStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool, evidence: StagedEvidence) async throws -> Bool {
         let attributes = try await attributes(path: path, requestType: .lstat)
         let local = try LocalComparison(localURL)
         defer { local.close() }
         guard !attributes.isDirectory, !attributes.isSymlink, let size = attributes.size,
               arrived ? size == local.size : size <= local.size else { return false }
-        if arrived, let digest = try await serverDigest(of: path) { return try digest.matches(localURL) }
-        guard !byDigest else { return false }
+        if let digest = try await serverDigest(of: path) { return try digest.matches(localURL, first: size) }
+        switch evidence {
+        case .digest: return false
+        case .digestIfOffered: return true
+        case .digestOrReadBack: break
+        }
         let handle = try await openFile(path, flags: SFTPOpenFlags.read)
         do {
             try await readFile(handle: handle, path: path, size: size, progress: { _ in }) { data, offset in

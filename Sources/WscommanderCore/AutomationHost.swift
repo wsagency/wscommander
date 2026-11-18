@@ -249,6 +249,8 @@ public enum AutomationOperationReport: Sendable {
                 case .cancelled: (outcome, message) = ("cancelled", nil)
                 case .failed(let reason): (outcome, message) = ("failed", reason)
                 case .unsupported(let reason): (outcome, message) = ("unsupported", reason)
+                // A move that only copied: the copy is in place and the source was kept.
+                case .copied(let reason): (outcome, message) = ("copied", reason)
                 }
                 return AutomationOperationItem(source: item.source, destination: item.destination,
                                                outcome: outcome, message: message)

@@ -1266,13 +1266,15 @@ final class FTPClientTests: XCTestCase {
         XCTAssertEqual(server.file(at: "/tree/sub/.hidden"), Data("dot".utf8), "a dot file in a subfolder is uploaded under its own path")
         XCTAssertEqual(server.filePaths, ["/a", "/tree/one.txt", "/tree/sub/.hidden"], "\(server.commands)")
 
-        // A move keeps the archive entry when one of its files was skipped.
+        // A move keeps the archive entry when one of its files was skipped. This server
+        // computes no digest of a file, so the move only copies in any case, and says so.
         let moved = await operations.perform(.move([.archive(archiveURL: archive, path: "tree")],
                                                    to: .remote(profileID: "profile", path: "/tree")),
                                              resolveConflict: { conflict in
             conflict.destination == .remote(profileID: "profile", path: "/tree/tree/two.txt") ? .skip : .replace
         })
-        XCTAssertEqual(moved.items.map(\.outcome), [.completed], "\(moved.items)")
+        guard case .copied(let kept)? = moved.items.first?.outcome, moved.items.count == 1 else { return XCTFail("\(moved.items)") }
+        XCTAssertTrue(kept.contains("cannot verify the upload"), kept)
         XCTAssertTrue(try ZipArchive(url: archive).entries.contains { $0.path == "tree/two.txt" }, "the entry was removed")
     }
 

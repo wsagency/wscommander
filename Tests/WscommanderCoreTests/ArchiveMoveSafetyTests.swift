@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -333,8 +334,13 @@ private final class SourceChanges: @unchecked Sendable {
     }
 }
 
-/// A remote that records uploaded text and runs a hook after each upload.
+/// A remote that records uploaded text and runs a hook after each upload. It computes a
+/// digest of a file, like a server with `check-file`: a move removes its source only then.
 private actor HookedUploads: RemoteFileSystem {
+    func contentDigest(of path: String) async throws -> RemoteContentDigest? {
+        guard let text = uploads[path] else { return nil }
+        return RemoteContentDigest(algorithm: .sha256, hexadecimal: SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined())
+    }
     private let afterUpload: @Sendable () -> Void
     private(set) var uploads: [String: String] = [:]
     init(afterUpload: @escaping @Sendable () -> Void) { self.afterUpload = afterUpload }

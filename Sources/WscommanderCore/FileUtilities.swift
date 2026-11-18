@@ -366,8 +366,10 @@ public struct ChecksumVerification: Sendable, Equatable {
 
 /// Computes, writes, and verifies standard checksum files.
 public enum FileChecksums {
-    /// Computes a file digest using a single bounded reusable buffer.
-    public static func digest(_ url: URL, algorithm: ChecksumAlgorithm) throws -> String {
+    /// Computes a file digest using a single bounded reusable buffer. With `length`, the digest
+    /// is of the file's first `length` bytes, and the file must have that many.
+    public static func digest(_ url: URL, algorithm: ChecksumAlgorithm, first length: UInt64? = nil) throws -> String {
+        var remaining = length
         let descriptor = try openUtilityFile(url)
         defer { _ = close(descriptor) }
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: utilityBufferSize, alignment: 1)
@@ -385,12 +387,17 @@ public enum FileChecksums {
 
         while true {
             try Task.checkCancellation()
-            let count = read(descriptor, buffer, utilityBufferSize)
-            if count == 0 { break }
+            if remaining == 0 { break }
+            let count = read(descriptor, buffer, Int(min(UInt64(utilityBufferSize), remaining ?? .max)))
+            if count == 0 {
+                guard remaining == nil else { throw CorePOSIXError(code: EIO, path: url.path) }
+                break
+            }
             if count < 0 {
                 if errno == EINTR { continue }
                 throw CorePOSIXError(errno)
             }
+            remaining = remaining.map { $0 - UInt64(count) }
             buffer.withMemoryRebound(to: UInt8.self, capacity: count) { bytes in
                 let input = UnsafeRawBufferPointer(start: bytes, count: count)
                 switch algorithm {

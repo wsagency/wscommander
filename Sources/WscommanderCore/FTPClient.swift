@@ -258,10 +258,11 @@ public actor FTPClient: RemoteFileSystem {
             // file is published, not what had it before the transfer. An automation API
             // operation that lost its permission meanwhile does not publish the file: every
             // rename below asks directly before each of its two commands.
-            // The staged name is only a name: on a server without digest commands the file
-            // under it is read back and compared now, before the lookups of the final name,
-            // so that those are not older than they have to be when the rename is sent.
-            let proof = try await proveStagedUpload(stagingPath, sentFrom: localURL)
+            // The staged name is only a name. An upload that was told to replace has the file
+            // under it read back and compared now, on a server without digest commands: before
+            // the lookups of the final name, so that those are not older than they have to be
+            // when the rename is sent. An upload to a name that must be unused reads nothing back.
+            let proof = try await proveStagedUpload(stagingPath, sentFrom: localURL, replacing: conflict == .replace)
             let current = try await nameEvidence(for: path)
             try Self.requirePermission(replacing: conflict == .replace && current != .unused ? path : nil)
             if conflict != .replace {
@@ -312,53 +313,74 @@ public actor FTPClient: RemoteFileSystem {
         }
     }
 
-    /// What showed that the staged name holds what the upload sent.
-    private struct StagedProof {
+    /// What shows, directly before the rename, that the staged name holds what the upload sent.
+    private enum StagedProof {
+        /// The server's digest of the staged name, where it gives one. Where it gives none for
+        /// this file, the file is read back and compared with `orReadBack`, and published as
+        /// it is without.
+        case digest(orReadBack: Bool)
         /// The file was read back and compared, because the server names no digest command.
-        var wasReadBack = false
-        /// The `unique` fact of the staged file's MLST record when it was read back, if the
-        /// server has one: what shows directly before the rename that it is still that file.
-        var unique: String?
+        /// `unique` is the `unique` fact of its MLST record then, if the server has one: it
+        /// shows directly before the rename that the name still holds that file.
+        case readBack(unique: String?)
+    }
+
+    /// Whether the server's FEAT reply names a command that computes a cryptographic digest.
+    private var namesDigest: Bool {
+        let commands = ["HASH", "XSHA256", "XSHA512", "XSHA1", "XMD5"]
+        return features.contains { feature in commands.contains { feature == $0 || feature.hasPrefix($0 + " ") } }
     }
 
     /// The staged name is random, but another client of the server can rename the staged file
-    /// away and put its own there while the data arrives, and FTP gives a file no identity. So
-    /// a staged upload is given its final name only while its name holds what was sent. Where
-    /// the server computes a cryptographic digest, that is asked for directly before the
-    /// rename (`publish`), and nothing is done here. Elsewhere the file is read back and
-    /// compared here: **an upload to a server without digest commands transfers each file
-    /// twice.** The lookups of the final name follow that comparison, because they must not
-    /// be older than a transfer when the rename is sent.
-    private func proveStagedUpload(_ stagingPath: String, sentFrom localURL: URL) async throws -> StagedProof {
-        let digestCommands = ["HASH", "XSHA256", "XSHA512", "XSHA1", "XMD5"]
-        guard !features.contains(where: { feature in digestCommands.contains { feature == $0 || feature.hasPrefix($0 + " ") } }) else {
-            return StagedProof()
-        }
+    /// away and put its own there while the data arrives, and FTP gives a file no identity.
+    ///
+    /// - *A server that computes a cryptographic digest* is asked for the staged file's
+    ///   directly before the rename (`publish`), whatever the upload does with the name.
+    ///   Nothing is read back, and nothing is done here.
+    /// - *A server that computes none, and an upload to a name that must be unused:* nothing
+    ///   is compared. The upload replaces nothing, and reading it back would send every file twice.
+    /// - *A server that computes none, and an upload that was told to replace:* the file is
+    ///   read back and compared here. The lookups of the final name follow that comparison,
+    ///   because they must not be older than a transfer when the rename is sent. Another
+    ///   client that swaps the staged name during the read-back, or after it on a server
+    ///   without the `unique` fact, has its file put in the old file's place: that is accepted
+    ///   for such a server and documented (ADR 0007).
+    private func proveStagedUpload(_ stagingPath: String, sentFrom localURL: URL, replacing: Bool) async throws -> StagedProof {
+        guard !namesDigest, replacing else { return .digest(orReadBack: replacing) }
         let unique = try await uniqueFact(of: stagingPath)
         guard try await stagedUpload(stagingPath, sentFrom: localURL, arrived: true) == .ours else {
             throw RemoteFileSystemError.stagedUploadReplaced
         }
-        return StagedProof(wasReadBack: true, unique: unique)
+        return .readBack(unique: unique)
     }
 
-    /// Gives the staged upload the name `path`, and only while the staged name holds what this
-    /// upload sent, asked directly before the two commands of the rename: the server's digest
-    /// of the file; or, when the file was read back (`proveStagedUpload`), its `unique` fact
-    /// as it was then. On a server that has neither, the comparison of `proveStagedUpload` is
-    /// the last one, and the lookups of the final name lie between it and the rename (and,
-    /// where the server refuses to replace, the rename that sets the old file aside: the file
-    /// is not read back a second time while the destination's name is unused). A file put
-    /// under the staged name after the last comparison is published.
+    /// Gives the staged upload the name `path`, and only on what `proof` asks for directly
+    /// before the two commands of the rename: the server's digest of the staged name; or, when
+    /// the file was read back (`proveStagedUpload`), its `unique` fact as it was then. On a
+    /// server that has neither, the comparison of `proveStagedUpload` is the last one, and the
+    /// lookups of the final name lie between it and the rename (and, where the server refuses
+    /// to replace, the rename that sets the old file aside: the file is not read back a second
+    /// time while the destination's name is unused). A file put under the staged name after
+    /// the last comparison is published.
     @discardableResult
     private func publish(_ stagingPath: String, _ proof: StagedProof, sentFrom localURL: URL, as path: String,
                          replacing key: String? = nil, acceptingRefusal: Bool = false) async throws -> Bool {
         let confirmed: Bool
-        if !proof.wasReadBack {
-            // A server that names a digest command and gives no digest for this file has it read back.
-            confirmed = try await stagedUpload(stagingPath, sentFrom: localURL, arrived: true) == .ours
-        } else if let unique = proof.unique {
+        switch proof {
+        case .digest(let orReadBack):
+            if !namesDigest, !orReadBack {
+                confirmed = true
+            } else if let digest = try await serverDigest(of: stagingPath) {
+                confirmed = (try? digest.matches(localURL)) == true
+            } else if orReadBack {
+                // A server that names a digest command and gives no digest for this file.
+                confirmed = try await stagedUpload(stagingPath, sentFrom: localURL, arrived: true) == .ours
+            } else {
+                confirmed = true
+            }
+        case .readBack(let unique?):
             confirmed = try await uniqueFact(of: stagingPath) == unique
-        } else {
+        case .readBack(nil):
             confirmed = true
         }
         guard confirmed else { throw RemoteFileSystemError.stagedUploadReplaced }
@@ -867,7 +889,11 @@ public actor FTPClient: RemoteFileSystem {
 
     /// Deletes a staged upload that is not published, and only while its name still holds what
     /// this upload sent (`stagedUpload`): the name is random, but another client can rename the
-    /// staged file away and put its own under it, and FTP gives a file no identity. Tells what
+    /// staged file away and put its own under it, and FTP gives a file no identity. A server
+    /// that computes digests is asked for one, also for an upload that was interrupted, and
+    /// nothing is read back. A server that computes none has the file read back; another
+    /// client that swaps the staged name during that read-back has its file deleted, which is
+    /// accepted for such a server and documented (ADR 0007). Tells what
     /// became of it: deleted; nothing under the name any more; or something stayed, with the
     /// sentence to report: what has the name is not, or cannot be shown to be, the upload and
     /// was kept, or the upload could not be deleted. This is cleanup of the operation's own;
@@ -920,13 +946,19 @@ public actor FTPClient: RemoteFileSystem {
     }
 
     /// What the staged name holds, compared with the local file the upload read. An upload that
-    /// arrived in full must have exactly the file's content: by a cryptographic digest from
-    /// the server where it has one, otherwise read back and compared byte for byte. An upload
-    /// that was interrupted must be a beginning of the file, read back: nothing that is not
-    /// in the local file is deleted with it.
+    /// arrived in full must have exactly the file's content, and one that was interrupted must
+    /// be a beginning of the file: nothing that is not in the local file is deleted with it.
+    /// A server that computes a cryptographic digest is asked for the staged file's, which is
+    /// compared with the digest of the local file over the staged file's length (`SIZE`);
+    /// nothing is read back then. Where the server gives no digest, or does not tell the
+    /// length of an interrupted upload, the file is read back and compared byte for byte.
     private func stagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async throws -> StagedUpload {
-        if arrived, let digest = try await serverDigest(of: path) {
-            return (try? digest.matches(localURL)) == true ? .ours : .other
+        if namesDigest {
+            // The length first: the digest is of the file as it is when the server computes it.
+            let length = arrived ? nil : try await remoteSize(of: path)
+            if arrived || length != nil, let digest = try await serverDigest(of: path) {
+                return (try? digest.matches(localURL, first: length)) == true ? .ours : .other
+            }
         }
         guard let local = try? LocalComparison(localURL) else { return .other }
         defer { local.close() }

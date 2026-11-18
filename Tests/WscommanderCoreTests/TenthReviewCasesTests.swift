@@ -82,14 +82,18 @@ final class TenthReviewCasesTests: XCTestCase {
         XCTAssertTrue(failure.contains(staged), "the upload is reported as done, or the entry that stayed is not named: \(failure)")
     }
 
-    /// A move of a 4 MiB file to an SFTP server (the system's `sftp-server`), through the pane
-    /// operations. While the data is written, another client renames the staged upload away
-    /// and puts its own file under that name. The move published that file, reported the item
-    /// as completed, and deleted the local source.
+    /// A move of a 4 MiB file to an SFTP server (the system's `sftp-server`, with `check-file`
+    /// added), through the pane operations. While the data is written, another client renames
+    /// the staged upload away and puts its own file under that name. The move published that
+    /// file, reported the item as completed, and deleted the local source.
+    ///
+    /// Since the thirteenth review the comparison is the server's digest alone: without one
+    /// (OpenSSH's own server) an upload to a new name is not read back, and a move keeps its
+    /// source instead (`ThirteenthReviewUploadPolicyTests`).
     func testItem1AnSFTPMoveDoesNotPublishAFileThatTookTheStagedNameAndKeepsItsSource() async throws {
         let served = try folder("served"), source = try file("final", Data(repeating: 65, count: 4 * 1024 * 1024))
         let final = served.appendingPathComponent("final"), profile = sftpProfile(served), theirs = theirs
-        let client = SFTPClient(profile: profile, transport: try sftpServer(served))
+        let client = SFTPClient(profile: profile, transport: try digestServer(served))
         let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
         let swapped = Names()
 
@@ -454,14 +458,17 @@ final class TenthReviewFollowUpTests: XCTestCase {
         XCTAssertTrue(server.stagedPath.map(failure.contains) == true, failure)
     }
 
-    /// A server without digests has the staged file read back before the final name is looked
-    /// up. Where its MLST has a `unique` fact, that fact is asked for again directly before
-    /// the rename: a file that takes the staged name during the lookups is not published.
+    /// A server without digests has the staged file of a replacing upload read back before
+    /// the final name is looked up. Where its MLST has a `unique` fact, that fact is asked
+    /// for again directly before the rename: a file that takes the staged name during the
+    /// lookups is not published. (An upload to a name that must be unused is not read back
+    /// since the thirteenth review, so this is the replacing upload.)
     func testTheUniqueFactShowsAFileThatTookTheStagedNameAfterItWasReadBack() async throws {
         let local = try file("input", upload), theirs = theirs
-        let server = try LoopbackFTPServer(files: [:], reportsUnique: true, intercept: { server, command, _ in
-            // The listing that proves the final name unused comes after the read-back.
-            if command == "MLSD", let staged = server.stagedPath, server.files["/saved-stage"] == nil, server.commands.contains("RETR \(staged)") {
+        let server = try LoopbackFTPServer(files: ["/final": old], reportsUnique: true, intercept: { server, command, argument in
+            // The lookup of the final name comes after the read-back.
+            if command == "MLST", argument == "/final", let staged = server.stagedPath, server.files["/saved-stage"] == nil,
+               server.commands.contains("RETR \(staged)") {
                 server.rename(staged, to: "/saved-stage")
                 server.store(theirs, at: staged)
             }
@@ -471,12 +478,12 @@ final class TenthReviewFollowUpTests: XCTestCase {
         let client = ftp(server)
 
         var failure = ""
-        do { _ = try await client.upload(from: local, to: "/final", conflict: .fail) } catch { failure = error.localizedDescription }
+        do { _ = try await client.upload(from: local, to: "/final", conflict: .replace) } catch { failure = error.localizedDescription }
         await client.disconnect()
 
         let staged = try XCTUnwrap(server.stagedPath)
         XCTAssertEqual(server.files["/saved-stage"], upload, "the staged file was not swapped: \(server.commands)")
-        XCTAssertNil(server.files["/final"], "\(server.commands)")
+        XCTAssertEqual(server.files["/final"], old, "\(server.commands)")
         XCTAssertEqual(server.files[staged], theirs)
         XCTAssertTrue(failure.contains(staged), failure)
     }
@@ -783,6 +790,153 @@ final class TenthReviewFollowUpTests: XCTestCase {
         guard (try? process.run()) != nil else { return false }
         process.waitUntilExit()
         return process.terminationStatus == 0
+    }
+}
+
+/// The FTP rows of the upload policy the user decided on with the thirteenth review (the SFTP
+/// rows are in ThirteenthReviewCasesTests.swift). A server "with a digest" names `HASH` in FEAT.
+final class ThirteenthReviewFTPUploadPolicyTests: XCTestCase {
+    private var root: URL!
+    private let old = Data("OLD".utf8), upload = Data("UPLOAD".utf8)
+
+    override func setUpWithError() throws {
+        root = URL(fileURLWithPath: "/tmp/wsc-r13-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    }
+
+    override func tearDown() {
+        guard root.path.hasPrefix("/tmp/wsc-r13-") else { return }
+        try? FileManager.default.removeItem(at: root)
+    }
+
+    private func profile(_ server: LoopbackFTPServer) -> RemoteConnectionProfile {
+        RemoteConnectionProfile(id: "r", host: "127.0.0.1", port: server.port, username: "fake",
+                                tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+    }
+
+    private func ftp(_ server: LoopbackFTPServer) -> FTPClient { FTPClient(profile: profile(server), credentials: FixtureCredential()) }
+
+    private func file(_ name: String, _ data: Data) throws -> URL {
+        let url = root.appendingPathComponent(name)
+        try data.write(to: url)
+        return url
+    }
+
+    private func readBacks(_ server: LoopbackFTPServer) -> [String] { server.commands.filter { $0.hasPrefix("RETR ") } }
+
+    /// **Non-replacing copy, no digest.** The staged file is renamed as it is: no RETR.
+    /// Before the decision every upload was retrieved again and compared.
+    func testAnUploadToANewNameIsNotReadBackOnAServerWithoutDigests() async throws {
+        let server = try LoopbackFTPServer(files: [:], reportsUnique: true)
+        defer { server.stop() }
+        let client = ftp(server), local = try file("input", upload)
+
+        let outcome = try await client.upload(from: local, to: "/final", conflict: .fail)
+        await client.disconnect()
+
+        XCTAssertEqual(outcome, .completed)
+        XCTAssertEqual(server.files, ["/final": upload], "\(server.commands)")
+        XCTAssertEqual(readBacks(server), [], "the upload was read back")
+    }
+
+    /// **Replacing copy, no digest.** The staged file is read back and compared before the
+    /// lookups of the final name, and then renamed onto the old file in one step.
+    func testAReplacingUploadIsReadBackOnAServerWithoutDigests() async throws {
+        let server = try LoopbackFTPServer(files: ["/final": old])
+        defer { server.stop() }
+        let client = ftp(server), local = try file("input", upload)
+
+        let outcome = try await client.upload(from: local, to: "/final", conflict: .replace)
+        await client.disconnect()
+
+        let staged = try XCTUnwrap(server.stagedPath)
+        XCTAssertEqual(outcome, .completed)
+        XCTAssertEqual(server.files, ["/final": upload], "\(server.commands)")
+        XCTAssertEqual(readBacks(server), ["RETR \(staged)"], "the replacement was not read back once")
+        let readBack = try XCTUnwrap(server.commands.firstIndex(of: "RETR \(staged)"))
+        let rename = try XCTUnwrap(server.commands.firstIndex(of: "RNFR \(staged)"))
+        XCTAssertLessThan(readBack, rename)
+    }
+
+    /// **Copies, digest.** New name and replacement are compared by the server's digest of
+    /// the staged name, asked for directly before the rename, and nothing is read back.
+    func testADigestServerIsAskedForTheDigestAndNothingIsReadBack() async throws {
+        for existing in [false, true] {
+            let server = try LoopbackFTPServer(files: existing ? ["/final": old] : [:], features: ["HASH SHA-256*;"])
+            defer { server.stop() }
+            let client = ftp(server), local = try file("input-\(existing)", upload)
+
+            let outcome = try await client.upload(from: local, to: "/final", conflict: existing ? .replace : .fail)
+            await client.disconnect()
+
+            let staged = try XCTUnwrap(server.stagedPath)
+            XCTAssertEqual(outcome, .completed)
+            XCTAssertEqual(server.files, ["/final": upload], "\(server.commands)")
+            XCTAssertEqual(readBacks(server), [], "replacing: \(existing)")
+            let rename = try XCTUnwrap(server.commands.firstIndex(of: "RNFR \(staged)"))
+            XCTAssertEqual(server.commands[rename - 1], "HASH \(staged)", "replacing: \(existing): \(server.commands)")
+        }
+    }
+
+    /// **Cleanup.** An upload that is cancelled while its data is sent leaves a beginning of
+    /// the file under the staged name. A server that computes digests is asked for its length
+    /// and its digest, which is compared with the digest of the local file over that length:
+    /// nothing is read back. Before the fix an interrupted upload was read back on every
+    /// server. A server without digests still has it read back.
+    func testAnInterruptedUploadIsCleanedUpByDigestWhereTheServerComputesOne() async throws {
+        let content = Data((0..<(4 * 1024 * 1024)).map { UInt8(truncatingIfNeeded: $0 / 4099) })
+        for digests in [true, false] {
+            let server = try LoopbackFTPServer(files: [:], features: digests ? ["HASH SHA-256*;"] : [])
+            defer { server.stop() }
+            let client = ftp(server), local = try file("input-\(digests)", content)
+
+            let task = Task {
+                try await client.upload(from: local, to: "/final", conflict: .fail) { progress in
+                    if progress.bytesTransferred >= 1024 * 1024 { withUnsafeCurrentTask { $0?.cancel() } }
+                }
+            }
+            let result = await task.result
+            await client.disconnect()
+
+            XCTAssertThrowsError(try result.get(), "digests: \(digests): the upload was not interrupted")
+            let staged = try XCTUnwrap(server.stagedPath)
+            XCTAssertEqual(server.files, [:], "digests: \(digests): the staged upload stayed: \(server.commands)")
+            XCTAssertTrue(server.commands.contains("DELE \(staged)"), "\(server.commands)")
+            if digests {
+                XCTAssertEqual(readBacks(server), [], "an interrupted upload was read back on a server that computes digests")
+                XCTAssertTrue(server.commands.contains("SIZE \(staged)"), "\(server.commands)")
+                XCTAssertTrue(server.commands.contains("HASH \(staged)"), "\(server.commands)")
+            } else {
+                XCTAssertEqual(readBacks(server), ["RETR \(staged)"], "\(server.commands)")
+            }
+        }
+    }
+
+    /// **Move.** To a server without digests the move copies, keeps its source, and says so;
+    /// nothing is read back. To a server with digests the source goes on the digest of the
+    /// published file.
+    func testAMoveToAnFTPServerRemovesItsSourceOnlyOnADigest() async throws {
+        for digests in [false, true] {
+            let server = try LoopbackFTPServer(files: [:], features: digests ? ["HASH SHA-256*;"] : [])
+            defer { server.stop() }
+            let client = ftp(server), profile = profile(server), source = try file("moved-\(digests).txt", upload)
+            let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+
+            let report = await operations.perform(.move([.local(source)], to: .remote(profileID: "r", path: "/")))
+            await client.disconnect()
+
+            XCTAssertEqual(server.files, ["/\(source.lastPathComponent)": upload], "\(server.commands)")
+            XCTAssertEqual(readBacks(server), [], "digests: \(digests)")
+            if digests {
+                XCTAssertEqual(report.items.map(\.outcome), [.completed], "\(report.items)")
+                XCTAssertFalse(FileManager.default.fileExists(atPath: source.path))
+                XCTAssertEqual(server.commands.last { $0.hasPrefix("HASH ") }, "HASH /\(source.lastPathComponent)")
+            } else {
+                XCTAssertEqual(report.items.map(\.outcome),
+                               [.copied("“\(source.lastPathComponent)” was copied; its source was kept because the server cannot verify the upload.")])
+                XCTAssertEqual(try Data(contentsOf: source), upload, "the source of a move that only copied was removed")
+            }
+        }
     }
 }
 

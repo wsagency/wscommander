@@ -448,9 +448,10 @@ public struct RemoteContentDigest: Sendable, Equatable {
         self = candidates[0]
     }
 
-    /// Whether the local file has this digest.
-    public func matches(_ localURL: URL) throws -> Bool {
-        try FileChecksums.digest(localURL, algorithm: algorithm) == hexadecimal
+    /// Whether the local file has this digest. With `length`, whether its first `length` bytes
+    /// have it: what an interrupted upload left on a server is a beginning of the file.
+    public func matches(_ localURL: URL, first length: UInt64? = nil) throws -> Bool {
+        try FileChecksums.digest(localURL, algorithm: algorithm, first: length) == hexadecimal
     }
 }
 
