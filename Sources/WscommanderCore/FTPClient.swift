@@ -432,11 +432,13 @@ public actor FTPClient: RemoteFileSystem {
         }
     }
 
-    /// A digest of the whole file computed by the server, with a command its FEAT reply names:
-    /// `HASH` (draft-bryan-ftpext-hash, answered `213 <algorithm> <range> <digest> <name>`), or
-    /// one of `XSHA256`, `XSHA512`, `XSHA1`, `XMD5`, `XCRC` (answered `250 <digest>`). The
+    /// A cryptographic digest of the whole file computed by the server, with a command its FEAT
+    /// reply names: `HASH` (draft-bryan-ftpext-hash, answered `213 <algorithm> <range> <digest>
+    /// <name>`), or one of `XSHA256`, `XSHA512`, `XSHA1`, `XMD5` (answered `250 <digest>`). The
     /// strongest algorithm the server offers is used. A reply that does not contain exactly one
-    /// digest of that algorithm counts as none.
+    /// digest of that algorithm counts as none. `XCRC` and `HASH` with CRC32 are never sent: a
+    /// CRC does not show that two files are the same (`RemoteContentDigest`), so a server that
+    /// offers nothing else has no digest, and its file is read back instead.
     public func contentDigest(of path: String) async throws -> RemoteContentDigest? {
         await acquireOperation()
         defer { releaseOperation() }
@@ -451,8 +453,7 @@ public actor FTPClient: RemoteFileSystem {
                 let algorithms = offered.dropFirst(4).split(separator: ";").map {
                     $0.trimmingCharacters(in: CharacterSet(charactersIn: " *"))
                 }
-                let names: [(String, ChecksumAlgorithm)] = [("SHA-256", .sha256), ("SHA-512", .sha512), ("SHA-1", .sha1),
-                                                             ("MD5", .md5), ("CRC32", .crc32)]
+                let names: [(String, ChecksumAlgorithm)] = [("SHA-256", .sha256), ("SHA-512", .sha512), ("SHA-1", .sha1), ("MD5", .md5)]
                 if let (name, algorithm) = names.first(where: { algorithms.contains($0.0) }),
                    try await sendCommand("OPTS HASH \(name)").code == 200 {
                     let reply = try await sendCommand("HASH \(safePath)")
@@ -467,8 +468,7 @@ public actor FTPClient: RemoteFileSystem {
             // The X commands take optional offsets after the name, and servers disagree about
             // quoting, so a path with a space or a quote is not sent to them.
             if !resolvedPath.contains(" "), !resolvedPath.contains("\"") {
-                let commands: [(String, ChecksumAlgorithm)] = [("XSHA256", .sha256), ("XSHA512", .sha512), ("XSHA1", .sha1),
-                                                                ("XMD5", .md5), ("XCRC", .crc32)]
+                let commands: [(String, ChecksumAlgorithm)] = [("XSHA256", .sha256), ("XSHA512", .sha512), ("XSHA1", .sha1), ("XMD5", .md5)]
                 for (command, algorithm) in commands where features.contains(where: { $0 == command || $0.hasPrefix(command + " ") }) {
                     let reply = try await sendCommand("\(command) \(safePath)")
                     if [213, 250].contains(reply.code), reply.lines.count == 1,

@@ -445,10 +445,11 @@ public actor SFTPClient: RemoteFileSystem {
 
     private struct ContentDiffers: Error {}
 
-    /// A digest of the whole file computed by the server, through the `check-file` or the
-    /// `md5-hash` extension (draft-ietf-secsh-filexfer-extensions), where the server names one in
-    /// its VERSION packet. OpenSSH's server has neither. A reply that is not a single digest of
-    /// a known algorithm counts as none.
+    /// A cryptographic digest of the whole file computed by the server, through the `check-file`
+    /// or the `md5-hash` extension (draft-ietf-secsh-filexfer-extensions), where the server
+    /// names one in its VERSION packet. OpenSSH's server has neither. A reply that is not a
+    /// single digest of an algorithm that was asked for counts as none. `crc32` is not asked
+    /// for, and a server that answers with it anyway has given no digest (`RemoteContentDigest`).
     public func contentDigest(of path: String) async throws -> RemoteContentDigest? {
         await acquireOperation()
         defer { releaseOperation() }
@@ -459,7 +460,7 @@ public actor SFTPClient: RemoteFileSystem {
             if serverExtensions.contains("check-file") {
                 // One hash over the whole file: offset 0, length 0 (to the end), block size 0.
                 let names: [(String, ChecksumAlgorithm)] = [("sha256", .sha256), ("sha512", .sha512), ("sha384", .sha384),
-                                                             ("sha1", .sha1), ("md5", .md5), ("crc32", .crc32)]
+                                                             ("sha1", .sha1), ("md5", .md5)]
                 let response = try await sendExtendedRequest("check-file-name") { packet in
                     packet.putString(remotePath)
                     packet.putString(names.map(\.0).joined(separator: ","))

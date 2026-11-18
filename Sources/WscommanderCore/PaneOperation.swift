@@ -1444,13 +1444,16 @@ public struct PaneFileOperations: Sendable {
     }
 
     /// Whether the file that has the staged name now has the content of `local`, the published
-    /// copy of what was downloaded. The server is asked for a digest of the file where it can
-    /// compute one (SFTP `check-file` or `md5-hash`, FTP `HASH`, `XSHA256`, `XMD5`, `XCRC`, and
-    /// the like); the local file is hashed with the same algorithm. Otherwise the staged file is
-    /// read back in full and compared byte for byte as it arrives, so a move from such a server
-    /// (OpenSSH's is one) transfers the file twice. Nothing is stored for the comparison.
+    /// copy of what was downloaded. The server is asked for a cryptographic digest of the file
+    /// where it can compute one (SFTP `check-file` or `md5-hash`; FTP `HASH`, `XSHA256`,
+    /// `XSHA512`, `XSHA1`, `XMD5`); the local file is hashed with the same algorithm. A CRC is
+    /// never taken as that evidence, from any provider: two different files of one length can
+    /// have the same one, and the file would be deleted. Otherwise, which includes a server
+    /// that offers a CRC only, the staged file is read back in full and compared byte for byte
+    /// as it arrives, so a move from such a server (OpenSSH's is one) transfers the file twice.
+    /// Nothing is stored for the comparison.
     private func stagedFile(_ claim: RemoteClaim, matches local: URL) async throws -> Bool {
-        if let digest = try await claim.fileSystem.contentDigest(of: claim.stagedPath) {
+        if let digest = try await claim.fileSystem.contentDigest(of: claim.stagedPath), digest.isEvidenceOfContent {
             return try digest.matches(local)
         }
         return try await claim.fileSystem.content(of: claim.stagedPath, equals: local)

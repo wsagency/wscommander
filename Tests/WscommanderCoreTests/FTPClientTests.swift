@@ -291,8 +291,10 @@ final class FTPClientTests: XCTestCase {
     func testAMoveFromFTPComparesTheStagedFileWithItsDigestOrReadsItBack() async throws {
         let cases: [(features: [String], command: String?, wrong: Bool)] = [
             ([" HASH SHA-256*;SHA-1;MD5"], "HASH", false), ([" HASH MD5*"], "HASH", false),
-            ([" XSHA256", " XCRC filename;start;end"], "XSHA256", false), ([" XCRC"], "XCRC", false), ([" XMD5"], "XMD5", false),
-            ([], nil, false), ([" HASH SHA-256*"], "HASH", true), ([" XCRC"], "XCRC", true)
+            ([" XSHA256", " XCRC filename;start;end"], "XSHA256", false), ([" XMD5"], "XMD5", false),
+            ([], nil, false), ([" HASH SHA-256*"], "HASH", true), ([" XMD5"], "XMD5", true),
+            // A CRC is never asked for: a server that offers nothing else has its file read back.
+            ([" XCRC"], nil, false), ([" HASH CRC32*"], nil, false), ([" HASH CRC32*", " XCRC"], nil, true)
         ]
         for test in cases {
             let root = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
@@ -316,8 +318,10 @@ final class FTPClientTests: XCTestCase {
             XCTAssertEqual(commands.filter { $0.hasPrefix("RETR ") }.count, test.command == nil ? 2 : 1, "\(label): \(commands)")
             if let command = test.command {
                 XCTAssertEqual(commands.filter { $0.hasPrefix(command + " /.ws-") }.count, 1, "\(label): \(commands)")
+            } else {
+                XCTAssertFalse(commands.contains { $0.hasPrefix("XCRC") || $0.hasPrefix("HASH") || $0.hasPrefix("OPTS HASH") }, "\(label): \(commands)")
             }
-            if test.wrong {
+            if test.wrong && test.command != nil {
                 XCTAssertEqual(server.filePaths, ["/source"], "\(label): the source was deleted although its digest did not match")
                 XCTAssertFalse(commands.contains { $0.hasPrefix("DELE ") }, label)
                 guard case .failed(let reason)? = report.items.first?.outcome else { return XCTFail("\(label): \(report.items)") }

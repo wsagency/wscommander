@@ -268,29 +268,37 @@ extension RemoteFileSystemError {
     }
 }
 
-/// A digest of a remote file's whole content that the server computed.
+/// A digest of a remote file's whole content that the server computed, as evidence that the
+/// file has the content of a local one. A file is deleted on that evidence, so only a
+/// cryptographic digest counts.
 public struct RemoteContentDigest: Sendable, Equatable {
     public let algorithm: ChecksumAlgorithm
     /// Lowercase hexadecimal.
     public let hexadecimal: String
 
-    /// The algorithms a server is asked for, strongest first. A CRC is the last resort: it
-    /// tells a different file apart, not one that was made to match.
-    public static let preferredAlgorithms: [ChecksumAlgorithm] = [.sha256, .sha512, .sha384, .sha1, .md5, .crc32]
+    /// The algorithms a server is asked for, strongest first. SHA-256, SHA-384, and SHA-512
+    /// leave nothing open. SHA-1 and MD5 are accepted because many servers offer nothing else:
+    /// two files that were crafted to collide under them are taken for the same content. That
+    /// takes an attacker who prepared both files; it does not happen between files that merely
+    /// exist. A CRC is not in this list and is never asked for: among files of one length that
+    /// merely exist, two share a CRC-32 once in four billion pairs, and finding such a pair takes seconds.
+    public static let acceptedAlgorithms: [ChecksumAlgorithm] = [.sha256, .sha512, .sha384, .sha1, .md5]
+
+    /// Whether a match of this digest shows that two files have the same content.
+    public var isEvidenceOfContent: Bool { Self.acceptedAlgorithms.contains(algorithm) }
 
     private static func length(of algorithm: ChecksumAlgorithm) -> Int? {
         switch algorithm {
-        case .crc32: 8
         case .md5: 32
         case .sha1: 40
         case .sha256: 64
         case .sha384: 96
         case .sha512: 128
-        case .sha3_256, .sha3_512, .blake3: nil
+        case .crc32, .sha3_256, .sha3_512, .blake3: nil
         }
     }
 
-    /// Nil unless `hexadecimal` is a digest of that algorithm's length.
+    /// Nil unless `algorithm` is an accepted one and `hexadecimal` is a digest of its length.
     public init?(algorithm: ChecksumAlgorithm, hexadecimal: String) {
         let value = hexadecimal.lowercased()
         guard value.utf8.count == Self.length(of: algorithm), value.utf8.allSatisfy({ ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102) }) else {

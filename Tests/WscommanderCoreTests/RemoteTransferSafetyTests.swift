@@ -512,7 +512,7 @@ final class RemoteTransferSafetyTests: XCTestCase {
 
     /// A server that computes a digest is asked for it, and the file is not read a second time.
     func testAMoveComparesWithTheServersDigestWhereThereIsOne() async throws {
-        for algorithm in [ChecksumAlgorithm.sha256, .md5, .crc32] {
+        for algorithm in [ChecksumAlgorithm.sha256, .sha512, .sha1, .md5] {
             try? FileManager.default.removeItem(at: local)
             let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], digestAlgorithm: algorithm)
             let report = await operations(remote).perform(move)
@@ -521,6 +521,18 @@ final class RemoteTransferSafetyTests: XCTestCase {
             XCTAssertEqual(files, [:], "\(algorithm)")
             XCTAssertEqual(downloads, 1, "\(algorithm): the file was read back although the server has a digest")
         }
+
+        // A CRC is no such digest, whoever offers it: the file is read back.
+        for algorithm in [ChecksumAlgorithm.crc32, .sha3_256, .blake3] {
+            XCTAssertNil(RemoteContentDigest(algorithm: algorithm, hexadecimal: try FileChecksums.digest(fixture.file, algorithm: algorithm)), "\(algorithm)")
+        }
+        XCTAssertFalse(RemoteContentDigest.acceptedAlgorithms.contains(.crc32))
+        try FileManager.default.removeItem(at: local)
+        let crcOnly = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], digestAlgorithm: .crc32)
+        let readBack = await operations(crcOnly).perform(move)
+        XCTAssertEqual(readBack.items.map(\.outcome), [.completed], "\(readBack.items)")
+        let crcDownloads = await crcOnly.downloadsStarted
+        XCTAssertEqual(crcDownloads, 2, "a server that offers a CRC only was not read back")
 
         try FileManager.default.removeItem(at: local)
         let replaced = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)], digestAlgorithm: .sha256,
