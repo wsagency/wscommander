@@ -47,7 +47,8 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
         guard let definition = registry.command(id: id), let handler = handlers[id],
               definition.availability.evaluate(availabilityProvider()).isAvailable,
               additionalValidators[id]?() != false else { return false }
-        handler(sender)
+        // What the command changes in a pane is the user's, unless a client invoked it.
+        if isInvokingForAutomation { ViewChangeTurn.automation { handler(sender) } } else { ViewChangeTurn.user { handler(sender) } }
         if definition.surfaces.contains(.palette) { settings.recordRecentCommand(id) }
         return true
     }

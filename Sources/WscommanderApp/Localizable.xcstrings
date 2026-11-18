@@ -965,6 +965,7 @@
     "Quick View status" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Status brzog pregleda" } } } },
     "Quick Look preview" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pregled Brzim pregledom" } } } },
     "Select a local file to preview." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odaberite lokalnu datoteku za pregled." } } } },
+    "Preview paused: an automation client changed the cursor or the selection. Move the cursor to preview again." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pregled je pauziran: klijent automatizacije promijenio je pokazivač ili odabir. Pomaknite pokazivač za ponovni pregled." } } } },
     "Preview requires a local file." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Za pregled je potrebna lokalna datoteka." } } } }
     ,
     "Home" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Početna mapa" } } } }

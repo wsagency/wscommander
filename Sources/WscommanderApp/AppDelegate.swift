@@ -64,6 +64,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var quickViewItemIndex: Int?
     private var quickViewActivePaneIndex: Int?
     private var quickViewUpdateWork: DispatchWorkItem?
+    private var userInputMonitor: Any?
     private weak var packCompressionChoice: NSPopUpButton?
     private var toolbarTransferIndicators: [String: NSProgressIndicator] = [:]
 
@@ -226,6 +227,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         NSUpdateDynamicServices()
         installMenus()
         automationController = AutomationController(app: self, supportDirectory: support)
+        // Who changes a pane decides whether a preview the user opened follows it
+        // (`ViewChangeTurn`): a key or a click is the user's, for the turn it is handled in.
+        ViewChangeTurn.hasUnfinishedAutomationOperation = { [weak self] in self?.operationPresenter.hasUnfinishedAutomationOperation ?? false }
+        userInputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+            if event.window === self?.window { ViewChangeTurn.userInputArrived() }
+            return event
+        }
         automationController?.applySettings()
         presentPendingSettingsDiagnostic()
         presentPendingRemoteProfileStoreError()
@@ -1262,6 +1270,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         splitController.removeSplitViewItem(originalItem)
         splitController.insertSplitViewItem(previewItem, at: min(index, splitController.splitViewItems.count))
         splitController.view.layoutSubtreeIfNeeded()
+        // Only the user opens this pane (a client's command is refused): what is under the
+        // cursor now is shown, whoever put the cursor there.
+        activePane.userRequestedPreview()
         scheduleQuickViewUpdate()
     }
     private func restoreQuickViewPane() {
@@ -1287,7 +1298,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         quickViewUpdateWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, let quickView = self.quickViewController else { return }
-            quickView.show(self.activePane.cursorEntry)
+            // Asked when the preview is drawn, not when it was scheduled: an automation client
+            // may have moved the cursor in between. Quick Look requests what an HTML file
+            // refers to, so the entry a client put under the cursor is not handed to it. The
+            // preview shows that it is paused until the user moves the cursor or the selection.
+            if self.activePane.previewProvenance.isPausedByAutomation {
+                quickView.showPausedByAutomation()
+            } else {
+                quickView.show(self.activePane.cursorEntry)
+            }
         }
         quickViewUpdateWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
@@ -1975,8 +1994,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let operation = operation.withSettings(settingsCoordinator.settings.operations)
         operationPresenter.run(operation, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
             guard let self else { return }
-            leftPane.refresh()
-            rightPane.refresh()
+            refreshPanes(afterAutomationOperation: authority != nil)
             afterRefresh?(report)
             let failures = report.items.filter {
                 if case .failed = $0.outcome { return true }
@@ -2017,8 +2035,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
              afterRefresh: (() -> Void)? = nil, onReport: ((FileOperationReport) -> Void)? = nil) {
         operationPresenter.run(operation, id: id, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
             guard let self else { return }
-            leftPane.refresh()
-            rightPane.refresh()
+            refreshPanes(afterAutomationOperation: authority != nil)
             afterRefresh?()
             onReport?(report)
             if presentsSummary, !isTerminating {
@@ -2028,6 +2045,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
+
+    /// Lists both panes again when an operation has finished. After one an automation client
+    /// queued, the listing is that client's doing: what it wrote or removed may lie under the
+    /// cursor now, and a preview the user opened does not follow it (`ViewChangeTurn`).
+    private func refreshPanes(afterAutomationOperation: Bool) {
+        let refresh = { [self] in
+            leftPane.refresh()
+            rightPane.refresh()
+        }
+        if afterAutomationOperation { ViewChangeTurn.automation(refresh) } else { refresh() }
+    }
 
     func persistWorkspace() {
         guard let coordinator = workspacePersistenceCoordinator,
@@ -2298,6 +2326,15 @@ private final class QuickViewPaneViewController: NSViewController {
         previewView.isHidden = false
         previewView.previewItem = url as NSURL
         previewView.refreshPreviewItem()
+    }
+
+    /// Shows that the preview is paused, and hands nothing to Quick Look.
+    func showPausedByAutomation() {
+        if !isViewLoaded { _ = view }
+        previewView?.previewItem = nil
+        previewView?.isHidden = true
+        message.stringValue = String(localized: "Preview paused: an automation client changed the cursor or the selection. Move the cursor to preview again.")
+        message.isHidden = false
     }
 
     func clear() {

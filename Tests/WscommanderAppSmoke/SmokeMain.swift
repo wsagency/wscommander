@@ -2045,7 +2045,7 @@ private final class AppKitSmoke {
 
     /// Drives the automation API through its real Unix socket: off by default, navigation, listing,
     /// selection, refused mutations, a queued copy, conflict policy, Trash confirmation,
-    /// cancellation, and the audit log.
+    /// cancellation, the Lister and the Quick View pane under a client's cursor, and the audit log.
     private func runAutomationAPISmoke() async throws {
         func wait(_ description: String, timeout: TimeInterval = 20, _ condition: () -> Bool) async throws {
             let deadline = Date().addingTimeInterval(timeout)
@@ -2612,6 +2612,61 @@ private final class AppKitSmoke {
         }
         _ = try await value("command.run", ["id": "lister.close"])
         try await wait("the Lister to close") { lister.window?.isVisible != true }
+
+        // 8e. The Quick View pane the user opened follows the user's cursor, not a client's.
+        // Quick Look requests what an HTML file refers to, so the file a client puts under the
+        // cursor is not handed to it: the pane shows that the preview is paused, also for a
+        // cursor that is placed when a client's listing arrives, until the user moves the cursor.
+        func quickViewPreview() -> QLPreviewView? {
+            findView(window.contentView ?? NSView(), identifier: "quick-view-preview", as: QLPreviewView.self)
+        }
+        func quickViewMessage() -> NSTextField? {
+            findView(window.contentView ?? NSView(), identifier: "quick-view-message", as: NSTextField.self)
+        }
+        func previewedName() -> String? { quickViewPreview()?.previewItem?.previewItemURL?.lastPathComponent }
+        func previewIsPaused() -> Bool {
+            previewedName() == nil && quickViewPreview()?.isHidden == true && quickViewMessage()?.isHidden == false
+                && quickViewMessage()?.stringValue.hasPrefix("Preview paused") == true
+        }
+        _ = try await value("pane.select", ["pane": "left", "mode": "replace", "names": ["a.txt"]])
+        guard appDelegate.commandDispatcher.invoke("view.quickViewPane") else {
+            throw smokeFailure("The user could not open the Quick View pane.")
+        }
+        try await wait("the Quick View pane the user opened to show a.txt") {
+            previewedName() == "a.txt" && quickViewPreview()?.isHidden == false
+        }
+        _ = try await value("pane.select", ["pane": "left", "mode": "replace", "names": ["b.html"]])
+        try await wait("the preview to pause when a client moved the cursor to b.html") {
+            leftPane.cursorEntry?.name == "b.html" && previewIsPaused()
+        }
+        // A listing a client asked for places the cursor when it arrives, in a later turn.
+        _ = try await value("pane.navigate", ["pane": "left", "action": "refresh", "select": "b.html"])
+        _ = try await value("pane.navigate", ["pane": "left", "location": local(listerFolder), "select": "b.html"])
+        try await wait("the cursor a client's listing placed") { !leftPane.isListingInProgress && leftPane.cursorEntry?.name == "b.html" }
+        // Longer than the delay before the preview is drawn.
+        try await Task.sleep(nanoseconds: 600_000_000)
+        guard previewIsPaused() else {
+            throw smokeFailure("The Quick View pane followed a cursor a client moved: \(String(describing: previewedName())), message “\(quickViewMessage()?.stringValue ?? "missing")”.")
+        }
+        // The user presses an arrow key: the cursor is theirs again, and the preview follows it.
+        window.makeKeyAndOrderFront(nil)
+        leftPane.focusTable()
+        let towardText = pageIndex > textIndex ? ("\u{F700}", UInt16(126)) : ("\u{F701}", UInt16(125))
+        guard let arrow = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.numericPad, .function], timestamp: 0,
+                                           windowNumber: window.windowNumber, context: nil, characters: towardText.0,
+                                           charactersIgnoringModifiers: towardText.0, isARepeat: false, keyCode: towardText.1) else {
+            throw smokeFailure("The arrow key event could not be made.")
+        }
+        application.sendEvent(arrow)
+        try await wait("the preview to follow the cursor the user moved to a.txt") {
+            leftPane.cursorEntry?.name == "a.txt" && previewedName() == "a.txt" && quickViewPreview()?.isHidden == false
+                && quickViewMessage()?.isHidden == true
+        }
+        guard appDelegate.commandDispatcher.invoke("view.quickViewPane") else {
+            throw smokeFailure("The user could not close the Quick View pane.")
+        }
+        try await wait("the Quick View pane to close") { quickViewPreview() == nil }
+        print("SMOKE ASSERT PASS: the Quick View pane the user opened paused when a client moved the cursor to an HTML file, also for a cursor placed by a client's listing, and followed the user's own arrow key again")
         _ = try await value("pane.navigate", ["pane": "left", "location": local(leftPath)])
         print("SMOKE ASSERT PASS: an HTML file a client moved to or reloaded in the Lister is shown as its source; Web, Preview, and Quick Look are refused through command.run; the user's Web mode is unchanged")
 

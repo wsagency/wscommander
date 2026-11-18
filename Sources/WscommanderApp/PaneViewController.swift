@@ -29,6 +29,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         set { selectionModel.replaceSelection(with: newValue) }
     }
     private var pendingSelectionName: String?
+    /// Who started the listing, the row update, or the cursor placement that has not finished.
+    private var pendingChangeOrigin: PaneViewChangeOrigin?
+    /// Who moved this pane's cursor last, for the preview that follows it (`PreviewProvenance`).
+    private(set) var previewProvenance = PreviewProvenance()
     private let directoryWatcher: any DirectoryWatching = FSEventsDirectoryWatcher()
     private var recursiveSizeRequest = UUID()
     private var watchState = DirectoryWatchState()
@@ -124,6 +128,33 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
     var onViewModeChanged: (() -> Void)?
     var onCursorChanged: (() -> Void)?
+
+    /// The origin of unfinished work, for a step of it that runs in a turn of nobody's. What
+    /// an automation client started counts until its listing, its rows, and its cursor
+    /// placement are done; what the user started, until its listing has arrived.
+    private var originOfPendingWork: PaneViewChangeOrigin? {
+        switch pendingChangeOrigin {
+        case .automation?: return isListing || pendingSelectionName != nil || visibleRowsTask != nil ? .automation : nil
+        case .user?: return isListing ? .user : nil
+        case .ambient?, nil: return nil
+        }
+    }
+    /// Called where work starts that changes the location, the rows, or the cursor later.
+    private func noteWorkStarted() {
+        let origin = ViewChangeTurn.origin(ofPendingWork: originOfPendingWork)
+        pendingChangeOrigin = origin == .ambient ? nil : origin
+    }
+    /// Records who changed the cursor, the selection, or the location, before the app is told.
+    private func cursorChanged() {
+        previewProvenance.record(ViewChangeTurn.origin(ofPendingWork: originOfPendingWork))
+        onCursorChanged?()
+    }
+    private func navigationChanged() {
+        previewProvenance.record(ViewChangeTurn.origin(ofPendingWork: originOfPendingWork))
+        onNavigationChanged?()
+    }
+    /// The user asked for the preview: what is under the cursor now is theirs to see.
+    func userRequestedPreview() { previewProvenance.record(.user) }
     var onSortChanged: (() -> Void)?
     var onTogglePaneTransfers: (() -> Void)?
     var onCancelPaneTransfers: (() -> Void)?
@@ -492,7 +523,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         tabs.activeViewMode = mode
         updatePresentation()
         if wasBranchView { loadDirectory() } else { updateVisibleRows() }
-        onNavigationChanged?()
+        navigationChanged()
         onViewModeChanged?()
     }
     private func updatePresentation() {
@@ -592,7 +623,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         selectionModel.setCursor(indexes.last.flatMap { visibleEntries.indices.contains($0) ? visibleEntries[$0].id : nil })
         recomputeSelectedStatistics(for: desired)
         updateStatus()
-        onCursorChanged?()
+        cursorChanged()
     }
     var canUseBriefNavigation: Bool { tabs.activeViewMode == .brief && !branchViewAdapter.isActive }
     var commandBindingScope: BindingScope { canUseBriefNavigation ? .paneBrief : .pane }
@@ -800,7 +831,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let cursorIndex = indexes.last ?? -1
         selectionModel.setCursor(visibleEntries.indices.contains(cursorIndex) ? visibleEntries[cursorIndex].id : nil)
         updateSelectedStatistics(for: indexes)
-        onCursorChanged?()
+        cursorChanged()
         if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
     }
     private func collectionSelectionDidChange(_ indexes: IndexSet) {
@@ -808,7 +839,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let cursorIndex = indexes.min() ?? -1
         selectionModel.setCursor(visibleEntries.indices.contains(cursorIndex) ? visibleEntries[cursorIndex].id : nil)
         updateSelectedStatistics(for: indexes)
-        onCursorChanged?()
+        cursorChanged()
         if showOnlySelected && !isUpdatingVisibleRows { updateVisibleRows() } else { updateStatus() }
     }
 
@@ -1019,10 +1050,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func selectPendingEntryIfAvailable(named name: String) {
         guard let row = visibleEntries.firstIndex(where: { $0.name == name }) else { return }
+        // The placement an automation client asked for is its doing, also in a later turn.
+        let automated = originOfPendingWork == .automation
         if pendingSelectionName == name { pendingSelectionName = nil }
-        setSelectedRows(IndexSet(integer: row))
+        if automated { ViewChangeTurn.automation { setSelectedRows(IndexSet(integer: row)) } } else { setSelectedRows(IndexSet(integer: row)) }
     }
     func selectEntry(named name: String) {
+        noteWorkStarted()
         pendingSelectionName = name
         selectPendingEntryIfAvailable(named: name)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -1083,7 +1117,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func reorderTab(from source: Int, to destination: Int) {
         guard tabs.moveTab(from: source, to: destination) else { return }
         updateTabStrip()
-        onNavigationChanged?()
+        navigationChanged()
     }
 
     func openUnderCursorInNewTab(inOtherPane: Bool) {
@@ -1149,13 +1183,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         updatePresentation()
         updatePathDisplay()
         updateTabStrip()
-        onNavigationChanged?()
+        navigationChanged()
         loadDirectory()
         focusTable()
     }
 
     func updateVisibleRows() {
         guard !isUpdatingVisibleRows else { return }
+        noteWorkStarted()
         visibleRowsTask?.cancel()
         visibleRowsTask = nil
         let requestID = UUID()
@@ -1200,6 +1235,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         guard visibleRowsRequestID == requestID, !isUpdatingVisibleRows else { return }
         isUpdatingVisibleRows = true
         defer { isUpdatingVisibleRows = false }
+        let cursorBefore = cursorEntry?.id
         visibleEntries = prepared.entries
         visibleStatistics = prepared.statistics
         if !branchViewAdapter.isActive, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
@@ -1209,6 +1245,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         visibleTableRowsDidChange(Notification(name: NSView.boundsDidChangeNotification))
         refreshCollectionPresentation()
         applySelectionFromIDs()
+        // New rows can put another entry under the cursor without a cursor change being
+        // announced (the entry it was on is gone). Who caused that is recorded all the same.
+        if cursorEntry?.id != cursorBefore { previewProvenance.record(ViewChangeTurn.origin(ofPendingWork: originOfPendingWork)) }
         updateStatus()
         table.tableColumns.forEach { column in
             let identifier = column.identifier.rawValue
@@ -1482,6 +1521,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func loadDirectory(using plan: NavigationPlan? = nil, statusMessage: String? = nil, selecting selectionName: String? = nil) {
+        noteWorkStarted()
         if branchViewAdapter.isActive {
             if plan == nil {
                 restartBranchView()
@@ -1554,7 +1594,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                     refreshVolumeCapacity(for: navigation.location)
                     updatePathDisplay()
                     updateTabStrip()
-                    onNavigationChanged?()
+                    navigationChanged()
                 }
                 if isRestore { restoreTracker.loadCommitted(tab: tabID) }
                 pendingListingPublication = true

@@ -225,33 +225,39 @@ final class AutomationController: AutomationHost {
         let pane = pane(selector, in: app)
         let before = pane.navigation.location
         var expected: PaneLocation?
-        switch target {
-        case .location(let location):
-            // A local folder is addressed the way the pane itself would address it.
-            let destination: PaneLocation
-            if case .local(let url) = location { destination = .local(URL(fileURLWithPath: url.path).standardizedFileURL) }
-            else { destination = location }
-            expected = destination
-            if let name { pane.reveal(entryNamed: name, in: destination) } else { pane.goToLocation(destination) }
-        case .action(let action):
-            switch action {
-            case .up: pane.goUp()
-            case .home: pane.goHome()
-            case .back: pane.goBack()
-            case .forward: pane.goForward()
-            case .refresh: pane.refresh(selecting: name)
+        // What a client changes in a pane is marked as its doing (`ViewChangeTurn`): a preview
+        // the user opened does not follow a cursor the client moved, now or when the listing arrives.
+        ViewChangeTurn.automation {
+            switch target {
+            case .location(let location):
+                // A local folder is addressed the way the pane itself would address it.
+                let destination: PaneLocation
+                if case .local(let url) = location { destination = .local(URL(fileURLWithPath: url.path).standardizedFileURL) }
+                else { destination = location }
+                expected = destination
+                if let name { pane.reveal(entryNamed: name, in: destination) } else { pane.goToLocation(destination) }
+            case .action(let action):
+                switch action {
+                case .up: pane.goUp()
+                case .home: pane.goHome()
+                case .back: pane.goBack()
+                case .forward: pane.goForward()
+                case .refresh: pane.refresh(selecting: name)
+                }
             }
         }
         let state = try await settle(pane, expecting: expected, timeout: timeout, in: app)
-        if let name, case .action(let action) = target, action != .refresh { pane.selectEntry(named: name) }
+        if let name, case .action(let action) = target, action != .refresh { ViewChangeTurn.automation { pane.selectEntry(named: name) } }
         return (state, !AutomationPath.sameLocation(before, state.location))
     }
 
     func activate(_ selector: AutomationPaneSelector) async throws -> AutomationPaneSide {
         let app = try readyApp()
         let pane = pane(selector, in: app)
-        pane.onActivate?()
-        pane.focusTable()
+        ViewChangeTurn.automation {
+            pane.onActivate?()
+            pane.focusTable()
+        }
         return app.activePane === app.leftPane ? .left : .right
     }
 
@@ -259,17 +265,19 @@ final class AutomationController: AutomationHost {
                 pattern: String?) async throws -> AutomationSelectionResult {
         let pane = pane(selector, in: try readyApp())
         var missing: [String] = []
-        switch mode {
-        case .replace: missing = pane.selectEntries(named: Set(names))
-        case .add:
-            if let pattern { pane.selectGroup(pattern: pattern, selecting: true) }
-            else { missing = pane.selectEntries(named: Set(names), extendSelection: true) }
-        case .remove:
-            if let pattern { pane.selectGroup(pattern: pattern, selecting: false) }
-            else { pane.deselectEntries(named: Set(names)) }
-        case .all: pane.selectAllVisibleEntries()
-        case .none: _ = pane.selectEntries(named: [])
-        case .invert: pane.invertSelection()
+        ViewChangeTurn.automation {
+            switch mode {
+            case .replace: missing = pane.selectEntries(named: Set(names))
+            case .add:
+                if let pattern { pane.selectGroup(pattern: pattern, selecting: true) }
+                else { missing = pane.selectEntries(named: Set(names), extendSelection: true) }
+            case .remove:
+                if let pattern { pane.selectGroup(pattern: pattern, selecting: false) }
+                else { pane.deselectEntries(named: Set(names)) }
+            case .all: pane.selectAllVisibleEntries()
+            case .none: _ = pane.selectEntries(named: [])
+            case .invert: pane.invertSelection()
+            }
         }
         return AutomationSelectionResult(selected: pane.selectedEntries.map(\.name), missing: missing,
                                          cursor: pane.cursorEntry.flatMap { $0.name == ".." ? nil : $0 })
@@ -286,7 +294,7 @@ final class AutomationController: AutomationHost {
             }
             destination = .local(URL(fileURLWithPath: url.path).standardizedFileURL)
         }
-        if let destination { pane.createTab(at: destination) } else { pane.createTab() }
+        ViewChangeTurn.automation { if let destination { pane.createTab(at: destination) } else { pane.createTab() } }
         return try await settle(pane, expecting: nil, timeout: timeout, in: app)
     }
 
@@ -300,9 +308,9 @@ final class AutomationController: AutomationHost {
             guard pane.tabs.navigations.indices.contains(index) else {
                 throw AutomationError(.notFound, "The pane has no tab with index \(index).", path: "params.index")
             }
-            pane.closeTab(at: index)
+            ViewChangeTurn.automation { pane.closeTab(at: index) }
         } else {
-            pane.closeTab()
+            ViewChangeTurn.automation { pane.closeTab() }
         }
         return state(of: pane, in: app)
     }
@@ -313,7 +321,7 @@ final class AutomationController: AutomationHost {
         guard pane.tabs.navigations.indices.contains(index) else {
             throw AutomationError(.notFound, "The pane has no tab with index \(index).", path: "params.index")
         }
-        pane.selectTab(at: index)
+        ViewChangeTurn.automation { pane.selectTab(at: index) }
         return try await settle(pane, expecting: nil, timeout: timeout, in: app)
     }
 

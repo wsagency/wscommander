@@ -799,6 +799,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
     }
 
+    /// Whether an operation an automation client queued has not finished.
+    var hasUnfinishedAutomationOperation: Bool { rows.contains { $0.hasUnfinishedWork && $0.startPermission != nil } }
+
     /// The rows of the Operations window, for the automation API.
     var automationOperations: [AutomationLiveOperation] {
         rows.map {
