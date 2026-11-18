@@ -442,10 +442,11 @@ enum StagedEntry {
         let parent = openFolder(sibling.deletingLastPathComponent(), followingLinks: true)
         guard parent >= 0 else { throw CorePOSIXError(code: errno, path: sibling.path) }
         defer { _ = close(parent) }
-        // Directly before the rename: what has the name must be what was recorded under it.
-        guard let moved = identity(named: name, in: descriptor), folder.contents.contains(moved) else {
-            throw LocalFileOperations.stagedEntryChanged
+        guard let moved = identity(named: name, in: descriptor) else {
+            throw CorePOSIXError(code: errno, path: folder.url.appendingPathComponent(name).path)
         }
+        // Directly before the rename: what has the name must be what was recorded under it.
+        guard folder.contents.contains(moved) else { throw LocalFileOperations.stagedEntryChanged }
         let renamed = name.withCString { from in
             sibling.lastPathComponent.withCString { renameatx_np(descriptor, from, parent, $0, UInt32(RENAME_EXCL)) }
         }

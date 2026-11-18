@@ -345,15 +345,15 @@ public actor FTPClient: RemoteFileSystem {
     /// upload sent, asked directly before the two commands of the rename: the server's digest
     /// of the file; or, when the file was read back (`proveStagedUpload`), its `unique` fact
     /// as it was then. On a server that has neither, the comparison of `proveStagedUpload` is
-    /// the last one, and the lookups of the final name lie between it and the rename; with
-    /// `afterSettingAside`, when more commands than those have been sent since, the file is
-    /// read back once more. A file put under the staged name after the last comparison is published.
+    /// the last one, and the lookups of the final name lie between it and the rename (and,
+    /// where the server refuses to replace, the rename that sets the old file aside: the file
+    /// is not read back a second time while the destination's name is unused). A file put
+    /// under the staged name after the last comparison is published.
     @discardableResult
     private func publish(_ stagingPath: String, _ proof: StagedProof, sentFrom localURL: URL, as path: String,
-                         replacing key: String? = nil, acceptingRefusal: Bool = false,
-                         afterSettingAside: Bool = false) async throws -> Bool {
+                         replacing key: String? = nil, acceptingRefusal: Bool = false) async throws -> Bool {
         let confirmed: Bool
-        if !proof.wasReadBack || (afterSettingAside && proof.unique == nil) {
+        if !proof.wasReadBack {
             // A server that names a digest command and gives no digest for this file has it read back.
             confirmed = try await stagedUpload(stagingPath, sentFrom: localURL, arrived: true) == .ours
         } else if let unique = proof.unique {
@@ -394,7 +394,7 @@ public actor FTPClient: RemoteFileSystem {
             throw await afterRestoring(backupPath, to: path, setAside: setAside, answered: false, error: unanswered.failure)
         }
         do {
-            try await publish(stagingPath, proof, sentFrom: localURL, as: path, replacing: path, afterSettingAside: true)
+            try await publish(stagingPath, proof, sentFrom: localURL, as: path, replacing: path)
         } catch {
             throw await afterRestoring(backupPath, to: path, setAside: setAside, answered: true, error: error)
         }

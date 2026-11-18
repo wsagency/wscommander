@@ -1049,7 +1049,8 @@ public actor SFTPClient: RemoteFileSystem {
     /// for directly before every request of this.
     ///
     /// The staged file is given its name only while the staged name holds what was sent
-    /// (`publish`). The file that was set aside is deleted only while its backup name still
+    /// (`publish`); where the old file is set aside first, that is compared before the old
+    /// file is renamed. The file that was set aside is deleted only while its backup name still
     /// holds it, which takes a digest from the server (`check-file`); otherwise it stays, and
     /// the error names it. When the staged file cannot be put in place, the old file gets its
     /// name back on the same evidence, with a rename that replaces nothing; otherwise the
@@ -1072,6 +1073,9 @@ public actor SFTPClient: RemoteFileSystem {
                               before: requirePermission)
             return
         }
+        // The old file is not set aside for an upload that is no longer under its staged name.
+        guard try await holdsUpload(stagingPath, sentFrom: localURL) else { throw RemoteFileSystemError.stagedUploadReplaced }
+        try requirePermission()
         // What identifies the old file is recorded before it is renamed. The name it is renamed
         // to is on record with the request (`UnansweredRename`): its answer may never arrive.
         let setAside = (try? await serverDigest(of: destination)) ?? nil
@@ -1084,7 +1088,10 @@ public actor SFTPClient: RemoteFileSystem {
             throw await afterRestoring(unanswered.destination, to: destination, setAside: setAside, answered: false, error: unanswered.failure)
         }
         do {
-            try await publish(stagingPath, sentFrom: localURL, as: destination, before: requirePermission)
+            // Asked again where the server answers with a digest. Where the file was read back,
+            // it is not read a second time while the destination's name is unused: the request
+            // that set the old file aside lies between that comparison and this rename.
+            try await publish(stagingPath, sentFrom: localURL, as: destination, comparing: hasDigestExtension, before: requirePermission)
         } catch {
             throw await afterRestoring(backupPath, to: destination, setAside: setAside, answered: true, error: error)
         }
@@ -1108,17 +1115,25 @@ public actor SFTPClient: RemoteFileSystem {
     /// `requirePermission` is asked after it. A file put under the staged name between the
     /// comparison and the request is published.
     private func publish(_ stagingPath: String, sentFrom localURL: URL, as destination: String, usePosixOverwrite: Bool = false,
-                         before requirePermission: () throws -> Void) async throws {
-        let holdsUpload: Bool
-        do {
-            holdsUpload = try await isStagedUpload(stagingPath, sentFrom: localURL, arrived: true)
-        } catch RemoteFileSystemError.notFound {
-            holdsUpload = false
+                         comparing: Bool = true, before requirePermission: () throws -> Void) async throws {
+        if comparing {
+            guard try await holdsUpload(stagingPath, sentFrom: localURL) else { throw RemoteFileSystemError.stagedUploadReplaced }
         }
-        guard holdsUpload else { throw RemoteFileSystemError.stagedUploadReplaced }
         try requirePermission()
         try await renameRemote(stagingPath, to: destination, usePosixOverwrite: usePosixOverwrite)
     }
+
+    /// Whether the staged name holds what the upload sent in full; false also when nothing has the name.
+    private func holdsUpload(_ stagingPath: String, sentFrom localURL: URL) async throws -> Bool {
+        do {
+            return try await isStagedUpload(stagingPath, sentFrom: localURL, arrived: true)
+        } catch RemoteFileSystemError.notFound {
+            return false
+        }
+    }
+
+    /// Whether the server computes digests (`check-file`, `md5-hash`), so that a file can be compared without reading it.
+    private var hasDigestExtension: Bool { serverExtensions.contains("check-file") || serverExtensions.contains("md5-hash") }
 
     /// Gives the file an upload set aside its name back, when the upload is not put in place,
     /// and returns what to report: `error`, with where the file is when it did not get its
@@ -1150,10 +1165,12 @@ public actor SFTPClient: RemoteFileSystem {
     private func restoreSetAsideFile(_ backupPath: String, to destination: String, setAside: RemoteContentDigest?) async -> SetAsideRestoration {
         guard let setAside else { return .unconfirmed }
         func holdsFile(_ path: String) async -> Bool { ((try? await serverDigest(of: path)) ?? nil) == setAside }
+        var identified = false
         for _ in 0..<2 {
             do {
                 try await ensureInitialized()
                 guard await holdsFile(backupPath) else { return await holdsFile(destination) ? .restored : .unconfirmed }
+                identified = true
                 do {
                     _ = try await attributes(path: destination, requestType: .lstat)
                     return .kept
@@ -1163,9 +1180,10 @@ public actor SFTPClient: RemoteFileSystem {
                 }
             } catch is UnansweredRename {
                 // The next turn looks where the file is, over a new connection.
+                identified = false
                 continue
             } catch {
-                return .kept
+                return identified ? .kept : .unconfirmed
             }
         }
         return .unconfirmed
