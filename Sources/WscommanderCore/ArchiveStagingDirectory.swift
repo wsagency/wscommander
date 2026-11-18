@@ -16,5 +16,6 @@ enum ArchiveStagingDirectory {
         }
         guard errno == ENOENT else { throw CorePOSIXError(code: errno, path: url.path) }
         guard mkdir(url.path, 0o700) == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        StagedEntry.created(StagedEntry.identity(at: url))
     }
 }

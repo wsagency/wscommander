@@ -109,13 +109,13 @@ public struct TarArchive: Sendable {
                 throw TarArchiveError.unsafePath(entry.path)
             }
             if entry.isDirectory {
-                try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+                try StagedEntry.createFolders(to: target, below: root)
                 extracted.append(entry.path)
                 progress?(entry.path, entry.size, entry.size)
                 continue
             }
             let parent = target.deletingLastPathComponent()
-            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            try StagedEntry.createFolders(to: parent, below: root)
             var existing = stat()
             if lstat(target.path, &existing) == 0 {
                 switch conflict {
@@ -133,6 +133,7 @@ public struct TarArchive: Sendable {
             let outputDescriptor = open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard outputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: target.path) }
             defer { _ = close(outputDescriptor) }
+            StagedEntry.created(StagedEntry.identity(of: outputDescriptor))
             do {
                 try Self.copyData(from: sourceDescriptor, offset: entry.dataOffset, size: entry.size,
                                   to: outputDescriptor, path: entry.path, progress: progress)

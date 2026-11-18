@@ -22,10 +22,15 @@ public actor NestedArchiveCache {
             throw ProcessGroupRunnerError.failed(String(localized: "The nested archive session cache is full.", bundle: .main, comment: "Nested archive error."))
         }
 
-        let root = try storage.rootDirectory()
-        let stage = root.appendingPathComponent("stage-\(UUID().uuidString)", isDirectory: true)
-        let stageFolder = try StagedEntry.createFolder(at: stage)
-        defer { _ = StagedEntry.remove(stage, created: stageFolder) }
+        let session = try storage.rootDirectory()
+        let root = session.url
+        // The folder the entry is extracted into is the session folder's, and is removed with
+        // what the extraction recorded in it.
+        let stageFolder = try session.recording {
+            try StagedEntry.createFolder(at: root.appendingPathComponent("stage-\(UUID().uuidString)", isDirectory: true))
+        }
+        let stage = stageFolder.url
+        defer { _ = stageFolder.remove() }
         let formatCache = ArchiveDirectoryCache()
         let format = try await formatCache.format(at: outerURL)
         let prefix = entryPath.hasSuffix("/") ? entryPath : entryPath + "/"
@@ -33,16 +38,18 @@ public actor NestedArchiveCache {
             let archive = try await formatCache.streamArchive(at: outerURL, format: format)
             let selected = archive.entries.filter { $0.path == entryPath || $0.path.hasPrefix(prefix) }
             guard !selected.isEmpty else { throw ArchiveError.invalidArchive("archive entry not found: \(entryPath)") }
-            _ = try archive.extract(selected, to: stage, conflict: .fail, progress: nil)
+            _ = try stageFolder.recording { try archive.extract(selected, to: stage, conflict: .fail, progress: nil) }
         } else if let archive = try await formatCache.backend(at: outerURL) {
             let selected = archive.entries.filter { $0.path == entryPath || $0.path.hasPrefix(prefix) }
             guard !selected.isEmpty else { throw ArchiveError.invalidArchive("archive entry not found: \(entryPath)") }
-            _ = try archive.extract(paths: selected.map(\.path), to: stage, conflict: .fail, progress: nil)
+            _ = try stageFolder.recording { try archive.extract(paths: selected.map(\.path), to: stage, conflict: .fail, progress: nil) }
         } else {
             throw ArchiveProviderError.unsupportedFormat(format?.rawValue ?? "unknown")
         }
 
         let extractedURL = stage.appendingPathComponent(entryPath)
+        // Only what the extraction made is taken for the nested archive.
+        try stageFolder.require(extractedURL)
         var info = ObjCBool(false)
         guard FileManager.default.fileExists(atPath: extractedURL.path, isDirectory: &info), !info.boolValue else {
             throw ProcessGroupRunnerError.failed(String(localized: "The nested archive entry is not a regular file.", bundle: .main, comment: "Nested archive error."))
@@ -60,7 +67,7 @@ public actor NestedArchiveCache {
         }
 
         let cacheURL = root.appendingPathComponent("archive-\(UUID().uuidString)-\(extractedURL.lastPathComponent)")
-        try FileManager.default.copyItem(at: extractedURL, to: cacheURL)
+        try session.copy(extractedURL, to: cacheURL)
         let containingDirectory = (entryPath as NSString).deletingLastPathComponent
         let location = PaneLocation.archive(archiveURL: outerURL, innerPath: containingDirectory == "." ? "" : containingDirectory)
         NestedArchiveLocationRegistry.shared.register(
@@ -103,14 +110,14 @@ private final class NestedArchiveSessionStorage: @unchecked Sendable {
     static let shared = NestedArchiveSessionStorage()
 
     private let lock = NSLock()
-    private var root: URL?
-    /// The session folder as it was created: only that folder is removed under its name.
-    private var created: StagedEntry.Identity?
+    /// The session folder as it was created, with what was put in it: only that folder is
+    /// removed under its name, and only those entries with it.
+    private var root: StagedEntry.Folder?
 
-    func rootDirectory() throws -> URL {
+    func rootDirectory() throws -> StagedEntry.Folder {
         lock.lock()
         defer { lock.unlock() }
-        if let root, FileManager.default.fileExists(atPath: root.path) { return root }
+        if let root, FileManager.default.fileExists(atPath: root.url.path) { return root }
         let base = FileManager.default.temporaryDirectory
         let prefix = "wscommander-nested-archives-"
         let now = Date()
@@ -119,8 +126,7 @@ private final class NestedArchiveSessionStorage: @unchecked Sendable {
             let modified = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? now
             if now.timeIntervalSince(modified) > 86_400 { try? FileManager.default.removeItem(at: item) }
         }
-        let directory = base.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
-        created = try StagedEntry.createFolder(at: directory)
+        let directory = try StagedEntry.createFolder(at: base.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true))
         root = directory
         return directory
     }
@@ -128,9 +134,8 @@ private final class NestedArchiveSessionStorage: @unchecked Sendable {
     func cleanup() {
         lock.lock()
         defer { lock.unlock() }
-        if let root { _ = StagedEntry.remove(root, created: created) }
+        if let root { _ = root.remove() }
         root = nil
-        created = nil
     }
 }
 

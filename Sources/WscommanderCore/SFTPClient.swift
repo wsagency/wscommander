@@ -182,6 +182,7 @@ public actor SFTPClient: RemoteFileSystem {
         }
         // The staged file as it was created: only that file is published or removed under its name.
         let created = StagedEntry.identity(of: outputDescriptor)
+        StagedEntry.created(created)
         var complete = false
         defer {
             if outputDescriptor >= 0 { _ = close(outputDescriptor) }
@@ -238,6 +239,7 @@ public actor SFTPClient: RemoteFileSystem {
         let path = try resolve(remotePath)
         let sourceDescriptor = try Self.openRegularFile(localURL)
         defer { _ = close(sourceDescriptor) }
+        try StagedEntry.requireDelivered(sourceDescriptor, at: localURL.path)
         var sourceInfo = Darwin.stat()
         guard fstat(sourceDescriptor, &sourceInfo) == 0 else {
             throw RemoteFileSystemError.io(String(cString: strerror(errno)))

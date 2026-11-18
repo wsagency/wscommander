@@ -441,6 +441,9 @@ public struct LocalFileOperations: FileOperations {
     /// Set for automation API operations: a source that is about to be renamed, moved away, or
     /// removed is checked against these locations immediately before each of those steps.
     private let protectedLocations: ProtectedLocations?
+    /// Set when the sources are in a work folder of an operation (an extraction that is handed
+    /// over): only entries the folder records are transferred (`requireStaged`).
+    private let stagedSources: StagedEntry.Folder?
     private let conflictResolutionGate = ConflictResolutionGate()
 
     public init(capabilities: any FileSystemCapabilities = DarwinFileSystemCapabilities()) {
@@ -448,26 +451,66 @@ public struct LocalFileOperations: FileOperations {
         operationSettings = .init()
         batchReservedNames = []
         protectedLocations = nil
+        stagedSources = nil
     }
 
     private init(capabilities: any FileSystemCapabilities, settings: OperationSettings, batchReservedNames: Set<String>,
-                 protectedLocations: ProtectedLocations?) {
+                 protectedLocations: ProtectedLocations?, stagedSources: StagedEntry.Folder? = nil) {
         self.capabilities = capabilities
         operationSettings = settings
         self.batchReservedNames = batchReservedNames
         self.protectedLocations = protectedLocations
+        self.stagedSources = stagedSources
     }
 
     func withSettings(_ settings: OperationSettings) -> LocalFileOperations {
         LocalFileOperations(capabilities: capabilities, settings: settings, batchReservedNames: batchReservedNames,
-                            protectedLocations: protectedLocations)
+                            protectedLocations: protectedLocations, stagedSources: stagedSources)
+    }
+
+    /// The sources are what `folder`, a work folder of the caller's, records. A source entry
+    /// that is not recorded there (something another program put into the folder, or put in
+    /// the place of an entry) is not copied, moved, or merged: its item fails and names it.
+    /// A file is asked about when it is opened or directly before it is renamed, a folder
+    /// that is renamed as a whole directly before that, with everything below it.
+    func delivering(from folder: StagedEntry.Folder) -> LocalFileOperations {
+        LocalFileOperations(capabilities: capabilities, settings: operationSettings, batchReservedNames: batchReservedNames,
+                            protectedLocations: protectedLocations, stagedSources: folder)
+    }
+
+    /// Throws unless the source entry `info` describes is one the work folder records.
+    private func requireStaged(_ info: stat, at path: @autoclosure () -> String) throws {
+        guard let stagedSources, !stagedSources.contents.contains(StagedEntry.Identity(info)) else { return }
+        throw Self.stagedEntryKept(at: path())
+    }
+
+    /// Before a source is renamed or cloned into the destination as it is: it must be
+    /// recorded, and so must everything below it when it is a folder.
+    private func requireStagedTree(_ info: stat, at url: @autoclosure () -> URL) throws {
+        guard let stagedSources else { return }
+        try requireStaged(info, at: url().path)
+        if isDirectoryInfo(info) { try stagedSources.requireTree(at: url()) }
+    }
+
+    /// The same for the entry `name` in a folder that is held open, as it is now.
+    private func requireStagedTree(named name: String, in directory: Int32, at url: @autoclosure () -> URL) throws {
+        guard stagedSources != nil else { return }
+        var info = stat()
+        _ = try statAt(directory, name: name, path: url().path, into: &info)
+        try requireStagedTree(info, at: url())
+    }
+
+    /// The failure for an entry in a work folder that is not the operation's and was left there.
+    static func stagedEntryKept(at path: String) -> Error {
+        OperationFailure.stagedFileKept(nil, StagedEntry.kept(at: path))
     }
 
     /// Keep Both names also avoid `names`, which other items of the caller's batch
     /// write into the same destination directory through separate `perform` calls.
     func reservingNames(_ names: Set<String>) -> LocalFileOperations {
         LocalFileOperations(capabilities: capabilities, settings: operationSettings,
-                            batchReservedNames: Set(names.map(foldedName)), protectedLocations: protectedLocations)
+                            batchReservedNames: Set(names.map(foldedName)), protectedLocations: protectedLocations,
+                            stagedSources: stagedSources)
     }
 
     /// Checks every move or rename source against `protectedLocations` again immediately before
@@ -475,7 +518,8 @@ public struct LocalFileOperations: FileOperations {
     /// while the operation waits for a conflict decision.
     func protecting(_ protectedLocations: ProtectedLocations?) -> LocalFileOperations {
         LocalFileOperations(capabilities: capabilities, settings: operationSettings,
-                            batchReservedNames: batchReservedNames, protectedLocations: protectedLocations)
+                            batchReservedNames: batchReservedNames, protectedLocations: protectedLocations,
+                            stagedSources: stagedSources)
     }
 
     public func perform(
@@ -568,8 +612,12 @@ public struct LocalFileOperations: FileOperations {
 
     private final class CopyContext: @unchecked Sendable {
         let cancellation: CopyCancellation
-        init(cancellation: CopyCancellation = CopyCancellation()) {
+        /// Every entry this copy created, as it was created. A copy that is not kept is taken
+        /// away entry by entry: what is in its folders and is not on this record stays.
+        let contents: StagedEntry.Manifest
+        init(cancellation: CopyCancellation = CopyCancellation(), contents: StagedEntry.Manifest = StagedEntry.Manifest()) {
             self.cancellation = cancellation
+            self.contents = contents
         }
     }
 
@@ -836,7 +884,8 @@ public struct LocalFileOperations: FileOperations {
                         if sourceVolume == destinationVolume && !sourceIsUbiquitous {
                             try Task.checkCancellation()
                             usedDirectoryClone = operationSettings.cloneEnabled
-                                ? try cloneDirectoryRoot(source, expected: rootInfo, to: output, created: created)
+                                ? try cloneDirectoryRoot(source, expected: rootInfo, to: output, created: created,
+                                                         contents: streamingBuffer.contents)
                                 : false
                         }
                     }
@@ -856,11 +905,11 @@ public struct LocalFileOperations: FileOperations {
                         do {
                             guard try copiedContentMatches(source, output) else {
                                 return FileOperationItemResult(source: source, destination: destination,
-                                                              outcome: .failed(afterDiscarding(output, created.identity, String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure."))))
+                                                              outcome: .failed(afterDiscarding(output, created.identity, streamingBuffer.contents, String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure."))))
                             }
                         } catch {
                             return FileOperationItemResult(source: source, destination: destination,
-                                                          outcome: .failed(afterDiscarding(output, created.identity, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))))
+                                                          outcome: .failed(afterDiscarding(output, created.identity, streamingBuffer.contents, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))))
                         }
                     }
                     if replacementDestination != nil { try confirmReplacement(of: destination) }
@@ -876,7 +925,7 @@ public struct LocalFileOperations: FileOperations {
                     // A staged replacement that is not put in place is removed, while its name
                     // still holds what this copy created. When it cannot be removed, or is not
                     // that entry any more, the item fails and names it, whatever ended it.
-                    let leftover = replacementDestination == nil ? nil : discard(output, created.identity)
+                    let leftover = replacementDestination == nil ? nil : discard(output, created.identity, streamingBuffer.contents)
                     if leftover == nil, let again = askingAgain(after: error, isReplacement: replacementDestination != nil, mayAskAgain: mayAskAgain) {
                         return await askAgain(becauseItChanged: again)
                     }
@@ -910,6 +959,7 @@ public struct LocalFileOperations: FileOperations {
                     if let sourceInfo, !sameIdentity(try fileStat(source), sourceInfo) {
                         throw OperationFailure.sourceChanged(source.path)
                     }
+                    if let sourceInfo { try requireStagedTree(sourceInfo, at: source) }
                     if replacementDestination != nil {
                         try confirmReplacement(of: destination)
                         if let backup = try moveReplacingDestination(source, sourceInfo: sourceInfo, to: destination,
@@ -944,11 +994,11 @@ public struct LocalFileOperations: FileOperations {
                         do {
                             guard try copiedContentMatches(source, output) else {
                                 return FileOperationItemResult(source: source, destination: destination,
-                                                              outcome: .failed(afterDiscarding(output, created.identity, String(localized: "SHA-256 verification failed; the source was kept.", bundle: .main, comment: "File operation item failure."))))
+                                                              outcome: .failed(afterDiscarding(output, created.identity, streamingBuffer.contents, String(localized: "SHA-256 verification failed; the source was kept.", bundle: .main, comment: "File operation item failure."))))
                             }
                         } catch {
                             return FileOperationItemResult(source: source, destination: destination,
-                                                          outcome: .failed(afterDiscarding(output, created.identity, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))))
+                                                          outcome: .failed(afterDiscarding(output, created.identity, streamingBuffer.contents, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))))
                         }
                     }
                     if replacementDestination != nil { try confirmReplacement(of: destination) }
@@ -961,7 +1011,7 @@ public struct LocalFileOperations: FileOperations {
                         )
                     }
                 } catch {
-                    let leftover = replacementDestination == nil ? nil : discard(output, created.identity)
+                    let leftover = replacementDestination == nil ? nil : discard(output, created.identity, streamingBuffer.contents)
                     if leftover == nil, let again = askingAgain(after: error, isReplacement: replacementDestination != nil, mayAskAgain: mayAskAgain) {
                         return await askAgain(becauseItChanged: again)
                     }
@@ -1050,13 +1100,14 @@ public struct LocalFileOperations: FileOperations {
     /// removed (`created`); whatever else has the name by now stays. Nil when nothing has the
     /// name any more; otherwise a sentence that names what stayed: the entry could not be
     /// removed (its folder stopped being writable, for example), or it is not the copy's.
-    private func discard(_ output: URL, _ created: StagedEntry.Identity?) -> String? {
-        StagedEntry.remove(output, created: created)
+    /// `contents` is what the copy created below `output`, when that is a folder.
+    private func discard(_ output: URL, _ created: StagedEntry.Identity?, _ contents: StagedEntry.Manifest) -> String? {
+        StagedEntry.remove(output, created: created, contents: contents)
     }
 
     /// `message`, followed by what stayed under `output`'s name when it was not removed.
-    private func afterDiscarding(_ output: URL, _ created: StagedEntry.Identity?, _ message: String) -> String {
-        discard(output, created).map { "\(message) \($0)" } ?? message
+    private func afterDiscarding(_ output: URL, _ created: StagedEntry.Identity?, _ contents: StagedEntry.Manifest, _ message: String) -> String {
+        discard(output, created, contents).map { "\(message) \($0)" } ?? message
     }
 
     private func stagingSibling(for destination: URL) -> URL {
@@ -1205,11 +1256,11 @@ public struct LocalFileOperations: FileOperations {
         String(localized: "A temporary file could not be removed and remains at \(path).", bundle: .main, comment: "Added to an operation's failure when the hidden file it wrote next to the destination could not be deleted. The placeholder is the file's full path.")
     }
 
-    /// Removes the staging folder an operation created (`created`) and worked in, while its
-    /// name still holds that folder. Returns what to report: `error`, with what stayed under
-    /// the folder's name; nil when there is nothing to report.
-    static func discardingFolder(_ staging: URL, created: StagedEntry.Identity?, after error: Error?) -> Error? {
-        guard let leftover = StagedEntry.remove(staging, created: created) else { return error }
+    /// Removes the folder an operation created and worked in, with what it recorded there,
+    /// while its name still holds that folder. Returns what to report: `error`, with what
+    /// stayed; nil when there is nothing to report.
+    static func discardingFolder(_ staging: StagedEntry.Folder, after error: Error?) -> Error? {
+        guard let leftover = staging.remove() else { return error }
         return OperationFailure.stagedFileKept(error.flatMap { $0 is CancellationError ? nil : $0.localizedDescription }, leftover)
     }
 
@@ -1403,30 +1454,35 @@ public struct LocalFileOperations: FileOperations {
     /// before it takes each entry out of one, where that folder is now: a folder that was moved
     /// onto a protected location while it was being emptied, or whose path names something
     /// else by now, ends the deletion with what is left in place.
-    ///
-    /// With `created` (a staging folder of the operation's own), the path must still name that
-    /// entry: a folder that took its name is not opened and nothing in it is removed.
-    func removeItem(_ url: URL, protecting protectedLocations: ProtectedLocations, created: StagedEntry.Identity? = nil) throws {
-        try removeItem(url, protecting: HeldFolderProtection(protectedLocations), created: created)
+    func removeItem(_ url: URL, protecting protectedLocations: ProtectedLocations) throws {
+        try removeItem(url, protecting: HeldFolderProtection(protectedLocations))
     }
 
-    func removeItem(_ url: URL, protecting protection: HeldFolderProtection, created: StagedEntry.Identity? = nil) throws {
+    func removeItem(_ url: URL, protecting protection: HeldFolderProtection) throws {
         try OperationAuthority.current?.requireRemoval()
         try protection.locations.validate(url)
         let parent = try openDirectory(url.deletingLastPathComponent())
         defer { _ = Darwin.close(parent) }
-        try removeEntry(named: url.lastPathComponent, in: parent, url: url, protecting: protection, created: created, checkParent: {})
+        try removeEntry(named: url.lastPathComponent, in: parent, url: url, protecting: protection, checkParent: {})
+    }
+
+    /// What the removal of a work folder asks about each folder it holds open, before it
+    /// takes an entry out of it, in an automation API operation (`StagedEntry.Folder.remove`):
+    /// the folder must not be at a protected location now, and its path must still name it.
+    func heldFolderCheck(protecting protectedLocations: ProtectedLocations) -> (_ folder: Int32, _ path: String) throws -> Void {
+        let protection = HeldFolderProtection(protectedLocations)
+        return { folder, path in
+            try validateHeldSource(folder, at: URL(fileURLWithPath: path, isDirectory: true), protecting: protection)
+        }
     }
 
     /// `url` is only made for a folder and for an error: one is needed per entry otherwise.
     private func removeEntry(named name: String, in parent: Int32, url: @autoclosure () -> URL,
                              protecting protectedLocations: HeldFolderProtection,
-                             created: StagedEntry.Identity? = nil,
                              checkParent: () throws -> Void) throws {
         try Task.checkCancellation()
         var info = stat()
         _ = try statAt(parent, name: name, path: url().path, into: &info)
-        if let created, StagedEntry.Identity(info) != created { throw OperationFailure.sourceChanged(url().path) }
         guard isDirectoryInfo(info) else {
             try checkParent()
             guard name.withCString({ Darwin.unlinkat(parent, $0, 0) }) == 0 else { throw CorePOSIXError(code: errno, path: url().path) }
@@ -1649,19 +1705,24 @@ public struct LocalFileOperations: FileOperations {
     /// Clones a same-volume directory root from a descriptor that must still be the
     /// scanned source, so a root renamed or replaced during a conflict decision is
     /// never cloned in its place.
-    private func cloneDirectoryRoot(_ source: URL, expected: stat, to output: URL, created: CreatedOutput) throws -> Bool {
+    private func cloneDirectoryRoot(_ source: URL, expected: stat, to output: URL, created: CreatedOutput,
+                                    contents: StagedEntry.Manifest) throws -> Bool {
         let sourceDirectory = try openDirectoryNoFollow(source)
         defer { _ = Darwin.close(sourceDirectory) }
         var opened = stat()
         guard Darwin.fstat(sourceDirectory, &opened) == 0, sameIdentity(opened, expected) else {
             throw OperationFailure.sourceChanged(source.path)
         }
+        // The clone takes the folder with everything in it, in one call.
+        try requireStagedTree(opened, at: source)
         let destinationParent = try openDirectory(output.deletingLastPathComponent())
         defer { _ = Darwin.close(destinationParent) }
         guard try capabilities.cloneFile(sourceDescriptor: sourceDirectory, source: source,
                                          destinationDirectory: destinationParent,
                                          destinationName: output.lastPathComponent, destination: output) else { return false }
         created.identity = StagedEntry.identity(named: output.lastPathComponent, in: destinationParent)
+        // One call made the whole tree: it is read directly after that call.
+        StagedEntry.recordTree(named: output.lastPathComponent, in: destinationParent, into: contents)
         return true
     }
 
@@ -1691,9 +1752,11 @@ public struct LocalFileOperations: FileOperations {
             var current = stat()
             _ = try statAt(sourceParent, name: sourceName, path: filePath(sourceParentURL, sourceName), into: &current)
             guard matchesScan(current) else { throw OperationFailure.sourceChanged(filePath(sourceParentURL, sourceName)) }
+            try requireStaged(current, at: filePath(sourceParentURL, sourceName))
             try copySymbolicLinkAt(sourceParent, sourceName, destinationParent, destinationName,
                                    sourceParentURL: sourceParentURL)
             created.identity = StagedEntry.identity(named: destinationName, in: destinationParent)
+            streamingBuffer.contents.record(created.identity)
             return CopiedEntry(info: current, output: created.identity)
         }
         if type == mode_t(S_IFDIR) {
@@ -1706,6 +1769,7 @@ public struct LocalFileOperations: FileOperations {
             guard Darwin.fstat(sourceDirectory, &opened) == 0, matchesScan(opened) else {
                 throw OperationFailure.sourceChanged(source.path)
             }
+            try requireStaged(opened, at: source.path)
             let made = destinationName.withCString { Darwin.mkdirat(destinationParent, $0, 0o700) }
             guard made == 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
             var entry = CopiedEntry(info: opened)
@@ -1714,6 +1778,7 @@ public struct LocalFileOperations: FileOperations {
                 guard destinationDirectory >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
                 defer { _ = Darwin.close(destinationDirectory) }
                 created.identity = StagedEntry.identity(of: destinationDirectory)
+                streamingBuffer.contents.record(created.identity)
                 entry.output = created.identity
                 let children = try directoryItems(sourceDirectory, url: source)
                 let workerResults = copyChildren(Array(children.enumerated()), from: sourceDirectory, to: destinationDirectory,
@@ -1743,11 +1808,13 @@ public struct LocalFileOperations: FileOperations {
         guard Darwin.fstat(sourceDescriptor, &opened) == 0, matchesScan(opened) else {
             throw OperationFailure.sourceChanged(filePath(sourceParentURL, sourceName))
         }
+        try requireStaged(opened, at: filePath(sourceParentURL, sourceName))
         if allowClone, operationSettings.cloneEnabled,
            try capabilities.cloneFile(sourceDescriptor: sourceDescriptor, source: sourceParentURL.appendingPathComponent(sourceName),
                                       destinationDirectory: destinationParent, destinationName: destinationName,
                                       destination: destinationParentURL.appendingPathComponent(destinationName)) {
             created.identity = StagedEntry.identity(named: destinationName, in: destinationParent)
+            streamingBuffer.contents.record(created.identity)
             bytesCopied += Int64(opened.st_size)
             progress(Int64(opened.st_size))
             return CopiedEntry(info: opened, output: created.identity)
@@ -1784,7 +1851,7 @@ public struct LocalFileOperations: FileOperations {
                             destinationParent: destinationDirectory, destinationName: child.name,
                             sourceParentURL: source, destinationParentURL: destination,
                             sourceInfo: child.info, allowClone: false, verifiesIdentity: false,
-                            streamingBuffer: CopyContext(cancellation: streamingBuffer.cancellation),
+                            streamingBuffer: CopyContext(cancellation: streamingBuffer.cancellation, contents: streamingBuffer.contents),
                             bytesCopied: &childBytesCopied, progress: progress
                         )
                         workerResults.record(copied, at: index)
@@ -1916,6 +1983,7 @@ public struct LocalFileOperations: FileOperations {
         }
         guard destinationDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName)) }
         created.identity = StagedEntry.identity(of: destinationDescriptor)
+        streamingBuffer.contents.record(created.identity)
         var keepOutput = false
         defer {
             // An unfinished file is removed while its name still holds the file that was created here.
@@ -2193,6 +2261,7 @@ extension LocalFileOperations {
             guard Darwin.fstat(sourceDirectory, &opened) == 0, sameIdentity(opened, sourceInfo) else {
                 throw OperationFailure.sourceChanged(source.path)
             }
+            try requireStaged(opened, at: source.path)
             let protected = isMove ? protectedLocations.map(HeldFolderProtection.init) : nil
             try protected?.locations.validate(source)
             let context = MergeContext(isMove: isMove, sameVolume: sameVolume, coordinatesReads: coordinatesReads,
@@ -2352,6 +2421,10 @@ extension LocalFileOperations {
                 context.state.failures.append(OperationFailure.sourceChanged(childSource.path).localizedDescription)
                 continue
             }
+            do { try requireStaged(opened, at: childSource.path) } catch {
+                context.state.failures.append(error.localizedDescription)
+                continue
+            }
             let childDestinationDirectory = child.name.withCString { Darwin.openat(destinationDirectory, $0, O_RDONLY | O_DIRECTORY | O_NOFOLLOW) }
             guard childDestinationDirectory >= 0 else {
                 context.state.failures.append(CorePOSIXError(code: errno, path: childDestination.path).localizedDescription)
@@ -2382,6 +2455,10 @@ extension LocalFileOperations {
         let output = destination.appendingPathComponent(name)
         if context.isMove && context.sameVolume {
             try context.checkSource(sourceDirectory, source)
+            do { try requireStagedTree(named: child.name, in: sourceDirectory, at: childSource) } catch {
+                context.state.failures.append(error.localizedDescription)
+                return
+            }
             let renamed = child.name.withCString { sourceName in
                 name.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
             }
@@ -2451,6 +2528,10 @@ extension LocalFileOperations {
         if context.isMove && context.sameVolume {
             try context.checkSource(sourceDirectory, source)
             do { try confirmReplacement(of: childDestination) } catch OperationFailure.answerWithdrawn { return .answerWithdrawn }
+            do { try requireStagedTree(named: child.name, in: sourceDirectory, at: childSource) } catch {
+                context.state.failures.append(replacementFailureMessage(error))
+                return .settled
+            }
             let staged = child.name.withCString { sourceName in
                 stagedName.withCString { Darwin.renameatx_np(sourceDirectory, sourceName, destinationDirectory, $0, UInt32(RENAME_EXCL)) }
             }
@@ -2532,12 +2613,12 @@ extension LocalFileOperations {
             let matches: Bool
             do { matches = try copiedContentMatches(childSource, output) }
             catch {
-                context.state.failures.append(afterDiscarding(output, copied.output, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
+                context.state.failures.append(afterDiscarding(output, copied.output, context.copy.contents, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure.")))
                 return
             }
             guard matches else {
                 let verificationFailure = String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure.")
-                context.state.failures.append(afterDiscarding(output, copied.output, String(localized: "\(output.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure.")))
+                context.state.failures.append(afterDiscarding(output, copied.output, context.copy.contents, String(localized: "\(output.path): \(verificationFailure)", bundle: .main, comment: "File operation item failure.")))
                 return
             }
         }

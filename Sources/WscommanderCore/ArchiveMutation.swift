@@ -59,7 +59,9 @@ enum ArchiveMutationPaths {
                     throw TarArchiveError.unsafePath(relativePath)
                 }
             } else if errno == ENOENT && createParents {
-                guard mkdir(parent.path, 0o755) == 0 || errno == EEXIST else {
+                if mkdir(parent.path, 0o755) == 0 {
+                    StagedEntry.created(StagedEntry.identity(at: parent))
+                } else if errno != EEXIST {
                     throw CorePOSIXError(code: errno, path: parent.path)
                 }
                 guard lstat(parent.path, &metadata) == 0,
@@ -76,6 +78,25 @@ enum ArchiveMutationPaths {
     }
 }
 enum ArchiveMutator {
+    /// Creates the folder a rewrite works in, runs `body`, and removes the folder with what
+    /// the rewrite recorded in it. A folder that cannot be removed, or that holds something
+    /// the rewrite did not create, fails the rewrite: the error names what stayed and where,
+    /// and the rewritten archive at `stagedURL` is not handed over.
+    static func working(in directory: URL, on stagedURL: URL,
+                        _ body: (StagedEntry.Folder) throws -> ArchiveCreationResult) throws -> ArchiveCreationResult {
+        let work = try StagedEntry.createFolder(at: directory)
+        let result: ArchiveCreationResult
+        do {
+            result = try body(work)
+        } catch {
+            throw LocalFileOperations.discardingFolder(work, after: error) ?? error
+        }
+        if let kept = LocalFileOperations.discardingFolder(work, after: nil) {
+            throw LocalFileOperations.discarding(stagedURL, created: result.created, after: kept)
+        }
+        return result
+    }
+
     static func rewrite(
         archiveURL: URL,
         format: ArchiveFormat,
@@ -103,41 +124,35 @@ enum ArchiveMutator {
         plan: ArchiveMutationPlan,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveCreationResult {
+        // The folder is next to the archive. It is removed afterwards with what was recorded
+        // in it; when it stays, the rewrite fails and the error names it.
         let root = stagedURL.deletingLastPathComponent()
             .appendingPathComponent(".wscommander-modify-\(UUID().uuidString)", isDirectory: true)
-        // The folder is next to the archive. It is removed afterwards while its name still holds
-        // the folder created here; when it stays, the rewrite fails and the error names it.
-        let created = try StagedEntry.createFolder(at: root)
-        let result: ArchiveCreationResult
-        do {
+        return try working(in: root, on: stagedURL) { work in
             let archive = try BsdtarArchiveReader(url: archiveURL, format: format)
-            _ = try archive.extract(nil, to: root, conflict: .fail, progress: progress)
-            try apply(plan, in: root)
+            try work.recording {
+                _ = try archive.extract(nil, to: root, conflict: .fail, progress: progress)
+                try apply(plan, in: work)
+            }
+            // The new archive holds what this rewrite put in the folder, and nothing else.
+            try work.requireTree(at: root)
             let sources = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
-            result = try BsdtarArchiveWriter.create(
+            return try BsdtarArchiveWriter.create(
                 from: sources,
                 at: stagedURL,
                 options: ArchivePackOptions(format: format),
                 progress: progress
             )
-        } catch {
-            throw LocalFileOperations.discardingFolder(root, created: created, after: error) ?? error
         }
-        if let kept = LocalFileOperations.discardingFolder(root, created: created, after: nil) {
-            // The rewritten archive is not handed over with a folder left behind.
-            throw LocalFileOperations.discarding(stagedURL, created: result.created, after: kept)
-        }
-        return result
     }
 
-    private static func apply(_ plan: ArchiveMutationPlan, in root: URL) throws {
+    /// Applies the plan to the extracted tree in `work`. Called with `work` recording.
+    private static func apply(_ plan: ArchiveMutationPlan, in work: StagedEntry.Folder) throws {
+        let root = work.url
         for path in plan.removals {
             let target = try ArchiveMutationPaths.localURL(root: root, relativePath: path, createParents: false)
-            var metadata = stat()
-            if lstat(target.path, &metadata) == 0 {
-                try FileManager.default.removeItem(at: target)
-            } else if errno != ENOENT {
-                throw CorePOSIXError(code: errno, path: target.path)
+            if let leftover = work.removeEntry(at: target) {
+                throw ArchiveError.invalidArchive(leftover)
             }
         }
         for (sourcePath, destinationPath) in plan.renames {
@@ -161,7 +176,7 @@ enum ArchiveMutator {
                     throw ArchiveError.conflict(directory.path)
                 }
             } else if errno == ENOENT {
-                try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+                try StagedEntry.createFolders(to: directory, below: root)
             } else {
                 throw CorePOSIXError(code: errno, path: directory.path)
             }
@@ -179,12 +194,11 @@ enum ArchiveMutator {
             guard lstat(destination.path, &destinationMetadata) != 0, errno == ENOENT else {
                 throw ArchiveError.conflict(destination.path)
             }
-            try FileManager.default.copyItem(at: addition.source, to: destination)
+            try work.copy(addition.source, to: destination)
             for excludedPath in addition.excludedPaths {
                 let excluded = try ArchiveMutationPaths.localURL(root: root, relativePath: excludedPath, createParents: false)
-                var excludedMetadata = stat()
-                if lstat(excluded.path, &excludedMetadata) == 0 {
-                    try FileManager.default.removeItem(at: excluded)
+                if let leftover = work.removeEntry(at: excluded) {
+                    throw ArchiveError.invalidArchive(leftover)
                 }
             }
         }

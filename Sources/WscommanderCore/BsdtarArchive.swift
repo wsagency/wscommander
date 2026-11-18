@@ -116,7 +116,29 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
             arguments.append("--options=hdrcharset=ISO-8859-1")
         }
         if !extractAll { arguments.append("--"); arguments.append(contentsOf: patterns) }
+        // The tool writes by path. When it has exited, also after a failure, what it was asked
+        // to make is recorded in the work folder this extraction is for: an entry with a path
+        // and a kind the archive lists, and for a file the size it lists. Anything else that
+        // is in the folder by then is not the extraction's. A selected folder is extracted
+        // with everything the archive lists below it.
+        let adoptExtracted = {
+            if extractAll, entries.contains(where: \.isLatin1FallbackName) {
+                // Names that are not UTF-8 are listed in another form than they are written in.
+                StagedEntry.recording?.adoptAll(below: destination)
+            } else {
+                let selected = Set(extracted)
+                let listed = extractAll ? entries : entries.filter { entry in
+                    let path = entry.path.hasSuffix("/") ? String(entry.path.dropLast()) : entry.path
+                    return selected.contains(path) || selected.contains { path.hasPrefix($0 + "/") }
+                }
+                StagedEntry.recording?.adopt(listed.map {
+                    StagedEntry.Expected(path: $0.path, kind: $0.isDirectory ? .folder : $0.isSymlink ? .link : .file,
+                                         size: $0.size > 0 ? $0.size : nil)
+                }, below: destination)
+            }
+        }
         do {
+            defer { adoptExtracted() }
             _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar", arguments: arguments, outputLimit: 1024 * 1024)
         } catch let error as ProcessGroupRunnerError {
             // What was extracted so far stays in `destination`, the caller's staging folder,
@@ -266,20 +288,19 @@ public enum BsdtarArchiveWriter: ArchiveWriter {
         }
         let urls = sources.map(\.standardizedFileURL)
         let root = commonDirectory(of: urls)
-        // The tool creates its output by a path, so it writes in a folder made for it next to
-        // `stagedURL`; the finished archive is moved to `stagedURL`, which must be unused.
-        let work = try StagedEntry.Workshop(for: stagedURL)
-        let output = work.output
+        // The tool writes the archive to its standard output, which is the staged file this
+        // process creates under a name that must be unused. It is given no path to write to,
+        // so what it wrote is in that file, whatever takes the file's name meanwhile.
         var arguments: [String]
         switch options.format {
         case .tarGzip:
-            arguments = ["-czf", output.path]
+            arguments = ["-czf", "-"]
         case .tarXZ:
-            arguments = ["-cJf", output.path]
+            arguments = ["-cJf", "-"]
         case .tarBzip2:
-            arguments = ["-cjf", output.path]
+            arguments = ["-cjf", "-"]
         case .sevenZip:
-            arguments = ["-cf", output.path, "--format=7zip"]
+            arguments = ["-cf", "-", "--format=7zip"]
         default:
             throw ArchiveProviderError.unsupportedFormat(options.format.rawValue)
         }
@@ -293,19 +314,25 @@ public enum BsdtarArchiveWriter: ArchiveWriter {
             return "./" + relative
         }
         arguments.append(contentsOf: paths)
+        let (descriptor, created) = try StagedEntry.createFile(at: stagedURL, mode: 0o644)
+        defer { _ = close(descriptor) }
         do {
-            _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar", arguments: arguments,
-                                           outputLimit: 1024 * 1024, errorLimit: 1024 * 1024)
+            try ProcessGroupRunner.runToDescriptor(executable: "/usr/bin/tar", arguments: arguments, output: descriptor,
+                                                   errorLimit: 1024 * 1024)
             try Task.checkCancellation()
-            guard try ArchiveFormat.detect(at: output) == options.format else {
+            // The format is read from the file that was written, not from what has its name.
+            let written = try StagedEntry.openCreated(stagedURL, created)
+            defer { try? written.close() }
+            let prefix = try written.read(upToCount: 32_774) ?? Data()
+            guard ArchiveFormat.detect(data: prefix, fileExtension: options.format.filenameExtension) == options.format else {
                 throw ArchiveError.invalidArchive("created output does not match \(options.format.rawValue)")
             }
         } catch {
-            throw work.abandon(after: error)
+            // An unfinished archive is removed while its name still holds the file created here.
+            throw LocalFileOperations.discarding(stagedURL, created: created, after: error)
         }
-        let created = try work.deliver()
-        let attributes = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
-        let outputSize = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
+        var info = stat()
+        let outputSize = fstat(descriptor, &info) == 0 ? UInt64(max(0, info.st_size)) : 0
         progress?("archive", outputSize, outputSize)
         return ArchiveCreationResult(added: paths.map { String($0.dropFirst(2)) }, skippedSymlinks: [], created: created)
     }
@@ -335,17 +362,23 @@ public enum BsdtarCapabilityProbe {
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-archive-probe-\(UUID().uuidString)", isDirectory: true)
             do {
-                let created = try StagedEntry.createFolder(at: root)
-                defer { _ = StagedEntry.remove(root, created: created) }
+                let folder = try StagedEntry.createFolder(at: root)
+                defer { _ = folder.remove() }
                 let source = root.appendingPathComponent("probe.txt")
-                try Data("archive capability probe".utf8).write(to: source)
+                let probe = try folder.createFile(at: source).descriptor
+                let text = Array("archive capability probe".utf8)
+                let written = write(probe, text, text.count)
+                _ = close(probe)
+                guard written == text.count else { continue }
                 let output = root.appendingPathComponent("probe.\(format.filenameExtension)")
-                _ = try BsdtarArchiveWriter.create(
-                    from: [source],
-                    at: output,
-                    options: ArchivePackOptions(format: format),
-                    progress: nil
-                )
+                _ = try folder.recording {
+                    try BsdtarArchiveWriter.create(
+                        from: [source],
+                        at: output,
+                        options: ArchivePackOptions(format: format),
+                        progress: nil
+                    )
+                }
                 guard try ArchiveFormat.detect(at: output) == format else { continue }
                 formats.insert(format)
             } catch {

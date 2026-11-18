@@ -409,6 +409,7 @@ public struct ZipArchive: Sendable {
             }
             var stageExists = true
             let staged = StagedEntry.identity(of: outputDescriptor)
+            StagedEntry.created(staged)
             defer {
                 if outputDescriptor >= 0 { _ = close(outputDescriptor) }
                 // Removed while its name still holds the file created here.
@@ -509,13 +510,16 @@ public struct ZipArchive: Sendable {
         guard openError == ENOENT else {
             throw ZipArchiveError.unsafePath(name)
         }
-        if mkdirat(parent, name, 0o755) != 0 && errno != EEXIST {
+        let made = mkdirat(parent, name, 0o755) == 0
+        if !made && errno != EEXIST {
             throw ZipArchiveError.io(String(cString: strerror(errno)))
         }
         descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard descriptor >= 0 else {
             throw ZipArchiveError.unsafePath(name)
         }
+        // A folder this call made is the extraction's; one that was there is whoever's it was.
+        if made { StagedEntry.created(StagedEntry.identity(of: descriptor)) }
         return descriptor
     }
     private func extractEntry(
@@ -786,6 +790,7 @@ public enum ZipArchiveWriter {
         }
         let handle = FileHandle(fileDescriptor: outputDescriptor, closeOnDealloc: true)
         let created = StagedEntry.identity(of: outputDescriptor)
+        StagedEntry.created(created)
         var completed = false
         defer {
             // An unfinished archive is removed while its name still holds the file created here.
@@ -1178,15 +1183,25 @@ extension ZipArchiveWriter {
         plan: ArchiveMutationPlan,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveCreationResult {
+        let workingDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-zip-rewrite-\(UUID().uuidString)", isDirectory: true)
+        return try ArchiveMutator.working(in: workingDirectory, on: stagedURL) { work in
+            try work.recording { try rewrite(archiveURL: archiveURL, at: stagedURL, plan: plan, workingDirectory: workingDirectory, progress: progress) }
+        }
+    }
+
+    /// `workingDirectory` is the caller's work folder; what is created in it is recorded there.
+    private static func rewrite(
+        archiveURL: URL,
+        at stagedURL: URL,
+        plan: ArchiveMutationPlan,
+        workingDirectory: URL,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)?
+    ) throws -> ArchiveCreationResult {
         let original = try ZipArchive(url: archiveURL)
         if let encrypted = original.entries.first(where: \.isEncrypted) {
             throw ArchiveError.encrypted(encrypted.path)
         }
-
-        let workingDirectory = FileManager.default.temporaryDirectory
-            .appendingPathComponent("wscommander-zip-rewrite-\(UUID().uuidString)", isDirectory: true)
-        let workingFolder = try StagedEntry.createFolder(at: workingDirectory)
-        defer { _ = StagedEntry.remove(workingDirectory, created: workingFolder) }
 
         var handles: [String: FileHandle] = [:]
         let originalHandle = try FileHandle(forReadingFrom: archiveURL)
@@ -1216,8 +1231,10 @@ extension ZipArchiveWriter {
                 progress: progress
             )
             skippedSymlinks.append(contentsOf: creation.skippedSymlinks)
+            // Read back from the file that was created, not from whatever has its name by now.
+            let handle = try StagedEntry.openCreated(temporaryArchive, creation.created)
             let addedArchive = try ZipArchive(url: temporaryArchive)
-            let handle = try FileHandle(forReadingFrom: temporaryArchive)
+            guard StagedEntry.identity(at: temporaryArchive) == creation.created else { throw LocalFileOperations.stagedEntryKept(at: temporaryArchive.path) }
             handles[temporaryArchive.standardizedFileURL.path] = handle
             for addedEntry in addedArchive.entries {
                 let path = ArchiveMutationPaths.addedPath(addedEntry.path, source: addition.source, destination: addition.path)
@@ -1229,14 +1246,14 @@ extension ZipArchiveWriter {
         for directory in plan.directories {
             try Task.checkCancellation()
             let root = workingDirectory.appendingPathComponent("directory-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
             let emptyDirectory = root.appendingPathComponent("empty-directory", isDirectory: true)
-            try FileManager.default.createDirectory(at: emptyDirectory, withIntermediateDirectories: false)
+            try StagedEntry.createFolders(to: emptyDirectory, below: workingDirectory)
             let temporaryArchive = root.appendingPathComponent("directory.zip")
-            _ = try create(from: [emptyDirectory], at: temporaryArchive, method: .store,
-                           includeSubdirectories: false, progress: nil)
+            let creation = try create(from: [emptyDirectory], at: temporaryArchive, method: .store,
+                                      includeSubdirectories: false, progress: nil)
+            let handle = try StagedEntry.openCreated(temporaryArchive, creation.created)
             let addedArchive = try ZipArchive(url: temporaryArchive)
-            let handle = try FileHandle(forReadingFrom: temporaryArchive)
+            guard StagedEntry.identity(at: temporaryArchive) == creation.created else { throw LocalFileOperations.stagedEntryKept(at: temporaryArchive.path) }
             handles[temporaryArchive.standardizedFileURL.path] = handle
             for addedEntry in addedArchive.entries {
                 entries.append(RewriteEntry(

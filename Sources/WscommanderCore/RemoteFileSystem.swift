@@ -509,11 +509,13 @@ public extension RemoteFileSystem {
     /// Providers without a comparing read: the file is downloaded first, into a temporary
     /// folder that is made for it and removed afterwards.
     func content(of path: String, equals localURL: URL) async throws -> Bool {
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-compare-\(UUID().uuidString)", isDirectory: true)
-        let created = try StagedEntry.createFolder(at: folder)
-        defer { _ = StagedEntry.remove(folder, created: created) }
-        let temporary = folder.appendingPathComponent("file")
-        guard try await download(from: path, to: temporary, conflict: .fail, progress: { _ in }) == .completed else {
+        let folder = try StagedEntry.createFolder(at: FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-compare-\(UUID().uuidString)", isDirectory: true))
+        defer { _ = folder.remove() }
+        let temporary = folder.url.appendingPathComponent("file")
+        // A provider that does not record what it creates has its file recorded when it returns.
+        defer { if folder.contents.isEmpty { folder.adopt([StagedEntry.Expected(path: "file", kind: .file)]) } }
+        guard try await folder.recording({ try await download(from: path, to: temporary, conflict: .fail, progress: { _ in }) }) == .completed else {
             throw RemoteFileSystemError.io(String(localized: "Remote checksum verification could not read the copied file.", bundle: .main, comment: "Pane operation error."))
         }
         return FileManager.default.contentsEqual(atPath: temporary.path, andPath: localURL.path)

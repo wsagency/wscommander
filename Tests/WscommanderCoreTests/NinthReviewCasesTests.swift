@@ -1006,22 +1006,25 @@ final class StagedEntryTests: XCTestCase {
         try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: false)
         try Data("KEEP".utf8).write(to: outside.appendingPathComponent("kept"))
         let staged = root.appendingPathComponent("staging", isDirectory: true)
-        let created = try StagedEntry.createFolder(at: staged)
-        try FileManager.default.createDirectory(at: staged.appendingPathComponent("a/b"), withIntermediateDirectories: true)
-        try Data("x".utf8).write(to: staged.appendingPathComponent("a/b/file"))
-        try FileManager.default.createSymbolicLink(at: staged.appendingPathComponent("a/link"), withDestinationURL: outside)
+        let folder = try StagedEntry.createFolder(at: staged)
+        // What the operation puts into its folder is recorded as it is created.
+        try folder.createFolders(to: staged.appendingPathComponent("a/b"))
+        close(try folder.createFile(at: staged.appendingPathComponent("a/b/file")).descriptor)
+        try folder.copy(outside, to: staged.appendingPathComponent("a/copy"))
+        try FileManager.default.createSymbolicLink(at: root.appendingPathComponent("link"), withDestinationURL: outside)
+        try folder.copy(root.appendingPathComponent("link"), to: staged.appendingPathComponent("a/link"))
 
         // A folder that took the name stays, with what is in it.
         let saved = root.appendingPathComponent("saved", isDirectory: true)
         try FileManager.default.moveItem(at: staged, to: saved)
         try FileManager.default.createDirectory(at: staged, withIntermediateDirectories: false)
         try Data("THEIRS".utf8).write(to: staged.appendingPathComponent("theirs"))
-        XCTAssertEqual(StagedEntry.remove(staged, created: created), StagedEntry.kept(at: staged.path))
+        XCTAssertEqual(folder.remove(), StagedEntry.kept(at: staged.path))
         XCTAssertEqual(try String(contentsOf: staged.appendingPathComponent("theirs"), encoding: .utf8), "THEIRS")
 
         try FileManager.default.removeItem(at: staged)
         try FileManager.default.moveItem(at: saved, to: staged)
-        XCTAssertNil(StagedEntry.remove(staged, created: created))
+        XCTAssertNil(folder.remove())
         XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
         XCTAssertEqual(try String(contentsOf: outside.appendingPathComponent("kept"), encoding: .utf8), "KEEP")
     }
@@ -1029,16 +1032,25 @@ final class StagedEntryTests: XCTestCase {
     func testAWorkshopHandsItsOutputOverWithoutReplacingAnything() throws {
         let staged = root.appendingPathComponent(".staged")
         var work = try StagedEntry.Workshop(for: staged)
-        try Data("OUTPUT".utf8).write(to: work.output)
+        try work.work.recording { try Self.write("OUTPUT", to: work.output) }
         let file = try work.deliver()
         XCTAssertEqual(StagedEntry.identity(at: staged), file)
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [".staged"])
 
         // The staged name is taken: nothing is replaced, and nothing of the workshop stays.
         work = try StagedEntry.Workshop(for: staged)
-        try Data("SECOND".utf8).write(to: work.output)
+        try work.work.recording { try Self.write("SECOND", to: work.output) }
         XCTAssertThrowsError(try work.deliver())
         XCTAssertEqual(try String(contentsOf: staged, encoding: .utf8), "OUTPUT")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: root.path), [".staged"])
+    }
+
+    /// Creates a file the way the operation's own code does: under an unused name, through a
+    /// descriptor, recorded in the work folder that is recording.
+    private static func write(_ text: String, to url: URL) throws {
+        let descriptor = try StagedEntry.createFile(at: url).descriptor
+        defer { close(descriptor) }
+        let bytes = Array(text.utf8)
+        guard Darwin.write(descriptor, bytes, bytes.count) == bytes.count else { throw POSIXError(.EIO) }
     }
 }

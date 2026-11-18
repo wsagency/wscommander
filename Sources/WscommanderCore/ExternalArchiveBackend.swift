@@ -106,13 +106,41 @@ struct ExternalArchiveBackend: ArchiveBackend {
             }
             throw ArchiveError.encrypted(encrypted.path)
         }
-        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-external-extract-\(UUID().uuidString)", isDirectory: true)
-        let stagingFolder = try StagedEntry.createFolder(at: staging)
-        defer { _ = StagedEntry.remove(staging, created: stagingFolder) }
+        // The tool extracts into a folder made for it. What it leaves there is handed over
+        // entry by entry, and the folder is removed with what was recorded in it; a folder
+        // that stays fails the extraction, and the error names it.
+        let stagingFolder = try StagedEntry.createFolder(at: FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-external-extract-\(UUID().uuidString)", isDirectory: true))
+        let extraction: ArchiveExtractionResult
+        do {
+            extraction = try extract(template, selected: selected, listed: entriesToExtract, in: stagingFolder, to: destination,
+                                     conflict: conflict, fileManager: fileManager)
+        } catch {
+            throw LocalFileOperations.discardingFolder(stagingFolder, after: error) ?? error
+        }
+        if let kept = LocalFileOperations.discardingFolder(stagingFolder, after: nil) { throw kept }
+        return extraction
+    }
+
+    private func extract(_ template: [String], selected: [String]?, listed: [ArchiveBackendEntry], in stagingFolder: StagedEntry.Folder,
+                         to destination: URL, conflict: ArchiveConflictPolicy, fileManager: FileManager) throws -> ArchiveExtractionResult {
+        let staging = stagingFolder.url
         let arguments = try Self.expand(template, archive: archiveURL, destination: staging, entries: selected ?? [], password: nil)
-        let result = try ProcessGroupRunner.runCaptured(executable: executablePath, arguments: arguments,
+        // The tool writes by path. When it has exited, also after a failure, what it was asked
+        // to make is recorded: an entry with a path and a kind the archive lists. (The sizes a
+        // definition's listing gives are not relied on.) Anything else in the folder by then
+        // is not the extraction's.
+        let expected = listed.map { StagedEntry.Expected(path: $0.path, kind: $0.isDirectory ? .folder : .file) }
+        let result: ProcessGroupRunnerResult
+        do {
+            result = try ProcessGroupRunner.runCaptured(executable: executablePath, arguments: arguments,
                                                         workingDirectory: staging, progressResetTimeout: 300,
                                                         outputLimit: 4 * 1024 * 1024, errorLimit: 64 * 1024)
+        } catch {
+            stagingFolder.adopt(expected)
+            throw error
+        }
+        stagingFolder.adopt(expected)
         if result.timedOut { throw ExternalArchiveError.timedOut }
         if result.outputTruncated { throw ExternalArchiveError.outputTooLarge }
         guard result.exitStatus == 0 else {
@@ -132,7 +160,19 @@ struct ExternalArchiveBackend: ArchiveBackend {
                 let relative = String(item.path.dropFirst(staging.path.count + 1))
                 throw ExternalArchiveError.missingExtractedEntry(relative)
             }
+            // Only what the tool was asked to make is handed over, with everything below it.
+            try stagingFolder.requireTree(at: item)
             try Self.moveExtractedItem(item, from: staging, to: destination, conflict: conflict, moved: &moved, fileManager: fileManager)
+        }
+        // What was moved out is now in the work folder this extraction is for, when there is
+        // one: the same entries when they were renamed there. On another volume the move made
+        // copies, by path; those are recorded as what was asked for, like a tool's output.
+        if let folder = StagedEntry.recording {
+            if StagedEntry.identity(at: staging)?.device == StagedEntry.identity(at: destination)?.device {
+                folder.contents.record(contentsOf: stagingFolder.contents)
+            } else {
+                folder.adopt(expected, below: destination)
+            }
         }
         return ArchiveExtractionResult(extracted: moved, skipped: [])
     }
@@ -141,25 +181,41 @@ struct ExternalArchiveBackend: ArchiveBackend {
     /// moved to `stagedURL`, which must be unused.
     func rewrite(archiveURL: URL, format: ArchiveFormat?, at stagedURL: URL, plan: ArchiveMutationPlan,
                  progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws -> ArchiveCreationResult {
+        guard definition.templates.add != nil, definition.templates.delete != nil else {
+            throw ExternalArchiveError.readOnly(definition.displayName)
+        }
         let output = try StagedEntry.Workshop(for: stagedURL)
         var result: ArchiveCreationResult
-        do { result = try rewrite(archiveURL: archiveURL, in: output.output, plan: plan, progress: progress) }
-        catch { throw output.abandon(after: error) }
+        do {
+            // The folder the additions are laid out in. One that cannot be removed fails the rewrite.
+            let work = try StagedEntry.createFolder(at: FileManager.default.temporaryDirectory
+                .appendingPathComponent("wscommander-archive-mutation-\(UUID().uuidString)", isDirectory: true))
+            do {
+                result = try work.recording { try rewrite(archiveURL: archiveURL, in: output, work: work, plan: plan, progress: progress) }
+            } catch {
+                throw LocalFileOperations.discardingFolder(work, after: error) ?? error
+            }
+            if let kept = LocalFileOperations.discardingFolder(work, after: nil) { throw kept }
+        } catch {
+            throw output.abandon(after: error)
+        }
         result.created = try output.deliver()
         return result
     }
 
-    private func rewrite(archiveURL: URL, in stagedURL: URL, plan: ArchiveMutationPlan,
+    /// The copy of the archive that the tool changes is made by this process, in `output`'s
+    /// folder, and recorded there. A tool may change that file or put a new one in its place,
+    /// so when the tools have exited, the file under the output's name is recorded again: a
+    /// file another program put under that name while a tool ran is taken for the tool's.
+    private func rewrite(archiveURL: URL, in output: StagedEntry.Workshop, work: StagedEntry.Folder, plan: ArchiveMutationPlan,
                          progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws -> ArchiveCreationResult {
         guard let addTemplate = definition.templates.add, let deleteTemplate = definition.templates.delete else {
             throw ExternalArchiveError.readOnly(definition.displayName)
         }
-        let work = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-archive-mutation-\(UUID().uuidString)", isDirectory: true)
-        let workFolder = try StagedEntry.createFolder(at: work)
-        defer { _ = StagedEntry.remove(work, created: workFolder) }
-        try FileManager.default.copyItem(at: archiveURL, to: stagedURL)
-        let input = work.appendingPathComponent("input", isDirectory: true)
-        try FileManager.default.createDirectory(at: input, withIntermediateDirectories: false)
+        let stagedURL = output.output
+        try output.work.copy(archiveURL, to: stagedURL)
+        let input = work.url.appendingPathComponent("input", isDirectory: true)
+        try StagedEntry.createFolders(to: input, below: work.url)
         var additions: [String] = []
         var removals = plan.removals
         for (oldPath, newPath) in plan.renames {
@@ -173,24 +229,32 @@ struct ExternalArchiveBackend: ArchiveBackend {
         }
         for directory in plan.directories {
             let target = try ArchiveMutationPaths.localURL(root: input, relativePath: directory, createParents: true)
-            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            try StagedEntry.createFolders(to: target, below: input)
             additions.append(directory)
         }
         for addition in plan.additions {
             let target = try ArchiveMutationPaths.localURL(root: input, relativePath: addition.path, createParents: true)
-            try Self.copyAddition(addition.source, to: target, includeSubdirectories: addition.includeSubdirectories)
+            try Self.copyAddition(addition.source, to: target, in: work, includeSubdirectories: addition.includeSubdirectories)
             additions.append(addition.path)
             for excluded in addition.excludedPaths {
                 let excludedURL = try ArchiveMutationPaths.localURL(root: input, relativePath: excluded, createParents: false)
-                if FileManager.default.fileExists(atPath: excludedURL.path) { try FileManager.default.removeItem(at: excludedURL) }
+                if let leftover = work.removeEntry(at: excludedURL) { throw ExternalArchiveError.processFailed(leftover) }
                 additions.removeAll { $0 == excluded || $0.hasPrefix(excluded + "/") }
             }
         }
         guard additions.allSatisfy(Self.safeRelativePath), removals.allSatisfy(Self.safeRelativePath) else {
             throw ExternalArchiveError.unsafePath("archive mutation path")
         }
-        if !removals.isEmpty { try Self.run(add: false, template: deleteTemplate, executablePath: executablePath, archive: stagedURL, input: input, entries: Array(removals)) }
-        if !additions.isEmpty { try Self.run(add: true, template: addTemplate, executablePath: executablePath, archive: stagedURL, input: input, entries: additions) }
+        // The tool adds what this rewrite laid out, and nothing another program put next to it.
+        try work.requireTree(at: input)
+        do {
+            if !removals.isEmpty { try Self.run(add: false, template: deleteTemplate, executablePath: executablePath, archive: stagedURL, input: input, entries: Array(removals)) }
+            if !additions.isEmpty { try Self.run(add: true, template: addTemplate, executablePath: executablePath, archive: stagedURL, input: input, entries: additions) }
+        } catch {
+            output.adoptOutput()
+            throw error
+        }
+        output.adoptOutput()
         _ = try ExternalArchiveBackend(archiveURL: stagedURL, definition: definition, executablePath: executablePath)
         return ArchiveCreationResult(added: additions, skippedSymlinks: [])
     }
@@ -210,21 +274,22 @@ struct ExternalArchiveBackend: ArchiveBackend {
         }
     }
 
-    private static func copyAddition(_ source: URL, to target: URL, includeSubdirectories: Bool) throws {
+    /// Copies an addition into `work`, the rewrite's folder, which records what is created.
+    private static func copyAddition(_ source: URL, to target: URL, in work: StagedEntry.Folder, includeSubdirectories: Bool) throws {
         var metadata = stat()
         guard lstat(source.path, &metadata) == 0, (metadata.st_mode & S_IFMT) != S_IFLNK else {
             throw TarArchiveError.unsupportedEntry(source.path)
         }
         if (metadata.st_mode & S_IFMT) == S_IFDIR, !includeSubdirectories {
-            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            try work.createFolders(to: target)
             for child in try FileManager.default.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
                 var childMetadata = stat()
                 guard lstat(child.path, &childMetadata) == 0, (childMetadata.st_mode & S_IFMT) != S_IFLNK,
                       (childMetadata.st_mode & S_IFMT) != S_IFDIR else { continue }
-                try FileManager.default.copyItem(at: child, to: target.appendingPathComponent(child.lastPathComponent))
+                try work.copy(child, to: target.appendingPathComponent(child.lastPathComponent))
             }
         } else {
-            try FileManager.default.copyItem(at: source, to: target)
+            try work.copy(source, to: target)
         }
         try validateExtractedTree(target, relativePath: target.lastPathComponent)
     }
@@ -387,7 +452,11 @@ struct ExternalArchiveBackend: ArchiveBackend {
         let relative = item.path.replacingOccurrences(of: staging.path + "/", with: "")
         try validateExtractedTree(item, relativePath: relative)
         let target = destination.appendingPathComponent(relative)
-        try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if fileManager.fileExists(atPath: destination.path) {
+            try StagedEntry.createFolders(to: target.deletingLastPathComponent(), below: destination)
+        } else {
+            try FileManager.default.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+        }
         if fileManager.fileExists(atPath: target.path) {
             switch conflict {
             case .fail: throw ArchiveError.conflict(target.path)

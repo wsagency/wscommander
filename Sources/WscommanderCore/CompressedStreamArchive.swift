@@ -103,6 +103,7 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
         let outputDescriptor = open(output.path, O_CREAT | O_EXCL | O_WRONLY, 0o600)
         guard outputDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: output.path) }
         defer { _ = close(outputDescriptor) }
+        StagedEntry.created(StagedEntry.identity(of: outputDescriptor))
 
         let bufferSize = 64 * 1024
         let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)

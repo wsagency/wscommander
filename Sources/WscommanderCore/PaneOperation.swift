@@ -716,33 +716,31 @@ public struct PaneFileOperations: Sendable {
         try localEngine.removeSource(url, unchangedSince: snapshot, protecting: protectedLocations, ownUnlinks: ownUnlinks)
     }
 
-    /// Removes an extraction's staging folder, while its name still holds the folder this
-    /// operation created (`created`); anything else under that name stays. An automation API
-    /// operation removes it like its sources, through folders it holds open and asks about
-    /// before each entry it takes out; the folder is the operation's own, so this is done
-    /// without the operation's authority, also after it was stopped. Returns a sentence that
-    /// names what is still under the folder's name.
-    private func removeStaging(_ staging: URL, created: StagedEntry.Identity?, protecting protectedLocations: ProtectedLocations?) -> String? {
-        guard let protectedLocations else { return StagedEntry.remove(staging, created: created) }
-        if let created, StagedEntry.identity(at: staging) == created {
-            OperationAuthority.$current.withValue(nil) { try? localEngine.removeItem(staging, protecting: protectedLocations, created: created) }
-        }
-        return StagedEntry.leftover(at: staging, created: created)
+    /// Removes an extraction's staging folder with what the extraction recorded in it, while
+    /// its name still holds the folder this operation created; anything else stays, in the
+    /// folder or under its name. The removal works through folders it holds open and asks
+    /// where each is before every entry it takes out; in an automation API operation it also
+    /// asks that the folder is not at a protected location. The folder is the operation's
+    /// own, so this is done without the operation's authority, also after it was stopped.
+    /// Returns the sentences that name what stayed.
+    private func removeStaging(_ staging: StagedEntry.Folder, protecting protectedLocations: ProtectedLocations?) -> String? {
+        staging.remove(before: protectedLocations.map { localEngine.heldFolderCheck(protecting: $0) })
     }
 
     /// Creates the extraction folder `staging`, runs `body`, which works in it, and removes the
-    /// folder afterwards. A folder that cannot be removed fails the item, after what `body` threw.
+    /// folder afterwards. A folder that cannot be removed, or that holds something the
+    /// operation did not put there, fails the item, after what `body` threw.
     private func usingStaging<T>(_ staging: URL, protecting protectedLocations: ProtectedLocations?,
-                                 _ body: () async throws -> T) async throws -> T {
-        let created = try StagedEntry.createFolder(at: staging)
+                                 _ body: (StagedEntry.Folder) async throws -> T) async throws -> T {
+        let folder = try StagedEntry.createFolder(at: staging)
         let result: T
         do {
-            result = try await body()
+            result = try await body(folder)
         } catch {
-            guard let leftover = removeStaging(staging, created: created, protecting: protectedLocations) else { throw error }
+            guard let leftover = removeStaging(folder, protecting: protectedLocations) else { throw error }
             throw PaneOperationFailure.failed(error is CancellationError ? leftover : "\(error.localizedDescription) \(leftover)")
         }
-        if let leftover = removeStaging(staging, created: created, protecting: protectedLocations) { throw PaneOperationFailure.failed(leftover) }
+        if let leftover = removeStaging(folder, protecting: protectedLocations) { throw PaneOperationFailure.failed(leftover) }
         return result
     }
 
@@ -1137,9 +1135,11 @@ public struct PaneFileOperations: Sendable {
             let version = try ArchiveVersion(of: archiveURL)
             let staging = folder.appendingPathComponent(".wscommander-extract-\(UUID().uuidString)",
                                                         isDirectory: true)
-            return try await usingStaging(staging, protecting: protectedLocations) {
-                try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
-                    progress(amount)
+            return try await usingStaging(staging, protecting: protectedLocations) { extraction in
+                try await extraction.recording {
+                    try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
+                        progress(amount)
+                    }
                 }
                 let stagedSources: [URL]
                 let target: URL
@@ -1158,7 +1158,9 @@ public struct PaneFileOperations: Sendable {
                 // skipped stays in staging and the archive source is then kept.
                 let op: FileOperation = move ? .move(sources: stagedSources, destinationDirectory: folder)
                     : .copy(sources: stagedSources, destinationDirectory: folder)
-                let report = await localOperations.perform(op, resolveConflict: { fileConflict in
+                // Only what the extraction put in the folder goes to the destination.
+                let delivery: any FileOperations = (localOperations as? LocalFileOperations)?.delivering(from: extraction) ?? localOperations
+                let report = await delivery.perform(op, resolveConflict: { fileConflict in
                     await conflict(PaneFileConflict(fileConflict))
                 }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
                 try check(report)
@@ -1173,14 +1175,19 @@ public struct PaneFileOperations: Sendable {
             let version = try ArchiveVersion(of: archiveURL)
             let staging = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
-            return try await usingStaging(staging, protecting: protectedLocations) {
-                try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
-                    progress(amount)
+            return try await usingStaging(staging, protecting: protectedLocations) { extraction in
+                try await extraction.recording {
+                    try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
+                        progress(amount)
+                    }
                 }
                 let targetPath = path.isEmpty ? remotePath : Self.join(remotePath, (path as NSString).lastPathComponent)
                 let root = path.isEmpty ? staging : staging.appendingPathComponent(path)
-                let uploaded = try await uploadTree(root, to: targetPath, profileID: id, source: source, settings: settings,
-                                                    createRoot: !path.isEmpty, conflict: conflict, progress: progress)
+                // Only what the extraction put in the folder is uploaded.
+                let uploaded = try await StagedEntry.$delivering.withValue(extraction) {
+                    try await uploadTree(root, to: targetPath, profileID: id, source: source, settings: settings,
+                                         createRoot: !path.isEmpty, conflict: conflict, progress: progress)
+                }
                 // A file left out after a skipped conflict was not uploaded, so a move keeps the entry.
                 return CopyResult(reference: .remote(profileID: id, path: targetPath),
                                   skipped: uploaded.completed == 0 && uploaded.skipped > 0, fullyTransferred: uploaded.skipped == 0,
@@ -1295,12 +1302,15 @@ public struct PaneFileOperations: Sendable {
         var ownsStaged = true
         /// The downloaded file as it was put under the staged name: only that file is published
         /// or removed. The provider creates its file by a path, so it works in a folder this
-        /// operation creates for it, and the finished file is taken out of that folder.
+        /// operation creates for it. The clients record the file they create there, and only
+        /// that file is taken out of the folder.
         var created: StagedEntry.Identity?
         do {
             let work = try StagedEntry.Workshop(for: staged)
             do {
-                _ = try await fileSystem.download(from: remotePath, to: work.output, conflict: .fail) { progress($0.bytesTransferred) }
+                _ = try await work.producing {
+                    try await fileSystem.download(from: remotePath, to: work.output, conflict: .fail) { progress($0.bytesTransferred) }
+                }
             } catch {
                 throw work.abandon(after: error)
             }
@@ -1577,13 +1587,15 @@ private extension PaneFileOperations {
         do {
             let work = try StagedEntry.Workshop(for: temporary)
             let outcome: RemoteTransferOutcome
-            do { outcome = try await fileSystem.download(from: path, to: work.output, conflict: .fail, progress: { _ in }) }
+            do { outcome = try await work.producing { try await fileSystem.download(from: path, to: work.output, conflict: .fail, progress: { _ in }) } }
             catch { throw work.abandon(after: error) }
             created = try work.deliver()
             guard outcome == .completed else {
                 throw PaneOperationFailure.failed(String(localized: "Remote checksum verification could not read the copied file.", bundle: .main, comment: "Pane operation error."))
             }
             digest = try Checksums.sha256(of: temporary).sha256
+            // The digest is of the file that was downloaded, not of what took its name meanwhile.
+            guard StagedEntry.identity(at: temporary) == created else { throw LocalFileOperations.stagedEntryChanged }
         } catch {
             throw LocalFileOperations.discarding(temporary, created: created, after: error)
         }
@@ -1649,6 +1661,11 @@ private extension PaneFileOperations {
             var info = stat()
             guard lstat(item.path, &info) == 0 else {
                 throw PaneOperationFailure.failed(String(localized: "Extracted staging path is missing", bundle: .main, comment: "Pane operation error."))
+            }
+            // Out of an extraction's folder, only what the extraction put there: a file is
+            // asked about again when the client has opened it.
+            if let extraction = StagedEntry.delivering, item.standardizedFileURL != extraction.url.standardizedFileURL {
+                try extraction.require(item)
             }
             if info.st_mode & S_IFMT == S_IFDIR {
                 if createRoot || !isRoot { try await fs.makeDirectory(path: remotePath) }

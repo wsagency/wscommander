@@ -214,11 +214,22 @@ extension TarArchiveWriter {
         plan: ArchiveMutationPlan,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveCreationResult {
-        let original = try TarArchive(url: archiveURL)
         let workingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("wscommander-tar-rewrite-\(UUID().uuidString)", isDirectory: true)
-        let workingFolder = try StagedEntry.createFolder(at: workingDirectory)
-        defer { _ = StagedEntry.remove(workingDirectory, created: workingFolder) }
+        return try ArchiveMutator.working(in: workingDirectory, on: stagedURL) { work in
+            try work.recording { try rewrite(archiveURL: archiveURL, at: stagedURL, plan: plan, workingDirectory: workingDirectory, progress: progress) }
+        }
+    }
+
+    /// `workingDirectory` is the caller's work folder; what is created in it is recorded there.
+    private static func rewrite(
+        archiveURL: URL,
+        at stagedURL: URL,
+        plan: ArchiveMutationPlan,
+        workingDirectory: URL,
+        progress: (@Sendable (String, UInt64, UInt64) -> Void)?
+    ) throws -> ArchiveCreationResult {
+        let original = try TarArchive(url: archiveURL)
 
         var handles: [String: FileHandle] = [:]
         handles[archiveURL.standardizedFileURL.path] = try FileHandle(forReadingFrom: archiveURL)
@@ -242,7 +253,7 @@ extension TarArchiveWriter {
                 progress: progress
             )
             skippedSymlinks.append(contentsOf: result.skippedSymlinks)
-            try appendTemporaryArchive(temporaryArchive, source: addition.source,
+            try appendTemporaryArchive(temporaryArchive, created: result.created, source: addition.source,
                                        destination: addition.path, excludedPaths: addition.excludedPaths,
                                        to: &entries, handles: &handles)
         }
@@ -250,15 +261,14 @@ extension TarArchiveWriter {
         for directory in plan.directories {
             try Task.checkCancellation()
             let root = workingDirectory.appendingPathComponent("directory-\(UUID().uuidString)", isDirectory: true)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
             let source = root.appendingPathComponent("empty-directory", isDirectory: true)
-            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: false)
+            try StagedEntry.createFolders(to: source, below: workingDirectory)
             let temporaryArchive = root.appendingPathComponent("directory.tar")
-            _ = try create(
+            let result = try create(
                 from: [source], at: temporaryArchive,
                 options: ArchivePackOptions(format: .tar, includeSubdirectories: false), progress: nil
             )
-            try appendTemporaryArchive(temporaryArchive, source: source,
+            try appendTemporaryArchive(temporaryArchive, created: result.created, source: source,
                                        destination: directory, excludedPaths: [],
                                        to: &entries, handles: &handles)
         }
@@ -311,16 +321,20 @@ extension TarArchiveWriter {
         return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks, created: created)
     }
 
+    /// `created` is the temporary archive as it was created: it is read back from that file,
+    /// not from whatever has its name by now.
     private static func appendTemporaryArchive(
         _ temporaryArchive: URL,
+        created: StagedEntry.Identity?,
         source: URL,
         destination: String,
         excludedPaths: Set<String>,
         to entries: inout [RewriteEntry],
         handles: inout [String: FileHandle]
     ) throws {
+        let handle = try StagedEntry.openCreated(temporaryArchive, created)
         let archive = try TarArchive(url: temporaryArchive)
-        let handle = try FileHandle(forReadingFrom: temporaryArchive)
+        guard StagedEntry.identity(at: temporaryArchive) == created else { throw LocalFileOperations.stagedEntryKept(at: temporaryArchive.path) }
         handles[temporaryArchive.standardizedFileURL.path] = handle
         for entry in archive.entries {
             let path = ArchiveMutationPaths.addedPath(entry.path, source: source, destination: destination)

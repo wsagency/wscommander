@@ -60,18 +60,35 @@ enum ProcessGroupRunner {
         try execute(executable: executable, arguments: arguments, workingDirectory: workingDirectory,
                     timeout: timeout, progressResetTimeout: progressResetTimeout,
                     terminationGracePeriod: terminationGracePeriod,
-                    outputLimit: outputLimit, errorLimit: errorLimit, outputURL: nil)
+                    outputLimit: outputLimit, errorLimit: errorLimit, output: nil)
     }
 
+    /// Runs the tool with its standard output in a new file at `outputURL`, which must be
+    /// unused. The file is created here, so it is this process's by its descriptor, and it is
+    /// recorded in the work folder the running task creates entries for (`StagedEntry`).
     static func runToFile(
         executable: String,
         arguments: [String],
         outputURL: URL,
         errorLimit: Int = 64 * 1024
     ) throws {
+        let output = try StagedEntry.createFile(at: outputURL).descriptor
+        defer { _ = close(output) }
+        try runToDescriptor(executable: executable, arguments: arguments, output: output, errorLimit: errorLimit)
+    }
+
+    /// Runs the tool with its standard output in the file `output` holds open. The caller
+    /// created that file and keeps the descriptor: what the tool wrote is in that file,
+    /// whatever its name holds by now.
+    static func runToDescriptor(
+        executable: String,
+        arguments: [String],
+        output: Int32,
+        errorLimit: Int = 64 * 1024
+    ) throws {
         let result = try execute(executable: executable, arguments: arguments, workingDirectory: nil,
                                  timeout: nil, progressResetTimeout: nil, terminationGracePeriod: 0.5,
-                                 outputLimit: 0, errorLimit: errorLimit, outputURL: outputURL)
+                                 outputLimit: 0, errorLimit: errorLimit, output: output)
         try check(result)
     }
 
@@ -84,17 +101,18 @@ enum ProcessGroupRunner {
         terminationGracePeriod: TimeInterval,
         outputLimit: Int,
         errorLimit: Int,
-        outputURL: URL?
+        output: Int32?
     ) throws -> ProcessGroupRunnerResult {
         try Task.checkCancellation()
         let stdin = open("/dev/null", O_RDONLY | O_CLOEXEC)
         guard stdin >= 0 else { throw ProcessGroupRunnerError.launch(posixLaunchReason(errno)) }
         defer { _ = close(stdin) }
-        let stdout = outputURL == nil ? try makePipe() : nil
+        let stdout = output == nil ? try makePipe() : nil
         let stdoutFile: Int32
-        if let outputURL {
-            stdoutFile = open(outputURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-            guard stdoutFile >= 0 else { throw CorePOSIXError(code: errno, path: outputURL.path) }
+        if let output {
+            // A copy for the child; the caller keeps its own.
+            stdoutFile = fcntl(output, F_DUPFD_CLOEXEC, 0)
+            guard stdoutFile >= 0 else { throw ProcessGroupRunnerError.launch(posixLaunchReason(errno)) }
         } else {
             stdoutFile = -1
         }

@@ -436,9 +436,10 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                                 .appendingPathComponent("wscommander-search-\(UUID().uuidString)", isDirectory: true)
                             do {
                                 let temporaryFolder = try StagedEntry.createFolder(at: temporary)
-                                defer { _ = StagedEntry.remove(temporary, created: temporaryFolder) }
-                                try archive.extract(entry.path, temporary)
+                                defer { _ = temporaryFolder.remove() }
+                                try temporaryFolder.recording { try archive.extract(entry.path, temporary) }
                                 let extracted = temporary.appendingPathComponent(entryPath)
+                                try temporaryFolder.require(extracted)
                                 found = try criteria.contentMatches(extracted, criteria: content, regex: contentRegex)
                             } catch is CancellationError {
                                 throw CancellationError()
@@ -454,9 +455,10 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                             .appendingPathComponent("wscommander-nested-search-\(UUID().uuidString)", isDirectory: true)
                         do {
                             let temporaryFolder = try StagedEntry.createFolder(at: temporary)
-                            defer { _ = StagedEntry.remove(temporary, created: temporaryFolder) }
-                            try archive.extract(entry.path, temporary)
+                            defer { _ = temporaryFolder.remove() }
+                            try temporaryFolder.recording { try archive.extract(entry.path, temporary) }
                             let nestedURL = temporary.appendingPathComponent(entryPath)
+                            try temporaryFolder.require(nestedURL)
                             let detected = try ArchiveFormat.detect(at: nestedURL)
                             let hasExternalDefinition = try ArchiveBackendRegistry.shared.definition(for: nestedURL) != nil
                             if let nestedFormat = detected ?? (hasExternalDefinition ? .sevenZip : nil) {

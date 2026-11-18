@@ -104,6 +104,7 @@ public actor FTPClient: RemoteFileSystem {
         }
         // The staged file as it was created: only that file is published or removed under its name.
         let created = StagedEntry.identity(of: descriptor)
+        StagedEntry.created(created)
         var complete = false
         defer {
             if descriptor >= 0 { _ = close(descriptor) }
@@ -180,6 +181,7 @@ public actor FTPClient: RemoteFileSystem {
         let path = try Self.safeArgument(resolvedPath)
         let sourceDescriptor = try Self.openRegularFile(localURL)
         defer { _ = close(sourceDescriptor) }
+        try StagedEntry.requireDelivered(sourceDescriptor, at: localURL.path)
         var sourceInfo = stat()
         guard fstat(sourceDescriptor, &sourceInfo) == 0 else {
             throw RemoteFileSystemError.io(String(cString: strerror(errno)))
