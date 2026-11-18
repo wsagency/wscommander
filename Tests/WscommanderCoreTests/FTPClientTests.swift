@@ -1290,6 +1290,101 @@ final class FTPClientTests: XCTestCase {
         )
     }
 }
+// MARK: The eighth review
+
+extension FTPClientTests {
+    /// The reviewed case on a real FTP connection. The server offers `XCRC` and no other digest.
+    /// While the move downloads its source from the staged name, another client renames that
+    /// file away and puts one of the same length and the same CRC-32 there. The server's honest
+    /// CRC matched the downloaded copy, and the other client's file was deleted.
+    func testAMoveFromAServerThatOffersOnlyACRCReadsTheFileBackAndKeepsAnotherFileWithThatCRC() async throws {
+        let a = Data("29dee7902f2a0712144c930d".utf8), b = Data("2729fe81580289d014e984cf".utf8)
+        let root = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased(), isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { if root.path.hasPrefix("/tmp/wsc-ftp-") { try? FileManager.default.removeItem(at: root) } }
+        let box = ServerBox()
+        let server = try ScriptedFTPServer(supportsMLST: true, beforeFileData: {
+            guard let server = box.server, let staged = server.filePaths.first(where: { $0.hasPrefix("/.ws-") }),
+                  server.file(at: "/saved-original") == nil, server.move(from: staged, to: "/saved-original") else { return }
+            server.storeFile(b, at: staged)
+        }, digestFeatures: [" XCRC"], files: ["/source": a])
+        box.server = server
+        XCTAssertEqual(server.digest(of: "/source", .crc32), "2d88261d", "the fixture's two files share this CRC-32")
+        let port = try await server.start()
+        defer { server.stop() }
+        let profile = RemoteConnectionProfile(id: "profile", host: "127.0.0.1", port: port, username: "user",
+                                              tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
+        let provider = RemotePaneLocationProvider(profiles: [profile], credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
+
+        let report = await PaneFileOperations(remote: provider).perform(.move([.remote(profileID: "profile", path: "/source")], to: .local(root)))
+        await provider.disconnect(profileID: "profile")
+
+        let commands = server.commands
+        XCTAssertFalse(commands.contains { $0.hasPrefix("XCRC") }, "\(commands)")
+        XCTAssertFalse(commands.contains { $0.hasPrefix("DELE ") }, "a file was deleted: \(commands)")
+        XCTAssertEqual(commands.filter { $0.hasPrefix("RETR ") }.count, 2, "the staged file was not read back: \(commands)")
+        XCTAssertEqual(server.file(at: "/source"), b, "the other client's file was deleted or not given the source's name: \(server.filePaths)")
+        XCTAssertEqual(server.file(at: "/saved-original"), a)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("source")), a)
+        guard case .failed(let reason)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertTrue(reason.contains("was copied, but its source was kept"), reason)
+    }
+
+    /// The client asks an automation API operation's permission after its own waits, directly
+    /// before the command that changes the server: here it is turned off by a command that
+    /// changes nothing and comes after every check of the caller.
+    func testTheFTPClientAsksThePermissionDirectlyBeforeEachCommandThatChangesTheServer() async throws {
+        let local = URL(fileURLWithPath: "/tmp/wsc-ftp-" + UUID().uuidString.prefix(8).lowercased())
+        try Data("NEW".utf8).write(to: local)
+        defer { if local.path.hasPrefix("/tmp/wsc-ftp-") { try? FileManager.default.removeItem(at: local) } }
+        // What turns the permission off, the request, and the commands that must not follow.
+        let cases: [(label: String, trigger: String, forbidden: [String], request: (FTPClient) async throws -> Void)] = [
+            ("delete, while connecting", "FEAT", ["DELE"], { try await $0.delete(path: "/file", isDirectory: false) }),
+            ("new folder, while connecting", "FEAT", ["MKD"], { try await $0.makeDirectory(path: "/new") }),
+            ("rename, during the lookup of the new name", "MLSD", ["RNFR", "RNTO"], { try await $0.rename(from: "/file", to: "/renamed") }),
+            ("rename, between its two commands", "RNFR", ["RNTO"], { try await $0.rename(from: "/file", to: "/renamed") }),
+            ("upload, during the lookup of its name", "MLSD", ["STOR", "RNTO"], { _ = try await $0.upload(from: local, to: "/uploaded", conflict: .fail) }),
+            ("upload, while its data arrives", "STOR", ["RNFR", "RNTO"], { _ = try await $0.upload(from: local, to: "/uploaded", conflict: .fail) }),
+            ("replacing upload, while its data arrives", "STOR", ["RNFR", "RNTO"], { _ = try await $0.upload(from: local, to: "/file", conflict: .replace) })
+        ]
+        for test in cases {
+            let allowed = ServerBox()
+            let server = try ScriptedFTPServer(supportsMLST: true, onCommand: { if $0.hasPrefix(test.trigger) { allowed.revoked = true } },
+                                               files: ["/file": Data("KEEP".utf8)])
+            let port = try await server.start()
+            defer { server.stop() }
+            let client = try makeClient(port: port)
+            let authority = OperationAuthority(permissions: { AutomationPermissions(mutations: !allowed.revoked, unattendedDestructive: !allowed.revoked) },
+                                               removesUnattended: true)
+            do {
+                try await OperationAuthority.$current.withValue(authority) { try await test.request(client) }
+                XCTFail("\(test.label): the request was carried out after the permission was turned off")
+            } catch {
+                XCTAssertTrue(error is OperationAuthority.Revoked, "\(test.label): \(error)")
+            }
+            await client.disconnect()
+            let commands = server.commands, after = commands.drop { !$0.hasPrefix(test.trigger) }.dropFirst()
+            XCTAssertTrue(allowed.revoked, "\(test.label): \(commands)")
+            XCTAssertFalse(after.contains { command in test.forbidden.contains { command.hasPrefix($0) } }, "\(test.label): \(commands)")
+            XCTAssertEqual(server.snapshot, ["/": Data?.none, "/file": Data("KEEP".utf8)], "\(test.label): \(commands)")
+        }
+    }
+}
+
+private final class ServerBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: ScriptedFTPServer?
+    private var flag = false
+    var server: ScriptedFTPServer? {
+        get { lock.withLock { held } }
+        set { lock.withLock { held = newValue } }
+    }
+    var revoked: Bool {
+        get { lock.withLock { flag } }
+        set { lock.withLock { flag = newValue } }
+    }
+}
+
 private actor AskedWarnings {
     private(set) var warnings: [PaneUnconfirmedName] = []
     func add(_ warning: PaneUnconfirmedName) { warnings.append(warning) }
@@ -1379,6 +1474,8 @@ private final class ScriptedFTPServer: @unchecked Sendable {
     fileprivate let digestFeatures: [String]
     /// The digest commands answer for other content than the file has.
     fileprivate let digestsAreWrong: Bool
+    /// Runs with every command the server receives, before it is answered.
+    private let onCommand: @Sendable (String) -> Void
     private var files: [String: Data]
     private var directories: Set<String> = ["/"]
     private var observedCommands: [String] = []
@@ -1409,6 +1506,7 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         beforeFileData: @escaping @Sendable () -> Void = {},
         digestFeatures: [String] = [],
         digestsAreWrong: Bool = false,
+        onCommand: @escaping @Sendable (String) -> Void = { _ in },
         directories: Set<String> = [],
         files: [String: Data] = [:]
     ) throws {
@@ -1431,6 +1529,7 @@ private final class ScriptedFTPServer: @unchecked Sendable {
         self.beforeFileData = beforeFileData
         self.digestFeatures = digestFeatures
         self.digestsAreWrong = digestsAreWrong
+        self.onCommand = onCommand
         self.directories.formUnion(directories)
         self.files = files
         self.listener = try NWListener(using: .tcp, on: .any)
@@ -1473,6 +1572,7 @@ private final class ScriptedFTPServer: @unchecked Sendable {
 
     fileprivate func record(_ command: String) {
         lock.withLock { observedCommands.append(command) }
+        onCommand(command)
     }
 
     fileprivate func matchesPassword(_ value: String) -> Bool {
