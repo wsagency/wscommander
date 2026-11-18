@@ -314,7 +314,7 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
     public func supports(_ location: PaneLocation) -> Bool { if case .remote = location { true } else { false } }
     public func connect(profileID: String) async throws {
         guard let profile = profiles[profileID] else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane location error or entry attribute note.")) }
-        let session = try await sessions.session(profileID: profileID, profile: profile, factory: factory)
+        let session = try await sessions.session(profileID: profileID, profile: profile, factory: factory, reconnect: true)
         _ = try await session.list(path: profile.initialPath)
     }
     public func disconnect(profileID: String) async { await sessions.disconnect(profileID: profileID) }
@@ -353,19 +353,211 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
 }
 
 public actor RemotePaneSessionRegistry {
-    private var sessions: [String: any RemoteFileSystem] = [:]
+    private var sessions: [String: RemotePaneSession] = [:]
     private var states: [String: PaneConnectionState] = [:]
+    /// Profiles the user disconnected; listings and operations do not reopen them until an explicit connect.
+    private var disconnectedProfiles: Set<String> = []
+    private var disconnectEpochs: [String: Int] = [:]
+    /// The in-flight session creation per profile, shared by every lookup that arrives while it runs.
+    private var creations: [String: PendingCreation] = [:]
+    private var nextCreationID = 0
+    private struct PendingCreation {
+        let id: Int
+        let epoch: Int
+    }
+    /// Lookups waiting for a creation, by creation and then by lookup. Each one resumes on its own, so a cancelled
+    /// lookup returns without waiting for the client and the others keep waiting.
+    private var creationWaiters: [Int: [Int: CheckedContinuation<any RemoteFileSystem, Error>]] = [:]
+    private var nextWaiterID = 0
     public init() {}
-    public func session(profileID: String, profile: RemoteConnectionProfile, factory: RemotePaneLocationProvider.FileSystemFactory) async throws -> any RemoteFileSystem {
+    /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected.
+    /// `reconnect` is the explicit Connect path that lifts a previous disconnect.
+    /// The returned session is valid until the next disconnect of the profile; callers may hold it across awaits.
+    /// Concurrent lookups share one creation, so a profile has at most one session per connection generation.
+    public func session(profileID: String, profile: RemoteConnectionProfile, factory: @escaping RemotePaneLocationProvider.FileSystemFactory,
+                        reconnect: Bool = false) async throws -> any RemoteFileSystem {
+        if reconnect { disconnectedProfiles.remove(profileID) }
+        guard !disconnectedProfiles.contains(profileID) else { throw Self.disconnectedError }
         if let session = sessions[profileID] { return session }
-        states[profileID] = .connecting
-        do { let session = try await factory(profile); sessions[profileID] = session; states[profileID] = .connected; return session }
-        catch { states[profileID] = .failed(error.localizedDescription); throw error }
+        let epoch = disconnectEpochs[profileID, default: 0]
+        let creationID: Int
+        if let pending = creations[profileID], pending.epoch == epoch {
+            creationID = pending.id
+        } else {
+            states[profileID] = .connecting
+            nextCreationID += 1
+            creationID = nextCreationID
+            creations[profileID] = PendingCreation(id: creationID, epoch: epoch)
+            creationWaiters[creationID] = [:]
+            // The creation is not cancelled with its lookups: a client that arrives after every lookup was cancelled
+            // becomes the profile's session, owned by the registry and closed by Disconnect like any other.
+            Task { await self.runCreation(profileID: profileID, profile: profile, epoch: epoch, creationID: creationID, factory: factory) }
+        }
+        nextWaiterID += 1
+        let waiterID = nextWaiterID
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                creationWaiters[creationID]?[waiterID] = continuation
+                if Task.isCancelled { cancelWaiter(waiterID, of: creationID) }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(waiterID, of: creationID) }
+        }
+    }
+    private func cancelWaiter(_ waiterID: Int, of creationID: Int) {
+        creationWaiters[creationID]?.removeValue(forKey: waiterID)?.resume(throwing: CancellationError())
+    }
+    private func runCreation(profileID: String, profile: RemoteConnectionProfile, epoch: Int, creationID: Int,
+                             factory: RemotePaneLocationProvider.FileSystemFactory) async {
+        let result: Result<any RemoteFileSystem, Error>
+        do { result = .success(try await createSession(profileID: profileID, profile: profile, epoch: epoch, creationID: creationID, factory: factory)) }
+        catch { result = .failure(error) }
+        creationWaiters.removeValue(forKey: creationID)?.values.forEach { $0.resume(with: result) }
+    }
+    private func createSession(profileID: String, profile: RemoteConnectionProfile, epoch: Int, creationID: Int,
+                               factory: RemotePaneLocationProvider.FileSystemFactory) async throws -> RemotePaneSession {
+        let fileSystem: any RemoteFileSystem
+        do { fileSystem = try await factory(profile) }
+        catch {
+            if creations[profileID]?.id == creationID { creations[profileID] = nil }
+            if disconnectEpochs[profileID, default: 0] == epoch { states[profileID] = .failed(error.localizedDescription) }
+            throw error
+        }
+        if creations[profileID]?.id == creationID { creations[profileID] = nil }
+        // A disconnect that ran while the factory was suspended wins over this creation.
+        guard disconnectEpochs[profileID, default: 0] == epoch else {
+            await fileSystem.disconnect()
+            throw Self.disconnectedError
+        }
+        // Never keep a second client for one connection generation.
+        if let session = sessions[profileID] {
+            await fileSystem.disconnect()
+            return session
+        }
+        let session = RemotePaneSession(fileSystem)
+        sessions[profileID] = session
+        states[profileID] = .connected
+        return session
+    }
+    /// Lookups currently waiting for the profile's in-flight session creation; tests use it to hold an interleaving open.
+    func lookupsAwaitingCreation(profileID: String) -> Int {
+        creations[profileID].flatMap { creationWaiters[$0.id]?.count } ?? 0
     }
     public func disconnect(profileID: String) async {
-        await sessions.removeValue(forKey: profileID)?.disconnect(); states[profileID] = .disconnected
+        // Publish the disconnect before suspending so concurrent listings cannot observe or recreate the old session,
+        // and end the session's generation so callers still holding it cannot reopen its transport.
+        let session = sessions.removeValue(forKey: profileID)
+        session?.invalidate()
+        states[profileID] = .disconnected
+        disconnectedProfiles.insert(profileID)
+        disconnectEpochs[profileID, default: 0] += 1
+        await session?.closeWhenIdle()
+    }
+    static var disconnectedError: RemoteFileSystemError {
+        .connectionLost(String(localized: "Remote location disconnected.", bundle: .main, comment: "Remote session error after an explicit disconnect."))
     }
     public func state(profileID: String) -> PaneConnectionState { states[profileID] ?? .disconnected }
+}
+
+/// One connection generation of a remote profile, as handed out by `RemotePaneSessionRegistry`.
+/// Clients such as `SFTPClient` reopen a closed transport on their next call, so a caller that held the
+/// session across an await (a conflict sheet, a queued step, the next file of a transfer) could otherwise
+/// reconnect a profile the user disconnected. After `invalidate()` every call fails with
+/// "Remote location disconnected."; calls already running finish before the transport is closed.
+final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
+    private let fileSystem: any RemoteFileSystem
+    private let lock = NSLock()
+    private var invalidated = false
+    private var runningCalls = 0
+    private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(_ fileSystem: any RemoteFileSystem) { self.fileSystem = fileSystem }
+
+    func list(path: String) async throws -> [RemoteEntry] {
+        try await admitted { try await self.fileSystem.list(path: path) }
+    }
+    func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
+                  progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        try await admitted { try await self.fileSystem.download(from: remotePath, to: localURL, conflict: conflict, progress: progress) }
+    }
+    func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
+                progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        try await admitted { try await self.fileSystem.upload(from: localURL, to: remotePath, conflict: conflict, progress: progress) }
+    }
+    func makeDirectory(path: String) async throws {
+        try await admitted { try await self.fileSystem.makeDirectory(path: path) }
+    }
+    func delete(path: String, isDirectory: Bool) async throws {
+        try await admitted { try await self.fileSystem.delete(path: path, isDirectory: isDirectory) }
+    }
+    func rename(from sourcePath: String, to destinationPath: String) async throws {
+        try await admitted { try await self.fileSystem.rename(from: sourcePath, to: destinationPath) }
+    }
+    // Every requirement is forwarded: the protocol's defaults would otherwise answer for the client
+    // (no atomic replacement, no digest, a comparison by download) without asking it.
+    func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
+        try await admitted { try await self.fileSystem.renameAcceptingUnconfirmedName(from: sourcePath, to: destinationPath) }
+    }
+    /// False after Disconnect, without asking the client: asking would open its transport again.
+    func canRenameReplacingFile() async -> Bool {
+        guard (try? admit()) != nil else { return false }
+        defer { leave() }
+        return await fileSystem.canRenameReplacingFile()
+    }
+    func renameReplacingFile(from sourcePath: String, to destinationPath: String) async throws {
+        try await admitted { try await self.fileSystem.renameReplacingFile(from: sourcePath, to: destinationPath) }
+    }
+    func contentDigest(of path: String) async throws -> RemoteContentDigest? {
+        try await admitted { try await self.fileSystem.contentDigest(of: path) }
+    }
+    func content(of path: String, equals localURL: URL) async throws -> Bool {
+        try await admitted { try await self.fileSystem.content(of: path, equals: localURL) }
+    }
+    func disconnect() async {
+        invalidate()
+        await closeWhenIdle()
+    }
+
+    /// Ends this generation: calls that have not started yet fail from now on.
+    func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        invalidated = true
+    }
+
+    /// Waits for calls admitted before `invalidate()` and then closes the underlying client.
+    /// The clients serialize their own calls and close, so this waits no longer than closing them directly did.
+    func closeWhenIdle() async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if !addIdleWaiter(continuation) { continuation.resume() }
+        }
+        await fileSystem.disconnect()
+    }
+
+    private func admitted<T>(_ call: () async throws -> T) async throws -> T {
+        try admit()
+        defer { leave() }
+        return try await call()
+    }
+    private func admit() throws {
+        lock.lock(); defer { lock.unlock() }
+        guard !invalidated else { throw RemotePaneSessionRegistry.disconnectedError }
+        runningCalls += 1
+    }
+    private func leave() {
+        lock.lock()
+        runningCalls -= 1
+        let waiters = runningCalls == 0 ? idleWaiters : []
+        if runningCalls == 0 { idleWaiters.removeAll() }
+        lock.unlock()
+        waiters.forEach { $0.resume() }
+    }
+    /// Returns false when no admitted call is running, so the caller resumes immediately.
+    private func addIdleWaiter(_ continuation: CheckedContinuation<Void, Never>) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard runningCalls > 0 else { return false }
+        idleWaiters.append(continuation)
+        return true
+    }
 }
 
 public struct PaneLocationRouter: Sendable {

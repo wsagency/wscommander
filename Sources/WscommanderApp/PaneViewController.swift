@@ -40,6 +40,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var watcherWarning: String?
     private var restoreTracker: PaneRestoreTracker
     private var restoreNotice: String?
+    /// The last listing's failure; the status keeps showing it, across capacity and selection updates, until the next listing starts.
+    private var listingError: String?
     private var generation = UUID()
     private var connectionState: PaneConnectionState = .notApplicable
     private var promptRemoteOnListing = false
@@ -164,6 +166,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         tabStripAdapter = PaneTabStripAdapter(paneID: paneID)
         branchViewAdapter.onStart = { [weak self] in
             guard let self else { return }
+            listingError = nil
             sourceEntries = []
             visibleEntries = []
             visibleStatistics = PaneEntryStatistics()
@@ -1294,6 +1297,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     func updateStatus() {
+        if let listingError { status.stringValue = listingError; status.toolTip = nil; return }
         let summary = PaneStatusModel.summary(visible: visibleStatistics, selected: selectedStatistics,
                                               sizeFormat: panelSettings.sizeFormat, branch: branchViewAdapter.status)
         status.stringValue = statusText(from: summary)
@@ -1506,6 +1510,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         generation = request
         metadataLoader.invalidateRequests()
         let destination = listingRequest.destination
+        listingError = nil
         refreshVolumeCapacity(for: destination)
         status.stringValue = statusMessage ?? (isNavigation ? String(localized: "Loading \(router.displayString(for: destination))…", comment: "Pane status while a listing loads.") : String(localized: "Loading…", comment: "Pane status while a listing loads."))
         listingTask = Task { [weak self] in
@@ -1577,9 +1582,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 if case .remote = destination { connectionState = .failed(error.localizedDescription) }
                 if isRestore, restoreUnavailableLocation(destination, tab: tabID, error: error) { return }
                 pathField.stringValue = router.displayString(for: navigation.location)
-                setStatus(String.localizedStringWithFormat(
+                listingError = String.localizedStringWithFormat(
                     String(localized: "%1$@: %2$@"), router.displayString(for: destination), error.localizedDescription
-                ))
+                )
+                updateStatus()
                 if watchToken == nil { startWatching(navigation.location) }
             }
         }
