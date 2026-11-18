@@ -64,6 +64,18 @@ public struct TarArchive: Sendable {
     static let paxHeaderLimit: UInt64 = 8 * 1024 * 1024
     /// The PAX records the reader uses.
     private static let paxKeys: Set<String> = ["path", "linkpath", "size", "mtime"]
+    /// The longest path, or link target, an entry may have, in bytes. No system that writes
+    /// TAR archives has a file with a longer one: `PATH_MAX` is 1024 on macOS and 4096 on
+    /// Linux, the largest among them. A longer one cannot be created here either, and it is
+    /// refused when it is read, before anything is kept of it: a record a global PAX header
+    /// gives once counts for every entry that follows it.
+    static let pathLimit = 4096
+    /// The most all paths and link targets of an index may hold together, in bytes. The index
+    /// is kept in memory, and an entry costs the archive 512 bytes while its path can be eight
+    /// times that; in a compressed archive those 512 bytes are a few. 256 MiB is a million
+    /// entries, the most a decompressed archive may have, with paths of 255 bytes, the
+    /// longest name a folder takes, on average.
+    static let indexPathBytesLimit = 256 * 1024 * 1024
 
     public init(url: URL) throws {
         self.url = url
@@ -78,10 +90,10 @@ public struct TarArchive: Sendable {
     /// (`extract(_:from:to:conflict:progress:)`).
     /// `entryLimit` bounds the index, which is held in memory: a file that was decompressed
     /// for this can hold many more headers than the archive it came from has bytes.
-    init(reading handle: FileHandle, url: URL, entryLimit: Int? = nil) throws {
+    init(reading handle: FileHandle, url: URL, entryLimit: Int? = nil, indexPathBytesLimit: Int = TarArchive.indexPathBytesLimit) throws {
         self.url = url
         archiveSize = try handle.seekToEnd()
-        entries = try Self.readEntries(from: handle, size: archiveSize, entryLimit: entryLimit)
+        entries = try Self.readEntries(from: handle, size: archiveSize, entryLimit: entryLimit, indexPathBytesLimit: indexPathBytesLimit)
     }
 
     public func children(of path: String) -> [TarEntry] {
@@ -111,16 +123,20 @@ public struct TarArchive: Sendable {
         let sourceDescriptor = open(url.path, O_RDONLY | O_CLOEXEC)
         guard sourceDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
         defer { _ = close(sourceDescriptor) }
-        return try extract(selected, from: sourceDescriptor, to: destination, conflict: conflict, progress: progress)
+        return try extract(selected, from: sourceDescriptor, to: destination, conflict: conflict,
+                           lease: ExpansionBudget.outputLease(for: url), progress: progress)
     }
 
     /// Extracts from the archive file `sourceDescriptor` holds open, which is the file the
-    /// entries were indexed from.
+    /// entries were indexed from. With `lease`, every piece is asked for before it is written
+    /// (`ExpansionBudget`): what is extracted is a copy of the archive's data, on the volume
+    /// of `destination`.
     func extract(
         _ selected: [TarEntry]?,
         from sourceDescriptor: Int32,
         to destination: URL,
         conflict: ArchiveConflictPolicy,
+        lease: ExpansionBudget.Lease?,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws -> ArchiveExtractionResult {
         let chosen = selected ?? entries
@@ -168,7 +184,7 @@ public struct TarArchive: Sendable {
             StagedEntry.created(StagedEntry.identity(of: outputDescriptor))
             do {
                 try Self.copyData(from: sourceDescriptor, offset: entry.dataOffset, size: entry.size,
-                                  to: outputDescriptor, path: entry.path, progress: progress)
+                                  to: outputDescriptor, path: entry.path, lease: lease, progress: progress)
             } catch {
                 // Removed while its name still holds the file created here.
                 StagedEntry.unlink(target, createdBy: outputDescriptor)
@@ -187,8 +203,10 @@ public struct TarArchive: Sendable {
         return ArchiveExtractionResult(extracted: extracted, skipped: skipped)
     }
 
-    private static func readEntries(from handle: FileHandle, size: UInt64, entryLimit: Int? = nil) throws -> [TarEntry] {
+    private static func readEntries(from handle: FileHandle, size: UInt64, entryLimit: Int? = nil,
+                                    indexPathBytesLimit: Int = TarArchive.indexPathBytesLimit) throws -> [TarEntry] {
         var result: [TarEntry] = []
+        var pathBytes = 0
         var offset: UInt64 = 0
         var pendingLongName: String?
         var globalPAX: [String: String] = [:]
@@ -229,6 +247,8 @@ public struct TarArchive: Sendable {
             switch type {
             case 0, 48, 53, 50, 49, 55:
                 var path = effectivePAX["path"] ?? pendingLongName ?? headerPath
+                // Before a copy of it is made: a path that no file can have.
+                try requirePossiblePath(path)
                 if path.hasPrefix("./") { path.removeFirst(2) }
                 let safePath = try safeRelative(path)
                 if let entryLimit, result.count >= entryLimit {
@@ -237,6 +257,11 @@ public struct TarArchive: Sendable {
                 let directory = type == 53 || path.hasSuffix("/")
                 let symlink = type == 50 || type == 49
                 let linkTarget = symlink ? (effectivePAX["linkpath"] ?? field(block, 157, 100)) : nil
+                // What the index keeps of this entry, with what it keeps of the others.
+                pathBytes += safePath.utf8.count + (linkTarget?.utf8.count ?? 0)
+                guard pathBytes <= indexPathBytesLimit else {
+                    throw TarArchiveError.invalidArchive("the entry names are too long together")
+                }
                 // A PAX `mtime` (decimal, with a fraction) comes before the header's field.
                 let mtime = effectivePAX["mtime"].flatMap { Double($0) } ?? headerTime(block)
                 let date = mtime.flatMap { $0.isFinite && $0.magnitude < 9e18 ? Date(timeIntervalSince1970: $0) : nil }
@@ -251,7 +276,9 @@ public struct TarArchive: Sendable {
                 pendingLongName = nil
                 localPAX.removeAll(keepingCapacity: true)
             case 76:
-                pendingLongName = String(data: metadata.prefix { $0 != 0 && $0 != 10 }, encoding: .utf8)
+                let name = metadata.prefix { $0 != 0 && $0 != 10 }
+                guard name.count <= pathLimit else { throw TarArchiveError.invalidArchive("entry path is too long") }
+                pendingLongName = String(data: name, encoding: .utf8)
             case 120:
                 localPAX = try parsePAX(metadata)
             case 103:
@@ -332,11 +359,20 @@ public struct TarArchive: Sendable {
             let key = String(decoding: data[payloadStart..<equals], as: UTF8.self)
             // Only what the reader uses is kept: a global header's records stay for the whole archive.
             if paxKeys.contains(key) {
+                // A path is refused here, before it is kept: every entry that follows a global
+                // header would be given a copy of it.
+                guard payloadEnd - (equals + 1) <= pathLimit || (key != "path" && key != "linkpath") else {
+                    throw TarArchiveError.invalidArchive("entry path is too long")
+                }
                 attributes[key] = String(decoding: data[(equals + 1)..<payloadEnd], as: UTF8.self)
             }
             offset += length
         }
         return attributes
+    }
+
+    private static func requirePossiblePath(_ path: String) throws {
+        guard path.utf8.count <= pathLimit else { throw TarArchiveError.invalidArchive("entry path is too long") }
     }
 
     private static func safeRelative(_ path: String) throws -> String {
@@ -348,7 +384,8 @@ public struct TarArchive: Sendable {
     }
 
     private static func copyData(from source: Int32, offset: UInt64, size: UInt64, to destination: Int32,
-                                 path: String, progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws {
+                                 path: String, lease: ExpansionBudget.Lease?,
+                                 progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws {
         var copied: UInt64 = 0
         var buffer = [UInt8](repeating: 0, count: 256 * 1024)
         while copied < size {
@@ -356,6 +393,7 @@ public struct TarArchive: Sendable {
             let requested = min(UInt64(buffer.count), size - copied)
             let count = pread(source, &buffer, Int(requested), off_t(offset + copied))
             guard count > 0 else { throw TarArchiveError.io(String(localized: "Unexpected end of TAR entry: \(path)", bundle: .main, comment: "TAR archive error.")) }
+            try lease?.admit(count, into: destination)
             var written = 0
             while written < count {
                 let amount = buffer.withUnsafeBytes { bytes in

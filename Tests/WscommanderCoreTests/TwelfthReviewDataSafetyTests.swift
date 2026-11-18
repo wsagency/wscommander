@@ -274,9 +274,12 @@ final class TwelfthReviewDataSafetyTests: XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(budget.held, UInt64(6 * Self.mebibyte), "the refused reader took the first one's share")
 
-        // The first reader still extracts: its file is intact.
+        // The first reader still extracts: its file is intact. Since the thirteenth review
+        // the entries are counted as well, where they are extracted to; here that is a folder
+        // with a budget of its own, so that this stays about the decompressed file.
         let destination = root.appendingPathComponent("out", isDirectory: true)
-        _ = try first?.extract(nil, to: destination, progress: nil)
+        let folder = ExpansionBudget(limit: .max, reserve: 0).lease(for: archive)
+        _ = try ExpansionBudget.$extraction.withValue(folder) { try first?.extract(nil, to: destination, progress: nil) }
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("zeros.bin")).count, 6 * Self.mebibyte)
 
         first = nil

@@ -63,9 +63,9 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
             throw CorePOSIXError(code: errno, path: output.path)
         }
 
-        // An automation API operation's output is held to its budget, until the stream has
-        // been written. An operation the user started has none, and is written as before.
-        let lease = ExpansionBudget.current?.lease(for: url)
+        // An automation API operation's output is held to its budget, until the folder it is
+        // extracted into is removed. An operation the user started has none, and is written as before.
+        let lease = ExpansionBudget.outputLease(for: url)
         do {
             let size: UInt64
             if format == .xz {

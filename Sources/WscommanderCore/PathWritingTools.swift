@@ -64,11 +64,19 @@ enum PathWritingTool {
 ///
 /// The decompressed file is as large as the archive expands to, and nothing in it has been
 /// looked at when it is written: it is held to `ExpansionBudget.shared` while it arrives, and
-/// counts against that budget for as long as this reader holds it.
+/// counts against that budget for as long as this reader holds it. The entries that are then
+/// read out of it are a second copy of that data, in the folder they are extracted into,
+/// which can be on another volume: they are asked for as well, piece by piece, against the
+/// same budget and against the free space of the volume they are written to
+/// (`extract(_:to:progress:)`). So a compressed TAR needs room for its data twice.
 struct CompressedTarReader {
     let archive: TarArchive
     private let file: FileHandle
     private let lease: ExpansionBudget.Lease
+    /// What this reader extracted, where the running task has no extraction folder with a
+    /// lease of its own. A lease apart from `lease`: room that was read for the volume of the
+    /// decompressed file is not room for the entries.
+    private let extracted: ExpansionBudget.Lease
 
     /// The most entries the index of a decompressed archive may have. Each one is a record
     /// in memory, and a decompressed file of the budget's size has room for 16 million headers.
@@ -97,6 +105,7 @@ struct CompressedTarReader {
         }
         file = FileHandle(fileDescriptor: reading, closeOnDealloc: true)
         lease = ExpansionBudget.shared.lease(for: url)
+        extracted = ExpansionBudget.shared.lease(for: url)
         try CompressedStreamArchiveReader.decompress(url, format: stream, into: descriptor, lease: lease)
         archive = try TarArchive(reading: file, url: url, entryLimit: Self.entryLimit)
         // Names that are not UTF-8 are extracted by bsdtar only, as a whole archive.
@@ -106,9 +115,12 @@ struct CompressedTarReader {
     }
 
     /// Extracts `selected` (nil: everything) into `destination` and records what it creates
-    /// in the folder the running task works for.
+    /// in the folder the running task works for. What is written counts against the budget,
+    /// next to the decompressed archive: until the running task's extraction folder is
+    /// removed, or, without one, for as long as this reader lives.
     func extract(_ selected: [TarEntry]?, to destination: URL,
                  progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws -> ArchiveExtractionResult {
-        try archive.extract(selected, from: file.fileDescriptor, to: destination, conflict: .fail, progress: progress)
+        try archive.extract(selected, from: file.fileDescriptor, to: destination, conflict: .fail,
+                            lease: ExpansionBudget.extraction ?? extracted, progress: progress)
     }
 }

@@ -735,12 +735,19 @@ public struct PaneFileOperations: Sendable {
     /// Creates the extraction folder `staging`, runs `body`, which works in it, and removes the
     /// folder afterwards. A folder that cannot be removed, or that holds something the
     /// operation did not put there, fails the item, after what `body` threw.
-    private func usingStaging<T>(_ staging: URL, protecting protectedLocations: ProtectedLocations?,
+    ///
+    /// In an automation API operation, what the readers write into the folder for `archive`
+    /// is asked for before it is written and counts against the budget for extracted data
+    /// until the folder has been removed (`ExpansionBudget.extraction`).
+    private func usingStaging<T>(_ staging: URL, extracting archive: URL, protecting protectedLocations: ProtectedLocations?,
                                  _ body: (StagedEntry.Folder) async throws -> T) async throws -> T {
         let folder = try StagedEntry.createFolder(at: staging)
+        let lease = ExpansionBudget.current?.lease(for: archive)
+        // Given back when this returns, after the folder went.
+        defer { withExtendedLifetime(lease) {} }
         let result: T
         do {
-            result = try await body(folder)
+            result = try await ExpansionBudget.$extraction.withValue(lease) { try await body(folder) }
         } catch {
             guard let leftover = removeStaging(folder, protecting: protectedLocations) else { throw error }
             throw PaneOperationFailure.failed(error is CancellationError ? leftover : "\(error.localizedDescription) \(leftover)")
@@ -1169,7 +1176,7 @@ public struct PaneFileOperations: Sendable {
             try await requireRemovableEntry(in: archiveURL, for: move)
             let staging = folder.appendingPathComponent(".wscommander-extract-\(UUID().uuidString)",
                                                         isDirectory: true)
-            return try await usingStaging(staging, protecting: protectedLocations) { extraction in
+            return try await usingStaging(staging, extracting: archiveURL, protecting: protectedLocations) { extraction in
                 try await extraction.recording {
                     try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
                         progress(amount)
@@ -1210,7 +1217,7 @@ public struct PaneFileOperations: Sendable {
             try await requireRemovableEntry(in: archiveURL, for: move)
             let staging = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-extract-\(UUID().uuidString)", isDirectory: true)
-            return try await usingStaging(staging, protecting: protectedLocations) { extraction in
+            return try await usingStaging(staging, extracting: archiveURL, protecting: protectedLocations) { extraction in
                 try await extraction.recording {
                     try await extractArchive(archiveURL, path: path, to: staging, options: unpackOptions) { _, amount, _ in
                         progress(amount)

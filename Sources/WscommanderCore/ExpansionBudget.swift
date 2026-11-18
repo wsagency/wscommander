@@ -1,20 +1,27 @@
 import Darwin
 import Foundation
 
-/// How much decompressed data automation API operations may hold at a time.
+/// How much extracted data automation API operations may hold at a time.
 ///
-/// A compressed archive says nothing reliable about what it expands to: a few kilobytes of
-/// gzip, bzip2, or xz can hold gigabytes of zeros. An automation API operation decompresses
-/// into a file before anything in it has been looked at (`CompressedTarReader`, into the
-/// temporary folder; a gzip, xz, or bzip2 stream, into the folder it is extracted in), so
-/// every piece is asked for here before it is written:
+/// An archive says nothing reliable about what it expands to: a few kilobytes of gzip, bzip2,
+/// xz, or deflate can hold gigabytes of zeros, and the size a ZIP entry or a TAR header states
+/// is a claim. An automation API operation extracts into a folder of its own before anything
+/// is handed over, and a compressed TAR is decompressed into a file before anything in it has
+/// been looked at (`CompressedTarReader`). So every piece is asked for here before it is
+/// written, whatever writes it: the gzip, bzip2, and xz decoders, the ZIP reader, and the TAR
+/// reader.
 ///
-/// - all such operations together hold at most `limit` bytes of decompressed data, and
-/// - the volume that is written to keeps `reserve` bytes free.
+/// - All such operations together hold at most `limit` bytes of extracted data, and
+/// - the volume a piece is written to keeps `reserve` bytes free.
+///
+/// What a compressed TAR holds is counted twice while it is extracted: its decompressed
+/// archive, until the reader lets go of that file, and the entries read out of it, which are
+/// a second copy on disk.
 ///
 /// A piece that is refused is not written, the decompressor is stopped (a child process is
 /// killed), and the item fails with `Exceeded`. What an operation holds is given back when
-/// its decompressed file is released. Operations the user starts in the app are not asked.
+/// its decompressed file is released, and when the folder it extracted into is removed.
+/// Operations the user starts in the app are not asked.
 final class ExpansionBudget: @unchecked Sendable {
     /// 8 GiB for all automation API operations together: the largest file a classic ustar
     /// header can describe, more than the source and data archives a client usually unpacks,
@@ -31,6 +38,15 @@ final class ExpansionBudget: @unchecked Sendable {
 
     /// Takes the place of `automation` for the running task, so that tests need not write gigabytes.
     @TaskLocal static var replacement: ExpansionBudget?
+
+    /// The lease of the folder the running task extracts into (`PaneFileOperations.usingStaging`):
+    /// what a reader writes there counts until that folder is removed.
+    @TaskLocal static var extraction: Lease?
+
+    /// What a reader asks before it writes extracted data of `archive`: the lease of the
+    /// folder the running task extracts into, or one that lasts for this extraction; none for
+    /// an operation the user started.
+    static func outputLease(for archive: URL) -> Lease? { extraction ?? current?.lease(for: archive) }
 
     let limit: UInt64
     let reserve: UInt64
@@ -77,6 +93,8 @@ final class ExpansionBudget: @unchecked Sendable {
         private var bytes: UInt64 = 0
         /// What may still be written before the free space is read again.
         private var verified: UInt64 = 0
+        /// The volume `verified` was read for. A lease can be asked for files on two volumes.
+        private var verifiedVolume: dev_t?
 
         fileprivate init(budget: ExpansionBudget, archive: String) {
             self.budget = budget
@@ -91,6 +109,13 @@ final class ExpansionBudget: @unchecked Sendable {
             let count = UInt64(max(0, count))
             lock.lock()
             defer { lock.unlock() }
+            // Room that was read for one volume says nothing about another.
+            var info = stat()
+            let volume = fstat(descriptor, &info) == 0 ? info.st_dev : nil
+            if volume != verifiedVolume {
+                verified = 0
+                verifiedVolume = volume
+            }
             if verified < count {
                 // Free space that cannot be read is no free space.
                 let free = budget.freeSpace(descriptor) ?? 0

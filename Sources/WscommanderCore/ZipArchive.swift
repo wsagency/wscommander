@@ -522,11 +522,18 @@ public struct ZipArchive: Sendable {
         if made { StagedEntry.created(StagedEntry.identity(of: descriptor)) }
         return descriptor
     }
+    /// Writes the data of `entry` to `outputDescriptor`. No more is written than the entry's
+    /// size in the central directory, which is what the listing showed: a stream that holds
+    /// more ends the extraction before the piece that goes past it is written. In an
+    /// automation API operation every piece is asked for before it is written
+    /// (`ExpansionBudget`): that size is the archive's claim, and a small archive can claim
+    /// any size.
     private func extractEntry(
         _ entry: ZipEntry,
         to outputDescriptor: Int32,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws {
+        let lease = ExpansionBudget.outputLease(for: url)
         let archive = try FileHandle(forReadingFrom: url)
         defer { try? archive.close() }
         try archive.seek(toOffset: entry.localOffset)
@@ -572,6 +579,7 @@ public struct ZipArchive: Sendable {
                 }
                 let raw = UnsafeRawBufferPointer(start: inputBuffer, count: count)
                 crc = CRC32.update(crc, raw)
+                try Self.admit(count, after: uncompressedBytes, of: entry, into: outputDescriptor, lease: lease)
                 try Self.writeAll(outputDescriptor, bytes: raw)
                 compressedRemaining -= UInt64(count)
                 uncompressedBytes += UInt64(count)
@@ -588,6 +596,7 @@ public struct ZipArchive: Sendable {
                 compressedRemaining: &compressedRemaining,
                 uncompressedBytes: &uncompressedBytes,
                 crc: &crc,
+                lease: lease,
                 progress: progress
             )
         }
@@ -610,6 +619,7 @@ public struct ZipArchive: Sendable {
         compressedRemaining: inout UInt64,
         uncompressedBytes: inout UInt64,
         crc: inout UInt32,
+        lease: ExpansionBudget.Lease?,
         progress: (@Sendable (String, UInt64, UInt64) -> Void)?
     ) throws {
         var stream = compression_stream(
@@ -647,6 +657,7 @@ public struct ZipArchive: Sendable {
             if produced > 0 {
                 let raw = UnsafeRawBufferPointer(start: outputBuffer, count: produced)
                 crc = CRC32.update(crc, raw)
+                try Self.admit(produced, after: uncompressedBytes, of: entry, into: outputDescriptor, lease: lease)
                 try Self.writeAll(outputDescriptor, bytes: raw)
                 uncompressedBytes += UInt64(produced)
                 progress?(entry.path, uncompressedBytes, entry.uncompressedSize)
@@ -663,6 +674,16 @@ public struct ZipArchive: Sendable {
                 throw ZipArchiveError.invalidArchive("truncated deflate stream")
             }
         }
+    }
+
+    /// Asked before `count` more bytes of `entry` are written, after `written`: they must lie
+    /// within the size the entry states, and, with a lease, within the budget.
+    private static func admit(_ count: Int, after written: UInt64, of entry: ZipEntry, into descriptor: Int32,
+                              lease: ExpansionBudget.Lease?) throws {
+        guard UInt64(count) <= entry.uncompressedSize - min(entry.uncompressedSize, written) else {
+            throw ZipArchiveError.invalidArchive("uncompressed size mismatch")
+        }
+        try lease?.admit(count, into: descriptor)
     }
 
     private static func readChunk(
