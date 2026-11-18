@@ -5174,17 +5174,59 @@ private final class AppKitSmoke {
         return FileManager.default.fileExists(atPath: url.path) == exists
     }
 
+    /// The title, texts, and buttons of a sheet, to name one that was not expected.
+    private func describeSheet(_ sheet: NSWindow?) -> String {
+        guard let sheet else { return "none" }
+        var texts: [String] = [], buttons: [String] = []
+        func collect(_ view: NSView) {
+            if let button = view as? NSButton { if !button.title.isEmpty { buttons.append(button.title) } }
+            else if let field = view as? NSTextField, !field.stringValue.isEmpty { texts.append(field.stringValue) }
+            view.subviews.forEach(collect)
+        }
+        sheet.contentView.map(collect)
+        return "title=\"\(sheet.title)\" texts=\(texts) buttons=\(buttons)"
+    }
+
+    /// Waits until `window` has no sheet and stays without one for a moment, acknowledging the
+    /// "Operation complete" summaries of the operations that just ran: they are presented one
+    /// after the other, each a moment after the one before it was dismissed. A sheet that is
+    /// not a summary is left alone. False, with the sheet named, when one is still attached
+    /// after `timeout`.
+    private func drainAttachedSheets(in window: NSWindow, before step: String, timeout: TimeInterval = 10) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        var clearSince: Date?
+        var acknowledged: NSWindow?
+        while Date() < deadline {
+            if let sheet = window.attachedSheet {
+                clearSince = nil
+                if sheet !== acknowledged, let content = sheet.contentView,
+                   let acknowledge = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) {
+                    fputs("SMOKE_PHASE sheet drain: acknowledging a summary before \(step): \(describeSheet(sheet)).\n", stderr)
+                    acknowledged = sheet
+                    acknowledge.performClick(nil)
+                }
+            } else if let since = clearSince {
+                if Date().timeIntervalSince(since) >= 0.3 { return true }
+            } else {
+                clearSince = Date()
+            }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        fputs("SMOKE FAIL: a sheet was still attached before \(step): \(describeSheet(window.attachedSheet)).\n", stderr)
+        return false
+    }
+
+    /// Clicks `title` in the sheet of `window`, waiting until a sheet that has that button is
+    /// attached: another sheet may be showing first, with this one queued behind it.
     private func waitAndClickSheetButton(in window: NSWindow, title: String) -> Bool {
-        guard awaitSheetLifecycle(window, presented: true, timeout: 10) else {
-            fputs("SMOKE_PHASE sheet wait: no sheet appeared for button \(title).\n", stderr)
-            return false
+        let appearance = Date().addingTimeInterval(10)
+        var found: NSButton?
+        while found == nil, Date() < appearance {
+            found = window.attachedSheet?.contentView.flatMap { findButton($0, title: title) }
+            if found == nil { _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02)) }
         }
-        guard let content = window.attachedSheet?.contentView else {
-            fputs("SMOKE_PHASE sheet wait: attached sheet has no content for button \(title).\n", stderr)
-            return false
-        }
-        guard let button = findButton(content, title: title) else {
-            fputs("SMOKE_PHASE sheet wait: button \(title) not found.\n", stderr)
+        guard let button = found else {
+            fputs("SMOKE_PHASE sheet wait: no sheet with button \(title) appeared; attached: \(describeSheet(window.attachedSheet)).\n", stderr)
             return false
         }
         let originalSheet = window.attachedSheet
@@ -5405,6 +5447,9 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: directory comparison menu or unique-file classifications were missing.\n", stderr)
             return false
         }
+        // The clipboard, Finder-paste, and drop operations above each end with a summary sheet;
+        // Shift-F2 pressed under one of them would queue its own sheet behind it.
+        guard drainAttachedSheets(in: mainWindow, before: "Shift-F2") else { return false }
         leftTable.deselectAll(nil)
         rightTable.deselectAll(nil)
         leftPane.onActivate?()
@@ -5420,7 +5465,7 @@ private final class AppKitSmoke {
         leftTable.keyDown(with: shiftF2)
         fputs("SMOKE_PHASE pane-interactions: Shift-F2 scope=\(leftPane.commandBindingScope) bindings=\(compareBindings) available=\(compareAvailable) sheetAttached=\(mainWindow.attachedSheet != nil) left=\(leftPane.navigation.location) right=\(rightPane.navigation.location) status=\(findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue ?? "missing") appWindowMatches=\(appDelegate.window === mainWindow).\n", stderr)
         guard waitAndClickSheetButton(in: mainWindow, title: "Compare") else {
-            fputs("SMOKE FAIL: Shift-F2 did not present or accept the Compare Directories sheet (attached=\(mainWindow.attachedSheet?.title ?? "none")).\n", stderr)
+            fputs("SMOKE FAIL: Shift-F2 did not present or accept the Compare Directories sheet (attached: \(describeSheet(mainWindow.attachedSheet))).\n", stderr)
             return false
         }
         guard waitAndClickSheetButton(in: mainWindow, title: "OK") else {
