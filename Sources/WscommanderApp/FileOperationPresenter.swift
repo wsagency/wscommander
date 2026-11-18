@@ -808,9 +808,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     /// Applies an Operations-row control on behalf of the automation API, under the rules of the
     /// row's buttons. The caller has authorized the request in this turn; a control reaches its
     /// queue in a later turn, in order with the row's enqueue and earlier controls, and
-    /// `permitted` is asked again there, directly before the queue is told.
+    /// `permitted` is asked again there, directly before the queue is told. Only a row a client
+    /// queued is controlled: a row of the user's carries no permission and no authority, so
+    /// resuming it for a client would start work that no switch withdraws or stops.
     func controlOperation(_ id: UUID, action: AutomationOperationAction, permitted: @escaping () -> Bool) async -> Bool {
-        guard let row = rows.first(where: { $0.id == id }) else { return false }
+        guard let row = rows.first(where: { $0.id == id }), row.startPermission != nil else { return false }
         switch action {
         case .pause, .resume:
             guard row.hasUnfinishedWork, row.state == .running || row.state == .paused || row.state == .queued else { return false }

@@ -490,6 +490,14 @@ public final class AutomationOperationLedger: @unchecked Sendable {
         ])
     }
 
+    /// Whether the operation was submitted through the API. Everything else that has a queue
+    /// row is the user's, which a client may read (`origin: "user"`) and not control.
+    public func isAutomationOperation(_ id: UUID) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return records.contains { $0.id == id }
+    }
+
     /// The status of one operation: an API submission, or a queue row the user started.
     public func status(of id: UUID, live: [AutomationLiveOperation]) -> JSONValue? {
         let liveOperation = live.first { $0.id == id }

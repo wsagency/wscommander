@@ -887,6 +887,13 @@ public final class AutomationDispatcher: @unchecked Sendable {
             // Reading the queue above may have taken a while; the app asks once more before it acts.
             let authorize = authorization(for: session, method: method.rawValue)
             try authorize()
+            // An operation the user started runs as the user's own work: without a permission
+            // that a switch withdraws and without an authority that stops it. A client that
+            // could resume one, or pause, cancel, or remove it, would decide about work that
+            // none of the switches cover. It can read such a row and nothing more.
+            guard ledger.isAutomationOperation(id) else {
+                throw AutomationError(.permissionDenied, "This operation was not started through automation. A client controls only operations that were queued through the API; the user controls this one in WS Commander's Operations window.")
+            }
             let accepted = try await host.control(id, action: AutomationOperationAction(rawValue: parameters.string("action")!)!,
                                                   authorize: authorize)
             let status = ledger.status(of: id, live: try await host.liveOperations())

@@ -801,9 +801,14 @@ final class AutomationDispatcherTests: XCTestCase {
         let malformed = await call(.operationStatus, ["operationId": "not-an-id-not-an-id-not-an-id-not-an"])
         XCTAssertEqual(malformed.errorCode, .invalidParams)
 
-        let controlled = try unwrapped(await call(.operationControl, ["operationId": .string(userID.uuidString), "action": "cancel"]).value)
+        // The user's row is read, not controlled; an API submission is controlled.
+        let userControl = await call(.operationControl, ["operationId": .string(userID.uuidString), "action": "cancel"])
+        XCTAssertEqual(userControl.errorCode, .permissionDenied)
+        XCTAssertFalse(host.calls.contains("control:cancel"))
+        host.enqueue(try XCTUnwrap(UUID(uuidString: copyID)))
+        let controlled = try unwrapped(await call(.operationControl, ["operationId": .string(copyID), "action": "cancel"]).value)
         XCTAssertEqual(controlled["accepted"], true)
-        XCTAssertEqual(controlled["operation"]?["origin"], "user")
+        XCTAssertEqual(controlled["operation"]?["origin"], "api")
         XCTAssertTrue(host.calls.contains("control:cancel"))
         let unknownControl = await call(.operationControl, ["operationId": .string(UUID().uuidString), "action": "cancel"])
         XCTAssertEqual(unknownControl.errorCode, .notFound)
