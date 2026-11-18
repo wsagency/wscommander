@@ -265,11 +265,13 @@ public actor SFTPClient: RemoteFileSystem {
         }
 
         // The turn on the connection and the lookup took their time: an automation API
-        // operation that lost its permission meanwhile does not begin this file.
-        try OperationAuthority.current?.requireFileChanges()
-        let (stagingPath, handle) = try await exclusively(replacing: path) { candidate in
+        // operation that lost its permission meanwhile does not begin this file. It is asked
+        // directly before every attempt to create the staged file.
+        let (stagingPath, handle) = try await exclusively(replacing: path, before: { try OperationAuthority.current?.requireFileChanges() }) { candidate in
             try await self.openFile(candidate, flags: SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive)
         }
+        /// True once the server took the last byte: the staged file then holds the whole file.
+        var arrived = false
         do {
             try await writeFile(
                 handle: handle,
@@ -280,6 +282,7 @@ public actor SFTPClient: RemoteFileSystem {
             )
             try Task.checkCancellation()
             try await closeHandle(handle)
+            arrived = true
             try await commitUploadedFile(
                 stagingPath: stagingPath,
                 destination: path,
@@ -287,28 +290,32 @@ public actor SFTPClient: RemoteFileSystem {
             )
             return .completed
         } catch {
-            // A staged upload that is not published is deleted; when it cannot be, the error
-            // says where it remains, also for a cancelled upload.
+            // A staged upload that is not published is deleted, while its name still holds what
+            // this upload sent. When something stays under that name, the error names it, also
+            // for a cancelled upload.
             if error is CancellationError || Task.isCancelled {
                 await terminateAfterCancellation(handlesToClose: [handle])
-                guard await cleanupRemoteStagingFile(stagingPath) else { throw RemoteFileSystemError.stagedUploadKept(at: stagingPath, after: nil) }
-                throw CancellationError()
+                guard let leftover = await discardStagedUpload(stagingPath, sentFrom: localURL, arrived: arrived) else { throw CancellationError() }
+                throw RemoteFileSystemError.stagedUploadKept(leftover, after: nil)
             }
             await closeHandleAfterFailure(handle)
             let failure = Self.normalized(error, from: transport, path: remotePath)
-            guard await cleanupRemoteStagingFile(stagingPath) else { throw RemoteFileSystemError.stagedUploadKept(at: stagingPath, after: failure) }
-            throw failure
+            guard let leftover = await discardStagedUpload(stagingPath, sentFrom: localURL, arrived: arrived) else { throw failure }
+            throw RemoteFileSystemError.stagedUploadKept(leftover, after: failure)
         }
     }
 
     /// Puts an entry next to `path` under a staged name, with `create`, a request that refuses a
     /// name that is in use. The server answers a taken name, and a path that is too long, with
-    /// the same general failure, so after one the next name is tried (`StagingName`).
-    private func exclusively<T>(replacing path: String, _ create: (String) async throws -> T) async throws -> (path: String, value: T) {
+    /// the same general failure, so after one the next name is tried (`StagingName`). Each
+    /// answer is a wait: `before` runs directly before every attempt.
+    private func exclusively<T>(replacing path: String, before: () throws -> Void,
+                                _ create: (String) async throws -> T) async throws -> (path: String, value: T) {
         var refusal: Error = RemoteFileSystemError.conflict(path)
         for name in StagingName.exclusiveCandidates(replacing: (path as NSString).lastPathComponent) {
             let candidate = StagingName.sibling(ofRemotePath: path, named: name)
             do {
+                try before()
                 return (candidate, try await create(candidate))
             } catch RemoteFileSystemError.io(let reason) {
                 refusal = RemoteFileSystemError.io(reason)
@@ -457,7 +464,11 @@ public actor SFTPClient: RemoteFileSystem {
         defer { releaseOperation() }
         try Task.checkCancellation()
         try await ensureInitialized()
-        let remotePath = try resolve(path)
+        return try await serverDigest(of: try resolve(path))
+    }
+
+    /// `contentDigest` for a caller that has its turn on the connection.
+    private func serverDigest(of remotePath: String) async throws -> RemoteContentDigest? {
         do {
             if serverExtensions.contains("check-file") {
                 // One hash over the whole file: offset 0, length 0 (to the end), block size 0.
@@ -1019,41 +1030,69 @@ public actor SFTPClient: RemoteFileSystem {
         return descriptor
     }
 
+    /// Publishes the staged upload under `destination`. With `replacingExisting` that replaces a
+    /// file on an Overwrite answer: in one request where the server has
+    /// `posix-rename@openssh.com`. Elsewhere the old file is renamed to a name of its own
+    /// first, the staged file gets its name, and the old file is deleted. In an automation API
+    /// operation the permission, and an Overwrite answer nobody gave for this file, are asked
+    /// for directly before every request of this.
+    ///
+    /// The file that was set aside is deleted only while its backup name still holds it, which
+    /// takes a digest from the server (`check-file`); otherwise it stays, and the error names
+    /// it. When the staged file cannot be put in place, the old file gets its name back with a
+    /// rename that replaces nothing, unless something took that name.
     private func commitUploadedFile(
         stagingPath: String,
         destination: String,
         replacingExisting: Bool
     ) async throws {
+        func requirePermission() throws {
+            try OperationAuthority.current?.requireFileChanges()
+            if replacingExisting { try OperationAuthority.confirmReplacement(of: destination) }
+        }
         // The data has arrived; an automation API operation asks before it publishes the file,
         // and before an existing file goes.
-        try OperationAuthority.current?.requireFileChanges()
-        if replacingExisting { try OperationAuthority.confirmReplacement(of: destination) }
-        if replacingExisting && !supportsPosixRename {
-            let backupPath = try await exclusively(replacing: destination) { candidate in
-                try await self.renameRemote(destination, to: candidate)
-            }.path
-            do {
-                try OperationAuthority.current?.requireFileChanges()
-                try await renameRemote(stagingPath, to: destination)
-            } catch {
-                // The file that was set aside gets its name back, also when the operation was
-                // stopped; when it does not, the error says where it is.
-                guard (try? await renameRemote(backupPath, to: destination)) != nil else {
-                    throw RemoteFileSystemError.existingFileSetAside(at: backupPath, after: error)
-                }
-                throw error
-            }
-            // The replacement is in place. Its old version goes without another question: it
-            // is what the answer that was confirmed above was about.
-            do { try await removeRemoteFile(backupPath) }
-            catch { throw RemoteFileSystemError.previousFileKept(at: backupPath) }
+        try requirePermission()
+        guard replacingExisting && !supportsPosixRename else {
+            try await renameRemote(stagingPath, to: destination, usePosixOverwrite: replacingExisting)
             return
         }
-        try await renameRemote(
-            stagingPath,
-            to: destination,
-            usePosixOverwrite: replacingExisting
-        )
+        let setAside = (try? await serverDigest(of: destination)) ?? nil
+        let backupPath = try await exclusively(replacing: destination, before: requirePermission) { candidate in
+            try await self.renameRemote(destination, to: candidate)
+        }.path
+        do {
+            try requirePermission()
+            try await renameRemote(stagingPath, to: destination)
+        } catch {
+            // The file that was set aside gets its name back, also when the operation was
+            // stopped; when it does not, the error says where it is.
+            guard await restoreSetAsideFile(backupPath, to: destination) else {
+                throw RemoteFileSystemError.existingFileSetAside(at: backupPath, after: error)
+            }
+            throw error
+        }
+        // The replacement is in place. Its old version goes while the answer still holds and
+        // the backup name still holds it; otherwise it stays, and the error names it.
+        // The lookup first: the permission is asked after it, directly before the removal.
+        guard let setAside, ((try? await serverDigest(of: backupPath)) ?? nil) == setAside,
+              (try? requirePermission()) != nil,
+              (try? await removeRemoteFile(backupPath)) != nil else {
+            throw RemoteFileSystemError.previousFileKept(at: backupPath)
+        }
+    }
+
+    /// Gives the file an upload set aside its name back, only while that name is unused: what
+    /// took it meanwhile is never replaced. False when the file stays under its backup name.
+    private func restoreSetAsideFile(_ backupPath: String, to destination: String) async -> Bool {
+        do {
+            _ = try await attributes(path: destination, requestType: .lstat)
+            return false
+        } catch RemoteFileSystemError.notFound {
+            return (try? await renameRemote(backupPath, to: destination)) != nil
+        } catch {
+            return false
+        }
     }
 
     private func renameRemote(_ source: String, to destination: String, usePosixOverwrite: Bool = false) async throws {
@@ -1084,24 +1123,65 @@ public actor SFTPClient: RemoteFileSystem {
         }
         try Self.requireSuccess(response, path: path)
     }
-    /// Deletes a staged upload over a fresh connection. False when the file may still be on the
-    /// server: it could not be reached, or refused. The pre-existing destination is untouched.
-    private func cleanupRemoteStagingFile(_ path: String) async -> Bool {
+    /// Deletes a staged upload that is not published, over a fresh connection, and only while
+    /// its name still holds what this upload sent: the name was created by a request that
+    /// refuses a taken one, but another client can rename the staged file away and put its own
+    /// there, and SFTP gives a file no identity. Nil when nothing is under the name any more.
+    /// Otherwise the sentence to report: what has the name is not, or cannot be shown to be,
+    /// the upload and was kept; or the upload could not be deleted. The pre-existing
+    /// destination is untouched. This is cleanup of the operation's own; nothing is asked.
+    private func discardStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async -> String? {
+        // A task of its own: it has neither the upload's cancellation nor its authority.
+        await Task.detached { [self] in await removeStagedUpload(path, sentFrom: localURL, arrived: arrived) }.value
+    }
+
+    private func removeStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async -> String? {
         await transport.close()
         initialized = false
         canonicalInitialPath = nil
         supportsPosixRename = false
         do {
             try await ensureInitialized()
+            guard try await isStagedUpload(path, sentFrom: localURL, arrived: arrived) else { return StagedEntry.kept(at: path) }
             try await removeRemoteFile(path)
-            return true
+            return nil
         } catch RemoteFileSystemError.notFound {
-            return true
+            return nil
         } catch {
-            return false
+            return LocalFileOperations.stagedFileRemains(at: path)
         }
     }
 
+    /// Whether the staged name holds what the upload sent, compared with the local file it
+    /// read. An upload that arrived in full must have exactly the file's content: by a
+    /// cryptographic digest from the server where it has one, otherwise read back and compared
+    /// byte for byte. An upload that was interrupted must be a beginning of the file, read
+    /// back, and not empty: an empty file under the name could be anyone's. Throws `notFound`
+    /// when nothing has the name.
+    private func isStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async throws -> Bool {
+        let attributes = try await attributes(path: path, requestType: .lstat)
+        let local = try LocalComparison(localURL)
+        defer { local.close() }
+        guard !attributes.isDirectory, !attributes.isSymlink, let size = attributes.size,
+              arrived ? size == local.size : size > 0 && size <= local.size else { return false }
+        if arrived, let digest = try await serverDigest(of: path) { return try digest.matches(localURL) }
+        let handle = try await openFile(path, flags: SFTPOpenFlags.read)
+        do {
+            try await readFile(handle: handle, path: path, size: size, progress: { _ in }) { data, offset in
+                guard try local.has(data, at: offset) else { throw ContentDiffers() }
+            }
+            try await closeHandle(handle)
+            return true
+        } catch is ContentDiffers {
+            // Answers to requests that are still outstanding would be taken for later replies.
+            await terminateAfterCancellation(handlesToClose: [handle])
+            try await ensureInitialized()
+            return false
+        } catch {
+            await closeHandleAfterFailure(handle)
+            throw error
+        }
+    }
 
     private static func pwriteAll(_ descriptor: Int32, data: Data, offset: UInt64) throws {
         try data.withUnsafeBytes { bytes in

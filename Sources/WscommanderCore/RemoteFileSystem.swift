@@ -248,17 +248,25 @@ extension RemoteFileSystemError {
         }
     }
 
-    /// What to report after `failure` when the staged upload at `path` could not be deleted.
-    static func stagedUploadKept(at path: String, after failure: Error?) -> RemoteFileSystemError {
-        let remains = LocalFileOperations.stagedFileRemains(at: path)
+    /// `failure` as an error with a text. An Overwrite answer that was withdrawn has none of
+    /// its own; it reads like the permission that went.
+    private static func described(_ failure: Error) -> RemoteFileSystemError {
+        if let failure = failure as? RemoteFileSystemError { return failure }
+        return .io((failure is OperationAuthority.AnswerWithdrawn ? OperationAuthority.Revoked() : failure).localizedDescription)
+    }
+
+    /// What to report after `failure` when something stayed under a staged upload's name;
+    /// `remains` is the sentence that names it: the upload could not be deleted, or what has
+    /// the name could not be shown to be the upload and was kept.
+    static func stagedUploadKept(_ remains: String, after failure: Error?) -> RemoteFileSystemError {
         guard let failure else { return .io(remains) }
-        return ((failure as? RemoteFileSystemError) ?? .io(failure.localizedDescription)).adding(remains)
+        return described(failure).adding(remains)
     }
 
     /// What to report after `failure` when the file an upload set aside to replace could not
     /// be given its name back and is still at `path`.
     static func existingFileSetAside(at path: String, after failure: Error) -> RemoteFileSystemError {
-        ((failure as? RemoteFileSystemError) ?? .io(failure.localizedDescription))
+        described(failure)
             .adding(String(localized: "The existing file was set aside and could not be put back; it remains at \(path).", bundle: .main, comment: "Added to an upload's failure when the file it was replacing was renamed to a temporary name and could not be renamed back. The placeholder is the file's full path on the server."))
     }
 
