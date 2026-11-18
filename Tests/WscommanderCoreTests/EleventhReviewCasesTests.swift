@@ -116,7 +116,9 @@ final class EleventhReviewCasesTests: XCTestCase {
 
     /// What `run_command` may invoke, by command id: navigation, view, selection, tab, sorting,
     /// and window commands. Reviewed by hand; a command is added here only when it cannot
-    /// create, change, move, rename, link, trash, or delete anything.
+    /// create, change, move, rename, link, trash, or delete anything. Since the twelfth review
+    /// it also must not hand a file to WebKit or Quick Look (`TwelfthReviewCasesTests`), which
+    /// took `lister.modeWeb`, `lister.modePreview`, `view.quickLook`, and `view.quickViewPane` off.
     private static let invocable: Set<String> = [
         "application.about", "navigation.openLocation", "search.find",
         "pane.newTab", "pane.closeTab", "pane.selectAll", "pane.selectGroup", "pane.unselectGroup",
@@ -127,14 +129,14 @@ final class EleventhReviewCasesTests: XCTestCase {
         "view.chooseDirectoryFromTree", "view.toggleUserCommandBar", "view.modeFull", "view.modeBrief",
         "view.modeThumbnails", "view.branch", "view.branchSelectedDirectories", "view.cancelBranchListing",
         "pane.cursorLeft", "pane.cursorRight", "pane.cursorUp", "pane.cursorDown",
-        "view.quickLook", "view.quickViewPane", "view.sortAscending", "view.sortDescending",
+        "view.sortAscending", "view.sortDescending",
         "mark.loadSelection", "mark.restoreClipboardSelection", "mark.compareDirectories",
         "mark.showOnlySelected", "mark.restoreView",
         "pane.switch", "pane.focusTabs", "pane.markCurrent", "pane.invertSelection", "pane.quickSearch",
         "window.showOperations", "commandLine.focus",
         "lister.close", "lister.nextFile", "lister.previousFile", "lister.toggleWrap", "lister.find",
         "lister.findNext", "lister.findPrevious", "lister.goToOffset", "lister.pageDown", "lister.pageUp",
-        "lister.modeText", "lister.modeHex", "lister.modeImage", "lister.modePreview", "lister.modeWeb",
+        "lister.modeText", "lister.modeHex", "lister.modeImage",
         "lister.imageActualSize", "lister.imageFit", "lister.imageZoomIn", "lister.imageZoomOut",
         "lister.fontIncrease", "lister.fontDecrease", "lister.fontReset", "lister.reload"
     ]

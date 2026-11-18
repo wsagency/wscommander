@@ -339,13 +339,17 @@ public enum AutomationCommandPolicy: String, Sendable {
         if id.rawValue == "pane.open" {
             return "It is not available through automation: opening an entry can run it. Use pane.navigate for folders."
         }
+        if renderingCommands.contains(id.rawValue) {
+            return "It is not available through automation: it shows a file with WebKit or the system's Quick Look, which load what the file refers to from the network."
+        }
         if fileChangingCommands.contains(id.rawValue) {
             return "It is not available through automation; use the dedicated tool where there is one (operation.copy, operation.move, operation.rename, operation.mkdir, operation.pack, operation.extract, operation.trash, operation.delete). This command has none: use it in WS Commander."
         }
         return "It is not available through automation."
     }
 
-    /// The allow-list. Each changes only what WS Commander shows.
+    /// The allow-list. Each changes only what WS Commander shows, and shows it with code of
+    /// this process that reads the file and nothing else (see `renderingCommands`).
     static let allowedCommands: Set<String> = [
         "application.about", "navigation.openLocation", "search.find",
         "pane.newTab", "pane.closeTab", "pane.selectAll", "pane.selectGroup", "pane.unselectGroup",
@@ -356,14 +360,14 @@ public enum AutomationCommandPolicy: String, Sendable {
         "view.chooseDirectoryFromTree", "view.toggleUserCommandBar", "view.modeFull", "view.modeBrief",
         "view.modeThumbnails", "view.branch", "view.branchSelectedDirectories", "view.cancelBranchListing",
         "pane.cursorLeft", "pane.cursorRight", "pane.cursorUp", "pane.cursorDown",
-        "view.quickLook", "view.quickViewPane", "view.sortAscending", "view.sortDescending",
+        "view.sortAscending", "view.sortDescending",
         "mark.loadSelection", "mark.restoreClipboardSelection", "mark.compareDirectories",
         "mark.showOnlySelected", "mark.restoreView",
         "pane.switch", "pane.focusTabs", "pane.markCurrent", "pane.invertSelection", "pane.quickSearch",
         "window.showOperations", "commandLine.focus",
         "lister.close", "lister.nextFile", "lister.previousFile", "lister.toggleWrap", "lister.find",
         "lister.findNext", "lister.findPrevious", "lister.goToOffset", "lister.pageDown", "lister.pageUp",
-        "lister.modeText", "lister.modeHex", "lister.modeImage", "lister.modePreview", "lister.modeWeb",
+        "lister.modeText", "lister.modeHex", "lister.modeImage",
         "lister.imageActualSize", "lister.imageFit", "lister.imageZoomIn", "lister.imageZoomOut",
         "lister.fontIncrease", "lister.fontDecrease", "lister.fontReset", "lister.reload"
     ]
@@ -397,11 +401,20 @@ public enum AutomationCommandPolicy: String, Sendable {
         "edit.undo", "edit.redo"
     ])
 
+    /// Hand a file to a renderer that follows what the file refers to: the Lister's Web mode
+    /// (WebKit, which also runs the page's scripts) and the system's Quick Look, in the Lister's
+    /// Preview mode, the Quick Look panel, and the Quick View pane. Quick Look runs no scripts,
+    /// but it requests the stylesheets and images an HTML file names, also from the network. A
+    /// client that can write or choose such a file would send a request of its choosing.
+    static let renderingCommands: Set<String> = [
+        "lister.modeWeb", "lister.modePreview", "view.quickLook", "view.quickViewPane"
+    ]
+
     /// Denied for another reason: quit and window close, commands that can launch an
-    /// application or a shell (the viewer and editor may be external applications), menus
-    /// that track the mouse, remote connections, the hotlist (which is stored), and commands
-    /// that only work inside another window.
-    static let otherDeniedCommands: Set<String> = [
+    /// application or a shell (the viewer and editor may be external applications), commands
+    /// that hand a file to a renderer with network access, menus that track the mouse, remote
+    /// connections, the hotlist (which is stored), and commands that only work inside another window.
+    static let otherDeniedCommands: Set<String> = renderingCommands.union([
         "application.quit", "window.close", "settings.open", "navigation.openHotlist",
         "file.inspect", "file.edit", "file.revealFinder",
         "search.openResult", "directoryChooser.choose", "directoryChooser.cancel",
@@ -413,7 +426,7 @@ public enum AutomationCommandPolicy: String, Sendable {
         "commandLine.historyPrevious", "commandLine.historyNext", "commandLine.execute", "commandLine.cancel",
         "commandLine.insertCurrentName", "commandLine.insertCurrentPath",
         "userCommandEditor.save", "userCommandEditor.cancel"
-    ]
+    ])
 
     /// Every command that is not on the allow-list, by its reason.
     static let deniedCommands: Set<String> = fileChangingCommands.union(otherDeniedCommands)

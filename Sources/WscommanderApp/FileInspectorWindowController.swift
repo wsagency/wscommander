@@ -52,6 +52,12 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var hexSearch = false
     private var findTask: Task<Void, Never>?
     private var selectedSearchRange: Range<UInt64>?
+    /// The file that is shown was chosen, or read again, by an automation client (`run_command`
+    /// with Next File, Previous File, or Reload). It is then shown by this process alone: as
+    /// text, hex, or an image, never by WebKit or Quick Look, which run a page's scripts or
+    /// request what it refers to. This holds until the user opens a file, moves to one, or
+    /// chooses Web or Preview: those are the user's decisions.
+    private(set) var showsAutomationChosenFile = false
     var isImageMode: Bool { modeChoice.selectedSegment == 2 }
     var canAdjustInspectorFont: Bool { modeChoice.selectedSegment == 0 || modeChoice.selectedSegment == 1 }
     init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher,
@@ -88,6 +94,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     var onViewSettingsChanged: ((Bool, CGFloat) -> Void)?
 
     func inspect(_ url: URL) {
+        showsAutomationChosenFile = commandDispatcher.isInvokingForAutomation
         let standardized = url.standardizedFileURL
         guard self.url != standardized else {
             if window?.isVisible != true { loadPreview() }
@@ -284,7 +291,9 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let prefix: Data?
         if let pagedReader { prefix = try? pagedReader.read(offset: 0, count: 16) }
         else { prefix = nil }
-        switch ListerFormatClassifier.mode(for: url, prefix: prefix) {
+        var format = ListerFormatClassifier.mode(for: url, prefix: prefix)
+        if showsAutomationChosenFile { format = ListerFormatClassifier.inertMode(for: format) }
+        switch format {
         case .text: modeChoice.selectedSegment = 0
         case .hex: modeChoice.selectedSegment = 1
         case .image: modeChoice.selectedSegment = 2
@@ -333,6 +342,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private func renderInspection() {
         guard let inspection else { return }
         fileInfo.stringValue = fileSummary
+        // Quick Look and WebKit are not given a file an automation client chose.
+        if showsAutomationChosenFile, modeChoice.selectedSegment >= 3 { modeChoice.selectedSegment = 0 }
         if modeChoice.selectedSegment == 2 {
             contentScroll.documentView = imageView
             let imageURL = url
@@ -430,6 +441,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
 
     @objc private func modeChanged(_ sender: Any?) {
+        // The user's click on Preview or Web is the user's decision to show the file that way.
+        if modeChoice.selectedSegment >= 3 { showsAutomationChosenFile = false }
         renderInspection()
         focusInspectorContent()
     }
@@ -469,6 +482,11 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     func showInspectorGoToOffset() { promptGoTo() }
     func setInspectorMode(_ index: Int) {
         guard (0..<5).contains(index) else { return }
+        if index >= 3 {
+            // Preview and Web are the user's to choose; `run_command` refuses both commands as well.
+            guard !commandDispatcher.isInvokingForAutomation else { return }
+            showsAutomationChosenFile = false
+        }
         modeChoice.selectedSegment = index
         renderInspection()
         focusInspectorContent()
@@ -492,6 +510,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         onViewSettingsChanged?(wordWrap, fontSize)
     }
     func reloadInspectorFile() {
+        // A client's reload reads the file as it is now, which may no longer be what the user opened.
+        if commandDispatcher.isInvokingForAutomation { showsAutomationChosenFile = true }
         findTask?.cancel()
         currentOffset = 0
         selectedSearchRange = nil

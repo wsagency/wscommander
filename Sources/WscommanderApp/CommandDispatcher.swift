@@ -60,6 +60,19 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
 
     func invoke(_ id: String, sender: Any? = nil) -> Bool { invoke(CommandID(id), sender: sender) }
 
+    /// True while a command runs that an automation client invoked (`command.run`). A handler
+    /// reads it in the turn it is called in, to tell the client's choice from the user's: the
+    /// Lister shows a file a client chose without WebKit or Quick Look.
+    private(set) var isInvokingForAutomation = false
+
+    /// Invokes a command for an automation client.
+    func invokeForAutomation(_ id: CommandID) -> Bool {
+        let outer = isInvokingForAutomation
+        isInvokingForAutomation = true
+        defer { isInvokingForAutomation = outer }
+        return invoke(id)
+    }
+
     @objc func dispatchMenuItem(_ sender: NSMenuItem) { dispatchCommand(sender) }
 
     @objc func dispatchCommand(_ sender: Any?) {

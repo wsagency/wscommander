@@ -408,7 +408,7 @@ final class AutomationController: AutomationHost {
             }
             try authorize()
         }, act: { [weak self] in
-            _ = self?.app?.commandDispatcher.invoke(id)
+            _ = self?.app?.commandDispatcher.invokeForAutomation(id)
         })
     }
 

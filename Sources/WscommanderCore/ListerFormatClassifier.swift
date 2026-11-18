@@ -44,6 +44,20 @@ public enum ListerFormatClassifier {
         return .hex
     }
 
+    /// The mode the Lister uses instead of `mode` when an automation client chose the file or
+    /// the mode that is shown (`run_command` with a Lister command). Text, Hex, and Image are
+    /// drawn by this process from the file's bytes. Web hands the file to WebKit, which runs
+    /// its scripts, and Preview to the system's Quick Look; both request what an HTML file
+    /// refers to, also from the network. Neither is entered for a client: the file is shown
+    /// as text, and as hex where it is not text.
+    public static func inertMode(for mode: ListerFormat) -> ListerFormat {
+        switch mode {
+        case .web: .text
+        case .preview: .hex
+        case .text, .image, .hex: mode
+        }
+    }
+
     private static func isText(_ data: Data) -> Bool {
         guard !data.isEmpty else { return false }
         if data.contains(0) { return false }
