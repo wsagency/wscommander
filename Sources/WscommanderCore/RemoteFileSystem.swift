@@ -263,16 +263,129 @@ extension RemoteFileSystemError {
         return described(failure).adding(remains)
     }
 
-    /// What to report after `failure` when the file an upload set aside to replace could not
-    /// be given its name back and is still at `path`.
-    static func existingFileSetAside(at path: String, after failure: Error) -> RemoteFileSystemError {
-        described(failure)
-            .adding(String(localized: "The existing file was set aside and could not be put back; it remains at \(path).", bundle: .main, comment: "Added to an upload's failure when the file it was replacing was renamed to a temporary name and could not be renamed back. The placeholder is the file's full path on the server."))
+    /// The sentence for the file an upload set aside to replace, when it could not be given its
+    /// name back and is still at `path`.
+    static func existingFileSetAside(at path: String) -> String {
+        String(localized: "The existing file was set aside and could not be put back; it remains at \(path).", bundle: .main, comment: "Added to an upload's failure when the file it was replacing was renamed to a temporary name and could not be renamed back. The placeholder is the file's full path on the server.")
     }
 
-    /// What to report when the replaced file's old version could not be deleted and is still at `path`.
-    static func previousFileKept(at path: String) -> RemoteFileSystemError {
-        .io(String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(path).", bundle: .main, comment: "File operation item failure."))
+    /// The sentence for a replaced file's old version that could not be deleted and is still at `path`.
+    static func previousFileKept(at path: String) -> String {
+        String(localized: "Replacement was installed, but the previous destination could not be removed; it remains at \(path).", bundle: .main, comment: "File operation item failure.")
+    }
+
+    /// The failure of an upload whose staged name no longer holds what was sent, so that
+    /// nothing was given the final name.
+    static var stagedUploadReplaced: RemoteFileSystemError {
+        .io(String(localized: "The uploaded file is no longer under its temporary name on the server, so nothing was put in place.", bundle: .main, comment: "Upload failure: another client of the server renamed or replaced the hidden temporary file while it was uploaded, so the upload was not given its final name."))
+    }
+
+    /// The sentence for an upload whose final rename was sent and not answered, when the
+    /// server does not show where the file is.
+    static func uploadMayBeInPlace(at path: String) -> String {
+        String(localized: "The rename that puts the upload in place was sent, and its answer did not arrive: the upload may be at \(path).", bundle: .main, comment: "Added to an upload's failure when the connection was lost while the server was renaming the uploaded file to its final name. The placeholder is the full path on the server.")
+    }
+
+    /// The sentence for a file an upload was setting aside when the answer did not arrive, and
+    /// the server does not show where the file is.
+    static func existingFileMayBeSetAside(at path: String) -> String {
+        String(localized: "The rename that sets the existing file aside was sent, and its answer did not arrive: if the file is missing, it is at \(path).", bundle: .main, comment: "Added to an upload's failure when the connection was lost while the server was renaming the file that is being replaced to a temporary name. The placeholder is that temporary name's full path on the server.")
+    }
+
+    /// The sentence for a file an upload set aside to replace, when nothing shows that its
+    /// backup name `path` still holds it, so that it was not given its name back.
+    static func setAsideFileUnconfirmed(at path: String) -> String {
+        String(localized: "The existing file was set aside as \(path). That name could not be confirmed to still hold it, so nothing was put back.", bundle: .main, comment: "Added to an upload's failure when the file it was replacing was renamed to a temporary name, the upload could not be put in place, and the server gives no evidence that the temporary name still holds that file. The placeholder is the temporary name's full path on the server.")
+    }
+
+    /// What an upload that did not complete ends with. `error` is what ended it; `cleanup` is
+    /// what became of its staged file at `stagedPath`. What the upload left on the server is
+    /// reported whatever ended it: a cancelled upload that left something fails with the
+    /// sentences that name it. When the rename that publishes the staged file was sent and not
+    /// answered, the staged name tells what happened: when it still held the upload, which was
+    /// then removed, the rename was not carried out; otherwise the upload may be in place.
+    static func endingUpload(_ error: Error, cleanup: StagedUploadCleanup?, stagedPath: String,
+                             normalize: (Error) -> Error) -> Error {
+        var notes: [String] = []
+        var cause: Error? = error
+        if let remnant = error as? ServerRemnant {
+            notes = remnant.notes
+            cause = remnant.failure
+        }
+        if let unanswered = cause as? UnansweredRename {
+            if unanswered.source != stagedPath {
+                notes.append(unanswered.note)
+            } else if case .removed? = cleanup {
+                // The upload was still under its staged name.
+            } else {
+                notes.append(uploadMayBeInPlace(at: unanswered.destination))
+            }
+            cause = unanswered.failure
+        }
+        if case .left(let sentence)? = cleanup { notes.append(sentence) }
+        let note = notes.joined(separator: " ")
+        guard let cause else { return RemoteFileSystemError.io(note) }
+        if cause is CancellationError || Task.isCancelled {
+            return note.isEmpty ? CancellationError() : RemoteFileSystemError.io(note)
+        }
+        let failure = normalize(cause)
+        return note.isEmpty ? failure : stagedUploadKept(note, after: failure)
+    }
+}
+
+/// What became of a staged upload that was not published.
+enum StagedUploadCleanup {
+    /// Its name held what the upload sent, and the file was deleted.
+    case removed
+    /// Nothing is under its name.
+    case absent
+    /// Something stayed under its name; the sentence names it.
+    case left(String)
+}
+
+/// What became of a file an upload set aside, when the upload was not put in place.
+enum SetAsideRestoration {
+    /// The file has its name.
+    case restored
+    /// The backup name holds the file, and it could not be given its name back.
+    case kept
+    /// Nothing shows that the backup name holds the file, so nothing was renamed.
+    case unconfirmed
+}
+
+/// A rename that was sent to a server and whose answer did not arrive (the connection was
+/// lost, or the answer timed out): the server may or may not have carried it out. The names
+/// are recorded before the request is sent, so that whoever sent it can look where the item
+/// is, and the failure says where it may be.
+struct UnansweredRename: Error {
+    let source: String
+    let destination: String
+    /// What was thrown instead of the answer.
+    let failure: Error
+
+    /// The sentence that says where the item may be.
+    var note: String {
+        String(localized: "The rename of \(source) was sent, and its answer did not arrive: the item may now be at \(destination).", bundle: .main, comment: "Added to a failure when the connection to a server was lost while the server was renaming an item. The placeholders are the item's full path on the server and the full path it was being renamed to.")
+    }
+
+    /// For a caller that has nothing to look at: a lost connection, with that sentence.
+    /// `failure` is what the client makes of what was thrown instead of the answer.
+    func reported(_ failure: Error) -> RemoteFileSystemError {
+        if case .connectionLost(let reason)? = failure as? RemoteFileSystemError { return .connectionLost("\(reason) \(note)") }
+        return .connectionLost(failure is CancellationError ? note : "\(failure.localizedDescription) \(note)")
+    }
+}
+
+/// What an upload left on the server and could not take back, as sentences that name it.
+/// `failure` is what ended the upload; nil when the upload itself is in place.
+struct ServerRemnant: Error {
+    let notes: [String]
+    let failure: Error?
+
+    /// `error` with `note` added to what it already reports.
+    static func adding(_ note: String, to error: Error) -> ServerRemnant {
+        if let remnant = error as? ServerRemnant { return ServerRemnant(notes: remnant.notes + [note], failure: remnant.failure) }
+        return ServerRemnant(notes: [note], failure: error)
     }
 }
 

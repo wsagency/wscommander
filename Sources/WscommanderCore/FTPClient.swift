@@ -162,8 +162,10 @@ public actor FTPClient: RemoteFileSystem {
     /// unused (see `nameEvidence`), checked before the transfer and again before the final RNTO.
     /// With a decision to replace, what has the name is looked up again after the transfer: only
     /// an entry the server reports as a file is replaced, never a folder or an entry of unknown kind
-    /// (`replaceFile`). A staged upload that is not published is deleted only while its name
-    /// still holds what was sent (`discardStagedUpload`).
+    /// (`replaceFile`). The staged upload is given its name only while the staged name still
+    /// holds what was sent (`publish`), and one that is not published is deleted only then
+    /// (`discardStagedUpload`). When the connection is lost before a rename is answered, the
+    /// failure says where the file may be (`UnansweredRename`).
     public func upload(
         from localURL: URL,
         to remotePath: String,
@@ -254,6 +256,10 @@ public actor FTPClient: RemoteFileSystem {
             // file is published, not what had it before the transfer. An automation API
             // operation that lost its permission meanwhile does not publish the file: every
             // rename below asks directly before each of its two commands.
+            // The staged name is only a name: on a server without digest commands the file
+            // under it is read back and compared now, before the lookups of the final name,
+            // so that those are not older than they have to be when the rename is sent.
+            let proof = try await proveStagedUpload(stagingPath, sentFrom: localURL)
             let current = try await nameEvidence(for: path)
             try Self.requirePermission(replacing: conflict == .replace && current != .unused ? path : nil)
             if conflict != .replace {
@@ -261,28 +267,27 @@ public actor FTPClient: RemoteFileSystem {
                 // replace a file created in the meantime.
                 guard current == .unused else {
                     guard conflict == .skip else { throw RemoteFileSystemError.conflict(path) }
-                    if let leftover = await discardStagedUpload(stagingPath, sentFrom: localURL, arrived: true) {
-                        throw RemoteFileSystemError.stagedUploadKept(leftover, after: nil)
-                    }
+                    let cleanup = await discardStagedUpload(stagingPath, sentFrom: localURL, arrived: true)
                     staged = false
+                    if case .left(let leftover) = cleanup { throw ServerRemnant(notes: [leftover], failure: nil) }
                     return .skipped
                 }
-                try await sendRename(stagingPath, to: path)
+                try await publish(stagingPath, proof, sentFrom: localURL, as: path)
                 staged = false
             } else {
                 switch current {
                 case .unused:
-                    try await sendRename(stagingPath, to: path)
+                    try await publish(stagingPath, proof, sentFrom: localURL, as: path)
                     staged = false
                 case .unconfirmed where evidence == .unconfirmed:
                     // The server never told what has the name. RNTO replaces a file there in one
                     // step and fails on a folder; nothing is moved aside.
-                    try await sendRename(stagingPath, to: path, replacing: path)
+                    try await publish(stagingPath, proof, sentFrom: localURL, as: path, replacing: path)
                     staged = false
                 case .taken(.file):
-                    let keptBackup = try await replaceFile(at: path, with: stagingPath)
+                    let keptBackup = try await replaceFile(at: path, with: stagingPath, proof, sentFrom: localURL)
                     staged = false
-                    if let keptBackup { throw RemoteFileSystemError.previousFileKept(at: keptBackup) }
+                    if let keptBackup { throw ServerRemnant(notes: [RemoteFileSystemError.previousFileKept(at: keptBackup)], failure: nil) }
                 case .taken, .unconfirmed:
                     // A folder, an entry of unknown kind, or a name the server could classify
                     // before the transfer and cannot now: nothing is replaced or moved aside.
@@ -295,17 +300,67 @@ public actor FTPClient: RemoteFileSystem {
                 await abortDataTransfer(dataTask)
             }
             // A staged upload that is not published is deleted, while its name still holds what
-            // this upload sent. When something stays under that name, the error names it, also
-            // for a cancelled upload.
-            let leftover = staged ? await discardStagedUpload(stagingPath, sentFrom: localURL, arrived: arrived) : nil
-            if Task.isCancelled {
-                guard let leftover else { throw CancellationError() }
-                throw RemoteFileSystemError.stagedUploadKept(leftover, after: nil)
+            // this upload sent. What stays on the server is named in the error, also for a
+            // cancelled upload: something under the staged name, a file that was set aside, and
+            // where the upload may be when a rename was not answered.
+            let cleanup = staged ? await discardStagedUpload(stagingPath, sentFrom: localURL, arrived: arrived) : nil
+            throw RemoteFileSystemError.endingUpload(error, cleanup: cleanup, stagedPath: stagingPath) {
+                Self.normalized($0, path: remotePath)
             }
-            let failure = Self.normalized(error, path: remotePath)
-            guard let leftover else { throw failure }
-            throw RemoteFileSystemError.stagedUploadKept(leftover, after: failure)
         }
+    }
+
+    /// What showed that the staged name holds what the upload sent.
+    private struct StagedProof {
+        /// The file was read back and compared, because the server names no digest command.
+        var wasReadBack = false
+        /// The `unique` fact of the staged file's MLST record when it was read back, if the
+        /// server has one: what shows directly before the rename that it is still that file.
+        var unique: String?
+    }
+
+    /// The staged name is random, but another client of the server can rename the staged file
+    /// away and put its own there while the data arrives, and FTP gives a file no identity. So
+    /// a staged upload is given its final name only while its name holds what was sent. Where
+    /// the server computes a cryptographic digest, that is asked for directly before the
+    /// rename (`publish`), and nothing is done here. Elsewhere the file is read back and
+    /// compared here: **an upload to a server without digest commands transfers each file
+    /// twice.** The lookups of the final name follow that comparison, because they must not
+    /// be older than a transfer when the rename is sent.
+    private func proveStagedUpload(_ stagingPath: String, sentFrom localURL: URL) async throws -> StagedProof {
+        let digestCommands = ["HASH", "XSHA256", "XSHA512", "XSHA1", "XMD5"]
+        guard !features.contains(where: { feature in digestCommands.contains { feature == $0 || feature.hasPrefix($0 + " ") } }) else {
+            return StagedProof()
+        }
+        let unique = try await uniqueFact(of: stagingPath)
+        guard try await stagedUpload(stagingPath, sentFrom: localURL, arrived: true) == .ours else {
+            throw RemoteFileSystemError.stagedUploadReplaced
+        }
+        return StagedProof(wasReadBack: true, unique: unique)
+    }
+
+    /// Gives the staged upload the name `path`, and only while the staged name holds what this
+    /// upload sent, asked directly before the two commands of the rename: the server's digest
+    /// of the file; or, when the file was read back (`proveStagedUpload`), its `unique` fact
+    /// as it was then. On a server that has neither, the comparison of `proveStagedUpload` is
+    /// the last one, and the lookups of the final name lie between it and the rename; with
+    /// `afterSettingAside`, when more commands than those have been sent since, the file is
+    /// read back once more. A file put under the staged name after the last comparison is published.
+    @discardableResult
+    private func publish(_ stagingPath: String, _ proof: StagedProof, sentFrom localURL: URL, as path: String,
+                         replacing key: String? = nil, acceptingRefusal: Bool = false,
+                         afterSettingAside: Bool = false) async throws -> Bool {
+        let confirmed: Bool
+        if !proof.wasReadBack || (afterSettingAside && proof.unique == nil) {
+            // A server that names a digest command and gives no digest for this file has it read back.
+            confirmed = try await stagedUpload(stagingPath, sentFrom: localURL, arrived: true) == .ours
+        } else if let unique = proof.unique {
+            confirmed = try await uniqueFact(of: stagingPath) == unique
+        } else {
+            confirmed = true
+        }
+        guard confirmed else { throw RemoteFileSystemError.stagedUploadReplaced }
+        return try await sendRename(stagingPath, to: path, replacing: key, acceptingRefusal: acceptingRefusal)
     }
 
     /// Puts the staged upload in the place of the file at `path`, on an Overwrite answer.
@@ -314,30 +369,32 @@ public actor FTPClient: RemoteFileSystem {
     /// Where it refuses, the old file is renamed to a name of its own first, the staged file
     /// gets its name, and the old file is deleted. In an automation API operation the
     /// permission, and an Overwrite answer nobody gave for this file, are asked for directly
-    /// before every command of this (`sendRename`), and once more before the delete.
+    /// before every command of this (`sendRename`), and once more before the delete. The
+    /// staged name is compared with what was sent before each attempt to publish it.
     ///
     /// Returns nil when the replacement is complete, and the old file's path when the staged
     /// file is in place and the old file was kept under that name: the answer no longer holds,
     /// the server refused, or nothing shows that the name still holds the file that was set
     /// aside (`RemoteIdentity`; another client can put its own file there). Throws when the
-    /// staged file was not put in place; the old file then has its name back, or the error
-    /// says where it is.
-    private func replaceFile(at path: String, with stagingPath: String) async throws -> String? {
-        if try await sendRename(stagingPath, to: path, replacing: path, acceptingRefusal: true) { return nil }
+    /// staged file was not put in place, or may not have been; the old file then has its name
+    /// back, or the error says where it is, or may be (`afterRestoring`).
+    private func replaceFile(at path: String, with stagingPath: String, _ proof: StagedProof, sentFrom localURL: URL) async throws -> String? {
+        if try await publish(stagingPath, proof, sentFrom: localURL, as: path, replacing: path, acceptingRefusal: true) { return nil }
         // Only an entry the server still reports as a file is moved aside.
         guard try await nameEvidence(for: path) == .taken(.file) else { throw RemoteFileSystemError.conflict(path) }
+        // What identifies the old file is recorded before it is renamed, and so is the name it
+        // is renamed to: the answer to that rename may never arrive.
         let setAside = await remoteIdentity(of: path)
         let backupPath = try Self.safeArgument(StagingName.uniqueSibling(ofRemotePath: path))
-        try await sendRename(path, to: backupPath, replacing: path)
         do {
-            try await sendRename(stagingPath, to: path, replacing: path)
+            try await sendRename(path, to: backupPath, replacing: path)
+        } catch let unanswered as UnansweredRename {
+            throw await afterRestoring(backupPath, to: path, setAside: setAside, answered: false, error: unanswered.failure)
+        }
+        do {
+            try await publish(stagingPath, proof, sentFrom: localURL, as: path, replacing: path, afterSettingAside: true)
         } catch {
-            // The file that was set aside gets its name back, also when the operation was
-            // stopped, unless something took that name; then the error says where it is.
-            guard await restoringSetAsideFile(backupPath, to: path) else {
-                throw RemoteFileSystemError.existingFileSetAside(at: backupPath, after: Self.normalized(error, path: path))
-            }
-            throw error
+            throw await afterRestoring(backupPath, to: path, setAside: setAside, answered: true, error: error)
         }
         // The lookups first: the permission is asked after them, directly before the delete.
         guard let setAside, await remoteIdentity(of: backupPath) == setAside,
@@ -348,29 +405,56 @@ public actor FTPClient: RemoteFileSystem {
         return nil
     }
 
-    /// Gives the file an upload set aside its name back, and only when the server shows that
-    /// name to be unused (`nameEvidence`): what took it meanwhile is never replaced, and on a
-    /// server that cannot show it the file stays under its backup name. False when it stays.
-    /// This is the one change a stopped or cancelled upload still makes; nothing is asked.
-    private func restoringSetAsideFile(_ backupPath: String, to path: String) async -> Bool {
+    /// Gives the file an upload set aside its name back, when the upload is not put in place,
+    /// and returns what to report: `error`, with where the file is when it did not get its
+    /// name back. `answered` is false when the rename that set it aside was sent and not
+    /// answered, so that the file may be under either name. This is the one change a stopped
+    /// or cancelled upload still makes; nothing is asked.
+    private func afterRestoring(_ backupPath: String, to path: String, setAside: RemoteIdentity?,
+                                answered: Bool, error: Error) async -> Error {
         // A task of its own: it has neither the upload's cancellation nor its authority.
-        await Task.detached { [self] in await restoreSetAsideFile(backupPath, to: path) }.value
+        switch await Task.detached(operation: { [self] in await restoreSetAsideFile(backupPath, to: path, setAside: setAside) }).value {
+        case .restored:
+            return error
+        case .kept:
+            return ServerRemnant.adding(RemoteFileSystemError.existingFileSetAside(at: backupPath), to: error)
+        case .unconfirmed:
+            return ServerRemnant.adding(answered ? RemoteFileSystemError.setAsideFileUnconfirmed(at: backupPath)
+                                            : RemoteFileSystemError.existingFileMayBeSetAside(at: backupPath), to: error)
+        }
     }
 
-    private func restoreSetAsideFile(_ backupPath: String, to path: String) async -> Bool {
+    /// Renames the backup to `path` only on two pieces of evidence. The backup name must still
+    /// hold the file that was set aside (`setAside`, recorded before it was renamed: the
+    /// `unique` fact or a digest): another client can rename the backup away and put its own
+    /// file there, and that file is not put in the destination's place. And the server must
+    /// show `path` to be unused (`nameEvidence`): what took it meanwhile is never replaced.
+    /// On a server that gives no such identity, or cannot show the name to be unused, the file
+    /// stays under its backup name. A file that is found under `path` again (the rename aside
+    /// was never carried out, or an attempt here was, without its answer) counts as restored.
+    private func restoreSetAsideFile(_ backupPath: String, to path: String, setAside: RemoteIdentity?) async -> SetAsideRestoration {
+        guard let setAside else { return .unconfirmed }
         for _ in 0..<2 {
+            var holdsFile = false
             do {
                 try await ensureConnected()
-                guard try await nameEvidence(for: path) == .unused else { return false }
+                guard await remoteIdentity(of: backupPath) == setAside else {
+                    return await remoteIdentity(of: path) == setAside ? .restored : .unconfirmed
+                }
+                holdsFile = true
+                guard try await nameEvidence(for: path) == .unused else { return .kept }
+                // The listing took its time: the backup is identified again, directly before the rename.
+                guard await remoteIdentity(of: backupPath) == setAside else { return .unconfirmed }
                 try await sendRename(backupPath, to: path)
-                return true
+                return .restored
             } catch is FTPReplyError {
-                return false
+                return holdsFile ? .kept : .unconfirmed
             } catch {
+                // A lost connection, also before an answer: the next turn looks where the file is.
                 closeControlConnection()
             }
         }
-        return false
+        return .unconfirmed
     }
 
     /// Creates a remote directory.
@@ -732,6 +816,11 @@ public actor FTPClient: RemoteFileSystem {
     /// changes nothing, but its answer is a wait. `key` names the file RNTO replaces or takes
     /// away on an Overwrite answer. With `acceptingRefusal`, false is returned when the server
     /// refuses RNTO with a permanent error; nothing was renamed then.
+    ///
+    /// Once RNTO is sent, only its answer tells whether the server renamed. When the answer
+    /// does not arrive (the connection is lost, or times out), `UnansweredRename` is thrown
+    /// with both names, and the connection is closed: a late answer would be taken for the
+    /// next command's.
     @discardableResult
     private func sendRename(_ source: String, to destination: String, replacing key: String? = nil,
                             acceptingRefusal: Bool = false) async throws -> Bool {
@@ -739,7 +828,13 @@ public actor FTPClient: RemoteFileSystem {
         let fromReply = try await sendCommand("RNFR \(source)")
         try Self.require(fromReply, accepted: [350], path: source)
         try Self.requirePermission(replacing: key)
-        let toReply = try await sendCommand("RNTO \(destination)")
+        let toReply: FTPReply
+        do {
+            toReply = try await sendCommand("RNTO \(destination)")
+        } catch {
+            closeControlConnection()
+            throw UnansweredRename(source: source, destination: destination, failure: error)
+        }
         if acceptingRefusal, (500..<600).contains(toReply.code) { return false }
         try Self.require(toReply, accepted: [250], path: destination)
         return true
@@ -752,39 +847,48 @@ public actor FTPClient: RemoteFileSystem {
         case digest(RemoteContentDigest)
     }
 
-    /// Nil when the server offers neither, or does not report the file.
+    /// Nil when the server offers neither, does not report the file, or cannot be asked.
     private func remoteIdentity(of path: String) async -> RemoteIdentity? {
-        if let facts = try? await sendCommand("MLST \(path)"), facts.code == 250 {
-            let records = facts.lines.dropFirst().filter { $0.hasPrefix(" ") }.compactMap { FTPListingParser.parseMLSDRecord(String($0.dropFirst())) }
-            if records.count == 1, let unique = records[0].facts["unique"], !unique.isEmpty { return .unique(unique) }
-        }
+        if let unique = try? await uniqueFact(of: path) { return .unique(unique) }
         return (try? await serverDigest(of: path)).flatMap { $0 }.map(RemoteIdentity.digest)
+    }
+
+    /// The `unique` fact of the MLST record for `path` (RFC 3659): the same for two names of
+    /// one file, different for two files. Nil when the server reports no file or no such fact.
+    private func uniqueFact(of path: String) async throws -> String? {
+        let facts = try await sendCommand("MLST \(path)")
+        guard facts.code == 250 else { return nil }
+        let records = facts.lines.dropFirst().filter { $0.hasPrefix(" ") }.compactMap { FTPListingParser.parseMLSDRecord(String($0.dropFirst())) }
+        guard records.count == 1, let unique = records[0].facts["unique"], !unique.isEmpty else { return nil }
+        return unique
     }
 
     /// Deletes a staged upload that is not published, and only while its name still holds what
     /// this upload sent (`stagedUpload`): the name is random, but another client can rename the
-    /// staged file away and put its own under it, and FTP gives a file no identity. Nil when
-    /// nothing is under the name any more. Otherwise the sentence to report: what has the name
-    /// is not, or cannot be shown to be, the upload and was kept; or the upload could not be
-    /// deleted. This is cleanup of the operation's own; nothing is asked.
-    private func discardStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async -> String? {
+    /// staged file away and put its own under it, and FTP gives a file no identity. Tells what
+    /// became of it: deleted; nothing under the name any more; or something stayed, with the
+    /// sentence to report: what has the name is not, or cannot be shown to be, the upload and
+    /// was kept, or the upload could not be deleted. This is cleanup of the operation's own;
+    /// nothing is asked.
+    private func discardStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async -> StagedUploadCleanup {
         // A task of its own: it has neither the upload's cancellation nor its authority.
         await Task.detached { [self] in await removeStagedUpload(path, sentFrom: localURL, arrived: arrived) }.value
     }
 
     /// A 550 for the staged name can mean that the server has not created the file yet after
-    /// an aborted transfer, so the name is asked about for a moment.
-    private func removeStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async -> String? {
+    /// an aborted transfer, so the name is asked about for a moment. An upload the server
+    /// confirmed is there at once, or not at all.
+    private func removeStagedUpload(_ path: String, sentFrom localURL: URL, arrived: Bool) async -> StagedUploadCleanup {
         var absent = false
         for _ in 0..<40 {
             do {
                 try await ensureConnected()
                 switch try await stagedUpload(path, sentFrom: localURL, arrived: arrived) {
                 case .other:
-                    return StagedEntry.kept(at: path)
+                    return .left(StagedEntry.kept(at: path))
                 case .ours:
                     let reply = try await sendCommand("DELE \(path)")
-                    return [250, 200].contains(reply.code) ? nil : LocalFileOperations.stagedFileRemains(at: path)
+                    return [250, 200].contains(reply.code) ? .removed : .left(LocalFileOperations.stagedFileRemains(at: path))
                 case .absent:
                     absent = true
                 }
@@ -792,15 +896,16 @@ public actor FTPClient: RemoteFileSystem {
                 absent = false
                 closeControlConnection()
             }
+            if absent, arrived { break }
             try? await Task.sleep(for: .milliseconds(10))
         }
-        guard absent else { return LocalFileOperations.stagedFileRemains(at: path) }
+        guard absent else { return .left(LocalFileOperations.stagedFileRemains(at: path)) }
         // The server never let the name be read. It counts as gone unless the server reports it.
         for lookup in ["MLST", "SIZE"] {
-            guard let reply = try? await sendCommand("\(lookup) \(path)") else { return LocalFileOperations.stagedFileRemains(at: path) }
-            if [250, 213].contains(reply.code) { return StagedEntry.kept(at: path) }
+            guard let reply = try? await sendCommand("\(lookup) \(path)") else { return .left(LocalFileOperations.stagedFileRemains(at: path)) }
+            if [250, 213].contains(reply.code) { return .left(StagedEntry.kept(at: path)) }
         }
-        return nil
+        return .absent
     }
 
     private enum StagedUpload {
@@ -1042,6 +1147,10 @@ public actor FTPClient: RemoteFileSystem {
     private static func normalized(_ error: Error, path: String) -> Error {
         if error is CancellationError || error is OperationAuthority.Revoked || error is OperationAuthority.AnswerWithdrawn {
             return error
+        }
+        // Also for a cancelled rename: the item may be under its new name.
+        if let unanswered = error as? UnansweredRename {
+            return unanswered.reported(normalized(unanswered.failure, path: path))
         }
         if Task.isCancelled {
             return CancellationError()

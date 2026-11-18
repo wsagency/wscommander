@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -768,11 +769,12 @@ final class NinthReviewFollowUpTests: XCTestCase {
 
     /// The staged upload cannot be published after the old file was set aside. The old file
     /// gets its name back when the server shows the name to be unused; on a server that cannot
-    /// show it, the file stays under its backup name and the error names it.
+    /// show it, the file stays under its backup name and the error names it. (The server
+    /// identifies the backup as the file that was set aside, by its `unique` fact.)
     func testAnFTPRollbackNeedsProofThatTheNameIsUnused() async throws {
         let local = try file("input", upload)
         for provesNames in [true, false] {
-            let server = try serverRefusingReplacement(reportsUnique: false) { server, command, _ in
+            let server = try serverRefusingReplacement(reportsUnique: true) { server, command, _ in
                 if command == "RNTO", server.renameSource == server.stagedPath { return "550 publication refused" }
                 if !provesNames, command == "MLSD" { return "502 unsupported" }
                 return nil
@@ -796,12 +798,13 @@ final class NinthReviewFollowUpTests: XCTestCase {
 
     // MARK: SFTP
 
-    private func sftp(_ served: URL, hidingPosixRename: Bool = false, onRequest: @escaping @Sendable (UInt8) -> Void = { _ in }) throws -> SFTPClient {
+    private func sftp(_ served: URL, hidingPosixRename: Bool = false, offeringCheckFile: Bool = false,
+                      onRequest: @escaping @Sendable (UInt8) -> Void = { _ in }) throws -> SFTPClient {
         let executable = URL(fileURLWithPath: "/usr/libexec/sftp-server")
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: executable.path))
         let profile = RemoteConnectionProfile(id: "r", host: "127.0.0.1", username: "fixture", protocolKind: .sftp, initialPath: served.path)
         let transport = FilteringTransport(base: SFTPProcessTransport(executableURL: executable, arguments: ["-d", served.path]),
-                                           hidingPosixRename: hidingPosixRename, onRequest: onRequest)
+                                           hidingPosixRename: hidingPosixRename, offeringCheckFile: offeringCheckFile, onRequest: onRequest)
         return SFTPClient(profile: profile, transport: transport)
     }
 
@@ -851,59 +854,111 @@ final class NinthReviewFollowUpTests: XCTestCase {
         XCTAssertTrue(others.allSatisfy { failure.contains($0) }, failure)
     }
 
-    /// On such a server the permission is turned off while the request that sets the old file
-    /// aside awaits its reply: the upload is not published, and the old file gets its name back.
+    /// On a server without `posix-rename@openssh.com` the permission is turned off while the
+    /// request that sets the old file aside awaits its reply: the upload is not published. The
+    /// old file gets its name back where the server's digest shows that the backup name still
+    /// holds it; on a server without a digest it stays under that name, and the error names it.
     func testAnSFTPReplacementThatIsStoppedGivesTheOldFileItsNameBack() async throws {
-        let served = try folder("served"), local = try file("input", upload), final = served.appendingPathComponent("final")
-        try old.write(to: final)
-        let allowed = Switch()
-        // SSH_FXP_RENAME is 18: the first one sets the old file aside.
-        let client = try sftp(served, hidingPosixRename: true) { if $0 == 18 { allowed.turnOff() } }
-        let authority = OperationAuthority(permissions: { AutomationPermissions(mutations: allowed.isOn, unattendedDestructive: true) })
+        for offeringCheckFile in [true, false] {
+            let served = try folder("served-\(offeringCheckFile)"), final = served.appendingPathComponent("final")
+            let local = root.appendingPathComponent("input")
+            try upload.write(to: local)
+            try old.write(to: final)
+            let allowed = Switch()
+            // SSH_FXP_RENAME is 18: the first one sets the old file aside.
+            let client = try sftp(served, hidingPosixRename: true, offeringCheckFile: offeringCheckFile) { if $0 == 18 { allowed.turnOff() } }
+            let authority = OperationAuthority(permissions: { AutomationPermissions(mutations: allowed.isOn, unattendedDestructive: true) })
 
-        do {
-            _ = try await OperationAuthority.$current.withValue(authority) { try await client.upload(from: local, to: final.path, conflict: .replace) }
-            XCTFail("the upload was published after the permission was turned off")
-        } catch {
-            XCTAssertTrue(error is OperationAuthority.Revoked, "\(error)")
+            var failure = ""
+            do {
+                _ = try await OperationAuthority.$current.withValue(authority) { try await client.upload(from: local, to: final.path, conflict: .replace) }
+                XCTFail("the upload was published after the permission was turned off")
+            } catch {
+                failure = error.localizedDescription
+                if offeringCheckFile { XCTAssertTrue(error is OperationAuthority.Revoked, "\(error)") }
+            }
+            await client.disconnect()
+
+            XCTAssertFalse(allowed.isOn)
+            XCTAssertTrue(failure.contains("Stopped: permission revoked"), failure)
+            let names = try FileManager.default.contentsOfDirectory(atPath: served.path)
+            XCTAssertEqual(names.count, 1, "\(names)")
+            XCTAssertEqual(try names.map { try Data(contentsOf: served.appendingPathComponent($0)) }, [old])
+            if offeringCheckFile {
+                XCTAssertEqual(names, ["final"])
+            } else {
+                XCTAssertTrue(names.allSatisfy { $0 != "final" && failure.contains($0) }, "\(names): \(failure)")
+            }
         }
-        await client.disconnect()
-
-        XCTAssertFalse(allowed.isOn)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: served.path), ["final"])
-        XCTAssertEqual(try Data(contentsOf: final), old)
     }
 }
 
 /// Reports the type of every SFTP request before it is sent, and can take
-/// `posix-rename@openssh.com` out of the server's VERSION packet.
+/// `posix-rename@openssh.com` out of the server's VERSION packet. With `offeringCheckFile` the
+/// VERSION packet names `check-file`, and this transport answers that request itself, with the
+/// SHA-256 of the served file (a failure when there is none).
 private final class FilteringTransport: SFTPByteTransport, @unchecked Sendable {
     private let base: any SFTPByteTransport
     private let hidingPosixRename: Bool
+    private let offeringCheckFile: Bool
     private let onRequest: @Sendable (UInt8) -> Void
+    private let lock = NSLock()
+    private var answers: [SFTPPacket] = []
     var stderrText: String { base.stderrText }
 
-    init(base: any SFTPByteTransport, hidingPosixRename: Bool, onRequest: @escaping @Sendable (UInt8) -> Void) {
+    init(base: any SFTPByteTransport, hidingPosixRename: Bool, offeringCheckFile: Bool = false, onRequest: @escaping @Sendable (UInt8) -> Void) {
         self.base = base
         self.hidingPosixRename = hidingPosixRename
+        self.offeringCheckFile = offeringCheckFile
         self.onRequest = onRequest
     }
 
     func start() async throws { try await base.start() }
     func close() async { await base.close() }
 
+    private static func string(_ value: Data) -> Data {
+        withUnsafeBytes(of: UInt32(value.count).bigEndian) { Data($0) } + value
+    }
+
     func writePacket(_ packet: Data) async throws {
-        // length (4), type (1).
+        // length (4), type (1), request id (4), then the request.
         if packet.count > 4 { onRequest(packet[packet.startIndex + 4]) }
+        // SSH_FXP_EXTENDED is 200; its reply is 201, a failure is SSH_FXP_STATUS (101) with SSH_FX_FAILURE (4).
+        if offeringCheckFile, packet.count > 13, packet[packet.startIndex + 4] == 200 {
+            let bytes = Data(packet)
+            func field(at offset: inout Int) -> Data {
+                let length = bytes.subdata(in: offset..<(offset + 4)).reduce(0) { ($0 << 8) | Int($1) }
+                defer { offset += 4 + length }
+                return bytes.subdata(in: (offset + 4)..<(offset + 4 + length))
+            }
+            var offset = 9
+            if String(decoding: field(at: &offset), as: UTF8.self) == "check-file-name" {
+                let id = bytes.subdata(in: 5..<9).reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+                let path = String(decoding: field(at: &offset), as: UTF8.self)
+                let answer: SFTPPacket
+                if let content = try? Data(contentsOf: URL(fileURLWithPath: path)) {
+                    answer = SFTPPacket(type: 201, id: id, payload: Self.string(Data("check-file".utf8)) + Self.string(Data("sha256".utf8))
+                                        + Data(SHA256.hash(data: content)))
+                } else {
+                    answer = SFTPPacket(type: 101, id: id, payload: Data([0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]))
+                }
+                lock.withLock { answers.append(answer) }
+                return
+            }
+        }
         try await base.writePacket(packet)
     }
 
     func readPacket() async throws -> SFTPPacket {
+        if let answer = lock.withLock({ answers.isEmpty ? nil : answers.removeFirst() }) { return answer }
         let packet = try await base.readPacket()
         // SSH_FXP_VERSION is 2. The name keeps its length, so the packet stays well-formed.
-        guard hidingPosixRename, packet.type == 2, let name = packet.payload.range(of: Data("posix-rename@openssh.com".utf8)) else { return packet }
+        guard packet.type == 2 else { return packet }
         var payload = packet.payload
-        payload.replaceSubrange(name, with: Data("posix-hidden@openssh.com".utf8))
+        if hidingPosixRename, let name = payload.range(of: Data("posix-rename@openssh.com".utf8)) {
+            payload.replaceSubrange(name, with: Data("posix-hidden@openssh.com".utf8))
+        }
+        if offeringCheckFile { payload += Self.string(Data("check-file".utf8)) + Self.string(Data("1".utf8)) }
         return SFTPPacket(type: packet.type, id: packet.id, payload: payload)
     }
 }
