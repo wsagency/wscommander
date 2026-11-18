@@ -357,6 +357,60 @@ final class RemoteTransferSafetyTests: XCTestCase {
         try assertNoStagedFiles(in: destination)
     }
 
+    // MARK: Staged names
+
+    func testStagedNamesFitWhereverTheNameItselfFits() {
+        let long = String(repeating: "x", count: 230), accented = String(repeating: "ž", count: 110), short = "report.txt"
+        for name in [long, accented, short, String(repeating: "y", count: 255), String(repeating: "界", count: 85), ""] {
+            let moved = StagingName.prefixed(".wscommander-move-", name: name)
+            let uploaded = StagingName.suffixed(name, ".wscommander-upload-\(UUID().uuidString)")
+            for staged in [moved, uploaded] {
+                XCTAssertLessThanOrEqual(staged.utf8.count, max(name.utf8.count, 143), staged)
+                XCTAssertLessThanOrEqual(staged.utf8.count, StagingName.longestComponent, staged)
+                XCTAssertFalse(staged.contains("\u{FFFD}"), "a character was cut in two: \(staged)")
+            }
+            XCTAssertTrue(moved.hasPrefix(".wscommander-move-"), moved)
+            XCTAssertNotEqual(moved, StagingName.prefixed(".wscommander-move-", name: name), "two staged names for one file are the same")
+        }
+        // A short name is kept whole, in the form it always had.
+        XCTAssertTrue(StagingName.prefixed(".wscommander-move-", name: short).hasSuffix("-report.txt"))
+        XCTAssertTrue(StagingName.suffixed(short, ".wscommander-upload-ID").hasPrefix("report.txt.wscommander-upload-"))
+        XCTAssertEqual(StagingName.suffixed(remotePath: "/dir with space/\u{301}a.bin", ".tmp"), "/dir with space/\u{301}a.bin.tmp")
+    }
+
+    /// The reviewed case: a 230-byte name is valid on the server, and the staged name, with its
+    /// prefix added, was not. The move copied the file, kept the source and reported a failure.
+    func testAMoveAndAnUploadOfALongNameWorkOnAServerWithA255ByteLimit() async throws {
+        let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
+        try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path), "\(server.path) is unavailable")
+        let remoteRoot = fixture.left.appendingPathComponent("served", isDirectory: true)
+        try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: false)
+        let name = String(repeating: "x", count: 230)
+        let source = remoteRoot.appendingPathComponent(name)
+        try Data("LONG".utf8).write(to: source)
+        let profile = RemoteConnectionProfile(id: "srv", host: "127.0.0.1", username: "fixture", protocolKind: .sftp,
+                                              initialPath: remoteRoot.path)
+        let client = SFTPClient(profile: profile, transport: SFTPProcessTransport(executableURL: server, arguments: ["-d", remoteRoot.path]))
+        let operations = PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [profile], factory: { _ in client }))
+
+        let moved = await operations.perform(.move([.remote(profileID: "srv", path: source.path)], to: .local(destination)))
+        XCTAssertEqual(moved.items.map(\.outcome), [.completed], "\(moved.items)")
+        XCTAssertEqual(read(destination.appendingPathComponent(name)), "LONG")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: remoteRoot.path), [], "the source or a staged file stayed on the server")
+
+        // Back again: the upload stages the file under a name of its own, and replaces through one.
+        for expected in ["LONG", "LONGER"] {
+            try Data(expected.utf8).write(to: destination.appendingPathComponent(name))
+            let uploaded = await operations.perform(.copy([.local(destination.appendingPathComponent(name))],
+                                                          to: .remote(profileID: "srv", path: remoteRoot.path)),
+                                                    resolveConflict: { _ in .replace })
+            XCTAssertEqual(uploaded.items.map(\.outcome), [.completed], "\(uploaded.items)")
+            XCTAssertEqual(read(source), expected)
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: remoteRoot.path), [name], "a staged file stayed on the server")
+        }
+        await client.disconnect()
+    }
+
     func testACopyFromARemoteNeverRenamesTheSource() async throws {
         let remote = MemoryRemote(files: ["/remote.bin": Data("AAAA".utf8)])
         let report = await operations(remote).perform(copy)

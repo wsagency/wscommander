@@ -261,7 +261,7 @@ public actor SFTPClient: RemoteFileSystem {
             }
         }
 
-        let stagingPath = path + ".wscommander-upload-\(UUID().uuidString)"
+        let stagingPath = StagingName.suffixed(remotePath: path, ".wscommander-upload-\(UUID().uuidString)")
         let handle = try await openFile(
             stagingPath,
             flags: SFTPOpenFlags.write | SFTPOpenFlags.create | SFTPOpenFlags.exclusive
@@ -878,7 +878,7 @@ public actor SFTPClient: RemoteFileSystem {
         replacingExisting: Bool
     ) async throws {
         if replacingExisting && !supportsPosixRename {
-            let backupPath = destination + ".wscommander-backup-\(UUID().uuidString)"
+            let backupPath = StagingName.suffixed(remotePath: destination, ".wscommander-backup-\(UUID().uuidString)")
             try await renameRemote(destination, to: backupPath)
             do {
                 try await renameRemote(stagingPath, to: destination)

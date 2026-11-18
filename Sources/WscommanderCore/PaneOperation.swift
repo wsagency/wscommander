@@ -904,7 +904,8 @@ public struct PaneFileOperations: Sendable {
             throw ExternalArchiveError.readOnly(archiveURL.lastPathComponent)
         }
         let suffix = format?.filenameExtension ?? archiveURL.pathExtension
-        let extensionPart = suffix.isEmpty ? "" : ".\(suffix)"
+        // An extension too long to leave room for the staged name is not a format's extension.
+        let extensionPart = suffix.isEmpty || suffix.utf8.count > 32 ? "" : ".\(suffix)"
         let stagedURL = archiveURL.deletingLastPathComponent()
             .appendingPathComponent(".wscommander-modify-\(UUID().uuidString)\(extensionPart)")
         defer { try? FileManager.default.removeItem(at: stagedURL) }
@@ -1214,7 +1215,7 @@ public struct PaneFileOperations: Sendable {
     }
 
     /// Sets the remote source of a move aside: renames it to a unique hidden name in its own
-    /// folder, with the provider's rename that replaces nothing. The move then downloads from
+    /// folder (`StagingName`), with the provider's rename that replaces nothing. The move then downloads from
     /// that name and deletes that name, so what it deletes is the file it downloaded, whatever
     /// is written to the source's own name meanwhile. A file's listed size and time are no such
     /// evidence: another file with the same ones can have taken the name.
@@ -1228,8 +1229,9 @@ public struct PaneFileOperations: Sendable {
     private func claimRemoteSource(_ path: String, fileSystem: any RemoteFileSystem) async throws -> RemoteClaim? {
         let listed = try await remoteEntry(path, fileSystem: fileSystem)
         guard listed?.isDirectory != true else { return nil }
-        let name = (path as NSString).lastPathComponent
-        let staged = Self.join((path as NSString).deletingLastPathComponent, ".wscommander-move-\(UUID().uuidString)-\(name)")
+        // A bounded name: a long file name still fits the server's limit with the prefix added.
+        let staged = Self.join((path as NSString).deletingLastPathComponent,
+                               StagingName.prefixed(".wscommander-move-", name: (path as NSString).lastPathComponent))
         let claim = RemoteClaim(fileSystem: fileSystem, path: path, stagedPath: staged, listed: listed)
         try Task.checkCancellation()
         do {

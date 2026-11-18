@@ -196,7 +196,7 @@ public actor FTPClient: RemoteFileSystem {
             }
         }
 
-        let stagingPath = try Self.safeArgument(path + ".wscommander-upload-\(UUID().uuidString)")
+        let stagingPath = try Self.safeArgument(StagingName.suffixed(remotePath: path, ".wscommander-upload-\(UUID().uuidString)"))
         let bufferSize = 64 * 1024
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
         defer { buffer.deallocate() }
@@ -253,7 +253,7 @@ public actor FTPClient: RemoteFileSystem {
                 case .taken(.file):
                     // FTP has no atomic overwrite everywhere; moving the old file aside creates a
                     // brief destination-name gap. The lookup above is the last command before it.
-                    let backupPath = try Self.safeArgument(path + ".wscommander-backup-\(UUID().uuidString)")
+                    let backupPath = try Self.safeArgument(StagingName.suffixed(remotePath: path, ".wscommander-backup-\(UUID().uuidString)"))
                     try await publishStagedFile(path, as: backupPath)
                     do {
                         try await publishStagedFile(stagingPath, as: path)
