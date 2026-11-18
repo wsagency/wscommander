@@ -213,8 +213,9 @@ public struct TarArchive: Sendable {
                 let directory = type == 53 || path.hasSuffix("/")
                 let symlink = type == 50 || type == 49
                 let linkTarget = symlink ? (effectivePAX["linkpath"] ?? field(block, 157, 100)) : nil
-                let mtime = effectivePAX["mtime"].flatMap { Double($0) } ?? (try? number(block, 136, 12)).map(Double.init)
-                let date = mtime.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+                // A PAX `mtime` (decimal, with a fraction) comes before the header's field.
+                let mtime = effectivePAX["mtime"].flatMap { Double($0) } ?? headerTime(block)
+                let date = mtime.flatMap { $0.isFinite && $0.magnitude < 9e18 ? Date(timeIntervalSince1970: $0) : nil }
                 result.append(TarEntry(path: safePath + (directory && !safePath.isEmpty ? "/" : ""),
                                        size: directory || symlink ? 0 : dataSize,
                                        modificationDate: date,
@@ -258,6 +259,22 @@ public struct TarArchive: Sendable {
             throw TarArchiveError.invalidArchive("invalid octal field")
         }
         return value
+    }
+
+    /// The header's modification time in seconds since 1970. POSIX ustar writes octal digits.
+    /// GNU tar writes a time that does not fit them as a big-endian binary number (base-256):
+    /// the first byte is 0x80 for a positive number and 0xff for a negative one, in two's
+    /// complement. Nil when the field holds neither.
+    private static func headerTime(_ block: Data) -> Double? {
+        let bytes = Array(block[136..<148])
+        guard bytes[0] & 0x80 != 0 else {
+            return (try? number(block, 136, 12)).map { Double($0) }
+        }
+        // The low eight bytes are the number; the ones above them only extend its sign.
+        let negative = bytes[0] == 0xff
+        guard negative || bytes[0] == 0x80, bytes[1..<4].allSatisfy({ $0 == (negative ? 0xff : 0) }),
+              (bytes[4] & 0x80 != 0) == negative else { return nil }
+        return Double(Int64(bitPattern: bytes[4...].reduce(UInt64(0)) { $0 << 8 | UInt64($1) }))
     }
 
     private static func validateChecksum(_ block: Data) throws {
