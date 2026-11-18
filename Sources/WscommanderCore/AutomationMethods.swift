@@ -331,6 +331,8 @@ public enum AutomationCommandPolicy: String, Sendable {
         case "file.trash": "Use operation.trash (tool: trash)."
         case "file.deletePermanently": "Use operation.delete (tool: delete)."
         case "pane.open": "Opening an entry can run it. Use pane.navigate for folders."
+        case _ where utilityCommands.contains(id.rawValue):
+            "This utility is not available through automation: it changes files outside the operation queue. Use it in WS Commander."
         default: "This command is not available to automation clients."
         }
     }
@@ -361,20 +363,29 @@ public enum AutomationCommandPolicy: String, Sendable {
     /// Start a file change (usually through the command's own dialog) or replace the clipboard.
     static let mutatingCommands: Set<String> = [
         "file.copy", "file.move", "file.downloadNow", "archive.pack", "archive.unpack",
-        "file.rename", "file.renameInPlace", "file.batchRename", "file.undoLastBatchRename",
+        "file.rename", "file.renameInPlace",
         "file.createFolder",
         "file.cutClipboard", "file.copyClipboard", "file.pasteClipboard", "file.pasteMove",
-        "utility.splitFile", "utility.combineFiles", "utility.createChecksums", "utility.verifyChecksums",
+        "utility.createChecksums", "utility.verifyChecksums",
         "utility.compareContent", "utility.changeAttributes", "utility.createSymbolicLink",
-        "utility.createHardLink", "utility.encodeFile", "utility.decodeFile",
+        "utility.createHardLink",
         "utility.synchronizeDirectories", "utility.findDuplicates",
         "mark.copyNames", "mark.copyPaths", "mark.copyDetails", "mark.saveSelection"
     ]
 
+    /// Write files themselves, outside the operation queue and without its staging, conflict,
+    /// and permission checks: split, combine, encode, decode, and batch rename with its undo
+    /// (which runs without a dialog). They are for the user, in the app.
+    static let utilityCommands: Set<String> = [
+        "utility.splitFile", "utility.combineFiles", "utility.encodeFile", "utility.decodeFile",
+        "file.batchRename", "file.undoLastBatchRename"
+    ]
+
     /// Never available: quit and window close, commands that can launch an application or a shell
     /// (the viewer and editor may be external applications), menus that track the mouse, remote
-    /// connections, destructive commands, and commands that only work inside another window.
-    static let deniedCommands: Set<String> = [
+    /// connections, destructive commands, commands that only work inside another window, and
+    /// the utilities above.
+    static let deniedCommands: Set<String> = utilityCommands.union([
         "application.quit", "window.close", "settings.open", "navigation.openHotlist",
         "file.inspect", "file.edit", "file.newTextFile", "file.revealFinder", "file.removeDownload",
         "search.openResult", "directoryChooser.choose", "directoryChooser.cancel",
@@ -386,5 +397,5 @@ public enum AutomationCommandPolicy: String, Sendable {
         "commandLine.historyPrevious", "commandLine.historyNext", "commandLine.execute", "commandLine.cancel",
         "commandLine.insertCurrentName", "commandLine.insertCurrentPath",
         "userCommandEditor.save", "userCommandEditor.cancel"
-    ]
+    ])
 }

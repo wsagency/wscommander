@@ -2172,6 +2172,15 @@ private final class AppKitSmoke {
 
         // 5. A copy goes through the operation queue and is visible in the Operations window.
         try setAutomation { $0.allowMutations = true }
+        // The utilities that write files themselves stay with the user, also with "Allow file changes" on.
+        for utility in ["utility.splitFile", "utility.combineFiles", "utility.encodeFile", "utility.decodeFile",
+                        "file.batchRename", "file.undoLastBatchRename"] {
+            try await refusal("command.run", ["id": .string(utility)], .commandUnavailable)
+        }
+        guard window.attachedSheet == nil else {
+            throw smokeFailure("A utility that is refused through command.run opened a sheet.")
+        }
+        print("SMOKE ASSERT PASS: split, combine, encode, decode, and batch rename with its undo are refused through command.run")
         let output = targetPath.appendingPathComponent("api-output", isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
         _ = try await value("command.run", ["id": "window.showOperations"])

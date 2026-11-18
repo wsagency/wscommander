@@ -885,6 +885,29 @@ final class AutomationDispatcherTests: XCTestCase {
         XCTAssertEqual(listed.map { $0["automation"]?.stringValue }, ["view", "mutating", "denied", "denied"])
     }
 
+    /// Split, combine, encode, decode, and batch rename with its undo write files themselves,
+    /// outside the operation queue. With every switch on, each is refused and not invoked.
+    func testTheUtilitiesThatWriteFilesThemselvesAreRefusedThroughRunCommand() async throws {
+        let utilities = ["utility.splitFile", "utility.combineFiles", "utility.encodeFile", "utility.decodeFile",
+                         "file.batchRename", "file.undoLastBatchRename"]
+        let registered = Set(BuiltInCommands.definitions.map(\.id.rawValue))
+        permissions.set(AutomationPermissions(mutations: true, unattendedDestructive: true))
+        host.commandIDs += utilities
+        for id in utilities {
+            XCTAssertTrue(registered.contains(id), "\(id) is not a command any more")
+            XCTAssertEqual(AutomationCommandPolicy.policy(for: CommandID(id)), .denied, id)
+            let refused = await call(.commandRun, ["id": .string(id)])
+            XCTAssertEqual(refused.errorCode, .commandUnavailable, id)
+            XCTAssertTrue(refused.errorMessage?.contains("not available through automation") == true, refused.errorMessage ?? id)
+            XCTAssertEqual(audit.entries.last?.tier, "denied", id)
+        }
+        XCTAssertEqual(host.calls.filter { $0.hasPrefix("runCommand") }, [], "a refused utility was invoked")
+        let listed = try unwrapped(await call(.commandList).value?["commands"]?.arrayValue)
+        for id in utilities {
+            XCTAssertEqual(listed.first { $0["id"]?.stringValue == id }?["automation"]?.stringValue, "denied", id)
+        }
+    }
+
     // MARK: Errors, identity, audit
 
     func testErrorsFromTheAppAreMapped() async {
