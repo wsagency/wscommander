@@ -107,9 +107,8 @@ struct ExternalArchiveBackend: ArchiveBackend {
             throw ArchiveError.encrypted(encrypted.path)
         }
         let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-external-extract-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
-            attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: staging) }
+        let stagingFolder = try StagedEntry.createFolder(at: staging)
+        defer { _ = StagedEntry.remove(staging, created: stagingFolder) }
         let arguments = try Self.expand(template, archive: archiveURL, destination: staging, entries: selected ?? [], password: nil)
         let result = try ProcessGroupRunner.runCaptured(executable: executablePath, arguments: arguments,
                                                         workingDirectory: staging, progressResetTimeout: 300,
@@ -137,14 +136,27 @@ struct ExternalArchiveBackend: ArchiveBackend {
         }
         return ArchiveExtractionResult(extracted: moved, skipped: [])
     }
-    func rewrite(archiveURL: URL, format _: ArchiveFormat?, at stagedURL: URL, plan: ArchiveMutationPlan,
+    /// The tool changes a copy of the archive by its path, and may replace it there, so the
+    /// copy is made in a folder created for it next to `stagedURL`; the finished archive is
+    /// moved to `stagedURL`, which must be unused.
+    func rewrite(archiveURL: URL, format: ArchiveFormat?, at stagedURL: URL, plan: ArchiveMutationPlan,
                  progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws -> ArchiveCreationResult {
+        let output = try StagedEntry.Workshop(for: stagedURL)
+        var result: ArchiveCreationResult
+        do { result = try rewrite(archiveURL: archiveURL, in: output.output, plan: plan, progress: progress) }
+        catch { throw output.abandon(after: error) }
+        result.created = try output.deliver()
+        return result
+    }
+
+    private func rewrite(archiveURL: URL, in stagedURL: URL, plan: ArchiveMutationPlan,
+                         progress: (@Sendable (String, UInt64, UInt64) -> Void)?) throws -> ArchiveCreationResult {
         guard let addTemplate = definition.templates.add, let deleteTemplate = definition.templates.delete else {
             throw ExternalArchiveError.readOnly(definition.displayName)
         }
         let work = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-archive-mutation-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: work) }
+        let workFolder = try StagedEntry.createFolder(at: work)
+        defer { _ = StagedEntry.remove(work, created: workFolder) }
         try FileManager.default.copyItem(at: archiveURL, to: stagedURL)
         let input = work.appendingPathComponent("input", isDirectory: true)
         try FileManager.default.createDirectory(at: input, withIntermediateDirectories: false)
@@ -383,15 +395,21 @@ struct ExternalArchiveBackend: ArchiveBackend {
             case .replace:
                 let backup = target.deletingLastPathComponent()
                     .appendingPathComponent(".wscommander-backup-\(UUID().uuidString)")
+                // What is set aside; only that entry is put back or removed afterwards.
+                let displaced = StagedEntry.identity(at: target)
                 try fileManager.moveItem(at: target, to: backup)
                 do {
                     try fileManager.moveItem(at: item, to: target)
                 } catch {
                     let moveError = error
+                    guard displaced != nil, StagedEntry.identity(at: backup) == displaced else {
+                        throw ExternalArchiveError.processFailed("\(moveError.localizedDescription) \(StagedEntry.kept(at: backup.path))")
+                    }
+                    // `moveItem` replaces nothing.
                     try fileManager.moveItem(at: backup, to: target)
                     throw moveError
                 }
-                try? fileManager.removeItem(at: backup)
+                _ = StagedEntry.remove(backup, created: displaced)
                 moved.append(relative)
                 return
             }

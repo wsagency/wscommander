@@ -600,6 +600,8 @@ public struct PaneFileOperations: Sendable {
             let stagingURL = archiveURL.deletingLastPathComponent()
                 .appendingPathComponent(".wscommander-pack-\(UUID().uuidString).\(options.format.filenameExtension)")
             var ownsStaged = true
+            /// The staged archive as it was created; only that file is published or removed.
+            var staged: StagedEntry.Identity?
             // Sources that are removed afterwards are recorded now, before the writer reads them.
             var snapshots: [URL: LocalFileOperations.SourceSnapshot] = [:]
             if options.moveSources {
@@ -618,11 +620,13 @@ public struct PaneFileOperations: Sendable {
                 }
             }
             do {
+                // A writer that fails removes what it created itself; one that succeeds says what it created.
                 let creationResult = try await withTaskCancellationHandler {
                     try await writerTask.value
                 } onCancel: {
                     writerTask.cancel()
                 }
+                staged = creationResult.created
                 try Task.checkCancellation()
                 try verifyArchive(at: stagingURL, format: options.format)
                 // The archive replaces only the file the decision was about, in the state it had
@@ -630,7 +634,7 @@ public struct PaneFileOperations: Sendable {
                 // (again) on the next loop, about what has the name now.
                 guard try mayReplace(existing, at: archiveURL) else { throw ArchiveError.conflict(archiveURL.path) }
                 ownsStaged = false
-                switch try localEngine.install(stagingURL, at: archiveURL, replacing: existing) {
+                switch try localEngine.install(stagingURL, created: staged, at: archiveURL, replacing: existing) {
                 case .installed:
                     return ArchiveCommitResult(created: true, skippedSymlinks: creationResult.skippedSymlinks,
                                                sourceSnapshots: snapshots)
@@ -638,7 +642,7 @@ public struct PaneFileOperations: Sendable {
                     break
                 case .destinationChanged:
                     guard askedAgain < LocalFileOperations.repeatedQuestions else {
-                        throw LocalFileOperations.discarding(stagingURL, after: LocalFileOperations.destinationChanged(archiveURL, askedAgain: askedAgain))
+                        throw LocalFileOperations.discarding(stagingURL, created: staged, after: LocalFileOperations.destinationChanged(archiveURL, askedAgain: askedAgain))
                     }
                     askedAgain += 1
                 }
@@ -647,9 +651,9 @@ public struct PaneFileOperations: Sendable {
                 // A path created after the existence check is resolved on the next loop before retry.
             } catch {
                 // An archive that is not published is removed, or the failure says where it remains.
-                throw ownsStaged ? LocalFileOperations.discarding(stagingURL, after: error) : error
+                throw ownsStaged ? LocalFileOperations.discarding(stagingURL, created: staged, after: error) : error
             }
-            if let leftover = LocalFileOperations.leftover(afterRemoving: stagingURL) { throw PaneOperationFailure.failed(leftover) }
+            if let leftover = LocalFileOperations.leftover(afterRemoving: stagingURL, created: staged) { throw PaneOperationFailure.failed(leftover) }
         }
     }
 
@@ -712,31 +716,32 @@ public struct PaneFileOperations: Sendable {
         try localEngine.removeSource(url, unchangedSince: snapshot, protecting: protectedLocations, ownUnlinks: ownUnlinks)
     }
 
-    /// Removes an extraction's staging folder. An automation API operation removes it like its
-    /// sources, through folders it holds open and asks about before each entry it takes out;
-    /// the folder is the operation's own, so this is done without the operation's authority,
-    /// also after it was stopped. Returns a sentence that names the folder when it is still there.
-    private func removeStaging(_ staging: URL, protecting protectedLocations: ProtectedLocations?) -> String? {
-        if let protectedLocations {
-            OperationAuthority.$current.withValue(nil) { try? localEngine.removeItem(staging, protecting: protectedLocations) }
-        } else {
-            try? FileManager.default.removeItem(at: staging)
+    /// Removes an extraction's staging folder, while its name still holds the folder this
+    /// operation created (`created`); anything else under that name stays. An automation API
+    /// operation removes it like its sources, through folders it holds open and asks about
+    /// before each entry it takes out; the folder is the operation's own, so this is done
+    /// without the operation's authority, also after it was stopped. Returns a sentence that
+    /// names what is still under the folder's name.
+    private func removeStaging(_ staging: URL, created: StagedEntry.Identity?, protecting protectedLocations: ProtectedLocations?) -> String? {
+        if let protectedLocations, let created, StagedEntry.identity(at: staging) == created {
+            OperationAuthority.$current.withValue(nil) { try? localEngine.removeItem(staging, protecting: protectedLocations, created: created) }
         }
-        return LocalFileOperations.leftover(ofFolder: staging)
+        return StagedEntry.remove(staging, created: created)
     }
 
-    /// Runs `body`, which works in the extraction folder `staging`, and removes the folder
-    /// afterwards. A folder that cannot be removed fails the item, after what `body` threw.
+    /// Creates the extraction folder `staging`, runs `body`, which works in it, and removes the
+    /// folder afterwards. A folder that cannot be removed fails the item, after what `body` threw.
     private func usingStaging<T>(_ staging: URL, protecting protectedLocations: ProtectedLocations?,
                                  _ body: () async throws -> T) async throws -> T {
+        let created = try StagedEntry.createFolder(at: staging)
         let result: T
         do {
             result = try await body()
         } catch {
-            guard let leftover = removeStaging(staging, protecting: protectedLocations) else { throw error }
+            guard let leftover = removeStaging(staging, created: created, protecting: protectedLocations) else { throw error }
             throw PaneOperationFailure.failed(error is CancellationError ? leftover : "\(error.localizedDescription) \(leftover)")
         }
-        if let leftover = removeStaging(staging, protecting: protectedLocations) { throw PaneOperationFailure.failed(leftover) }
+        if let leftover = removeStaging(staging, created: created, protecting: protectedLocations) { throw PaneOperationFailure.failed(leftover) }
         return result
     }
 
@@ -976,12 +981,16 @@ public struct PaneFileOperations: Sendable {
             try backend.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
                                 plan: plan, progress: progress)
         }
+        /// The rewritten archive as it was created; only that file is published or removed.
+        var staged: StagedEntry.Identity?
         do {
+            // A backend that fails removes what it created itself; one that succeeds says what it created.
             let result = try await withTaskCancellationHandler {
                 try await rewriteTask.value
             } onCancel: {
                 rewriteTask.cancel()
             }
+            staged = result.created
             try Task.checkCancellation()
             try verifyArchive(at: stagedURL, format: format)
             // `replaced` are entries an Overwrite answer takes out. The rewrite can take long: in
@@ -992,6 +1001,10 @@ public struct PaneFileOperations: Sendable {
                 catch is OperationAuthority.AnswerWithdrawn { throw OperationAuthority.Revoked() }
             }
             try requireUnchanged()
+            // What took the staged name meanwhile is not put in the archive's place.
+            guard let staged, StagedEntry.identity(at: stagedURL) == staged else {
+                throw PaneOperationFailure.failed(StagedEntry.kept(at: stagedURL.path))
+            }
             let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
                 archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
                     guard let sourcePath, let destinationPath else { return Int32(-1) }
@@ -1001,7 +1014,7 @@ public struct PaneFileOperations: Sendable {
             guard status == 0 else { throw CorePOSIXError(code: errno, path: archiveURL.path) }
             return result
         } catch {
-            throw LocalFileOperations.discarding(stagedURL, after: error)
+            throw LocalFileOperations.discarding(stagedURL, created: staged, after: error)
         }
     }
 
@@ -1281,8 +1294,18 @@ public struct PaneFileOperations: Sendable {
         }
         let staged = target.deletingLastPathComponent().appendingPathComponent(".wscommander-download-\(UUID().uuidString)")
         var ownsStaged = true
+        /// The downloaded file as it was put under the staged name: only that file is published
+        /// or removed. The provider creates its file by a path, so it works in a folder this
+        /// operation creates for it, and the finished file is taken out of that folder.
+        var created: StagedEntry.Identity?
         do {
-            _ = try await fileSystem.download(from: remotePath, to: staged, conflict: .fail) { progress($0.bytesTransferred) }
+            let work = try StagedEntry.Workshop(for: staged)
+            do {
+                _ = try await fileSystem.download(from: remotePath, to: work.output, conflict: .fail) { progress($0.bytesTransferred) }
+            } catch {
+                throw work.abandon(after: error)
+            }
+            created = try work.deliver()
             if verifying, !(try await remoteFileMatchesLocal(path: remotePath, localURL: staged, fileSystem: fileSystem)) {
                 throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the downloaded copy.", bundle: .main, comment: "Pane operation error."))
             }
@@ -1293,7 +1316,7 @@ public struct PaneFileOperations: Sendable {
                 if try mayReplace(approved, at: target) {
                     // From here the staged name belongs to the engine, unless it hands it back.
                     ownsStaged = false
-                    installation = try localEngine.install(staged, at: target, replacing: approved)
+                    installation = try localEngine.install(staged, created: created, at: target, replacing: approved)
                     if installation == .installed { return .completed }
                     ownsStaged = true
                 }
@@ -1306,13 +1329,13 @@ public struct PaneFileOperations: Sendable {
                 guard let next = try await localDestination(target, source: source, askingAgain: installation == .destinationChanged,
                                                             conflict: conflict) else {
                     ownsStaged = false
-                    if let leftover = LocalFileOperations.leftover(afterRemoving: staged) { throw PaneOperationFailure.failed(leftover) }
+                    if let leftover = LocalFileOperations.leftover(afterRemoving: staged, created: created) { throw PaneOperationFailure.failed(leftover) }
                     return .skipped
                 }
                 destination = next
             }
         } catch {
-            throw ownsStaged ? LocalFileOperations.discarding(staged, after: error) : error
+            throw ownsStaged ? LocalFileOperations.discarding(staged, created: created, after: error) : error
         }
     }
 
@@ -1551,16 +1574,21 @@ private extension PaneFileOperations {
         let temporary = FileManager.default.temporaryDirectory
             .appendingPathComponent("wscommander-verify-\(UUID().uuidString)")
         let digest: String
+        var created: StagedEntry.Identity?
         do {
-            let outcome = try await fileSystem.download(from: path, to: temporary, conflict: .fail, progress: { _ in })
+            let work = try StagedEntry.Workshop(for: temporary)
+            let outcome: RemoteTransferOutcome
+            do { outcome = try await fileSystem.download(from: path, to: work.output, conflict: .fail, progress: { _ in }) }
+            catch { throw work.abandon(after: error) }
+            created = try work.deliver()
             guard outcome == .completed else {
                 throw PaneOperationFailure.failed(String(localized: "Remote checksum verification could not read the copied file.", bundle: .main, comment: "Pane operation error."))
             }
             digest = try Checksums.sha256(of: temporary).sha256
         } catch {
-            throw LocalFileOperations.discarding(temporary, after: error)
+            throw LocalFileOperations.discarding(temporary, created: created, after: error)
         }
-        if let leftover = LocalFileOperations.leftover(afterRemoving: temporary) { throw PaneOperationFailure.failed(leftover) }
+        if let leftover = LocalFileOperations.leftover(afterRemoving: temporary, created: created) { throw PaneOperationFailure.failed(leftover) }
         return digest
     }
 

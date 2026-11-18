@@ -119,7 +119,8 @@ public struct BsdtarArchiveReader: ArchiveReader, Sendable {
         do {
             _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar", arguments: arguments, outputLimit: 1024 * 1024)
         } catch let error as ProcessGroupRunnerError {
-            try? FileManager.default.removeItem(at: destination)
+            // What was extracted so far stays in `destination`, the caller's staging folder,
+            // which the caller removes: it knows which folder it created there.
             let message = error.localizedDescription
             if message.localizedCaseInsensitiveContains("password")
                 || message.localizedCaseInsensitiveContains("encrypted")
@@ -265,16 +266,20 @@ public enum BsdtarArchiveWriter: ArchiveWriter {
         }
         let urls = sources.map(\.standardizedFileURL)
         let root = commonDirectory(of: urls)
+        // The tool creates its output by a path, so it writes in a folder made for it next to
+        // `stagedURL`; the finished archive is moved to `stagedURL`, which must be unused.
+        let work = try StagedEntry.Workshop(for: stagedURL)
+        let output = work.output
         var arguments: [String]
         switch options.format {
         case .tarGzip:
-            arguments = ["-czf", stagedURL.path]
+            arguments = ["-czf", output.path]
         case .tarXZ:
-            arguments = ["-cJf", stagedURL.path]
+            arguments = ["-cJf", output.path]
         case .tarBzip2:
-            arguments = ["-cjf", stagedURL.path]
+            arguments = ["-cjf", output.path]
         case .sevenZip:
-            arguments = ["-cf", stagedURL.path, "--format=7zip"]
+            arguments = ["-cf", output.path, "--format=7zip"]
         default:
             throw ArchiveProviderError.unsupportedFormat(options.format.rawValue)
         }
@@ -288,21 +293,21 @@ public enum BsdtarArchiveWriter: ArchiveWriter {
             return "./" + relative
         }
         arguments.append(contentsOf: paths)
-        var completed = false
-        defer {
-            if !completed { try? FileManager.default.removeItem(at: stagedURL) }
+        do {
+            _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar", arguments: arguments,
+                                           outputLimit: 1024 * 1024, errorLimit: 1024 * 1024)
+            try Task.checkCancellation()
+            guard try ArchiveFormat.detect(at: output) == options.format else {
+                throw ArchiveError.invalidArchive("created output does not match \(options.format.rawValue)")
+            }
+        } catch {
+            throw work.abandon(after: error)
         }
-        _ = try ProcessGroupRunner.run(executable: "/usr/bin/tar", arguments: arguments,
-                                       outputLimit: 1024 * 1024, errorLimit: 1024 * 1024)
-        try Task.checkCancellation()
-        guard try ArchiveFormat.detect(at: stagedURL) == options.format else {
-            throw ArchiveError.invalidArchive("created output does not match \(options.format.rawValue)")
-        }
-        completed = true
+        let created = try work.deliver()
         let attributes = try? FileManager.default.attributesOfItem(atPath: stagedURL.path)
         let outputSize = (attributes?[.size] as? NSNumber)?.uint64Value ?? 0
         progress?("archive", outputSize, outputSize)
-        return ArchiveCreationResult(added: paths.map { String($0.dropFirst(2)) }, skippedSymlinks: [])
+        return ArchiveCreationResult(added: paths.map { String($0.dropFirst(2)) }, skippedSymlinks: [], created: created)
     }
 
     private static func commonDirectory(of urls: [URL]) -> URL {
@@ -330,8 +335,8 @@ public enum BsdtarCapabilityProbe {
             let root = FileManager.default.temporaryDirectory
                 .appendingPathComponent("wscommander-archive-probe-\(UUID().uuidString)", isDirectory: true)
             do {
-                try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
-                defer { try? FileManager.default.removeItem(at: root) }
+                let created = try StagedEntry.createFolder(at: root)
+                defer { _ = StagedEntry.remove(root, created: created) }
                 let source = root.appendingPathComponent("probe.txt")
                 try Data("archive capability probe".utf8).write(to: source)
                 let output = root.appendingPathComponent("probe.\(format.filenameExtension)")

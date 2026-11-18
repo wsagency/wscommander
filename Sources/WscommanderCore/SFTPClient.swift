@@ -180,10 +180,12 @@ public actor SFTPClient: RemoteFileSystem {
         guard outputDescriptor >= 0 else {
             throw RemoteFileSystemError.io(String(cString: strerror(errno)))
         }
+        // The staged file as it was created: only that file is published or removed under its name.
+        let created = StagedEntry.identity(of: outputDescriptor)
         var complete = false
         defer {
             if outputDescriptor >= 0 { _ = close(outputDescriptor) }
-            if !complete { _ = unlink(staging.path) }
+            if !complete { _ = StagedEntry.remove(staging, created: created) }
         }
 
         let handle = try await openFile(path, flags: SFTPOpenFlags.read)
@@ -208,17 +210,17 @@ public actor SFTPClient: RemoteFileSystem {
             }
             outputDescriptor = -1
             complete = true
-            try RemoteDownload.publish(staging, as: destination, replacing: existing)
+            try RemoteDownload.publish(staging, created: created, as: destination, replacing: existing)
             return .completed
         } catch {
             // A partial download is removed; when it cannot be, the error says where it remains.
             if error is CancellationError || Task.isCancelled {
                 await terminateAfterCancellation(handlesToClose: [handle])
-                throw complete ? CancellationError() : LocalFileOperations.discarding(staging, after: CancellationError())
+                throw complete ? CancellationError() : LocalFileOperations.discarding(staging, created: created, after: CancellationError())
             }
             await closeHandleAfterFailure(handle)
             let failure = Self.normalized(error, from: transport, path: remotePath)
-            throw complete ? failure : LocalFileOperations.discarding(staging, after: failure)
+            throw complete ? failure : LocalFileOperations.discarding(staging, created: created, after: failure)
         }
     }
 

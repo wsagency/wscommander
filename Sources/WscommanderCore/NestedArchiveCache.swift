@@ -24,8 +24,8 @@ public actor NestedArchiveCache {
 
         let root = try storage.rootDirectory()
         let stage = root.appendingPathComponent("stage-\(UUID().uuidString)", isDirectory: true)
-        try ArchiveStagingDirectory.prepare(stage)
-        defer { try? FileManager.default.removeItem(at: stage) }
+        let stageFolder = try StagedEntry.createFolder(at: stage)
+        defer { _ = StagedEntry.remove(stage, created: stageFolder) }
         let formatCache = ArchiveDirectoryCache()
         let format = try await formatCache.format(at: outerURL)
         let prefix = entryPath.hasSuffix("/") ? entryPath : entryPath + "/"
@@ -104,6 +104,8 @@ private final class NestedArchiveSessionStorage: @unchecked Sendable {
 
     private let lock = NSLock()
     private var root: URL?
+    /// The session folder as it was created: only that folder is removed under its name.
+    private var created: StagedEntry.Identity?
 
     func rootDirectory() throws -> URL {
         lock.lock()
@@ -118,8 +120,7 @@ private final class NestedArchiveSessionStorage: @unchecked Sendable {
             if now.timeIntervalSince(modified) > 86_400 { try? FileManager.default.removeItem(at: item) }
         }
         let directory = base.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
-                                                attributes: [.posixPermissions: 0o700])
+        created = try StagedEntry.createFolder(at: directory)
         root = directory
         return directory
     }
@@ -127,8 +128,9 @@ private final class NestedArchiveSessionStorage: @unchecked Sendable {
     func cleanup() {
         lock.lock()
         defer { lock.unlock() }
-        if let root { try? FileManager.default.removeItem(at: root) }
+        if let root { _ = StagedEntry.remove(root, created: created) }
         root = nil
+        created = nil
     }
 }
 

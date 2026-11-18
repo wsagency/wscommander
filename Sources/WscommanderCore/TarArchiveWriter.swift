@@ -20,9 +20,11 @@ public enum TarArchiveWriter: ArchiveWriter {
                           includeSubdirectories: options.includeSubdirectories, into: &items, skipping: &skipped)
         }
 
+        // The archive is created here, under a name that must be unused; an unfinished one is
+        // removed while its name still holds that file.
+        let (descriptor, created) = try StagedEntry.createFile(at: stagedURL, mode: 0o644)
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         do {
-            FileManager.default.createFile(atPath: stagedURL.path, contents: nil)
-            let output = try FileHandle(forWritingTo: stagedURL)
             defer { try? output.close() }
             var completed: UInt64 = 0
             for item in items {
@@ -58,9 +60,9 @@ public enum TarArchiveWriter: ArchiveWriter {
             }
             try output.write(contentsOf: Data(repeating: 0, count: 1024))
             try output.synchronize()
-            return ArchiveCreationResult(added: items.map(\.path), skippedSymlinks: skipped)
+            return ArchiveCreationResult(added: items.map(\.path), skippedSymlinks: skipped, created: created)
         } catch {
-            try? FileManager.default.removeItem(at: stagedURL)
+            _ = StagedEntry.remove(stagedURL, created: created)
             throw error
         }
     }
@@ -215,8 +217,8 @@ extension TarArchiveWriter {
         let original = try TarArchive(url: archiveURL)
         let workingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("wscommander-tar-rewrite-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: workingDirectory) }
+        let workingFolder = try StagedEntry.createFolder(at: workingDirectory)
+        defer { _ = StagedEntry.remove(workingDirectory, created: workingFolder) }
 
         var handles: [String: FileHandle] = [:]
         handles[archiveURL.standardizedFileURL.path] = try FileHandle(forReadingFrom: archiveURL)
@@ -268,14 +270,13 @@ extension TarArchiveWriter {
             }
         }
 
-        guard FileManager.default.createFile(atPath: stagedURL.path, contents: nil) else {
-            throw CorePOSIXError(code: errno == 0 ? EIO : errno, path: stagedURL.path)
-        }
-        let output = try FileHandle(forWritingTo: stagedURL)
+        let (descriptor, created) = try StagedEntry.createFile(at: stagedURL, mode: 0o644)
+        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         var completed = false
         defer {
             try? output.close()
-            if !completed { try? FileManager.default.removeItem(at: stagedURL) }
+            // An unfinished archive is removed while its name still holds the file created here.
+            if !completed { _ = StagedEntry.remove(stagedURL, created: created) }
         }
 
         var writtenPaths: [String] = []
@@ -307,7 +308,7 @@ extension TarArchiveWriter {
         try output.write(contentsOf: Data(repeating: 0, count: 1024))
         try output.synchronize()
         completed = true
-        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks)
+        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks, created: created)
     }
 
     private static func appendTemporaryArchive(

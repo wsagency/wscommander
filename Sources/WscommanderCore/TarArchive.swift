@@ -137,7 +137,8 @@ public struct TarArchive: Sendable {
                 try Self.copyData(from: sourceDescriptor, offset: entry.dataOffset, size: entry.size,
                                   to: outputDescriptor, path: entry.path, progress: progress)
             } catch {
-                _ = unlink(target.path)
+                // Removed while its name still holds the file created here.
+                StagedEntry.unlink(target, createdBy: outputDescriptor)
                 throw error
             }
             if let date = entry.modificationDate {

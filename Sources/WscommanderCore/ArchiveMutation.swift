@@ -105,11 +105,11 @@ enum ArchiveMutator {
     ) throws -> ArchiveCreationResult {
         let root = stagedURL.deletingLastPathComponent()
             .appendingPathComponent(".wscommander-modify-\(UUID().uuidString)", isDirectory: true)
-        // The folder is next to the archive. When it cannot be removed afterwards, the rewrite
-        // fails and the error says where it remains.
+        // The folder is next to the archive. It is removed afterwards while its name still holds
+        // the folder created here; when it stays, the rewrite fails and the error names it.
+        let created = try StagedEntry.createFolder(at: root)
         let result: ArchiveCreationResult
         do {
-            try ArchiveStagingDirectory.prepare(root)
             let archive = try BsdtarArchiveReader(url: archiveURL, format: format)
             _ = try archive.extract(nil, to: root, conflict: .fail, progress: progress)
             try apply(plan, in: root)
@@ -121,9 +121,12 @@ enum ArchiveMutator {
                 progress: progress
             )
         } catch {
-            throw LocalFileOperations.discardingFolder(root, after: error) ?? error
+            throw LocalFileOperations.discardingFolder(root, created: created, after: error) ?? error
         }
-        if let kept = LocalFileOperations.discardingFolder(root, after: nil) { throw kept }
+        if let kept = LocalFileOperations.discardingFolder(root, created: created, after: nil) {
+            // The rewritten archive is not handed over with a folder left behind.
+            throw LocalFileOperations.discarding(stagedURL, created: result.created, after: kept)
+        }
         return result
     }
 

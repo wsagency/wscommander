@@ -435,8 +435,8 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                             let temporary = FileManager.default.temporaryDirectory
                                 .appendingPathComponent("wscommander-search-\(UUID().uuidString)", isDirectory: true)
                             do {
-                                try ArchiveStagingDirectory.prepare(temporary)
-                                defer { try? FileManager.default.removeItem(at: temporary) }
+                                let temporaryFolder = try StagedEntry.createFolder(at: temporary)
+                                defer { _ = StagedEntry.remove(temporary, created: temporaryFolder) }
                                 try archive.extract(entry.path, temporary)
                                 let extracted = temporary.appendingPathComponent(entryPath)
                                 found = try criteria.contentMatches(extracted, criteria: content, regex: contentRegex)
@@ -453,8 +453,8 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                         let temporary = FileManager.default.temporaryDirectory
                             .appendingPathComponent("wscommander-nested-search-\(UUID().uuidString)", isDirectory: true)
                         do {
-                            try ArchiveStagingDirectory.prepare(temporary)
-                            defer { try? FileManager.default.removeItem(at: temporary) }
+                            let temporaryFolder = try StagedEntry.createFolder(at: temporary)
+                            defer { _ = StagedEntry.remove(temporary, created: temporaryFolder) }
                             try archive.extract(entry.path, temporary)
                             let nestedURL = temporary.appendingPathComponent(entryPath)
                             let detected = try ArchiveFormat.detect(at: nestedURL)

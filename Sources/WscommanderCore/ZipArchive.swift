@@ -116,6 +116,9 @@ public struct ArchiveCreationResult: Sendable {
     public let added: [String]
     /// Source symbolic links skipped rather than stored.
     public let skippedSymlinks: [String]
+    /// The archive file as the writer created it (`StagedEntry`): what a caller that staged
+    /// the archive may publish or remove under that name.
+    var created: StagedEntry.Identity? = nil
 }
 
 /// A parsed ZIP archive with virtual directory browsing and safe extraction.
@@ -405,9 +408,13 @@ public struct ZipArchive: Sendable {
                 throw ZipArchiveError.io(String(cString: strerror(errno)))
             }
             var stageExists = true
+            let staged = StagedEntry.identity(of: outputDescriptor)
             defer {
                 if outputDescriptor >= 0 { _ = close(outputDescriptor) }
-                if stageExists { _ = unlinkat(parentDescriptor, stagedName, 0) }
+                // Removed while its name still holds the file created here.
+                if stageExists, staged != nil, StagedEntry.identity(named: stagedName, in: parentDescriptor) == staged {
+                    _ = unlinkat(parentDescriptor, stagedName, 0)
+                }
             }
             try extractEntry(entry, to: outputDescriptor, progress: progress)
             guard fsync(outputDescriptor) == 0 else {
@@ -778,12 +785,12 @@ public enum ZipArchiveWriter {
             throw ZipArchiveError.io(String(cString: strerror(errno)))
         }
         let handle = FileHandle(fileDescriptor: outputDescriptor, closeOnDealloc: true)
+        let created = StagedEntry.identity(of: outputDescriptor)
         var completed = false
         defer {
+            // An unfinished archive is removed while its name still holds the file created here.
+            if !completed { StagedEntry.unlink(output, createdBy: outputDescriptor) }
             try? handle.close()
-            if !completed {
-                _ = unlink(output.path)
-            }
         }
 
         var centralDirectory: [Data] = []
@@ -991,7 +998,7 @@ public enum ZipArchiveWriter {
 
         try Task.checkCancellation()
         completed = true
-        return ArchiveCreationResult(added: added, skippedSymlinks: skippedSymlinks)
+        return ArchiveCreationResult(added: added, skippedSymlinks: skippedSymlinks, created: created)
     }
 
     private static func dataDescriptor(
@@ -1178,8 +1185,8 @@ extension ZipArchiveWriter {
 
         let workingDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("wscommander-zip-rewrite-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: workingDirectory, withIntermediateDirectories: false)
-        defer { try? FileManager.default.removeItem(at: workingDirectory) }
+        let workingFolder = try StagedEntry.createFolder(at: workingDirectory)
+        defer { _ = StagedEntry.remove(workingDirectory, created: workingFolder) }
 
         var handles: [String: FileHandle] = [:]
         let originalHandle = try FileHandle(forReadingFrom: archiveURL)
@@ -1250,10 +1257,12 @@ extension ZipArchiveWriter {
         let descriptor = open(stagedURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
         guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: stagedURL.path) }
         let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        let created = StagedEntry.identity(of: descriptor)
         var completed = false
         defer {
+            // An unfinished archive is removed while its name still holds the file created here.
+            if !completed { StagedEntry.unlink(stagedURL, createdBy: descriptor) }
             try? output.close()
-            if !completed { try? FileManager.default.removeItem(at: stagedURL) }
         }
 
         var centralDirectory: [Data] = []
@@ -1293,7 +1302,7 @@ extension ZipArchiveWriter {
                             size: centralEnd - centralOffset, to: output)
         try output.synchronize()
         completed = true
-        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks)
+        return ArchiveCreationResult(added: writtenPaths, skippedSymlinks: skippedSymlinks, created: created)
     }
 
     private static func copyLocalRecord(

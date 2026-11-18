@@ -385,10 +385,13 @@ public extension RemoteFileSystem {
     /// Providers without a server-side digest: the file has to be read back.
     func contentDigest(of path: String) async throws -> RemoteContentDigest? { nil }
 
-    /// Providers without a comparing read: the file is downloaded to a temporary file first.
+    /// Providers without a comparing read: the file is downloaded first, into a temporary
+    /// folder that is made for it and removed afterwards.
     func content(of path: String, equals localURL: URL) async throws -> Bool {
-        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-compare-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: temporary) }
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-compare-\(UUID().uuidString)", isDirectory: true)
+        let created = try StagedEntry.createFolder(at: folder)
+        defer { _ = StagedEntry.remove(folder, created: created) }
+        let temporary = folder.appendingPathComponent("file")
         guard try await download(from: path, to: temporary, conflict: .fail, progress: { _ in }) == .completed else {
             throw RemoteFileSystemError.io(String(localized: "Remote checksum verification could not read the copied file.", bundle: .main, comment: "Pane operation error."))
         }
@@ -492,11 +495,14 @@ enum RemoteDownload {
     /// that is replaced must still be `existing`, the file the download was told to replace,
     /// with nothing written to it since: a file that took the name during the transfer, or
     /// newer content, is never overwritten. The staged file does not outlive the call, unless
-    /// it cannot be removed: the error then says where it remains.
-    static func publish(_ staging: URL, as destination: URL, replacing existing: LocalFileOperations.EntryVersion?) throws {
+    /// it cannot be removed: the error then says where it remains. `created` is the staged
+    /// file as the client created it; only that file is published, and only that file is
+    /// removed under the staged name.
+    static func publish(_ staging: URL, created: StagedEntry.Identity?, as destination: URL,
+                        replacing existing: LocalFileOperations.EntryVersion?) throws {
         let installation: LocalFileOperations.Installation
         do {
-            installation = try LocalFileOperations().install(staging, at: destination, replacing: existing)
+            installation = try LocalFileOperations().install(staging, created: created, at: destination, replacing: existing)
         } catch {
             throw RemoteFileSystemError.io(error.localizedDescription)
         }
@@ -504,7 +510,7 @@ enum RemoteDownload {
         // The clients have nobody to ask again. A staged file that cannot be removed is named.
         let refusal: Error = installation == .nameTaken ? RemoteFileSystemError.conflict(destination.path)
             : RemoteFileSystemError.io(LocalFileOperations.destinationChanged(destination).localizedDescription)
-        guard let leftover = LocalFileOperations.leftover(afterRemoving: staging) else { throw refusal }
+        guard let leftover = LocalFileOperations.leftover(afterRemoving: staging, created: created) else { throw refusal }
         throw RemoteFileSystemError.io("\(refusal.localizedDescription) \(leftover)")
     }
 }

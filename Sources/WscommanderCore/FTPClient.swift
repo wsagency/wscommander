@@ -102,10 +102,12 @@ public actor FTPClient: RemoteFileSystem {
         guard descriptor >= 0 else {
             throw RemoteFileSystemError.io(String(cString: strerror(errno)))
         }
+        // The staged file as it was created: only that file is published or removed under its name.
+        let created = StagedEntry.identity(of: descriptor)
         var complete = false
         defer {
             if descriptor >= 0 { _ = close(descriptor) }
-            if !complete { _ = unlink(staging.path) }
+            if !complete { _ = StagedEntry.remove(staging, created: created) }
         }
 
         var dataTask: URLSessionStreamTask?
@@ -143,7 +145,7 @@ public actor FTPClient: RemoteFileSystem {
             }
             descriptor = -1
             complete = true
-            try RemoteDownload.publish(staging, as: destination, replacing: existing)
+            try RemoteDownload.publish(staging, created: created, as: destination, replacing: existing)
             return .completed
         } catch {
             if let dataTask {
@@ -151,7 +153,7 @@ public actor FTPClient: RemoteFileSystem {
             }
             // A partial download is removed; when it cannot be, the error says where it remains.
             let failure = Self.normalized(error, path: remotePath)
-            throw complete ? failure : LocalFileOperations.discarding(staging, after: failure)
+            throw complete ? failure : LocalFileOperations.discarding(staging, created: created, after: failure)
         }
     }
 

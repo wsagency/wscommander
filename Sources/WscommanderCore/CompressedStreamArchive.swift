@@ -81,7 +81,8 @@ public struct CompressedStreamArchiveReader: ArchiveReader, Sendable {
             progress?(relativePath, size, size)
             return ArchiveExtractionResult(extracted: [relativePath], skipped: [])
         } catch {
-            try? FileManager.default.removeItem(at: output)
+            // An unfinished output stays in `destination`, the caller's staging folder, which
+            // the caller removes: it knows which folder it created there.
             if let error = error as? ProcessGroupRunnerError,
                error.localizedDescription.localizedCaseInsensitiveContains("password")
                 || error.localizedDescription.localizedCaseInsensitiveContains("encrypted") {
