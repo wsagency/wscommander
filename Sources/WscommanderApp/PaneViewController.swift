@@ -4,6 +4,12 @@ import os
 
 @MainActor
 final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchFieldDelegate {
+    private struct PendingSelection {
+        let id = UUID()
+        let name: String
+        let origin: PaneViewChangeOrigin
+    }
+
     var router: PaneLocationRouter
     var applicationLauncher: any ExternalApplicationLaunching
     private var sourceEntries: [PaneEntry] = []
@@ -28,8 +34,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         get { selectionModel.selectedIDs }
         set { selectionModel.replaceSelection(with: newValue) }
     }
-    private var pendingSelectionName: String?
-    /// Who started the listing, the row update, or the cursor placement that has not finished.
+    private var pendingSelection: PendingSelection?
+    /// The origin of the most recent listing or row update.
     private var pendingChangeOrigin: PaneViewChangeOrigin?
     /// Who moved this pane's cursor last, for the preview that follows it (`PreviewProvenance`).
     private(set) var previewProvenance = PreviewProvenance()
@@ -129,28 +135,18 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onViewModeChanged: (() -> Void)?
     var onCursorChanged: (() -> Void)?
 
-    /// The origin of unfinished work, for a step of it that runs in a turn of nobody's. What
-    /// an automation client started counts until its listing, its rows, and its cursor
-    /// placement are done; what the user started, until its listing has arrived.
-    private var originOfPendingWork: PaneViewChangeOrigin? {
-        switch pendingChangeOrigin {
-        case .automation?: return isListing || pendingSelectionName != nil || visibleRowsTask != nil ? .automation : nil
-        case .user?: return isListing ? .user : nil
-        case .ambient?, nil: return nil
-        }
-    }
-    /// Called where work starts that changes the location, the rows, or the cursor later.
-    private func noteWorkStarted() {
-        let origin = ViewChangeTurn.origin(ofPendingWork: originOfPendingWork)
-        pendingChangeOrigin = origin == .ambient ? nil : origin
+    /// A refresh or row rebuild can carry an in-flight request's navigation forward.
+    private var pendingAutomationOrigin: PaneViewChangeOrigin? {
+        guard pendingChangeOrigin == .automation, isListing || visibleRowsTask != nil else { return nil }
+        return .automation
     }
     /// Records who changed the cursor, the selection, or the location, before the app is told.
-    private func cursorChanged() {
-        previewProvenance.record(ViewChangeTurn.origin(ofPendingWork: originOfPendingWork))
+    private func cursorChanged(origin: PaneViewChangeOrigin? = nil) {
+        previewProvenance.record(ViewChangeTurn.origin(ofPendingWork: origin))
         onCursorChanged?()
     }
-    private func navigationChanged() {
-        previewProvenance.record(ViewChangeTurn.origin(ofPendingWork: originOfPendingWork))
+    private func navigationChanged(origin: PaneViewChangeOrigin? = nil) {
+        previewProvenance.record(ViewChangeTurn.origin(ofPendingWork: origin))
         onNavigationChanged?()
     }
     /// The user asked for the preview: what is under the cursor now is theirs to see.
@@ -604,7 +600,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         recomputeSelectedStatistics(for: indexes)
         selectionModel.setCursor(indexes.last.flatMap { visibleEntries.indices.contains($0) ? visibleEntries[$0].id : nil })
     }
-    private func setSelectedRows(_ indexes: IndexSet, extending: Bool = false) {
+    private func setSelectedRows(_ indexes: IndexSet, extending: Bool = false, origin: PaneViewChangeOrigin? = nil) {
         var desired = extending ? currentSelectedIndexes : IndexSet()
         if extending { desired.formUnion(indexes) } else { desired = indexes }
         isUpdatingCollectionSelection = true
@@ -623,7 +619,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         selectionModel.setCursor(indexes.last.flatMap { visibleEntries.indices.contains($0) ? visibleEntries[$0].id : nil })
         recomputeSelectedStatistics(for: desired)
         updateStatus()
-        cursorChanged()
+        cursorChanged(origin: origin)
     }
     var canUseBriefNavigation: Bool { tabs.activeViewMode == .brief && !branchViewAdapter.isActive }
     var commandBindingScope: BindingScope { canUseBriefNavigation ? .paneBrief : .pane }
@@ -724,7 +720,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             let size = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
             guard let self, !Task.isCancelled, size >= 0, request == self.recursiveSizeRequest else { return }
             self.recursiveSizes[entry.id] = size
-            self.updateVisibleRows()
+            self.updateVisibleRows(origin: .ambient)
         }
     }
 
@@ -803,7 +799,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 guard let self, let row = self.visibleEntries.firstIndex(where: { $0.id == id }) else { return }
                 if let sortColumn = PaneVisibleRows.metadataSortColumn(for: self.sort),
                    values[sortColumn] != nil {
-                    self.updateVisibleRows()
+                    self.updateVisibleRows(origin: .ambient)
                 } else {
                     self.table.reloadData(forRowIndexes: IndexSet(integer: row),
                                           columnIndexes: IndexSet(integersIn: 0..<self.table.numberOfColumns))
@@ -1010,7 +1006,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func goToLocation(_ location: PaneLocation) { navigate(.openLocation(location)) }
     func reveal(_ fileURL: URL) {
         let file = fileURL.standardizedFileURL
-        pendingSelectionName = nil
+        pendingSelection = nil
 
         let parent = PaneLocation.local(file.deletingLastPathComponent())
         let name = file.lastPathComponent
@@ -1027,7 +1023,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     func reveal(entryNamed name: String, in location: PaneLocation) {
         guard !name.isEmpty else { return }
-        pendingSelectionName = nil
+        pendingSelection = nil
 
         do {
             if let plan = try navigation.prepare(.openLocation(location)) {
@@ -1041,27 +1037,27 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     func goBack() { navigate(.back) }
     func goForward() { navigate(.forward) }
-    func refresh(selecting name: String? = nil) {
+    func refresh(selecting name: String? = nil, origin: PaneViewChangeOrigin? = nil) {
+        let origin = ViewChangeTurn.origin(ofPendingWork: pendingAutomationOrigin ?? origin)
         // A plain refresh while a listing is loading or awaiting its cursor placement keeps that listing's target.
-        if name != nil || !isListing { pendingSelectionName = name }
+        if name != nil || !isListing { pendingSelection = name.map { PendingSelection(name: $0, origin: origin) } }
         refreshVolumeCapacity(force: true)
-        loadDirectory(selecting: name)
+        loadDirectory(selecting: name, origin: origin)
     }
 
-    private func selectPendingEntryIfAvailable(named name: String) {
-        guard let row = visibleEntries.firstIndex(where: { $0.name == name }) else { return }
-        // The placement an automation client asked for is its doing, also in a later turn.
-        let automated = originOfPendingWork == .automation
-        if pendingSelectionName == name { pendingSelectionName = nil }
-        if automated { ViewChangeTurn.automation { setSelectedRows(IndexSet(integer: row)) } } else { setSelectedRows(IndexSet(integer: row)) }
+    private func selectPendingEntryIfAvailable() {
+        guard let selection = pendingSelection,
+              let row = visibleEntries.firstIndex(where: { $0.name == selection.name }) else { return }
+        pendingSelection = nil
+        setSelectedRows(IndexSet(integer: row), origin: selection.origin)
     }
     func selectEntry(named name: String) {
-        noteWorkStarted()
-        pendingSelectionName = name
-        selectPendingEntryIfAvailable(named: name)
+        let selection = PendingSelection(name: name, origin: ViewChangeTurn.origin())
+        pendingSelection = selection
+        selectPendingEntryIfAvailable()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
-            guard let self, self.pendingSelectionName == name else { return }
-            self.pendingSelectionName = nil
+            guard let self, self.pendingSelection?.id == selection.id else { return }
+            self.pendingSelection = nil
         }
     }
     var recentLocations: [PaneLocation] {
@@ -1188,9 +1184,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         focusTable()
     }
 
-    func updateVisibleRows() {
+    func updateVisibleRows(origin: PaneViewChangeOrigin? = nil) {
         guard !isUpdatingVisibleRows else { return }
-        noteWorkStarted()
+        let origin = ViewChangeTurn.origin(ofPendingWork: pendingAutomationOrigin ?? origin)
+        pendingChangeOrigin = origin
         visibleRowsTask?.cancel()
         visibleRowsTask = nil
         let requestID = UUID()
@@ -1224,14 +1221,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 let prepared = await task.value
                 guard let self, self.visibleRowsRequestID == requestID else { return }
                 self.visibleRowsTask = nil
-                self.installVisibleRows(prepared, requestID: requestID)
+                self.installVisibleRows(prepared, requestID: requestID, origin: origin)
             }
             return
         }
-        installVisibleRows(PaneVisibleRows.prepare(input), requestID: requestID)
+        installVisibleRows(PaneVisibleRows.prepare(input), requestID: requestID, origin: origin)
     }
 
-    private func installVisibleRows(_ prepared: PaneVisibleRowsResult, requestID: UUID) {
+    private func installVisibleRows(_ prepared: PaneVisibleRowsResult, requestID: UUID, origin: PaneViewChangeOrigin) {
         guard visibleRowsRequestID == requestID, !isUpdatingVisibleRows else { return }
         isUpdatingVisibleRows = true
         defer { isUpdatingVisibleRows = false }
@@ -1245,9 +1242,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         visibleTableRowsDidChange(Notification(name: NSView.boundsDidChangeNotification))
         refreshCollectionPresentation()
         applySelectionFromIDs()
-        // New rows can put another entry under the cursor without a cursor change being
-        // announced (the entry it was on is gone). Who caused that is recorded all the same.
-        if cursorEntry?.id != cursorBefore { previewProvenance.record(ViewChangeTurn.origin(ofPendingWork: originOfPendingWork)) }
+        if cursorEntry?.id != cursorBefore { cursorChanged(origin: origin) }
         updateStatus()
         table.tableColumns.forEach { column in
             let identifier = column.identifier.rawValue
@@ -1255,11 +1250,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             let isSortColumn = identifier == "modified" ? sort.column == .date : sort.column.rawValue == identifier
             column.title = label + (isSortColumn ? (sort.ascending ? " ▲" : " ▼") : "")
         }
-        if let requestedName = pendingSelectionName {
+        if let selection = pendingSelection {
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                if self.pendingSelectionName == requestedName {
-                    self.selectPendingEntryIfAvailable(named: requestedName)
+                guard let self, self.visibleRowsRequestID == requestID else { return }
+                if self.pendingSelection?.id == selection.id {
+                    self.selectPendingEntryIfAvailable()
                 }
                 self.publishCommittedListingIfReady()
             }
@@ -1405,7 +1400,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             return (path as NSString).lastPathComponent
         }
     }
-    private func navigate(_ action: NavigationAction) {
+    private func navigate(_ action: NavigationAction, changeOrigin: PaneViewChangeOrigin? = nil) {
         do {
             let origin = navigation.location
             guard let plan = try navigation.prepare(action) else { return }
@@ -1415,7 +1410,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                      userInfo: [.announcement: String(localized: "Location changed to \(location)"),
                                                 .priority: NSAccessibilityPriorityLevel.medium.rawValue])
             }
-            loadDirectory(using: plan, selecting: navigationSelectionName(for: plan, from: origin))
+            loadDirectory(using: plan, selecting: navigationSelectionName(for: plan, from: origin), origin: changeOrigin)
         } catch {
             setStatus(error.localizedDescription)
         }
@@ -1516,12 +1511,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             let message = batch.requiresFullReconciliation
                 ? String(localized: "Filesystem events were dropped; rebuilding the complete directory listing…", comment: "Pane status while rebuilding after dropped events.")
                 : String(localized: "Directory changed; reconciling…", comment: "Pane status while reconciling a directory change.")
-            self.loadDirectory(statusMessage: message)
+            self.loadDirectory(statusMessage: message, origin: .ambient)
         }
     }
 
-    private func loadDirectory(using plan: NavigationPlan? = nil, statusMessage: String? = nil, selecting selectionName: String? = nil) {
-        noteWorkStarted()
+    private func loadDirectory(using plan: NavigationPlan? = nil, statusMessage: String? = nil,
+                               selecting selectionName: String? = nil, origin: PaneViewChangeOrigin? = nil) {
+        let inheritedOrigin = plan == nil ? pendingAutomationOrigin : nil
+        let origin = ViewChangeTurn.origin(ofPendingWork: inheritedOrigin ?? origin)
+        pendingChangeOrigin = origin
         if branchViewAdapter.isActive {
             if plan == nil {
                 restartBranchView()
@@ -1567,7 +1565,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                     self.listingRequest = nil
                     sourceEntries = []
                     currentCapabilities = []
-                    updateVisibleRows()
+                    updateVisibleRows(origin: origin)
                     setStatus(connectionState.message)
                     let shouldPrompt = promptRemoteOnListing
                     promptRemoteOnListing = false
@@ -1594,7 +1592,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                     refreshVolumeCapacity(for: navigation.location)
                     updatePathDisplay()
                     updateTabStrip()
-                    navigationChanged()
+                    navigationChanged(origin: origin)
                 }
                 if isRestore { restoreTracker.loadCommitted(tab: tabID) }
                 pendingListingPublication = true
@@ -1604,8 +1602,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 sourceEntries = listing.entries
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }
-                if let selectionName = listingRequest.cursorTargetName { pendingSelectionName = selectionName }
-                updateVisibleRows()
+                if let name = listingRequest.cursorTargetName { pendingSelection = PendingSelection(name: name, origin: origin) }
+                updateVisibleRows(origin: origin)
             } catch is CancellationError {
                 guard generation == request else { return }
                 isListing = false
@@ -1620,7 +1618,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 listingModel.cancel(listingRequest)
                 self.listingRequest = nil
                 if case .remote = destination { connectionState = .failed(error.localizedDescription) }
-                if isRestore, restoreUnavailableLocation(destination, tab: tabID, error: error) { return }
+                if isRestore, restoreUnavailableLocation(destination, tab: tabID, error: error, origin: origin) { return }
                 pathField.stringValue = router.displayString(for: navigation.location)
                 listingError = String.localizedStringWithFormat(
                     String(localized: "%1$@: %2$@"), router.displayString(for: destination), error.localizedDescription
@@ -1633,13 +1631,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     /// Moves a pane whose saved location can no longer be listed at launch to the nearest available
     /// location; ordinary navigation failures keep the pane where it was.
-    private func restoreUnavailableLocation(_ failed: PaneLocation, tab: UUID, error: Error) -> Bool {
+    private func restoreUnavailableLocation(_ failed: PaneLocation, tab: UUID, error: Error, origin: PaneViewChangeOrigin) -> Bool {
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         let isMissing = PaneRestoreFallback.isLocationMissing(failed, error: error)
         guard let fallback = restoreTracker.loadFailed(tab: tab, location: failed, isMissing: isMissing, home: home)
         else { return false }
         if restoreNotice == nil { restoreNotice = router.displayString(for: failed) }
-        navigate(.openLocation(fallback))
+        navigate(.openLocation(fallback), changeOrigin: origin)
         return true
     }
 }

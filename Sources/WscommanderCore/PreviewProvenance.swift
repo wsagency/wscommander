@@ -43,7 +43,6 @@ public struct PreviewProvenance: Sendable, Equatable {
 public enum ViewChangeTurn {
     private static var automationDepth = 0
     private static var userDepth = 0
-    private static var userInputEvents = 0
 
     /// Whether an operation an automation client queued has not finished. While one has not,
     /// a listing that starts by itself (the folder changed) is the client's doing: what the
@@ -57,34 +56,27 @@ public enum ViewChangeTurn {
         return try body()
     }
 
-    /// Runs `body` as the user's doing: a command the app invokes for a menu, a key, or a button.
+    /// Runs the command or event handler that responds to the user's input.
     public static func user<T>(_ body: () throws -> T) rethrows -> T {
         userDepth += 1
         defer { userDepth -= 1 }
         return try body()
     }
 
-    /// A key or mouse event of the user's is about to be handled. What its handling changes
-    /// is the user's; that ends with the turn of the main thread the event is handled in.
-    public static func userInputArrived() {
-        userInputEvents += 1
-        DispatchQueue.main.async { MainActor.assumeIsolated { userInputEvents -= 1 } }
-    }
-
     /// The origin of what the running turn changes. `pending` is the origin of work that was
     /// started earlier and has not finished (nil: there is none).
     public static func origin(ofPendingWork pending: PaneViewChangeOrigin? = nil) -> PaneViewChangeOrigin {
-        resolve(automationTurn: automationDepth > 0, userTurn: userDepth > 0 || userInputEvents > 0,
+        resolve(automationTurn: automationDepth > 0, userTurn: userDepth > 0,
                 pending: pending, automationOperationUnfinished: hasUnfinishedAutomationOperation())
     }
 
-    /// An automation client's doing counts first: its turn, and what it started earlier. Then
-    /// the user's. A change that is nobody's is the client's while an operation it queued
-    /// has not finished.
+    /// An automation client's change takes precedence. Pending work keeps its origin even
+    /// while input is being handled. Ambient changes count as automation while a client's
+    /// operation is unfinished.
     public nonisolated static func resolve(automationTurn: Bool, userTurn: Bool, pending: PaneViewChangeOrigin?,
                                            automationOperationUnfinished: Bool) -> PaneViewChangeOrigin {
         if automationTurn || pending == .automation { return .automation }
-        if userTurn || pending == .user { return .user }
+        if pending == .user || (pending == nil && userTurn) { return .user }
         return automationOperationUnfinished ? .automation : .ambient
     }
 }

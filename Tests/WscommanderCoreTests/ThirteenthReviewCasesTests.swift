@@ -636,6 +636,20 @@ final class ThirteenthReviewPreviewProvenanceTests: XCTestCase {
     }
 
     @MainActor
+    func testBackgroundListingKeepsQuickViewPausedDuringUserInput() {
+        var provenance = PreviewProvenance()
+        provenance.record(.automation)
+
+        ViewChangeTurn.user {
+            provenance.record(ViewChangeTurn.origin(ofPendingWork: .ambient))
+            XCTAssertTrue(provenance.isPausedByAutomation)
+
+            provenance.record(ViewChangeTurn.origin())
+            XCTAssertFalse(provenance.isPausedByAutomation)
+        }
+    }
+
+    @MainActor
     func testATurnIsMarkedForWhatRunsInIt() {
         XCTAssertEqual(ViewChangeTurn.origin(), .ambient)
         ViewChangeTurn.automation {

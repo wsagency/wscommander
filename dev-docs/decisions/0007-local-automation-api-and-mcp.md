@@ -96,7 +96,6 @@ WS Commander takes no locks, and FTP and archive rewriting have no exclusive ope
 - *A copy out of an archive.* Nothing is removed, so the version is not compared: the copy holds what the archive contained when it was read.
 - *Operations the user starts in the app* are not checked against the protected locations.
 - *A file that changes under a cursor nobody moved.* The Quick View pane may show the entry under the cursor again when the pane is listed again. A file the user is previewing that another program rewrites, while no operation of a client's is unfinished, is shown as it is then.
-- *A change that is nobody's in the turn of a key or a click.* What a turn of the main thread changes in a pane is attributed to the turn: a listing that arrives by itself in the very turn in which a key press of the user's is handled counts as the user's, and resumes a paused preview.
 - *A profile that was never connected in this run of the app.* A client's request for it is refused (`notConnected`). An operation the user starts for it (a copy into a restored remote tab that still shows "disconnected") opens the session by itself, as before.
 
 **Temporary entries.** A staged name is only a name: another program, or another client of a server, can rename the entry away and put something else under it while the operation runs. So no temporary entry is removed, put back, or put in a destination's place because of its name alone (`StagedEntry`).

@@ -64,7 +64,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var quickViewItemIndex: Int?
     private var quickViewActivePaneIndex: Int?
     private var quickViewUpdateWork: DispatchWorkItem?
-    private var userInputMonitor: Any?
     private weak var packCompressionChoice: NSPopUpButton?
     private var toolbarTransferIndicators: [String: NSProgressIndicator] = [:]
 
@@ -186,7 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable]
         let savedFrame = NSRect(x: saved.windowX, y: saved.windowY, width: max(saved.windowWidth, 760), height: max(saved.windowHeight, 520))
         let contentRect = NSWindow.contentRect(forFrameRect: savedFrame, styleMask: styleMask)
-        window = NSWindow(contentRect: contentRect, styleMask: styleMask, backing: .buffered, defer: false)
+        window = CommanderWorkspaceWindow(contentRect: contentRect, styleMask: styleMask, backing: .buffered, defer: false)
         window.title = String(localized: "WS Commander")
         window.minSize = NSSize(width: 760, height: 520)
         window.delegate = self
@@ -227,13 +226,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         NSUpdateDynamicServices()
         installMenus()
         automationController = AutomationController(app: self, supportDirectory: support)
-        // Who changes a pane decides whether a preview the user opened follows it
-        // (`ViewChangeTurn`): a key or a click is the user's, for the turn it is handled in.
+        // Changes from a client's operation can move the cursor when a pane is refreshed.
         ViewChangeTurn.hasUnfinishedAutomationOperation = { [weak self] in self?.operationPresenter.hasUnfinishedAutomationOperation ?? false }
-        userInputMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
-            if event.window === self?.window { ViewChangeTurn.userInputArrived() }
-            return event
-        }
         automationController?.applySettings()
         presentPendingSettingsDiagnostic()
         presentPendingRemoteProfileStoreError()
@@ -2050,11 +2044,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     /// queued, the listing is that client's doing: what it wrote or removed may lie under the
     /// cursor now, and a preview the user opened does not follow it (`ViewChangeTurn`).
     private func refreshPanes(afterAutomationOperation: Bool) {
-        let refresh = { [self] in
-            leftPane.refresh()
-            rightPane.refresh()
-        }
-        if afterAutomationOperation { ViewChangeTurn.automation(refresh) } else { refresh() }
+        let origin: PaneViewChangeOrigin = afterAutomationOperation ? .automation : .ambient
+        leftPane.refresh(origin: origin)
+        rightPane.refresh(origin: origin)
     }
 
     func persistWorkspace() {
@@ -2261,6 +2253,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         commandMenuBuilder.menuItem(for: "navigation.hotlistMenu")?.submenu =
             hotlistMenuController.makeMenu(dispatcher: commandDispatcher)
         NSApplication.shared.mainMenu = main
+    }
+}
+
+@MainActor
+private final class CommanderWorkspaceWindow: NSWindow {
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown,
+             .leftMouseUp, .rightMouseUp, .otherMouseUp:
+            ViewChangeTurn.user { super.sendEvent(event) }
+        default:
+            super.sendEvent(event)
+        }
     }
 }
 

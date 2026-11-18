@@ -2648,9 +2648,28 @@ private final class AppKitSmoke {
         guard previewIsPaused() else {
             throw smokeFailure("The Quick View pane followed a cursor a client moved: \(String(describing: previewedName())), message “\(quickViewMessage()?.stringValue ?? "missing")”.")
         }
-        // The user presses an arrow key: the cursor is theirs again, and the preview follows it.
+        // An unrelated key and a background listing can be handled on the same main-loop turn.
         window.makeKeyAndOrderFront(nil)
         leftPane.focusTable()
+        guard let unrelatedKey = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+                                                  windowNumber: window.windowNumber, context: nil, characters: "\u{F716}",
+                                                  charactersIgnoringModifiers: "\u{F716}", isARepeat: false, keyCode: 80) else {
+            throw smokeFailure("The unrelated key event could not be made.")
+        }
+        let listingBefore = leftPane.listingSnapshot.generation
+        application.sendEvent(unrelatedKey)
+        leftPane.reveal(entryNamed: "a.txt", in: .local(listerFolder))
+        try await wait("the background listing to place its cursor") {
+            leftPane.listingSnapshot.generation > listingBefore && !leftPane.isListingInProgress
+                && leftPane.cursorEntry?.name == "a.txt"
+        }
+        guard leftPane.previewProvenance.isPausedByAutomation else {
+            throw smokeFailure("The background listing resumed Quick View after an unrelated key press.")
+        }
+        _ = try await value("pane.select", ["pane": "left", "mode": "replace", "names": ["b.html"]])
+        try await wait("the preview to stay paused before user navigation") { previewIsPaused() }
+
+        // The user presses an arrow key: the cursor is theirs again, and the preview follows it.
         let towardText = pageIndex > textIndex ? ("\u{F700}", UInt16(126)) : ("\u{F701}", UInt16(125))
         guard let arrow = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [.numericPad, .function], timestamp: 0,
                                            windowNumber: window.windowNumber, context: nil, characters: towardText.0,
@@ -2666,7 +2685,7 @@ private final class AppKitSmoke {
             throw smokeFailure("The user could not close the Quick View pane.")
         }
         try await wait("the Quick View pane to close") { quickViewPreview() == nil }
-        print("SMOKE ASSERT PASS: the Quick View pane the user opened paused when a client moved the cursor to an HTML file, also for a cursor placed by a client's listing, and followed the user's own arrow key again")
+        print("SMOKE ASSERT PASS: Quick View paused after client navigation, stayed paused through a background listing after an unrelated key press, and resumed after the user moved the cursor")
         _ = try await value("pane.navigate", ["pane": "left", "location": local(leftPath)])
         print("SMOKE ASSERT PASS: an HTML file a client moved to or reloaded in the Lister is shown as its source; Web, Preview, and Quick Look are refused through command.run; the user's Web mode is unchanged")
 
