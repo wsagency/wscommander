@@ -67,6 +67,9 @@ if [[ -n "$identity" ]]; then
         "CODE_SIGN_IDENTITY=$identity"
         "DEVELOPMENT_TEAM=$team_id"
     )
+    if [[ "$identity" == 'Developer ID Application: '* ]]; then
+        build_settings+=(OTHER_CODE_SIGN_FLAGS=--timestamp)
+    fi
 else
     printf 'WARNING: No Apple Development or Developer ID Application signing identity is available. This ad-hoc build will make macOS re-ask for folder access after every rebuild.\n' >&2
 fi
