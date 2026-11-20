@@ -213,6 +213,9 @@ enum WscommanderAppSmoke {
             setupPhaseStartedAt = Date()
             try runWorkspacePersistenceCoordinatorSmoke(home: home)
             try runPaneRestoreFallbackSmoke(home: home)
+            if requestedPhase == nil || requestedPhase == .paneStatus {
+                try runBackgroundListingStatusSmoke(home: home)
+            }
             try runOperationPresentationCoordinatorSmoke()
             print("SMOKE_SETUP_PHASE_DURATION name=coordinators seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
 
@@ -9664,6 +9667,67 @@ private func waitForSmokeCondition(_ message: String, seconds: TimeInterval = 10
     guard condition() else { throw smokeError(message) }
 }
 
+private struct SlowSmokeDirectoryListing: DirectoryListing {
+    var error: POSIXError.Code? = nil
+
+    func list(_ directory: URL) async throws -> [FileEntry] {
+        try await Task.sleep(for: .seconds(1))
+        if let error { throw POSIXError(error) }
+        return try await LocalDirectoryListing().list(directory)
+    }
+}
+
+@MainActor
+private func runBackgroundListingStatusSmoke(home: URL) throws {
+    let folder = home.appendingPathComponent("background-listing", isDirectory: true)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try Data("initial".utf8).write(to: folder.appendingPathComponent("initial.txt"))
+    let remote = RemotePaneLocationProvider(profiles: [])
+    let pane = PaneViewController(paneID: "background-listing", tabLocations: [.local(folder)],
+                                  activeTabIndex: 0, sort: .nameAscending, showHidden: false, recents: [],
+                                  router: PaneLocationRouter(remote: remote))
+    _ = pane.view
+    try waitForSmokeCondition("The initial background refresh fixture did not finish listing.") {
+        pane.listingSnapshot.generation > 0 && !pane.isListingInProgress
+    }
+    _ = pane.selectEntries(named: ["initial.txt"])
+    let generation = pane.listingSnapshot.generation
+    pane.router = PaneLocationRouter(local: LocalPaneLocationProvider(listing: SlowSmokeDirectoryListing()), remote: remote)
+    try Data("external".utf8).write(to: folder.appendingPathComponent("external.txt"))
+
+    try waitForSmokeCondition("The background listing did not start after an external change.") {
+        pane.isListingInProgress
+    }
+    guard pane.currentStatusText.hasPrefix("Selected"),
+          pane.currentStatusText.contains("1 of 1 files") else {
+        throw smokeError("A background listing replaced the selection summary: \(pane.currentStatusText)")
+    }
+    try waitForSmokeCondition("The background listing did not update the selection summary.") {
+        pane.listingSnapshot.generation > generation && !pane.isListingInProgress
+            && pane.currentStatusText.contains("1 of 2 files")
+    }
+
+    pane.router = PaneLocationRouter(local: LocalPaneLocationProvider(listing: SlowSmokeDirectoryListing(error: .EACCES)),
+                                     remote: remote)
+    try Data("denied".utf8).write(to: folder.appendingPathComponent("denied.txt"))
+    try waitForSmokeCondition("A background listing failure did not show its permission error.") {
+        !pane.isListingInProgress && pane.currentStatusText.contains(POSIXError(.EACCES).localizedDescription)
+    }
+    let permissionError = pane.currentStatusText
+    pane.router = PaneLocationRouter(local: LocalPaneLocationProvider(listing: SlowSmokeDirectoryListing()), remote: remote)
+    try Data("restored".utf8).write(to: folder.appendingPathComponent("restored.txt"))
+    try waitForSmokeCondition("The background retry after a permission error did not start.") { pane.isListingInProgress }
+    pane.updateStatus()
+    guard pane.currentStatusText == permissionError else {
+        throw smokeError("The background retry hid the last listing error: \(pane.currentStatusText)")
+    }
+    try waitForSmokeCondition("A successful background retry did not clear the permission error.") {
+        !pane.isListingInProgress && pane.currentStatusText.contains("1 of 4 files")
+    }
+    print("SMOKE ASSERT PASS: background listings preserve selection counts and permission errors until the next result")
+}
+
 /// Persists a workspace whose left tab points at a directory that is deleted before restore; the
 /// restored pane must land on the nearest surviving ancestor, while ordinary navigation to a missing
 /// folder must keep the pane where it was.
@@ -10739,6 +10803,24 @@ private func runNetworkConnectSmoke(home: URL) throws {
     let fixtureDirectory = home.appendingPathComponent("NetworkConnect", isDirectory: true)
     try FileManager.default.createDirectory(at: fixtureDirectory, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: fixtureDirectory) }
+    let share = fixtureDirectory.appendingPathComponent("Downloads", isDirectory: true)
+    let entry = PaneEntry(id: .local(share.path), reference: .local(share), name: "Downloads",
+                          kind: .directory, size: 0, modifiedAt: nil, networkVolumeLabel: "Kristijan-m5 SMB")
+    let presentation = FullPanePresentationAdapter()
+    presentation.render(PanePresentationSnapshot(
+        paneID: "network-label", location: .local(fixtureDirectory), entries: [entry], selectedIDs: [],
+        cursorID: nil, recursiveSizes: [:], branchPaths: [:], cutEntryIDs: [], settings: PanelSettings(),
+        mode: .full, isBranchView: false, rowHeight: 20, metadataValue: { _, _ in "" }
+    ))
+    let tableView = presentation.tableView
+    let nameColumn = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier("name"))
+    let cell = presentation.tableView(tableView, viewFor: nameColumn, row: 0) as? NSTableCellView
+    guard cell?.textField?.stringValue == "Downloads (Kristijan-m5 SMB)",
+          cell?.toolTip == cell?.textField?.stringValue,
+          presentation.tableView(tableView, typeSelectStringFor: nameColumn, row: 0) == "Downloads" else {
+        throw smokeError("The mounted share row did not show its server and protocol with its original name.")
+    }
+    print("SMOKE NETWORK ASSERT PASS: mounted share row shows server and protocol")
     let recentStore = RecentServersStore(fileURL: fixtureDirectory.appendingPathComponent("recent.json"))
     try recentStore.record(try NetworkServerAddress("smb://recent.example/"))
 

@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-import WscommanderCore
+@testable import WscommanderCore
 
 final class NetworkVolumesTests: XCTestCase {
     func testAddressParsingAndNormalization() throws {
@@ -123,6 +123,38 @@ final class NetworkVolumesTests: XCTestCase {
         })
     }
 
+    func testMountedVolumeLabelUsesTheServerAndProtocolWithoutCredentials() {
+        XCTAssertEqual(NetworkVolumeMounter.networkVolumeLabel(filesystemType: "smbfs",
+            source: "//account:password@Kristijan-m5._smb._tcp.local./Downloads"), "Kristijan-m5 SMB")
+        XCTAssertEqual(NetworkVolumeMounter.networkVolumeLabel(filesystemType: "afpfs",
+            source: "afp://user@Mac.local/Home"), "Mac AFP")
+        XCTAssertEqual(NetworkVolumeMounter.networkVolumeLabel(filesystemType: "nfs",
+            source: "nas.example:/exports/shared"), "nas.example NFS")
+        XCTAssertEqual(NetworkVolumeMounter.networkVolumeLabel(filesystemType: "nfs",
+            source: "2001:db8::1:/exports/shared"), "[2001:db8::1] NFS")
+        XCTAssertEqual(NetworkVolumeMounter.networkVolumeLabel(filesystemType: "webdav",
+            source: "https://storage.example/dav"), "storage.example WebDAV")
+        XCTAssertEqual(NetworkVolumeMounter.networkVolumeLabel(filesystemType: "smbfs",
+            source: ""), "SMB")
+        XCTAssertNil(NetworkVolumeMounter.networkVolumeLabel(filesystemType: "apfs",
+            source: "/dev/disk3s1"))
+    }
+
+    func testVolumesListingDecoratesTheMountWithoutChangingItsNameOrLocation() async throws {
+        let volumes = URL(fileURLWithPath: "/Volumes", isDirectory: true)
+        let downloads = volumes.appendingPathComponent("Downloads", isDirectory: true)
+        let provider = LocalPaneLocationProvider(listing: VolumeListFixture()) {
+            [downloads.path: "Kristijan-m5 SMB"]
+        }
+        let listing = try await provider.list(.local(volumes))
+        XCTAssertEqual(listing.entries.map(\.name), ["Downloads", "Downloads Backup"])
+        XCTAssertEqual(listing.entries.map(\.displayName), ["Downloads (Kristijan-m5 SMB)", "Downloads Backup"])
+        let share = try XCTUnwrap(listing.entries.first)
+        XCTAssertEqual(share.id, .local(downloads.path))
+        XCTAssertEqual(share.reference, .local(downloads))
+        XCTAssertEqual(provider.childLocation(for: share, in: .local(volumes)), .local(downloads))
+    }
+
     func testMountFailsWithoutUserInterface() async {
         let mounter = NetworkVolumeMounter()
         do {
@@ -170,6 +202,15 @@ final class NetworkVolumesTests: XCTestCase {
             if case .mountFailed = error { XCTFail("Mount cancellation timed out") }
         } catch {
             // NetFS may report a platform-specific cancellation status.
+        }
+    }
+}
+
+private struct VolumeListFixture: DirectoryListing {
+    func list(_ directory: URL) async throws -> [FileEntry] {
+        ["Downloads", "Downloads Backup"].map { name in
+            FileEntry(url: directory.appendingPathComponent(name, isDirectory: true),
+                      name: name, isDirectory: true, size: 0, modifiedAt: nil)
         }
     }
 }

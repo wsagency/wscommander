@@ -94,6 +94,11 @@ public struct NetworkVolumeInfo: Equatable, Sendable {
 }
 
 public actor NetworkVolumeMounter {
+    private static let protocolNames = [
+        "smbfs": "SMB", "cifs": "SMB", "afpfs": "AFP", "nfs": "NFS",
+        "webdav": "WebDAV", "webdavfs": "WebDAV", "sshfs": "SSHFS"
+    ]
+
     public init() {}
 
     public func mount(_ address: NetworkServerAddress, mountPoint: URL? = nil, allowUserInteraction: Bool) async throws -> [URL] {
@@ -142,9 +147,7 @@ public actor NetworkVolumeMounter {
             .volumeIsLocalKey, .volumeIsBrowsableKey, .volumeIsAutomountedKey,
             .volumeNameKey, .volumeURLForRemountingKey, .volumeTotalCapacityKey
         ]
-        let networkFileSystems: Set<String> = [
-            "smbfs", "afpfs", "nfs", "webdav", "webdavfs", "fuse", "fusefs", "macfuse", "sshfs", "cifs"
-        ]
+        let networkFileSystems = Set(protocolNames.keys).union(["fuse", "fusefs", "macfuse"])
         return (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? []).compactMap { url -> NetworkVolumeInfo? in
             guard let values = try? url.resourceValues(forKeys: Set(keys)),
                   values.volumeIsLocal == false,
@@ -167,6 +170,42 @@ public actor NetworkVolumeMounter {
                 capacity: values.volumeTotalCapacity.map(Int64.init)
             )
         }
+    }
+
+    /// The kernel's cached mount table supplies labels even when accessing a share would fail.
+    static func mountedNetworkVolumeLabels() -> [String: String] {
+        var mounts: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&mounts, MNT_NOWAIT)
+        guard let mounts else { return [:] }
+        defer { free(mounts) }
+        var labels: [String: String] = [:]
+        for var mount in UnsafeBufferPointer(start: mounts, count: Int(count))
+            where mount.f_flags & UInt32(MNT_LOCAL) == 0 {
+            let path = withUnsafeBytes(of: &mount.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            guard path.hasPrefix("/Volumes/") else { continue }
+            let type = withUnsafeBytes(of: &mount.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            let source = withUnsafeBytes(of: &mount.f_mntfromname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+            labels[path] = networkVolumeLabel(filesystemType: type, source: source)
+        }
+        return labels
+    }
+
+    static func networkVolumeLabel(filesystemType: String, source: String) -> String? {
+        guard let protocolName = protocolNames[filesystemType] else { return nil }
+        var address = source
+        // NFS and SSHFS can report `server:/export` instead of a URL.
+        if !source.hasPrefix("//"), !source.contains("://"), let separator = source.range(of: ":/") {
+            let server = source[..<separator.lowerBound]
+            let needsBrackets = filesystemType == "nfs" && server.contains(":") && !server.hasPrefix("[")
+            address = needsBrackets ? "//[\(server)]" : "//\(server)"
+        }
+        guard var host = URLComponents(string: address)?.host?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !host.isEmpty, host.rangeOfCharacter(from: .controlCharacters) == nil else { return protocolName }
+        let suffixes = ["._smb._tcp.local", "._afpovertcp._tcp.local", ".local"]
+        if let suffix = suffixes.first(where: { host.lowercased().hasSuffix($0) }) {
+            host.removeLast(suffix.count)
+        }
+        return host.isEmpty ? protocolName : "\(host) \(protocolName)"
     }
 }
 

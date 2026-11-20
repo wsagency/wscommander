@@ -720,7 +720,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             let size = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
             guard let self, !Task.isCancelled, size >= 0, request == self.recursiveSizeRequest else { return }
             self.recursiveSizes[entry.id] = size
-            self.updateVisibleRows(origin: .ambient)
+            self.updateVisibleRows(origin: .ambient, showsProgress: false)
         }
     }
 
@@ -799,7 +799,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 guard let self, let row = self.visibleEntries.firstIndex(where: { $0.id == id }) else { return }
                 if let sortColumn = PaneVisibleRows.metadataSortColumn(for: self.sort),
                    values[sortColumn] != nil {
-                    self.updateVisibleRows(origin: .ambient)
+                    self.updateVisibleRows(origin: .ambient, showsProgress: false)
                 } else {
                     self.table.reloadData(forRowIndexes: IndexSet(integer: row),
                                           columnIndexes: IndexSet(integersIn: 0..<self.table.numberOfColumns))
@@ -1184,7 +1184,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         focusTable()
     }
 
-    func updateVisibleRows(origin: PaneViewChangeOrigin? = nil) {
+    func updateVisibleRows(origin: PaneViewChangeOrigin? = nil, showsProgress: Bool = true) {
         guard !isUpdatingVisibleRows else { return }
         let origin = ViewChangeTurn.origin(ofPendingWork: pendingAutomationOrigin ?? origin)
         pendingChangeOrigin = origin
@@ -1216,7 +1216,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         if !branchViewAdapter.isActive && (sourceEntries.count >= 1_000 || PaneVisibleRows.metadataSortColumn(for: sort) != nil) {
             let task = Task.detached(priority: .userInitiated) { PaneVisibleRows.prepare(input) }
             visibleRowsTask = task
-            status.stringValue = String(localized: "Preparing view…")
+            if showsProgress { displayStatus(String(localized: "Preparing view…")) }
             Task { @MainActor [weak self] in
                 let prepared = await task.value
                 guard let self, self.visibleRowsRequestID == requestID else { return }
@@ -1330,12 +1330,16 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         } ?? message
     }
 
+    private func displayStatus(_ text: String, toolTip: String? = nil) {
+        if status.stringValue != text { status.stringValue = text }
+        if status.toolTip != toolTip { status.toolTip = toolTip }
+    }
+
     func updateStatus() {
-        if let listingError { status.stringValue = listingError; status.toolTip = nil; return }
+        if let listingError { displayStatus(listingError); return }
         let summary = PaneStatusModel.summary(visible: visibleStatistics, selected: selectedStatistics,
                                               sizeFormat: panelSettings.sizeFormat, branch: branchViewAdapter.status)
-        status.stringValue = statusText(from: summary)
-        status.toolTip = summary.toolTip
+        displayStatus(statusText(from: summary), toolTip: summary.toolTip)
     }
 
     func selectGroup(pattern: String, selecting: Bool) {
@@ -1505,18 +1509,15 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             guard let self,
                   self.watchRefreshToken == token,
                   self.watchState.isCurrent(token),
-                  let batch = self.watchState.takePending(for: token) else { return }
+                  self.watchState.takePending(for: token) != nil else { return }
             self.watchRefreshTask = nil
             self.watchRefreshToken = nil
-            let message = batch.requiresFullReconciliation
-                ? String(localized: "Filesystem events were dropped; rebuilding the complete directory listing…", comment: "Pane status while rebuilding after dropped events.")
-                : String(localized: "Directory changed; reconciling…", comment: "Pane status while reconciling a directory change.")
-            self.loadDirectory(statusMessage: message, origin: .ambient)
+            self.loadDirectory(origin: .ambient, showsProgress: false)
         }
     }
 
-    private func loadDirectory(using plan: NavigationPlan? = nil, statusMessage: String? = nil,
-                               selecting selectionName: String? = nil, origin: PaneViewChangeOrigin? = nil) {
+    private func loadDirectory(using plan: NavigationPlan? = nil, selecting selectionName: String? = nil,
+                               origin: PaneViewChangeOrigin? = nil, showsProgress: Bool = true) {
         let inheritedOrigin = plan == nil ? pendingAutomationOrigin : nil
         let origin = ViewChangeTurn.origin(ofPendingWork: inheritedOrigin ?? origin)
         pendingChangeOrigin = origin
@@ -1548,9 +1549,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         generation = request
         metadataLoader.invalidateRequests()
         let destination = listingRequest.destination
-        listingError = nil
+        if showsProgress { listingError = nil }
         refreshVolumeCapacity(for: destination)
-        status.stringValue = statusMessage ?? (isNavigation ? String(localized: "Loading \(router.displayString(for: destination))…", comment: "Pane status while a listing loads.") : String(localized: "Loading…", comment: "Pane status while a listing loads."))
+        if showsProgress {
+            let loading = isNavigation
+                ? String(localized: "Loading \(router.displayString(for: destination))…", comment: "Pane status while a listing loads.")
+                : String(localized: "Loading…", comment: "Pane status while a listing loads.")
+            displayStatus(loading)
+        }
         listingTask = Task { [weak self] in
             guard let self else { return }
             let interval = signposter.beginInterval("Directory Listing")
@@ -1565,7 +1571,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                     self.listingRequest = nil
                     sourceEntries = []
                     currentCapabilities = []
-                    updateVisibleRows(origin: origin)
+                    updateVisibleRows(origin: origin, showsProgress: showsProgress)
                     setStatus(connectionState.message)
                     let shouldPrompt = promptRemoteOnListing
                     promptRemoteOnListing = false
@@ -1584,6 +1590,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                     self.listingRequest = nil
                     return
                 }
+                listingError = nil
                 let didChangeLocation = listingModel.navigation.location != tabs.activeNavigation.location
                 tabs.activeNavigation = listingModel.navigation
                 if didChangeLocation { filterField.stringValue = "" }
@@ -1603,7 +1610,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }
                 if let name = listingRequest.cursorTargetName { pendingSelection = PendingSelection(name: name, origin: origin) }
-                updateVisibleRows(origin: origin)
+                updateVisibleRows(origin: origin, showsProgress: showsProgress)
             } catch is CancellationError {
                 guard generation == request else { return }
                 isListing = false

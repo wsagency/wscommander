@@ -288,14 +288,16 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
         self.entryID = entry.id
         self.paneID = paneID
         entryName = entry.name
-        titleLabel.stringValue = entry.name
+        let displayName = entry.displayName
+        titleLabel.stringValue = displayName
+        view.toolTip = entry.networkVolumeLabel == nil ? nil : displayName
         stack.orientation = mode == .thumbnails ? .vertical : .horizontal
         stack.alignment = mode == .thumbnails ? .centerX : .centerY
         stack.spacing = mode == .thumbnails ? 6 : 4
         thumbnailImageView.isHidden = mode == .brief
         titleLabel.maximumNumberOfLines = mode == .brief ? 1 : 2
         titleLabel.alignment = mode == .thumbnails ? .center : .left
-        titleLabel.setAccessibilityLabel(entry.name)
+        titleLabel.setAccessibilityLabel(displayName)
         thumbnailImageView.setAccessibilityLabel(String(localized: "Icon for \(entry.name)"))
         thumbnailImageView.setAccessibilityIdentifier("thumbnail-icon-\(paneID)-\(entry.name)")
         let icon: String

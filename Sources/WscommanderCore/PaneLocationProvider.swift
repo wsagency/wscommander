@@ -37,11 +37,18 @@ public struct PaneEntry: Sendable, Identifiable {
     public let size: UInt64?
     public let modifiedAt: Date?
     public let attributes: String?
+    public let networkVolumeLabel: String?
+
+    public var displayName: String {
+        guard let networkVolumeLabel else { return name }
+        return String.localizedStringWithFormat(String(localized: "%1$@ (%2$@)", bundle: .main), name, networkVolumeLabel)
+    }
 
     public init(id: PaneEntryID, reference: PaneEntryReference, name: String, kind: PaneEntryKind,
-                size: UInt64?, modifiedAt: Date?, attributes: String? = nil) {
+                size: UInt64?, modifiedAt: Date?, attributes: String? = nil, networkVolumeLabel: String? = nil) {
         self.id = id; self.reference = reference; self.name = name; self.kind = kind
         self.size = size; self.modifiedAt = modifiedAt; self.attributes = attributes
+        self.networkVolumeLabel = networkVolumeLabel
     }
 }
 
@@ -76,16 +83,28 @@ public protocol PaneLocationProvider: Sendable {
 
 public struct LocalPaneLocationProvider: PaneLocationProvider {
     private let listing: any DirectoryListing
-    public init(listing: any DirectoryListing = LocalDirectoryListing()) { self.listing = listing }
+    private let mountedNetworkVolumeLabels: @Sendable () -> [String: String]
+
+    public init(listing: any DirectoryListing = LocalDirectoryListing()) {
+        self.init(listing: listing, mountedNetworkVolumeLabels: NetworkVolumeMounter.mountedNetworkVolumeLabels)
+    }
+
+    init(listing: any DirectoryListing, mountedNetworkVolumeLabels: @escaping @Sendable () -> [String: String]) {
+        self.listing = listing
+        self.mountedNetworkVolumeLabels = mountedNetworkVolumeLabels
+    }
+
     public func supports(_ location: PaneLocation) -> Bool { if case .local = location { true } else { false } }
     public func list(_ location: PaneLocation) async throws -> PaneListing {
         guard case .local(let url) = location else { throw NavigationError.notAFileURL }
+        let networkLabels = url.standardizedFileURL.path == "/Volumes" ? mountedNetworkVolumeLabels() : [:]
         let entries = try await listing.list(url).map { item in
             let reference = PaneEntryReference.local(item.url)
-            let id = PaneEntryID.local(item.url.standardizedFileURL.path)
+            let path = item.url.standardizedFileURL.path
             let kind: PaneEntryKind = item.attributes.contains("l") ? .symbolicLink : (item.isDirectory ? .directory : .file)
-            return PaneEntry(id: id, reference: reference, name: item.name, kind: kind,
-                             size: item.size >= 0 ? UInt64(item.size) : nil, modifiedAt: item.modifiedAt, attributes: item.attributes)
+            return PaneEntry(id: .local(path), reference: reference, name: item.name, kind: kind,
+                             size: item.size >= 0 ? UInt64(item.size) : nil, modifiedAt: item.modifiedAt,
+                             attributes: item.attributes, networkVolumeLabel: networkLabels[path])
         }
         return PaneListing(entries: entries, capabilities: .localWritable)
     }

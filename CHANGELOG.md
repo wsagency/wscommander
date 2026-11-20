@@ -3,6 +3,8 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Background directory refreshes keep the pane status visible while the listing loads. A background retry keeps any existing error visible until the listing succeeds.
+- Mounted network shares in `/Volumes` show their server and protocol alongside the volume name, for example `Downloads (Kristijan-m5 SMB)`.
 - Quick View stays paused when a background listing moves the cursor during an unrelated key press. Moving or selecting an entry yourself resumes the preview.
 - API archive extraction now checks the destination volume's free space before copying a staged file into place. That copy counts toward the same budget until the write finishes, including when filesystem clones are disabled.
 - Thirteenth review, and a decision about uploads to FTP and SFTP servers. **Uploads:** until now every upload to a server without checksum commands, which includes OpenSSH's SFTP server, was read back before it was put in place, so each file was transferred twice. What is checked now depends on the server and on what the upload does, in the app and through the automation API alike:

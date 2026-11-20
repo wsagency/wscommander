@@ -308,7 +308,9 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         }()
         switch columnID.rawValue {
         case "name":
-            cell.textField?.stringValue = entry.name
+            let displayName = entry.displayName
+            cell.textField?.stringValue = displayName
+            cell.toolTip = entry.networkVolumeLabel == nil ? nil : displayName
             cell.textField?.font = regularRowFont
             if snapshot.settings.iconsEnabled {
                 if entry.name == ".." { cell.imageView?.image = NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: String(localized: "Parent folder")) }
@@ -358,7 +360,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             let kind = String(localized: entry.isDirectory ? "Folder" : "File")
             let marked = String(localized: snapshot.selectedIDs.contains(entry.id) ? "Marked" : "Not marked")
             cell.setAccessibilityLabel(String.localizedStringWithFormat(
-                String(localized: "%1$@, %2$@, %3$@"), entry.name, kind, marked
+                String(localized: "%1$@, %2$@, %3$@"), cell.textField?.stringValue ?? entry.name, kind, marked
             ))
         } else {
             let columnTitle = tableColumn?.title ?? columnID.rawValue
