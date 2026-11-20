@@ -133,7 +133,9 @@ xcodebuild build \
 
 Release signing enables Hardened Runtime. Developer ID builds also receive an Apple secure timestamp for notarization.
 
-The app icon is drawn by `swift Scripts/generate-app-icon.swift`, which rewrites every size in `Sources/WscommanderApp/Assets.xcassets/AppIcon.appiconset`. Edit the script rather than the PNGs, then commit the regenerated images.
+Run `swift Scripts/generate-app-icon.swift` to regenerate the brushed-metal app icon in `Sources/WscommanderApp/Assets.xcassets/AppIcon.appiconset`. Edit the generator and commit the regenerated PNGs.
+
+The generator also accepts an output directory and a finish (`glass-white`, `glass-dark`, `glass-red`, or `glass-blue`). For example, `swift Scripts/generate-app-icon.swift build/GlassBlue.appiconset glass-blue` exports the blue glass icon.
 
 ## Stable local signing and file access
 
