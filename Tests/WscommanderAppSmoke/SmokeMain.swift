@@ -10820,6 +10820,9 @@ private func runNetworkConnectSmoke(home: URL) throws {
           presentation.tableView(tableView, typeSelectStringFor: nameColumn, row: 0) == "Downloads" else {
         throw smokeError("The mounted share row did not show its server and protocol with its original name.")
     }
+    guard cell?.imageView?.image?.accessibilityDescription == String(localized: "Network volume") else {
+        throw smokeError("The mounted share row did not use the network volume icon.")
+    }
     print("SMOKE NETWORK ASSERT PASS: mounted share row shows server and protocol")
     let recentStore = RecentServersStore(fileURL: fixtureDirectory.appendingPathComponent("recent.json"))
     try recentStore.record(try NetworkServerAddress("smb://recent.example/"))

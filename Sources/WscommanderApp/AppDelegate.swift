@@ -560,11 +560,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func mountedNetworkVolume(containing location: PaneLocation) -> NetworkVolumeInfo? {
         guard case .local(let url) = location else { return nil }
-        let path = url.standardizedFileURL.path
-        return NetworkVolumeMounter.mountedNetworkVolumes().first { volume in
-            let root = volume.url.standardizedFileURL.path
-            return path == root || path.hasPrefix(root == "/" ? "/" : root + "/")
-        }
+        return MountedVolume.containing(url, among: NetworkVolumeMounter.mountedVolumes())?.networkVolume
     }
 
     func disconnectNetworkVolume() {

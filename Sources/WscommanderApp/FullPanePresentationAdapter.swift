@@ -1,4 +1,5 @@
 import AppKit
+import UniformTypeIdentifiers
 import WscommanderCore
 
 @MainActor
@@ -45,6 +46,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     private var snapshot: PanePresentationSnapshot?
+    private var mountedVolumes: [MountedVolume] = []
     private var configuredPaneID: String?
     private var configuredLocation: PaneLocation?
     private var configuredColumns: [PaneColumn] = []
@@ -83,6 +85,11 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
 
     func render(_ snapshot: PanePresentationSnapshot) {
         self.snapshot = snapshot
+        if case .local = snapshot.location {
+            mountedVolumes = NetworkVolumeMounter.mountedVolumes()
+        } else {
+            mountedVolumes = []
+        }
         let size = CGFloat(snapshot.settings.fontSize)
         regularRowFont = snapshot.settings.fontName == "system"
             ? .systemFont(ofSize: size)
@@ -312,14 +319,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             cell.textField?.stringValue = displayName
             cell.toolTip = entry.networkVolumeLabel == nil ? nil : displayName
             cell.textField?.font = regularRowFont
-            if snapshot.settings.iconsEnabled {
-                if entry.name == ".." { cell.imageView?.image = NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: String(localized: "Parent folder")) }
-                else if case .local(let url) = entry.reference { cell.imageView?.image = NSWorkspace.shared.icon(forFile: url.path) }
-                else if case .archive = entry.reference { cell.imageView?.image = NSImage(systemSymbolName: "archivebox", accessibilityDescription: String(localized: "Archive entry")) }
-                else { cell.imageView?.image = NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Remote entry")) }
-            } else {
-                cell.imageView?.image = nil
-            }
+            cell.imageView?.image = snapshot.settings.iconsEnabled ? icon(for: entry) : nil
             cell.imageView?.isHidden = !snapshot.settings.iconsEnabled
         case "extension":
             cell.textField?.stringValue = entry.isDirectory ? "" : URL(fileURLWithPath: entry.name).pathExtension
@@ -369,6 +369,33 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             ))
         }
         return cell
+    }
+
+    private func icon(for entry: PaneEntry) -> NSImage? {
+        if entry.name == ".." {
+            return NSImage(systemSymbolName: "arrow.turn.up.left", accessibilityDescription: String(localized: "Parent folder"))
+        }
+        switch entry.reference {
+        case .local(let url):
+            if entry.networkVolumeLabel != nil {
+                return NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Network volume"))
+            }
+            // A per-file icon lookup can read custom icon metadata over the network.
+            guard MountedVolume.containing(url, among: mountedVolumes)?.isLocal == false else {
+                return NSWorkspace.shared.icon(forFile: url.path)
+            }
+            let type: UTType
+            switch entry.kind {
+            case .directory: type = .folder
+            case .symbolicLink: type = .symbolicLink
+            case .file: type = UTType(filenameExtension: url.pathExtension) ?? .data
+            }
+            return NSWorkspace.shared.icon(for: type)
+        case .archive:
+            return NSImage(systemSymbolName: "archivebox", accessibilityDescription: String(localized: "Archive entry"))
+        case .remote:
+            return NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Remote entry"))
+        }
     }
 
     private func finderTagText(_ value: String) -> NSAttributedString {

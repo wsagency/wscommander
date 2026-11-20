@@ -140,6 +140,28 @@ final class NetworkVolumesTests: XCTestCase {
             source: "/dev/disk3s1"))
     }
 
+    func testMountedServerURLKeepsSharePathWithoutCredentials() {
+        XCTAssertEqual(NetworkVolumeMounter.networkServerURL(filesystemType: "smbfs",
+            source: "//account:password@server.example/Shared%20Folder?secret=value#fragment")?.absoluteString,
+            "smb://server.example/Shared%20Folder")
+        XCTAssertEqual(NetworkVolumeMounter.networkServerURL(filesystemType: "nfs",
+            source: "2001:db8::1:/exports/shared")?.absoluteString, "nfs://[2001:db8::1]/exports/shared")
+    }
+
+    func testFindEnclosingMountUsesPathComponentsAndPrefersDeepestMount() {
+        func mount(_ path: String, isLocal: Bool) -> MountedVolume {
+            MountedVolume(url: URL(fileURLWithPath: path, isDirectory: true), isLocal: isLocal,
+                          isBrowsable: true, availableCapacity: nil, networkVolume: nil, networkLabel: nil)
+        }
+        let root = mount("/", isLocal: true)
+        let share = mount("/Volumes/Home", isLocal: false)
+        let nested = mount("/Volumes/Home/local", isLocal: true)
+        let volumes = [root, nested, share]
+        XCTAssertEqual(MountedVolume.containing(URL(fileURLWithPath: "/Volumes/Home/Documents"), among: volumes)?.url, share.url)
+        XCTAssertEqual(MountedVolume.containing(URL(fileURLWithPath: "/Volumes/Home Backup"), among: volumes)?.url, root.url)
+        XCTAssertEqual(MountedVolume.containing(URL(fileURLWithPath: "/Volumes/Home/local/pictures"), among: volumes)?.url, nested.url)
+    }
+
     func testVolumesListingDecoratesTheMountWithoutChangingItsNameOrLocation() async throws {
         let volumes = URL(fileURLWithPath: "/Volumes", isDirectory: true)
         let downloads = volumes.appendingPathComponent("Downloads", isDirectory: true)

@@ -12,9 +12,6 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     private var recentLocations: [PaneLocation] = []
     private var sizeFormat: FileSizeFormat = .dynamic
     private var displayString: ((PaneLocation) -> String)?
-    private var mountedNetworkVolumes: [NetworkVolumeInfo] = []
-    private var mountedNetworkVolumesTask: Task<Void, Never>?
-    private var needsMountedNetworkVolumesRefresh = false
 
     init(paneID: String) {
         super.init()
@@ -40,7 +37,11 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === control.menu else { return }
         isMenuOpen = true
-        refreshMountedNetworkVolumes()
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === control.menu, !isMenuOpen else { return }
+        rebuildMenu()
     }
 
     func menuDidClose(_ menu: NSMenu) {
@@ -60,44 +61,23 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         }
     }
 
-    private func refreshMountedNetworkVolumes() {
-        guard mountedNetworkVolumesTask == nil else {
-            needsMountedNetworkVolumesRefresh = true
-            return
-        }
-        mountedNetworkVolumesTask = Task { [weak self] in
-            let volumes = await Task.detached(priority: .utility) {
-                NetworkVolumeMounter.mountedNetworkVolumes()
-            }.value
-            guard let self else { return }
-            mountedNetworkVolumes = volumes
-            let shouldRefreshAgain = needsMountedNetworkVolumesRefresh
-            needsMountedNetworkVolumesRefresh = false
-            mountedNetworkVolumesTask = nil
-            rebuildMenu()
-            if shouldRefreshAgain { refreshMountedNetworkVolumes() }
-        }
-    }
-
     private func rebuildMenu() {
         guard let location, let displayString else { return }
         control.removeAllItems()
         let display = displayString(location)
+        let volumes: [MountedVolume]
         let currentTitle: String
         let currentImage: NSImage?
         let currentNetworkVolume: NetworkVolumeInfo?
         if case .local(let url) = location {
-            let mounted = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
-            let volume = mounted
-                .filter { isPath(url, inside: $0) }
-                .max { $0.standardizedFileURL.path.count < $1.standardizedFileURL.path.count } ?? url
-            let values = try? volume.resourceValues(forKeys: [.volumeNameKey])
-            currentTitle = values?.volumeName ?? volume.lastPathComponent
-            currentNetworkVolume = networkVolume(containing: url)
-            currentImage = currentNetworkVolume == nil
-                ? NSWorkspace.shared.icon(forFile: volume.path)
-                : NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Network volume"))
+            volumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
+            let volume = MountedVolume.containing(url, among: volumes)
+            currentTitle = volume.map(volumeName) ?? url.lastPathComponent
+            currentImage = volume.flatMap(volumeIcon)
+                ?? NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+            currentNetworkVolume = volume?.networkVolume
         } else {
+            volumes = []
             currentTitle = display
             currentNetworkVolume = nil
             let imageName: String
@@ -123,18 +103,19 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         }
         if case .local = location {
             control.menu?.addItem(.separator())
-            let home = addMenuItem(title: String(localized: "Home"), location: .local(FileManager.default.homeDirectoryForCurrentUser))
-            home.image = NSWorkspace.shared.icon(forFile: FileManager.default.homeDirectoryForCurrentUser.path)
-            let networkPaths = Set(mountedNetworkVolumes.map { $0.url.standardizedFileURL.path })
-            let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeNameKey, .volumeAvailableCapacityKey], options: [.skipHiddenVolumes]) ?? []
-            for volume in volumes where !networkPaths.contains(volume.standardizedFileURL.path) {
-                let capacity = try? volume.resourceValues(forKeys: [.volumeNameKey, .volumeAvailableCapacityKey])
-                let available = capacity?.volumeAvailableCapacity.map { PaneStatusModel.formatSize(Int64($0), format: sizeFormat) } ?? "?"
-                let name = capacity?.volumeName ?? volume.lastPathComponent
+            let homeURL = FileManager.default.homeDirectoryForCurrentUser
+            let home = addMenuItem(title: String(localized: "Home"), location: .local(homeURL))
+            home.image = MountedVolume.containing(homeURL, among: volumes)?.isLocal == true
+                ? NSWorkspace.shared.icon(forFile: homeURL.path)
+                : NSImage(systemSymbolName: "house", accessibilityDescription: nil)
+            for volume in volumes where volume.networkVolume == nil {
+                let available = volume.availableCapacity.map { PaneStatusModel.formatSize($0, format: sizeFormat) } ?? "?"
+                let name = volumeName(volume)
                 let title = String.localizedStringWithFormat(String(localized: "%@ · %@ free"), name, available)
-                let item = addMenuItem(title: title, location: .local(volume))
-                item.image = NSWorkspace.shared.icon(forFile: volume.path)
+                let item = addMenuItem(title: title, location: .local(volume.url))
+                item.image = volumeIcon(volume)
             }
+            let mountedNetworkVolumes = volumes.compactMap(\.networkVolume)
             if !mountedNetworkVolumes.isEmpty {
                 control.menu?.addItem(.separator())
                 let networkHeader = NSMenuItem(title: String(localized: "Network Volumes"), action: nil, keyEquivalent: "")
@@ -142,22 +123,25 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 control.menu?.addItem(networkHeader)
                 for volume in mountedNetworkVolumes {
                     let item = addMenuItem(title: volume.name, location: .local(volume.url))
-                    item.image = NSWorkspace.shared.icon(forFile: volume.url.path)
+                    item.image = networkIcon
                     item.toolTip = volume.serverURL?.absoluteString ?? volume.url.path
                 }
             }
         }
     }
 
-    private func networkVolume(containing url: URL) -> NetworkVolumeInfo? {
-        mountedNetworkVolumes
-            .filter { isPath(url, inside: $0.url) }
-            .max { $0.url.standardizedFileURL.path.count < $1.url.standardizedFileURL.path.count }
+    private var networkIcon: NSImage? {
+        NSImage(systemSymbolName: "network", accessibilityDescription: String(localized: "Network volume"))
     }
-    private func isPath(_ location: URL, inside root: URL) -> Bool {
-        let path = location.standardizedFileURL.path
-        let rootPath = root.standardizedFileURL.path
-        return path == rootPath || path.hasPrefix(rootPath == "/" ? "/" : rootPath + "/")
+
+    private func volumeName(_ volume: MountedVolume) -> String {
+        guard volume.isLocal else { return volume.networkVolume?.name ?? volume.url.lastPathComponent }
+        let values = try? volume.url.resourceValues(forKeys: [.volumeNameKey])
+        return values?.volumeName ?? volume.url.lastPathComponent
+    }
+
+    private func volumeIcon(_ volume: MountedVolume) -> NSImage? {
+        volume.isLocal ? NSWorkspace.shared.icon(forFile: volume.url.path) : networkIcon
     }
 
     @discardableResult

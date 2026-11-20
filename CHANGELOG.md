@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Browsing mounted network shares uses file-type icons and reads the volume menu from macOS's cached mount table to keep server metadata requests out of pane rendering.
 - Background directory refreshes keep the pane status visible while the listing loads. A background retry keeps any existing error visible until the listing succeeds.
 - Mounted network shares in `/Volumes` show their server and protocol alongside the volume name, for example `Downloads (Kristijan-m5 SMB)`.
 - Quick View stays paused when a background listing moves the cursor during an unrelated key press. Moving or selecting an entry yourself resumes the preview.

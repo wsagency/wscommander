@@ -93,11 +93,29 @@ public struct NetworkVolumeInfo: Equatable, Sendable {
     public let capacity: Int64?
 }
 
+public struct MountedVolume: Sendable {
+    public let url: URL
+    public let isLocal: Bool
+    public let isBrowsable: Bool
+    public let availableCapacity: Int64?
+    public let networkVolume: NetworkVolumeInfo?
+    let networkLabel: String?
+
+    public static func containing(_ url: URL, among volumes: [Self]) -> Self? {
+        let path = url.standardizedFileURL.path
+        return volumes.lazy.filter { volume in
+            let root = volume.url.path
+            return root == "/" || path == root || path.hasPrefix(root + "/")
+        }.max { $0.url.path.count < $1.url.path.count }
+    }
+}
+
 public actor NetworkVolumeMounter {
     private static let protocolNames = [
         "smbfs": "SMB", "cifs": "SMB", "afpfs": "AFP", "nfs": "NFS",
         "webdav": "WebDAV", "webdavfs": "WebDAV", "sshfs": "SSHFS"
     ]
+    private static let networkFileSystems = Set(protocolNames.keys).union(["fuse", "fusefs", "macfuse"])
 
     public init() {}
 
@@ -143,69 +161,100 @@ public actor NetworkVolumeMounter {
     }
 
     public static func mountedNetworkVolumes() -> [NetworkVolumeInfo] {
-        let keys: [URLResourceKey] = [
-            .volumeIsLocalKey, .volumeIsBrowsableKey, .volumeIsAutomountedKey,
-            .volumeNameKey, .volumeURLForRemountingKey, .volumeTotalCapacityKey
-        ]
-        let networkFileSystems = Set(protocolNames.keys).union(["fuse", "fusefs", "macfuse"])
-        return (FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: keys, options: []) ?? []).compactMap { url -> NetworkVolumeInfo? in
-            guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                  values.volumeIsLocal == false,
-                  values.volumeIsBrowsable != false,
-                  values.volumeIsAutomounted != true else { return nil }
-            var filesystem = statfs()
-            guard statfs(url.path, &filesystem) == 0 else { return nil }
-            let filesystemNameSize = MemoryLayout.size(ofValue: filesystem.f_fstypename)
-            let filesystemType = withUnsafePointer(to: &filesystem.f_fstypename) { pointer in
-                pointer.withMemoryRebound(to: CChar.self, capacity: filesystemNameSize) {
-                    String(cString: $0)
+        mountedVolumes().compactMap(\.networkVolume)
+    }
+
+    /// Read the kernel's cached mount table without asking any mounted server for metadata.
+    public static func mountedVolumes() -> [MountedVolume] {
+        var mounts: UnsafeMutablePointer<statfs>?
+        let count = getmntinfo_r_np(&mounts, MNT_NOWAIT)
+        guard let mounts else { return [] }
+        defer { free(mounts) }
+        return UnsafeBufferPointer(start: mounts, count: Int(count)).compactMap { mount in
+            let path = mountString(mount.f_mntonname)
+            guard path.hasPrefix("/") else { return nil }
+            let url = URL(fileURLWithPath: path, isDirectory: true)
+            let isLocal = mount.f_flags & UInt32(MNT_LOCAL) != 0
+            let isBrowsable = mount.f_flags & UInt32(bitPattern: MNT_DONTBROWSE) == 0
+            let blockSize = UInt64(mount.f_bsize)
+            let available = mount.f_blocks == 0 ? nil : capacity(blocks: mount.f_bavail, blockSize: blockSize)
+            var networkVolume: NetworkVolumeInfo?
+            var networkLabel: String?
+            if !isLocal {
+                let type = mountString(mount.f_fstypename)
+                let source = mountString(mount.f_mntfromname)
+                networkLabel = networkVolumeLabel(filesystemType: type, source: source)
+                if isBrowsable, mount.f_flags & UInt32(bitPattern: MNT_AUTOMOUNTED) == 0,
+                   networkFileSystems.contains(type) {
+                    let total = mount.f_blocks == 0 ? nil : capacity(blocks: mount.f_blocks, blockSize: blockSize)
+                    networkVolume = NetworkVolumeInfo(name: url.lastPathComponent, url: url,
+                                                      serverURL: networkServerURL(filesystemType: type, source: source),
+                                                      capacity: total)
                 }
             }
-            guard networkFileSystems.contains(filesystemType),
-                  filesystem.f_flags & UInt32(bitPattern: MNT_AUTOMOUNTED | MNT_DONTBROWSE) == 0 else { return nil }
-            return NetworkVolumeInfo(
-                name: values.volumeName ?? url.lastPathComponent,
-                url: url,
-                serverURL: values.volumeURLForRemounting,
-                capacity: values.volumeTotalCapacity.map(Int64.init)
-            )
+            return MountedVolume(url: url, isLocal: isLocal, isBrowsable: isBrowsable,
+                                 availableCapacity: available, networkVolume: networkVolume, networkLabel: networkLabel)
         }
     }
 
-    /// The kernel's cached mount table supplies labels even when accessing a share would fail.
     static func mountedNetworkVolumeLabels() -> [String: String] {
-        var mounts: UnsafeMutablePointer<statfs>?
-        let count = getmntinfo_r_np(&mounts, MNT_NOWAIT)
-        guard let mounts else { return [:] }
-        defer { free(mounts) }
-        var labels: [String: String] = [:]
-        for var mount in UnsafeBufferPointer(start: mounts, count: Int(count))
-            where mount.f_flags & UInt32(MNT_LOCAL) == 0 {
-            let path = withUnsafeBytes(of: &mount.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            guard path.hasPrefix("/Volumes/") else { continue }
-            let type = withUnsafeBytes(of: &mount.f_fstypename) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            let source = withUnsafeBytes(of: &mount.f_mntfromname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
-            labels[path] = networkVolumeLabel(filesystemType: type, source: source)
+        mountedVolumes().reduce(into: [:]) { labels, volume in
+            let path = volume.url.path
+            if path.hasPrefix("/Volumes/") { labels[path] = volume.networkLabel }
         }
-        return labels
+    }
+
+    private static func mountString<T>(_ value: T) -> String {
+        withUnsafeBytes(of: value) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    private static func capacity(blocks: UInt64, blockSize: UInt64) -> Int64? {
+        let (bytes, overflow) = blocks.multipliedReportingOverflow(by: blockSize)
+        return overflow || blockSize == 0 ? nil : Int64(exactly: bytes)
     }
 
     static func networkVolumeLabel(filesystemType: String, source: String) -> String? {
         guard let protocolName = protocolNames[filesystemType] else { return nil }
-        var address = source
-        // NFS and SSHFS can report `server:/export` instead of a URL.
-        if !source.hasPrefix("//"), !source.contains("://"), let separator = source.range(of: ":/") {
-            let server = source[..<separator.lowerBound]
-            let needsBrackets = filesystemType == "nfs" && server.contains(":") && !server.hasPrefix("[")
-            address = needsBrackets ? "//[\(server)]" : "//\(server)"
-        }
-        guard var host = URLComponents(string: address)?.host?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+        guard let components = mountSource(filesystemType: filesystemType, source: source),
+              var host = components.host?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
               !host.isEmpty, host.rangeOfCharacter(from: .controlCharacters) == nil else { return protocolName }
         let suffixes = ["._smb._tcp.local", "._afpovertcp._tcp.local", ".local"]
         if let suffix = suffixes.first(where: { host.lowercased().hasSuffix($0) }) {
             host.removeLast(suffix.count)
         }
         return host.isEmpty ? protocolName : "\(host) \(protocolName)"
+    }
+
+    static func networkServerURL(filesystemType: String, source: String) -> URL? {
+        guard var components = mountSource(filesystemType: filesystemType, source: source),
+              let host = components.host, !host.isEmpty else { return nil }
+        if components.scheme == nil {
+            switch filesystemType {
+            case "smbfs", "cifs": components.scheme = "smb"
+            case "afpfs": components.scheme = "afp"
+            case "nfs": components.scheme = "nfs"
+            case "webdav", "webdavfs": components.scheme = "https"
+            case "sshfs": components.scheme = "sshfs"
+            default: return nil
+            }
+        }
+        components.user = nil
+        components.password = nil
+        components.query = nil
+        components.fragment = nil
+        return components.url
+    }
+
+    private static func mountSource(filesystemType: String, source: String) -> URLComponents? {
+        var address = source
+        // NFS and SSHFS can report `server:/export` instead of a URL.
+        if !source.hasPrefix("//"), !source.contains("://"), let separator = source.range(of: ":/") {
+            let server = source[..<separator.lowerBound]
+            let path = source[source.index(after: separator.lowerBound)...]
+            let needsBrackets = filesystemType == "nfs" && server.contains(":") && !server.hasPrefix("[")
+            address = needsBrackets ? "//[\(server)]\(path)" : "//\(server)\(path)"
+        }
+        return URLComponents(string: address)
     }
 }
 
