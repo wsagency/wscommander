@@ -281,19 +281,53 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
+        let themeChanged = panelSettings.theme != panels.theme
         panelSettings = panels
         self.quickSearchMode = quickSearchMode
         guard isViewLoaded else { return }
+        if themeChanged { updateThemeChrome() }
         pathField.font = .systemFont(ofSize: CGFloat(panelSettings.fontSize), weight: .regular)
         updatePresentation()
         updateVisibleRows()
     }
-    private func rowHeight(for density: RowDensity) -> CGFloat {
-        switch density {
-        case .compact: 18
-        case .regular: 20
-        case .comfortable: 24
+
+    func applyTheme(_ theme: WorkspaceTheme) {
+        guard panelSettings.theme != theme else { return }
+        panelSettings.theme = theme
+        guard isViewLoaded else { return }
+        updateThemeChrome()
+        let selection = currentSelectedIndexes
+        isUpdatingCollectionSelection = true
+        defer { isUpdatingCollectionSelection = false }
+        refreshFullPresentation()
+        refreshCollectionPresentation()
+        if usesCollectionPresentation {
+            collectionPresentation.applySelection(selection)
+        } else {
+            table.selectRowIndexes(selection, byExtendingSelection: false)
         }
+    }
+
+    private func updateThemeChrome() {
+        let theme = panelSettings.theme
+        (view as? PaneRootView)?.theme = theme
+        headerHeightConstraint?.constant = theme.usesNativeStyle ? 36 : 28
+        filterWidthConstraint?.constant = theme.usesNativeStyle ? 130 : 180
+        status.textColor = theme.palette?.text ?? .secondaryLabelColor
+        tabStripAdapter.applyTheme(theme)
+    }
+
+    private var headerHeightConstraint: NSLayoutConstraint?
+    private var filterWidthConstraint: NSLayoutConstraint?
+
+    private func rowHeight(for density: RowDensity) -> CGFloat {
+        let base: CGFloat
+        switch density {
+        case .compact: base = 18
+        case .regular: base = 20
+        case .comfortable: base = 24
+        }
+        return base + (panelSettings.theme.usesNativeStyle ? 3 : 0)
     }
     private func presentationSnapshot() -> PanePresentationSnapshot {
         PanePresentationSnapshot(paneID: paneID, location: navigation.location,
@@ -353,7 +387,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         controls.forEach { $0.controlSize = .regular }
         locationMenuAdapter.control.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         locationMenuAdapter.control.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
-        filterField.widthAnchor.constraint(equalToConstant: 180).isActive = true
+        let filterWidth = filterField.widthAnchor.constraint(equalToConstant: 180)
+        filterWidthConstraint = filterWidth
+        filterWidth.isActive = true
         header.addArrangedSubview(locationMenuAdapter.control)
         header.addArrangedSubview(pathField)
         header.addArrangedSubview(filterField)
@@ -422,6 +458,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let thumbnailControlsWidth = thumbnailControls.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16)
         tabStripWidthConstraint = tabStripWidth
         thumbnailControlsWidthConstraint = thumbnailControlsWidth
+        let headerHeight = header.heightAnchor.constraint(equalToConstant: 28)
+        headerHeightConstraint = headerHeight
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
@@ -430,7 +468,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             tabStripAdapter.view.heightAnchor.constraint(equalToConstant: 26),
             tabStripWidth,
             header.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
-            header.heightAnchor.constraint(equalToConstant: 28),
+            headerHeight,
             thumbnailControlsWidth,
             contentHost.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
             statusRow.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -16),
@@ -440,6 +478,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             locationMenuAdapter.control.widthAnchor.constraint(lessThanOrEqualToConstant: 200)
         ])
         view = root
+        updateThemeChrome()
         updatePresentation()
         updateTabStrip()
         updatePathDisplay()
@@ -1669,6 +1708,9 @@ private extension PaneConnectionState {
 
 @MainActor
 private final class PaneRootView: AppearanceAwareBackgroundView {
+    var theme: WorkspaceTheme = .original {
+        didSet { background = theme.palette?.chrome ?? .windowBackgroundColor }
+    }
     var onEffectiveAppearanceChanged: (() -> Void)?
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -1682,9 +1724,10 @@ private final class PaneRootView: AppearanceAwareBackgroundView {
     override func updateLayer() {
         super.updateLayer()
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.cornerRadius = 3
-            layer?.borderWidth = isActivePane ? 2 : 1
-            layer?.borderColor = (isActivePane ? NSColor.controlAccentColor : NSColor.separatorColor).cgColor
+            layer?.cornerRadius = theme.usesNativeStyle ? 8 : 3
+            layer?.borderWidth = theme.usesNativeStyle ? (isActivePane ? 1 : 0) : (isActivePane ? 2 : 1)
+            let accent = theme.palette?.accent ?? .controlAccentColor
+            layer?.borderColor = (isActivePane ? accent : NSColor.separatorColor).cgColor
         }
     }
 }

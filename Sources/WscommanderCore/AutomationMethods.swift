@@ -420,7 +420,7 @@ public enum AutomationCommandPolicy: String, Sendable {
         "search.openResult", "directoryChooser.choose", "directoryChooser.cancel",
         "net.connectServer", "net.disconnect", "remote.connect", "remote.connectSaved", "remote.disconnect",
         "file.openTerminal", "file.share",
-        "pane.leftVolumeMenu", "pane.rightVolumeMenu", "pane.open",
+        "pane.leftVolumeMenu", "pane.rightVolumeMenu", "pane.open", "view.themeMenu",
         "navigation.hotlistMenu", "navigation.hotlistEntry", "navigation.hotlistAddCurrent", "navigation.hotlistConfigure",
         "commandPalette.show", "commandPalette.execute", "commandPalette.cancel",
         "commandLine.historyPrevious", "commandLine.historyNext", "commandLine.execute", "commandLine.cancel",

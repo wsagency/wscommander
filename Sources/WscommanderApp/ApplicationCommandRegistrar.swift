@@ -6,7 +6,8 @@ extension AppDelegate {
     func registerApplicationCommandFamily() {
         let dispatcher = commandDispatcher!
         dispatcher.register("application.about") { _ in
-            let credits = String(localized: "A native macOS dual-pane file manager for local folders, archives, FTP, and SFTP.")
+            let description = String(localized: "A native macOS dual-pane file manager for local folders, archives, FTP, and SFTP.")
+            let credits = "\(description)\n\nCreated by Kristijan Lukacin (@klukacin)"
             let paragraph = NSMutableParagraphStyle()
             paragraph.alignment = .center
             NSApplication.shared.orderFrontStandardAboutPanel(options: [.credits: NSAttributedString(string: credits, attributes: [

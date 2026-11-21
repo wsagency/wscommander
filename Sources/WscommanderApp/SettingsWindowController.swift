@@ -47,6 +47,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             choiceRow(String(localized: "Quick search", comment: "Settings label for quick-search behavior."), id: "general.quickSearchMode", titles: [String(localized: "Type to filter", comment: "Quick-search mode."), String(localized: "Type to select", comment: "Quick-search mode.")], selected: settings.settings.general.quickSearchMode == .typeToFilter ? 0 : 1)
         ])
         addTab(String(localized: "Panels", comment: "Settings tab title."), id: "panels", controls: [
+            choiceRow(String(localized: "Theme"), id: "panels.theme", titles: WorkspaceTheme.allCases.map(\.title),
+                      selected: WorkspaceTheme.allCases.firstIndex(of: settings.settings.panels.theme) ?? 0),
             textRow(String(localized: "Font family (system or installed PostScript name)", comment: "Settings label for pane font family."), id: "panels.fontName", value: settings.settings.panels.fontName, placeholder: "system"),
             numberRow(String(localized: "Font size", comment: "Settings label for pane font size."), id: "panels.fontSize", value: settings.settings.panels.fontSize, min: 8, max: 32),
             choiceRow(String(localized: "Row density", comment: "Settings label for pane row density."), id: "panels.rowDensity", titles: [String(localized: "Compact", comment: "Pane row density."), String(localized: "Regular", comment: "Pane row density."), String(localized: "Comfortable", comment: "Pane row density.")], selected: densityIndex(settings.settings.panels.rowDensity)),
@@ -298,6 +300,15 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         let isOn = (sender as? NSButton)?.state == .on
         let selectedIndex = (sender as? NSPopUpButton)?.indexOfSelectedItem ?? 0
         switch id {
+        case "panels.theme":
+            let themes = WorkspaceTheme.allCases
+            guard themes.indices.contains(selectedIndex) else { return }
+            do { try settings.update(.setWorkspaceTheme(themes[selectedIndex])) }
+            catch {
+                refreshControls()
+                showError(error.localizedDescription)
+            }
+            return
         case "general.startupLeft":
             let raw = (sender as? NSTextField)?.stringValue ?? ""
             guard raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || paneLocation(raw) != nil else {
@@ -423,6 +434,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         let value = settings.settings
         for (id, control) in controls {
             switch id {
+            case "panels.theme":
+                (control as? NSPopUpButton)?.selectItem(at: WorkspaceTheme.allCases.firstIndex(of: value.panels.theme) ?? 0)
             case "general.startupLeft": (control as? NSTextField)?.stringValue = locationString(value.general.startupLeft)
             case "general.startupRight": (control as? NSTextField)?.stringValue = locationString(value.general.startupRight)
             case "general.showHiddenFiles": (control as? NSButton)?.state = value.general.showHiddenFiles ? .on : .off

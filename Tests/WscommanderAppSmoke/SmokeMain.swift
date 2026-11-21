@@ -296,24 +296,26 @@ enum WscommanderAppSmoke {
             print("SMOKE_APPKIT_DURATION seconds=\(String(format: "%.3f", Date().timeIntervalSince(appKitStartedAt)))")
             print("SMOKE_RUNTIME_BEFORE_TEARDOWN seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
             fflush(stdout)
+            if smoke.succeeded, requestedPhase == nil || requestedPhase == .contextMenu {
+                try runPaneContextMenuSmoke(appDelegate: appDelegate, home: home)
+                print("SMOKE PHASE PASS: context-menu (row, marked-selection, empty-area, Brief, Copy Path, Open With)")
+            }
+            if requestedPhase != .deleteNoTrash {
+                try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
+            }
             if smoke.succeeded {
-                if requestedPhase == nil || requestedPhase == .contextMenu {
-                    try runPaneContextMenuSmoke(appDelegate: appDelegate, home: home)
-                    print("SMOKE PHASE PASS: context-menu (row, marked-selection, empty-area, Brief, Copy Path, Open With)")
+                try autoreleasepool {
+                    try verifyWorkspacePersistenceAfterClose(
+                        appDelegate: appDelegate,
+                        store: workspace,
+                        defaultLocation: .local(leftLocation)
+                    )
                 }
-                try verifyWorkspacePersistenceAfterClose(
-                    appDelegate: appDelegate,
-                    store: workspace,
-                    defaultLocation: .local(leftLocation)
-                )
                 try verifyWorkspacePersistenceOnQuit(
                     appDelegate: appDelegate,
                     store: workspace,
                     defaultLocation: .local(leftLocation)
                 )
-            }
-            if requestedPhase != .deleteNoTrash {
-                try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
             }
             guard hasNoNewCommandFiles() else {
                 fputs("SMOKE FAIL: a wscommander-command-*.command file was created in the temporary directory.\n", stderr)
@@ -8466,9 +8468,14 @@ private func verifyWorkspacePersistenceAfterClose(
           let rightPane = appDelegate.rightPane else {
         throw smokeError("Workspace persistence close test could not access the main window and panes.")
     }
-    appDelegate.windowWillClose(Notification(name: NSWindow.willCloseNotification, object: window))
+    guard !window.isReleasedWhenClosed else {
+        throw smokeError("AppKit must leave the workspace window alive for the quit snapshot.")
+    }
+    let frame = window.frame
+    window.performClose(nil)
     let state = try store.load(defaultLocation: defaultLocation)
-    guard state.leftTabLocations.count == leftPane.tabs.navigations.count,
+    guard !window.isVisible,
+          state.leftTabLocations.count == leftPane.tabs.navigations.count,
           state.rightTabLocations.count == rightPane.tabs.navigations.count,
           state.leftTabViewModes == leftPane.tabs.viewModes,
           state.rightTabViewModes == rightPane.tabs.viewModes,
@@ -8476,10 +8483,10 @@ private func verifyWorkspacePersistenceAfterClose(
           state.rightActiveTabIndex == rightPane.tabs.activeIndex,
           state.leftSort == leftPane.sort,
           state.rightSort == rightPane.sort,
-          state.windowX == Double(window.frame.minX),
-          state.windowY == Double(window.frame.minY),
-          state.windowWidth == Double(window.frame.width),
-          state.windowHeight == Double(window.frame.height),
+          state.windowX == Double(frame.minX),
+          state.windowY == Double(frame.minY),
+          state.windowWidth == Double(frame.width),
+          state.windowHeight == Double(frame.height),
           state.showHiddenFiles == appDelegate.showHiddenFiles else {
         throw smokeError("Closing the main window did not flush the current workspace snapshot.")
     }
@@ -8821,6 +8828,9 @@ private extension AppKitSmoke {
               functionIDs.allSatisfy({ registry.command(id: $0)?.surfaces.contains(.functionBar) == true }) else {
             return "Function-bar buttons do not map to their registry command IDs in catalog order."
         }
+        guard findView(functionBar, identifier: "commander-exit-button", as: NSButton.self)?.title == "⌘Q Quit" else {
+            return "The function-bar Quit button is missing its short label."
+        }
 
         let userEntries = (try? UserCommandsStore(url: UserCommandBarViewController.defaultStoreURL).load().entries) ?? []
         for entry in userEntries {
@@ -8958,6 +8968,56 @@ private extension AppKitSmoke {
         }
         return nil
     }
+    private func verifyWorkspaceThemes(window: NSWindow, pane: PaneViewController, table: NSTableView,
+                                       choice: NSPopUpButton) -> String? {
+        let themes = WorkspaceTheme.allCases
+        guard let menu = application.mainMenu?.items.compactMap(\.submenu).flatMap(\.items)
+            .first(where: { ($0.representedObject as? String) == "view.themeMenu" })?.submenu,
+              choice.numberOfItems == themes.count,
+              let content = window.contentView else { return "The workspace theme switchers are missing." }
+        let selection = table.selectedRowIndexes
+        let generation = pane.listingSnapshot.generation
+        let settingsFile = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent("Library/Application Support/Wscommander/settings.json")
+        for (index, theme) in themes.enumerated() {
+            guard let option = menu.items.first(where: { ($0.representedObject as? String) == theme.rawValue }),
+                  let action = option.action,
+                  application.sendAction(action, to: option.target, from: option),
+                  option.state == .on, menu.items.filter({ $0.state == .on }).count == 1,
+                  choice.indexOfSelectedItem == index else {
+                return "Theme menu and Settings did not agree for \(theme.rawValue)."
+            }
+            guard (try? SettingsStore(url: settingsFile).loadOrBackup().settings.panels.theme) == theme,
+                  application.appearance?.name == theme.appearanceName,
+                  window.toolbarStyle == (theme.usesNativeStyle ? .unified : .automatic),
+                  table.style == (theme.usesNativeStyle ? .inset : .fullWidth),
+                  table.selectedRowIndexes == selection, pane.listingSnapshot.generation == generation else {
+                return "Theme \(theme.rawValue) failed to apply, persist, or preserve the pane."
+            }
+            if let palette = theme.palette, table.backgroundColor != palette.list {
+                return "Theme \(theme.rawValue) did not update the file list palette."
+            }
+            let glass = findView(content, identifier: "workspace-glass-controls", as: NSView.self)
+            guard (glass != nil) == theme.usesGlass else {
+                return "The Glass container did not follow \(theme.rawValue)."
+            }
+            #if compiler(>=6.4)
+            if #available(macOS 27.0, *), theme.usesGlass,
+               (glass as? NSGlassEffectView)?.effectIsInteractive != true {
+                return "The macOS 27 Glass bar did not use native interactive glass."
+            }
+            #endif
+        }
+        choice.selectItem(at: 0)
+        guard let action = choice.action, application.sendAction(action, to: choice.target, from: choice),
+              appDelegate.settingsCoordinator.settings.panels.theme == .original,
+              menu.items.first?.state == .on, table.style == .fullWidth else {
+            return "Selecting the original theme in Settings did not restore the original workspace."
+        }
+        print("SMOKE ASSERT PASS: all workspace themes switch live, preserve the pane, and persist")
+        return nil
+    }
+
     func verifySettingsWindowSmoke(window: NSWindow, panes: [PaneViewController]) -> String? {
         guard appDelegate.commandDispatcher.invoke("settings.open"),
               let settingsWindow = application.windows.first(where: { $0.title == "Settings" }),
@@ -8972,9 +9032,14 @@ private extension AppKitSmoke {
         tabs.selectTabViewItem(withIdentifier: "panels")
         guard let pane = panes.first,
               let table = findView(pane.view, identifier: "left-pane-table", as: NSTableView.self),
-              let density = findView(content, identifier: "settings-panels-rowDensity", as: NSPopUpButton.self) else {
+              let density = findView(content, identifier: "settings-panels-rowDensity", as: NSPopUpButton.self),
+              let themeChoice = findView(content, identifier: "settings-panels-theme", as: NSPopUpButton.self) else {
             settingsWindow.close()
             return "Panel settings controls or the active pane table are unavailable."
+        }
+        if let failure = verifyWorkspaceThemes(window: window, pane: pane, table: table, choice: themeChoice) {
+            settingsWindow.close()
+            return failure
         }
         density.selectItem(at: 0)
         guard let densityAction = density.action,
@@ -9854,6 +9919,7 @@ private func verifyWorkspacePersistenceOnQuit(appDelegate: AppDelegate, store: W
     guard try store.load(defaultLocation: defaultLocation).leftSort == latest else {
         throw smokeError("Quitting did not flush the latest workspace state.")
     }
+    print("SMOKE ASSERT PASS: closing the main window and then quitting flushes the workspace")
 }
 
 /// Opens the pane context menu on real rows in Full and Brief modes, checks registry-backed items and
@@ -10653,7 +10719,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         }
         print("ACCESSIBILITY AUDIT: \(window.title): \(controlCount) enabled controls, \(violationLines.count - violationStart) violation(s)")
     }
-    for window in auditWindows { window.close() }
+    for window in auditWindows where window !== mainWindow { window.close() }
     guard violationLines.isEmpty else {
         throw NSError(domain: "WscommanderAccessibilityAudit", code: violationLines.count,
                       userInfo: [NSLocalizedDescriptionKey: violationLines.joined(separator: "\n")])

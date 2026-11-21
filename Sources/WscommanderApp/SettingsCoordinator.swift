@@ -109,7 +109,7 @@ final class SettingsCoordinator {
     func resetToDefaults() throws -> SettingsChange {
         try replace(with: .default,
                     changedKeys: [.showHiddenFiles, .keyboardPreset, .keyBindings, .recentCommands, .startupLocations,
-                                  .confirmations, .quickSearchMode, .panels, .operations, .viewerEditorTerminal,
+                                  .confirmations, .quickSearchMode, .panels, .workspaceTheme, .operations, .viewerEditorTerminal,
                                   .remote, .logging, .automation])
     }
 

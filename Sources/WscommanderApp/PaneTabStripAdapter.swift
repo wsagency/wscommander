@@ -11,10 +11,12 @@ final class PaneTabStripAdapter: NSObject {
     var onReorderTab: ((Int, Int) -> Void)?
 
     private let tabStrip: PaneTabStripView
+    private let addButton: NSButton
     private let closeButton: NSButton
     private var tabButtons: [PaneTabButton] = []
     private var activeIndex = -1
     private let paneID: String
+    private var theme: WorkspaceTheme = .original
 
     init(paneID: String) {
         self.paneID = paneID
@@ -27,6 +29,7 @@ final class PaneTabStripAdapter: NSObject {
         spacer.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         tabStrip.addArrangedSubview(spacer)
         let addButton = NSButton(title: String(localized: "+"), target: nil, action: nil)
+        self.addButton = addButton
         addButton.bezelStyle = .texturedRounded
         addButton.setAccessibilityLabel(String(localized: "New Tab"))
         addButton.setAccessibilityHelp(String(localized: "Opens a new tab"))
@@ -67,7 +70,7 @@ final class PaneTabStripAdapter: NSObject {
             let button = PaneTabButton(title: navigation.location.displayTitle,
                                        target: self, action: #selector(selectTab(_:)))
             button.tag = index
-            button.bezelStyle = .texturedRounded
+            button.bezelStyle = theme.usesNativeStyle ? .accessoryBar : .texturedRounded
             button.setButtonType(.pushOnPushOff)
             button.setContentHuggingPriority(.defaultLow, for: .horizontal)
             button.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
@@ -86,6 +89,16 @@ final class PaneTabStripAdapter: NSObject {
             tabButtons.append(button)
         }
         closeButton.isEnabled = navigations.count > 1
+    }
+
+    func applyTheme(_ theme: WorkspaceTheme) {
+        self.theme = theme
+        let actionStyle: NSButton.BezelStyle = theme.usesNativeStyle ? .accessoryBarAction : .texturedRounded
+        addButton.bezelStyle = actionStyle
+        closeButton.bezelStyle = actionStyle
+        for button in tabButtons {
+            button.bezelStyle = theme.usesNativeStyle ? .accessoryBar : .texturedRounded
+        }
     }
 
     @objc private func createTab(_ sender: Any?) { onCreateTab?() }

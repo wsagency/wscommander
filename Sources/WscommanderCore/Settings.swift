@@ -186,6 +186,13 @@ public enum PaneColumn: String, Codable, Sendable, CaseIterable, Hashable {
     }
 }
 
+public enum WorkspaceTheme: String, Codable, CaseIterable, Sendable {
+    case original
+    case macSystem, macLight, macDark
+    case glassSystem, glassLight, glassDark
+    case commanderClassic, nord, dracula, solarizedLight
+}
+
 public struct PanelSettings: Codable, Equatable, Sendable {
     public var fontName: String
     public var fontSize: Double
@@ -197,13 +204,15 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     public var sortCaseSensitive: Bool
     public var leftColumns: [PaneColumn]
     public var rightColumns: [PaneColumn]
+    public var theme: WorkspaceTheme
 
     public init(fontName: String = "system", fontSize: Double = 12,
                 rowDensity: RowDensity = .regular, dateFormat: PanelDateFormat = .locale,
                 sizeFormat: FileSizeFormat = .dynamic, iconsEnabled: Bool = true,
                 directoriesFirst: Bool = true, sortCaseSensitive: Bool = false,
                 leftColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes],
-                rightColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes]) {
+                rightColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes],
+                theme: WorkspaceTheme = .original) {
         self.fontName = fontName
         self.fontSize = fontSize
         self.rowDensity = rowDensity
@@ -214,6 +223,7 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         self.sortCaseSensitive = sortCaseSensitive
         self.leftColumns = Self.normalized(leftColumns)
         self.rightColumns = Self.normalized(rightColumns)
+        self.theme = theme
     }
 
     public func columns(forPaneID paneID: String) -> [PaneColumn] {
@@ -228,11 +238,12 @@ public struct PanelSettings: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case fontName, fontSize, rowDensity, dateFormat, sizeFormat, iconsEnabled
-        case directoriesFirst, sortCaseSensitive, leftColumns, rightColumns
+        case directoriesFirst, sortCaseSensitive, leftColumns, rightColumns, theme
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
+        let theme = try values.decodeIfPresent(String.self, forKey: .theme).flatMap(WorkspaceTheme.init(rawValue:))
         self.init(fontName: try values.decodeIfPresent(String.self, forKey: .fontName) ?? "system",
                   fontSize: try values.decodeIfPresent(Double.self, forKey: .fontSize) ?? 12,
                   rowDensity: try values.decodeIfPresent(RowDensity.self, forKey: .rowDensity) ?? .regular,
@@ -242,7 +253,8 @@ public struct PanelSettings: Codable, Equatable, Sendable {
                   directoriesFirst: try values.decodeIfPresent(Bool.self, forKey: .directoriesFirst) ?? true,
                   sortCaseSensitive: try values.decodeIfPresent(Bool.self, forKey: .sortCaseSensitive) ?? false,
                   leftColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .leftColumns) ?? [.name, .extension, .size, .modified, .attributes],
-                  rightColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .rightColumns) ?? [.name, .extension, .size, .modified, .attributes])
+                  rightColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .rightColumns) ?? [.name, .extension, .size, .modified, .attributes],
+                  theme: theme ?? .original)
     }
 }
 
@@ -434,6 +446,12 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
             }
             result.keyboard.bindings = value
             changedKey = .keyBindings
+        case .setWorkspaceTheme(let value):
+            guard result.panels.theme != value else {
+                return SettingsChange(settings: self, revision: revision, changedKeys: [])
+            }
+            result.panels.theme = value
+            changedKey = .workspaceTheme
         }
         return SettingsChange(settings: result, revision: SettingsRevision(revision.rawValue + 1), changedKeys: [changedKey])
     }
@@ -443,6 +461,7 @@ public enum SettingsMutation: Sendable {
     case setShowHiddenFiles(Bool)
     case setKeyboardPreset(KeyBindingPreset)
     case setBindings([CommandID: [KeyBinding]])
+    case setWorkspaceTheme(WorkspaceTheme)
 }
 
 public enum SettingsChangedKey: String, Hashable, Sendable {
@@ -454,6 +473,7 @@ public enum SettingsChangedKey: String, Hashable, Sendable {
     case confirmations
     case quickSearchMode
     case panels
+    case workspaceTheme
     case operations
     case viewerEditorTerminal
     case remote

@@ -186,6 +186,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let savedFrame = NSRect(x: saved.windowX, y: saved.windowY, width: max(saved.windowWidth, 760), height: max(saved.windowHeight, 520))
         let contentRect = NSWindow.contentRect(forFrameRect: savedFrame, styleMask: styleMask)
         window = CommanderWorkspaceWindow(contentRect: contentRect, styleMask: styleMask, backing: .buffered, defer: false)
+        // The quit callback still needs the workspace window after AppKit closes it.
+        window.isReleasedWhenClosed = false
         window.title = String(localized: "WS Commander")
         window.minSize = NSSize(width: 760, height: 520)
         window.delegate = self
@@ -197,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         toolbar.delegate = self
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
+        applyWorkspaceTheme()
         window.setFrame(savedFrame, display: false)
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
@@ -358,6 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             leftPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
             rightPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
         }
+        if changed.contains(.workspaceTheme) { applyWorkspaceTheme() }
         if changed.contains(.showHiddenFiles) || changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
             refreshCommandSurfaces()
         }
@@ -2248,7 +2252,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let main = commandMenuBuilder.buildMainMenu()
         commandMenuBuilder.menuItem(for: "navigation.hotlistMenu")?.submenu =
             hotlistMenuController.makeMenu(dispatcher: commandDispatcher)
+        if let themeMenu = commandMenuBuilder.menuItem(for: "view.themeMenu")?.submenu {
+            for theme in WorkspaceTheme.allCases {
+                if theme == .macSystem || theme == .glassSystem || theme == .commanderClassic {
+                    themeMenu.addItem(.separator())
+                }
+                let item = NSMenuItem(title: theme.title, action: #selector(chooseWorkspaceTheme(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = theme.rawValue
+                themeMenu.addItem(item)
+            }
+        }
+        refreshWorkspaceThemeMenu()
         NSApplication.shared.mainMenu = main
+    }
+
+    @objc private func chooseWorkspaceTheme(_ item: NSMenuItem) {
+        guard let rawValue = item.representedObject as? String,
+              let theme = WorkspaceTheme(rawValue: rawValue) else { return }
+        do { try settingsCoordinator.update(.setWorkspaceTheme(theme)) }
+        catch { activePane.setStatus(error.localizedDescription) }
+    }
+
+    private func applyWorkspaceTheme() {
+        let theme = settingsCoordinator.settings.panels.theme
+        NSApplication.shared.appearance = theme.appearanceName.flatMap { NSAppearance(named: $0) }
+        window.toolbarStyle = theme.usesNativeStyle ? .unified : .automatic
+        window.titlebarSeparatorStyle = theme.usesGlass ? .none : .automatic
+        workspaceController.applyTheme(theme)
+        leftPane.applyTheme(theme)
+        rightPane.applyTheme(theme)
+        refreshWorkspaceThemeMenu()
+    }
+
+    private func refreshWorkspaceThemeMenu() {
+        let current = settingsCoordinator.settings.panels.theme.rawValue
+        for item in commandMenuBuilder.menuItem(for: "view.themeMenu")?.submenu?.items ?? [] {
+            item.state = item.representedObject as? String == current ? .on : .off
+        }
     }
 }
 

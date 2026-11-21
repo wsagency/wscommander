@@ -280,6 +280,7 @@ public enum BuiltInCommands {
         command("view.modeFull", "Full View", .view, [.menu, .toolbar, .palette], menu: ["View"], tc: [key(.character("1"), [.command, .option])]),
         command("view.modeBrief", "Brief View", .view, [.menu, .toolbar, .palette], menu: ["View"], tc: [key(.character("2"), [.command, .option])]),
         command("view.modeThumbnails", "Thumbnails", .view, [.menu, .toolbar, .palette], menu: ["View"], tc: [key(.character("3"), [.command, .option])]),
+        command("view.themeMenu", "Theme", .view, [.menu], menu: ["View"], isMenuGroup: true),
         command("view.branch", "Branch View", .view, app, menu: ["View"], tc: [key(.character("b"), [.command, .option])], availability: .localPane),
         command("view.branchSelectedDirectories", "Branch View (Selected Directories)", .view, app, menu: ["View"], tc: [key(.character("b"), [.command, .option, .shift])], availability: .localSelection(minimumCount: 1)),
         command("view.cancelBranchListing", "Cancel Branch Listing", .view, [.palette], tc: [key(.escape, [], .pane)]),

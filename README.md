@@ -152,6 +152,10 @@ The script prefers an installed Apple Development identity, then a Developer ID 
 For access to protected folders without per-folder prompts, grant WS Commander Full Disk Access once in **System Settings → Privacy & Security → Full Disk Access**. The app declares localized usage descriptions for Desktop, Documents, Downloads, network volumes, and removable volumes.
 
 
+## Appearance
+
+Choose a workspace theme in **View > Theme** or **Settings > Panels**. The default is WS Commander. macOS and Glass offer System, Light, and Dark appearances. Glass uses AppKit's glass material on macOS 26 and later, with interactive glass on macOS 27 and a system material on older versions. Commander Classic, Nord, Dracula, and Solarized Light color the file panes and workspace.
+
 ## Languages
 
 WS Commander ships in English and Croatian. macOS follows the system language by default; to choose a language for WS Commander only, open **System Settings → General → Language & Region → Applications**, add WS Commander, and select English or Croatian. For a one-off Croatian launch from Terminal, use:

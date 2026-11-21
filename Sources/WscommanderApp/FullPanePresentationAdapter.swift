@@ -46,6 +46,9 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     private var snapshot: PanePresentationSnapshot?
+    private var palette: WorkspacePalette?
+    private var defaultTableBackground: NSColor!
+    private var defaultScrollBackground: NSColor!
     private var mountedVolumes: [MountedVolume] = []
     private var configuredPaneID: String?
     private var configuredLocation: PaneLocation?
@@ -60,6 +63,8 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
 
     override init() {
         super.init()
+        defaultTableBackground = tableView.backgroundColor
+        defaultScrollBackground = scrollView.backgroundColor
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
         scrollView.contentView.postsBoundsChangedNotifications = true
@@ -84,6 +89,17 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     func render(_ snapshot: PanePresentationSnapshot) {
+        let theme = snapshot.settings.theme
+        if self.snapshot?.settings.theme != theme {
+            palette = theme.palette
+            tableView.style = theme.usesNativeStyle ? .inset : .fullWidth
+            tableView.usesAlternatingRowBackgroundColors = !theme.usesNativeStyle && palette == nil
+            tableView.backgroundColor = palette?.list ?? defaultTableBackground
+            scrollView.backgroundColor = palette?.list ?? defaultScrollBackground
+            for column in tableView.tableColumns where column.identifier.rawValue != "path" {
+                column.headerCell = makeHeader(title: column.title, theme: theme)
+            }
+        }
         self.snapshot = snapshot
         if case .local = snapshot.location {
             mountedVolumes = NetworkVolumeMounter.mountedVolumes()
@@ -156,7 +172,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         let orderedColumns = snapshot.settings.columns(forPaneID: snapshot.paneID) + PaneColumn.allCases.filter { !selected.contains($0) }
         for paneColumn in orderedColumns {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(paneColumn.rawValue))
-            column.headerCell = AppearanceAwareTableHeaderCell(textCell: paneColumn.title)
+            column.headerCell = makeHeader(title: paneColumn.title, theme: snapshot.settings.theme)
             column.width = switch paneColumn {
             case .name: 180
             case .modified, .created, .accessed, .dateAdded: 130
@@ -181,6 +197,10 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         configuredBranchView = snapshot.isBranchView
         updateDateFormatter(dateOnly: usesDateOnlyFormat, settings: snapshot.settings)
         configuredDateFormat = snapshot.settings.dateFormat
+    }
+
+    private func makeHeader(title: String, theme: WorkspaceTheme) -> NSTableHeaderCell {
+        theme.usesNativeStyle ? NSTableHeaderCell(textCell: title) : AppearanceAwareTableHeaderCell(textCell: title)
     }
 
     private func buildColumnMenu(_ snapshot: PanePresentationSnapshot) -> NSMenu {
@@ -354,7 +374,9 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         if columnID.rawValue == PaneColumn.finderTags.rawValue {
             cell.textField?.attributedStringValue = finderTagText(cell.textField?.stringValue ?? "")
         } else {
-            cell.textField?.textColor = snapshot.cutEntryIDs.contains(entry.id) ? .secondaryLabelColor : .labelColor
+            cell.textField?.textColor = snapshot.cutEntryIDs.contains(entry.id)
+                ? (palette?.text.withAlphaComponent(0.72) ?? .secondaryLabelColor)
+                : (palette?.text ?? .labelColor)
         }
         if columnID.rawValue == "name" {
             let kind = String(localized: entry.isDirectory ? "Folder" : "File")
@@ -369,6 +391,13 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             ))
         }
         return cell
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        guard let palette else { return nil }
+        let view = PaletteTableRowView(accent: palette.accent)
+        view.backgroundColor = row.isMultiple(of: 2) ? palette.list : palette.alternate
+        return view
     }
 
     private func icon(for entry: PaneEntry) -> NSImage? {
@@ -421,6 +450,26 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             searchRange = NSRange(location: next, length: fullRange.location + fullRange.length - next)
         }
         return result
+    }
+}
+
+@MainActor
+private final class PaletteTableRowView: NSTableRowView {
+    private let accent: NSColor
+
+    init(accent: NSColor) {
+        self.accent = accent
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+
+    override func drawSelection(in dirtyRect: NSRect) {
+        guard selectionHighlightStyle != .none else { return }
+        accent.withAlphaComponent(isEmphasized ? 0.34 : 0.20).setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 4, yRadius: 4).fill()
     }
 }
 

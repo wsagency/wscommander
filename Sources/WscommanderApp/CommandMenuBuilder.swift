@@ -48,9 +48,10 @@ final class CommandMenuBuilder {
         case "file.createFolder": titleKey = "F7 New Folder"
         case "file.trash": titleKey = "F8 Delete"
         default:
+            let title = id == "application.quit" ? String(localized: "Quit", comment: "Function-key bar label.") : fallback
             guard let binding = dispatcher.effectiveBindings(for: id).first(where: { $0.scope == .pane || $0.scope == .application }),
-                  let menu = AppKitKeyBindingAdapter.menuEquivalent(for: binding) else { return fallback }
-            return "\(Self.displayModifiers(menu.modifiers))\(Self.displayKey(binding.key)) \(fallback)"
+                  let menu = AppKitKeyBindingAdapter.menuEquivalent(for: binding) else { return title }
+            return "\(Self.displayModifiers(menu.modifiers))\(Self.displayKey(binding.key)) \(title)"
         }
         return String(localized: String.LocalizationValue(titleKey))
     }

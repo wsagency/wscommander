@@ -1,14 +1,18 @@
 import AppKit
+import WscommanderCore
 
 @MainActor
 class AppearanceAwareBackgroundView: NSView {
+    var background: NSColor = .windowBackgroundColor {
+        didSet { needsDisplay = true }
+    }
     override var wantsUpdateLayer: Bool { true }
     override var isOpaque: Bool { true }
 
     override func updateLayer() {
         super.updateLayer()
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.backgroundColor = background.cgColor
         }
     }
 }
@@ -21,6 +25,11 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
     private let buttonBar: UserCommandBarViewController
     private let contentStack = NSStackView()
     private let rootStack = NSStackView()
+    private let functionBarHost = NSView()
+    private var functionBarHeight: NSLayoutConstraint!
+    private var functionBarLayout: [NSLayoutConstraint] = []
+    private var functionBarMaterial: NSView?
+    private var appliedTheme: WorkspaceTheme?
     private let outputSplit = NSSplitView()
     private let outputDrawer: NSView
 
@@ -62,17 +71,18 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
         rootStack.distribution = .fill
         rootStack.spacing = 0
         rootStack.addArrangedSubview(contentStack)
-        rootStack.addArrangedSubview(functionBar)
+        rootStack.addArrangedSubview(functionBarHost)
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(rootStack)
+        functionBarHeight = functionBarHost.heightAnchor.constraint(equalToConstant: 32)
         NSLayoutConstraint.activate([
             rootStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             rootStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             rootStack.topAnchor.constraint(equalTo: root.topAnchor),
             rootStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
             contentStack.widthAnchor.constraint(equalTo: root.widthAnchor),
-            functionBar.heightAnchor.constraint(equalToConstant: 32),
-            functionBar.widthAnchor.constraint(equalTo: root.widthAnchor)
+            functionBarHeight,
+            functionBarHost.widthAnchor.constraint(equalTo: root.widthAnchor)
         ])
         contentStack.addArrangedSubview(buttonBar.view)
         contentStack.addArrangedSubview(splitController.view)
@@ -85,6 +95,7 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
         outputDrawer.isHidden = true
         outputDrawer.setContentHuggingPriority(.required, for: .vertical)
         view = root
+        applyTheme(.original)
         commandLineBar.onOutputVisibilityChange = { [weak self] visible in
             self?.setOutputDrawerVisible(visible)
         }
@@ -93,6 +104,80 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
     override func viewDidAppear() {
         super.viewDidAppear()
         setOutputDrawerVisible(commandLineBar.isOutputDrawerVisible)
+    }
+
+    func applyTheme(_ theme: WorkspaceTheme) {
+        guard isViewLoaded, appliedTheme != theme else { return }
+        appliedTheme = theme
+        (view as? AppearanceAwareBackgroundView)?.background = theme.palette?.chrome ?? .windowBackgroundColor
+        let window = view.window
+        let focusedButton = window?.firstResponder as? NSButton
+        let restoreFocus = focusedButton?.isDescendant(of: functionBar) == true
+        NSLayoutConstraint.deactivate(functionBarLayout)
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *), let glass = functionBarMaterial as? NSGlassEffectView {
+            glass.contentView = nil
+        }
+        #endif
+        functionBar.removeFromSuperview()
+        functionBarMaterial?.removeFromSuperview()
+        functionBarMaterial = nil
+        for case let button as NSButton in functionBar.arrangedSubviews {
+            button.bezelStyle = theme.usesNativeStyle ? .accessoryBarAction : .rounded
+        }
+        functionBarHeight.constant = theme.usesGlass ? 50 : (theme.usesNativeStyle ? 42 : 32)
+        functionBar.translatesAutoresizingMaskIntoConstraints = false
+        if theme.usesGlass {
+            let material = makeGlassBar(content: functionBar)
+            material.setAccessibilityIdentifier("workspace-glass-controls")
+            material.translatesAutoresizingMaskIntoConstraints = false
+            functionBarHost.addSubview(material)
+            functionBarMaterial = material
+            functionBarLayout = [
+                material.leadingAnchor.constraint(equalTo: functionBarHost.leadingAnchor, constant: 12),
+                material.trailingAnchor.constraint(equalTo: functionBarHost.trailingAnchor, constant: -12),
+                material.topAnchor.constraint(equalTo: functionBarHost.topAnchor, constant: 3),
+                material.bottomAnchor.constraint(equalTo: functionBarHost.bottomAnchor, constant: -6),
+                functionBar.leadingAnchor.constraint(equalTo: material.leadingAnchor, constant: 8),
+                functionBar.trailingAnchor.constraint(equalTo: material.trailingAnchor, constant: -8),
+                functionBar.topAnchor.constraint(equalTo: material.topAnchor),
+                functionBar.bottomAnchor.constraint(equalTo: material.bottomAnchor)
+            ]
+        } else {
+            let margin: CGFloat = theme.usesNativeStyle ? 12 : 0
+            functionBarHost.addSubview(functionBar)
+            functionBarLayout = [
+                functionBar.leadingAnchor.constraint(equalTo: functionBarHost.leadingAnchor, constant: margin),
+                functionBar.trailingAnchor.constraint(equalTo: functionBarHost.trailingAnchor, constant: -margin),
+                functionBar.topAnchor.constraint(equalTo: functionBarHost.topAnchor),
+                functionBar.bottomAnchor.constraint(equalTo: functionBarHost.bottomAnchor)
+            ]
+        }
+        NSLayoutConstraint.activate(functionBarLayout)
+        if restoreFocus { window?.makeFirstResponder(focusedButton) }
+    }
+
+    private func makeGlassBar(content: NSView) -> NSView {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView()
+            glass.cornerRadius = 20
+            glass.style = .regular
+            glass.contentView = content
+            #if compiler(>=6.4)
+            if #available(macOS 27.0, *) { glass.effectIsInteractive = true }
+            #endif
+            return glass
+        }
+        #endif
+        let material = NSVisualEffectView()
+        material.material = .titlebar
+        material.blendingMode = .withinWindow
+        material.wantsLayer = true
+        material.layer?.cornerRadius = 14
+        material.layer?.masksToBounds = true
+        material.addSubview(content)
+        return material
     }
 
     func setButtonBarVisible(_ visible: Bool) { buttonBar.view.isHidden = !visible }

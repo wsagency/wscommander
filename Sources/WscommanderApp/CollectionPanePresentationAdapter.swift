@@ -27,11 +27,14 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     }
 
     private var snapshot: PanePresentationSnapshot?
+    private var palette: WorkspacePalette?
+    private var defaultBackgroundColors: [NSColor] = []
     private var thumbnailCache = ThumbnailLRUCache(maximumEntries: 256)
     private var thumbnailRequests: [PaneEntryID: ThumbnailRequest] = [:]
 
     override init() {
         super.init()
+        defaultBackgroundColors = collectionView.backgroundColors
         collectionView.onActivate = { [weak self] in self?.onActivate?() }
         collectionView.onForwardKey = { [weak self] event in self?.onForwardKey?(event) }
         collectionView.collectionViewLayout = layout
@@ -72,6 +75,10 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     }
 
     func render(_ snapshot: PanePresentationSnapshot) {
+        if self.snapshot?.settings.theme != snapshot.settings.theme {
+            palette = snapshot.settings.theme.palette
+            collectionView.backgroundColors = palette.map { [$0.list] } ?? defaultBackgroundColors
+        }
         self.snapshot = snapshot
         collectionView.setAccessibilityIdentifier("pane-\(snapshot.paneID)-collection-view")
         collectionView.mode = snapshot.mode
@@ -145,7 +152,7 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
                                            for: indexPath) as! PaneCollectionViewItem
         guard let snapshot, snapshot.entries.indices.contains(indexPath.item) else { return item }
         item.configure(entry: snapshot.entries[indexPath.item], mode: snapshot.mode,
-                       thumbnailSize: CGFloat(thumbnailSizeSlider.doubleValue), paneID: snapshot.paneID)
+                       thumbnailSize: CGFloat(thumbnailSizeSlider.doubleValue), paneID: snapshot.paneID, palette: palette)
         return item
     }
 
@@ -258,6 +265,11 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
     var entryID: PaneEntryID?
     private var thumbnailWidthConstraint: NSLayoutConstraint?
     private var thumbnailHeightConstraint: NSLayoutConstraint?
+    private var palette: WorkspacePalette?
+
+    override var isSelected: Bool {
+        didSet { updateSelectionAppearance() }
+    }
 
     override func loadView() {
         stack.orientation = .horizontal
@@ -280,14 +292,19 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
     override func prepareForReuse() {
         super.prepareForReuse()
         entryID = nil
+        palette = nil
+        updateSelectionAppearance()
         thumbnailImageView.image = nil
         thumbnailImageView.isHidden = false
     }
 
-    func configure(entry: PaneEntry, mode: PaneViewMode, thumbnailSize: CGFloat, paneID: String) {
+    func configure(entry: PaneEntry, mode: PaneViewMode, thumbnailSize: CGFloat, paneID: String, palette: WorkspacePalette?) {
         self.entryID = entry.id
         self.paneID = paneID
         entryName = entry.name
+        self.palette = palette
+        titleLabel.textColor = palette?.text ?? .labelColor
+        updateSelectionAppearance()
         let displayName = entry.displayName
         titleLabel.stringValue = displayName
         view.toolTip = entry.networkVolumeLabel == nil ? nil : displayName
@@ -321,6 +338,12 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
     func showThumbnail(_ image: NSImage, paneID: String) {
         thumbnailImageView.image = image
         thumbnailImageView.setAccessibilityIdentifier("thumbnail-real-\(paneID)-\(entryName)")
+    }
+
+    private func updateSelectionAppearance() {
+        stack.wantsLayer = palette != nil
+        stack.layer?.cornerRadius = 6
+        stack.layer?.backgroundColor = isSelected ? palette?.accent.withAlphaComponent(0.32).cgColor : nil
     }
 }
 

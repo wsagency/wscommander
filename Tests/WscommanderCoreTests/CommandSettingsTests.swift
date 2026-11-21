@@ -228,6 +228,7 @@ final class SettingsStoreTests: XCTestCase {
         settings.panels.directoriesFirst = false
         settings.panels.leftColumns = [.name, .kind, .created, .permissions, .finderTags, .dimensions]
         settings.panels.rightColumns = [.name, .size, .modified]
+        settings.panels.theme = .glassDark
         settings.operations.verifyCopiesWithChecksum = true
         settings.operations.cloneEnabled = false
         settings.operations.deleteBehavior = .permanent
@@ -274,6 +275,22 @@ final class SettingsStoreTests: XCTestCase {
 
     func testPanelColumnNormalizationKeepsNameAndRemovesDuplicates() {
         XCTAssertEqual(PanelSettings.normalized([.kind, .kind, .size]), [.name, .kind, .size])
+    }
+
+    func testThemeDefaultsAndMutationPreserveOtherPanelSettings() throws {
+        let oldPanels = try JSONDecoder().decode(PanelSettings.self, from: Data(#"{"fontSize":15}"#.utf8))
+        XCTAssertEqual(oldPanels.theme, .original)
+        let futurePanels = try JSONDecoder().decode(PanelSettings.self, from: Data(#"{"theme":"future","fontSize":15}"#.utf8))
+        XCTAssertEqual(futurePanels, oldPanels)
+        let settings = ApplicationSettings(panels: oldPanels)
+        let changed = try settings.applying(.setWorkspaceTheme(.nord), revision: SettingsRevision(3))
+        XCTAssertEqual(changed.settings.panels.theme, .nord)
+        XCTAssertEqual(changed.settings.panels.fontSize, 15)
+        XCTAssertEqual(changed.changedKeys, [.workspaceTheme])
+        XCTAssertEqual(changed.revision, SettingsRevision(4))
+        let same = try changed.settings.applying(.setWorkspaceTheme(.nord), revision: changed.revision)
+        XCTAssertTrue(same.changedKeys.isEmpty)
+        XCTAssertEqual(same.revision, changed.revision)
     }
     func testColumnAvailabilityDependsOnLocationKind() {
         let local = PaneColumn.available(in: .local(URL(fileURLWithPath: "/tmp")))
