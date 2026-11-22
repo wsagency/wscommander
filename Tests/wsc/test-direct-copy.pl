@@ -387,6 +387,22 @@ sub capture_output {
     }
 
     {
+        my $name = 'sha-permissions-change';
+        write_bytes("$source/$name", 'stable bytes');
+        my $expected = selection($name);
+        local *main::verify_file_sha256 = sub {
+            chmod(0400, "$nested/$name") == 1 or die $!;
+            return $original_verify->(@_);
+        };
+        with_lease(sub {
+            fails_like(sub { worker('--verify-sha256', $source, $source, $destination, $nested, $worker_share, $expected, $name) },
+                qr/Destination changed before SHA-256 verification: sha-permissions-change.*partial output/s,
+                'refreshed metadata cannot accept an output permission change');
+        });
+        is((lstat("$nested/$name"))[2] & 0777, 0400, 'the changed output is left untouched');
+    }
+
+    {
         my $name = 'sha-path-replacement';
         write_bytes("$source/$name", 'same bytes');
         my $expected = selection($name);

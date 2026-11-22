@@ -484,11 +484,15 @@ sub copy_entry {
 sub verify_file_sha256 {
     my ($destination, $entry, $check) = @_;
     my ($name, $output, $label) = @$entry{qw(name output label)};
+    my $matches_output = sub {
+        my ($current) = @_;
+        return same_identity($output, $current) && $current->[2] == $output->[2] && $current->[7] == $output->[7];
+    };
     $check->();
     enter_bound_directory($destination);
     my @path = Time::HiRes::lstat($name);
     fail("Destination changed before SHA-256 verification: $label")
-        unless same_identity($output, \@path) && $path[7] == $output->[7];
+        unless $matches_output->(\@path);
     sysopen(my $file, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         or fail("Cannot open destination for SHA-256 verification: $label: $!");
     # SMB can publish the writer's final timestamps on reopen. Bind the refreshed
@@ -496,8 +500,7 @@ sub verify_file_sha256 {
     my @opened = Time::HiRes::stat($file);
     @path = Time::HiRes::lstat($name);
     fail("Destination changed before SHA-256 verification: $label")
-        unless same_identity($output, \@opened) && $opened[7] == $output->[7]
-        && same_identity($output, \@path) && $path[7] == $output->[7];
+        unless $matches_output->(\@opened) && $matches_output->(\@path);
     my $sha = Digest::SHA->new(256);
     my $bytes = 0;
     while (1) {
