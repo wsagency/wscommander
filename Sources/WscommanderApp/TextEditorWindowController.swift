@@ -18,6 +18,7 @@ final class TextEditorCoordinator {
         let id = UUID()
         let url: URL
         let parent: NSWindow?
+        let mayPresent: () -> Bool
         let onOpenFailure: ((URL, TextDocumentError) -> Bool)?
         let status: (String) -> Void
         let task: Task<Result<LoadedTextDocument, TextDocumentError>, Never>
@@ -45,7 +46,8 @@ final class TextEditorCoordinator {
 
     /// The callback may handle a binary, undecodable, or oversized file and return true to
     /// suppress the default sheet. Other read failures are reported through `status`.
-    func open(_ url: URL, parent: NSWindow?, onOpenFailure: ((URL, TextDocumentError) -> Bool)? = nil,
+    func open(_ url: URL, parent: NSWindow?, mayPresent: @escaping () -> Bool = { true },
+              onOpenFailure: ((URL, TextDocumentError) -> Bool)? = nil,
               status: @escaping (String) -> Void) {
         let key = Self.key(for: url)
         if let existing = controller(for: key) {
@@ -61,7 +63,8 @@ final class TextEditorCoordinator {
             catch let error as TextDocumentError { return .failure(error) }
             catch { return .failure(.ioFailure(EIO)) }
         }
-        let request = OpenRequest(url: url, parent: parent, onOpenFailure: fallback, status: status, task: worker)
+        let request = OpenRequest(url: url, parent: parent, mayPresent: mayPresent,
+                                  onOpenFailure: fallback, status: status, task: worker)
         pendingOpens.updateValue(request, forKey: key)?.task.cancel()
         Task { [weak self, requestID = request.id] in
             let result = await worker.value
@@ -72,6 +75,7 @@ final class TextEditorCoordinator {
     private func finishOpening(_ url: URL, requestID: UUID, result: Result<LoadedTextDocument, TextDocumentError>) {
         guard let request = pendingOpens[url], request.id == requestID else { return }
         pendingOpens.removeValue(forKey: url)
+        guard request.mayPresent() else { return }
         if let existing = controller(for: url) {
             existing.present()
             return

@@ -83,7 +83,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     /// from the failure callback hands fallback to the caller and dismisses this inspection.
     init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher,
          wordWrap: Bool = true, fontSize: CGFloat = 12,
-         initialFormat: ListerFormat? = nil, onAutomaticRenderFailure: ((URL) -> Bool)? = nil,
+         initialFormat: ListerFormat? = nil, selectionIsFromAutomation: Bool = false,
+         onAutomaticRenderFailure: ((URL) -> Bool)? = nil,
          onViewSettingsChanged: ((Bool, CGFloat) -> Void)? = nil) {
         self.url = url.standardizedFileURL
         self.commandDispatcher = commandDispatcher
@@ -108,7 +109,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         }
         window.delegate = self
         buildInterface()
-        configureRequest(initialFormat, onAutomaticRenderFailure: onAutomaticRenderFailure)
+        configureRequest(initialFormat, selectionIsFromAutomation: selectionIsFromAutomation,
+                         onAutomaticRenderFailure: onAutomaticRenderFailure)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
@@ -116,6 +118,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     var onViewSettingsChanged: ((Bool, CGFloat) -> Void)?
 
     func inspect(_ url: URL, initialFormat: ListerFormat? = nil,
+                 selectionIsFromAutomation: Bool = false,
                  onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
         let standardized = url.standardizedFileURL
         if let index = orderedFileURLs.firstIndex(of: standardized) {
@@ -128,21 +131,25 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         // outstanding request or changes its provenance.
         if self.url != standardized || window?.isVisible != true || initialFormat != nil || self.initialFormat != nil
             || onAutomaticRenderFailure != nil || self.onAutomaticRenderFailure != nil
-            || showsAutomationChosenFile || automationIsChoosingFile || reportingAutomaticFailure {
+            || selectionIsFromAutomation || showsAutomationChosenFile || automationIsChoosingFile || reportingAutomaticFailure {
             self.url = standardized
-            configureRequest(initialFormat, onAutomaticRenderFailure: onAutomaticRenderFailure)
+            configureRequest(initialFormat, selectionIsFromAutomation: selectionIsFromAutomation,
+                             onAutomaticRenderFailure: onAutomaticRenderFailure)
         }
         showWindow(self)
         window?.makeKeyAndOrderFront(self)
     }
     func inspect(_ url: URL, orderedFileURLs: [URL], initialFormat: ListerFormat? = nil,
+                 selectionIsFromAutomation: Bool = false,
                  onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
         self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
-        inspect(url, initialFormat: initialFormat, onAutomaticRenderFailure: onAutomaticRenderFailure)
+        inspect(url, initialFormat: initialFormat, selectionIsFromAutomation: selectionIsFromAutomation,
+                onAutomaticRenderFailure: onAutomaticRenderFailure)
     }
 
-    private func configureRequest(_ initialFormat: ListerFormat?, onAutomaticRenderFailure: ((URL) -> Bool)?) {
-        showsAutomationChosenFile = automationIsChoosingFile
+    private func configureRequest(_ initialFormat: ListerFormat?, selectionIsFromAutomation: Bool,
+                                  onAutomaticRenderFailure: ((URL) -> Bool)?) {
+        showsAutomationChosenFile = selectionIsFromAutomation || automationIsChoosingFile
         self.initialFormat = initialFormat == .text || initialFormat == .hex ? initialFormat : nil
         manualFormat = nil
         self.onAutomaticRenderFailure = showsAutomationChosenFile || self.initialFormat != nil ? nil : onAutomaticRenderFailure

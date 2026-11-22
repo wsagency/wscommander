@@ -9,6 +9,11 @@ class AppearanceAwareBackgroundView: NSView {
     override var wantsUpdateLayer: Bool { true }
     override var isOpaque: Bool { true }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func updateLayer() {
         super.updateLayer()
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -50,6 +55,7 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
 
     override func loadView() {
         let root = AppearanceAwareBackgroundView()
+        root.wantsLayer = true
         contentStack.orientation = .vertical
         contentStack.alignment = .width
         contentStack.distribution = .fill
@@ -95,7 +101,7 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
         outputDrawer.isHidden = true
         outputDrawer.setContentHuggingPriority(.required, for: .vertical)
         view = root
-        applyTheme(.original)
+        applyTheme(WorkspaceAppearance())
         commandLineBar.onOutputVisibilityChange = { [weak self] visible in
             self?.setOutputDrawerVisible(visible)
         }
@@ -106,10 +112,14 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
         setOutputDrawerVisible(commandLineBar.isOutputDrawerVisible)
     }
 
-    func applyTheme(_ theme: WorkspaceTheme) {
-        guard isViewLoaded, appliedTheme != theme else { return }
+    func applyTheme(_ appearance: WorkspaceAppearance) {
+        guard isViewLoaded else { return }
+        (view as? AppearanceAwareBackgroundView)?.background = appearance.palette.chrome ?? .windowBackgroundColor
+        let theme = appearance.theme
+        if let appliedTheme, appliedTheme.usesNativeStyle == theme.usesNativeStyle, appliedTheme.usesGlass == theme.usesGlass {
+            return
+        }
         appliedTheme = theme
-        (view as? AppearanceAwareBackgroundView)?.background = theme.palette?.chrome ?? .windowBackgroundColor
         let window = view.window
         let focusedButton = window?.firstResponder as? NSButton
         let restoreFocus = focusedButton?.isDescendant(of: functionBar) == true
