@@ -209,7 +209,9 @@ final class TransferProgressSheet: NSObject {
         let title = NSTextField(labelWithString: String(localized: "Copy or move in progress"))
         title.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
         title.setAccessibilityIdentifier("transfer-progress-title")
+        item.cell?.usesSingleLineMode = true
         item.lineBreakMode = .byTruncatingMiddle
+        item.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         item.setAccessibilityIdentifier("transfer-progress-item")
         counts.textColor = .secondaryLabelColor
         counts.setAccessibilityIdentifier("transfer-progress-counts")
@@ -239,6 +241,7 @@ final class TransferProgressSheet: NSObject {
             stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             stack.topAnchor.constraint(equalTo: content.topAnchor),
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            content.widthAnchor.constraint(equalToConstant: panel.frame.width),
             item.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40),
             indicator.widthAnchor.constraint(equalTo: item.widthAnchor),
             counts.widthAnchor.constraint(equalTo: item.widthAnchor),
@@ -268,6 +271,7 @@ final class TransferProgressSheet: NSObject {
         guard !isPresented, window.attachedSheet == nil else { return false }
         isPresented = true
         window.beginTransferSheet(panel, onF2: { [weak self] in self?.queue(nil) }) { [self] in
+            // Keep this presentation reserved until AppKit has ordered the sheet out.
             isPresented = false
             indicator.show(progressDisplay, allowsAnimation: false)
             onDismissal?()
@@ -297,24 +301,53 @@ private var transferQueueTitle: String {
 
 private extension NSWindow {
     func beginTransferSheet(_ sheet: NSWindow, onF2: @escaping () -> Void, completion: @escaping () -> Void) {
-        // Intercept before the main menu's F2 Rename equivalent, including events addressed to the sheet's parent.
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak sheet] event in
-            guard event.keyCode == 120, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else {
-                return event
-            }
-            let handled = MainActor.assumeIsolated {
-                let target = event.window ?? NSApp.keyWindow
-                guard let sheet, let parent = sheet.sheetParent, parent.attachedSheet === sheet,
-                      sheet.attachedSheet == nil, target === sheet || target === parent else { return false }
-                if !event.isARepeat { onF2() }
-                return true
-            }
-            return handled ? nil : event
-        }
+        let keys = TransferSheetKeys.shared
+        let sheetID = ObjectIdentifier(sheet)
+        let registration = UUID()
+        keys.actions[sheetID] = (registration, onF2)
         beginSheet(sheet) { _ in
-            if let monitor { NSEvent.removeMonitor(monitor) }
-            sheet.orderOut(nil)
+            if keys.actions[sheetID]?.registration == registration {
+                keys.actions.removeValue(forKey: sheetID)
+                // AppKit can still report a sheet parent during completion. Order out before notifying the caller.
+                sheet.orderOut(nil)
+            }
             completion()
         }
+    }
+}
+
+@MainActor
+private final class TransferSheetKeys {
+    static let shared = TransferSheetKeys()
+    var actions: [ObjectIdentifier: (registration: UUID, onF2: () -> Void)] = [:]
+    private var ownsF2Press = false
+
+    private init() {
+        // Keep one monitor for the app so a press can outlive the sheet that handled it.
+        NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            let handled = MainActor.assumeIsolated { self?.handle(event) == true }
+            return handled ? nil : event
+        }
+    }
+
+    private func handle(_ event: NSEvent) -> Bool {
+        guard event.keyCode == 120 else { return false }
+        if event.type == .keyUp {
+            defer { ownsF2Press = false }
+            return ownsF2Press
+        }
+        // Repeats from a sheet's press can reach a different window or carry different modifiers.
+        if event.isARepeat && ownsF2Press { return true }
+        if !event.isARepeat { ownsF2Press = false }
+        guard event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty,
+              let target = event.window ?? NSApp.keyWindow else { return false }
+        let sheet = target.attachedSheet ?? target
+        guard sheet.sheetParent?.attachedSheet === sheet, sheet.attachedSheet == nil,
+              let action = actions[ObjectIdentifier(sheet)] else { return false }
+        if !event.isARepeat {
+            ownsF2Press = true
+            action.onF2()
+        }
+        return true
     }
 }
