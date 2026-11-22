@@ -15,6 +15,7 @@ private enum SmokePhase: String {
     case paneInteractions = "pane-interactions"
     case quickFilter = "quick-filter"
     case paneViewModes = "pane-view-modes"
+    case paneColumns = "pane-columns"
     case appIntents = "app-intents"
     case settings = "settings"
     case listerSearch = "lister-search"
@@ -207,9 +208,11 @@ enum WscommanderAppSmoke {
             setupPhaseStartedAt = Date()
             try runExternalArchiverPaneSmoke(home: home)
             print("SMOKE_SETUP_PHASE_DURATION name=external-archiver seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
-            setupPhaseStartedAt = Date()
-            try runSearchCriteriaSmoke(home: home)
-            print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            if requestedPhase != .paneColumns {
+                setupPhaseStartedAt = Date()
+                try runSearchCriteriaSmoke(home: home)
+                print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            }
             setupPhaseStartedAt = Date()
             try runWorkspacePersistenceCoordinatorSmoke(home: home)
             try runPaneRestoreFallbackSmoke(home: home)
@@ -2995,6 +2998,34 @@ private final class AppKitSmoke {
             stopApplication()
             return
         }
+        if requestedPhase == .paneColumns {
+            recordSmokePhase("pane-columns")
+            guard let window = appDelegate.window, let left = appDelegate.leftPane, let right = appDelegate.rightPane,
+                  left.listingSnapshot.generation > 0, right.listingSnapshot.generation > 0,
+                  !left.isListingInProgress, !right.isListingInProgress else { return }
+            isRunningPaneInteractionSmoke = true
+            defer { isRunningPaneInteractionSmoke = false }
+            do {
+                try verifyColumnLayouts(window: window, left: left, right: right)
+            } catch {
+                fail(error.localizedDescription, timer: timer)
+                return
+            }
+            guard let content = window.contentView,
+                  let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+                  verifyMetadataColumnsSmoke(leftPane: left, table: table) else {
+                fail("Rich column values, sorting, or header reordering failed.", timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: pane-columns drag resize and reorder, toggles, cross-pane selection, defaults, reset, and reload")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
+            return
+        }
         if requestedPhase == .settings {
             recordSmokePhase("settings")
             let started = settingsPhaseStartedAt ?? Date()
@@ -5471,6 +5502,173 @@ private final class AppKitSmoke {
         application.postEvent(up, atStart: true)
         header.mouseDown(with: down)
     }
+
+    private func dragHeader(in table: NSTableView, from start: CGFloat, to end: CGFloat) throws {
+        guard let header = table.headerView, let window = table.window else {
+            throw smokeFailure("The table header is not attached to a window.")
+        }
+        func event(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            let location = header.convert(NSPoint(x: x, y: header.bounds.midY), to: nil)
+            guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil,
+                                                 eventNumber: 1, clickCount: 1, pressure: 1) else {
+                throw smokeFailure("Could not create a table-header drag event.")
+            }
+            return event
+        }
+        let down = try event(.leftMouseDown, x: start)
+        let up = try event(.leftMouseUp, x: end)
+        let drags = try (1...3).map { try event(.leftMouseDragged, x: start + (end - start) * CGFloat($0) / 3) }
+        application.postEvent(up, atStart: true)
+        for drag in drags.reversed() { application.postEvent(drag, atStart: true) }
+        header.mouseDown(with: down)
+    }
+
+    private func verifyColumnLayouts(window: NSWindow, left: PaneViewController, right: PaneViewController) throws {
+        guard let content = window.contentView,
+              let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+              let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self),
+              let header = leftTable.headerView else { throw smokeFailure("Both Full-view tables are required.") }
+        let coordinator = appDelegate.settingsCoordinator!
+        let originalFrame = window.frame
+        let leftLocation = PaneLocation.local(leftPath)
+        let targetLocation = PaneLocation.local(targetPath)
+
+        func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+            guard condition() else { throw smokeFailure(message) }
+        }
+        func column(_ id: PaneColumn, in table: NSTableView) -> NSTableColumn? {
+            table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(id.rawValue))
+        }
+        func visible(in table: NSTableView) -> [String] {
+            table.tableColumns.filter { !$0.isHidden }.map(\.identifier.rawValue)
+        }
+        func choose(_ title: String, in table: NSTableView) throws {
+            guard let item = table.headerView?.menu?.item(withTitle: title), item.isEnabled, let action = item.action,
+                  application.sendAction(action, to: item.target, from: item) else {
+                throw smokeFailure("Could not invoke the Full-view header action \(title).")
+            }
+        }
+        func navigate(_ pane: PaneViewController, to location: PaneLocation) throws {
+            let generation = pane.listingSnapshot.generation
+            pane.goToLocation(location)
+            try require(awaitListing(pane, after: generation, matching: { $0.location == location }) != nil,
+                        "Could not navigate to the column-layout fixture \(location.displayString).")
+        }
+        func resizeWindow(to width: CGFloat) {
+            var frame = originalFrame
+            frame.size.width = width
+            window.setFrame(frame, display: true)
+            content.layoutSubtreeIfNeeded()
+        }
+        func waitForAttributes(hidden: Bool) throws {
+            let deadline = Date().addingTimeInterval(2)
+            while column(.attributes, in: leftTable)?.isHidden != hidden, Date() < deadline {
+                _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+            }
+            let width = leftTable.enclosingScrollView?.contentView.bounds.width ?? -1
+            try require(column(.attributes, in: leftTable)?.isHidden == hidden,
+                        "Attributes did not become \(hidden ? "hidden" : "visible") at window width \(window.frame.width) and pane width \(width).")
+        }
+        func resize(_ id: PaneColumn, by delta: CGFloat) throws -> CGFloat {
+            guard let column = column(id, in: leftTable), !column.isHidden,
+                  let index = leftTable.tableColumns.firstIndex(of: column) else {
+                throw smokeFailure("Column \(id) is unavailable for resizing.")
+            }
+            let previous = column.width
+            let revision = coordinator.revision.rawValue
+            let edge = header.headerRect(ofColumn: index).maxX - 1
+            try dragHeader(in: leftTable, from: edge, to: edge + delta)
+            try require(abs(column.width - previous - delta) < 3, "Header drag did not resize \(id) by \(delta) points.")
+            try require(coordinator.revision.rawValue == revision + 1, "A multi-event resize must commit exactly once.")
+            return column.width
+        }
+
+        try navigate(right, to: leftLocation)
+        left.selectEntries(named: ["left-marker.txt", "notes.md"])
+        right.selectEntries(named: ["notes.md"])
+        let leftSelection = leftTable.selectedRowIndexes
+        let rightSelection = rightTable.selectedRowIndexes
+        let initialSettings = try Data(contentsOf: coordinator.settingsURL)
+        let initialRevision = coordinator.revision
+        resizeWindow(to: 780)
+        try waitForAttributes(hidden: true)
+        resizeWindow(to: originalFrame.width)
+        try waitForAttributes(hidden: false)
+        try require(coordinator.revision == initialRevision, "A responsive resize produced a settings edit.")
+        let settingsAfterResize = try Data(contentsOf: coordinator.settingsURL)
+        try require(settingsAfterResize == initialSettings, "A responsive resize wrote the settings file.")
+
+        let attributesWidth = try resize(.attributes, by: 25)
+        let sizeIndex = leftTable.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.size.rawValue))
+        let extensionIndex = leftTable.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.extension.rawValue))
+        let reorderRevision = coordinator.revision.rawValue
+        try dragHeader(in: leftTable, from: header.headerRect(ofColumn: sizeIndex).midX,
+                       to: header.headerRect(ofColumn: extensionIndex).minX + 5)
+        let expectedOrder = ["name", "size", "extension", "modified", "attributes"]
+        try require(visible(in: leftTable) == expectedOrder && visible(in: rightTable) == expectedOrder,
+                    "Header drag did not persist the order in both views of the same path.")
+        try require(coordinator.revision.rawValue == reorderRevision + 1, "A reorder must commit exactly once.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        resizeWindow(to: 780)
+        resizeWindow(to: originalFrame.width)
+        try require(column(.attributes, in: leftTable)?.isHidden == true && column(.attributes, in: rightTable)?.isHidden == true,
+                    "Widening brought back explicitly hidden Attributes.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        try require(visible(in: leftTable) == expectedOrder && column(.attributes, in: leftTable)?.width == attributesWidth,
+                    "Toggling Attributes lost its preferred width or position.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        let nameWidth = try resize(.name, by: -35)
+        try require(column(.name, in: rightTable)?.width == nameWidth && leftTable.selectedRowIndexes == leftSelection
+                    && rightTable.selectedRowIndexes == rightSelection, "The shared layout lost a preferred width or selection.")
+
+        try navigate(right, to: targetLocation)
+        try require(visible(in: rightTable) != visible(in: leftTable), "A path override was applied to a different folder.")
+        right.selectEntries(named: ["target-marker.txt"])
+        let targetSelection = rightTable.selectedRowIndexes
+        resizeWindow(to: 780)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        resizeWindow(to: originalFrame.width)
+        let sharedOrder = Array(expectedOrder.dropLast())
+        try require(visible(in: rightTable) == sharedOrder && column(.name, in: rightTable)?.width == nameWidth
+                    && rightTable.selectedRowIndexes == targetSelection, "An inheriting path did not adopt the saved default and keep selection.")
+
+        try choose(PaneColumn.size.title, in: rightTable)
+        try choose(PaneColumn.kind.title, in: leftTable)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        try require(column(.kind, in: rightTable)?.isHidden == true && column(.size, in: rightTable)?.isHidden == true,
+                    "Changing the default replaced an existing path override.")
+        try choose(String(localized: "Reset to Default"), in: rightTable)
+        try require(visible(in: rightTable) == sharedOrder + ["kind"] && rightTable.selectedRowIndexes == targetSelection,
+                    "Reset did not apply the current default while keeping the selection.")
+        try choose(PaneColumn.kind.title, in: leftTable)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        try require(visible(in: rightTable) == sharedOrder, "The reset path did not follow a subsequent default change.")
+
+        try navigate(left, to: .archive(archiveURL: archiveURL, innerPath: ""))
+        try require(column(.attributes, in: leftTable)?.isHidden == false, "A local default was applied to an archive.")
+        try navigate(left, to: leftLocation)
+        try require(visible(in: leftTable) == sharedOrder && column(.name, in: leftTable)?.width == nameWidth,
+                    "Navigating away and back lost the saved layout.")
+
+        let loaded = try SettingsCoordinator(url: coordinator.settingsURL).load().settings
+        try require(loaded.paneColumnLayouts.hasOverride(for: leftLocation) && !loaded.paneColumnLayouts.hasOverride(for: targetLocation),
+                    "The settings reload did not distinguish an override from a reset path.")
+        let restored = PaneViewController(paneID: "right", tabLocations: [leftLocation], activeTabIndex: 0,
+                                          sort: .nameAscending, showHidden: false, recents: [], router: left.router)
+        restored.applySettings(panels: loaded.panels, quickSearchMode: loaded.general.quickSearchMode)
+        restored.applyColumnLayouts(loaded.paneColumnLayouts)
+        guard let restoredTable = findView(restored.view, identifier: "right-pane-table", as: CommanderTableView.self) else {
+            throw smokeFailure("The fresh pane did not create a Full-view table.")
+        }
+        try require(column(.name, in: restoredTable)?.width == nameWidth && column(.attributes, in: restoredTable)?.isHidden == true,
+                    "A new pane did not restore the persisted width and visibility.")
+        let finalSettings = loaded.paneColumnLayouts.layout(for: leftLocation, migrationColumns: [])
+        try require(finalSettings.visibleColumns.map(\.rawValue) == sharedOrder && loaded.panels == coordinator.settings.panels,
+                    "Reloaded settings did not retain the saved order and other pane preferences.")
+    }
+
     private func awaitListing(_ pane: PaneViewController, after generation: UInt64,
                               timeout: TimeInterval = 10,
                               matching isReady: @escaping (PaneListingSnapshot) -> Bool) -> PaneListingSnapshot? {
@@ -6044,9 +6242,6 @@ private final class AppKitSmoke {
         }
         let originalNavigation = leftPane.navigation
         let originalSort = leftPane.sort
-        let originalColumns = PaneColumn.allCases.filter { column in
-            table.headerView?.menu?.items.first(where: { $0.title == column.title })?.state == .on
-        }
         let originalSelection = leftPane.selectedEntries.map(\.name)
         let fixture = leftPath.appendingPathComponent("metadata-smoke", isDirectory: true)
         do {
@@ -6082,7 +6277,7 @@ private final class AppKitSmoke {
         func restore() {
             guard !restored else { return }
             restored = true
-            leftPane.onColumnsChanged?(originalColumns)
+            _ = try? appDelegate.settingsCoordinator.update(.setPaneColumnLayout(.local(fixture), nil))
             leftPane.sort = originalSort
             leftPane.navigation = originalNavigation
             leftPane.refresh()
@@ -6181,12 +6376,21 @@ private final class AppKitSmoke {
             return false
         }
 
-        guard let dimensionsIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "dimensions" }),
+        guard let header = table.headerView,
+              let dimensionsIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "dimensions" }),
               let kindIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "kind" }) else {
             fputs("SMOKE FAIL: metadata columns could not be found for reordering.\n", stderr)
             return false
         }
-        table.moveColumn(dimensionsIndex, toColumn: kindIndex)
+        table.scrollColumnToVisible(dimensionsIndex)
+        do {
+            try dragHeader(in: table, from: header.headerRect(ofColumn: dimensionsIndex).midX,
+                           to: header.headerRect(ofColumn: kindIndex).minX + 5)
+        } catch {
+            fputs("SMOKE FAIL: \(error.localizedDescription)\n", stderr)
+            return false
+        }
+        table.scrollColumnToVisible(table.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.name.rawValue)))
         let reordered = table.tableColumns.compactMap { column -> PaneColumn? in
             guard !column.isHidden, column.identifier.rawValue != "path" else { return nil }
             return PaneColumn(rawValue: column.identifier.rawValue)

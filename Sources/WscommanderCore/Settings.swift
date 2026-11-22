@@ -388,13 +388,15 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
     public var remote: RemoteSettings
     public var advanced: AdvancedSettings
     public var automation: AutomationSettings
+    public var paneColumnLayouts: PaneColumnLayouts
 
     public init(general: GeneralSettings = GeneralSettings(), panels: PanelSettings = PanelSettings(),
                 operations: OperationSettings = OperationSettings(),
                 viewerEditorTerminal: ViewerEditorTerminalSettings = ViewerEditorTerminalSettings(),
                 keyboard: KeyboardSettings = KeyboardSettings(), remote: RemoteSettings = RemoteSettings(),
                 advanced: AdvancedSettings = AdvancedSettings(),
-                automation: AutomationSettings = AutomationSettings()) {
+                automation: AutomationSettings = AutomationSettings(),
+                paneColumnLayouts: PaneColumnLayouts = PaneColumnLayouts()) {
         self.general = general
         self.panels = panels
         self.operations = operations
@@ -403,10 +405,11 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
         self.remote = remote
         self.advanced = advanced
         self.automation = automation
+        self.paneColumnLayouts = paneColumnLayouts
     }
 
     private enum CodingKeys: String, CodingKey {
-        case general, panels, operations, viewerEditorTerminal, keyboard, remote, advanced, automation
+        case general, panels, operations, viewerEditorTerminal, keyboard, remote, advanced, automation, paneColumnLayouts
     }
 
     public init(from decoder: Decoder) throws {
@@ -419,7 +422,8 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
                   keyboard: try values.decode(KeyboardSettings.self, forKey: .keyboard),
                   remote: try values.decode(RemoteSettings.self, forKey: .remote),
                   advanced: try values.decode(AdvancedSettings.self, forKey: .advanced),
-                  automation: try values.decodeIfPresent(AutomationSettings.self, forKey: .automation) ?? AutomationSettings())
+                  automation: try values.decodeIfPresent(AutomationSettings.self, forKey: .automation) ?? AutomationSettings(),
+                  paneColumnLayouts: try values.decodeIfPresent(PaneColumnLayouts.self, forKey: .paneColumnLayouts) ?? PaneColumnLayouts())
     }
 
     public static let `default` = ApplicationSettings()
@@ -428,6 +432,12 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
         var result = self
         let changedKey: SettingsChangedKey
         switch mutation {
+        case .setPaneColumnLayout(let location, let layout):
+            result.paneColumnLayouts.setOverride(layout, for: location)
+            changedKey = .paneColumnLayouts
+        case .setDefaultPaneColumnLayout(let location, let layout):
+            result.paneColumnLayouts.setDefault(layout, for: location)
+            changedKey = .paneColumnLayouts
         case .setShowHiddenFiles(let value):
             guard result.general.showHiddenFiles != value else {
                 return SettingsChange(settings: self, revision: revision, changedKeys: [])
@@ -453,11 +463,14 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
             result.panels.theme = value
             changedKey = .workspaceTheme
         }
+        guard result != self else { return SettingsChange(settings: self, revision: revision, changedKeys: []) }
         return SettingsChange(settings: result, revision: SettingsRevision(revision.rawValue + 1), changedKeys: [changedKey])
     }
 }
 
 public enum SettingsMutation: Sendable {
+    case setPaneColumnLayout(PaneLocation, PaneColumnLayout?)
+    case setDefaultPaneColumnLayout(PaneLocation, PaneColumnLayout)
     case setShowHiddenFiles(Bool)
     case setKeyboardPreset(KeyBindingPreset)
     case setBindings([CommandID: [KeyBinding]])
@@ -472,6 +485,7 @@ public enum SettingsChangedKey: String, Hashable, Sendable {
     case startupLocations
     case confirmations
     case quickSearchMode
+    case paneColumnLayouts
     case panels
     case workspaceTheme
     case operations

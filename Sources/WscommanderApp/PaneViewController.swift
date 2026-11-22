@@ -85,6 +85,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var cutEntryIDs: Set<PaneEntryID> = []
     private var isUpdatingVisibleRows = false
     private var panelSettings = PanelSettings()
+    private var columnLayouts = PaneColumnLayouts()
     private var quickSearchMode = QuickSearchMode.typeToFilter
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
 
@@ -129,7 +130,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onActivate: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
-    var onColumnsChanged: (([PaneColumn]) -> Void)?
+    var onColumnLayoutEdit: ((SettingsMutation) -> Bool)?
     var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
     var onViewModeChanged: (() -> Void)?
@@ -241,11 +242,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             setStatus: { [weak self] message in self?.setStatus(message) }
         ))
         volumeStatusAdapter.onChange = { [weak self] in self?.updateStatus() }
-        fullPresentation.onColumnsChanged = { [weak self] columns in
-            guard let self else { return }
-            if self.paneID == "left" { self.panelSettings.leftColumns = columns }
-            else { self.panelSettings.rightColumns = columns }
-            self.onColumnsChanged?(columns)
+        fullPresentation.onColumnLayoutEdit = { [weak self] edit in
+            self?.onColumnLayoutEdit?(edit) ?? false
         }
         fullPresentation.onSort = { [weak self] column in
             guard let self else { return }
@@ -279,6 +277,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    func applyColumnLayouts(_ layouts: PaneColumnLayouts) {
+        columnLayouts = layouts
+        if isViewLoaded { fullPresentation.updateColumnLayouts(layouts) }
+    }
 
     func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
         let themeChanged = panelSettings.theme != panels.theme
@@ -338,6 +341,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                  mode: tabs.activeViewMode,
                                  isBranchView: branchViewAdapter.isActive,
                                  rowHeight: rowHeight(for: panelSettings.rowDensity),
+                                 columnLayouts: columnLayouts,
                                  metadataValue: { [weak self] entry, column in
                                      self?.metadataValue(for: entry, column: column) ?? "?"
                                  })
@@ -826,11 +830,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func metadataValue(for entry: PaneEntry, column: PaneColumn) -> String {
-        let columns = Set(panelSettings.columns(forPaneID: paneID)).subtracting([.name, .extension, .size, .modified])
         return metadataLoader.value(
             for: entry,
             column: column,
-            columns: columns,
+            columns: fullPresentation.metadataColumns,
             generation: generation,
             currentGeneration: { [weak self] in self?.generation ?? UUID() },
             visibleEntryIDs: { [weak self] in self?.visibleTableEntryIDs() ?? [] },
