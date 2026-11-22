@@ -14,6 +14,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private let status = NSTextField(wrappingLabelWithString: String(localized: "Changes are saved immediately.", comment: "Settings saved status."))
     private let keyboardController: KeyboardSettingsWindowController
     private let automationController: AutomationSettingsViewController
+    private lazy var fileOpenSettings = FileOpenSettingsControls(settings: settings) { [weak self] message in
+        self?.showError(message)
+    }
 
     init(settings: SettingsCoordinator, registry: CommandRegistry, automation: AutomationController? = nil) {
         self.settings = settings
@@ -67,11 +70,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             checkbox(String(localized: "Confirm permanent deletion", comment: "Settings option to confirm permanent deletion."), id: "operations.confirmPermanentDelete", value: settings.settings.operations.confirmPermanentDelete),
             checkbox(String(localized: "Confirm copy/move destination", comment: "Settings option to show the editable F5/F6 destination before transferring."), id: "operations.confirmTransferDestination", value: settings.settings.operations.confirmTransferDestination)
         ])
-        addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: [
-            choiceRow(String(localized: "F3 viewer", comment: "Settings label for the F3 viewer."), id: "viewer.inspectorBehavior", titles: [String(localized: "Internal Lister", comment: "Viewer option using the built-in Lister."), String(localized: "External application", comment: "Viewer option using an external application.")], selected: settings.settings.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1),
-            textRow(String(localized: "External viewer bundle ID", comment: "Settings label for the external viewer bundle identifier."), id: "viewer.externalViewerBundleIdentifier", value: settings.settings.viewerEditorTerminal.externalViewerBundleIdentifier ?? "", placeholder: "com.example.Viewer"),
-            choiceRow(String(localized: "F4 editor", comment: "Settings label for the F4 editor."), id: "viewer.editorBehavior", titles: [String(localized: "Built-in editor", comment: "Editor option using the built-in text editor."), String(localized: "External application", comment: "Viewer option using an external application.")], selected: settings.settings.viewerEditorTerminal.editorBehavior == .builtInEditor ? 0 : 1),
-            textRow(String(localized: "F4 editor bundle ID", comment: "Settings label for the F4 editor bundle identifier."), id: "viewer.editorBundleIdentifier", value: settings.settings.viewerEditorTerminal.editorBundleIdentifier ?? "", placeholder: "com.example.Editor"),
+        addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: fileOpenSettings.makeRows() + [
             textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal")
         ])
         addTab(String(localized: "Keyboard", comment: "Settings tab title."), id: "keyboard", controller: keyboardController)
@@ -172,7 +171,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             "general": String(localized: "startup locations hidden files confirmations destructive quick search filter select", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "panels": String(localized: "font size density date icons directories sorting case sensitivity custom columns metadata Finder tags iCloud permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "operations": String(localized: "verify checksum clone trash permanent delete confirmation", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4 extension override fallback Preview text hex", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "keyboard": String(localized: "shortcut key binding preset command conflict", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "remote": String(localized: "TLS FTP SFTP connect read write timeout", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "automation": String(localized: "automation API MCP agent script socket audit log permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
@@ -379,18 +378,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "operations.confirmTransferDestination":
             updated.operations.confirmTransferDestination = isOn
             changed = [.operations]
-        case "viewer.inspectorBehavior":
-            updated.viewerEditorTerminal.inspectorBehavior = selectedIndex == 0 ? .internalLister : .externalApplication
-            changed = [.viewerEditorTerminal]
-        case "viewer.externalViewerBundleIdentifier":
-            updated.viewerEditorTerminal.externalViewerBundleIdentifier = optionalString((sender as? NSTextField)?.stringValue)
-            changed = [.viewerEditorTerminal]
-        case "viewer.editorBehavior":
-            updated.viewerEditorTerminal.editorBehavior = selectedIndex == 0 ? .builtInEditor : .externalApplication
-            changed = [.viewerEditorTerminal]
-        case "viewer.editorBundleIdentifier":
-            updated.viewerEditorTerminal.editorBundleIdentifier = optionalString((sender as? NSTextField)?.stringValue)
-            changed = [.viewerEditorTerminal]
         case "viewer.terminalBundleIdentifier":
             let value = (sender as? NSTextField)?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !value.isEmpty else { showError(String(localized: "Terminal bundle ID cannot be empty.", comment: "Validation error for an empty terminal bundle identifier.")); return }
@@ -425,6 +412,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
 
     @objc private func settingsDidChange(_ notification: Notification) {
         refreshControls()
+        if (notification.userInfo?["changedKeys"] as? Set<SettingsChangedKey>)?.contains(.viewerEditorTerminal) == true {
+            fileOpenSettings.refresh()
+        }
         keyboardController.refresh()
         automationController.refresh()
         status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
@@ -454,10 +444,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             case "operations.deleteBehavior": (control as? NSPopUpButton)?.selectItem(at: value.operations.deleteBehavior == .trash ? 0 : 1)
             case "operations.confirmPermanentDelete": (control as? NSButton)?.state = value.operations.confirmPermanentDelete ? .on : .off
             case "operations.confirmTransferDestination": (control as? NSButton)?.state = value.operations.confirmTransferDestination ? .on : .off
-            case "viewer.inspectorBehavior": (control as? NSPopUpButton)?.selectItem(at: value.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1)
-            case "viewer.externalViewerBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.externalViewerBundleIdentifier ?? ""
-            case "viewer.editorBehavior": (control as? NSPopUpButton)?.selectItem(at: value.viewerEditorTerminal.editorBehavior == .builtInEditor ? 0 : 1)
-            case "viewer.editorBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.editorBundleIdentifier ?? ""
             case "viewer.terminalBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.terminalBundleIdentifier
             case "remote.tlsDefault": (control as? NSPopUpButton)?.selectItem(at: value.remote.tlsDefault == .tls ? 0 : 1)
             case "remote.connectTimeout": (control as? NSTextField)?.doubleValue = value.remote.connectTimeout
@@ -524,11 +510,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private func doubleValue(_ control: NSControl) -> Double? {
         guard let field = control as? NSTextField, let value = Double(field.stringValue), value.isFinite else { return nil }
         return value
-    }
-
-    private func optionalString(_ raw: String?) -> String? {
-        let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return value.isEmpty ? nil : value
     }
 
     private func normalizedFontName(_ raw: String) -> String {

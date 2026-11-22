@@ -286,33 +286,158 @@ public struct OperationSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct FileOpenApplication: Codable, Equatable, Sendable {
+    public static let previewBundleIdentifier = "com.apple.Preview"
+
+    public let bundleIdentifier: String
+    /// An explicitly selected bundle can live outside Launch Services' registered applications.
+    public let bundlePath: String?
+
+    public init(bundleIdentifier: String, bundlePath: String? = nil) {
+        self.bundleIdentifier = bundleIdentifier
+        self.bundlePath = bundlePath
+    }
+}
+
+public enum FileOpenChoice: Codable, Equatable, Sendable {
+    case builtIn
+    case application(FileOpenApplication)
+}
+
+public enum ReadOnlyFileView: String, Codable, Sendable {
+    case text
+    case hex
+}
+
+public struct FileExtensionOverride: Codable, Equatable, Sendable {
+    public var viewer: FileOpenChoice?
+    public var editor: FileOpenChoice?
+
+    public init(viewer: FileOpenChoice? = nil, editor: FileOpenChoice? = nil) {
+        self.viewer = viewer
+        self.editor = editor
+    }
+}
+
 public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
     public var inspectorBehavior: InspectorBehavior
     public var externalViewerBundleIdentifier: String?
+    public var externalViewerApplicationPath: String?
     public var editorBehavior: EditorBehavior
     public var editorBundleIdentifier: String?
+    public var editorApplicationPath: String?
     public var terminalBundleIdentifier: String
     public var inspectorWordWrap: Bool
     public var inspectorFontSize: Double
+    public private(set) var extensionOverrides: [String: FileExtensionOverride]
+    public var externalViewerFallback: FileOpenApplication?
+    /// A nil viewer fallback uses the Lister's normal automatic format selection.
+    public var viewerReadOnlyFallback: ReadOnlyFileView?
+    /// A nil editor fallback uses the built-in editor and its existing failure dialogs.
+    public var editorReadOnlyFallback: ReadOnlyFileView?
 
     public init(inspectorBehavior: InspectorBehavior = .internalLister,
                 externalViewerBundleIdentifier: String? = nil,
                 editorBehavior: EditorBehavior = .builtInEditor,
                 editorBundleIdentifier: String? = nil,
                 terminalBundleIdentifier: String = "com.apple.Terminal",
-                inspectorWordWrap: Bool = true, inspectorFontSize: Double = 12) {
+                inspectorWordWrap: Bool = true, inspectorFontSize: Double = 12,
+                externalViewerApplicationPath: String? = nil, editorApplicationPath: String? = nil,
+                extensionOverrides: [String: FileExtensionOverride] = [:],
+                externalViewerFallback: FileOpenApplication? = nil,
+                viewerReadOnlyFallback: ReadOnlyFileView? = nil, editorReadOnlyFallback: ReadOnlyFileView? = nil) {
         self.inspectorBehavior = inspectorBehavior
         self.externalViewerBundleIdentifier = externalViewerBundleIdentifier
+        self.externalViewerApplicationPath = externalViewerApplicationPath
         self.editorBehavior = editorBehavior
         self.editorBundleIdentifier = editorBundleIdentifier
+        self.editorApplicationPath = editorApplicationPath
         self.terminalBundleIdentifier = terminalBundleIdentifier
         self.inspectorWordWrap = inspectorWordWrap
         self.inspectorFontSize = min(48, max(6, inspectorFontSize))
+        self.externalViewerFallback = externalViewerFallback
+        self.viewerReadOnlyFallback = viewerReadOnlyFallback
+        self.editorReadOnlyFallback = editorReadOnlyFallback
+        self.extensionOverrides = [:]
+        for key in extensionOverrides.keys.sorted() {
+            guard let ext = Self.normalizedExtension(key), let rule = extensionOverrides[key],
+                  rule.viewer != nil || rule.editor != nil else { continue }
+            if ext == key || self.extensionOverrides[ext] == nil { self.extensionOverrides[ext] = rule }
+        }
+    }
+
+    public var configuredViewerApplication: FileOpenApplication? {
+        externalViewerBundleIdentifier.map { .init(bundleIdentifier: $0, bundlePath: externalViewerApplicationPath) }
+    }
+
+    public var configuredEditorApplication: FileOpenApplication? {
+        editorBundleIdentifier.map { .init(bundleIdentifier: $0, bundlePath: editorApplicationPath) }
+    }
+
+    public var defaultViewer: FileOpenChoice {
+        get {
+            guard inspectorBehavior == .externalApplication, let app = configuredViewerApplication else { return .builtIn }
+            return .application(app)
+        }
+        set {
+            switch newValue {
+            case .builtIn: inspectorBehavior = .internalLister
+            case .application(let app):
+                inspectorBehavior = .externalApplication
+                externalViewerBundleIdentifier = app.bundleIdentifier
+                externalViewerApplicationPath = app.bundlePath
+            }
+        }
+    }
+
+    public var defaultEditor: FileOpenChoice {
+        get {
+            guard editorBehavior == .externalApplication, let app = configuredEditorApplication else { return .builtIn }
+            return .application(app)
+        }
+        set {
+            switch newValue {
+            case .builtIn: editorBehavior = .builtInEditor
+            case .application(let app):
+                editorBehavior = .externalApplication
+                editorBundleIdentifier = app.bundleIdentifier
+                editorApplicationPath = app.bundlePath
+            }
+        }
+    }
+
+    public func viewer(for url: URL) -> FileOpenChoice {
+        override(for: url)?.viewer ?? defaultViewer
+    }
+
+    public func editor(for url: URL) -> FileOpenChoice {
+        override(for: url)?.editor ?? defaultEditor
+    }
+
+    public mutating func setOverride(_ rule: FileExtensionOverride?, forExtension value: String) {
+        guard let ext = Self.normalizedExtension(value) else { return }
+        if let rule, rule.viewer != nil || rule.editor != nil { extensionOverrides[ext] = rule }
+        else { extensionOverrides.removeValue(forKey: ext) }
+    }
+
+    public static func normalizedExtension(_ input: String) -> String? {
+        var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix(".") { value.removeFirst() }
+        let invalid = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+            .union(CharacterSet(charactersIn: ".:/\\*?"))
+        guard !value.isEmpty, value.rangeOfCharacter(from: invalid) == nil else { return nil }
+        return value.lowercased().precomposedStringWithCanonicalMapping
+    }
+
+    private func override(for url: URL) -> FileExtensionOverride? {
+        Self.normalizedExtension(url.pathExtension).flatMap { extensionOverrides[$0] }
     }
 
     private enum CodingKeys: String, CodingKey {
         case inspectorBehavior, externalViewerBundleIdentifier, editorBehavior, editorBundleIdentifier
         case terminalBundleIdentifier, inspectorWordWrap, inspectorFontSize
+        case externalViewerApplicationPath, editorApplicationPath, extensionOverrides
+        case externalViewerFallback, viewerReadOnlyFallback, editorReadOnlyFallback
     }
 
     public init(from decoder: Decoder) throws {
@@ -325,7 +450,13 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
                   editorBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .editorBundleIdentifier),
                   terminalBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .terminalBundleIdentifier) ?? "com.apple.Terminal",
                   inspectorWordWrap: try values.decodeIfPresent(Bool.self, forKey: .inspectorWordWrap) ?? true,
-                  inspectorFontSize: try values.decodeIfPresent(Double.self, forKey: .inspectorFontSize) ?? 12)
+                  inspectorFontSize: try values.decodeIfPresent(Double.self, forKey: .inspectorFontSize) ?? 12,
+                  externalViewerApplicationPath: try values.decodeIfPresent(String.self, forKey: .externalViewerApplicationPath),
+                  editorApplicationPath: try values.decodeIfPresent(String.self, forKey: .editorApplicationPath),
+                  extensionOverrides: try values.decodeIfPresent([String: FileExtensionOverride].self, forKey: .extensionOverrides) ?? [:],
+                  externalViewerFallback: try values.decodeIfPresent(FileOpenApplication.self, forKey: .externalViewerFallback),
+                  viewerReadOnlyFallback: try values.decodeIfPresent(ReadOnlyFileView.self, forKey: .viewerReadOnlyFallback),
+                  editorReadOnlyFallback: try values.decodeIfPresent(ReadOnlyFileView.self, forKey: .editorReadOnlyFallback))
     }
 }
 

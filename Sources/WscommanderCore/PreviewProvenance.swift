@@ -21,16 +21,24 @@ public enum PaneViewChangeOrigin: Sendable, Equatable {
 /// as it is.
 public struct PreviewProvenance: Sendable, Equatable {
     public private(set) var isPausedByAutomation = false
+    public private(set) var selectionIsFromAutomation = false
 
     public init() {}
 
     public mutating func record(_ origin: PaneViewChangeOrigin) {
         switch origin {
-        case .automation: isPausedByAutomation = true
-        case .user: isPausedByAutomation = false
+        case .automation:
+            isPausedByAutomation = true
+            selectionIsFromAutomation = true
+        case .user:
+            isPausedByAutomation = false
+            selectionIsFromAutomation = false
         case .ambient: break
         }
     }
+
+    /// Opening Quick View resumes that preview while retaining the recorded selection origin.
+    public mutating func resumePreview() { isPausedByAutomation = false }
 }
 
 /// Whose turn of the main thread is running, for what it changes in a pane.

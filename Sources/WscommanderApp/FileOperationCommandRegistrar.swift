@@ -25,9 +25,15 @@ extension AppDelegate {
         dispatcher.register("file.openTerminal") { [weak self] _ in self?.openInTerminal(nil) }
         dispatcher.register("lister.close", handler: { [weak self] _ in self?.fileInspectorWindowController?.closeInspector() },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.nextFile", handler: { [weak self] _ in self?.fileInspectorWindowController?.moveToNextFile() },
+        dispatcher.register("lister.nextFile", handler: { [weak self] _ in
+            self?.invalidateFileOpenRequest()
+            self?.fileInspectorWindowController?.moveToNextFile()
+        },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
-        dispatcher.register("lister.previousFile", handler: { [weak self] _ in self?.fileInspectorWindowController?.moveToPreviousFile() },
+        dispatcher.register("lister.previousFile", handler: { [weak self] _ in
+            self?.invalidateFileOpenRequest()
+            self?.fileInspectorWindowController?.moveToPreviousFile()
+        },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
         dispatcher.register("lister.toggleWrap", handler: { [weak self] _ in self?.fileInspectorWindowController?.toggleInspectorWordWrap() },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
@@ -67,7 +73,10 @@ extension AppDelegate {
                             validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
         dispatcher.register("lister.fontReset", handler: { [weak self] _ in self?.fileInspectorWindowController?.resetInspectorFontSize() },
                             validator: { [weak self] in self?.fileInspectorWindowController?.canAdjustInspectorFont == true })
-        dispatcher.register("lister.reload", handler: { [weak self] _ in self?.fileInspectorWindowController?.reloadInspectorFile() },
+        dispatcher.register("lister.reload", handler: { [weak self] _ in
+            self?.invalidateFileOpenRequest()
+            self?.fileInspectorWindowController?.reloadInspectorFile()
+        },
                             validator: { [weak self] in self?.fileInspectorWindowController != nil })
         dispatcher.register("file.share") { [weak self] _ in self?.shareSelection(nil) }
     }

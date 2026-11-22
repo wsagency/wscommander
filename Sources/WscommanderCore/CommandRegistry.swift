@@ -239,7 +239,7 @@ public enum BuiltInCommands {
                 tc: [key(.function(8), [.shift])],
                 mac: [key(.deleteBackward, [.option, .command])],
                 availability: .requiresPaneCapabilities([.delete])),
-        command("file.edit", "Edit Selected Text File", .file, fbar, menu: ["File"], tc: [key(.function(4))], availability: .localSelection(minimumCount: 1), functionBarIdentifier: "f4"),
+        command("file.edit", "Edit Selected File", .file, fbar, menu: ["File"], tc: [key(.function(4))], availability: .localSelection(minimumCount: 1), functionBarIdentifier: "f4"),
         command("file.newTextFile", "New Text File…", .file, [.menu, .palette], menu: ["File"],
                 tc: [key(.function(4), [.shift])], availability: .requiresPaneCapabilities([.create])),
         command("file.revealFinder", "Reveal in Finder", .file, app, menu: ["File"], availability: .localSelection(minimumCount: 1)),

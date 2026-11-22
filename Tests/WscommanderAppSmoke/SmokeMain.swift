@@ -24,6 +24,7 @@ private enum SmokePhase: String {
     case transferControls = "transfer-controls"
     case contextMenu = "context-menu"
     case textEditor = "text-editor"
+    case fileOpenRouting = "file-open-routing"
     case transferConflicts = "transfer-conflicts"
     case transferDestination = "transfer-destination"
     case api = "api"
@@ -158,7 +159,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|transfer-conflicts|api]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -2932,6 +2933,23 @@ private final class AppKitSmoke {
             } catch {
                 fail("Delete-no-trash phase failed: \(error.localizedDescription)", timer: timer)
             }
+            return
+        }
+        if requestedPhase == .fileOpenRouting {
+            recordSmokePhase("file-open-routing")
+            timer.invalidate()
+            do {
+                try FileOpenRoutingSmoke.run(app: appDelegate, root: targetPath, archive: archiveURL, remote: remoteProfile)
+            } catch {
+                fail("File routing phase failed: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: file-open-routing")
+            fflush(stdout)
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
             return
         }
         if requestedPhase == .textEditor {
@@ -5912,7 +5930,7 @@ private final class AppKitSmoke {
               pack.keyEquivalent == "\u{F708}", pack.keyEquivalentModifierMask == .option,
               let unpack = findMenuItem(title: "Unpack…", in: application.mainMenu),
               unpack.keyEquivalent == "\u{F70C}", unpack.keyEquivalentModifierMask == .option,
-              let editFile = findMenuItem(title: "Edit Selected Text File", in: application.mainMenu),
+              let editFile = findMenuItem(title: "Edit Selected File", in: application.mainMenu),
               editFile.keyEquivalent == "\u{F707}", editFile.keyEquivalentModifierMask.isEmpty,
               let newText = findMenuItem(title: "New Text File…", in: application.mainMenu),
               newText.keyEquivalent == "\u{F707}", newText.keyEquivalentModifierMask == .shift,
