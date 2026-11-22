@@ -7,7 +7,7 @@ use Fcntl qw(:DEFAULT :mode);
 use IO::Handle;
 use IO::Select;
 use JSON::PP qw(decode_json);
-use POSIX qw(WNOHANG);
+use POSIX qw(WNOHANG _SC_OPEN_MAX sysconf);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
 use Unicode::Normalize qw(NFC);
 
@@ -220,7 +220,7 @@ sub same_version {
 }
 
 sub child_names {
-    my ($label, $check) = @_;
+    my ($label, $check, $first_only) = @_;
     opendir(my $listing, '.') or fail("Cannot list $label: $!");
     my %names;
     while (1) {
@@ -233,6 +233,7 @@ sub child_names {
         my $key = canonical_name($name);
         fail("Two entries have the same Unicode name in $label: " . display($name)) if exists $names{$key};
         $names{$key} = $name;
+        last if $first_only;
     }
     closedir($listing) or fail("Cannot close the listing for $label: $!");
     return map { $names{$_} } sort keys %names;
@@ -240,7 +241,7 @@ sub child_names {
 
 sub scan_entry {
     no warnings 'recursion';
-    my ($parent, $name, $prefix, $scan) = @_;
+    my ($parent, $name, $prefix, $scan, $depth) = @_;
     my $label = display("$prefix$name");
     $scan->{check}->();
     enter_directory($parent->{handle});
@@ -249,6 +250,10 @@ sub scan_entry {
     my $folder = S_ISDIR($info[2]);
     fail("Only regular files and folders can be copied: $label") unless $folder || S_ISREG($info[2]);
     fail("Source crosses a mounted filesystem: $label") unless $info[0] == $parent->{info}[0];
+    # Copy keeps both ancestor chains open. It then needs two file descriptors,
+    # or two more directory descriptors and one to inspect the new directory.
+    my $needed = 2 * $depth + ($folder ? 3 : 2);
+    $scan->{descriptor_peak} = $needed if $needed > $scan->{descriptor_peak};
 
     # Use the existing whole-second timestamp precision across SMB. Inode and
     # change time are meaningful only on the host that inspected the entry.
@@ -264,7 +269,7 @@ sub scan_entry {
         enter_bound_directory($directory);
         my @children;
         for my $child (child_names($label, $scan->{check})) {
-            my $entry = scan_entry($directory, $child, "$prefix$name/", $scan);
+            my $entry = scan_entry($directory, $child, "$prefix$name/", $scan, $depth + 1);
             push @children, $entry if $scan->{remember};
         }
         enter_bound_directory($directory);
@@ -281,20 +286,42 @@ sub scan_entry {
 
 sub scan_selection {
     my ($source, $names, $check, $remember) = @_;
-    my $scan = {check => $check, remember => $remember, files => 0, folders => 0, bytes => 0,
+    my $scan = {check => $check, remember => $remember, files => 0, folders => 0, bytes => 0, descriptor_peak => 0,
         shared => Digest::SHA->new(256), local => Digest::SHA->new(256)};
     my (%seen, @entries);
     enter_bound_directory($source);
     for my $name (@$names) {
         fail('Missing or invalid source selection.')
             if $name eq '' || $name =~ m{[/\0]} || $name =~ /\A\.{1,2}\z/ || $seen{canonical_name($name)}++;
-        my $entry = scan_entry($source, $name, '', $scan);
+        my $entry = scan_entry($source, $name, '', $scan, 0);
         push @entries, $entry if $remember;
     }
     fail('Missing or invalid source selection.') unless @$names;
     enter_bound_directory($source);
     return {entries => \@entries, shared => $scan->{shared}->hexdigest, local => $scan->{local}->hexdigest,
-        files => $scan->{files}, folders => $scan->{folders}, bytes => $scan->{bytes}};
+        files => $scan->{files}, folders => $scan->{folders}, bytes => $scan->{bytes}, descriptor_peak => $scan->{descriptor_peak}};
+}
+
+sub check_descriptor_budget {
+    my ($needed) = @_;
+    # Darwin's _SC_OPEN_MAX reports the current soft RLIMIT_NOFILE. Count
+    # slots already held by the pane paths as well as any inherited descriptors.
+    my $limit = sysconf(_SC_OPEN_MAX);
+    fail('Cannot determine the source Mac file descriptor limit.') unless defined($limit) && $limit > 0;
+    opendir(my $listing, '/dev/fd') or fail("Cannot inspect the source Mac file descriptor budget: $!");
+    my $listing_fd = fileno($listing);
+    fail('Cannot identify the file descriptor listing.') unless defined $listing_fd;
+    my $open = 0;
+    while (1) {
+        $! = 0;
+        my $fd = readdir($listing);
+        fail("Cannot inspect the source Mac file descriptor budget: $!") if !defined($fd) && $!;
+        last unless defined $fd;
+        $open++ if $fd =~ /\A[0-9]+\z/ && $fd < $limit && $fd != $listing_fd;
+    }
+    closedir($listing) or fail("Cannot close the file descriptor listing: $!");
+    fail("The selected tree needs $needed more open file descriptors, but the source Mac has " . ($limit - $open)
+        . ' available under its current limit. No files or folders were created.') if $open + $needed > $limit;
 }
 
 sub check_lease {
@@ -334,6 +361,7 @@ sub copy_file {
                 print "Copying $number/$count: $label ($info->[7] bytes)\n" or fail('Cannot report progress over SSH.');
             }
             my $bytes = 0;
+            my $sha = $progress->{verify} ? Digest::SHA->new(256) : undef;
             while ($bytes < $info->[7]) {
                 $check->();
                 my $remaining = $info->[7] - $bytes;
@@ -346,6 +374,7 @@ sub copy_file {
                     $offset += $written;
                     $progress->{written} += $written;
                 }
+                $sha->add($buffer) if $sha;
                 $bytes += $n;
                 if (clock_gettime(CLOCK_MONOTONIC) >= $progress->{next_update}) {
                     print "File $number/$count: $bytes / $info->[7] bytes written\n" or fail('Cannot report progress over SSH.');
@@ -369,6 +398,7 @@ sub copy_file {
             enter_bound_directory($source);
             fail("Source changed during copy: $label") unless same_version($info, [Time::HiRes::lstat($name)]);
             $entry->{output} = \@closed;
+            $entry->{sha256} = $sha->hexdigest if $sha;
             1;
         };
         if (!$ok) {
@@ -426,10 +456,18 @@ sub copy_entry {
         fail("Cannot create folder $label: $reason.");
     }
     $progress->{created}++;
-    my @created = lstat($name);
+    my @created = Time::HiRes::lstat($name);
     fail("Destination folder changed: $label") unless @created && S_ISDIR($created[2]);
     fail("Destination crosses a mounted filesystem: $label") unless $created[0] == $destination->{info}[0];
     my $output = bind_directory($destination, $name, \@created);
+    enter_bound_directory($output);
+    # mkdir does not hand back a descriptor on SMB. A rival that substitutes an
+    # empty directory before our first observation can be indistinguishable.
+    # Refuse a populated or changing directory before writing any children.
+    my @first = child_names($label, $check, 1);
+    enter_bound_directory($output);
+    fail("New destination folder was populated or changed before copying: $label")
+        if @first || !same_version($output->{info}, [Time::HiRes::stat($output->{handle})]);
     if ($entry->{top_level}) {
         print "Copying folder: $label\n" or fail('Cannot report progress over SSH.');
     }
@@ -443,9 +481,38 @@ sub copy_entry {
     }
 }
 
+sub verify_file_sha256 {
+    my ($destination, $entry, $check) = @_;
+    my ($name, $output, $label) = @$entry{qw(name output label)};
+    $check->();
+    sysopen(my $file, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        or fail("Cannot open destination for SHA-256 verification: $label: $!");
+    fail("Destination changed before SHA-256 verification: $label")
+        unless same_version($output, [Time::HiRes::stat($file)]);
+    my $sha = Digest::SHA->new(256);
+    my $bytes = 0;
+    while (1) {
+        $check->();
+        my $n = sysread($file, my $buffer, 1024 * 1024);
+        fail("Cannot read destination for SHA-256 verification: $label: $!") unless defined $n;
+        $check->();
+        last unless $n;
+        $bytes += $n;
+        fail("Destination grew during SHA-256 verification: $label") if $bytes > $output->[7];
+        $sha->add($buffer);
+    }
+    fail("Destination SHA-256 verification failed: $label")
+        unless $bytes == $output->[7] && $sha->hexdigest eq $entry->{sha256};
+    enter_bound_directory($destination);
+    fail("Destination changed during SHA-256 verification: $label")
+        unless same_version($output, [Time::HiRes::stat($file)]) && same_version($output, [Time::HiRes::lstat($name)]);
+    close($file) or fail("Cannot close destination after SHA-256 verification: $label: $!");
+    $check->();
+}
+
 sub verify_output {
     no warnings 'recursion';
-    my ($destination, $entries, $check) = @_;
+    my ($destination, $entries, $check, $verify) = @_;
     enter_bound_directory($destination);
     for my $entry (@$entries) {
         $check->();
@@ -456,10 +523,11 @@ sub verify_output {
             enter_bound_directory($folder);
             my @contents = child_names($label, $check);
             fail("Destination folder changed during copy: $label") unless @contents == @{$entry->{children}};
-            verify_output($folder, $entry->{children}, $check);
+            verify_output($folder, $entry->{children}, $check, $verify);
             enter_bound_directory($destination);
         } else {
             fail("Destination changed during copy: $label") unless same_version($output, \@info);
+            verify_file_sha256($destination, $entry, $check) if $verify;
         }
     }
     enter_bound_directory($destination);
@@ -471,6 +539,8 @@ sub summary {
 }
 
 sub worker {
+    my $verify = @_ && $_[0] eq '--verify-sha256';
+    shift if $verify;
     my ($source_root, $source_path, $mount, $destination_path, $share, $expected, @names) = @_;
     local $SIG{PIPE} = 'IGNORE';
     local @SIG{qw(HUP INT TERM)} = (sub { fail('Copy stopped.') }) x 3;
@@ -487,16 +557,22 @@ sub worker {
     my $tree = scan_selection($source, \@names, $check, 1);
     fail('Source does not match the selected SMB items (tree, file size, or modification time).')
         unless $tree->{shared} eq $expected;
+    check_descriptor_budget($tree->{descriptor_peak});
     check_destination($destination, $tree->{entries}, $check);
-    my $progress = {check => $check, files => $tree->{files}, bytes => $tree->{bytes}, file => 0, written => 0, created => 0};
+    my $progress = {check => $check, verify => $verify, files => $tree->{files}, bytes => $tree->{bytes},
+        file => 0, written => 0, created => 0};
     report_progress($progress);
     my $ok = eval {
         copy_entry($_, $source, $destination, $progress) for @{$tree->{entries}};
+        report_progress($progress) if $progress->{written} != $progress->{reported};
+        if ($verify) {
+            print "Verifying destination files with SHA-256.\n" or fail('Cannot report progress over SSH.');
+            verify_output($destination, $tree->{entries}, $check, 1);
+        }
         my $current = scan_selection($source, \@names, $check, 0);
         fail('The selected source changed during copy.') unless $current->{local} eq $tree->{local};
         verify_output($destination, $tree->{entries}, $check);
         $check->();
-        report_progress($progress) if $progress->{written} != $progress->{reported};
         print summary(scalar(@names), $tree->{folders}) or fail('Cannot report the result over SSH.');
         1;
     };
@@ -594,8 +670,9 @@ sub run_ssh {
 }
 
 sub client {
+    my @options = @_ && $_[0] eq '--verify-sha256' ? (shift) : ();
     my ($route_path, $source, $destination, @selection) = @_;
-    fail('Usage: wsc-direct-copy ROUTE SOURCE-PANE DESTINATION-PANE ITEM...') unless @selection;
+    fail('Usage: wsc-direct-copy [--verify-sha256] ROUTE SOURCE-PANE DESTINATION-PANE ITEM...') unless @selection;
     my $program = read_file(__FILE__, 32 * 1024);
     my $route = route_from_file($route_path);
     my $source_suffix = relative_to($source, $route->{sourceMount});
@@ -614,7 +691,7 @@ sub client {
     my $remote_source = $route->{sourceMacFolder} . ($source_suffix eq '' ? '' : "/$source_suffix");
     my $remote_destination = $route->{sourceMacDestinationMount} . ($destination_suffix eq '' ? '' : "/$destination_suffix");
     my $command = 'exec ' . remote_perl() . ' -e ' . join(' ', map { shell_quote($_) }
-        ($program, '--', '--worker', $route->{sourceMacFolder}, $remote_source,
+        ($program, '--', '--worker', @options, $route->{sourceMacFolder}, $remote_source,
          $route->{sourceMacDestinationMount}, $remote_destination, $route->{sourceMacDestinationShare}, $tree->{shared}, @names));
     fail('The selection is too large for one Direct Copy. Copy a smaller batch.') if length($command) > 48 * 1024;
     return run_ssh($route->{sshAlias}, $command, scalar(@names), $tree->{folders});

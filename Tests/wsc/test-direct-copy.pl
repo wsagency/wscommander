@@ -94,7 +94,7 @@ sub with_lease {
     local *STDIN;
     pipe(STDIN, my $lease) or die $!;
     syswrite($lease, '+') or die $!;
-    $body->();
+    $body->($lease);
 }
 
 sub selection {
@@ -161,6 +161,7 @@ sub capture_output {
     }
     my $regular_output = capture_output(sub { with_lease(sub { copy_selection($expected, $name, 'zero') }) });
     like($regular_output, qr/^Direct Copy complete\. Copied 2 file\(s\)\.$/m, 'regular copy retains its completion line');
+    unlike($regular_output, qr/Verifying destination files/, 'SHA-256 readback is opt-in');
     is(read_file("$nested/$name", length($contents)), $contents, 'worker copies binary contents to nested destination');
     is(read_file("$nested/zero", 1), '', 'worker copies an empty file');
     is(read_file("$source/$name", length($contents)), $contents, 'source is preserved');
@@ -275,6 +276,30 @@ sub capture_output {
     }
 
     {
+        my $name = 'swapped-before-lstat';
+        mkdir("$source/$name") or die $!;
+        write_bytes("$source/$name/copied", 'payload');
+        mkdir("$nested/populated-replacement") or die $!;
+        write_bytes("$nested/populated-replacement/existing", 'rival contents');
+        my $expected = selection($name);
+        my $swapped;
+        local *Time::HiRes::lstat = sub {
+            if (!$swapped && $_[0] eq $name && getcwd() eq $nested && -d $name) {
+                rename($name, 'original-empty-dir') or die $!;
+                rename('populated-replacement', $name) or die $!;
+                $swapped = 1;
+            }
+            return $original_lstat->(@_);
+        };
+        with_lease(sub {
+            fails_like(sub { copy_selection($expected, $name) }, qr/New destination folder was populated or changed.*partial output/s,
+                'refuses a populated destination replacement before the first post-mkdir stat');
+        });
+        ok(!-e "$nested/$name/copied" && !-e "$nested/original-empty-dir/copied", 'replacement is never used for child copies');
+        is(read_file("$nested/$name/existing", 14), 'rival contents', 'replacement contents are untouched');
+    }
+
+    {
         mkdir("$source/final-check") or die $!;
         my $prior = "$source/final-check/first";
         my $stamp = 1_700_000_000;
@@ -295,6 +320,65 @@ sub capture_output {
                 'rechecks an earlier file whose metadata changed with size and mtime preserved');
         });
         is(read_file("$nested/final-check/first", 3), 'old', 'completed output remains after the final source check fails');
+    }
+
+    {
+        my $name = 'sha-corruption';
+        my $contents = 'fresh output';
+        my $corrupt = 'wrong output';
+        write_bytes("$source/$name", $contents);
+        my $expected = selection($name);
+        local *main::copy_file = sub {
+            my $progress = $_[3];
+            my $check = $progress->{check};
+            my $checks = 0;
+            local $progress->{check} = sub {
+                # Simulate an equal-length rewrite between closing the writer and
+                # capturing the final metadata used to verify the destination.
+                write_bytes("$nested/$name", $corrupt) if ++$checks == 6;
+                $check->();
+            };
+            return $original_copy_file->(@_);
+        };
+        my $error;
+        my $output = capture_output(sub {
+            with_lease(sub {
+                eval { worker('--verify-sha256', $source, $source, $destination, $nested, $worker_share, $expected, $name); 1 };
+                $error = $@;
+            });
+        });
+        like($error, qr/Destination SHA-256 verification failed: sha-corruption.*partial output/s, 'readback rejects equal-length corruption');
+        unlike($output, qr/Direct Copy complete/, 'failed SHA-256 readback emits no success marker');
+        is(read_file("$nested/$name", length($corrupt)), $corrupt, 'readback failure reports output without modifying it');
+    }
+
+    {
+        my $name = 'sha-cancellation';
+        write_bytes("$source/$name", $contents);
+        my $expected = selection($name);
+        my $original_verify = \&verify_file_sha256;
+        my $error;
+        my $output = capture_output(sub {
+            with_lease(sub {
+                my ($lease) = @_;
+                local *main::verify_file_sha256 = sub {
+                    my ($directory, $entry, $check) = @_;
+                    my $checks = 0;
+                    return $original_verify->($directory, $entry, sub {
+                        if (++$checks == 3) {
+                            syswrite($lease, '+') == 1 or die $!;
+                            close($lease) or die $!;
+                        }
+                        $check->();
+                    });
+                };
+                eval { worker('--verify-sha256', $source, $source, $destination, $nested, $worker_share, $expected, $name); 1 };
+                $error = $@;
+            });
+        });
+        like($error, qr/SSH control connection closed.*partial output/s, 'accrued heartbeat cannot hide cancellation during SHA-256 readback');
+        unlike($output, qr/Direct Copy complete/, 'cancelled SHA-256 readback emits no success marker');
+        is(-s "$nested/$name", length($contents), 'written bytes remain after cancelled verification');
     }
 }
 
@@ -386,8 +470,10 @@ unlike($effective, qr/^localforward|^proxycommand (?!none$)/m, 'port forwarding 
 
 {
     no warnings qw(redefine once);
+    my $worker_descriptor_limit;
     local *main::execute_ssh = sub {
         my ($alias, $command) = @_;
+        $command = "ulimit -Sn $worker_descriptor_limit && $command 2>&1" if defined $worker_descriptor_limit;
         exec('/bin/zsh', '-fc', $command) or die $!;
     };
     my $confirm = '/usr/bin/perl -e ' . shell_quote(q{
@@ -449,13 +535,44 @@ unlike($effective, qr/^localforward|^proxycommand (?!none$)/m, 'port forwarding 
         return $original_run_ssh->(@_);
     };
     my $status;
-    my $large_output = capture_output(sub { $status = client($route_path, $source, $nested, "$source/$many") });
+    my $large_output = capture_output(sub { $status = client('--verify-sha256', $route_path, $source, $nested, "$source/$many") });
     ok(length($bootstrap) < 48 * 1024, 'recursive metadata fits in the SSH bootstrap argument');
     unlike($bootstrap, qr/long file name|worker-side data|on the Air share/, 'nested names and payload stay out of the SSH argument');
+    like($bootstrap, qr/'--worker' '--verify-sha256'/, 'client forwards SHA-256 verification to the source worker');
     is($status, 0, 'client recognizes the spawned recursive worker completion');
     is(read_file("$nested/$many/$nfc", 16), 'worker-side data', 'matching Unicode spellings copy from source Mac even with different Air payload');
     unlike($large_output, qr/worker-side data|on the Air share/, 'payload stays off SSH output');
     like($large_output, qr/^WSC-DIRECT-PROGRESS 16 16$/m, 'spawned worker confirms cumulative byte progress');
+    like($large_output, qr/^Verifying destination files with SHA-256\.$/m, 'spawned worker completes SHA-256 readback');
+
+    my $deep = 'deep-tree';
+    my @components = ($deep, ('d') x 129);
+    for my $base ($source, $mirror) {
+        my $path = $base;
+        my @directories;
+        for my $component (@components) {
+            $path .= "/$component";
+            mkdir($path) or die $!;
+            push @directories, $path;
+        }
+        write_bytes("$path/bottom", 'end');
+        utime($stamp, $stamp, @directories, "$path/bottom") == @directories + 1 or die $!;
+    }
+    $worker_descriptor_limit = 256;
+    my $low = capture_output(sub { $status = client($route_path, $source, $nested, "$source/$deep") });
+    is($status, 1, 'worker fails the deep tree under a 256-descriptor soft limit');
+    like($low, qr/needs 262 more open file descriptors.*No files or folders were created/, 'capacity failure identifies the descriptor limit before copy');
+    ok(!-e "$nested/$deep", 'descriptor shortage leaves no partial tree');
+    $worker_descriptor_limit = 262;
+    my $already_open = capture_output(sub { $status = client($route_path, $source, $nested, "$source/$deep") });
+    is($status, 1, 'a limit equal to the traversal peak does not leave room for descriptors already open');
+    like($already_open, qr/needs 262 more open file descriptors.*No files or folders were created/, 'budget includes already-open descriptors');
+    ok(!-e "$nested/$deep", 'already-open descriptors are counted before output');
+    $worker_descriptor_limit = 512;
+    my $high = capture_output(sub { $status = client($route_path, $source, $nested, "$source/$deep") });
+    is($status, 0, 'worker copies the same tree under a 512-descriptor soft limit');
+    like($high, qr/^Direct Copy complete\. Copied 1 item\(s\)\.$/m, 'higher capacity yields a confirmed completion');
+    is(read_file($nested . '/' . join('/', @components) . '/bottom', 3), 'end', 'the deepest copied leaf matches');
 }
 
 done_testing();
