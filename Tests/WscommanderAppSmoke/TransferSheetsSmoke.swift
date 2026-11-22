@@ -1,0 +1,253 @@
+import AppKit
+import WscommanderCore
+
+@MainActor
+func runTransferSheetsSmoke(home: URL) throws {
+    let application = NSApplication.shared
+    application.setActivationPolicy(.accessory)
+    application.finishLaunching()
+
+    let language = ProcessInfo.processInfo.environment["WSCOMMANDER_SMOKE_LANGUAGE"] ?? "en"
+    let isCroatian = language == "hr"
+    let queueTitle = isCroatian ? "Stavi u red čekanja (F2)" : "Queue (F2)"
+    let cancelTitle = isCroatian ? "Odustani" : "Cancel"
+    let copyTitle = isCroatian ? "Kopiraj" : "Copy"
+    let rename = TransferSheetRenameSpy()
+    let menu = NSMenu()
+    let files = NSMenuItem(title: "Files", action: nil, keyEquivalent: "")
+    let submenu = NSMenu(title: "Files")
+    let renameItem = NSMenuItem(title: "Rename", action: #selector(TransferSheetRenameSpy.rename(_:)), keyEquivalent: "\u{f705}")
+    renameItem.keyEquivalentModifierMask = []
+    renameItem.target = rename
+    submenu.addItem(renameItem)
+    files.submenu = submenu
+    menu.addItem(files)
+    application.mainMenu = menu
+    defer { application.mainMenu = nil }
+
+    let parent = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 660, height: 360),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    parent.isReleasedWhenClosed = false
+    let pane = CommanderTableView()
+    pane.onRouteCommand = { event in
+        guard event.keyCode == 120 else { return false }
+        rename.rename(nil)
+        return true
+    }
+    parent.contentView = pane
+    parent.makeKeyAndOrderFront(nil)
+    parent.makeFirstResponder(pane)
+    defer { parent.orderOut(nil) }
+
+    func press(_ characters: String, code: UInt16, in window: NSWindow,
+               modifiers: NSEvent.ModifierFlags = [], repeatKey: Bool = false) {
+        let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                     windowNumber: window.windowNumber, context: nil, characters: characters,
+                                     charactersIgnoringModifiers: characters, isARepeat: repeatKey, keyCode: code)!
+        application.sendEvent(event)
+    }
+    func f2(in window: NSWindow, modifiers: NSEvent.ModifierFlags = [], repeatKey: Bool = false) {
+        press("\u{f705}", code: 120, in: window, modifiers: modifiers, repeatKey: repeatKey)
+    }
+    func openSheet() throws -> NSWindow {
+        try waitForTransferSheet("a visible sheet") { parent.attachedSheet?.isVisible == true }
+        return parent.attachedSheet!
+    }
+    func waitForDismissal() throws {
+        try waitForTransferSheet("sheet dismissal") { parent.attachedSheet == nil }
+    }
+
+    f2(in: parent)
+    try checkTransferSheet(rename.count == 1, "F2 did not reach the Rename spy with the pane active.")
+
+    // A legacy caller can confirm the original field selection with Return.
+    let text = "missing/"
+    let selection = NSRange(location: 0, length: text.utf16.count)
+    var legacyInput: String?
+    TransferDestinationSheet.present(on: parent, message: "Destination", confirmTitle: String(localized: "Copy"),
+                                     text: text, selection: selection) { legacyInput = $0; return nil }
+    var sheet = try openSheet()
+    let legacyContent = sheet.contentView!
+    try checkTransferSheet(transferSheetView(in: legacyContent, id: "transfer-destination-queue") == nil,
+                           "Queue was exposed to a legacy caller.")
+    let legacyField: NSTextField = try visibleTransferControl("transfer-destination-field", in: sheet)
+    try checkTransferSheet(legacyField.currentEditor()?.selectedRange == selection, "Destination did not select the initial range.")
+    f2(in: parent)
+    try checkTransferSheet(legacyInput == nil && rename.count == 1, "Legacy sheet leaked F2 or submitted a destination.")
+    press("\r", code: 36, in: sheet)
+    try waitForDismissal()
+    try checkTransferSheet(legacyInput == text, "Return did not confirm the legacy destination.")
+
+    let source = home.appendingPathComponent("source.txt")
+    try Data().write(to: source)
+    let destination = home.appendingPathComponent("target", isDirectory: true)
+    try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+    var inputs: [String] = []
+    var actions: [TransferDestinationSheet.Action] = []
+    var accepted: [TransferDestination] = []
+    var submittedWhileAttached = false
+    func presentDestination(_ text: String) {
+        TransferDestinationSheet.present(on: parent, message: "Destination", confirmTitle: String(localized: "Copy"),
+                                         text: text, selection: NSRange(location: 0, length: text.utf16.count),
+                                         resolve: { input in
+            inputs.append(input)
+            return try TransferDestinationResolver.resolve(input, sources: [source], relativeTo: home, homeDirectory: home)
+        }) { destination, action in
+            submittedWhileAttached = submittedWhileAttached || parent.attachedSheet != nil
+            accepted.append(destination)
+            actions.append(action)
+        }
+    }
+    presentDestination(text)
+    sheet = try openSheet()
+    let field: NSTextField = try visibleTransferControl("transfer-destination-field", in: sheet)
+    let confirm: NSButton = try visibleTransferControl("transfer-destination-confirm", in: sheet)
+    let cancelDestination: NSButton = try visibleTransferControl("transfer-destination-cancel", in: sheet)
+    let queueDestination: NSButton = try visibleTransferControl("transfer-destination-queue", in: sheet)
+    try checkTransferSheet(confirm.title == copyTitle && cancelDestination.title == cancelTitle
+                           && queueDestination.title == queueTitle, "Destination button titles do not match \(language).")
+    f2(in: sheet, modifiers: [.shift, .function])
+    f2(in: sheet, repeatKey: true)
+    try checkTransferSheet(inputs.isEmpty, "Modified or repeated F2 queued a destination.")
+    f2(in: parent, modifiers: .function)
+    let error: NSTextField = try visibleTransferControl("transfer-destination-error", in: sheet)
+    let validationText = error.stringValue
+    press("\r", code: 36, in: sheet)
+    try checkTransferSheet(parent.attachedSheet === sheet && inputs == [text, text] && actions.isEmpty
+                           && !validationText.isEmpty && error.stringValue == validationText,
+                           "F2 and Return did not keep the same invalid destination and inline error.")
+    _ = try visibleTransferControl("transfer-destination-queue", in: sheet) as NSButton
+    guard let editor = field.currentEditor() as? NSTextView else {
+        throw transferSheetFailure("Validation did not leave the field editor active.")
+    }
+    for (characters, code) in [("\r", UInt16(36)), ("\u{f705}", UInt16(120))] {
+        editor.setMarkedText("target/", selectedRange: NSRange(location: 7, length: 0),
+                             replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+        try checkTransferSheet(editor.hasMarkedText(), "Could not start a marked-text composition.")
+        press(characters, code: code, in: sheet)
+        try checkTransferSheet(parent.attachedSheet === sheet && inputs.count == 2 && !editor.hasMarkedText()
+                               && editor.string == "target/", "Return or F2 submitted or discarded marked text.")
+    }
+    f2(in: sheet)
+    try waitForDismissal()
+    try checkTransferSheet(actions == [.queue] && accepted == [.intoDirectory(destination)] && rename.count == 1,
+                           "F2 failed to submit the edited path to Queue or leaked to Rename.")
+    presentDestination("target/")
+    sheet = try openSheet()
+    let queueButton: NSButton = try visibleTransferControl("transfer-destination-queue", in: sheet)
+    queueButton.performClick(nil)
+    try waitForDismissal()
+    try checkTransferSheet(actions == [.queue, .queue] && accepted.count == 2, "Clicking Queue did not submit the destination.")
+    presentDestination("target/")
+    sheet = try openSheet()
+    press("\r", code: 36, in: sheet)
+    try waitForDismissal()
+    try checkTransferSheet(actions == [.queue, .queue, .confirm] && accepted.count == 3 && !submittedWhileAttached,
+                           "Return did not confirm with Queue available, or submit ran before dismissal.")
+    presentDestination("target/")
+    sheet = try openSheet()
+    press("\u{1b}", code: 53, in: sheet)
+    try waitForDismissal()
+    try checkTransferSheet(inputs.count == 5 && accepted.count == 3, "Escape submitted the destination.")
+
+    var cancelled = 0
+    var queued = 0
+    let progress = TransferProgressSheet(onCancel: { cancelled += 1 }, onQueue: { queued += 1 })
+    let initial = FileOperationProgress(completedItems: 1, totalItems: 4, currentPath: source.path, bytesCopied: 2_048)
+    progress.update(initial)
+    try checkTransferSheet(progress.present(on: parent), "The progress sheet could not attach to a free window.")
+    sheet = try openSheet()
+    let title: NSTextField = try visibleTransferControl("transfer-progress-title", in: sheet)
+    let item: NSTextField = try visibleTransferControl("transfer-progress-item", in: sheet)
+    let counts: NSTextField = try visibleTransferControl("transfer-progress-counts", in: sheet)
+    let indicator: NSProgressIndicator = try visibleTransferControl("transfer-progress-indicator", in: sheet)
+    let queue: NSButton = try visibleTransferControl("transfer-progress-queue", in: sheet)
+    let cancel: NSButton = try visibleTransferControl("transfer-progress-cancel", in: sheet)
+    let progressTitle = isCroatian ? "Kopiranje ili premještanje u tijeku" : "Copy or move in progress"
+    let expectedCounts = isCroatian ? "Dovršena je 1 od 4 stavke" : "1 of 4 items completed"
+    let initialBytes = ByteCountFormatter.string(fromByteCount: initial.bytesCopied, countStyle: .file)
+    try checkTransferSheet(title.stringValue == progressTitle && queue.title == queueTitle && cancel.title == cancelTitle
+                           && item.stringValue == source.path && counts.stringValue == "\(expectedCounts) · \(initialBytes)"
+                           && !indicator.isIndeterminate && indicator.doubleValue == 0.25,
+                           "The progress sheet did not show localized controls, the item, counts and bytes (\(counts.stringValue)).")
+    f2(in: parent, modifiers: .function)
+    f2(in: sheet, repeatKey: true)
+    try checkTransferSheet(queued == 1 && cancelled == 0 && rename.count == 1, "Progress F2 was repeated or reached Rename.")
+    progress.dismiss()
+    progress.dismiss()
+    try waitForDismissal()
+
+    let conflict = NSAlert()
+    conflict.messageText = "Fake conflict"
+    conflict.beginSheetModal(for: parent)
+    let conflictSheet = try openSheet()
+    try checkTransferSheet(!progress.present(on: parent), "Progress could present over an active conflict.")
+    let secondPath = home.appendingPathComponent("second.txt").path
+    let later = FileOperationProgress(completedItems: 3, totalItems: 4, currentPath: secondPath, bytesCopied: 8_192)
+    progress.update(later)
+    parent.endSheet(conflictSheet)
+    try waitForDismissal()
+    try checkTransferSheet(queued == 1 && cancelled == 0 && progress.present(on: parent),
+                           "Conflict suspension invoked an action or prevented re-presentation.")
+    let resumedSheet = try openSheet()
+    let laterBytes = ByteCountFormatter.string(fromByteCount: later.bytesCopied, countStyle: .file)
+    try checkTransferSheet(resumedSheet === sheet && item.stringValue == secondPath && indicator.doubleValue == 0.75
+                           && counts.stringValue.hasSuffix(" · \(laterBytes)"), "The resumed sheet lost its latest snapshot.")
+    f2(in: resumedSheet)
+    queue.performClick(nil)
+    cancel.performClick(nil)
+    press("\u{1b}", code: 53, in: resumedSheet)
+    try checkTransferSheet(queued == 3 && cancelled == 2 && rename.count == 1,
+                           "Resumed progress controls did not route to their callbacks.")
+    progress.dismiss()
+    try waitForDismissal()
+    f2(in: parent)
+    try checkTransferSheet(rename.count == 2 && queued == 3 && cancelled == 2,
+                           "Dismissing progress did not restore the pane's F2 behavior.")
+    print("SMOKE ASSERT PASS: localized transfer controls and native key routing (\(language))")
+}
+
+@MainActor
+private final class TransferSheetRenameSpy: NSObject {
+    private(set) var count = 0
+    @objc func rename(_ sender: Any?) { count += 1 }
+}
+
+private func transferSheetFailure(_ message: String) -> NSError {
+    NSError(domain: "TransferSheetsSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+}
+
+@MainActor
+private func checkTransferSheet(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+    guard condition() else { throw transferSheetFailure(message) }
+}
+
+@MainActor
+private func waitForTransferSheet(_ description: String, until condition: () -> Bool) throws {
+    let deadline = Date().addingTimeInterval(4)
+    while !condition() && Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+    }
+    try checkTransferSheet(condition(), "Timed out waiting for \(description).")
+}
+
+@MainActor
+private func transferSheetView(in view: NSView, id: String) -> NSView? {
+    if view.accessibilityIdentifier() == id { return view }
+    for subview in view.subviews {
+        if let match = transferSheetView(in: subview, id: id) { return match }
+    }
+    return nil
+}
+
+@MainActor
+private func visibleTransferControl<View: NSView>(_ id: String, in sheet: NSWindow) throws -> View {
+    guard let content = sheet.contentView else { throw transferSheetFailure("Missing content view for \(id).") }
+    content.layoutSubtreeIfNeeded()
+    guard let control = transferSheetView(in: content, id: id) as? View,
+          !control.isHiddenOrHasHiddenAncestor, !control.bounds.isEmpty,
+          content.bounds.insetBy(dx: -1, dy: -1).contains(control.convert(control.bounds, to: content)) else {
+        throw transferSheetFailure("Control \(id) is missing, hidden or clipped.")
+    }
+    return control
+}

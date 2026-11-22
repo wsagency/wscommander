@@ -28,6 +28,7 @@ private enum SmokePhase: String {
     case fileOpenRouting = "file-open-routing"
     case transferConflicts = "transfer-conflicts"
     case transferDestination = "transfer-destination"
+    case transferSheets = "transfer-sheets"
     case api = "api"
 }
 
@@ -160,7 +161,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|transfer-sheets|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -180,6 +181,11 @@ enum WscommanderAppSmoke {
         defer { ownedHome.remove(using: FileManager.default) }
         do {
             let home = ownedHome.canonicalURL
+            if requestedPhase == .transferSheets {
+                try runTransferSheetsSmoke(home: home)
+                print("SMOKE PHASE PASS: transfer-sheets destination validation, keyboard routing and foreground progress lifecycle")
+                return 0
+            }
             if requestedPhase == .networkConnect {
                 let application = NSApplication.shared
                 application.setActivationPolicy(.regular)

@@ -1,4 +1,5 @@
 import AppKit
+import WscommanderCore
 
 /// Asks where F5/F6 should copy or move the selection.
 ///
@@ -6,27 +7,64 @@ import AppKit
 /// Return confirms (after committing any input-method composition) and Escape cancels.
 @MainActor
 final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
-    private static var presented: TransferDestinationSheet?
+    enum Action {
+        case confirm
+        case queue
+    }
+
+    private enum Submission {
+        case invalid(String)
+        case accepted(afterDismissal: (() -> Void)? = nil)
+    }
 
     private let panel: NSWindow
     private let field: NSTextField
     private let errorLabel: NSTextField
-    private let submit: (String) -> String?
+    private let allowsQueue: Bool
+    private let prepare: (String, Action) -> Submission
+    private var afterDismissal: (() -> Void)?
 
     /// Presents the sheet; `submit` receives the typed destination and returns an error message, or `nil` to close.
     static func present(on window: NSWindow, message: String, confirmTitle: String, text: String,
                         selection: NSRange, submit: @escaping (String) -> String?) {
-        let sheet = TransferDestinationSheet(message: message, confirmTitle: confirmTitle, text: text, submit: submit)
-        presented = sheet
-        window.beginSheet(sheet.panel) { _ in
-            if presented === sheet { presented = nil }
+        present(on: window, message: message, confirmTitle: confirmTitle, text: text, selection: selection,
+                allowsQueue: false) { input, _ in
+            if let message = submit(input) { return .invalid(message) }
+            return .accepted()
+        }
+    }
+
+    /// Enables F2/Queue. Copy/Move and Queue both call `resolve` with the edited text. A thrown error
+    /// stays inline. `submit` receives the validated destination and chosen action after the sheet detaches.
+    static func present(on window: NSWindow, message: String, confirmTitle: String, text: String,
+                        selection: NSRange, resolve: @escaping (String) throws -> TransferDestination,
+                        submit: @escaping (TransferDestination, Action) -> Void) {
+        present(on: window, message: message, confirmTitle: confirmTitle, text: text, selection: selection,
+                allowsQueue: true) { input, action in
+            do {
+                let destination = try resolve(input)
+                return .accepted { submit(destination, action) }
+            } catch {
+                return .invalid(error.localizedDescription)
+            }
+        }
+    }
+
+    private static func present(on window: NSWindow, message: String, confirmTitle: String, text: String,
+                                selection: NSRange, allowsQueue: Bool, prepare: @escaping (String, Action) -> Submission) {
+        let sheet = TransferDestinationSheet(message: message, confirmTitle: confirmTitle, text: text,
+                                             allowsQueue: allowsQueue, prepare: prepare)
+        window.beginTransferSheet(sheet.panel, onF2: { [weak sheet] in sheet?.queue(nil) }) {
+            sheet.afterDismissal?()
         }
         sheet.panel.makeFirstResponder(sheet.field)
         sheet.field.currentEditor()?.selectedRange = selection
     }
 
-    private init(message: String, confirmTitle: String, text: String, submit: @escaping (String) -> String?) {
-        self.submit = submit
+    private init(message: String, confirmTitle: String, text: String, allowsQueue: Bool,
+                 prepare: @escaping (String, Action) -> Submission) {
+        self.allowsQueue = allowsQueue
+        self.prepare = prepare
         panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 160),
                          styleMask: [.titled], backing: .buffered, defer: false)
         field = NSTextField(string: text)
@@ -59,7 +97,13 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
         let confirm = NSButton(title: confirmTitle, target: self, action: #selector(confirm(_:)))
         confirm.setAccessibilityIdentifier("transfer-destination-confirm")
         confirm.keyEquivalent = "\r"
-        let buttons = NSStackView(views: [NSView(), cancel, confirm])
+        var buttonViews: [NSView] = [NSView()]
+        if allowsQueue {
+            let queue = NSButton(title: transferQueueTitle, target: self, action: #selector(queue(_:)))
+            queue.setAccessibilityIdentifier("transfer-destination-queue")
+            buttonViews.append(queue)
+        }
+        let buttons = NSStackView(views: buttonViews + [cancel, confirm])
         buttons.orientation = .horizontal
         let stack = NSStackView(views: [messageLabel, field, hint, errorLabel, buttons])
         stack.orientation = .vertical
@@ -85,9 +129,6 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         switch commandSelector {
-        case #selector(NSResponder.insertNewline(_:)) where textView.hasMarkedText():
-            // Return during an input-method composition commits the composed text; it never confirms.
-            textView.unmarkText()
         case #selector(NSResponder.insertNewline(_:)): confirm(nil)
         case #selector(NSResponder.cancelOperation(_:)): cancel(nil)
         default: return false
@@ -95,20 +136,159 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
         return true
     }
 
-    @objc private func confirm(_ sender: Any?) {
-        if let message = submit(field.stringValue) {
+    @objc private func confirm(_ sender: Any?) { submitDestination(.confirm) }
+
+    @objc private func queue(_ sender: Any?) {
+        guard allowsQueue else { return }
+        submitDestination(.queue)
+    }
+
+    private func submitDestination(_ action: Action) {
+        guard panel.sheetParent?.attachedSheet === panel else { return }
+        if let editor = field.currentEditor() as? NSTextView, editor.hasMarkedText() {
+            // The first Return or F2 during composition commits the marked text.
+            editor.unmarkText()
+            return
+        }
+        let input = field.currentEditor()?.string ?? field.stringValue
+        switch prepare(input, action) {
+        case .invalid(let message):
             errorLabel.stringValue = message
             errorLabel.isHidden = false
             panel.makeFirstResponder(field)
-            return
+        case .accepted(let afterDismissal):
+            self.afterDismissal = afterDismissal
+            close()
         }
-        close()
     }
 
     @objc private func cancel(_ sender: Any?) { close() }
 
     private func close() {
         panel.sheetParent?.endSheet(panel)
-        panel.orderOut(nil)
+    }
+}
+
+/// A reusable presentation of foreground copy or move progress. The caller retains it and supplies
+/// progress and action callbacks on the main actor. Cancel and Queue report the user's intent.
+@MainActor
+final class TransferProgressSheet: NSObject {
+    private let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 176),
+                                 styleMask: [.titled], backing: .buffered, defer: false)
+    private let item = NSTextField(labelWithString: "")
+    private let counts = NSTextField(labelWithString: "")
+    private let indicator = NSProgressIndicator()
+    private let onCancel: () -> Void
+    private let onQueue: () -> Void
+
+    init(onCancel: @escaping () -> Void, onQueue: @escaping () -> Void) {
+        self.onCancel = onCancel
+        self.onQueue = onQueue
+        super.init()
+
+        let title = NSTextField(labelWithString: String(localized: "Copy or move in progress"))
+        title.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
+        title.setAccessibilityIdentifier("transfer-progress-title")
+        item.lineBreakMode = .byTruncatingMiddle
+        item.setAccessibilityIdentifier("transfer-progress-item")
+        counts.textColor = .secondaryLabelColor
+        counts.setAccessibilityIdentifier("transfer-progress-counts")
+        indicator.style = .bar
+        indicator.maxValue = 1
+        indicator.setAccessibilityLabel(String(localized: "Progress"))
+        indicator.setAccessibilityIdentifier("transfer-progress-indicator")
+
+        let queue = NSButton(title: transferQueueTitle, target: self, action: #selector(queue(_:)))
+        queue.setAccessibilityIdentifier("transfer-progress-queue")
+        let cancel = NSButton(title: String(localized: "Cancel"), target: self, action: #selector(cancel(_:)))
+        cancel.setAccessibilityIdentifier("transfer-progress-cancel")
+        cancel.keyEquivalent = "\u{1b}"
+        let buttons = NSStackView(views: [NSView(), queue, cancel])
+        let stack = NSStackView(views: [title, item, indicator, counts, buttons])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 20, left: 20, bottom: 20, right: 20)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            item.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40),
+            indicator.widthAnchor.constraint(equalTo: item.widthAnchor),
+            counts.widthAnchor.constraint(equalTo: item.widthAnchor),
+            buttons.widthAnchor.constraint(equalTo: item.widthAnchor)
+        ])
+        panel.contentView = content
+        update(FileOperationProgress(completedItems: 0, totalItems: 0, currentPath: nil, bytesCopied: 0))
+    }
+
+    /// Updates the displayed snapshot, including while the sheet is dismissed for a conflict.
+    func update(_ progress: FileOperationProgress) {
+        item.stringValue = progress.currentPath ?? ""
+        item.toolTip = progress.currentPath
+        counts.stringValue = String.localizedStringWithFormat(
+            String(localized: "%1$lld of %2$lld items completed · %3$@"),
+            Int64(progress.completedItems), Int64(progress.totalItems),
+            ByteCountFormatter.string(fromByteCount: progress.bytesCopied, countStyle: .file)
+        )
+        let isIndeterminate = progress.totalItems <= 0
+        if indicator.isIndeterminate != isIndeterminate {
+            indicator.stopAnimation(nil)
+            indicator.isIndeterminate = isIndeterminate
+            if isIndeterminate, panel.sheetParent != nil { indicator.startAnimation(nil) }
+        }
+        if !isIndeterminate {
+            indicator.doubleValue = min(1, max(0, Double(progress.completedItems) / Double(progress.totalItems)))
+        }
+    }
+
+    /// Presents the latest snapshot if both the sheet and its host are free. Call again after a conflict ends.
+    @discardableResult
+    func present(on window: NSWindow) -> Bool {
+        guard panel.sheetParent == nil, window.attachedSheet == nil else { return false }
+        window.beginTransferSheet(panel, onF2: { [weak self] in self?.queue(nil) }) { [self] in
+            indicator.stopAnimation(nil)
+        }
+        if indicator.isIndeterminate { indicator.startAnimation(nil) }
+        return true
+    }
+
+    /// Detaches the sheet for a conflict or to finish presenting progress. Only user input invokes the callbacks.
+    func dismiss() { panel.sheetParent?.endSheet(panel) }
+
+    @objc private func cancel(_ sender: Any?) { onCancel() }
+    @objc private func queue(_ sender: Any?) { onQueue() }
+}
+
+@MainActor
+private var transferQueueTitle: String {
+    String(localized: "Queue (F2)", comment: "Action on copy and move sheets to continue the transfer through the queue.")
+}
+
+private extension NSWindow {
+    func beginTransferSheet(_ sheet: NSWindow, onF2: @escaping () -> Void, completion: @escaping () -> Void) {
+        // Intercept before the main menu's F2 Rename equivalent, including events addressed to the sheet's parent.
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak sheet] event in
+            guard event.keyCode == 120, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else {
+                return event
+            }
+            let handled = MainActor.assumeIsolated {
+                let target = event.window ?? NSApp.keyWindow
+                guard let sheet, let parent = sheet.sheetParent, parent.attachedSheet === sheet,
+                      sheet.attachedSheet == nil, target === sheet || target === parent else { return false }
+                if !event.isARepeat { onF2() }
+                return true
+            }
+            return handled ? nil : event
+        }
+        beginSheet(sheet) { _ in
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            sheet.orderOut(nil)
+            completion()
+        }
     }
 }
