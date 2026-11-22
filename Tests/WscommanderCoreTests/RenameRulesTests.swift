@@ -134,6 +134,38 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "late arrival", backup: "target"])
     }
 
+    func testMountedSMBInteractiveRenameReservesBackupOfReconfirmedDestination() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-backup-admission")
+        let target = folder.appendingPathComponent("dst.txt")
+        let admission = OperationAdmissionOrder()
+        let questions = ConflictLog()
+        let report = try await renameOnSimulatedSMB(folder, to: "dst.txt", system: smbSystem { directory, from, to, flags in
+            if flags == 0 && from == "src.txt" && to == "dst.txt" {
+                let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
+                guard let backup = names?.first(where: { $0.hasPrefix(InteractiveRenameSource.smbBackupNamePrefix) }) else {
+                    XCTFail("Expected the in-flight SMB backup.")
+                    return EIO
+                }
+                let deletion = PaneOperation.delete([.local(folder.appendingPathComponent(backup))])
+                XCTAssertTrue(admission.register(deletion.id))
+                XCTAssertFalse(admission.start(deletion.id, operation: .pane(deletion)))
+                admission.release(deletion.id)
+                return EACCES
+            }
+            return Self.simulatedSMBRename(directory, from, to, flags)
+        }, admission: admission, resolve: { conflict in
+            questions.add(conflict)
+            if !conflict.isAskedAgain {
+                do { try Data("reconfirmed target".utf8).write(to: target, options: .atomic) }
+                catch { XCTFail("Could not change fixture target: \(error)"); return .cancelRemaining }
+            }
+            return .replace
+        })
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertEqual(questions.conflicts.map(\.isAskedAgain), [false, true])
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "reconfirmed target"])
+    }
+
     func testMountedSMBInteractiveRenameRechecksSourceAfterUnsupportedExclusiveRename() async throws {
         let folder = try makeLocalCase(.fileOntoFile, "smb-source-swapped")
         let source = folder.appendingPathComponent("src.txt")
@@ -171,6 +203,24 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertEqual(try tree(folder), before)
     }
 
+    func testMountedSMBInteractiveCaseOnlyFallbackRequiresARegularFile() async throws {
+        let folder = try makeLocalCase(.folderOntoFile, "smb-case-non-regular")
+        let files = FileManager.default
+        try files.createSymbolicLink(atPath: folder.appendingPathComponent("link").path,
+                                     withDestinationPath: "dst.txt")
+        let entries = try files.contentsOfDirectory(atPath: folder.path).sorted()
+        for name in ["src", "link"] {
+            let upper = name.uppercased()
+            guard StagedEntry.identity(at: folder.appendingPathComponent(name)) ==
+                  StagedEntry.identity(at: folder.appendingPathComponent(upper)) else {
+                throw XCTSkip("Case-only alias fixture needs a case-insensitive scratch volume.")
+            }
+            let report = try await renameOnSimulatedSMB(folder, sourceName: name, to: upper)
+            guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: folder.path).sorted(), entries)
+        }
+    }
+
     func testUnsupportedExclusiveRenameOnOtherFilesystemDoesNotUseSMBFallback() async throws {
         let folder = try makeLocalCase(.fileOntoFile, "non-smb")
         let before = try tree(folder)
@@ -198,12 +248,13 @@ final class RenameRulesTests: XCTestCase {
     private func renameOnSimulatedSMB(
         _ folder: URL, sourceName: String = "src.txt", to name: String,
         system: LocalFileOperations.InteractiveRenameSystem? = nil,
+        admission: OperationAdmissionOrder = OperationAdmissionOrder(),
         resolve: @escaping PaneFileOperations.ConflictResolver = { _ in XCTFail("Unexpected conflict"); return .cancelRemaining }
     ) async throws -> PaneOperationReport {
         let listing = try await LocalPaneLocationProvider().list(.local(folder))
         let source = try await InteractiveRenameSource(capturing: XCTUnwrap(listing.entries.first { $0.name == sourceName }))
         return await LocalFileOperations.$interactiveRenameSystem.withValue(system ?? smbSystem()) {
-            await localOperations.renameInteractively(source, to: name, settings: .init(), admission: OperationAdmissionOrder(),
+            await localOperations.renameInteractively(source, to: name, settings: .init(), admission: admission,
                                                       resolveConflict: resolve, confirmUnconfirmedName: { _ in false })
         }
     }

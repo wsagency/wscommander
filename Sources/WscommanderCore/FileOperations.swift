@@ -2213,10 +2213,10 @@ public struct LocalFileOperations: FileOperations {
                                 interactive: InteractiveRenameSource?) throws {
         let temporary = source.deletingLastPathComponent().appendingPathComponent(".wscommander-rename-\(UUID().uuidString)")
         let code = exclusiveMoveError(source, to: temporary, from: directory, to: directory, interactive: interactive)
-        if let directory, let interactive, canRetryRenameOnSMB(code, in: directory) {
+        if let directory, let interactive, let expected = interactive.localVersion, expected.isRegularFile,
+           canRetryRenameOnSMB(code, in: directory) {
             try requireSMBRenameSource(source, in: directory, selection: interactive)
-            guard let expected = interactive.localVersion,
-                  let alias = try? fileStat(destination, in: directory), expected.matches(EntryVersion(info: alias)) else {
+            guard let alias = try? fileStat(destination, in: directory), expected.matches(EntryVersion(info: alias)) else {
                 throw InteractiveRenameError.destinationChanged
             }
             let error = Self.interactiveRenameSystem.rename(directory, source.lastPathComponent, destination.lastPathComponent, 0)
@@ -2287,7 +2287,7 @@ public struct LocalFileOperations: FileOperations {
         // smbfs changes the server's Hidden attribute when a rename adds or drops a leading dot.
         let prefix = destination.lastPathComponent.hasPrefix(".") ? "." : ""
         let backup = destination.deletingLastPathComponent()
-            .appendingPathComponent("\(prefix)wscommander-rename-backup-\(UUID().uuidString)")
+            .appendingPathComponent("\(prefix)\(InteractiveRenameSource.smbBackupNamePrefix)\(UUID().uuidString)")
         try renameUsingSMBReservation(destination, to: backup, in: directory) {
             try requireSMBRenameSource(source, in: directory, selection: selection)
             guard let occupant = try? fileStat(destination, in: directory), sameContentVersion(occupant, expected) else {
