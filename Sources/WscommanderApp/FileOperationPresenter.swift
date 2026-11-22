@@ -442,7 +442,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         )
         progress.onDismissal = { [weak self] in self?.scheduleSheetPresentation() }
         progress.update(FileOperationProgress(completedItems: 0, totalItems: operation.itemCount,
-                                              currentPath: nil, bytesCopied: 0))
+                                              currentPath: nil, bytesCopied: 0), isActive: false)
         let transfer = ForegroundTransfer(id: id, sheet: progress, onStatus: onStatus)
         enqueueSequencer.submit(id) { [weak self, weak window] in
             guard let self else { return }
@@ -993,7 +993,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                   rows[index].phase != .foreground || rows[index].hasStarted else { continue }
             rows[index].progress = operation.progress
             rows[index].smoothedBytesPerSecond = operation.speedBytesPerSecond
-            if foreground?.id == operation.id { foreground?.sheet.update(operation.progress) }
+            if foreground?.id == operation.id {
+                let isActive = operation.state == .running && !rows[index].cancelRequested
+                foreground?.sheet.update(operation.progress, isActive: isActive)
+            }
             if let report = operation.report {
                 // An accepted F2 owns reporting even if the worker finished during the actor hop.
                 guard foreground?.id != operation.id || foreground?.handoffSubmission == nil else { continue }

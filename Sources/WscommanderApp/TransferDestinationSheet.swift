@@ -194,7 +194,8 @@ final class TransferProgressSheet: NSObject {
                                  styleMask: [.titled], backing: .buffered, defer: false)
     private let item = NSTextField(labelWithString: "")
     private let counts = NSTextField(labelWithString: "")
-    private let indicator = NSProgressIndicator()
+    private let indicator = OperationProgressIndicator()
+    private var progressDisplay: OperationProgressDisplay?
     private let onCancel: () -> Void
     private let onQueue: () -> Void
     private(set) var isPresented = false
@@ -213,7 +214,9 @@ final class TransferProgressSheet: NSObject {
         counts.textColor = .secondaryLabelColor
         counts.setAccessibilityIdentifier("transfer-progress-counts")
         indicator.style = .bar
+        indicator.minValue = 0
         indicator.maxValue = 1
+        indicator.isDisplayedWhenStopped = true
         indicator.setAccessibilityLabel(String(localized: "Progress"))
         indicator.setAccessibilityIdentifier("transfer-progress-indicator")
 
@@ -242,27 +245,21 @@ final class TransferProgressSheet: NSObject {
             buttons.widthAnchor.constraint(equalTo: item.widthAnchor)
         ])
         panel.contentView = content
-        update(FileOperationProgress(completedItems: 0, totalItems: 0, currentPath: nil, bytesCopied: 0))
+        update(FileOperationProgress(completedItems: 0, totalItems: 0, currentPath: nil, bytesCopied: 0), isActive: false)
     }
 
     /// Updates the displayed snapshot, including while the sheet is dismissed for a conflict.
     func update(_ progress: FileOperationProgress) {
+        update(progress, isActive: true)
+    }
+
+    func update(_ progress: FileOperationProgress, isActive: Bool) {
         item.stringValue = progress.currentPath ?? ""
         item.toolTip = progress.currentPath
-        counts.stringValue = String.localizedStringWithFormat(
-            String(localized: "%1$lld of %2$lld items completed · %3$@"),
-            Int64(progress.completedItems), Int64(progress.totalItems),
-            ByteCountFormatter.string(fromByteCount: progress.bytesCopied, countStyle: .file)
-        )
-        let isIndeterminate = progress.totalItems <= 0
-        if indicator.isIndeterminate != isIndeterminate {
-            indicator.stopAnimation(nil)
-            indicator.isIndeterminate = isIndeterminate
-            if isIndeterminate, panel.sheetParent != nil { indicator.startAnimation(nil) }
-        }
-        if !isIndeterminate {
-            indicator.doubleValue = min(1, max(0, Double(progress.completedItems) / Double(progress.totalItems)))
-        }
+        let display = OperationProgressDisplay([progress], isTransfer: true, isActive: isActive)
+        progressDisplay = display
+        counts.stringValue = display.detailText
+        indicator.show(display, allowsAnimation: isPresented)
     }
 
     /// Presents the latest snapshot if both the sheet and its host are free. Call again after a conflict ends.
@@ -271,21 +268,25 @@ final class TransferProgressSheet: NSObject {
         guard !isPresented, window.attachedSheet == nil else { return false }
         isPresented = true
         window.beginTransferSheet(panel, onF2: { [weak self] in self?.queue(nil) }) { [self] in
-            indicator.stopAnimation(nil)
             isPresented = false
+            indicator.show(progressDisplay, allowsAnimation: false)
             onDismissal?()
         }
-        if indicator.isIndeterminate { indicator.startAnimation(nil) }
+        indicator.show(progressDisplay)
         return true
     }
 
     /// Detaches the sheet for a conflict or to finish presenting progress. Only user input invokes the callbacks.
     func dismiss() {
         guard let parent = panel.sheetParent, parent.attachedSheet === panel else { return }
+        indicator.show(progressDisplay, allowsAnimation: false)
         parent.endSheet(panel)
     }
 
-    @objc private func cancel(_ sender: Any?) { onCancel() }
+    @objc private func cancel(_ sender: Any?) {
+        indicator.show(progressDisplay, allowsAnimation: false)
+        onCancel()
+    }
     @objc private func queue(_ sender: Any?) { onQueue() }
 }
 
