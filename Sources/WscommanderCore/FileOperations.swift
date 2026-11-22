@@ -1620,9 +1620,10 @@ public struct LocalFileOperations: FileOperations {
         var children: [String: CopiedEntry] = [:]
         /// The entry the copy created for this one, as it was created (`StagedEntry`).
         var output: StagedEntry.Identity?
+        var copiedPayloadSize: Int64?
 
         var payloadSize: Int64 {
-            if let size = EntryVersion(info: info).transferPayloadSize { return size }
+            if let size = copiedPayloadSize ?? EntryVersion(info: info).transferPayloadSize { return size }
             return children.values.reduce(0) { FileOperationProgress.addingBytes($0, $1.payloadSize) }
         }
     }
@@ -2066,17 +2067,22 @@ public struct LocalFileOperations: FileOperations {
            try capabilities.cloneFile(sourceDescriptor: sourceDescriptor, source: sourceParentURL.appendingPathComponent(sourceName),
                                       destinationDirectory: destinationParent, destinationName: destinationName,
                                       destination: destinationParentURL.appendingPathComponent(destinationName)) {
-            created.identity = StagedEntry.identity(named: destinationName, in: destinationParent)
+            var outputInfo = stat()
+            let output = try? statAt(destinationParent, name: destinationName,
+                                     path: filePath(destinationParentURL, destinationName), into: &outputInfo)
+            created.identity = output.map(StagedEntry.Identity.init)
             streamingBuffer.contents.record(created.identity)
-            streamingBuffer.transfer?.report(bytesCopied: Int64(opened.st_size))
-            return CopiedEntry(info: opened, output: created.identity)
+            let size = Int64(output?.st_size ?? opened.st_size)
+            if isSelectedRoot { streamingBuffer.transfer?.expect(size) }
+            streamingBuffer.transfer?.credit(size)
+            return CopiedEntry(info: opened, output: created.identity, copiedPayloadSize: size)
         }
-        try copyRegularFile(sourceDescriptor: sourceDescriptor, sourceName: sourceName,
-                            destinationParent: destinationParent, destinationName: destinationName,
-                            sourceParentURL: sourceParentURL, destinationParentURL: destinationParentURL,
-                            sourceInfo: opened, streamingBuffer: streamingBuffer, created: created,
-                            isSelectedRoot: isSelectedRoot)
-        return CopiedEntry(info: opened, output: created.identity)
+        let size = try copyRegularFile(sourceDescriptor: sourceDescriptor, sourceName: sourceName,
+                                       destinationParent: destinationParent, destinationName: destinationName,
+                                       sourceParentURL: sourceParentURL, destinationParentURL: destinationParentURL,
+                                       sourceInfo: opened, streamingBuffer: streamingBuffer, created: created,
+                                       isSelectedRoot: isSelectedRoot)
+        return CopiedEntry(info: opened, output: created.identity, copiedPayloadSize: size)
     }
 
     /// Copies absent children with bounded parallel workers for files and sequential
@@ -2236,7 +2242,7 @@ public struct LocalFileOperations: FileOperations {
         sourceDescriptor: Int32, sourceName: String, destinationParent: Int32, destinationName: String,
         sourceParentURL: URL, destinationParentURL: URL, sourceInfo: stat,
         streamingBuffer: CopyContext, created: CreatedOutput, isSelectedRoot: Bool
-    ) throws {
+    ) throws -> Int64 {
         try streamingBuffer.cancellation.check()
         let destinationDescriptor = destinationName.withCString {
             Darwin.openat(destinationParent, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, sourceInfo.st_mode & 0o7777)
@@ -2259,13 +2265,11 @@ public struct LocalFileOperations: FileOperations {
         try deliveryLease?.admit(Int(clamping: sourceInfo.st_size), into: destinationDescriptor)
 
         func outputSize() -> Int64 {
-            // Use the opened destination for a selected file, whose length can change after lstat.
+            // A source can change length after it is opened. Count what reached the destination.
             var info = stat()
-            if isSelectedRoot, Darwin.fstat(destinationDescriptor, &info) == 0 {
-                streamingBuffer.transfer?.expect(Int64(info.st_size))
-                return Int64(info.st_size)
-            }
-            return Int64(sourceInfo.st_size)
+            let size = Int64(Darwin.fstat(destinationDescriptor, &info) == 0 ? info.st_size : sourceInfo.st_size)
+            if isSelectedRoot { streamingBuffer.transfer?.expect(size) }
+            return size
         }
 
         if sourceInfo.st_size <= 64 * 1024 {
@@ -2286,7 +2290,7 @@ public struct LocalFileOperations: FileOperations {
             keepOutput = true
             let size = outputSize()
             streamingBuffer.transfer?.report(bytesCopied: size)
-            return
+            return size
         }
         var preallocation = fstore_t()
         preallocation.fst_flags = UInt32(F_ALLOCATECONTIG)
@@ -2327,6 +2331,7 @@ public struct LocalFileOperations: FileOperations {
         }
         keepOutput = true
         streamingBuffer.transfer?.discard(callbackContext.bytesReported - size)
+        return size
     }
 
     private func hasCopyableExtendedAttributes(_ descriptor: Int32) -> Bool {

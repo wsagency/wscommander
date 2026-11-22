@@ -56,6 +56,32 @@ final class TransferByteProgressTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link.path), unselected.path)
     }
 
+    func testFolderMergeCountsFileBytesAfterSourceShrinks() async throws {
+        let (source, destination) = try folders()
+        let sourceTree = source.appendingPathComponent("tree", isDirectory: true)
+        let destinationTree = destination.appendingPathComponent("tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceTree, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: destinationTree, withIntermediateDirectories: false)
+        let smallSize = 17
+        let largeSize = 1024 * 1024
+        try Data(repeating: 1, count: 8 * 1024).write(to: sourceTree.appendingPathComponent("small"))
+        try Data(repeating: 1, count: 8 * 1024 * 1024).write(to: sourceTree.appendingPathComponent("large"))
+        for name in ["small", "large"] { try Data([0]).write(to: destinationTree.appendingPathComponent(name)) }
+
+        let local = LocalFileOperations(capabilities: ShrinkingCopySource(sizes: ["small": smallSize, "large": largeSize]))
+        let panes = PaneFileOperations(local: local, remote: .init(profiles: []))
+        let samples = ByteProgressSamples()
+        let report = await panes.perform(.copy([.local(sourceTree)], to: .local(destination)),
+                                         resolveConflict: { _ in .replace }, progress: { samples.record($0) })
+
+        XCTAssertEqual(report.items.map(\.outcome), [.completed])
+        XCTAssertEqual(try Data(contentsOf: destinationTree.appendingPathComponent("small")).count, smallSize)
+        XCTAssertEqual(try Data(contentsOf: destinationTree.appendingPathComponent("large")).count, largeSize)
+        let progress = try XCTUnwrap(samples.values.last)
+        XCTAssertEqual(progress.bytesCopied, Int64(smallSize + largeSize))
+        XCTAssertEqual(progress.completedBytes, progress.bytesCopied)
+    }
+
     func testRenameMoveCoversPayloadAndSkippedBytesRemainUncovered() async throws {
         let (source, destination) = try folders()
         let first = source.appendingPathComponent("first")
@@ -135,6 +161,21 @@ final class TransferByteProgressTests: XCTestCase {
 
     private func operations() -> PaneFileOperations {
         PaneFileOperations(remote: RemotePaneLocationProvider(profiles: []))
+    }
+}
+
+private struct ShrinkingCopySource: FileSystemCapabilities {
+    let sizes: [String: Int]
+
+    func volumeIdentifier(for url: URL) throws -> UInt64 { 1 }
+
+    func cloneFile(from source: URL, to destination: URL) throws -> Bool {
+        // The engine has already opened and statted the source by this point.
+        guard let size = sizes[source.lastPathComponent] else { return false }
+        let writer = try FileHandle(forWritingTo: source)
+        defer { try? writer.close() }
+        try writer.truncate(atOffset: UInt64(size))
+        return false
     }
 }
 
