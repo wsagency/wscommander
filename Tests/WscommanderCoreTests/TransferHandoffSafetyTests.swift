@@ -123,6 +123,45 @@ final class TransferHandoffSafetyTests: XCTestCase {
         try await checkParkedMoveIntoArchive(retargetDestination: true)
     }
 
+    func testParkedMoveRejectsArchiveParentRetargetedToAnotherHardLink() async throws {
+        let fixture = try makeFixture()
+        let first = try write("skip me", to: fixture.input, as: "first")
+        let second = try write("new second", to: fixture.input, as: "second")
+        let seed = try directory(fixture.root, "seed")
+        let oldFirst = try write("old first", to: seed, as: "first")
+        let oldSecond = try write("old second", to: seed, as: "second")
+        let alternate = try directory(fixture.root, "alternate")
+        let chosen = fixture.output.appendingPathComponent("items.zip")
+        let otherLink = alternate.appendingPathComponent("items.zip")
+        _ = try ZipArchiveWriter.create(from: [oldFirst, oldSecond], at: chosen)
+        try FileManager.default.linkItem(at: chosen, to: otherLink)
+        let original = try Data(contentsOf: chosen)
+        let alias = fixture.root.appendingPathComponent("archive-parent")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: fixture.output)
+        let steps = HandoffTestSteps()
+        let queue = PaneOperationQueue(executor: localExecutor, resolveConflict: { conflict in
+            if conflict.source == .local(first) {
+                await steps.hold()
+                return .skip
+            }
+            return .replace
+        })
+        addTeardownBlock { await queue.shutdown() }
+        let operation = PaneOperation.move([.local(first), .local(second)],
+            to: .archive(archiveURL: alias.appendingPathComponent("items.zip"), innerPath: ""))
+
+        try await park(queue, operation, on: steps)
+        try retarget(alias, to: alternate)
+        await queue.resume()
+        let row = try await finished(operation.id, in: queue)
+
+        XCTAssertEqual(row.report?.items.first?.outcome, .skipped)
+        XCTAssertEqual(try Data(contentsOf: chosen), original)
+        XCTAssertEqual(try Data(contentsOf: otherLink), original)
+        XCTAssertEqual(try contents(second), "new second")
+        guard case .failed = row.report?.items.last?.outcome else { return XCTFail("The other archive link was rewritten") }
+    }
+
     func testParkedMoveResumesIntoItsOwnRewrittenArchive() async throws {
         try await checkParkedMoveIntoArchive(retargetDestination: false)
     }
@@ -138,7 +177,12 @@ final class TransferHandoffSafetyTests: XCTestCase {
         let chosen = fixture.output.appendingPathComponent("items.zip")
         let replacement = alternate.appendingPathComponent("items.zip")
         _ = try ZipArchiveWriter.create(from: [oldFirst], at: chosen)
-        _ = try ZipArchiveWriter.create(from: [unrelated], at: replacement)
+        if retargetDestination {
+            _ = try ZipArchiveWriter.create(from: [unrelated], at: replacement)
+        } else {
+            // A rewrite replaces the selected directory entry and leaves its other link intact.
+            try FileManager.default.linkItem(at: chosen, to: replacement)
+        }
         let original = try Data(contentsOf: chosen)
         let before = try Data(contentsOf: replacement)
         let alias = fixture.root.appendingPathComponent("archive-parent")
