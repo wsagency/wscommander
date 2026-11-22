@@ -28,6 +28,7 @@ private enum SmokePhase: String {
     case fileOpenRouting = "file-open-routing"
     case transferConflicts = "transfer-conflicts"
     case transferDestination = "transfer-destination"
+    case transferHandoff = "transfer-handoff"
     case transferSheets = "transfer-sheets"
     case interactiveRename = "interactive-rename"
     case api = "api"
@@ -162,7 +163,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|pane-columns|transfer-controls|transfer-destination|transfer-sheets|interactive-rename|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|pane-columns|transfer-controls|transfer-destination|transfer-handoff|transfer-sheets|interactive-rename|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -207,7 +208,7 @@ enum WscommanderAppSmoke {
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
             let application = NSApplication.shared
-            if requestedPhase != .interactiveRename {
+            if requestedPhase != .interactiveRename && requestedPhase != .transferHandoff {
                 var setupPhaseStartedAt = Date()
                 try runRemoteProfileStoreSmoke(home: home)
                 print("SMOKE_SETUP_PHASE_DURATION name=remote-profiles seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
@@ -285,8 +286,9 @@ enum WscommanderAppSmoke {
             smokeSettings.viewerEditorTerminal.editorBehavior = .externalApplication
             smokeSettings.viewerEditorTerminal.editorBundleIdentifier = "com.apple.TextEdit"
             smokeSettings.viewerEditorTerminal.terminalBundleIdentifier = "com.apple.TextEdit"
-            // Existing F5/F6 flows expect the direct other-pane transfer; the transfer-destination phase covers the sheet.
+            // Most smoke flows use the direct transfer. FIFO scenarios open the destination sheet and press F2.
             smokeSettings.operations.confirmTransferDestination = requestedPhase == .transferDestination
+                || requestedPhase == .transferControls || requestedPhase == .transferHandoff
             try SettingsStore(url: appSupport.appendingPathComponent("settings.json")).save(smokeSettings)
 
 
@@ -485,6 +487,238 @@ private struct SlowProgressFileOperations: FileOperations {
     }
 }
 
+private struct GatedTransferSmokeOperations: FileOperations {
+    let gates: [String: SmokeAsyncGate]
+
+    func perform(
+        _ operation: FileOperation,
+        resolveConflict: @escaping @Sendable (FileConflict) async -> ConflictResolution,
+        progress: @escaping @Sendable (FileOperationProgress) -> Void
+    ) async -> FileOperationReport {
+        let source: URL?
+        switch operation {
+        case .copy(let sources, _), .move(let sources, _): source = sources.first
+        case .copyItem(let url, _), .moveItem(let url, _): source = url
+        default: source = nil
+        }
+        if let source, source.lastPathComponent == "queued-move.txt", case .copy = operation {
+            return FileOperationReport(items: [
+                .init(source: source, destination: nil, outcome: .failed("The smoke fixture refused this copy."))
+            ], wasCancelled: false)
+        }
+        if let gate = source.flatMap({ gates[$0.lastPathComponent] }) {
+            await withTaskCancellationHandler { await gate.wait() } onCancel: { gate.open() }
+        }
+        return await LocalFileOperations().perform(operation, resolveConflict: resolveConflict, progress: progress)
+    }
+}
+
+@MainActor
+private func sendTransferSmokeKey(_ code: UInt16, _ characters: String, to window: NSWindow,
+                                  modifiers: NSEvent.ModifierFlags = []) {
+    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                 windowNumber: window.windowNumber, context: nil, characters: characters,
+                                 charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
+    NSApp.sendEvent(event)
+}
+
+@MainActor
+private func setTransferSmokeConfirmation(_ confirmed: Bool, app: AppDelegate) throws {
+    var settings = app.settingsCoordinator.settings
+    settings.operations.confirmTransferDestination = confirmed
+    try app.settingsCoordinator.replace(with: settings, changedKeys: [.operations])
+}
+
+@MainActor
+private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: URL, right: URL, other: URL) async throws {
+    let presenter = app.operationPresenter
+    let pane = app.rightPane!
+    let first = "a-handoff.txt", second = "b-handoff.txt", third = "c-handoff.txt"
+    let moving = "queued-move.txt", concurrent = "concurrent.txt", conflict = "conflict.txt", later = "later.txt"
+    let rename = "rename-before.txt"
+    let gates = Dictionary(uniqueKeysWithValues: [second, moving, concurrent, conflict, later].map { ($0, SmokeAsyncGate()) })
+    defer { gates.values.forEach { $0.open() } }
+    let names = [first, second, third, moving, concurrent, conflict, later, rename]
+    for name in names { try Data(name.utf8).write(to: right.appendingPathComponent(name)) }
+    let existing = left.appendingPathComponent(conflict)
+    try Data("existing".utf8).write(to: existing)
+    await presenter.updatePaneExecutor(PaneFileOperations(
+        local: GatedTransferSmokeOperations(gates: gates), remote: RemotePaneLocationProvider(profiles: [])
+    ))
+    pane.refresh()
+    presenter.toggleOperations(in: window)
+
+    func check(_ condition: Bool, _ message: String) throws {
+        guard condition else { throw smokeError(message) }
+    }
+    func wait(_ description: String, until condition: @MainActor () -> Bool) async throws {
+        let deadline = Date().addingTimeInterval(8)
+        while !condition() && Date() < deadline { try await Task.sleep(nanoseconds: 15_000_000) }
+        try check(condition(), "Timed out waiting for \(description).")
+    }
+    func view<T: NSView>(_ id: String, in root: NSView?, as type: T.Type) -> T? {
+        guard let root else { return nil }
+        if let control = root as? T, root.accessibilityIdentifier() == id { return control }
+        return root.subviews.lazy.compactMap { view(id, in: $0, as: type) }.first
+    }
+    func sheetButton(_ id: String) -> NSButton? { view(id, in: window.attachedSheet?.contentView, as: NSButton.self) }
+    func waitForSheet(_ id: String) async throws -> NSWindow {
+        try await wait(id) { sheetButton(id) != nil }
+        return window.attachedSheet!
+    }
+    func dismissSummary() async throws {
+        _ = try await waitForSheet("operation-summary-acknowledge")
+        sheetButton("operation-summary-acknowledge")?.performClick(nil)
+        try await wait("the summary to detach") { window.attachedSheet == nil }
+    }
+    let operations = NSApp.windows.first { $0.title == String(localized: "Operations") }!.contentView!
+    let table = view("operation-queue-table", in: operations, as: NSTableView.self)!
+    let pause = view("operation-queue-pause", in: operations, as: NSButton.self)!
+    let resume = view("operation-queue-resume", in: operations, as: NSButton.self)!
+    let cancelActive = view("operation-queue-cancel-active", in: operations, as: NSButton.self)!
+    func row(_ name: String, verb: String = "Copy") -> AutomationLiveOperation? {
+        presenter.automationOperations.first { $0.title.hasPrefix(verb + " " + name) }
+    }
+    func state(_ id: UUID) -> String? {
+        guard let index = presenter.automationOperations.firstIndex(where: { $0.id == id }) else { return nil }
+        return (table.view(atColumn: 1, row: index, makeIfNecessary: true) as? NSTextField)?.stringValue
+    }
+    func control(_ id: UUID, _ action: String) -> NSButton? {
+        guard let index = presenter.automationOperations.firstIndex(where: { $0.id == id }),
+              let cell = table.view(atColumn: 3, row: index, makeIfNecessary: true) else { return nil }
+        return view("operation-\(id.uuidString)-\(action)", in: cell, as: NSButton.self)
+    }
+    func select(_ names: [String]) async throws {
+        try await wait("the source pane to settle for \(names)") {
+            !pane.isListingInProgress && names.allSatisfy { name in pane.listingSnapshot.entries.contains { $0.name == name } }
+        }
+        pane.onActivate?()
+        pane.focusTable()
+        try check(pane.selectEntries(named: names).isEmpty, "Could not select \(names).")
+    }
+    func invoke(_ names: [String], key: UInt16, characters: String) async throws {
+        try await select(names)
+        sendTransferSmokeKey(key, characters, to: window, modifiers: .function)
+    }
+    func bytes(_ folder: URL, _ name: String) -> Data? { try? Data(contentsOf: folder.appendingPathComponent(name)) }
+
+    pause.performClick(nil)
+    try await invoke([moving], key: 97, characters: "\u{f709}")
+    var destinationSheet = try await waitForSheet("transfer-destination-queue")
+    let field = view("transfer-destination-field", in: destinationSheet.contentView, as: NSTextField.self)!
+    let edited = left.appendingPathComponent("queued-move-edited.txt")
+    field.currentEditor()?.string = edited.path
+    sendTransferSmokeKey(120, "\u{f705}", to: destinationSheet)
+    try await wait("F2 from the destination to queue the edited Move") {
+        window.attachedSheet == nil && row(moving, verb: "Move")?.state == .queued
+    }
+    let moveID = row(moving, verb: "Move")!.id
+    try check(row(moving, verb: "Move")!.title.hasSuffix(edited.path) && !gates[moving]!.hasWaiter,
+              "F2 did not capture the edited destination or ran while paused.")
+
+    try await invoke([first, second, third], key: 96, characters: "\u{f708}")
+    destinationSheet = try await waitForSheet("transfer-destination-confirm")
+    sendTransferSmokeKey(36, "\r", to: destinationSheet)
+    let progress = try await waitForSheet("transfer-progress-queue")
+    try await wait("the first file and the second item's checkpoint") {
+        gates[second]!.hasWaiter && row(first)?.progress.bytesCopied == Int64(first.utf8.count)
+    }
+    let handoffID = row(first)!.id
+    try check(state(handoffID) == "Foreground" && !cancelActive.isEnabled && control(handoffID, "pause")?.isEnabled == false,
+              "The paused FIFO owned the foreground transfer.")
+    sendTransferSmokeKey(120, "\u{f705}", to: progress)
+    try await wait("F2 to close progress and finish the current item by the same ID") {
+        window.attachedSheet == nil && state(handoffID) == "Finishing current item…"
+    }
+    try check(row(first)?.id == handoffID && row(first)?.progress.bytesCopied == Int64(first.utf8.count),
+              "Handoff changed the operation ID or lost its progress.")
+    gates[second]!.open()
+    try await wait("the handed-off task to park after its second item") {
+        state(handoffID) == "Queued" && row(first)?.progress.completedItems == 2
+    }
+    try check(control(handoffID, "cancel")?.isEnabled == true && control(handoffID, "remove")?.isEnabled == false
+              && bytes(left, second) == Data(second.utf8) && bytes(left, third) == nil,
+              "A parked task lost completed bytes, advanced, or exposed the wrong controls.")
+    control(handoffID, "pause")?.performClick(nil)
+    resume.performClick(nil)
+    try await wait("the earlier Move to own the background slot") {
+        gates[moving]!.hasWaiter && state(moveID) == "Running"
+    }
+    try setTransferSmokeConfirmation(false, app: app)
+
+    try await invoke([moving], key: 96, characters: "\u{f708}")
+    _ = try await waitForSheet("transfer-blocked-queue")
+    try check(pane.currentStatusText.contains("Another file operation") && row(moving) == nil,
+              "Overlap did not explain which resource was busy or admitted the transfer without consent.")
+    sheetButton("transfer-blocked-queue")?.performClick(nil)
+    try await wait("the explicitly queued overlapping copy") { window.attachedSheet == nil && row(moving)?.state == .queued }
+    let retryID = row(moving)!.id
+
+    try await invoke([concurrent], key: 96, characters: "\u{f708}")
+    _ = try await waitForSheet("transfer-progress-cancel")
+    try await wait("disjoint foreground and background work together") {
+        gates[concurrent]!.hasWaiter && gates[moving]!.hasWaiter && row(concurrent)?.state == .running
+    }
+    pause.performClick(nil)
+    try await wait("global Pause to affect the background Move alone") {
+        state(moveID) == "Paused" && row(concurrent)?.state == .running && cancelActive.isEnabled
+    }
+    cancelActive.performClick(nil)
+    try await wait("Cancel Active to cancel only the background Move") { state(moveID) == "Cancelled" }
+    try check(bytes(right, moving) == Data(moving.utf8) && gates[concurrent]!.hasWaiter && sheetButton("transfer-progress-cancel") != nil,
+              "Cancel Active changed the foreground slot or moved the cancelled source.")
+    gates[concurrent]!.open()
+    try await dismissSummary()
+    resume.performClick(nil)
+    try check(state(handoffID) == "Queued" && control(handoffID, "pause")?.title == "Resume",
+              "Global Resume cleared the parked row's own Pause.")
+    control(handoffID, "pause")?.performClick(nil)
+    try await wait("handed-off completion and the queued failure") {
+        state(handoffID) == "Completed" && state(retryID) == "Operation failed"
+    }
+    try check(row(first)?.id == handoffID && row(first)?.progress.bytesCopied == Int64((first + second + third).utf8.count)
+              && bytes(left, first) == Data(first.utf8) && bytes(left, third) == Data(third.utf8) && window.attachedSheet == nil,
+              "The handed-off copy restarted, lost bytes, or opened a completion sheet.")
+    let failedIndex = presenter.automationOperations.firstIndex { $0.id == retryID }!
+    table.selectRowIndexes(IndexSet(integer: failedIndex), byExtendingSelection: false)
+    try check(view("operation-queue-result", in: operations, as: NSTextView.self)?.string
+        .contains("The smoke fixture refused this copy.") == true, "The queued result did not show the item's failure.")
+
+    try await invoke([conflict, later], key: 96, characters: "\u{f708}")
+    let originalProgress = try await waitForSheet("transfer-progress-cancel")
+    gates[conflict]!.open()
+    _ = try await waitForSheet("operation-conflict-skip")
+    app.run(PaneOperation.createDirectory(named: "handoff-summary", in: .local(other)))
+    try await wait("a background summary waiting behind the conflict") {
+        row("handoff-summary", verb: "Create folder")?.state == .completed
+    }
+    try check(originalProgress.sheetParent == nil && sheetButton("operation-conflict-skip") != nil,
+              "Progress or a summary covered the conflict.")
+    sheetButton("operation-conflict-skip")?.performClick(nil)
+    _ = try await waitForSheet("operation-summary-acknowledge")
+    sheetButton("operation-summary-acknowledge")?.performClick(nil)
+    let resumedProgress = try await waitForSheet("transfer-progress-cancel")
+    try check(resumedProgress === originalProgress, "Progress was not re-presented after the conflict and summary.")
+    sheetButton("transfer-progress-cancel")?.performClick(nil)
+    try await dismissSummary()
+    try check(row(conflict)?.state == .cancelled && bytes(left, conflict) == Data("existing".utf8) && bytes(left, later) == nil,
+              "Foreground Cancel changed the skipped file or ran the remaining item.")
+
+    try await invoke([rename], key: 120, characters: "\u{f705}")
+    let renameSheet = try await waitForSheet("transfer-destination-confirm")
+    let nameField = view("transfer-destination-field", in: renameSheet.contentView, as: NSTextField.self)!
+    nameField.currentEditor()?.string = "../invalid.txt"
+    sendTransferSmokeKey(36, "\r", to: renameSheet)
+    try check(window.attachedSheet === renameSheet && sheetButton("transfer-destination-queue") == nil
+              && view("transfer-destination-error", in: renameSheet.contentView, as: NSTextField.self)?.isHidden == false,
+              "F2 Rename did not keep its same-parent validation and rename controls.")
+    nameField.currentEditor()?.string = "rename-after.txt"
+    sendTransferSmokeKey(36, "\r", to: renameSheet)
+    try await dismissSummary()
+    try check(bytes(right, "rename-after.txt") == Data(rename.utf8) && bytes(right, rename) == nil
+              && row(rename, verb: "Rename") == nil, "Interactive F2 Rename changed bytes or acquired a queue row.")
+}
+
 @MainActor
 private final class AppKitSmoke {
     private let application: NSApplication
@@ -626,6 +860,7 @@ private final class AppKitSmoke {
     private var isRunningAutomationAPISmoke = false
     private var isRunningTransferConflictsSmoke = false
     private var isRunningTransferDestinationSmoke = false
+    private var isRunningTransferHandoffSmoke = false
     private var didStartF5Copy = false
     private var didDismissOperationSummary = false
     private var waitingForOperationSummaryDismissal = false
@@ -639,7 +874,6 @@ private final class AppKitSmoke {
     private var didStartSecondQueuedCopy = false
     private var didCheckPausedDestinations = false
     private var didResumeQueue = false
-    private var dismissedQueueSummaries = 0
     private var didVerifyQueuedCopies = false
     private var didVerifyExternalFSEvents = false
     private var paneSourcesPhase = 0
@@ -668,7 +902,7 @@ private final class AppKitSmoke {
     private var didCreateCancelConflict = false
     private var didStartCancelConflict = false
     private var didClickCancelActive = false
-    private var didDismissCancelSummary = false
+    private var didVerifyCancelledTransfer = false
     private var didCreateTerminationConflict = false
     private var didStartTerminationConflict = false
     private var cancelConflictCreatedAt: Date?
@@ -689,7 +923,6 @@ private final class AppKitSmoke {
     private var appIntentsSmokeStartedAt: Date?
     private var contextMenuPhaseStartedAt: Date?
     private var externalURLBeforePaths: [String?]?
-    private var cancelSummaryDismissedAt: Date?
     private var networkVolumeSmokeStage = 0
     private var didCompleteNetworkVolumeSmoke = false
     private var networkVolumeSheetWaitStartedAt: Date?
@@ -2300,13 +2533,19 @@ private final class AppKitSmoke {
         func cell(_ column: Int, row index: Int) -> String {
             (table.view(atColumn: column, row: index, makeIfNecessary: true) as? NSTextField)?.stringValue ?? ""
         }
-        func copy(_ name: String) throws {
+        func copy(_ name: String) async throws {
             rightPane.onActivate?()
             guard rightPane.selectEntries(named: [name]).isEmpty,
                   rightPane.selectedEntries.contains(where: { $0.name == name }) else {
                 throw smokeFailure("Could not select transfer source \(name).")
             }
             appDelegate.copySelection()
+            try await wait("the editable destination for \(name)") {
+                mainWindow.attachedSheet?.contentView.flatMap {
+                    findView($0, identifier: "transfer-destination-queue", as: NSButton.self)
+                } != nil
+            }
+            sendTransferSmokeKey(120, "\u{f705}", to: mainWindow.attachedSheet!)
         }
         func dismissSummaryIfPresent() {
             guard let sheet = mainWindow.attachedSheet, let sheetContent = sheet.contentView,
@@ -2320,7 +2559,7 @@ private final class AppKitSmoke {
         }
 
         // A pane-targeted transfer exercises the row controls, live speed, toolbar activity and pane cluster.
-        try copy(fixtureNames[0])
+        try await copy(fixtureNames[0])
         do {
             try await wait("pane-targeted operation row and live speed", timeout: 60) {
                 guard let index = row(named: fixtureNames[0]),
@@ -2390,7 +2629,7 @@ private final class AppKitSmoke {
         dismissSummaryIfPresent()
         print("SMOKE ASSERT PASS: destination pane Pause/Resume and Cancel stopped its targeted transfer")
 
-        // The legacy queue's token relay must skip removed B and preserve C's row identity.
+        // Removing the queued B must leave C's own progress and completion on its row.
         let legacyNames = ["transfer-legacy-a", "transfer-legacy-b", "transfer-legacy-c"]
         func enqueueLegacy(_ name: String) {
             appDelegate.run(.copy(
@@ -2434,7 +2673,7 @@ private final class AppKitSmoke {
                 && FileManager.default.fileExists(atPath: leftPath.appendingPathComponent(legacyNames[0]).path)
         }
         dismissSummaryIfPresent()
-        try await wait("legacy transfer C to complete with its own tracking token") {
+        try await wait("legacy transfer C to complete on its own row") {
             guard let index = row(named: legacyNames[2]) else { return false }
             return cell(1, row: index) == String(localized: "Completed")
                 && FileManager.default.fileExists(atPath: leftPath.appendingPathComponent(legacyNames[2]).path)
@@ -2447,7 +2686,7 @@ private final class AppKitSmoke {
         print("SMOKE ASSERT PASS: Remove clicked before B was enqueued skipped B; A and C completed with correct per-row progress tracking")
 
         // Per-row Cancel is distinct from pane Cancel and must stop this specific operation.
-        try copy(fixtureNames[3])
+        try await copy(fixtureNames[3])
         try await wait("specific-cancel transfer row to become active") {
             guard let index = row(named: fixtureNames[3]) else { return false }
             return cell(1, row: index) == String(localized: "Running")
@@ -3026,7 +3265,7 @@ private final class AppKitSmoke {
         let unvouched = UnvouchedRenameFileSystem(names: ["old.txt"])
         let unvouchedProfile = RemoteConnectionProfile(id: "smoke-unvouched-ftp", host: "127.0.0.1", username: "smoke",
                                                        tlsMode: RemoteTLSMode.none, allowsInsecureFTP: true)
-        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+        await appDelegate.operationPresenter.updatePaneExecutor(PaneFileOperations(
             remote: RemotePaneLocationProvider(profiles: [unvouchedProfile], factory: { _ in unvouched })
         ))
         func warningButton(_ identifier: String) -> NSButton? {
@@ -3069,7 +3308,7 @@ private final class AppKitSmoke {
         // client's `overwrite` gets no sheet and fails with the reason.
         let noReplace = NoReplaceUploadFileSystem(names: ["report.txt"])
         let noReplaceProfile = RemoteConnectionProfile(id: "smoke-no-replace-sftp", host: "127.0.0.1", username: "smoke", protocolKind: .sftp)
-        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+        await appDelegate.operationPresenter.updatePaneExecutor(PaneFileOperations(
             remote: RemotePaneLocationProvider(profiles: [noReplaceProfile], factory: { _ in noReplace })
         ))
         let noReplaceSource = leftPath.appendingPathComponent("api-no-replace", isDirectory: true)
@@ -3109,7 +3348,7 @@ private final class AppKitSmoke {
         for index in 0..<64 {
             try Data("api-bulk-\(index)".utf8).write(to: bulk.appendingPathComponent(String(format: "part-%04d.bin", index)))
         }
-        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+        await appDelegate.operationPresenter.updatePaneExecutor(PaneFileOperations(
             local: SlowProgressFileOperations(base: LocalFileOperations(), delay: 0.02, startupDelay: 1.5),
             remote: RemotePaneLocationProvider(profiles: [])
         ))
@@ -3422,6 +3661,28 @@ private final class AppKitSmoke {
                     stopApplication()
                 } catch {
                     fail("Transfer-destination phase failed: \(error.localizedDescription)", timer: timer)
+                }
+            }
+            return
+        }
+        if requestedPhase == .transferHandoff {
+            recordSmokePhase("transfer-handoff")
+            guard !isRunningTransferHandoffSmoke, let window = appDelegate.window,
+                  let leftPane = appDelegate.leftPane, leftPane.listingSnapshot.generation > 0 else { return }
+            isRunningTransferHandoffSmoke = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await runTransferHandoffSmoke(app: appDelegate, window: window, left: leftPath,
+                                                      right: rightPath, other: targetPath)
+                    finishSmokePhase()
+                    succeeded = true
+                    print("SMOKE PHASE PASS: transfer-handoff")
+                    fflush(stdout)
+                    timer.invalidate()
+                    stopApplication()
+                } catch {
+                    fail("Transfer-handoff phase failed: \(error.localizedDescription)", timer: timer)
                 }
             }
             return
@@ -4860,6 +5121,8 @@ private final class AppKitSmoke {
         }
         if !didDismissOperationSummary {
             guard let sheet = window.attachedSheet else { return }
+            if let content = sheet.contentView,
+               findView(content, identifier: "transfer-progress-title", as: NSTextField.self) != nil { return }
             guard let content = sheet.contentView,
                   let okButton = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self)
                     ?? findButton(content, title: "OK") else {
@@ -4941,21 +5204,25 @@ private final class AppKitSmoke {
               let operationTable = findView(operationsWindow.contentView!, identifier: "operation-queue-table", as: NSTableView.self) else { return }
         if !didPauseQueue {
             guard pause.isEnabled else { return }
+            do { try setTransferSmokeConfirmation(true, app: appDelegate) }
+            catch { fail(error.localizedDescription, timer: timer); return }
             pause.performClick(nil)
             didPauseQueue = true
             return
         }
         if !didStartFirstQueuedCopy {
-            window.makeFirstResponder(rightTable)
-            rightTable.selectRowIndexes(IndexSet(integer: firstRow), byExtendingSelection: false)
-            rightTable.keyDown(with: f5Event(for: window))
+            guard window.attachedSheet == nil else { return }
+            guard queueCopy(at: firstRow, from: rightTable, in: window) else {
+                fail("The first copy did not expose F2 in its destination sheet.", timer: timer); return
+            }
             didStartFirstQueuedCopy = true
             return
         }
         if !didStartSecondQueuedCopy {
-            window.makeFirstResponder(rightTable)
-            rightTable.selectRowIndexes(IndexSet(integer: secondRow), byExtendingSelection: false)
-            rightTable.keyDown(with: f5Event(for: window))
+            guard window.attachedSheet == nil else { return }
+            guard queueCopy(at: secondRow, from: rightTable, in: window) else {
+                fail("The second copy did not expose F2 in its destination sheet.", timer: timer); return
+            }
             didStartSecondQueuedCopy = true
             return
         }
@@ -4969,30 +5236,39 @@ private final class AppKitSmoke {
         }
         if !didResumeQueue {
             guard resume.isEnabled else { return }
+            do { try setTransferSmokeConfirmation(false, app: appDelegate) }
+            catch { fail(error.localizedDescription, timer: timer); return }
             resume.performClick(nil)
             didResumeQueue = true
-            return
-        }
-        if dismissedQueueSummaries < 2 {
-            guard let sheet = window.attachedSheet else { return }
-            guard let content = sheet.contentView,
-                  let okButton = findView(content, identifier: "operation-summary-acknowledge", as: NSButton.self) else {
-                fail("The real queued-operation summary sheet did not expose its acknowledge button.", timer: timer)
-                return
-            }
-            okButton.performClick(nil)
-            dismissedQueueSummaries += 1
             return
         }
         let firstBytes = try? Data(contentsOf: firstDestination)
         let secondBytes = try? Data(contentsOf: secondDestination)
         guard firstBytes == Data("queue fixture one".utf8),
-              secondBytes == Data("queue fixture two".utf8) else { return }
+              secondBytes == Data("queue fixture two".utf8),
+              operationState(named: "queue-one.txt", in: operationTable) == "Completed",
+              operationState(named: "queue-two.txt", in: operationTable) == "Completed" else { return }
+        if window.attachedSheet != nil {
+            fail("A queued copy opened a completion sheet.", timer: timer)
+            return
+        }
         if !didVerifyQueuedCopies {
             didVerifyQueuedCopies = true
             return
         }
         return
+    }
+
+    private func queueCopy(at row: Int, from table: CommanderTableView, in window: NSWindow) -> Bool {
+        table.onActivate?()
+        window.makeFirstResponder(table)
+        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+        table.keyDown(with: f5Event(for: window))
+        guard let sheet = window.attachedSheet, let content = sheet.contentView,
+              let queue = findView(content, identifier: "transfer-destination-queue", as: NSButton.self),
+              queue.isEnabled else { return false }
+        sendTransferSmokeKey(120, "\u{f705}", to: sheet)
+        return true
     }
 
     private func advancePaneSourcesSmoke(window: NSWindow, panes: [PaneViewController], leftTable: CommanderTableView,
@@ -5839,10 +6115,14 @@ private final class AppKitSmoke {
                 }
                 return
             }
-            rightTable.onActivate?()
-            window.makeFirstResponder(rightTable)
-            rightTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            rightTable.keyDown(with: f5Event(for: window))
+            guard window.attachedSheet == nil else { return }
+            do { try setTransferSmokeConfirmation(true, app: appDelegate) }
+            catch { fail(error.localizedDescription, timer: timer); return }
+            guard queueCopy(at: row, from: rightTable, in: window) else {
+                fail("The Cancel Active fixture did not expose F2 in its destination sheet.", timer: timer); return
+            }
+            do { try setTransferSmokeConfirmation(false, app: appDelegate) }
+            catch { fail(error.localizedDescription, timer: timer); return }
             cancelConflictOperationStartedAt = Date()
             didStartCancelConflict = true
             return
@@ -5877,22 +6157,15 @@ private final class AppKitSmoke {
             didClickCancelActive = true
             return
         }
-        if !didDismissCancelSummary {
+        if !didVerifyCancelledTransfer {
             guard (try? Data(contentsOf: cancelSource)) == Data("source remains".utf8),
-                  (try? Data(contentsOf: cancelDestination)) == Data("destination remains".utf8) else { return }
-            guard let sheet = window.attachedSheet,
-                  containsLabel("Operation cancelled", in: sheet.contentView),
-                  let button = sheet.contentView.flatMap({
-                      findView($0, identifier: "operation-summary-acknowledge", as: NSButton.self)
-                  }) else { return }
-            button.performClick(nil)
-            didDismissCancelSummary = true
-            cancelSummaryDismissedAt = Date()
+                  (try? Data(contentsOf: cancelDestination)) == Data("destination remains".utf8),
+                  !appDelegate.operationPresenter.hasPendingOperations,
+                  window.attachedSheet == nil else { return }
+            didVerifyCancelledTransfer = true
             return
         }
         let terminationSource = targetPath.appendingPathComponent("termination-conflict.txt")
-        guard let cancelSummaryDismissedAt,
-              Date().timeIntervalSince(cancelSummaryDismissedAt) >= 1 else { return }
         guard let localLeft = leftPane.navigation.location.localStandardizedURL else {
             fail("Expected the smoke pane to hold a local location.", timer: timer)
             return
@@ -5966,7 +6239,7 @@ private final class AppKitSmoke {
         let ops = application.windows.first(where: { $0.title == "Operations" })
         let table = ops.flatMap { owner in owner.contentView.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) } }
         let state = operationState(named: "termination-conflict.txt", in: table)
-        guard state == "Running" || state == "Paused" else {
+        guard state == "Foreground" else {
             if state == "Cancelled" {
                 fail("Termination conflict copy was cancelled before its conflict sheet could be tested.", timer: timer)
             }

@@ -58,7 +58,7 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate, NSWindowDel
                                              isRename: isRename, allowsQueue: allowsQueue, prepare: prepare)
         sheet.initialSelection = selection
         let beginsImmediately = window.attachedSheet == nil
-        window.beginTransferSheet(sheet.panel, onF2: allowsQueue ? { [weak sheet] in sheet?.queue(nil) } : nil) {
+        window.beginTransferSheet(sheet.panel, onF2: { [weak sheet] in sheet?.queue(nil) }) {
             sheet.afterDismissal?()
         }
         if beginsImmediately { sheet.selectInitialText() }
@@ -197,6 +197,7 @@ final class TransferProgressSheet: NSObject {
     private let indicator = NSProgressIndicator()
     private let onCancel: () -> Void
     private let onQueue: () -> Void
+    private(set) var isPresented = false
 
     init(onCancel: @escaping () -> Void, onQueue: @escaping () -> Void) {
         self.onCancel = onCancel
@@ -265,17 +266,23 @@ final class TransferProgressSheet: NSObject {
 
     /// Presents the latest snapshot if both the sheet and its host are free. Call again after a conflict ends.
     @discardableResult
-    func present(on window: NSWindow) -> Bool {
-        guard panel.sheetParent == nil, window.attachedSheet == nil else { return false }
+    func present(on window: NSWindow, afterDismissal: (() -> Void)? = nil) -> Bool {
+        guard !isPresented, window.attachedSheet == nil else { return false }
+        isPresented = true
         window.beginTransferSheet(panel, onF2: { [weak self] in self?.queue(nil) }) { [self] in
             indicator.stopAnimation(nil)
+            isPresented = false
+            afterDismissal?()
         }
         if indicator.isIndeterminate { indicator.startAnimation(nil) }
         return true
     }
 
     /// Detaches the sheet for a conflict or to finish presenting progress. Only user input invokes the callbacks.
-    func dismiss() { panel.sheetParent?.endSheet(panel) }
+    func dismiss() {
+        guard let parent = panel.sheetParent, parent.attachedSheet === panel else { return }
+        parent.endSheet(panel)
+    }
 
     @objc private func cancel(_ sender: Any?) { onCancel() }
     @objc private func queue(_ sender: Any?) { onQueue() }
@@ -287,22 +294,20 @@ private var transferQueueTitle: String {
 }
 
 private extension NSWindow {
-    func beginTransferSheet(_ sheet: NSWindow, onF2: (() -> Void)?, completion: @escaping () -> Void) {
+    func beginTransferSheet(_ sheet: NSWindow, onF2: @escaping () -> Void, completion: @escaping () -> Void) {
         // Intercept before the main menu's F2 Rename equivalent, including events addressed to the sheet's parent.
-        let monitor = onF2.flatMap { action in
-            NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak sheet] event in
-                guard event.keyCode == 120, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else {
-                    return event
-                }
-                let handled = MainActor.assumeIsolated {
-                    let target = event.window ?? NSApp.keyWindow
-                    guard let sheet, let parent = sheet.sheetParent, parent.attachedSheet === sheet,
-                          sheet.attachedSheet == nil, target === sheet || target === parent else { return false }
-                    if !event.isARepeat { action() }
-                    return true
-                }
-                return handled ? nil : event
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak sheet] event in
+            guard event.keyCode == 120, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else {
+                return event
             }
+            let handled = MainActor.assumeIsolated {
+                let target = event.window ?? NSApp.keyWindow
+                guard let sheet, let parent = sheet.sheetParent, parent.attachedSheet === sheet,
+                      sheet.attachedSheet == nil, target === sheet || target === parent else { return false }
+                if !event.isARepeat { onF2() }
+                return true
+            }
+            return handled ? nil : event
         }
         beginSheet(sheet) { _ in
             if let monitor { NSEvent.removeMonitor(monitor) }

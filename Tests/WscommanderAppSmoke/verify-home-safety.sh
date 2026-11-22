@@ -21,7 +21,7 @@ if [[ $# -eq 3 ]]; then
       phase_args=(--phase "$3")
       phase_requested=1
       ;;
-    interactive-rename)
+    interactive-rename|transfer-handoff)
       phase_args=(--phase "$3")
       phase_requested=1
       ;;

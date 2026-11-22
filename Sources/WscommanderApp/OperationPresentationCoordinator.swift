@@ -52,6 +52,7 @@ final class OperationPresentationCoordinator {
     private struct PendingReport {
         let report: OperationReport
         let context: OperationContext
+        let summary: OperationSummary?
     }
 
     private let presenter: any OperationSummaryPresenting
@@ -61,6 +62,7 @@ final class OperationPresentationCoordinator {
     private var presentingSheet = false
 
     var isPresenting: Bool { presentingSheet }
+    var hasPendingReports: Bool { !fileReports.isEmpty || !paneReports.isEmpty }
 
     init() {
         presenter = AppKitOperationSummaryPresenter()
@@ -70,9 +72,9 @@ final class OperationPresentationCoordinator {
         self.presenter = presenter
     }
 
-    func accept(_ report: OperationReport, context: OperationContext) {
+    func accept(_ report: OperationReport, context: OperationContext, summary: OperationSummary? = nil) {
         guard !isStopped else { return }
-        let pending = PendingReport(report: report, context: context)
+        let pending = PendingReport(report: report, context: context, summary: summary)
         switch report {
         case .file:
             fileReports.append(pending)
@@ -81,7 +83,7 @@ final class OperationPresentationCoordinator {
         }
     }
 
-    func presentNext(in window: NSWindow) {
+    func presentNext(in window: NSWindow, advance: (() -> Void)? = nil) {
         guard !isStopped, !presentingSheet, window.attachedSheet == nil else { return }
         let pending: PendingReport
         if !paneReports.isEmpty {
@@ -93,11 +95,13 @@ final class OperationPresentationCoordinator {
         }
 
         presentingSheet = true
-        presenter.present(Self.summary(for: pending.report), in: window) { [weak self, weak window] in
+        presenter.present(pending.summary ?? Self.summary(for: pending.report), in: window) { [weak self, weak window] in
             guard let self else { return }
             self.presentingSheet = false
             pending.context.afterDismissal?()
-            guard !self.isStopped, let window else { return }
+            guard !self.isStopped else { return }
+            if let advance { advance(); return }
+            guard let window else { return }
             DispatchQueue.main.async { [weak self, weak window] in
                 guard let self, let window else { return }
                 self.presentNext(in: window)
@@ -111,7 +115,7 @@ final class OperationPresentationCoordinator {
         fileReports.removeAll()
     }
 
-    private static func summary(for report: OperationReport) -> OperationSummary {
+    static func summary(for report: OperationReport) -> OperationSummary {
         switch report {
         case .file(let report):
             let lines = report.items.map { result -> String in

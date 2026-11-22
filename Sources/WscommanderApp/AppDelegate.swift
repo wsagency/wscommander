@@ -42,7 +42,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     var operationPresenter = FileOperationPresenter()
     private(set) var automationController: AutomationController?
     var trashCapabilityProvider: any TrashCapabilityProviding = SystemTrashCapabilityProvider()
-    private var operationPresentationCoordinator = OperationPresentationCoordinator()
     var showHiddenFiles = false
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
@@ -286,16 +285,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return .terminateCancel
         }
         persistWorkspace()
-        guard operationPresenter.hasPendingOperations else {
-            NestedArchiveCache.cleanupSession()
-            return .terminateNow
-        }
+        guard !isTerminating else { return .terminateLater }
         isTerminating = true
-        operationPresentationCoordinator.stopPresentation()
-        operationPresenter.cancelOperationsForTermination {
+        operationPresenter.cancelOperationsForTermination(in: window) {
             NestedArchiveCache.cleanupSession()
-            NSApplication.shared.reply(toApplicationShouldTerminate: true)
+            sender.reply(toApplicationShouldTerminate: true)
         }
+        automationController?.stop()
         return .terminateLater
     }
 
@@ -305,7 +301,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
     func windowDidEndSheet(_ notification: Notification) {
         guard notification.object as? NSWindow === window else { return }
-        operationPresentationCoordinator.presentNext(in: window)
+        operationPresenter.scheduleSheetPresentation()
     }
 
     func windowDidMove(_ notification: Notification) { schedulePersistence() }
@@ -1527,18 +1523,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func copySelection() {
+        guard !isTerminating else { return }
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to copy.")); return }
         if promptForTransferDestination(.copy, entries: selected) { return }
-        run(PaneOperation.copy(selected.map(\.reference), to: otherPane.navigation.location))
+        runUserTransfer(.copy(selected.map(\.reference), to: otherPane.navigation.location), from: activePane)
     }
 
     func moveSelection() {
+        guard !isTerminating else { return }
         guard activePane.currentCapabilities.contains(.write) else { activePane.setStatus(String(localized: "This location is read-only.")); return }
         let selected = activePane.selectedEntries
         guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to move.")); return }
         if promptForTransferDestination(.move, entries: selected) { return }
-        run(PaneOperation.move(selected.map(\.reference), to: otherPane.navigation.location))
+        runUserTransfer(.move(selected.map(\.reference), to: otherPane.navigation.location), from: activePane)
     }
 
     /// Shows the F5/F6 destination sheet for local-to-local transfers; returns `false` to transfer to the other pane directly.
@@ -1559,28 +1557,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 : String.localizedStringWithFormat(String(localized: "Move/Rename %1$lld items to:"), Int64(entries.count))
         }
         let text = otherFolder.path.hasSuffix("/") ? otherFolder.path : otherFolder.path + "/"
-        presentTransferDestination(
-            kind, sources: sources, from: folder, message: message,
-            confirmTitle: kind == .copy ? String(localized: "Copy") : String(localized: "Move"),
-            text: text, selection: NSRange(location: 0, length: (text as NSString).length)
+        let sourcePane = activePane
+        TransferDestinationSheet.present(
+            on: window, message: message, confirmTitle: kind == .copy ? String(localized: "Copy") : String(localized: "Move"),
+            text: text, selection: NSRange(location: 0, length: (text as NSString).length),
+            resolve: { input in
+                try TransferDestinationResolver.resolve(
+                    input, sources: sources, relativeTo: folder, homeDirectory: URL(fileURLWithPath: NSHomeDirectory())
+                )
+            },
+            submit: { [weak self, weak sourcePane] destination, action in
+                guard let sourcePane else { return }
+                let operation = TransferDestinationResolver.operation(kind, sources: sources, destination: destination)
+                self?.runUserTransfer(operation, action: action, from: sourcePane)
+            }
         )
         return true
     }
 
-    private func presentTransferDestination(_ kind: PaneOperationKind, sources: [URL], from folder: URL, message: String,
-                                            confirmTitle: String, text: String, selection: NSRange) {
-        TransferDestinationSheet.present(on: window, message: message, confirmTitle: confirmTitle, text: text,
-                                         selection: selection) { [weak self] input in
-            guard let self else { return nil }
-            do {
-                let destination = try TransferDestinationResolver.resolve(
-                    input, sources: sources, relativeTo: folder, homeDirectory: URL(fileURLWithPath: NSHomeDirectory())
-                )
-                self.run(TransferDestinationResolver.operation(kind, sources: sources, destination: destination))
-                return nil
-            } catch {
-                return error.localizedDescription
-            }
+    private func runUserTransfer(_ operation: PaneOperation, action: TransferDestinationSheet.Action = .confirm,
+                                 from sourcePane: PaneViewController) {
+        guard !isTerminating else { return }
+        let operation = operation.withSettings(settingsCoordinator.settings.operations)
+        operationPresenter.runUserTransfer(operation, action: action, in: window,
+            onStatus: { [weak sourcePane] in sourcePane?.setStatus($0) }
+        ) { [weak self, weak sourcePane] report, presentsSummary in
+            self?.finishPaneOperation(report, presentsSummary: presentsSummary, statusPane: sourcePane)
         }
     }
     private struct ClipboardPayload: Codable {
@@ -1951,8 +1953,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         } else if case .failed(let message) = item.outcome {
             origin?.setStatus(message)
         }
-        operationPresentationCoordinator.accept(.pane(report), context: OperationContext())
-        operationPresentationCoordinator.presentNext(in: window)
+        operationPresenter.presentSummary(.pane(report), in: window)
     }
 
     @objc private func selectGroupMenu(_ sender: Any?) { promptForGroupSelection(selecting: true) }
@@ -2175,7 +2176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         case .archive(_, let path), .remote(_, let path): (path as NSString).lastPathComponent
         }
     }
-    /// `presentsSummary: false` (automation API operations) reports through the pane status only.
+    /// `presentsSummary: false` keeps the automation API operation's completion off the sheet queue.
     /// `mayStart` (automation API operations) is asked again before the queue starts the operation,
     /// and `authority` before each later change the running operation makes.
     func run(_ operation: PaneOperation, presentsSummary: Bool = true, mayStart: (@Sendable () -> Bool)? = nil,
@@ -2183,54 +2184,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
              afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
         let operation = operation.withSettings(settingsCoordinator.settings.operations)
         operationPresenter.run(operation, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
-            guard let self else { return }
-            refreshPanes(afterAutomationOperation: authority != nil)
-            afterRefresh?(report)
-            let failures = report.items.filter {
-                if case .failed = $0.outcome { return true }
-                if case .unsupported = $0.outcome { return true }
-                return false
-            }.count
-            if failures > 0 { ApplicationLog.record("A pane operation failed or was unsupported.", level: .errors) }
-            let cancelled = report.wasCancelled || report.items.contains { $0.outcome == .cancelled }
-            let firstIssue = report.items.compactMap { item -> String? in
-                switch item.outcome {
-                case .failed(let message), .unsupported(let message): message
-                default: nil
-                }
-            }.first
-            if presentsSummary, let unsupported = report.items.compactMap({ item -> String? in
-                if case .unsupported(let message) = item.outcome { return message }
-                return nil
-            }).first {
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = String(localized: "Unsupported operation")
-                alert.informativeText = unsupported
-                alert.addButton(withTitle: String(localized: "OK"))
-                alert.beginSheetModal(for: window)
-                return
-            }
-            activePane.setStatus(cancelled ? String(localized: "Operation cancelled.", comment: "Pane status after a pane operation.") : (failures > 0 ? firstIssue ?? String(localized: "Operation finished with issues.", comment: "Pane status after a pane operation.") : String(localized: "Operation complete.", comment: "Pane status after a pane operation.")))
-            if presentsSummary, !isTerminating {
-                operationPresentationCoordinator.accept(.pane(report), context: OperationContext())
-                operationPresentationCoordinator.presentNext(in: window)
-            }
+            self?.finishPaneOperation(report, presentsSummary: presentsSummary, afterAutomationOperation: authority != nil,
+                                      afterRefresh: afterRefresh)
         }
     }
 
+    private func finishPaneOperation(_ report: PaneOperationReport, presentsSummary: Bool,
+                                     afterAutomationOperation: Bool = false, statusPane: PaneViewController? = nil,
+                                     afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
+        if !isTerminating { refreshPanes(afterAutomationOperation: afterAutomationOperation) }
+        afterRefresh?(report)
+        guard !isTerminating else { return }
+        if report.items.contains(where: {
+            switch $0.outcome {
+            case .failed, .unsupported: true
+            default: false
+            }
+        }) { ApplicationLog.record("A pane operation failed or was unsupported.", level: .errors) }
+        let cancelled = report.wasCancelled || report.items.contains { $0.outcome == .cancelled }
+        let firstIssue = report.items.lazy.compactMap { item -> String? in
+            switch item.outcome {
+            case .failed(let message), .unsupported(let message), .copied(let message): message
+            default: nil
+            }
+        }.first
+        (statusPane ?? activePane).setStatus(cancelled
+            ? String(localized: "Operation cancelled.", comment: "Pane status after a pane operation.")
+            : firstIssue ?? String(localized: "Operation complete.", comment: "Pane status after a pane operation."))
+        if presentsSummary {
+            let unsupported = report.items.lazy.compactMap { item -> String? in
+                if case .unsupported(let message) = item.outcome { return message }
+                return nil
+            }.first
+            let summary = unsupported.map {
+                OperationSummary(alertStyle: .warning, messageText: String(localized: "Unsupported operation"), informativeText: $0)
+            }
+            operationPresenter.presentSummary(.pane(report), in: window, summary: summary)
+        }
+    }
 
     func run(_ operation: FileOperation, id: UUID = UUID(), presentsSummary: Bool = true,
              mayStart: (@Sendable () -> Bool)? = nil, authority: OperationAuthority? = nil,
              afterRefresh: (() -> Void)? = nil, onReport: ((FileOperationReport) -> Void)? = nil) {
         operationPresenter.run(operation, id: id, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
             guard let self else { return }
-            refreshPanes(afterAutomationOperation: authority != nil)
+            if !isTerminating { refreshPanes(afterAutomationOperation: authority != nil) }
             afterRefresh?()
             onReport?(report)
             if presentsSummary, !isTerminating {
-                operationPresentationCoordinator.accept(.file(report), context: OperationContext())
-                operationPresentationCoordinator.presentNext(in: window)
+                operationPresenter.presentSummary(.file(report), in: window)
             }
         }
     }
