@@ -101,10 +101,17 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
         editor?.showWindow(nil)
     }
 
-    func configure() {
-        editor = HotlistEditorWindowController(store: store)
-        editor?.onSaved = { [weak self] in self?.reload() }
-        editor?.showWindow(nil)
+    func configure(centeredOn parentWindow: NSWindow?) {
+        if let window = editor?.window, window.isVisible {
+            WindowCentering.center(window, on: parentWindow)
+            window.makeKeyAndOrderFront(nil)
+            return
+        }
+        let controller = HotlistEditorWindowController(store: store)
+        controller.onSaved = { [weak self] in self?.reload() }
+        editor = controller
+        controller.showWindow(nil)
+        WindowCentering.center(controller.window, on: parentWindow)
     }
 }
 
