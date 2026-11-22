@@ -2270,6 +2270,7 @@ public struct LocalFileOperations: FileOperations {
     }
 
     @TaskLocal static var interactiveRenameSystem = InteractiveRenameSystem.darwin
+    private static let smbReservationMode: mode_t = 0o600
 
     private func exclusiveMoveError(_ source: URL, to destination: URL, from: Int32?, to: Int32?,
                                     interactive: InteractiveRenameSource?) -> Int32 {
@@ -2346,7 +2347,8 @@ public struct LocalFileOperations: FileOperations {
     private func renameUsingSMBReservation(_ source: URL, to destination: URL, in directory: Int32,
                                           validateSource: () throws -> Void) throws {
         let name = destination.lastPathComponent
-        let descriptor = Darwin.openat(directory, name, O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let descriptor = Darwin.openat(directory, name, O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                       Self.smbReservationMode)
         guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
         defer { _ = Darwin.close(descriptor) }
 
@@ -2361,14 +2363,13 @@ public struct LocalFileOperations: FileOperations {
         let marker = Array("WS Commander rename reservation \(UUID().uuidString)\n".utf8)
         let opened: stat
         let emptyPath: stat
-        let initialACL: Data?
         do {
             let empty = try readCreatingHandle()
             guard isSMBReservation(empty, size: 0),
-                  !hasCopyableExtendedAttributes(descriptor, unsupportedIsEmpty: true) else {
+                  !hasCopyableExtendedAttributes(descriptor, unsupportedIsEmpty: true),
+                  try smbReservationHasNoACL(descriptor, at: destination) else {
                 throw InteractiveRenameError.destinationChanged
             }
-            initialACL = try smbReservationACL(descriptor, at: destination)
             emptyPath = try fileStat(destination, in: directory)
             guard sameIdentity(emptyPath, empty), isSMBReservation(emptyPath, size: 0),
                   sameSMBReservation(try readCreatingHandle(), empty) else {
@@ -2385,7 +2386,7 @@ public struct LocalFileOperations: FileOperations {
             // match the freshly created file before accepting a new version.
             guard isSMBReservation(opened, size: marker.count), sameSMBReservationMetadata(opened, empty),
                   !hasCopyableExtendedAttributes(descriptor, unsupportedIsEmpty: true),
-                  try smbReservationACL(descriptor, at: destination) == initialACL else {
+                  try smbReservationHasNoACL(descriptor, at: destination) else {
                 throw InteractiveRenameError.destinationChanged
             }
         } catch {
@@ -2412,7 +2413,7 @@ public struct LocalFileOperations: FileOperations {
             var afterRead = stat()
             guard size == marker.count, contents == marker,
                   !hasCopyableExtendedAttributes(namedDescriptor, unsupportedIsEmpty: true),
-                  try smbReservationACL(namedDescriptor, at: destination) == initialACL,
+                  try smbReservationHasNoACL(namedDescriptor, at: destination),
                   Darwin.fstat(namedDescriptor, &afterRead) == 0,
                   sameSMBReservation(afterRead, info) else { throw InteractiveRenameError.destinationChanged }
             return afterRead
@@ -2462,7 +2463,11 @@ public struct LocalFileOperations: FileOperations {
     }
 
     private func isSMBReservation(_ info: stat, size: Int) -> Bool {
-        EntryVersion(info: info).isRegularFile && info.st_ino != 0 && info.st_size == size && info.st_nlink == 1
+        // A umask or SMB mode mapping can narrow the requested permissions. Additional
+        // bits cannot be vouched for as part of the private reservation we created.
+        let unexpectedMode = info.st_mode & 0o7777 & ~Self.smbReservationMode
+        return unexpectedMode == 0 && EntryVersion(info: info).isRegularFile
+            && info.st_ino != 0 && info.st_size == size && info.st_nlink == 1
     }
 
     private func sameSMBReservation(_ current: stat, _ expected: stat) -> Bool {
@@ -2475,19 +2480,26 @@ public struct LocalFileOperations: FileOperations {
             && current.st_uid == expected.st_uid && current.st_gid == expected.st_gid && current.st_flags == expected.st_flags
     }
 
-    private func smbReservationACL(_ descriptor: Int32, at url: URL) throws -> Data? {
+    private func smbReservationHasNoACL(_ descriptor: Int32, at url: URL) throws -> Bool {
         guard let acl = Darwin.acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
             let code = errno
-            if code == ENOENT || code == ENOTSUP || code == EOPNOTSUPP { return nil }
+            if code == ENOENT || code == ENOTSUP || code == EOPNOTSUPP { return true }
             throw CorePOSIXError(code: code, path: url.path)
         }
         defer { Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
-        let size = Darwin.acl_size(acl)
-        guard size >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
-        var value = Data(count: size)
-        let copied = value.withUnsafeMutableBytes { Darwin.acl_copy_ext($0.baseAddress, acl, $0.count) }
-        guard copied >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
-        return value
+        // SMB can expose inherited or translated ACL entries on a new file. The
+        // first snapshot cannot establish that those entries came from the create.
+        var entry: acl_entry_t?
+        if Darwin.acl_get_entry(acl, ACL_FIRST_ENTRY.rawValue, &entry) == 0 { return false }
+        guard errno == EINVAL, Darwin.acl_valid(acl) == 0 else {
+            throw CorePOSIXError(code: errno, path: url.path)
+        }
+        var flags: acl_flagset_t?
+        guard Darwin.acl_get_flagset_np(UnsafeMutableRawPointer(acl), &flags) == 0, let flags else {
+            throw CorePOSIXError(code: errno, path: url.path)
+        }
+        return Darwin.acl_get_flag_np(flags, ACL_FLAG_DEFER_INHERIT) == 0
+            && Darwin.acl_get_flag_np(flags, ACL_FLAG_NO_INHERIT) == 0
     }
 
     private func renameExclusive(_ source: URL, to destination: URL, in directory: Int32? = nil,

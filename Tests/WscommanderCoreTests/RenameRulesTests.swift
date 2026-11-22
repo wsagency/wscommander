@@ -60,7 +60,7 @@ final class RenameRulesTests: XCTestCase {
                     info.st_birthtimespec.tv_nsec ^= 1
                     info.st_mtimespec.tv_nsec ^= 1
                     info.st_ctimespec.tv_sec -= 1
-                    info.st_mode ^= mode_t(S_IRGRP)
+                    info.st_mode ^= mode_t(S_IWUSR)
                 }
                 return result
             })
@@ -178,6 +178,74 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(contents.removeValue(forKey: target.lastPathComponent)).hasPrefix("WS Commander rename reservation "))
         XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "target"])
         XCTAssertEqual(Darwin.getxattr(target.path, "com.wsagency.rename-fixture", nil, 0, 0, XATTR_NOFOLLOW), 1)
+    }
+
+    func testMountedSMBReservationRequiresACompatiblePrivateModeBeforeFirstSnapshot() async throws {
+        for (mode, shouldSucceed) in [(mode_t(0o640), false), (mode_t(0o400), true)] {
+            let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-initial-mode-\(mode)")
+            let target = folder.appendingPathComponent("new.srt")
+            let needsChange = OSAllocatedUnfairLock(initialState: true)
+            let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { directory, from, to, flags in
+                if flags == 0 && !shouldSucceed { XCTFail("A broader reservation mode must prevent native rename.") }
+                return Self.simulatedSMBRename(directory, from, to, flags)
+            }, readReservation: { descriptor, info in
+                needsChange.withLock { needsChange in
+                    if needsChange { XCTAssertEqual(Darwin.fchmod(descriptor, mode), 0) }
+                    needsChange = false
+                }
+                return Darwin.fstat(descriptor, &info)
+            })
+            let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system)
+            if shouldSucceed {
+                XCTAssertTrue(report.succeeded, "\(report.items)")
+                XCTAssertEqual(try tree(folder), ["dst.txt": "target", "new.srt": "source"])
+            } else {
+                guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+                XCTAssertTrue(message.contains(target.path), message)
+                XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": ""])
+                var info = stat()
+                XCTAssertEqual(Darwin.lstat(target.path, &info), 0)
+                XCTAssertEqual(info.st_mode & 0o7777, mode)
+            }
+        }
+    }
+
+    func testMountedSMBReservationPreservesAnACLPresentBeforeFirstSnapshot() async throws {
+        for inherited in [false, true] {
+            let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-initial-acl-\(inherited)")
+            let target = folder.appendingPathComponent("new.srt")
+            if inherited {
+                _ = try ProcessGroupRunner.run(executable: "/bin/chmod",
+                                               arguments: ["+a", "everyone allow read,file_inherit", folder.path])
+            }
+            let needsChange = OSAllocatedUnfairLock(initialState: !inherited)
+            let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { _, _, _, flags in
+                if flags == 0 { XCTFail("An ACL present on the reservation must prevent native rename.") }
+                return ENOTSUP
+            }, readReservation: { descriptor, info in
+                needsChange.withLock { needsChange in
+                    if needsChange {
+                        do {
+                            _ = try ProcessGroupRunner.run(executable: "/bin/chmod",
+                                                           arguments: ["+a", "everyone allow read", target.path])
+                        } catch { XCTFail("Could not add the fixture ACL: \(error)") }
+                    }
+                    needsChange = false
+                }
+                return Darwin.fstat(descriptor, &info)
+            })
+            let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system)
+            guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+            XCTAssertTrue(message.contains(target.path), message)
+            XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": ""])
+            let acl = try XCTUnwrap(Darwin.acl_get_file(target.path, ACL_TYPE_EXTENDED))
+            defer { Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
+            var first: acl_entry_t?
+            XCTAssertEqual(Darwin.acl_get_entry(acl, ACL_FIRST_ENTRY.rawValue, &first), 0)
+            var flags: acl_flagset_t?
+            XCTAssertEqual(Darwin.acl_get_flagset_np(UnsafeMutableRawPointer(try XCTUnwrap(first)), &flags), 0)
+            XCTAssertEqual(Darwin.acl_get_flag_np(try XCTUnwrap(flags), ACL_ENTRY_INHERITED), inherited ? 1 : 0)
+        }
     }
 
     func testMountedSMBReservationProtectsReplacementAfterMarkerReaderCloses() async throws {
