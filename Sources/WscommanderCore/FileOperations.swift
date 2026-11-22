@@ -1214,6 +1214,11 @@ public struct LocalFileOperations: FileOperations {
         fileprivate let info: stat
         var isRegularFile: Bool { info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) }
         func matches(_ other: Self) -> Bool { sameContentVersion(info, other.info) }
+        func matchesIdentity(_ other: Self) -> Bool {
+            sameIdentity(info, other.info)
+                && info.st_birthtimespec.tv_sec == other.info.st_birthtimespec.tv_sec
+                && info.st_birthtimespec.tv_nsec == other.info.st_birthtimespec.tv_nsec
+        }
     }
 
     /// The entry that has the name now, without following a symbolic link; nil when the name is free.

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum PaneLocation: Codable, Equatable, Sendable, Hashable {
     case local(URL)
@@ -373,9 +374,11 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
 public actor RemotePaneSessionRegistry {
     private var sessions: [String: RemotePaneSession] = [:]
     private var states: [String: PaneConnectionState] = [:]
-    /// Profiles the user disconnected; listings and operations do not reopen them until an explicit connect.
-    private var disconnectedProfiles: Set<String> = []
-    private var disconnectEpochs: [String: Int] = [:]
+    private struct Generation: Sendable {
+        var epoch = 0
+        var canLookUp = true
+    }
+    private let generations = OSAllocatedUnfairLock(initialState: [String: Generation]())
     /// The in-flight session creation per profile, shared by every lookup that arrives while it runs.
     private var creations: [String: PendingCreation] = [:]
     private var nextCreationID = 0
@@ -388,15 +391,37 @@ public actor RemotePaneSessionRegistry {
     private var creationWaiters: [Int: [Int: CheckedContinuation<any RemoteFileSystem, Error>]] = [:]
     private var nextWaiterID = 0
     public init() {}
+
+    /// The generation a starting transfer is allowed to use, even if it first needs the
+    /// transport after a conflict or a handoff. Nil while an explicit Connect is required.
+    nonisolated func generation(for profileID: String) -> Int? {
+        generations.withLock {
+            let generation = $0[profileID, default: Generation()]
+            return generation.canLookUp ? generation.epoch : nil
+        }
+    }
+
+    private func invalidateGeneration(for profileID: String) {
+        generations.withLock {
+            $0[profileID, default: Generation()].epoch += 1
+            $0[profileID, default: Generation()].canLookUp = false
+        }
+    }
     /// Returns the profile's session, creating one lazily unless the profile was explicitly disconnected,
     /// its last Connect failed, or a Connect is under way. Only `connect` lifts that, and only when it got in.
     /// The returned session is valid until the next disconnect of the profile; callers may hold it across awaits.
     /// Concurrent lookups share one creation, so a profile has at most one session per connection generation.
     public func session(profileID: String, profile: RemoteConnectionProfile,
                         factory: @escaping RemotePaneLocationProvider.FileSystemFactory) async throws -> any RemoteFileSystem {
-        guard !disconnectedProfiles.contains(profileID) else { throw Self.disconnectedError }
+        try await session(profileID: profileID, profile: profile, factory: factory, requiring: nil)
+    }
+
+    func session(profileID: String, profile: RemoteConnectionProfile, factory: @escaping RemotePaneLocationProvider.FileSystemFactory,
+                 requiring generation: Int?) async throws -> any RemoteFileSystem {
+        guard let epoch = self.generation(for: profileID), generation == nil || generation == epoch else {
+            throw Self.disconnectedError
+        }
         if let session = sessions[profileID] { return session }
-        let epoch = disconnectEpochs[profileID, default: 0]
         let creationID: Int
         if let pending = creations[profileID], pending.epoch == epoch {
             creationID = pending.id
@@ -445,7 +470,7 @@ public actor RemotePaneSessionRegistry {
                         factory: @escaping RemotePaneLocationProvider.FileSystemFactory) async throws {
         // A session that is there, or that a lookup is creating, is other work's: the listing
         // goes through it. One that was there before this Connect stays when the listing fails.
-        if !disconnectedProfiles.contains(profileID), sessions[profileID] != nil || creations[profileID] != nil {
+        if generation(for: profileID) != nil, sessions[profileID] != nil || creations[profileID] != nil {
             let hadSession = sessions[profileID] != nil
             let session = try await session(profileID: profileID, profile: profile, factory: factory)
             do {
@@ -460,7 +485,7 @@ public actor RemotePaneSessionRegistry {
         let attempt = nextConnectID
         connecting[profileID]?.session?.invalidate()
         connecting[profileID] = ConnectAttempt(id: attempt)
-        disconnectedProfiles.insert(profileID)
+        invalidateGeneration(for: profileID)
         states[profileID] = .connecting
         var made: RemotePaneSession?
         do {
@@ -471,9 +496,9 @@ public actor RemotePaneSessionRegistry {
             _ = try await session.list(path: profile.initialPath)
             guard connecting[profileID]?.id == attempt else { throw Self.disconnectedError }
             connecting[profileID] = nil
-            disconnectedProfiles.remove(profileID)
             sessions[profileID] = session
             states[profileID] = .connected
+            generations.withLock { $0[profileID, default: Generation()].canLookUp = true }
         } catch {
             if connecting[profileID]?.id == attempt {
                 connecting[profileID] = nil
@@ -489,8 +514,7 @@ public actor RemotePaneSessionRegistry {
     private func connectFailed(profileID: String, session: RemotePaneSession, error: Error) async {
         if sessions[profileID] === session {
             sessions[profileID] = nil
-            disconnectedProfiles.insert(profileID)
-            disconnectEpochs[profileID, default: 0] += 1
+            invalidateGeneration(for: profileID)
             states[profileID] = .failed(error.localizedDescription)
         }
         session.invalidate()
@@ -512,12 +536,12 @@ public actor RemotePaneSessionRegistry {
         do { fileSystem = try await factory(profile) }
         catch {
             if creations[profileID]?.id == creationID { creations[profileID] = nil }
-            if disconnectEpochs[profileID, default: 0] == epoch { states[profileID] = .failed(error.localizedDescription) }
+            if generation(for: profileID) == epoch { states[profileID] = .failed(error.localizedDescription) }
             throw error
         }
         if creations[profileID]?.id == creationID { creations[profileID] = nil }
         // A disconnect that ran while the factory was suspended wins over this creation.
-        guard disconnectEpochs[profileID, default: 0] == epoch else {
+        guard generation(for: profileID) == epoch else {
             await fileSystem.disconnect()
             throw Self.disconnectedError
         }
@@ -543,8 +567,7 @@ public actor RemotePaneSessionRegistry {
         // A Connect under way is overtaken: its session takes no further call, and that Connect closes it.
         connecting.removeValue(forKey: profileID)?.session?.invalidate()
         states[profileID] = .disconnected
-        disconnectedProfiles.insert(profileID)
-        disconnectEpochs[profileID, default: 0] += 1
+        invalidateGeneration(for: profileID)
         await session?.closeWhenIdle()
     }
     static var disconnectedError: RemoteFileSystemError {

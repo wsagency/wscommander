@@ -49,27 +49,43 @@ public struct FileOperationQueueSnapshot: Sendable {
     public let progress: FileOperationProgress
 }
 
-/// One start order shared by several serial queues. A confirmed interactive rename can run
-/// alongside their head when the paths and remote profiles are disjoint.
+/// A shared FIFO and the active claims of background work, a foreground transfer, and an
+/// interactive rename. Work in different slots must use disjoint paths and remote profiles.
 public final class OperationAdmissionOrder: @unchecked Sendable {
     private let lock = NSLock()
     private var order: [UUID] = []
-    private var active: (id: UUID, scope: AdmittedOperation.Scope)?
+    private struct Claim {
+        let id: UUID
+        let scope: AdmittedOperation.Scope
+    }
+    private var active: Claim?
+    private var foreground: Claim?
     private var interactiveRename: (id: UUID, access: AdmittedOperation.RenameAccess)?
     private var observers: [@Sendable () -> Void] = []
+    private var frozen = false
 
     public init() {}
 
-    func register(_ id: UUID) {
-        lock.lock()
-        order.append(id)
-        lock.unlock()
+    /// Freezes admission across all participating queues and interactive rename. Started work
+    /// keeps its claim until it stops. Call the queues' `shutdown()` to cancel and drain it.
+    public func freeze() { lock.withLock { frozen = true } }
+
+    /// The one job addressed by Cancel Active, across pane operations and Trash.
+    public var activeBackgroundID: UUID? { lock.withLock { active?.id } }
+
+    var isFrozen: Bool { lock.withLock { frozen } }
+    var nextBackgroundID: UUID? { lock.withLock { order.first } }
+
+    func register(_ id: UUID) -> Bool {
+        lock.withLock {
+            guard !frozen else { return false }
+            order.append(id)
+            return true
+        }
     }
 
     func mayStart(_ id: UUID) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return order.first == id
+        lock.withLock { !frozen && order.first == id && active == nil }
     }
 
     func start(_ id: UUID, operation: AdmittedOperation) -> Bool {
@@ -77,18 +93,54 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
         // the lock, then check and record admission together before beginning any writes.
         let scope = operation.scope
         return lock.withLock {
-            guard order.first == id, active == nil else { return false }
+            guard !frozen, order.first == id, active == nil else { return false }
+            if let foreground, scope.overlaps(foreground.scope) { return false }
             if let interactiveRename, scope.conflict(with: interactiveRename.access) != nil { return false }
-            active = (id, scope)
+            active = Claim(id: id, scope: scope)
             return true
         }
+    }
+
+    func startForeground(_ id: UUID, scope: AdmittedOperation.Scope) -> ForegroundTransferStartResult {
+        lock.withLock {
+            guard !frozen else { return .stopped }
+            guard foreground == nil else { return .busy }
+            if let active, scope.overlaps(active.scope) { return .overlap }
+            if let interactiveRename, scope.conflict(with: interactiveRename.access) != nil { return .overlap }
+            foreground = Claim(id: id, scope: scope)
+            return .started
+        }
+    }
+
+    func handoffForeground(_ id: UUID, canAdopt: Bool) -> ForegroundTransferHandoffResult {
+        lock.withLock {
+            guard !frozen else { return .stopped }
+            guard let foreground, foreground.id == id else { return .ineligible }
+            order.append(id)
+            guard canAdopt, active == nil, order.first == id else { return .finishingCurrentItem }
+            active = foreground
+            self.foreground = nil
+            return .backgroundRunning
+        }
+    }
+
+    /// The handoff has its place in line; give up only its active foreground claim.
+    func parkForeground(_ id: UUID) {
+        let observers = lock.withLock {
+            guard foreground?.id == id else { return [@Sendable () -> Void]() }
+            foreground = nil
+            return self.observers
+        }
+        observers.forEach { $0() }
     }
 
     func beginInteractiveRename(_ id: UUID, source: PaneEntryReference, name: String) throws {
         let access = AdmittedOperation.RenameAccess(source: source, newName: name)
         try lock.withLock {
+            guard !frozen else { throw CancellationError() }
             guard interactiveRename == nil else { throw InteractiveRenameError.renameInProgress }
             if let conflict = active?.scope.conflict(with: access) { throw conflict }
+            if let conflict = foreground?.scope.conflict(with: access) { throw conflict }
             interactiveRename = (id, access)
         }
     }
@@ -96,8 +148,9 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
     /// Releases an operation's place; the participating queues re-check their head.
     func release(_ id: UUID) {
         lock.lock()
-        let wasRegistered = order.contains(id) || interactiveRename?.id == id
+        let wasRegistered = order.contains(id) || interactiveRename?.id == id || foreground?.id == id
         if active?.id == id { active = nil }
+        if foreground?.id == id { foreground = nil }
         if interactiveRename?.id == id { interactiveRename = nil }
         order.removeAll { $0 == id }
         let observers = self.observers
@@ -288,7 +341,7 @@ public actor FileOperationQueue {
     private var discardCompletedWhenFinished = false
     private var terminalWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private let clock: @Sendable () -> TimeInterval
-    private let admission: OperationAdmissionOrder?
+    private let admission: OperationAdmissionOrder
     private var observesAdmission = false
     private let onOperationWithdrawn: @Sendable (UUID) -> Void
 
@@ -305,7 +358,7 @@ public actor FileOperationQueue {
         self.operations = operations
         self.resolveConflict = resolveConflict
         self.clock = clock
-        self.admission = admission
+        self.admission = admission ?? OperationAdmissionOrder()
         self.typedQueue = nil
         self.onOperationWithdrawn = onOperationWithdrawn
     }
@@ -321,7 +374,8 @@ public actor FileOperationQueue {
         self.operations = LocalFileOperations()
         self.resolveConflict = { _ in .cancelRemaining }
         self.clock = clock
-        self.admission = nil
+        let admission = admission ?? OperationAdmissionOrder()
+        self.admission = admission
         self.onOperationWithdrawn = { _ in }
         self.typedQueue = PaneOperationQueue(executor: paneOperations, resolveConflict: resolveConflict,
                                              confirmUnconfirmedName: confirmUnconfirmedName, clock: clock, onOperationStarted: onOperationStarted,
@@ -342,15 +396,13 @@ public actor FileOperationQueue {
     @discardableResult
     public func enqueue(_ operation: FileOperation, id: UUID, mayStart: (@Sendable () -> Bool)? = nil,
                         authority: OperationAuthority? = nil) -> UUID {
-        if let admission {
-            if !observesAdmission {
-                observesAdmission = true
-                admission.observe { [weak self] in Task { await self?.startNextIfPossible() } }
-            }
-            admission.register(id)
+        if !observesAdmission {
+            observesAdmission = true
+            admission.observe { [weak self] in Task { await self?.startNextIfPossible() } }
         }
         entries.append(Entry(id: id, operation: operation, paused: isPaused, clock: clock, mayStart: mayStart, authority: authority))
-        startNextIfPossible()
+        if admission.register(id) { startNextIfPossible() }
+        else { withdraw(at: entries.count - 1) }
         return id
     }
 
@@ -368,6 +420,23 @@ public actor FileOperationQueue {
     public func paneSnapshot() async -> PaneOperationQueueSnapshot? { await typedQueue?.snapshot() }
     public func discardPaneCompletedEntries() async { await typedQueue?.discardCompletedEntries() }
     public func discardPaneCompletedEntry(_ id: UUID) async { await typedQueue?.discardCompletedEntry(id) }
+
+    /// Starts a user Copy/Move in the foreground. Use the operation's ID to control it or hand it off.
+    public func startForeground(_ operation: PaneOperation) async -> ForegroundTransferStartResult {
+        guard let typedQueue else { return .ineligible }
+        return await typedQueue.startForeground(operation)
+    }
+
+    /// Hands the same running transfer to the shared FIFO, preserving its ID and report.
+    public func handoffForeground(_ id: UUID) async -> ForegroundTransferHandoffResult {
+        guard let typedQueue else { return .ineligible }
+        return await typedQueue.handoffForeground(id)
+    }
+
+    /// Uses this executor for future starts without replacing the queue or its active work.
+    public func updatePaneExecutor(_ executor: PaneFileOperations) async {
+        await typedQueue?.updateExecutor(executor)
+    }
 
     public func snapshot() -> FileOperationQueueSnapshot {
         let observed = entries.indices.map { index in
@@ -486,6 +555,30 @@ public actor FileOperationQueue {
         resumeTerminalWaiters(for: id)
     }
 
+    /// Cancels this queue's active background job, including a paused job.
+    @discardableResult
+    public func cancelActiveBackground() async -> Bool {
+        if let typedQueue { return await typedQueue.cancelActiveBackground() }
+        guard let activeID else { return false }
+        return await cancel(activeID)
+    }
+
+    /// Freezes the shared admission, cancels this queue's jobs and waits for their cleanup.
+    public func shutdown() async {
+        admission.freeze()
+        if let typedQueue { await typedQueue.shutdown() }
+        let tasks = entries.compactMap(\.task)
+        for i in entries.indices where !Self.isTerminal(entries[i].state) {
+            if let task = entries[i].task {
+                task.cancel()
+                entries[i].gate.cancel()
+            } else {
+                withdraw(at: i)
+            }
+        }
+        for task in tasks { await task.value }
+    }
+
     @discardableResult
     public func cancel(_ id: UUID) async -> Bool {
         if let typedQueue { return await typedQueue.cancel(id) }
@@ -504,16 +597,15 @@ public actor FileOperationQueue {
     }
     private func resumeTerminalWaiters(for id: UUID) {
         terminalWaiters.removeValue(forKey: id)?.forEach { $0.resume() }
-        admission?.release(id)
+        admission.release(id)
     }
 
     private func startNextIfPossible() {
         guard !isPaused, activeID == nil, let i = entries.firstIndex(where: { $0.state == .queued }) else { return }
         let id = entries[i].id
         let operation = entries[i].operation
-        guard !entries[i].individuallyPaused,
-              admission?.mayStart(id) ?? true,
-              admission?.start(id, operation: .file(operation)) ?? true else { return }
+        guard !entries[i].individuallyPaused, admission.mayStart(id),
+              admission.start(id, operation: .file(operation)) else { return }
         // Asked here, in the step that starts it: what allowed the operation when it was queued
         // may have been withdrawn while it waited.
         if let mayStart = entries[i].mayStart, !mayStart() {
