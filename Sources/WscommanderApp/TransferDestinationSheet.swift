@@ -5,25 +5,27 @@ import AppKit
 /// The sheet stays open while `submit` reports an error, so a mistyped destination can be corrected in place.
 /// Return confirms (after committing any input-method composition) and Escape cancels.
 @MainActor
-final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
+final class TransferDestinationSheet: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     private static var presented: TransferDestinationSheet?
 
     private let panel: NSWindow
     private let field: NSTextField
     private let errorLabel: NSTextField
     private let submit: (String) -> String?
+    private var initialSelection: NSRange?
 
     /// Presents the sheet; `submit` receives the typed destination and returns an error message, or `nil` to close.
     static func present(on window: NSWindow, message: String, confirmTitle: String, text: String,
                         selection: NSRange, isRename: Bool = false, submit: @escaping (String) -> String?) {
         let sheet = TransferDestinationSheet(message: message, confirmTitle: confirmTitle, text: text,
                                              isRename: isRename, submit: submit)
+        sheet.initialSelection = selection
+        let beginsImmediately = window.attachedSheet == nil
         presented = sheet
         window.beginSheet(sheet.panel) { _ in
             if presented === sheet { presented = nil }
         }
-        sheet.panel.makeFirstResponder(sheet.field)
-        sheet.field.currentEditor()?.selectedRange = selection
+        if beginsImmediately { sheet.selectInitialText() }
     }
 
     private init(message: String, confirmTitle: String, text: String, isRename: Bool, submit: @escaping (String) -> String?) {
@@ -41,6 +43,8 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
         errorLabel.textColor = .systemRed
         errorLabel.isHidden = true
         super.init()
+        panel.delegate = self
+        panel.initialFirstResponder = field
         // Return and Escape are handled as field-editor commands, never as an end-editing action,
         // so focus leaving the field cannot submit the destination.
         field.delegate = self
@@ -84,6 +88,16 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
         ])
         if !isRename { hint.widthAnchor.constraint(equalTo: field.widthAnchor).isActive = true }
         panel.contentView = content
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { selectInitialText() }
+
+    private func selectInitialText() {
+        guard let initialSelection else { return }
+        panel.makeFirstResponder(field)
+        guard let editor = field.currentEditor() else { return }
+        editor.selectedRange = initialSelection
+        self.initialSelection = nil
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

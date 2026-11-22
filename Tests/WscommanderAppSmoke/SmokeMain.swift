@@ -5091,12 +5091,18 @@ private final class AppKitSmoke {
             advance(22)
         case 22:
             let folder = remoteRoot.appendingPathComponent("smoke-remote-folder", isDirectory: true)
-            guard FileManager.default.fileExists(atPath: folder.path) else { return }
-            if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
-                guard acknowledgeOperationSummary(in: window) else { return }
+            guard FileManager.default.fileExists(atPath: folder.path),
+                  !appDelegate.operationPresenter.hasPendingOperations else { return }
+            if waitingForOperationSummaryDismissal {
+                guard window.attachedSheet == nil else { return }
+                waitingForOperationSummaryDismissal = false
+            } else if window.attachedSheet != nil {
+                _ = acknowledgeOperationSummary(in: window)
+                return
             }
             guard !panes[0].isListingInProgress,
-                  panes[0].selectEntries(named: ["remote-upload.txt"]).isEmpty else { return }
+                  panes[0].selectEntries(named: ["remote-upload.txt"]).isEmpty,
+                  panes[0].selectedEntries.map(\.name) == ["remote-upload.txt"] else { return }
             leftTable.keyDown(with: f2Event(for: window))
             advance(23)
         case 23:

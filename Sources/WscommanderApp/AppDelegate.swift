@@ -1739,7 +1739,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard let self, let pane else { return }
             do {
                 let source = try await InteractiveRenameSource(capturing: entry)
-                guard !isTerminating, window.attachedSheet == nil, activePane === pane,
+                guard !isTerminating, activePane === pane,
                       pane.showsRenameOrigin(tab: tab, location: location) else { return }
                 TransferDestinationSheet.present(on: window,
                     message: String.localizedStringWithFormat(String(localized: "Rename “%1$@” to:"), entry.name),
