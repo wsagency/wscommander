@@ -199,15 +199,75 @@ public struct PaneFileOperations: Sendable {
     public typealias ConflictResolver = @Sendable (PaneFileConflict) async -> ConflictResolution
     /// Asks the user whether to carry out a rename whose new name may be in use. True continues.
     public typealias UnconfirmedNameConfirmation = @Sendable (PaneUnconfirmedName) async -> Bool
+    /// Returns true if admission or pause made this task wait between selected items.
+    typealias TransferCheckpoint = @Sendable () async throws -> Bool
+    @TaskLocal private static var pinnedRemoteGenerations: [String: Int]?
     private let local: any FileOperations
     private let remote: RemotePaneLocationProvider
     public init(local: any FileOperations = LocalFileOperations(), remote: RemotePaneLocationProvider) { self.local = local; self.remote = remote }
+
+    /// A UI rename bypasses FIFO only after reserving its paths against started operations.
+    /// Dedicated API requests use `perform` through the queue, with their existing authority.
+    public func renameInteractively(_ source: InteractiveRenameSource, to name: String, settings: OperationSettings,
+                                    admission: OperationAdmissionOrder,
+                                    resolveConflict: @escaping ConflictResolver,
+                                    confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation) async -> PaneOperationReport {
+        let operation = PaneOperation.rename(source.reference, to: name).withSettings(settings)
+        do {
+            try source.validateName(name)
+            try Task.checkCancellation()
+            try admission.beginInteractiveRename(operation.id, source: source.reference, name: name)
+        } catch {
+            let cancelled = error is CancellationError
+            return PaneOperationReport(items: [
+                .init(source: source.reference, destination: nil, outcome: cancelled ? .cancelled : .failed(error.localizedDescription))
+            ], wasCancelled: cancelled)
+        }
+        defer { admission.release(operation.id) }
+        return await InteractiveRenameSource.$current.withValue(source) {
+            await perform(operation, resolveConflict: resolveConflict, confirmUnconfirmedName: confirmUnconfirmedName)
+        }
+    }
 
     /// `confirmUnconfirmedName` is asked before a rename whose new name the provider cannot show
     /// to be unused; the operation's conflict policy never answers it. Without it the rename is cancelled.
     public func perform(_ operation: PaneOperation, resolveConflict: @escaping ConflictResolver = { _ in .cancelRemaining },
                         confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation = { _ in false },
                         progress: @escaping @Sendable (FileOperationProgress) -> Void = { _ in }) async -> PaneOperationReport {
+        await perform(operation, resolveConflict: resolveConflict, confirmUnconfirmedName: confirmUnconfirmedName,
+                      remoteGenerations: transferGenerations(for: operation), beforeTransferItem: nil, progress: progress)
+    }
+
+    /// Capture in the launch turn. A lookup delayed by a conflict, pause, or background
+    /// handoff can then use only the generation this task started with.
+    func transferGenerations(for operation: PaneOperation) -> [String: Int]? {
+        switch operation.kind {
+        case .copy, .move, .extractFromArchive:
+            var profiles = Set(operation.sources.compactMap { source -> String? in
+                if case .remote(let id, _) = source { return id }
+                return nil
+            })
+            if case .remote(let id, _) = operation.destination { profiles.insert(id) }
+            return profiles.reduce(into: [:]) { $0[$1] = remote.sessions.generation(for: $1) }
+        default:
+            return nil
+        }
+    }
+
+    func perform(_ operation: PaneOperation, resolveConflict: @escaping ConflictResolver,
+                 confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation,
+                 remoteGenerations: [String: Int]?, beforeTransferItem: TransferCheckpoint?,
+                 progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
+        await Self.$pinnedRemoteGenerations.withValue(remoteGenerations) {
+            await performItems(operation, resolveConflict: resolveConflict, confirmUnconfirmedName: confirmUnconfirmedName,
+                               beforeTransferItem: beforeTransferItem, progress: progress)
+        }
+    }
+
+    private func performItems(_ operation: PaneOperation, resolveConflict: @escaping ConflictResolver,
+                              confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation,
+                              beforeTransferItem: TransferCheckpoint?,
+                              progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
         // Set for an automation API operation: what it may still do is asked again as it runs.
         let authority = OperationAuthority.current
         let answers = ConflictAnswers(policy: operation.conflictPolicy, authority: authority, ask: resolveConflict)
@@ -274,14 +334,21 @@ public struct PaneFileOperations: Sendable {
                         break
                     }
                     let fileSystem = try await remoteFileSystem(id)
+                    let interactiveSource = InteractiveRenameSource.current
                     /// Renames; a new name the provider cannot show to be unused is the user's
                     /// decision, whatever the conflict policy. A name shown as taken is a conflict.
                     func rename(to newPath: String) async throws {
+                        if let interactiveSource {
+                            try interactiveSource.requireUnchangedRemoteEntry(in: try await fileSystem.list(path: parent))
+                        }
                         do {
                             try await fileSystem.rename(from: path, to: newPath)
                         } catch RemoteFileSystemError.absenceUnconfirmed {
                             let warning = PaneUnconfirmedName(source: source, destination: .remote(profileID: id, path: newPath))
                             guard await confirmUnconfirmedName(warning) else { throw CancellationError() }
+                            if let interactiveSource {
+                                try interactiveSource.requireUnchangedRemoteEntry(in: try await fileSystem.list(path: parent))
+                            }
                             // The warning can stay open for long: `fileSystem` asks the
                             // operation's permission again before it renames.
                             try await fileSystem.renameAcceptingUnconfirmedName(from: path, to: newPath)
@@ -330,6 +397,13 @@ public struct PaneFileOperations: Sendable {
                                                  outcome: .completed))
                         case .replace, .replaceAll, .replaceAllOlder:
                             guard conflict.canOverwrite else { throw PaneOperationFailure.failed(Self.renameCannotReplace(name)) }
+                            if let interactiveSource {
+                                let current = try await fileSystem.list(path: parent)
+                                try interactiveSource.requireUnchangedRemoteEntry(in: current)
+                                guard current.first(where: { $0.name == name }) == occupant else {
+                                    throw InteractiveRenameError.destinationChanged
+                                }
+                            }
                             // An Overwrite the operation's policy gave is asked for again
                             // directly before the request; one it may no longer give ends the item.
                             do { try await fileSystem.renameReplacingFile(from: path, to: target) }
@@ -343,6 +417,10 @@ public struct PaneFileOperations: Sendable {
                     // The conflict decision below is about these entries, so the rewrite is
                     // committed only while the archive file is still this version.
                     let version = try ArchiveVersion(of: archiveURL)
+                    if let expected = InteractiveRenameSource.current?.localVersion {
+                        guard let current = try localEngine.entryVersion(at: archiveURL.resolvingSymlinksInPath()),
+                              expected.matches(current) else { throw InteractiveRenameError.sourceChanged }
+                    }
                     let entries = try archiveMutationEntryMap(at: archiveURL, format: format)
                     guard let sourceEntry = entries[sourcePath] else {
                         throw ArchiveError.invalidArchive("archive entry not found: \(sourcePath)")
@@ -528,9 +606,38 @@ public struct PaneFileOperations: Sendable {
                 let batchNames = targetName.map { Set([$0]) } ?? Set(operation.sources.compactMap { source -> String? in
                     if case .local(let url) = source { url.lastPathComponent } else { nil }
                 })
+                let checks = beforeTransferItem != nil
+                    ? TransferSourceChecks(sources: operation.sources, local: localEngine) : nil
+                var archiveVersions = checks?.archives ?? [:]
+                let remoteSources = checks != nil
+                    ? try await remoteSourceListings(in: Self.remoteParents(of: operation.sources[...]), whenAvailable: true) : [:]
+                var resumedRemoteSources: [PaneLocation: [String: RemoteEntry]]?
                 for (index, source) in operation.sources.enumerated() {
                     try Task.checkCancellation()
+                    if try await beforeTransferItem?() == true {
+                        let parents = Self.remoteParents(of: operation.sources.dropFirst(index)).intersection(remoteSources.keys)
+                        resumedRemoteSources = try await remoteSourceListings(in: parents, whenAvailable: false)
+                    }
+                    try Task.checkCancellation()
                     try authority?.requireFileChanges()
+                    if let checks {
+                        switch source {
+                        case .local(let url):
+                            guard let expected = checks.local[url], let current = try localEngine.entryVersion(at: url),
+                                  expected.matchesIdentity(current) else { throw PaneOperationFailure.failed(Self.sourceChanged(url.path)) }
+                        case .archive(let url, _):
+                            guard let expected = archiveVersions[url], try ArchiveVersion(of: url) == expected else {
+                                throw Self.archiveChanged(url)
+                            }
+                        case .remote(let id, let path):
+                            let parent = Self.remoteParent(id, path)
+                            let name = (path as NSString).lastPathComponent
+                            if let resumedRemoteSources, let expected = remoteSources[parent]?[name],
+                               resumedRemoteSources[parent]?[name] != expected {
+                                throw PaneOperationFailure.failed(Self.sourceChanged(path))
+                            }
+                        }
+                    }
                     if operation.kind == .move, case .local(let url) = source {
                         try operation.protectedLocations?.validate(url)
                     }
@@ -560,7 +667,8 @@ public struct PaneFileOperations: Sendable {
                             // Cross-provider moves are copy-then-delete; the source is removed only after a
                             // completed copy, and only as the copy read it.
                             do {
-                                try await target.removeSource?()
+                                let version = try await target.removeSource?()
+                                if checks != nil, case .archive(let url, _) = source { archiveVersions[url] = version }
                             } catch let stopped as OperationAuthority.Revoked {
                                 // The copy is there; say so, and that the source is too.
                                 throw PaneOperationFailure.failed(Self.sourceKept(label(source), reason: stopped.localizedDescription))
@@ -957,7 +1065,10 @@ public struct PaneFileOperations: Sendable {
         return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath),
                           skipped: !result.skippedSymlinks.isEmpty, fullyTransferred: exclusions.isEmpty,
                           removeSource: snapshot.map { snapshot in
-                              { @Sendable in try removeLocalSource(sourceURL, unchangedSince: snapshot, protecting: protectedLocations) }
+                              { @Sendable in
+                                  try removeLocalSource(sourceURL, unchangedSince: snapshot, protecting: protectedLocations)
+                                  return nil
+                              }
                           })
     }
 
@@ -966,7 +1077,7 @@ public struct PaneFileOperations: Sendable {
     /// only. The change time is what shows an archive rewritten in place, through the same
     /// inode, with a file of the same size and its modification time put back: writing to a
     /// file and setting its times both advance it, and it cannot be set.
-    private struct ArchiveVersion: Equatable {
+    private struct ArchiveVersion: Sendable, Equatable {
         let device: dev_t
         let inode: ino_t
         let size: off_t
@@ -983,6 +1094,10 @@ public struct PaneFileOperations: Sendable {
             size = info.st_size
             modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
             changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
+        }
+
+        func hasIdentity(_ identity: StagedEntry.Identity?) -> Bool {
+            device == identity?.device && inode == identity?.inode
         }
     }
 
@@ -1071,7 +1186,7 @@ public struct PaneFileOperations: Sendable {
         /// Ends a copy-then-delete move by removing the source as the copy read it: an archive
         /// entry only from the archive file in the version it was extracted from, local entries
         /// only while they are unchanged since they were recorded before the copy.
-        var removeSource: (@Sendable () async throws -> Void)?
+        var removeSource: (@Sendable () async throws -> ArchiveVersion?)?
         /// Set for a move that only copied, with the sentence that says why the source is
         /// kept (`uploadedCopyKeepsSource`). Nothing is removed then.
         var sourceKept: String?
@@ -1159,7 +1274,10 @@ public struct PaneFileOperations: Sendable {
                                                          unchangedSince: snapshot, fileSystem: fs)
             }
             return CopyResult(reference: .remote(profileID: id, path: out.path), skipped: out.outcome == .skipped, removeSource: snapshot.map { snapshot in
-                { @Sendable in try removeLocalSource(sourceURL, unchangedSince: snapshot, protecting: protectedLocations) }
+                { @Sendable in
+                    try removeLocalSource(sourceURL, unchangedSince: snapshot, protecting: protectedLocations)
+                    return nil
+                }
             }, sourceKept: kept)
         case (.remote(let id, let path), .local(let folder)):
             let target = folder.appendingPathComponent((path as NSString).lastPathComponent)
@@ -1188,6 +1306,7 @@ public struct PaneFileOperations: Sendable {
                 // that was downloaded, so it is not deleted.
                 guard let claim else { throw PaneOperationFailure.failed(Self.sourceKept(path, reason: Self.couldNotSetAside)) }
                 try await removeClaimedSource(claim, downloadedTo: target)
+                return nil
             })
         case (.archive(let archiveURL, let path), .local(let folder)):
             // The entries are extracted from this version of the archive file; a move removes
@@ -1361,12 +1480,64 @@ public struct PaneFileOperations: Sendable {
     private func remoteFileSystem(_ id: String) async throws -> AuthorizedRemoteFileSystem {
         guard let profile = remote.profile(profileID: id) else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane operation error.")) }
         let authority = OperationAuthority.current
+        if InteractiveRenameSource.current != nil {
+            return AuthorizedRemoteFileSystem(base: try await remote.sessions.connectedSession(profileID: id), authority: authority)
+        }
+        if let generations = Self.pinnedRemoteGenerations {
+            guard let generation = generations[id] else { throw RemotePaneSessionRegistry.disconnectedError }
+            let session = try await remote.sessions.session(profileID: id, profile: profile, factory: remote.factory, requiring: generation)
+            return AuthorizedRemoteFileSystem(base: session, authority: authority)
+        }
         // list() creates/obtains the session lazily; a zero-side-effect profile handshake is not exposed.
         return AuthorizedRemoteFileSystem(base: try await remote.sessionForOperation(profileID: id, profile: profile), authority: authority)
     }
     private func remoteEntry(_ path: String, fileSystem: any RemoteFileSystem) async throws -> RemoteEntry? {
         let name = (path as NSString).lastPathComponent
         return try await fileSystem.list(path: (path as NSString).deletingLastPathComponent).first { $0.name == name }
+    }
+
+    private struct TransferSourceChecks {
+        var local: [URL: LocalFileOperations.EntryVersion] = [:]
+        var archives: [URL: ArchiveVersion] = [:]
+
+        init(sources: [PaneEntryReference], local: LocalFileOperations) {
+            for source in sources {
+                switch source {
+                case .local(let url): self.local[url] = try? local.entryVersion(at: url)
+                case .archive(let url, _):
+                    if archives[url] == nil { archives[url] = try? ArchiveVersion(of: url) }
+                case .remote: break
+                }
+            }
+        }
+    }
+
+    private static func remoteParent(_ profileID: String, _ path: String) -> PaneLocation {
+        .remote(profileID: profileID, path: RemotePaneLocationProvider.normalize((path as NSString).deletingLastPathComponent))
+    }
+
+    private static func remoteParents(of sources: ArraySlice<PaneEntryReference>) -> Set<PaneLocation> {
+        Set(sources.compactMap { source -> PaneLocation? in
+            guard case .remote(let id, let path) = source else { return nil }
+            return remoteParent(id, path)
+        })
+    }
+
+    /// Remote listings offer only metadata, so compare what the server reports where it
+    /// was available. Refresh each remaining source directory once after a wait.
+    private func remoteSourceListings(in parents: Set<PaneLocation>, whenAvailable: Bool) async throws -> [PaneLocation: [String: RemoteEntry]] {
+        var listings: [PaneLocation: [String: RemoteEntry]] = [:]
+        for parent in parents {
+            try Task.checkCancellation()
+            guard case .remote(let id, let path) = parent else { continue }
+            do {
+                let entries = try await remoteFileSystem(id).list(path: path)
+                listings[parent] = entries.reduce(into: [:]) { $0[$1.name] = $1 }
+            } catch where whenAvailable {
+                try Task.checkCancellation()
+            }
+        }
+        return listings
     }
 
     // MARK: Downloads and moves from a remote
@@ -1669,7 +1840,7 @@ public struct PaneFileOperations: Sendable {
     /// Removes the archive entry a move extracted. `version` is the archive file the entry was
     /// extracted from, recorded before the extraction: an archive replaced or changed since then
     /// (during a conflict decision, an upload, a queue pause) is left as it is.
-    private func removeArchiveEntry(_ path: String, from archiveURL: URL, expecting version: ArchiveVersion) async throws {
+    private func removeArchiveEntry(_ path: String, from archiveURL: URL, expecting version: ArchiveVersion) async throws -> ArchiveVersion? {
         guard (try? ArchiveVersion(of: archiveURL)) == version else { throw Self.archiveChanged(archiveURL) }
         let format = try await writableArchiveFormat(at: archiveURL)
         guard try archiveMutationEntryMap(at: archiveURL, format: format)[path] != nil else {
@@ -1677,7 +1848,9 @@ public struct PaneFileOperations: Sendable {
         }
         var plan = ArchiveMutationPlan()
         plan.removals.insert(path)
-        _ = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
+        let rewrite = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
+        guard let current = try? ArchiveVersion(of: archiveURL), current.hasIdentity(rewrite.created) else { return nil }
+        return current
     }
     /// Accepts only fully completed or skipped items; partial output, failure, or
     /// cancellation of any item ends the pane item before a move could remove its source.

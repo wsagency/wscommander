@@ -369,15 +369,28 @@ public final class ConflictDecisionMemory: @unchecked Sendable {
 /// Unique "keep both" names: `report.txt` → `report (2).txt`, `Folder` → `Folder (2)`.
 public enum ConflictNaming {
     public static func keepBothName(for name: String, isDirectory: Bool, isTaken: (String) -> Bool) -> String {
-        let nsName = name as NSString
-        let pathExtension = isDirectory ? "" : nsName.pathExtension
-        let stem = pathExtension.isEmpty ? name : nsName.deletingPathExtension
+        let (prefix, suffix) = keepBothParts(for: name, isDirectory: isDirectory)
         var index = 2
         while true {
-            let candidate = pathExtension.isEmpty ? "\(stem) (\(index))" : "\(stem) (\(index)).\(pathExtension)"
+            let candidate = "\(prefix)\(index)\(suffix)"
             if !isTaken(candidate) { return candidate }
             index += 1
         }
+    }
+
+    static func isKeepBothName(_ candidate: String, for name: String, isDirectory: Bool) -> Bool {
+        let (prefix, suffix) = keepBothParts(for: name, isDirectory: isDirectory)
+        guard candidate.hasPrefix(prefix), candidate.hasSuffix(suffix),
+              candidate.count > prefix.count + suffix.count,
+              let index = Int(candidate.dropFirst(prefix.count).dropLast(suffix.count)) else { return false }
+        return index >= 2
+    }
+
+    private static func keepBothParts(for name: String, isDirectory: Bool) -> (prefix: String, suffix: String) {
+        let nsName = name as NSString
+        let pathExtension = isDirectory ? "" : nsName.pathExtension
+        let stem = pathExtension.isEmpty ? name : nsName.deletingPathExtension
+        return (stem + " (", pathExtension.isEmpty ? ")" : ")." + pathExtension)
     }
 }
 
@@ -782,7 +795,12 @@ public struct LocalFileOperations: FileOperations {
         var isCaseOnlyRename = false
         if let source = item.source, let destination = item.destination {
             do {
-                sourceInfo = try fileStat(source)
+                let currentSource = try fileStat(source)
+                sourceInfo = currentSource
+                if item.kind == .rename, let expected = InteractiveRenameSource.current?.localVersion,
+                   !sameContentVersion(currentSource, expected.info) {
+                    throw InteractiveRenameError.sourceChanged
+                }
                 if source.standardizedFileURL == destination.standardizedFileURL {
                     let outcome: FileOperationOutcome
                     switch item.kind {
@@ -806,6 +824,10 @@ public struct LocalFileOperations: FileOperations {
                 }
                 if isCaseOnlyRename {
                     do {
+                        if let expected = InteractiveRenameSource.current?.localVersion,
+                           !sameContentVersion(try fileStat(source), expected.info) {
+                            throw InteractiveRenameError.sourceChanged
+                        }
                         try protectedLocations?.validate(source)
                         try renameCaseOnly(source, to: destination)
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
@@ -941,6 +963,7 @@ public struct LocalFileOperations: FileOperations {
                 }
             case .move, .rename:
                 guard let source = item.source, let destination = item.destination else { throw OperationFailure.invalidRequest }
+                let interactiveRename = item.kind == .rename ? InteractiveRenameSource.current : nil
                 if source.standardizedFileURL == destination.standardizedFileURL {
                     return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                 }
@@ -954,10 +977,14 @@ public struct LocalFileOperations: FileOperations {
                     try protectedLocations?.validate(source)
                     // The path must still name the item this operation, and any conflict decision,
                     // was about: same device, inode, and type.
-                    if let sourceInfo, !sameIdentity(try fileStat(source), sourceInfo) {
-                        throw OperationFailure.sourceChanged(source.path)
+                    if let sourceInfo {
+                        let current = try fileStat(source)
+                        if let expected = interactiveRename?.localVersion, !sameContentVersion(current, expected.info) {
+                            throw InteractiveRenameError.sourceChanged
+                        }
+                        guard sameIdentity(current, sourceInfo) else { throw OperationFailure.sourceChanged(source.path) }
+                        try requireStagedTree(sourceInfo, at: source)
                     }
-                    if let sourceInfo { try requireStagedTree(sourceInfo, at: source) }
                     if replacementDestination != nil {
                         try confirmReplacement(of: destination)
                         if let backup = try moveReplacingDestination(source, sourceInfo: sourceInfo, to: destination,
@@ -974,8 +1001,11 @@ public struct LocalFileOperations: FileOperations {
                     try OperationAuthority.current?.requireFileChanges()
                     let renamed = renameExclusive(source, to: destination)
                     if renamed == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
-                    if errno != EXDEV { throw CorePOSIXError(code: errno, path: destination.path) }
+                    if errno != EXDEV || interactiveRename != nil { throw CorePOSIXError(code: errno, path: destination.path) }
                 }
+                // An interactive rename is a change to a directory entry. In particular a
+                // mounted volume root may name another device than its containing folder.
+                if interactiveRename != nil { throw CorePOSIXError(code: EXDEV, path: destination.path) }
                 var bytesCopied: Int64 = 0
                 let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 let created = CreatedOutput()
@@ -1183,6 +1213,12 @@ public struct LocalFileOperations: FileOperations {
     struct EntryVersion: @unchecked Sendable {
         fileprivate let info: stat
         var isRegularFile: Bool { info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) }
+        func matches(_ other: Self) -> Bool { sameContentVersion(info, other.info) }
+        func matchesIdentity(_ other: Self) -> Bool {
+            sameIdentity(info, other.info)
+                && info.st_birthtimespec.tv_sec == other.info.st_birthtimespec.tv_sec
+                && info.st_birthtimespec.tv_nsec == other.info.st_birthtimespec.tv_nsec
+        }
     }
 
     /// The entry that has the name now, without following a symbolic link; nil when the name is free.

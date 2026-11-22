@@ -1,12 +1,12 @@
 import AppKit
 import WscommanderCore
 
-/// Asks where F5/F6 should copy or move the selection.
+/// Edits the destination for a transfer or the new name for a single rename.
 ///
 /// The sheet stays open while `submit` reports an error, so a mistyped destination can be corrected in place.
 /// Return confirms (after committing any input-method composition) and Escape cancels.
 @MainActor
-final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
+final class TransferDestinationSheet: NSObject, NSTextFieldDelegate, NSWindowDelegate {
     enum Action {
         case confirm
         case queue
@@ -23,12 +23,13 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
     private let allowsQueue: Bool
     private let prepare: (String, Action) -> Submission
     private var afterDismissal: (() -> Void)?
+    private var initialSelection: NSRange?
 
     /// Presents the sheet; `submit` receives the typed destination and returns an error message, or `nil` to close.
     static func present(on window: NSWindow, message: String, confirmTitle: String, text: String,
-                        selection: NSRange, submit: @escaping (String) -> String?) {
+                        selection: NSRange, isRename: Bool = false, submit: @escaping (String) -> String?) {
         present(on: window, message: message, confirmTitle: confirmTitle, text: text, selection: selection,
-                allowsQueue: false) { input, _ in
+                isRename: isRename, allowsQueue: false) { input, _ in
             if let message = submit(input) { return .invalid(message) }
             return .accepted()
         }
@@ -51,17 +52,19 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
     }
 
     private static func present(on window: NSWindow, message: String, confirmTitle: String, text: String,
-                                selection: NSRange, allowsQueue: Bool, prepare: @escaping (String, Action) -> Submission) {
+                                selection: NSRange, isRename: Bool = false, allowsQueue: Bool,
+                                prepare: @escaping (String, Action) -> Submission) {
         let sheet = TransferDestinationSheet(message: message, confirmTitle: confirmTitle, text: text,
-                                             allowsQueue: allowsQueue, prepare: prepare)
-        window.beginTransferSheet(sheet.panel, onF2: { [weak sheet] in sheet?.queue(nil) }) {
+                                             isRename: isRename, allowsQueue: allowsQueue, prepare: prepare)
+        sheet.initialSelection = selection
+        let beginsImmediately = window.attachedSheet == nil
+        window.beginTransferSheet(sheet.panel, onF2: allowsQueue ? { [weak sheet] in sheet?.queue(nil) } : nil) {
             sheet.afterDismissal?()
         }
-        sheet.panel.makeFirstResponder(sheet.field)
-        sheet.field.currentEditor()?.selectedRange = selection
+        if beginsImmediately { sheet.selectInitialText() }
     }
 
-    private init(message: String, confirmTitle: String, text: String, allowsQueue: Bool,
+    private init(message: String, confirmTitle: String, text: String, isRename: Bool, allowsQueue: Bool,
                  prepare: @escaping (String, Action) -> Submission) {
         self.allowsQueue = allowsQueue
         self.prepare = prepare
@@ -69,7 +72,8 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
                          styleMask: [.titled], backing: .buffered, defer: false)
         field = NSTextField(string: text)
         field.setAccessibilityIdentifier("transfer-destination-field")
-        field.setAccessibilityLabel(String(localized: "Destination", comment: "Accessibility label for the copy/move destination field."))
+        field.setAccessibilityLabel(isRename ? String(localized: "Name")
+            : String(localized: "Destination", comment: "Accessibility label for the copy/move destination field."))
         field.lineBreakMode = .byTruncatingHead
         field.cell?.usesSingleLineMode = true
         errorLabel = NSTextField(wrappingLabelWithString: "")
@@ -77,6 +81,8 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
         errorLabel.textColor = .systemRed
         errorLabel.isHidden = true
         super.init()
+        panel.delegate = self
+        panel.initialFirstResponder = field
         // Return and Escape are handled as field-editor commands, never as an end-editing action,
         // so focus leaving the field cannot submit the destination.
         field.delegate = self
@@ -105,7 +111,8 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
         }
         let buttons = NSStackView(views: buttonViews + [cancel, confirm])
         buttons.orientation = .horizontal
-        let stack = NSStackView(views: [messageLabel, field, hint, errorLabel, buttons])
+        let stack = NSStackView(views: isRename ? [messageLabel, field, errorLabel, buttons]
+                                               : [messageLabel, field, hint, errorLabel, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -120,11 +127,21 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             content.widthAnchor.constraint(equalToConstant: 520),
             field.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40),
-            hint.widthAnchor.constraint(equalTo: field.widthAnchor),
             errorLabel.widthAnchor.constraint(equalTo: field.widthAnchor),
             buttons.widthAnchor.constraint(equalTo: field.widthAnchor)
         ])
+        if !isRename { hint.widthAnchor.constraint(equalTo: field.widthAnchor).isActive = true }
         panel.contentView = content
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) { selectInitialText() }
+
+    private func selectInitialText() {
+        guard let initialSelection else { return }
+        panel.makeFirstResponder(field)
+        guard let editor = field.currentEditor() else { return }
+        editor.selectedRange = initialSelection
+        self.initialSelection = nil
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
@@ -270,20 +287,22 @@ private var transferQueueTitle: String {
 }
 
 private extension NSWindow {
-    func beginTransferSheet(_ sheet: NSWindow, onF2: @escaping () -> Void, completion: @escaping () -> Void) {
+    func beginTransferSheet(_ sheet: NSWindow, onF2: (() -> Void)?, completion: @escaping () -> Void) {
         // Intercept before the main menu's F2 Rename equivalent, including events addressed to the sheet's parent.
-        let monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak sheet] event in
-            guard event.keyCode == 120, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else {
-                return event
+        let monitor = onF2.flatMap { action in
+            NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak sheet] event in
+                guard event.keyCode == 120, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else {
+                    return event
+                }
+                let handled = MainActor.assumeIsolated {
+                    let target = event.window ?? NSApp.keyWindow
+                    guard let sheet, let parent = sheet.sheetParent, parent.attachedSheet === sheet,
+                          sheet.attachedSheet == nil, target === sheet || target === parent else { return false }
+                    if !event.isARepeat { action() }
+                    return true
+                }
+                return handled ? nil : event
             }
-            let handled = MainActor.assumeIsolated {
-                let target = event.window ?? NSApp.keyWindow
-                guard let sheet, let parent = sheet.sheetParent, parent.attachedSheet === sheet,
-                      sheet.attachedSheet == nil, target === sheet || target === parent else { return false }
-                if !event.isARepeat { onF2() }
-                return true
-            }
-            return handled ? nil : event
         }
         beginSheet(sheet) { _ in
             if let monitor { NSEvent.removeMonitor(monitor) }

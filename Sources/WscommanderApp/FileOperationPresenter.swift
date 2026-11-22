@@ -243,6 +243,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var completions: [UUID: (FileOperationReport) -> Void] = [:]
     private var paneQueue: FileOperationQueue?
     private var paneCompletions: [UUID: (PaneOperationReport) -> Void] = [:]
+    private var paneExecutor: PaneFileOperations?
+    private var interactiveRenameTask: Task<Void, Never>?
     private var activeOperationID: UUID?
     private var isQueuePaused = false
     private var isTerminating = false
@@ -299,7 +301,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         Task { @MainActor [weak self] in self?.operationFinished(id, report: FileOperationReport(items: [], wasCancelled: true)) }
     })
 
-    var hasPendingOperations: Bool { rows.contains(where: \.hasUnfinishedWork) }
+    var hasPendingOperations: Bool { interactiveRenameTask != nil || rows.contains(where: \.hasUnfinishedWork) }
     var isTransferRunning: Bool {
         rows.contains { $0.hasUnfinishedWork && $0.transferKind.map { _ in true } == true && $0.state == .running }
     }
@@ -350,6 +352,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
     }
     func configurePaneOperations(_ executor: PaneFileOperations) {
+        paneExecutor = executor
         paneQueue = FileOperationQueue(
             paneOperations: executor,
             resolveConflict: { [weak self] conflict in
@@ -366,6 +369,34 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             admission: admissionOrder
         )
     }
+
+    /// The name sheet has been confirmed. Uses the same engine and prompts as a queued
+    /// rename, without creating a row or giving Copy/Move's Pause control ownership of it.
+    func renameInteractively(_ source: InteractiveRenameSource, to name: String, settings: OperationSettings,
+                             in window: NSWindow, completion: @escaping (PaneOperationReport) -> Void) {
+        guard !isTerminating, let paneExecutor else { return }
+        guard interactiveRenameTask == nil else {
+            completion(PaneOperationReport(items: [
+                .init(source: source.reference, destination: nil, outcome: .failed(
+                    String(localized: "Another rename is in progress. Try again when it finishes.")
+                ))
+            ], wasCancelled: false))
+            return
+        }
+        ownerWindow = window
+        interactiveRenameTask = Task { [weak self, admissionOrder] in
+            let report = await paneExecutor.renameInteractively(
+                source, to: name, settings: settings, admission: admissionOrder,
+                resolveConflict: { [weak self] in await self?.resolve($0) ?? .cancelRemaining },
+                confirmUnconfirmedName: { [weak self] in await self?.confirm($0) ?? false }
+            )
+            guard let self else { return }
+            interactiveRenameTask = nil
+            if !isTerminating { completion(report) }
+            await finishTerminationIfReady()
+        }
+    }
+
     func paneTransferControlsState(for location: PaneLocation) -> (visible: Bool, paused: Bool) {
         let transfers = activeTransfers(targeting: location)
         return (!transfers.isEmpty, !transfers.isEmpty && transfers.allSatisfy { $0.state == .paused || $0.individuallyPaused })
@@ -399,7 +430,6 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     func cancelPaneTransfers(at location: PaneLocation) {
         let transfers = activeTransfers(targeting: location)
         guard !transfers.isEmpty else { return }
-        cancelOutstandingConflict()
         for row in transfers {
             guard let index = rows.firstIndex(where: { $0.id == row.id }) else { continue }
             rows[index].cancelRequested = true
@@ -533,6 +563,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     func cancelOperationsForTermination(completion: @escaping () -> Void) {
         isTerminating = true
+        interactiveRenameTask?.cancel()
         cancelOutstandingConflict()
         terminationCompletions.append(completion)
         isQueuePaused = true
@@ -666,7 +697,6 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     @objc private func cancelActive(_ sender: Any?) {
         guard let activeOperationID, let row = rows.first(where: { $0.id == activeOperationID }), let queueID = row.queueID else { return }
-        cancelOutstandingConflict()
         if let index = rows.firstIndex(where: { $0.id == activeOperationID }) {
             rows[index].cancelRequested = true
             rows[index].state = .cancelled
@@ -729,8 +759,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private func cancelRow(_ id: UUID, permitted: (() -> Bool)? = nil) -> Task<Bool, Never>? {
         guard let index = rows.firstIndex(where: { $0.id == id }),
               let queueID = rows[index].queueID, !rows[index].cancelRequested else { return nil }
-        // Operations run one at a time, so only a started operation can be waiting on a conflict.
-        if rows[index].state != .queued { cancelOutstandingConflict() }
+        // Cancelling the queue task dismisses its own conflict prompt. A rename can have a
+        // different prompt waiting at the same time.
         if rows[index].state == .queued && !rows[index].usesPaneQueue { tokenRelay.remove(id) }
         rows[index].cancelRequested = true
         rows[index].state = .cancelled
@@ -944,6 +974,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let pane = await paneQueue?.paneSnapshot()
         guard local.operations.allSatisfy({ !Self.isPending($0.state) }),
               (pane?.operations ?? []).allSatisfy({ !Self.isPending($0.state) }),
+              interactiveRenameTask == nil,
               !terminationCompletions.isEmpty else { return }
         let completions = terminationCompletions
         terminationCompletions.removeAll()
