@@ -78,9 +78,9 @@ enum InteractiveRenameError: LocalizedError {
 }
 
 /// The paths and remote sessions used by an admitted operation. A directory covers its descendants.
-/// A transfer owns its destination directory because merge, Keep Both, and staging can write
-/// names other than the initially requested one. Known outputs contribute their filesystem
-/// identities too, which catches hard links to them outside that directory.
+/// A local transfer owns its known output trees, Keep Both names, and staging names. Use the
+/// destination directory when a provider or operation can write additional outputs there.
+/// Known outputs also contribute their identities to catch hard links outside those paths.
 enum AdmittedOperation: Sendable {
     case file(FileOperation), pane(PaneOperation)
 
@@ -89,9 +89,11 @@ enum AdmittedOperation: Sendable {
         private let localIdentities: Set<StagedEntry.Identity>
         private let remoteProfiles: Set<String>
         private let staging: [StagingAccess]
+        private let transferSiblingsByParent: [[String]: Set<String>]
 
-        fileprivate init(_ locations: [PaneLocation], archiveWrites: Set<URL> = []) {
-            let paths = locations.compactMap {
+        fileprivate init(_ locations: [PaneLocation], archiveWrites: Set<URL> = [], localTransferOutputs: [URL] = []) {
+            let outputs = localTransferOutputs.map(LocalAccess.init)
+            let paths = outputs + locations.compactMap {
                 switch $0 {
                 case .local(let url), .archive(let url, _): LocalAccess(url)
                 case .remote: nil
@@ -99,6 +101,10 @@ enum AdmittedOperation: Sendable {
             }
             localPaths = Set(paths.flatMap(\.paths))
             localIdentities = Set(paths.flatMap(\.identities))
+            transferSiblingsByParent = outputs.flatMap(\.paths).reduce(into: [:]) { siblings, path in
+                guard let name = path.last else { return }
+                siblings[Array(path.dropLast()), default: []].insert(name)
+            }
             remoteProfiles = Set(locations.compactMap {
                 if case .remote(let id, _) = $0 { return id }
                 return nil
@@ -117,6 +123,8 @@ enum AdmittedOperation: Sendable {
                 || !localIdentities.isDisjoint(with: other.localIdentities)
                 || localPaths.contains(where: other.covers)
                 || other.localPaths.contains(where: covers)
+                || overlapsTransferSiblings(in: other.localPaths)
+                || other.overlapsTransferSiblings(in: localPaths)
                 || staging.contains { $0.overlaps(other.localPaths) }
                 || other.staging.contains { $0.overlaps(localPaths) }
         }
@@ -134,6 +142,7 @@ enum AdmittedOperation: Sendable {
             !localIdentities.isDisjoint(with: access.identities)
                 || access.paths.contains(where: covers)
                 || localPaths.contains { path in access.paths.contains { path.starts(with: $0) } }
+                || overlapsTransferSiblings(in: access.paths)
                 || staging.contains { $0.overlaps(access.paths) }
         }
 
@@ -143,19 +152,19 @@ enum AdmittedOperation: Sendable {
                 return remoteProfiles.contains(profile) ? .remoteBusy : nil
             case .local(let sourcePath, let targetPath):
                 return overlaps(sourcePath) || overlaps(targetPath)
-                    || overlapsSiblingNames(of: targetPath, keepBoth: true) ? .overlappingOperation : nil
+                    || Self.overlapsSiblingNames(of: targetPath, in: localPaths, keepBoth: true) ? .overlappingOperation : nil
             case .archive(let archivePath, let scratch):
-                return overlaps(archivePath) || overlapsSiblingNames(of: archivePath, keepBoth: false)
+                return overlaps(archivePath) || Self.overlapsSiblingNames(of: archivePath, in: localPaths, keepBoth: false)
                     || scratch.overlaps(localPaths)
                     ? .overlappingOperation : nil
             }
         }
 
-        private func overlapsSiblingNames(of entry: LocalAccess, keepBoth: Bool) -> Bool {
+        private static func overlapsSiblingNames(of entry: LocalAccess, in paths: Set<[String]>, keepBoth: Bool) -> Bool {
             entry.paths.contains { path in
                 guard let name = path.last else { return false }
                 let parent = path.dropLast()
-                return localPaths.contains { accessed in
+                return paths.contains { accessed in
                     guard accessed.count > parent.count, accessed.starts(with: parent) else { return false }
                     let sibling = accessed[parent.count]
                     return sibling.hasPrefix(".wscommander-") || (keepBoth && (
@@ -163,6 +172,22 @@ enum AdmittedOperation: Sendable {
                         || ConflictNaming.isKeepBothName(sibling, for: name, isDirectory: true)
                     ))
                 }
+            }
+        }
+
+        private func overlapsTransferSiblings(in paths: Set<[String]>) -> Bool {
+            guard !transferSiblingsByParent.isEmpty else { return false }
+            return paths.contains { path in
+                for index in path.indices {
+                    guard let outputs = transferSiblingsByParent[Array(path[..<index])] else { continue }
+                    let candidate = path[index]
+                    if candidate.hasPrefix(".wscommander-") { return true }
+                    for isDirectory in [false, true] {
+                        if let base = ConflictNaming.baseName(forKeepBothName: candidate, isDirectory: isDirectory),
+                           outputs.contains(base) { return true }
+                    }
+                }
+                return false
             }
         }
     }
@@ -209,9 +234,11 @@ enum AdmittedOperation: Sendable {
         case .file(let operation):
             switch operation {
             case .copy(let sources, let directory), .move(let sources, let directory):
-                return Scope(sources.map(PaneLocation.local) + [.local(directory)]
-                    + sources.map { .local(directory.appendingPathComponent($0.lastPathComponent)) })
-            case .copyItem(let source, let target), .moveItem(let source, let target), .rename(let source, let target):
+                let targets = sources.map { directory.appendingPathComponent($0.lastPathComponent) }
+                return Scope(sources.map(PaneLocation.local), localTransferOutputs: targets)
+            case .copyItem(let source, let target), .moveItem(let source, let target):
+                return Scope([.local(source)], localTransferOutputs: [target])
+            case .rename(let source, let target):
                 return Scope([.local(source), .local(target), .local(target.deletingLastPathComponent())])
             case .createDirectory(let directory):
                 return Scope([.local(directory)])
@@ -220,6 +247,7 @@ enum AdmittedOperation: Sendable {
             }
         case .pane(let operation):
             var archiveWrites: Set<URL> = []
+            var localTransferOutputs: [URL] = []
             var locations = operation.sources.flatMap { source -> [PaneLocation] in
                 switch source {
                 case .local(let url):
@@ -238,9 +266,13 @@ enum AdmittedOperation: Sendable {
             if let destination = operation.destination {
                 switch destination {
                 case .local(let directory):
-                    let names = operation.localOutputNames
-                    if operation.kind != .createDirectory || names.isEmpty { locations.append(destination) }
-                    locations += names.map { .local(directory.appendingPathComponent($0)) }
+                    let outputs = operation.localOutputNames.map { directory.appendingPathComponent($0) }
+                    if !outputs.isEmpty, operation.isLocalCopyOrMove {
+                        localTransferOutputs = outputs
+                    } else {
+                        if operation.kind != .createDirectory || outputs.isEmpty { locations.append(destination) }
+                        locations += outputs.map(PaneLocation.local)
+                    }
                 case .archive(let url, _):
                     archiveWrites.insert(url)
                     locations.append(destination)
@@ -248,7 +280,7 @@ enum AdmittedOperation: Sendable {
                     locations.append(destination)
                 }
             }
-            return Scope(locations, archiveWrites: archiveWrites)
+            return Scope(locations, archiveWrites: archiveWrites, localTransferOutputs: localTransferOutputs)
         }
     }
 
@@ -272,6 +304,11 @@ enum AdmittedOperation: Sendable {
 }
 
 private extension PaneOperation {
+    var isLocalCopyOrMove: Bool {
+        guard kind == .copy || kind == .move else { return false }
+        return sources.allSatisfy { if case .local = $0 { true } else { false } }
+    }
+
     var localOutputNames: [String] {
         switch kind {
         case .createDirectory:
