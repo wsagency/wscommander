@@ -1324,7 +1324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         if isViewerFallback,
            application.bundleIdentifier.caseInsensitiveCompare(FileOpenApplication.previewBundleIdentifier) == .orderedSame,
-           !FileApplicationCatalog.previewSupports(url, applicationURL: applicationURL) {
+           !FileApplicationCatalog.previewSupports(file, applicationURL: applicationURL) {
             onFailure(nil)
             return
         }

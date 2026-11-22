@@ -59,17 +59,13 @@ enum FileApplicationCatalog {
         return name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name
     }
 
+    @MainActor
     static func previewSupports(_ file: URL, applicationURL: URL) -> Bool {
         guard let type = try? file.resourceValues(forKeys: [.contentTypeKey]).contentType,
-              !type.isDynamic,
-              let documentTypes = Bundle(url: applicationURL)?.object(forInfoDictionaryKey: "CFBundleDocumentTypes") as? [[String: Any]] else { return false }
-        return documentTypes.contains { document in
-            let role = document["CFBundleTypeRole"] as? String
-            guard role == "Viewer" || role == "Editor", document["LSHandlerRank"] as? String != "None",
-                  let identifiers = document["LSItemContentTypes"] as? [String] else { return false }
-            return identifiers.compactMap { UTType($0) }.contains { declared in
-                declared.conforms(to: .data) && declared != .data && type.conforms(to: declared)
-            }
+              !type.isDynamic else { return false }
+        let selected = applicationURL.resolvingSymlinksInPath().standardizedFileURL
+        return NSWorkspace.shared.urlsForApplications(toOpen: type).contains {
+            $0.resolvingSymlinksInPath().standardizedFileURL == selected
         }
     }
 
