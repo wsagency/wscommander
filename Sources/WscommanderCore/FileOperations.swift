@@ -604,12 +604,12 @@ public struct LocalFileOperations: FileOperations {
                 break
             }
             let sourcePath = item.source?.path ?? item.destination?.path
-            let transfer = (item.kind == .copy || item.kind == .move) ? sourcePath.map {
-                CopyProgressThrottle(completedItems: index, totalItems: items.count, currentPath: $0, progress: progress)
+            let movesData = item.kind == .copy || item.kind == .move || item.kind == .rename
+            let transfer = movesData ? sourcePath.map {
+                CopyProgressThrottle(completedItems: index, totalItems: items.count, currentPath: $0,
+                                     reportsTotal: items.count == 1 && item.kind != .rename, progress: progress)
             } : nil
-            if transfer == nil {
-                progress(FileOperationProgress(completedItems: index, totalItems: items.count, currentPath: sourcePath, bytesCopied: 0))
-            }
+            progress(FileOperationProgress(completedItems: index, totalItems: items.count, currentPath: sourcePath, bytesCopied: 0))
             let result = await perform(item, reservedNames: reservedNames, resolveConflict: resolveConflict, transfer: transfer)
             transfer?.settle(result)
             results.append(result)
@@ -701,6 +701,7 @@ public struct LocalFileOperations: FileOperations {
         private let completedItems: Int
         private let totalItems: Int
         private let currentPath: String
+        private let reportsTotal: Bool
         private let progress: @Sendable (FileOperationProgress) -> Void
         private let lock = NSLock()
         private var lastReportTime = DispatchTime.now().uptimeNanoseconds
@@ -710,11 +711,12 @@ public struct LocalFileOperations: FileOperations {
         private var coveredBytes: Int64 = 0
         private var expectedBytes: Int64?
 
-        init(completedItems: Int, totalItems: Int, currentPath: String,
+        init(completedItems: Int, totalItems: Int, currentPath: String, reportsTotal: Bool,
              progress: @escaping @Sendable (FileOperationProgress) -> Void) {
             self.completedItems = completedItems
             self.totalItems = totalItems
             self.currentPath = currentPath
+            self.reportsTotal = reportsTotal
             self.progress = progress
         }
 
@@ -773,7 +775,7 @@ public struct LocalFileOperations: FileOperations {
             lastReportTime = DispatchTime.now().uptimeNanoseconds
             lastReportBytes = copiedBytes
             lastReportedCoverage = coveredBytes
-            let total = expectedBytes.flatMap { coveredBytes <= $0 ? $0 : nil }
+            let total = reportsTotal ? expectedBytes.flatMap { coveredBytes <= $0 ? $0 : nil } : nil
             progress(FileOperationProgress(completedItems: completedItems + advanced, totalItems: totalItems,
                                            currentPath: path ?? currentPath, bytesCopied: copiedBytes,
                                            totalBytes: total, completedBytes: coveredBytes))
@@ -1007,7 +1009,7 @@ public struct LocalFileOperations: FileOperations {
                         }
                     }
                     if !usedDirectoryClone {
-                        try await withTaskCancellationHandler {
+                        _ = try await withTaskCancellationHandler {
                             try copyNodeCoordinated(source, to: output, sourceInfo: rootInfo, isUbiquitous: sourceIsUbiquitous,
                                                     streamingBuffer: streamingBuffer, created: created)
                         } onCancel: {

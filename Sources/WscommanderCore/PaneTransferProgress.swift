@@ -38,7 +38,7 @@ final class PaneTransferProgress: @unchecked Sendable {
     private var currentActive = false
     private var remoteAttempt = 0
     private var remoteActive = false
-    private var sawRemoteSample = false
+    private var latestRemoteBytes: UInt64?
     private var lastReport: FileOperationProgress?
 
     init(sizes: [Int64?], deliver: @escaping @Sendable (FileOperationProgress) -> Void) {
@@ -111,7 +111,9 @@ final class PaneTransferProgress: @unchecked Sendable {
             guard currentActive, completedItems == index else { return }
             addCopied(update.bytesCopied)
             currentCoverage = update.completedBytes
-            updateSize(update.totalBytes, at: index)
+            if update.totalBytes != nil || update.completedItems > 0 || update.bytesCopied > 0 {
+                updateSize(update.totalBytes, at: index)
+            }
             publish()
         }
     }
@@ -120,7 +122,7 @@ final class PaneTransferProgress: @unchecked Sendable {
         lock.withLock {
             remoteAttempt += 1
             remoteActive = true
-            sawRemoteSample = false
+            latestRemoteBytes = nil
             currentCopied = 0
             return remoteAttempt
         }
@@ -129,13 +131,13 @@ final class PaneTransferProgress: @unchecked Sendable {
     private func observeRemote(_ update: RemoteTransferProgress, at index: Int, attempt: Int) {
         lock.withLock {
             guard currentActive, completedItems == index, remoteActive, remoteAttempt == attempt else { return }
+            guard update.bytesTransferred >= (latestRemoteBytes ?? 0) else { return }
+            latestRemoteBytes = update.bytesTransferred
             let transferred = Int64(clamping: update.bytesTransferred)
-            guard transferred >= currentCopied else { return }
-            sawRemoteSample = true
             addCopied(transferred)
             currentCoverage = transferred
             updateSize(update.totalBytes.flatMap { Int64(exactly: $0) }, at: index)
-            if let size = sizes[index], transferred > size { updateSize(nil, at: index) }
+            if let size = sizes[index], update.bytesTransferred > UInt64(size) { updateSize(nil, at: index) }
             publish()
         }
     }
@@ -152,7 +154,7 @@ final class PaneTransferProgress: @unchecked Sendable {
         lock.withLock {
             remoteActive = false
             if published {
-                if sawRemoteSample { updateSize(currentCoverage, at: index) }
+                if let latestRemoteBytes { updateSize(Int64(exactly: latestRemoteBytes), at: index) }
             } else {
                 // The client cleaned up staged bytes. A retry adds physical work but starts
                 // coverage at zero, and a skip must leave the original size uncovered.

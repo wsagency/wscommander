@@ -118,7 +118,6 @@ public actor FTPClient: RemoteFileSystem {
             try Task.checkCancellation()
             let transferTask = try await beginDataTransfer(command: "RETR \(safePath)", binaryTypeSet: true)
             dataTask = transferTask
-            progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: expectedSize))
             while true {
                 try Task.checkCancellation()
                 let chunk = try await readStream(transferTask)
@@ -149,6 +148,7 @@ public actor FTPClient: RemoteFileSystem {
             descriptor = -1
             complete = true
             try RemoteDownload.publish(staging, created: created, as: destination, replacing: existing)
+            if received == 0 { progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: 0)) }
             return .completed
         } catch {
             if let dataTask {
@@ -231,7 +231,6 @@ public actor FTPClient: RemoteFileSystem {
                 staged = true
             }
             dataTask = transferTask
-            progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: size))
             while true {
                 try Task.checkCancellation()
                 let count = try Self.readChunk(sourceDescriptor, into: buffer, count: bufferSize)
@@ -300,6 +299,7 @@ public actor FTPClient: RemoteFileSystem {
                     throw RemoteFileSystemError.conflict(path)
                 }
             }
+            if size == 0 { progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: 0)) }
             return .completed
         } catch {
             if let dataTask {

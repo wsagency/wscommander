@@ -373,8 +373,11 @@ final class SFTPClientTests: XCTestCase {
             .withSettings(OperationSettings(verifyCopiesWithChecksum: true))
         let uploadID = await queue.enqueue(upload)
         await queue.waitUntilFinished(uploadID)
-        let uploadState = await queue.paneSnapshot()?.operations.first { $0.id == uploadID }?.state
-        XCTAssertEqual(uploadState, .completed)
+        let uploaded = await queue.paneSnapshot()?.operations.first { $0.id == uploadID }
+        XCTAssertEqual(uploaded?.state, .completed)
+        XCTAssertEqual(uploaded?.progress.totalBytes, Int64(bytes.count))
+        XCTAssertEqual(uploaded?.progress.completedBytes, Int64(bytes.count))
+        XCTAssertEqual(uploaded?.progress.bytesCopied, Int64(bytes.count))
         XCTAssertEqual(try Data(contentsOf: remoteRoot.appendingPathComponent("upload.bin")), bytes)
 
         let output = root.appendingPathComponent("download", isDirectory: true)
@@ -386,6 +389,21 @@ final class SFTPClientTests: XCTestCase {
         let downloadState = await queue.paneSnapshot()?.operations.first { $0.id == downloadID }?.state
         XCTAssertEqual(downloadState, .completed)
         XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("upload.bin")), bytes)
+
+        // A normal background transfer can use the current browse listing for files that
+        // have yet to start, including a known empty file alongside the large one.
+        try Data().write(to: remoteRoot.appendingPathComponent("empty"))
+        let contents = try await provider.list(.remote(profileID: profile.id, path: profile.initialPath))
+        let secondOutput = root.appendingPathComponent("second-download", isDirectory: true)
+        try FileManager.default.createDirectory(at: secondOutput, withIntermediateDirectories: false)
+        let samples = ByteProgressSamples()
+        let report = await PaneFileOperations(remote: provider).perform(.copy(contents.entries.map(\.reference), to: .local(secondOutput)),
+            progress: { samples.record($0) })
+        XCTAssertEqual(report.items.map(\.outcome), [.completed, .completed])
+        XCTAssertEqual(samples.values.first?.totalBytes, Int64(bytes.count))
+        XCTAssertEqual(samples.values.last?.totalBytes, Int64(bytes.count))
+        XCTAssertEqual(samples.values.last?.completedBytes, Int64(bytes.count))
+        XCTAssertEqual(try Data(contentsOf: secondOutput.appendingPathComponent("empty")).count, 0)
         await provider.disconnect(profileID: profile.id)
     }
 
