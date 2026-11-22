@@ -126,10 +126,10 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
 
     /// The handoff has its place in line; give up only its active foreground claim.
     func parkForeground(_ id: UUID) {
-        let observers = lock.withLock {
-            guard foreground?.id == id else { return [@Sendable () -> Void]() }
+        let observers: [@Sendable () -> Void] = lock.withLock {
+            guard foreground?.id == id else { return [] }
             foreground = nil
-            return self.observers
+            return frozen ? [] : self.observers
         }
         observers.forEach { $0() }
     }
@@ -153,9 +153,8 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
         if foreground?.id == id { foreground = nil }
         if interactiveRename?.id == id { interactiveRename = nil }
         order.removeAll { $0 == id }
-        let observers = self.observers
+        let observers = wasRegistered && !frozen ? self.observers : []
         lock.unlock()
-        guard wasRegistered else { return }
         observers.forEach { $0() }
     }
 
@@ -584,8 +583,8 @@ public actor FileOperationQueue {
         if let typedQueue { return await typedQueue.cancel(id) }
         guard let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .queued || entries[i].state == .running || entries[i].state == .paused else { return false }
         if let task = entries[i].task {
-            entries[i].gate.cancel()
             task.cancel()
+            entries[i].gate.cancel()
         } else {
             entries[i].state = .cancelled
             entries[i].report = FileOperationReport(items: [], wasCancelled: true)

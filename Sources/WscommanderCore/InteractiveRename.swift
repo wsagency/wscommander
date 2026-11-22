@@ -70,9 +70,10 @@ enum InteractiveRenameError: LocalizedError {
     }
 }
 
-/// The paths used by the running FIFO operation. A directory root covers its descendants.
+/// The paths and remote sessions used by an admitted operation. A directory covers its descendants.
 /// A transfer owns its destination directory because merge, Keep Both, and staging can write
-/// names other than the initially requested one.
+/// names other than the initially requested one. Known outputs contribute their filesystem
+/// identities too, which catches hard links to them outside that directory.
 enum AdmittedOperation: Sendable {
     case file(FileOperation), pane(PaneOperation)
 
@@ -80,8 +81,9 @@ enum AdmittedOperation: Sendable {
         private let localPaths: Set<[String]>
         private let localIdentities: Set<StagedEntry.Identity>
         private let remoteProfiles: Set<String>
+        private let staging: [StagingAccess]
 
-        fileprivate init(_ locations: [PaneLocation]) {
+        fileprivate init(_ locations: [PaneLocation], archiveWrites: Set<URL> = []) {
             let paths = locations.compactMap {
                 switch $0 {
                 case .local(let url), .archive(let url, _): LocalAccess(url)
@@ -94,6 +96,13 @@ enum AdmittedOperation: Sendable {
                 if case .remote(let id, _) = $0 { return id }
                 return nil
             })
+            var staging = Set(archiveWrites.map {
+                StagingAccess(in: $0.deletingLastPathComponent(), prefix: ".wscommander-")
+            })
+            if locations.contains(where: { if case .archive = $0 { true } else { false } }) || !remoteProfiles.isEmpty {
+                staging.insert(StagingAccess(in: FileManager.default.temporaryDirectory, prefix: "wscommander-"))
+            }
+            self.staging = Array(staging)
         }
 
         func overlaps(_ other: Scope) -> Bool {
@@ -101,6 +110,8 @@ enum AdmittedOperation: Sendable {
                 || !localIdentities.isDisjoint(with: other.localIdentities)
                 || localPaths.contains(where: other.covers)
                 || other.localPaths.contains(where: covers)
+                || staging.contains { $0.overlaps(other.localPaths) }
+                || other.staging.contains { $0.overlaps(localPaths) }
         }
 
         private func covers(_ path: [String]) -> Bool {
@@ -116,6 +127,7 @@ enum AdmittedOperation: Sendable {
             !localIdentities.isDisjoint(with: access.identities)
                 || access.paths.contains(where: covers)
                 || localPaths.contains { path in access.paths.contains { path.starts(with: $0) } }
+                || staging.contains { $0.overlaps(access.paths) }
         }
 
         func conflict(with rename: RenameAccess) -> InteractiveRenameError? {
@@ -125,8 +137,9 @@ enum AdmittedOperation: Sendable {
             case .local(let sourcePath, let targetPath):
                 return overlaps(sourcePath) || overlaps(targetPath)
                     || overlapsSiblingNames(of: targetPath, keepBoth: true) ? .overlappingOperation : nil
-            case .archive(let archivePath):
+            case .archive(let archivePath, let scratch):
                 return overlaps(archivePath) || overlapsSiblingNames(of: archivePath, keepBoth: false)
+                    || scratch.overlaps(localPaths)
                     ? .overlappingOperation : nil
             }
         }
@@ -149,36 +162,57 @@ enum AdmittedOperation: Sendable {
 
     enum RenameAccess: Sendable {
         case local(source: LocalAccess, target: LocalAccess)
-        case archive(LocalAccess)
+        case archive(LocalAccess, scratch: StagingAccess)
         case remote(profile: String)
 
         init(source: PaneEntryReference, newName: String) {
             switch source {
             case .local(let url):
                 self = .local(source: LocalAccess(url), target: LocalAccess(url.deletingLastPathComponent().appendingPathComponent(newName)))
-            case .archive(let url, _): self = .archive(LocalAccess(url))
+            case .archive(let url, _):
+                self = .archive(LocalAccess(url), scratch: StagingAccess(in: FileManager.default.temporaryDirectory, prefix: "wscommander-"))
             case .remote(let profile, _): self = .remote(profile: profile)
             }
         }
     }
 
-    var scope: Scope { Scope(accessedLocations) }
+    /// Each staging path gets its own exclusive random name. Guard against an operation
+    /// explicitly touching that namespace while allowing unrelated entries next to it.
+    struct StagingAccess: Hashable, Sendable {
+        let directories: Set<[String]>
+        let prefix: String
 
-    private var accessedLocations: [PaneLocation] {
+        init(in directory: URL, prefix: String) {
+            directories = LocalAccess(directory).paths
+            self.prefix = prefix
+        }
+
+        func overlaps(_ paths: Set<[String]>) -> Bool {
+            directories.contains { directory in
+                paths.contains { path in
+                    guard !directory.starts(with: path) else { return true }
+                    return path.count > directory.count && path.starts(with: directory) && path[directory.count].hasPrefix(prefix)
+                }
+            }
+        }
+    }
+
+    var scope: Scope {
         switch self {
         case .file(let operation):
             switch operation {
             case .copy(let sources, let directory), .move(let sources, let directory):
-                return sources.map(PaneLocation.local) + [.local(directory)]
-                    + sources.map { .local(directory.appendingPathComponent($0.lastPathComponent)) }
+                return Scope(sources.map(PaneLocation.local) + [.local(directory)]
+                    + sources.map { .local(directory.appendingPathComponent($0.lastPathComponent)) })
             case .copyItem(let source, let target), .moveItem(let source, let target), .rename(let source, let target):
-                return [.local(source), .local(target), .local(target.deletingLastPathComponent())]
+                return Scope([.local(source), .local(target), .local(target.deletingLastPathComponent())])
             case .createDirectory(let directory):
-                return [.local(directory)]
+                return Scope([.local(directory)])
             case .trash(let sources, _):
-                return sources.map(PaneLocation.local)
+                return Scope(sources.map(PaneLocation.local))
             }
         case .pane(let operation):
+            var archiveWrites: Set<URL> = []
             var locations = operation.sources.flatMap { source -> [PaneLocation] in
                 switch source {
                 case .local(let url):
@@ -186,11 +220,11 @@ enum AdmittedOperation: Sendable {
                     let parent = url.deletingLastPathComponent()
                     return [.local(url), .local(parent), .local(parent.appendingPathComponent(name))]
                 case .archive(let url, let path):
-                    let archive = PaneLocation.archive(archiveURL: url, innerPath: path)
                     switch operation.kind {
-                    case .move, .rename, .delete: return [archive, .local(url.deletingLastPathComponent())]
-                    default: return [archive]
+                    case .move, .rename, .delete: archiveWrites.insert(url)
+                    default: break
                     }
+                    return [.archive(archiveURL: url, innerPath: path)]
                 case .remote(let id, let path): return [.remote(profileID: id, path: path)]
                 }
             }
@@ -201,12 +235,13 @@ enum AdmittedOperation: Sendable {
                     if operation.kind != .createDirectory || names.isEmpty { locations.append(destination) }
                     locations += names.map { .local(directory.appendingPathComponent($0)) }
                 case .archive(let url, _):
-                    locations += [destination, .local(url.deletingLastPathComponent())]
+                    archiveWrites.insert(url)
+                    locations.append(destination)
                 case .remote:
                     locations.append(destination)
                 }
             }
-            return locations
+            return Scope(locations, archiveWrites: archiveWrites)
         }
     }
 

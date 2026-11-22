@@ -5,7 +5,10 @@ public enum ForegroundTransferStartResult: Sendable, Equatable {
 }
 
 public enum ForegroundTransferHandoffResult: Sendable, Equatable {
-    case backgroundRunning, finishingCurrentItem, completed, ineligible, stopped
+    case backgroundRunning, finishingCurrentItem
+    /// The transfer finished before the handoff took effect. Read its terminal report.
+    case completed
+    case ineligible, stopped
 }
 
 public enum PaneOperationPhase: Sendable, Equatable {
@@ -146,7 +149,7 @@ public actor PaneOperationQueue {
             let entry = entries[index]
             let phase = entry.terminalState == nil ? entry.phase : nil
             return QueuedPaneOperationSnapshot(id: entry.id, operation: entry.operation, state: state(of: entry),
-                phase: phase, hasStarted: entry.startedInForeground || entry.task != nil || entry.phase == .backgroundRunning,
+                phase: phase, hasStarted: entry.startedInForeground || entry.phase == .backgroundRunning,
                 progress: progress, report: entry.report, speedBytesPerSecond: speed)
         }
         let complete = rows.reduce(0) { $0 + $1.progress.completedItems }
