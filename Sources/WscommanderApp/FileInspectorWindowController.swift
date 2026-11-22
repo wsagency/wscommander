@@ -5,40 +5,52 @@ import WscommanderCore
 
 @MainActor
 final class FileInspectorWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, WKNavigationDelegate {
+    private static let formats: [ListerFormat] = [.text, .hex, .image, .preview, .web, .markdown]
+
     private let commandDispatcher: CommandDispatcher
     private var url: URL
     private var orderedFileURLs: [URL]
     private var siblingIndex: Int
-    private let inspector = LocalFileInspector()
     private let modeChoice = NSSegmentedControl(labels: [
         String(localized: "Text", comment: "Lister display mode for text."),
         String(localized: "Hex", comment: "Lister display mode for hexadecimal bytes."),
         String(localized: "Image", comment: "Lister display mode for images."),
         String(localized: "Preview", comment: "Lister display mode using Quick Look."),
-        String(localized: "Web", comment: "Lister display mode for HTML pages.")
+        String(localized: "Web", comment: "Lister display mode for HTML pages."),
+        String(localized: "Markdown", comment: "Lister display mode for rendered Markdown.")
     ], trackingMode: .selectOne, target: nil, action: nil)
     private let prefixChoice = NSPopUpButton()
     private let fallbackChoice = NSPopUpButton()
     private let fileInfo = NSTextField(wrappingLabelWithString: String(localized: "Reading a bounded file prefix…", comment: "Lister status while reading the start of a file."))
     private let textView = NSTextView()
+    private let markdownView = NativeMarkdownPreview.makeTextView()
     private let expectedHashField = NSTextField()
     private let computeButton = NSButton(title: String(localized: "Compute SHA-256", comment: "Button to compute the selected file's SHA-256 checksum."), target: nil, action: nil)
     private let verifyButton = NSButton(title: String(localized: "Verify", comment: "Button to verify a checksum."), target: nil, action: nil)
     private let digestStatus = NSTextField(wrappingLabelWithString: String(localized: "SHA-256 has not been computed.", comment: "Initial status before computing a checksum."))
     private let hashProgress = NSProgressIndicator()
-    private let imageView = NSImageView()
-    private var imageZoom: CGFloat = 1
-    private let contentScroll = NSScrollView()
-    private let quickLookView: QLPreviewView? = QLPreviewView(frame: .zero, style: .normal)
-    private let webView = WKWebView()
+    private let imageView = ListerImageView()
+    private let viewport = NSView()
+    private let contentScroll = ListerContentScrollView()
+    private var quickLookView: QLPreviewView?
+    private var webView: WKWebView?
+    private var webNavigation: WKNavigation?
     private let hexTable = NSTableView()
-    private var pagedReader: PagedFileReader?
-    private var inspection: FileInspection?
-    private var inspectionError: Error?
+    private var inspection: ListerFile?
+    private var pagedReader: PagedFileReader? { inspection?.reader }
+    private var initialFormat: ListerFormat?
+    private var manualFormat: ListerFormat?
+    private var explicitFormat: ListerFormat? { manualFormat ?? initialFormat }
+    private var onAutomaticRenderFailure: ((URL) -> Bool)?
+    private var reportingAutomaticFailure = false
     private var inspectionTask: Task<Void, Never>?
+    private var renderTask: Task<Void, Never>?
     private var checksumTask: Task<ChecksumResult, Error>?
     private var verificationTask: Task<Bool, Error>?
     private var inspectionGeneration = UUID()
+    private var renderGeneration = UUID()
+    private var findGeneration = UUID()
+    private var pageGeneration = UUID()
     private var checksumGeneration = UUID()
     private var checksumResult: ChecksumResult?
     private var fileSummary = ""
@@ -54,14 +66,24 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var selectedSearchRange: Range<UInt64>?
     /// The file that is shown was chosen, or read again, by an automation client (`run_command`
     /// with Next File, Previous File, or Reload). It is then shown by this process alone: as
-    /// text, hex, or an image, never by WebKit or Quick Look, which run a page's scripts or
+    /// text, hex, an image, or Markdown, never by WebKit or Quick Look, which run a page's scripts or
     /// request what it refers to. This holds until the user opens a file, moves to one, or
     /// chooses Web or Preview: those are the user's decisions.
     private(set) var showsAutomationChosenFile = false
-    var isImageMode: Bool { modeChoice.selectedSegment == 2 }
-    var canAdjustInspectorFont: Bool { modeChoice.selectedSegment == 0 || modeChoice.selectedSegment == 1 }
+    private var displayedFormat: ListerFormat? {
+        Self.formats.indices.contains(modeChoice.selectedSegment) ? Self.formats[modeChoice.selectedSegment] : nil
+    }
+    private var automationIsChoosingFile: Bool {
+        commandDispatcher.isInvokingForAutomation || ViewChangeTurn.origin(ofPendingWork: .user) == .automation
+    }
+    var isImageMode: Bool { displayedFormat == .image }
+    var canAdjustInspectorFont: Bool { displayedFormat == .text || displayedFormat == .hex }
+
+    /// An initial format can force Text or Hex for this file. In automatic mode, returning true
+    /// from the failure callback hands fallback to the caller and dismisses this inspection.
     init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher,
          wordWrap: Bool = true, fontSize: CGFloat = 12,
+         initialFormat: ListerFormat? = nil, onAutomaticRenderFailure: ((URL) -> Bool)? = nil,
          onViewSettingsChanged: ((Bool, CGFloat) -> Void)? = nil) {
         self.url = url.standardizedFileURL
         self.commandDispatcher = commandDispatcher
@@ -69,16 +91,16 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         self.fontSize = max(6, min(48, fontSize))
         self.onViewSettingsChanged = onViewSettingsChanged
         self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
-        if let index = orderedFileURLs.firstIndex(where: { $0.standardizedFileURL == url.standardizedFileURL }) { siblingIndex = index }
-        else { self.orderedFileURLs = [url.standardizedFileURL] + orderedFileURLs.map(\.standardizedFileURL); siblingIndex = 0 }
+        if let index = self.orderedFileURLs.firstIndex(of: self.url) { siblingIndex = index }
+        else { self.orderedFileURLs.insert(self.url, at: 0); siblingIndex = 0 }
         let window = ListerWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 700), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.title = String(localized: "File Inspector", comment: "Lister window title.")
         window.minSize = NSSize(width: 680, height: 460)
+        window.isReleasedWhenClosed = false
         super.init(window: window)
-        (window as? ListerWindow)?.onKeyDown = { [weak self] event in
-            if event.type == .keyDown, event.keyCode == 53, let self, let task = self.findTask {
-                task.cancel()
-                self.findTask = nil
+        window.onKeyDown = { [weak self] event in
+            if event.type == .keyDown, event.keyCode == 53, let self, self.findTask != nil {
+                self.cancelFind()
                 self.fileInfo.stringValue = String(localized: "Search cancelled.", comment: "Lister status when the current search is cancelled.")
                 return true
             }
@@ -86,71 +108,62 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         }
         window.delegate = self
         buildInterface()
-        loadPreview()
+        configureRequest(initialFormat, onAutomaticRenderFailure: onAutomaticRenderFailure)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     var onWillClose: (() -> Void)?
     var onViewSettingsChanged: ((Bool, CGFloat) -> Void)?
 
-    func inspect(_ url: URL) {
-        showsAutomationChosenFile = commandDispatcher.isInvokingForAutomation
+    func inspect(_ url: URL, initialFormat: ListerFormat? = nil,
+                 onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
         let standardized = url.standardizedFileURL
-        guard self.url != standardized else {
-            if window?.isVisible != true { loadPreview() }
-            showWindow(self)
-            window?.makeKeyAndOrderFront(self)
-            return
-        }
-        inspectionTask?.cancel()
-        findTask?.cancel()
-        currentOffset = 0
-        if let index = orderedFileURLs.firstIndex(of: standardized) { siblingIndex = index }
-        checksumGeneration = UUID()
-        checksumTask?.cancel()
-        verificationTask?.cancel()
-        checksumTask = nil
-        verificationTask = nil
-        checksumResult = nil
-        inspection = nil
-        inspectionError = nil
-        self.url = standardized
-        window?.title = String(localized: "File Inspector — \(standardized.lastPathComponent)", comment: "Lister window title with the current file name.")
-        digestStatus.stringValue = String(localized: "SHA-256 has not been computed.", comment: "Initial status before computing a checksum.")
-        loadPreview()
-    }
-    func inspect(_ url: URL, orderedFileURLs: [URL]) {
-        let standardized = url.standardizedFileURL
-        self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
-        if let index = self.orderedFileURLs.firstIndex(of: standardized) {
+        if let index = orderedFileURLs.firstIndex(of: standardized) {
             siblingIndex = index
         } else {
-            self.orderedFileURLs.insert(standardized, at: 0)
+            orderedFileURLs.insert(standardized, at: 0)
             siblingIndex = 0
         }
-        inspect(standardized)
+        // Keep the ordinary focus-existing-window behavior, unless this open replaces an
+        // outstanding request or changes its provenance.
+        if self.url != standardized || window?.isVisible != true || initialFormat != nil || self.initialFormat != nil
+            || onAutomaticRenderFailure != nil || self.onAutomaticRenderFailure != nil
+            || showsAutomationChosenFile || automationIsChoosingFile || reportingAutomaticFailure {
+            self.url = standardized
+            configureRequest(initialFormat, onAutomaticRenderFailure: onAutomaticRenderFailure)
+        }
+        showWindow(self)
+        window?.makeKeyAndOrderFront(self)
+    }
+    func inspect(_ url: URL, orderedFileURLs: [URL], initialFormat: ListerFormat? = nil,
+                 onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
+        self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
+        inspect(url, initialFormat: initialFormat, onAutomaticRenderFailure: onAutomaticRenderFailure)
+    }
+
+    private func configureRequest(_ initialFormat: ListerFormat?, onAutomaticRenderFailure: ((URL) -> Bool)?) {
+        showsAutomationChosenFile = automationIsChoosingFile
+        self.initialFormat = initialFormat == .text || initialFormat == .hex ? initialFormat : nil
+        manualFormat = nil
+        self.onAutomaticRenderFailure = showsAutomationChosenFile || self.initialFormat != nil ? nil : onAutomaticRenderFailure
+        window?.title = String(localized: "File Inspector — \(url.lastPathComponent)", comment: "Lister window title with the current file name.")
+        resetHash()
+        loadPreview()
     }
 
     func windowWillClose(_ notification: Notification) {
-        onWillClose?()
         inspectionGeneration = UUID()
-        checksumGeneration = UUID()
         inspectionTask?.cancel()
-        findTask?.cancel()
-        checksumTask?.cancel()
-        verificationTask?.cancel()
         inspectionTask = nil
-        checksumTask = nil
-        verificationTask = nil
+        inspection = nil
+        onAutomaticRenderFailure = nil
+        clearRenderers()
+        resetHash()
+        onWillClose?()
     }
 
     private func buildInterface() {
         modeChoice.selectedSegment = 0
-        modeChoice.setWidth(60, forSegment: 0)
-        modeChoice.setWidth(125, forSegment: 1)
-        modeChoice.setWidth(60, forSegment: 2)
-        modeChoice.setWidth(75, forSegment: 3)
-        modeChoice.setWidth(60, forSegment: 4)
         modeChoice.target = self
         modeChoice.action = #selector(modeChanged(_:))
         modeChoice.setAccessibilityIdentifier("inspector-mode")
@@ -183,20 +196,21 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
         textView.isEditable = false
         textView.isSelectable = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = !wordWrap
+        textView.autoresizingMask = [.width]
         textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
         textView.textContainer?.widthTracksTextView = wordWrap
         textView.textContainerInset = NSSize(width: 8, height: 8)
         textView.setAccessibilityIdentifier("inspector-text-view")
         textView.setAccessibilityLabel(String(localized: "File text preview", comment: "Accessibility label for the Lister text preview."))
-        webView.navigationDelegate = self
-        webView.setAccessibilityIdentifier("inspector-web-view")
-        webView.setAccessibilityLabel(String(localized: "HTML file preview", comment: "Accessibility label for the Lister HTML preview."))
-        let scroll = contentScroll
-        scroll.setAccessibilityIdentifier("inspector-content-scroll")
-        scroll.documentView = textView
-        scroll.hasVerticalScroller = true
-        scroll.hasHorizontalScroller = true
-        scroll.autohidesScrollers = true
+        markdownView.setAccessibilityIdentifier("inspector-markdown-view")
+        contentScroll.setAccessibilityIdentifier("inspector-content-scroll")
+        contentScroll.autohidesScrollers = true
+        contentScroll.frame = viewport.bounds
+        contentScroll.autoresizingMask = [.width, .height]
+        viewport.addSubview(contentScroll)
+        showDocument(textView)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("hex-dump"))
         column.title = ""
         column.width = 920
@@ -234,6 +248,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         hashProgress.isIndeterminate = true
         hashProgress.controlSize = .small
         hashProgress.isDisplayedWhenStopped = false
+        imageView.setAccessibilityIdentifier("inspector-image-view")
 
         let modeRow = NSStackView(views: [modeChoice, labeled(String(localized: "Prefix", comment: "Label for the number of bytes read for a preview."), prefixChoice), labeled(String(localized: "UTF-8 first; fallback", comment: "Label for the preferred and fallback text encoding."), fallbackChoice)])
         modeRow.orientation = .horizontal
@@ -243,7 +258,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         hashRow.orientation = .horizontal
         hashRow.spacing = 8
         hashRow.alignment = .centerY
-        let stack = NSStackView(views: [modeRow, fileInfo, scroll, hashRow, digestStatus])
+        let stack = NSStackView(views: [modeRow, fileInfo, viewport, hashRow, digestStatus])
         stack.orientation = .vertical
         stack.spacing = 9
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -258,12 +273,11 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             fileInfo.heightAnchor.constraint(equalToConstant: 34),
             hashRow.heightAnchor.constraint(equalToConstant: 32),
             digestStatus.heightAnchor.constraint(equalToConstant: 34),
-            modeChoice.widthAnchor.constraint(equalToConstant: 380),
+            viewport.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24),
             computeButton.widthAnchor.constraint(equalToConstant: 142),
             verifyButton.widthAnchor.constraint(equalToConstant: 74),
             hashProgress.widthAnchor.constraint(equalToConstant: 32)
         ])
-        window?.title = String(localized: "File Inspector — \(url.lastPathComponent)", comment: "Lister window title with the current file name.")
         window?.initialFirstResponder = modeChoice
         modeChoice.nextKeyView = prefixChoice
         prefixChoice.nextKeyView = fallbackChoice
@@ -286,123 +300,289 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         return group
     }
 
+    override func showWindow(_ sender: Any?) {
+        super.showWindow(sender)
+        if inspection != nil, displayedFormat == .preview, quickLookView == nil { mountQuickLook() }
+    }
+
     private func loadPreview() {
-        pagedReader = try? PagedFileReader(url: url)
-        let prefix: Data?
-        if let pagedReader { prefix = try? pagedReader.read(offset: 0, count: 16) }
-        else { prefix = nil }
-        var format = ListerFormatClassifier.mode(for: url, prefix: prefix)
-        if showsAutomationChosenFile { format = ListerFormatClassifier.inertMode(for: format) }
-        switch format {
-        case .text: modeChoice.selectedSegment = 0
-        case .hex: modeChoice.selectedSegment = 1
-        case .image: modeChoice.selectedSegment = 2
-        case .preview: modeChoice.selectedSegment = 3
-        case .web: modeChoice.selectedSegment = 4
-        }
         inspectionTask?.cancel()
         let generation = UUID()
         inspectionGeneration = generation
         inspection = nil
-        let limit = prefixChoice.selectedItem?.representedObject as? Int ?? LocalFileInspector.defaultPrefixLimit
-        let selectedEncoding = fallbackChoice.selectedItem?.representedObject as? String
-        let fallback = selectedEncoding.flatMap(InspectorTextEncoding.init(rawValue:))
-        let request = FileInspectionRequest(url: url, prefixLimit: limit, fallbackEncoding: fallback)
-        fileSummary = String(localized: "Reading at most \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file))…", comment: "Lister status while reading a file prefix up to the byte limit.")
-        fileInfo.stringValue = fileSummary
+        currentOffset = 0
+        selectedSearchRange = nil
+        clearRenderers()
+        hexTable.reloadData()
         textView.string = ""
+        // A Markdown document always uses the native renderer or a raw view, even when it
+        // contains inline HTML or a generator would recognize it as another format.
+        let isMarkdown = ListerFormatClassifier.isMarkdown(url)
+        modeChoice.setEnabled(!isMarkdown, forSegment: 3)
+        modeChoice.setEnabled(!isMarkdown, forSegment: 4)
+        modeChoice.setEnabled(isMarkdown, forSegment: 5)
+        selectFormat(explicitFormat ?? .text)
+        let limit = prefixChoice.selectedItem?.representedObject as? Int ?? LocalFileInspector.defaultPrefixLimit
+        let fallback = selectedEncoding
+        let url = self.url
+        setFileSummary(String(localized: "Reading at most \(ByteCountFormatter.string(fromByteCount: Int64(limit), countStyle: .file))…", comment: "Lister status while reading a file prefix up to the byte limit."))
         updateHashControls()
+        let worker = Task.detached(priority: .userInitiated) { try ListerFile(url: url, prefixLimit: limit, fallback: fallback) }
         inspectionTask = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let result = try await self.inspector.inspect(request)
-                guard !Task.isCancelled, self.inspectionGeneration == generation else { return }
-                self.inspection = result
-                if result.text == nil && self.modeChoice.selectedSegment == 0 { self.modeChoice.selectedSegment = 1 }
-                let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: result.fileSize), countStyle: .file)
-                let read = ByteCountFormatter.string(fromByteCount: Int64(result.bytesRead), countStyle: .file)
-                self.fileSummary = result.isTruncated
+            let result = await withTaskCancellationHandler {
+                await worker.result
+            } onCancel: {
+                worker.cancel()
+            }
+            guard let self, !Task.isCancelled, self.inspectionGeneration == generation else { return }
+            self.inspectionTask = nil
+            switch result {
+            case .success(let file):
+                self.inspection = file
+                var format = self.explicitFormat ?? file.format
+                if self.showsAutomationChosenFile { format = ListerFormatClassifier.inertMode(for: format) }
+                self.selectFormat(format)
+                let size = ByteCountFormatter.string(fromByteCount: Int64(clamping: file.reader.fileSize), countStyle: .file)
+                let read = ByteCountFormatter.string(fromByteCount: Int64(file.bytesRead), countStyle: .file)
+                self.setFileSummary(file.bytesRead < file.reader.fileSize
                     ? String(localized: "PREFIX TRUNCATED — showing first \(read) of \(size)", comment: "Lister status indicating the file preview prefix was truncated.")
-                    : String(localized: "Complete preview — \(size) (\(read) read)", comment: "Lister status with the full file size and number of bytes read.")
+                    : String(localized: "Complete preview — \(size) (\(read) read)", comment: "Lister status with the full file size and number of bytes read."))
+                self.updateHashControls()
                 self.renderInspection()
-                self.updateHashControls()
-                self.inspectionTask = nil
-            } catch {
-                guard self.inspectionGeneration == generation else { return }
-                self.inspectionError = error
-                self.fileSummary = String(localized: "Inspection failed: \(error.localizedDescription)", comment: "Lister error status with the inspection failure reason.")
-                self.fileInfo.stringValue = fileSummary
-                self.textView.string = ""
-                self.updateHashControls()
-                self.inspectionTask = nil
+            case .failure(let error):
+                guard !self.handOffAutomaticFailure() else { return }
+                self.setFileSummary(String(localized: "Inspection failed: \(error.localizedDescription)", comment: "Lister error status with the inspection failure reason."))
             }
         }
+    }
+
+    private func setFileSummary(_ summary: String) {
+        fileSummary = summary
+        fileInfo.stringValue = summary
+    }
+
+    private func selectFormat(_ format: ListerFormat) {
+        if let segment = Self.formats.firstIndex(of: format) { modeChoice.selectedSegment = segment }
+    }
+
+    private func clearRenderers() {
+        renderGeneration = UUID()
+        renderTask?.cancel()
+        renderTask = nil
+        pageGeneration = UUID()
+        cancelFind()
+        webNavigation = nil
+        webView?.navigationDelegate = nil
+        webView?.stopLoading()
+        // close() permanently invalidates a QLPreviewView. Retire it while mounted and
+        // create a fresh one if the user returns to Preview or reopens this window.
+        quickLookView?.close()
+        quickLookView = nil
+        webView = nil
+        imageView.clear()
+        markdownView.string = ""
+        showDocument(textView)
+    }
+
+    private func showDocument(_ view: NSView, vertical: Bool = true, horizontal: Bool = false) {
+        contentScroll.hasVerticalScroller = vertical
+        contentScroll.hasHorizontalScroller = horizontal
+        guard contentScroll.documentView !== view else { return }
+        window?.contentView?.layoutSubtreeIfNeeded()
+        view.frame = NSRect(origin: .zero, size: contentScroll.contentSize)
+        contentScroll.documentView = view
+        contentScroll.contentView.scroll(to: .zero)
+        contentScroll.reflectScrolledClipView(contentScroll.contentView)
+    }
+
+    /// A handler may synchronously open another file or close this window. In either case
+    /// the old render must stop, regardless of the value the handler returned.
+    private func handOffAutomaticFailure() -> Bool {
+        guard !showsAutomationChosenFile, explicitFormat == nil, let handler = onAutomaticRenderFailure else { return false }
+        onAutomaticRenderFailure = nil
+        let generation = renderGeneration
+        let wasReporting = reportingAutomaticFailure
+        reportingAutomaticFailure = true
+        defer { reportingAutomaticFailure = wasReporting }
+        let handled = handler(url)
+        guard renderGeneration == generation else { return true }
+        if handled { closeInspector() }
+        return handled
     }
 
     private func renderInspection() {
-        guard let inspection else { return }
+        guard let file = inspection, let format = displayedFormat else { return }
+        clearRenderers()
         fileInfo.stringValue = fileSummary
-        // Quick Look and WebKit are not given a file an automation client chose.
-        if showsAutomationChosenFile, modeChoice.selectedSegment >= 3 { modeChoice.selectedSegment = 0 }
-        if modeChoice.selectedSegment == 2 {
-            contentScroll.documentView = imageView
-            let imageURL = url
-            let generation = inspectionGeneration
-            Task.detached(priority: .userInitiated) { [weak self] in
-                let image = NSImage(contentsOf: imageURL)
-                await MainActor.run {
-                    guard let self, self.inspectionGeneration == generation, self.modeChoice.selectedSegment == 2 else { return }
-                    self.imageView.image = image
-                    self.imageView.imageScaling = .scaleProportionallyUpOrDown
-                    if let representation = image?.representations.first {
-                        self.fileInfo.stringValue = self.fileSummary + String(localized: " · Image \(representation.pixelsWide) × \(representation.pixelsHigh)", comment: "Inspector file summary suffix with image pixel dimensions.")
-                    } else { self.fileInfo.stringValue = self.fileSummary + String(localized: " · Unable to decode image", comment: "Inspector file summary suffix for an undecodable image.") }
-                }
-            }
-        } else if modeChoice.selectedSegment == 3 {
-            if let quickLookView {
-                quickLookView.previewItem = FileURLPreviewItem(url: url)
-                quickLookView.refreshPreviewItem()
-                contentScroll.documentView = quickLookView
+        switch format {
+        case .text:
+            if !file.decodesAsText && explicitFormat == nil {
+                guard !handOffAutomaticFailure() else { return }
+                selectFormat(.hex)
+                showHex()
             } else {
-                contentScroll.documentView = textView
-                textView.string = String(localized: "Quick Look is unavailable for this system.", comment: "Message shown when Quick Look is unavailable.")
+                onAutomaticRenderFailure = nil
+                showDocument(textView, horizontal: !wordWrap)
+                textView.string = file.text
+                fileInfo.stringValue += " · \(file.encoding.displayName)"
             }
-        } else if modeChoice.selectedSegment == 4 {
-            contentScroll.documentView = webView
-            if webView.url?.standardizedFileURL != url {
-                if webView.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent()) == nil {
-                    fallBackToTextAfterWebFailure()
-                }
-            }
-        } else if modeChoice.selectedSegment == 1 {
-            contentScroll.documentView = hexTable
-            hexTable.reloadData()
-        } else if let text = inspection.text {
-            contentScroll.documentView = textView
-            textView.string = text
-            if let encoding = inspection.textEncodingUsed { fileInfo.stringValue += " · Text: \(encoding.displayName)" }
-        } else {
-            contentScroll.documentView = textView
-            textView.string = String(localized: "The prefix is not valid text. Select an encoding or switch to Hex.", comment: "Lister message for a file prefix that cannot be decoded as text.")
+        case .hex:
+            if !handOffAutomaticFailure() { showHex() }
+        case .image:
+            showDocument(imageView, vertical: false)
+            renderImage(from: file.reader)
+        case .markdown:
+            showDocument(markdownView)
+            renderMarkdown(from: file.reader, fallback: selectedEncoding)
+        case .preview:
+            if !showsAutomationChosenFile { mountQuickLook() }
+        case .web:
+            if !showsAutomationChosenFile { mountWeb() }
         }
     }
+
+    private func showHex() {
+        showDocument(hexTable, horizontal: true)
+        hexTable.reloadData()
+    }
+
+    private func renderImage(from reader: PagedFileReader) {
+        let generation = renderGeneration
+        renderTask = Task { [weak self] in
+            let result: Result<ListerDecodedImage, Error>
+            do { result = .success(try await ListerImageDecoder.shared.decode(reader)) }
+            catch { result = .failure(error) }
+            guard let self, !Task.isCancelled, self.renderGeneration == generation else { return }
+            self.renderTask = nil
+            switch result {
+            case .success(let decoded):
+                self.onAutomaticRenderFailure = nil
+                self.imageView.display(decoded, in: self.contentScroll.contentSize)
+                self.fileInfo.stringValue = self.fileSummary + String(localized: " · Image \(decoded.width) × \(decoded.height)", comment: "Inspector file summary suffix with image pixel dimensions.")
+            case .failure(let error):
+                guard !self.handOffAutomaticFailure() else { return }
+                if self.explicitFormat == nil, self.url.pathExtension.lowercased() == "svg",
+                   self.inspection?.decodesAsText == true {
+                    self.selectFormat(.text)
+                    self.renderInspection()
+                }
+                let reason = (error as? ListerImageDecoder.DecodeError)?.errorDescription
+                    ?? String(localized: "Unable to decode image.", comment: "Status for an unreadable or unsupported raster image.")
+                self.fileInfo.stringValue = self.fileSummary + " · " + reason
+            }
+        }
+    }
+
+    private func renderMarkdown(from reader: PagedFileReader, fallback: InspectorTextEncoding?) {
+        let generation = renderGeneration
+        let worker = Task.detached(priority: .userInitiated) {
+            guard reader.fileSize <= NativeMarkdownPreview.maximumBytes else { throw NativeMarkdownPreview.PreviewError.tooLarge }
+            let data = try reader.read(offset: 0, count: Int(reader.fileSize))
+            guard data.count == reader.fileSize else { throw NativeMarkdownPreview.PreviewError.cannotRender }
+            let encoding = ListerFile.preferredEncoding(for: data, fallback: fallback)
+            let source = try TextDocumentCodec.decode(data, encoding: encoding).text
+            return try await NativeMarkdownPreview.shared.parse(source)
+        }
+        renderTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler {
+                await worker.result
+            } onCancel: {
+                worker.cancel()
+            }
+            guard let self, !Task.isCancelled, self.renderGeneration == generation else { return }
+            self.renderTask = nil
+            switch result {
+            case .success(let parsed):
+                self.onAutomaticRenderFailure = nil
+                NativeMarkdownPreview.display(parsed, in: self.markdownView, fontSize: self.fontSize)
+                let size = ByteCountFormatter.string(fromByteCount: Int64(reader.fileSize), countStyle: .file)
+                self.fileInfo.stringValue = String(localized: "Complete preview — \(size) (\(size) read)", comment: "Lister status with the full file size and number of bytes read.")
+            case .failure(let error):
+                guard !self.handOffAutomaticFailure() else { return }
+                let reason = (error as? NativeMarkdownPreview.PreviewError)?.errorDescription
+                    ?? NativeMarkdownPreview.PreviewError.cannotRender.localizedDescription
+                if self.explicitFormat == nil {
+                    self.selectFormat(self.inspection?.decodesAsText == true ? .text : .hex)
+                    self.renderInspection()
+                } else { self.markdownView.string = reason }
+                self.fileInfo.stringValue = self.fileSummary + " · " + reason
+            }
+        }
+    }
+
+    private func mountQuickLook() {
+        guard !showsAutomationChosenFile, let window, window.isVisible else { return }
+        guard let view = QLPreviewView(frame: NSRect(origin: .zero, size: contentScroll.contentSize), style: .normal) else {
+            showRendererFailure(String(localized: "Quick Look is unavailable for this system.", comment: "Message shown when Quick Look is unavailable."), fallback: .hex)
+            return
+        }
+        quickLookView = view
+        view.shouldCloseWithWindow = false
+        view.autoresizingMask = [.width, .height]
+        showDocument(view, vertical: false)
+        let generation = renderGeneration
+        let url = self.url
+        renderTask = Task { [weak self, weak view] in
+            guard let self, let view, !Task.isCancelled, self.renderGeneration == generation,
+                  view === self.quickLookView, self.window?.isVisible == true, view.window === self.window else { return }
+            self.renderTask = nil
+            // Setting a new item starts the asynchronous load. refreshPreviewItem is only
+            // for changes to the item the view already holds.
+            view.previewItem = FileURLPreviewItem(url: url)
+            self.onAutomaticRenderFailure = nil
+        }
+    }
+
+    private func mountWeb() {
+        let view = WKWebView()
+        webView = view
+        view.navigationDelegate = self
+        view.autoresizingMask = [.width, .height]
+        view.setAccessibilityIdentifier("inspector-web-view")
+        view.setAccessibilityLabel(String(localized: "HTML file preview", comment: "Accessibility label for the Lister HTML preview."))
+        showDocument(view, vertical: false)
+        webNavigation = view.loadFileURL(url, allowingReadAccessTo: url.deletingLastPathComponent())
+        if webNavigation == nil { webPreviewFailed() }
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard webView === self.webView, let navigation, navigation === webNavigation else { return }
+        webNavigation = nil
+        onAutomaticRenderFailure = nil
+    }
+
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
-        fallBackToTextAfterWebFailure()
+        guard webView === self.webView, let navigation, navigation === webNavigation else { return }
+        webPreviewFailed()
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        fallBackToTextAfterWebFailure()
+        self.webView(webView, didFail: navigation, withError: error)
     }
 
-    private func fallBackToTextAfterWebFailure() {
-        guard modeChoice.selectedSegment == 4 else { return }
-        modeChoice.selectedSegment = 0
-        renderInspection()
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === self.webView else { return }
+        webPreviewFailed()
+    }
+
+    private func webPreviewFailed() {
+        showRendererFailure(String(localized: "The HTML preview could not be loaded.", comment: "Status when the Web view cannot show the selected HTML file."), fallback: .text)
+    }
+
+    private func showRendererFailure(_ reason: String, fallback: ListerFormat) {
+        guard !handOffAutomaticFailure() else { return }
+        if explicitFormat == nil {
+            selectFormat(fallback)
+            renderInspection()
+        } else {
+            clearRenderers()
+            textView.string = reason
+        }
+        fileInfo.stringValue = fileSummary + " · " + reason
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        guard tableView === hexTable, let size = inspection?.fileSize else { return 0 }
+        guard tableView === hexTable, let size = pagedReader?.fileSize else { return 0 }
         return Int((size + 15) / 16)
     }
 
@@ -429,31 +609,37 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         }
         return field
     }
-    private func setImageScale(actualSize: Bool) {
-        guard let size = imageView.image?.size else { return }
-        if actualSize {
-            imageView.imageScaling = .scaleNone
-            imageView.setFrameSize(NSSize(width: size.width * imageZoom, height: size.height * imageZoom))
-        } else {
-            imageZoom = 1
-            imageView.imageScaling = .scaleProportionallyUpOrDown
+    private func setImageZoom(_ zoom: CGFloat?) {
+        guard isImageMode, contentScroll.documentView === imageView else { return }
+        imageView.zoom = zoom
+        contentScroll.hasHorizontalScroller = zoom != nil
+        contentScroll.hasVerticalScroller = zoom != nil
+        imageView.layout(toFit: contentScroll.contentSize)
+        if zoom == nil {
+            contentScroll.contentView.scroll(to: .zero)
+            contentScroll.reflectScrolledClipView(contentScroll.contentView)
         }
     }
 
     @objc private func modeChanged(_ sender: Any?) {
-        // The user's click on Preview or Web is the user's decision to show the file that way.
-        if modeChoice.selectedSegment >= 3 { showsAutomationChosenFile = false }
-        renderInspection()
-        focusInspectorContent()
+        setInspectorMode(modeChoice.selectedSegment)
     }
-    @objc private func prefixChanged(_ sender: Any?) { loadPreview() }
-    @objc private func fallbackChanged(_ sender: Any?) { loadPreview() }
+    @objc private func prefixChanged(_ sender: Any?) { reloadPreviewOptions() }
+    @objc private func fallbackChanged(_ sender: Any?) { reloadPreviewOptions() }
+    private func reloadPreviewOptions() {
+        onAutomaticRenderFailure = nil
+        loadPreview()
+    }
     func closeInspector() { close() }
     func moveToNextFile() { moveSibling(1) }
     func moveToPreviousFile() { moveSibling(-1) }
     func toggleInspectorWordWrap() {
         wordWrap.toggle()
         textView.textContainer?.widthTracksTextView = wordWrap
+        textView.isHorizontallyResizable = !wordWrap
+        textView.textContainer?.containerSize = NSSize(width: wordWrap ? contentScroll.contentSize.width : CGFloat.greatestFiniteMagnitude,
+                                                      height: CGFloat.greatestFiniteMagnitude)
+        if contentScroll.documentView === textView { contentScroll.hasHorizontalScroller = !wordWrap }
         onViewSettingsChanged?(wordWrap, fontSize)
     }
     func showInspectorFind() { promptFind() }
@@ -470,6 +656,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let isHex = raw.lowercased().hasPrefix("0x")
         let digits = isHex ? String(raw.dropFirst(2)) : raw
         guard let offset = UInt64(digits, radix: isHex ? 16 : 10) else { return false }
+        if !canAdjustInspectorFont { setInspectorMode(0) }
         currentOffset = min(offset, pagedReader?.fileSize ?? offset)
         selectedSearchRange = nil
         fileInfo.stringValue = String(localized: "Byte offset \(currentOffset)", comment: "Lister status after navigating to a byte offset.")
@@ -481,21 +668,24 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
     func showInspectorGoToOffset() { promptGoTo() }
     func setInspectorMode(_ index: Int) {
-        guard (0..<5).contains(index) else { return }
-        if index >= 3 {
-            // Preview and Web are the user's to choose; `run_command` refuses both commands as well.
-            guard !commandDispatcher.isInvokingForAutomation else { return }
+        guard Self.formats.indices.contains(index), modeChoice.isEnabled(forSegment: index) else { return }
+        let format = Self.formats[index]
+        if format == .preview || format == .web {
+            guard !automationIsChoosingFile else { return }
             showsAutomationChosenFile = false
         }
+        manualFormat = format
+        onAutomaticRenderFailure = nil
         modeChoice.selectedSegment = index
         renderInspection()
         focusInspectorContent()
     }
-    func showImageActualSize() { setImageScale(actualSize: true) }
-    func fitInspectorImage() { setImageScale(actualSize: false) }
+    func showImageActualSize() { setImageZoom(1) }
+    func fitInspectorImage() { setImageZoom(nil) }
     func zoomInspectorImage(by delta: CGFloat) {
-        imageZoom = max(0.1, min(8, imageZoom + delta))
-        setImageScale(actualSize: true)
+        guard let fit = imageView.fitScale(in: contentScroll.contentSize) else { return }
+        let current = imageView.zoom ?? fit
+        setImageZoom(max(min(0.1, fit), min(max(8, fit), current * (1 + delta))))
     }
     func changeInspectorFontSize(by delta: CGFloat) {
         fontSize = max(6, min(48, fontSize + delta))
@@ -511,11 +701,12 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
     func reloadInspectorFile() {
         // A client's reload reads the file as it is now, which may no longer be what the user opened.
-        if commandDispatcher.isInvokingForAutomation { showsAutomationChosenFile = true }
-        findTask?.cancel()
-        currentOffset = 0
-        selectedSearchRange = nil
-        loadPreview()
+        if automationIsChoosingFile {
+            showsAutomationChosenFile = true
+            manualFormat = nil
+        }
+        resetHash()
+        reloadPreviewOptions()
     }
     func loadNextInspectorPage() { loadPage(at: currentOffset &+ UInt64(PagedFileReader.defaultPageSize)) }
     func loadPreviousInspectorPage() {
@@ -580,15 +771,16 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             return
         }
         let raw = value.lowercased().hasPrefix("line:") ? String(value.dropFirst(5)) : value
-        let generation = inspectionGeneration
-        let url = self.url
+        if !canAdjustInspectorFont { setInspectorMode(0) }
+        let generation = UUID()
+        pageGeneration = generation
+        guard let reader = pagedReader else { return }
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let reader = try PagedFileReader(url: url)
                 let target = UInt64(raw).flatMap { $0 > 0 ? $0 : nil }
                 let offset = try target.map { try reader.offset(forLine: $0) }
                 await MainActor.run {
-                    guard let self, self.inspectionGeneration == generation else { return }
+                    guard let self, self.pageGeneration == generation else { return }
                     guard let offset else {
                         self.fileInfo.stringValue = String(localized: "Invalid line number or byte offset.", comment: "Lister status for invalid Go To input.")
                         return
@@ -599,15 +791,25 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 }
             } catch {
                 await MainActor.run {
-                    guard let self, self.inspectionGeneration == generation else { return }
+                    guard let self, self.pageGeneration == generation else { return }
                     self.fileInfo.stringValue = String(localized: "Navigation failed: \(error.localizedDescription)", comment: "Lister status when Go To navigation fails.")
                 }
             }
         }
     }
+
+    private func cancelFind() {
+        findGeneration = UUID()
+        guard let findTask else { return }
+        findTask.cancel()
+        self.findTask = nil
+        if checksumTask == nil, verificationTask == nil { hashProgress.stopAnimation(nil) }
+    }
+
     private func runFind(from offset: UInt64, backwards: Bool = false) {
-        findTask?.cancel()
-        let url = self.url
+        if !canAdjustInspectorFont { setInspectorMode(hexSearch ? 1 : 0) }
+        guard let reader = pagedReader else { return }
+        cancelFind()
         let query = searchText
         let mode: InspectorSearchMode = hexSearch ? .hexadecimal : .text
         let sensitive = caseSensitive
@@ -615,20 +817,19 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let regex = regularExpression
         let encoding = selectedEncoding
         let backwardsSearch = backwards
-        let generation = inspectionGeneration
+        let generation = findGeneration
         fileInfo.stringValue = String(localized: "Searching…", comment: "Lister status while searching file contents.")
         hashProgress.isIndeterminate = false
         hashProgress.doubleValue = 0
         hashProgress.startAnimation(nil)
         findTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let reader = try PagedFileReader(url: url)
                 let searchOffset = backwardsSearch && offset == 0 ? reader.fileSize : offset
                 let options = InspectorSearchOptions(mode: mode, encoding: encoding, caseSensitive: sensitive,
                                                      wholeWords: words, regularExpression: regex)
                 let progress: @Sendable (Double) -> Void = { [weak self] fraction in
                     Task { @MainActor in
-                        guard let self, self.inspectionGeneration == generation else { return }
+                        guard let self, self.findGeneration == generation, self.findTask != nil else { return }
                         self.hashProgress.doubleValue = fraction
                     }
                 }
@@ -639,7 +840,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                                               backwards: backwardsSearch, options: options)
                 }
                 await MainActor.run {
-                    guard let self, self.inspectionGeneration == generation else { return }
+                    guard let self, self.findGeneration == generation else { return }
                     if let match {
                         self.currentOffset = match.byteRange.lowerBound
                         self.selectedSearchRange = match.byteRange
@@ -657,7 +858,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 }
             } catch {
                 await MainActor.run {
-                    guard let self, self.inspectionGeneration == generation else { return }
+                    guard let self, self.findGeneration == generation else { return }
                     self.hashProgress.stopAnimation(nil)
                     self.fileInfo.stringValue = Task.isCancelled
                         ? String(localized: "Search cancelled.", comment: "Lister status when the current search is cancelled.")
@@ -672,21 +873,23 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         switch modeChoice.selectedSegment {
         case 0: window?.makeFirstResponder(textView)
         case 1: window?.makeFirstResponder(hexTable)
+        case 5: window?.makeFirstResponder(markdownView)
         default: break
         }
     }
 
     private func loadPage(at offset: UInt64, selecting matchRange: Range<UInt64>? = nil) {
+        guard canAdjustInspectorFont, let reader = pagedReader else { return }
         focusInspectorContent()
-        let url = self.url
-        let generation = inspectionGeneration
-        let encoding = selectedEncoding
+        let generation = UUID()
+        pageGeneration = generation
+        let encoding = inspection?.encoding
         let hex = modeChoice.selectedSegment == 1
         Task.detached(priority: .userInitiated) { [weak self] in
             do {
                 if hex {
                     await MainActor.run {
-                        guard let self, self.inspectionGeneration == generation else { return }
+                        guard let self, self.pageGeneration == generation else { return }
                         self.currentOffset = offset
                         self.selectedSearchRange = matchRange
                         let row = Int(offset / 16)
@@ -696,7 +899,6 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                         }
                     }
                 } else {
-                    let reader = try PagedFileReader(url: url)
                     let data = try reader.readPage(at: offset)
                     let decoded = PagedFileReader.decode(data, encoding: encoding)
                     let selectionText: String?
@@ -708,10 +910,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                         } else { selectionText = nil }
                     } else { selectionText = nil }
                     await MainActor.run {
-                        guard let self, self.inspectionGeneration == generation else { return }
+                        guard let self, self.pageGeneration == generation else { return }
                         self.currentOffset = offset
                         self.selectedSearchRange = matchRange
-                        self.textView.string = decoded.text
+                        self.textView.string = decoded.text.replacingOccurrences(of: "\0", with: "�")
                         if let selectionText {
                             let selection = NSRange(location: 0, length: selectionText.utf16.count)
                             self.textView.setSelectedRange(selection)
@@ -779,6 +981,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         checksumGeneration = UUID()
         computeButton.isEnabled = false
         verifyButton.isEnabled = false
+        hashProgress.isIndeterminate = true
         hashProgress.startAnimation(nil)
         digestStatus.stringValue = message
     }
@@ -790,12 +993,55 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         updateHashControls()
     }
 
+    private func resetHash() {
+        checksumGeneration = UUID()
+        checksumTask?.cancel()
+        verificationTask?.cancel()
+        checksumResult = nil
+        finishHashWork()
+        digestStatus.stringValue = String(localized: "SHA-256 has not been computed.", comment: "Initial status before computing a checksum.")
+    }
+
     private func updateHashControls() {
-        let enabled = inspection != nil && inspectionError == nil && checksumTask == nil && verificationTask == nil
+        let enabled = inspection != nil && checksumTask == nil && verificationTask == nil
         computeButton.isEnabled = enabled
         verifyButton.isEnabled = enabled
     }
 }
+
+private struct ListerFile: Sendable {
+    let reader: PagedFileReader
+    let format: ListerFormat
+    let bytesRead: UInt64
+    let text: String
+    let encoding: InspectorTextEncoding
+    let decodesAsText: Bool
+
+    init(url: URL, prefixLimit: Int, fallback: InspectorTextEncoding?) throws {
+        try Task.checkCancellation()
+        reader = try PagedFileReader(url: url)
+        let data = try reader.read(offset: 0, count: prefixLimit)
+        bytesRead = UInt64(data.count)
+        format = ListerFormatClassifier.mode(for: url, prefix: Data(data.prefix(512)))
+        let preferred = Self.preferredEncoding(for: data, fallback: fallback)
+        let decoded = PagedFileReader.decode(data, encoding: preferred)
+        // The raw view can show replacement characters. Automatic mode and the editor
+        // use lossless decoding to decide whether the bytes are text. Foundation can
+        // silently drop a trailing byte during UTF-16 decoding, so use the byte stream
+        // directly when a round trip fails.
+        decodesAsText = (try? TextDocumentCodec.decode(data, encoding: decoded.encoding)) != nil
+        encoding = decodesAsText ? decoded.encoding : .utf8
+        let displayText = decodesAsText ? decoded.text : String(decoding: data, as: UTF8.self)
+        text = displayText.replacingOccurrences(of: "\0", with: "�")
+    }
+
+    static func preferredEncoding(for data: Data, fallback: InspectorTextEncoding?) -> InspectorTextEncoding? {
+        if data.starts(with: [0xff, 0xfe]) || data.starts(with: [0xfe, 0xff]) { return nil }
+        if !data.prefix(128).contains(0), String(data: data, encoding: .utf8) != nil { return .utf8 }
+        return fallback
+    }
+}
+
 @MainActor
 private final class ListerWindow: NSWindow {
     var onKeyDown: ((NSEvent) -> Bool)?

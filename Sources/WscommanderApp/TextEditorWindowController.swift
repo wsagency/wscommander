@@ -14,11 +14,18 @@ final class TextEditorCoordinator {
         var openWithDefaultApplication: (URL) -> Void
     }
 
+    private struct OpenRequest {
+        let url: URL
+        let parent: NSWindow?
+        let onOpenFailure: ((URL, TextDocumentError) -> Bool)?
+        let status: (String) -> Void
+    }
+
     private let actions: Actions
     private(set) var controllers: [TextEditorWindowController] = [] {
         didSet { updateKeyMonitor() }
     }
-    private var pendingOpens: Set<URL> = []
+    private var pendingOpens: [URL: OpenRequest] = [:]
     private var keyMonitor: Any?
     /// The window receiving main-menu commands; the smoke, which never activates the app, injects it.
     var keyWindow: () -> NSWindow? = { NSApp.keyWindow }
@@ -32,28 +39,35 @@ final class TextEditorCoordinator {
     }
     var isOpening: Bool { !pendingOpens.isEmpty }
 
-    /// Opens `url` in an editor window, or focuses the window already editing it. Binary and
-    /// oversized files are explained in a sheet on `parent` with alternatives; other failures are
-    /// reported through `status`.
-    func open(_ url: URL, parent: NSWindow?, status: @escaping (String) -> Void) {
+    /// The callback may handle a binary, undecodable, or oversized file and return true to
+    /// suppress the default sheet. Other read failures are reported through `status`.
+    func open(_ url: URL, parent: NSWindow?, onOpenFailure: ((URL, TextDocumentError) -> Bool)? = nil,
+              status: @escaping (String) -> Void) {
         let key = Self.key(for: url)
         if let existing = controller(for: key) {
             existing.present()
             return
         }
-        guard pendingOpens.insert(key).inserted else { return }
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let result: Result<LoadedTextDocument, TextDocumentError>
-            do { result = .success(try TextDocumentFile.load(from: key)) }
-            catch let error as TextDocumentError { result = .failure(error) }
-            catch { result = .failure(.ioFailure(EIO)) }
-            await MainActor.run { self?.finishOpening(key, result: result, parent: parent, status: status) }
+        let fallback = ViewChangeTurn.origin(ofPendingWork: .user) == .automation ? nil : onOpenFailure
+        let request = OpenRequest(url: url, parent: parent, onOpenFailure: fallback, status: status)
+        guard pendingOpens.updateValue(request, forKey: key) == nil else { return }
+        let worker = Task.detached(priority: .userInitiated) { () -> Result<LoadedTextDocument, TextDocumentError> in
+            do { return .success(try TextDocumentFile.load(from: key)) }
+            catch let error as TextDocumentError { return .failure(error) }
+            catch { return .failure(.ioFailure(EIO)) }
+        }
+        Task { [weak self] in
+            let result = await worker.value
+            self?.finishOpening(key, result: result)
         }
     }
 
-    private func finishOpening(_ url: URL, result: Result<LoadedTextDocument, TextDocumentError>,
-                               parent: NSWindow?, status: (String) -> Void) {
-        pendingOpens.remove(url)
+    private func finishOpening(_ url: URL, result: Result<LoadedTextDocument, TextDocumentError>) {
+        guard let request = pendingOpens.removeValue(forKey: url) else { return }
+        if let existing = controller(for: url) {
+            existing.present()
+            return
+        }
         switch result {
         case .success(let loaded):
             let controller = TextEditorWindowController(loaded: loaded, fontSize: actions.fontSize(), wordWrap: actions.wordWrap())
@@ -68,13 +82,18 @@ final class TextEditorCoordinator {
             controllers.append(controller)
             let offset = CGFloat((controllers.count - 1) % 8) * 22
             controller.showWindow(nil)
-            WindowCentering.center(controller.window, on: parent)
+            WindowCentering.center(controller.window, on: request.parent)
             if offset > 0, let window = controller.window {
                 window.setFrameOrigin(NSPoint(x: window.frame.minX + offset, y: window.frame.minY - offset))
             }
             controller.present()
         case .failure(let error):
-            presentOpenFailure(error, for: url, parent: parent, status: status)
+            switch error {
+            case .binaryContent, .undecodable, .tooLarge:
+                if request.onOpenFailure?(request.url, error) == true || pendingOpens[url] != nil { return }
+            default: break
+            }
+            presentOpenFailure(error, for: url, parent: request.parent, status: request.status)
         }
     }
 
@@ -176,6 +195,11 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     let textView: NSTextView
     private let scrollView: NSScrollView
+    private let splitView = NSSplitView()
+    private let markdownScrollView = NSScrollView()
+    private let markdownView = NativeMarkdownPreview.makeTextView()
+    private let markdownPreviewButton = NSButton(checkboxWithTitle: String(localized: "Preview", comment: "Editor checkbox for the rendered Markdown preview."), target: nil, action: nil)
+    private var markdownPreviewTask: Task<Void, Never>?
     private let positionLabel = NSTextField(labelWithString: "")
     private let encodingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let lineEndingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -294,10 +318,19 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         wrapCheckbox.controlSize = .small
         wrapCheckbox.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         wrapCheckbox.state = wordWrap ? .on : .off
+        markdownPreviewButton.controlSize = .small
+        markdownPreviewButton.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        markdownPreviewButton.target = self
+        markdownPreviewButton.action = #selector(toggleMarkdownPreview(_:))
+        markdownPreviewButton.setAccessibilityIdentifier("text-editor-markdown-toggle")
+        markdownPreviewButton.setAccessibilityLabel(String(localized: "Markdown preview", comment: "Accessibility label for the native Markdown preview."))
+        markdownView.setAccessibilityIdentifier("text-editor-markdown-view")
+        markdownScrollView.hasVerticalScroller = true
+        markdownScrollView.autohidesScrollers = true
 
         let spacer = NSView()
         spacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let statusBar = NSStackView(views: [positionLabel, spacer, wrapCheckbox, lineEndingPopup, encodingPopup, actionsPopup])
+        let statusBar = NSStackView(views: [positionLabel, spacer, markdownPreviewButton, wrapCheckbox, lineEndingPopup, encodingPopup, actionsPopup])
         statusBar.orientation = .horizontal
         statusBar.spacing = 10
         statusBar.edgeInsets = NSEdgeInsets(top: 3, left: 10, bottom: 3, right: 8)
@@ -307,14 +340,18 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         divider.boxType = .separator
         divider.translatesAutoresizingMaskIntoConstraints = false
 
-        content.addSubview(scrollView)
+        splitView.isVertical = true
+        splitView.dividerStyle = .thin
+        splitView.translatesAutoresizingMaskIntoConstraints = false
+        splitView.addArrangedSubview(scrollView)
+        content.addSubview(splitView)
         content.addSubview(divider)
         content.addSubview(statusBar)
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: content.topAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            scrollView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            scrollView.bottomAnchor.constraint(equalTo: divider.topAnchor),
+            splitView.topAnchor.constraint(equalTo: content.topAnchor),
+            splitView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            splitView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            splitView.bottomAnchor.constraint(equalTo: divider.topAnchor),
             divider.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             divider.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             divider.bottomAnchor.constraint(equalTo: statusBar.topAnchor),
@@ -345,6 +382,9 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         window?.title = fileURL.lastPathComponent
         window?.representedURL = fileURL
         window?.isDocumentEdited = hasUnsavedChanges
+        let isMarkdown = ListerFormatClassifier.isMarkdown(fileURL)
+        markdownPreviewButton.isHidden = !isMarkdown
+        if !isMarkdown { hideMarkdownPreview() }
     }
 
     private func updateFormatControls() {
@@ -375,6 +415,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         cachedPosition = nil
         hasUnsavedChanges = false
         updatePosition()
+        updateMarkdownPreview()
     }
 
     private func applyWrap() {
@@ -394,6 +435,48 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
             textView.maxSize = NSSize(width: unlimited, height: unlimited)
             container.widthTracksTextView = false
             container.containerSize = NSSize(width: unlimited, height: unlimited)
+        }
+    }
+
+    @objc private func toggleMarkdownPreview(_ sender: NSButton) {
+        guard !sender.isHidden, sender.state == .on else { hideMarkdownPreview(); return }
+        if markdownScrollView.superview == nil {
+            splitView.addArrangedSubview(markdownScrollView)
+            splitView.setPosition((splitView.bounds.width - splitView.dividerThickness) / 2, ofDividerAt: 0)
+            markdownView.frame.size = markdownScrollView.contentSize
+            markdownScrollView.documentView = markdownView
+        }
+        updateMarkdownPreview()
+    }
+
+    private func hideMarkdownPreview() {
+        markdownPreviewTask?.cancel()
+        markdownPreviewTask = nil
+        markdownPreviewButton.state = .off
+        guard markdownScrollView.superview != nil else { return }
+        if window?.firstResponder === markdownView { window?.makeFirstResponder(textView) }
+        splitView.removeArrangedSubview(markdownScrollView)
+        markdownScrollView.removeFromSuperview()
+        markdownView.string = ""
+        splitView.adjustSubviews()
+    }
+
+    private func updateMarkdownPreview() {
+        guard markdownScrollView.superview != nil else { return }
+        markdownPreviewTask?.cancel()
+        let fontSize = textView.font?.pointSize ?? 12
+        markdownPreviewTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 150_000_000)
+                guard let source = self?.textView.string else { return }
+                let parsed = try await NativeMarkdownPreview.shared.parse(source)
+                guard let self, !Task.isCancelled else { return }
+                NativeMarkdownPreview.display(parsed, in: self.markdownView, fontSize: fontSize)
+            } catch {
+                guard let self, !Task.isCancelled else { return }
+                self.markdownView.string = (error as? NativeMarkdownPreview.PreviewError)?.localizedDescription
+                    ?? NativeMarkdownPreview.PreviewError.cannotRender.localizedDescription
+            }
         }
     }
 
@@ -468,6 +551,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         cachedPosition = nil
         hasUnsavedChanges = true
         updatePosition()
+        updateMarkdownPreview()
     }
 
     func textViewDidChangeSelection(_ notification: Notification) { updatePosition() }
@@ -746,6 +830,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     }
 
     func windowWillClose(_ notification: Notification) {
+        hideMarkdownPreview()
         onClose?()
         onClose = nil
     }
