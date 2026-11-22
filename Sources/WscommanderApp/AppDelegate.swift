@@ -1371,24 +1371,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         run(PaneOperation.move(selected.map(\.reference), to: otherPane.navigation.location))
     }
 
-    /// Shift+F6: edits one local item's name in place through the move destination sheet.
-    func renameInPlace() {
-        let selected = activePane.selectedEntries
-        guard case .local(let folder) = activePane.navigation.location,
-              selected.count == 1, let entry = selected.first,
-              activePane.currentCapabilities.contains(.rename),
-              let source = activePane.localURLs(for: selected).first else {
-            renameSelection()
-            return
-        }
-        presentTransferDestination(
-            .move, sources: [source], from: folder,
-            message: String.localizedStringWithFormat(String(localized: "Rename “%1$@” to:"), entry.name),
-            confirmTitle: String(localized: "Rename"), text: entry.name,
-            selection: TransferDestinationResolver.editableNameRange(entry.name, isDirectory: entry.kind == .directory)
-        )
-    }
-
     /// Shows the F5/F6 destination sheet for local-to-local transfers; returns `false` to transfer to the other pane directly.
     private func promptForTransferDestination(_ kind: PaneOperationKind, entries: [PaneEntry]) -> Bool {
         let sources = activePane.localURLs(for: entries)
@@ -1744,19 +1726,63 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func renameSelection() {
-        let selected = activePane.selectedEntries
-        guard activePane.currentCapabilities.contains(.rename) else { activePane.setStatus(String(localized: "This location is read-only.")); return }
+        let pane = activePane
+        let selected = pane.selectedEntries
+        guard pane.currentCapabilities.contains(.rename) else { pane.setStatus(String(localized: "This location is read-only.")); return }
         guard selected.count == 1, let entry = selected.first else {
-            activePane.setStatus(String(localized: "Select exactly one item to rename."))
+            pane.setStatus(String(localized: "Select exactly one item to rename."))
             return
         }
-        promptForName(title: String(localized: "Rename Item"),
-                      message: String.localizedStringWithFormat(
-                        String(localized: "Enter the new name for %1$@."), entry.name
-                      ), initialValue: entry.name) { [weak self] name in
-            guard let self, let name = self.validName(name, in: self.activePane) else { return }
-            self.run(PaneOperation.rename(entry.reference, to: name))
+        let tab = pane.tabs.activeID
+        let location = pane.navigation.location
+        Task { [weak self, weak pane] in
+            guard let self, let pane else { return }
+            do {
+                let source = try await InteractiveRenameSource(capturing: entry)
+                guard !isTerminating, window.attachedSheet == nil, activePane === pane,
+                      pane.showsRenameOrigin(tab: tab, location: location) else { return }
+                TransferDestinationSheet.present(on: window,
+                    message: String.localizedStringWithFormat(String(localized: "Rename “%1$@” to:"), entry.name),
+                    confirmTitle: String(localized: "Rename"), text: entry.name,
+                    selection: TransferDestinationResolver.editableNameRange(entry.name, isDirectory: entry.isDirectory),
+                    isRename: true
+                ) { [weak self] name in
+                    guard let self, !name.utf8.elementsEqual(entry.name.utf8) else { return nil }
+                    do { try source.validateName(name) }
+                    catch { return error.localizedDescription }
+                    self.operationPresenter.renameInteractively(source, to: name, settings: self.settingsCoordinator.settings.operations,
+                                                                in: self.window) { [weak self] report in
+                        self?.finishInteractiveRename(report, tab: tab, location: location)
+                    }
+                    return nil
+                }
+            } catch {
+                if pane.showsRenameOrigin(tab: tab, location: location) { pane.setStatus(error.localizedDescription) }
+            }
         }
+    }
+
+    private func finishInteractiveRename(_ report: PaneOperationReport, tab: UUID, location: PaneLocation) {
+        guard let item = report.items.first else { return }
+        let panes = [leftPane, rightPane].compactMap { $0 }
+        let origin = panes.first { $0.showsRenameOrigin(tab: tab, location: location) }
+        if item.outcome == .completed, let destination = item.destination {
+            origin?.refreshAfterRename(selecting: destination)
+            let parent: PaneLocation = switch destination {
+            case .local(let url): .local(url.deletingLastPathComponent().standardizedFileURL)
+            case .archive(let url, let path):
+                .archive(archiveURL: url, innerPath: (path as NSString).deletingLastPathComponent)
+            case .remote(let profile, let path):
+                .remote(profileID: profile, path: (path as NSString).deletingLastPathComponent)
+            }
+            for pane in panes where pane !== origin && pane.navigation.location == parent && !pane.isListingInProgress {
+                pane.refresh(origin: .ambient)
+            }
+        } else if case .failed(let message) = item.outcome {
+            origin?.setStatus(message)
+        }
+        operationPresentationCoordinator.accept(.pane(report), context: OperationContext())
+        operationPresentationCoordinator.presentNext(in: window)
     }
 
     @objc private func selectGroupMenu(_ sender: Any?) { promptForGroupSelection(selecting: true) }

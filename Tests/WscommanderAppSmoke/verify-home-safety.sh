@@ -17,6 +17,10 @@ if [[ $# -eq 3 ]]; then
       phase_args=(--phase "$3")
       phase_requested=1
       ;;
+    interactive-rename)
+      phase_args=(--phase "$3")
+      phase_requested=1
+      ;;
     *) echo "unknown smoke phase: $3" >&2; exit 2 ;;
   esac
 fi

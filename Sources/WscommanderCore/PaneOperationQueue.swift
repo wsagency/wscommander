@@ -161,7 +161,11 @@ public actor PaneOperationQueue {
     public func discardCompletedEntry(_ id: UUID) { entries.removeAll { $0.id == id && Self.terminal($0.state) } }
     private func startNext() {
         guard !paused, activeID == nil, let index = entries.firstIndex(where: { $0.state == .queued }) else { return }
-        guard !entries[index].individuallyPaused, admission?.mayStart(entries[index].id) ?? true else { return }
+        let id = entries[index].id
+        let operation = entries[index].operation
+        guard !entries[index].individuallyPaused,
+              admission?.mayStart(id) ?? true,
+              admission?.start(id, operation: .pane(operation)) ?? true else { return }
         // Asked here, in the step that starts it: what allowed the operation when it was queued
         // may have been withdrawn while it waited.
         if let mayStart = entries[index].mayStart, !mayStart() {
@@ -169,8 +173,8 @@ public actor PaneOperationQueue {
             endUnstarted(at: index)
             return startNext()
         }
-        let id = entries[index].id; activeID = id; entries[index].state = .running
-        let gate = entries[index].gate, operation = entries[index].operation
+        activeID = id; entries[index].state = .running
+        let gate = entries[index].gate
         let executor = self.executor, resolve = resolveConflict, confirm = confirmUnconfirmedName
         let authority = entries[index].authority
         onOperationStarted(id)

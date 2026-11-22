@@ -1,6 +1,6 @@
 import AppKit
 
-/// Asks where F5/F6 should copy or move the selection.
+/// Edits the destination for a transfer or the new name for a single rename.
 ///
 /// The sheet stays open while `submit` reports an error, so a mistyped destination can be corrected in place.
 /// Return confirms (after committing any input-method composition) and Escape cancels.
@@ -15,8 +15,9 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
 
     /// Presents the sheet; `submit` receives the typed destination and returns an error message, or `nil` to close.
     static func present(on window: NSWindow, message: String, confirmTitle: String, text: String,
-                        selection: NSRange, submit: @escaping (String) -> String?) {
-        let sheet = TransferDestinationSheet(message: message, confirmTitle: confirmTitle, text: text, submit: submit)
+                        selection: NSRange, isRename: Bool = false, submit: @escaping (String) -> String?) {
+        let sheet = TransferDestinationSheet(message: message, confirmTitle: confirmTitle, text: text,
+                                             isRename: isRename, submit: submit)
         presented = sheet
         window.beginSheet(sheet.panel) { _ in
             if presented === sheet { presented = nil }
@@ -25,13 +26,14 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
         sheet.field.currentEditor()?.selectedRange = selection
     }
 
-    private init(message: String, confirmTitle: String, text: String, submit: @escaping (String) -> String?) {
+    private init(message: String, confirmTitle: String, text: String, isRename: Bool, submit: @escaping (String) -> String?) {
         self.submit = submit
         panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 160),
                          styleMask: [.titled], backing: .buffered, defer: false)
         field = NSTextField(string: text)
         field.setAccessibilityIdentifier("transfer-destination-field")
-        field.setAccessibilityLabel(String(localized: "Destination", comment: "Accessibility label for the copy/move destination field."))
+        field.setAccessibilityLabel(isRename ? String(localized: "Name")
+            : String(localized: "Destination", comment: "Accessibility label for the copy/move destination field."))
         field.lineBreakMode = .byTruncatingHead
         field.cell?.usesSingleLineMode = true
         errorLabel = NSTextField(wrappingLabelWithString: "")
@@ -61,7 +63,8 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
         confirm.keyEquivalent = "\r"
         let buttons = NSStackView(views: [NSView(), cancel, confirm])
         buttons.orientation = .horizontal
-        let stack = NSStackView(views: [messageLabel, field, hint, errorLabel, buttons])
+        let stack = NSStackView(views: isRename ? [messageLabel, field, errorLabel, buttons]
+                                               : [messageLabel, field, hint, errorLabel, buttons])
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 8
@@ -76,10 +79,10 @@ final class TransferDestinationSheet: NSObject, NSTextFieldDelegate {
             stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
             content.widthAnchor.constraint(equalToConstant: 520),
             field.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -40),
-            hint.widthAnchor.constraint(equalTo: field.widthAnchor),
             errorLabel.widthAnchor.constraint(equalTo: field.widthAnchor),
             buttons.widthAnchor.constraint(equalTo: field.widthAnchor)
         ])
+        if !isRename { hint.widthAnchor.constraint(equalTo: field.widthAnchor).isActive = true }
         panel.contentView = content
     }
 

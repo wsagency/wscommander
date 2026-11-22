@@ -203,6 +203,29 @@ public struct PaneFileOperations: Sendable {
     private let remote: RemotePaneLocationProvider
     public init(local: any FileOperations = LocalFileOperations(), remote: RemotePaneLocationProvider) { self.local = local; self.remote = remote }
 
+    /// A UI rename bypasses FIFO only after reserving its paths against started operations.
+    /// Dedicated API requests use `perform` through the queue, with their existing authority.
+    public func renameInteractively(_ source: InteractiveRenameSource, to name: String, settings: OperationSettings,
+                                    admission: OperationAdmissionOrder,
+                                    resolveConflict: @escaping ConflictResolver,
+                                    confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation) async -> PaneOperationReport {
+        let operation = PaneOperation.rename(source.reference, to: name).withSettings(settings)
+        do {
+            try source.validateName(name)
+            try Task.checkCancellation()
+            try admission.beginInteractiveRename(operation.id, source: source.reference, name: name)
+        } catch {
+            let cancelled = error is CancellationError
+            return PaneOperationReport(items: [
+                .init(source: source.reference, destination: nil, outcome: cancelled ? .cancelled : .failed(error.localizedDescription))
+            ], wasCancelled: cancelled)
+        }
+        defer { admission.release(operation.id) }
+        return await InteractiveRenameSource.$current.withValue(source) {
+            await perform(operation, resolveConflict: resolveConflict, confirmUnconfirmedName: confirmUnconfirmedName)
+        }
+    }
+
     /// `confirmUnconfirmedName` is asked before a rename whose new name the provider cannot show
     /// to be unused; the operation's conflict policy never answers it. Without it the rename is cancelled.
     public func perform(_ operation: PaneOperation, resolveConflict: @escaping ConflictResolver = { _ in .cancelRemaining },
@@ -274,14 +297,21 @@ public struct PaneFileOperations: Sendable {
                         break
                     }
                     let fileSystem = try await remoteFileSystem(id)
+                    let interactiveSource = InteractiveRenameSource.current
                     /// Renames; a new name the provider cannot show to be unused is the user's
                     /// decision, whatever the conflict policy. A name shown as taken is a conflict.
                     func rename(to newPath: String) async throws {
+                        if let interactiveSource {
+                            try interactiveSource.requireUnchangedRemoteEntry(in: try await fileSystem.list(path: parent))
+                        }
                         do {
                             try await fileSystem.rename(from: path, to: newPath)
                         } catch RemoteFileSystemError.absenceUnconfirmed {
                             let warning = PaneUnconfirmedName(source: source, destination: .remote(profileID: id, path: newPath))
                             guard await confirmUnconfirmedName(warning) else { throw CancellationError() }
+                            if let interactiveSource {
+                                try interactiveSource.requireUnchangedRemoteEntry(in: try await fileSystem.list(path: parent))
+                            }
                             // The warning can stay open for long: `fileSystem` asks the
                             // operation's permission again before it renames.
                             try await fileSystem.renameAcceptingUnconfirmedName(from: path, to: newPath)
@@ -330,6 +360,13 @@ public struct PaneFileOperations: Sendable {
                                                  outcome: .completed))
                         case .replace, .replaceAll, .replaceAllOlder:
                             guard conflict.canOverwrite else { throw PaneOperationFailure.failed(Self.renameCannotReplace(name)) }
+                            if let interactiveSource {
+                                let current = try await fileSystem.list(path: parent)
+                                try interactiveSource.requireUnchangedRemoteEntry(in: current)
+                                guard current.first(where: { $0.name == name }) == occupant else {
+                                    throw InteractiveRenameError.destinationChanged
+                                }
+                            }
                             // An Overwrite the operation's policy gave is asked for again
                             // directly before the request; one it may no longer give ends the item.
                             do { try await fileSystem.renameReplacingFile(from: path, to: target) }
@@ -343,6 +380,10 @@ public struct PaneFileOperations: Sendable {
                     // The conflict decision below is about these entries, so the rewrite is
                     // committed only while the archive file is still this version.
                     let version = try ArchiveVersion(of: archiveURL)
+                    if let expected = InteractiveRenameSource.current?.localVersion {
+                        guard let current = try localEngine.entryVersion(at: archiveURL.resolvingSymlinksInPath()),
+                              expected.matches(current) else { throw InteractiveRenameError.sourceChanged }
+                    }
                     let entries = try archiveMutationEntryMap(at: archiveURL, format: format)
                     guard let sourceEntry = entries[sourcePath] else {
                         throw ArchiveError.invalidArchive("archive entry not found: \(sourcePath)")
@@ -1361,6 +1402,9 @@ public struct PaneFileOperations: Sendable {
     private func remoteFileSystem(_ id: String) async throws -> AuthorizedRemoteFileSystem {
         guard let profile = remote.profile(profileID: id) else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane operation error.")) }
         let authority = OperationAuthority.current
+        if InteractiveRenameSource.current != nil {
+            return AuthorizedRemoteFileSystem(base: try await remote.sessions.connectedSession(profileID: id), authority: authority)
+        }
         // list() creates/obtains the session lazily; a zero-side-effect profile handshake is not exposed.
         return AuthorizedRemoteFileSystem(base: try await remote.sessionForOperation(profileID: id, profile: profile), authority: authority)
     }

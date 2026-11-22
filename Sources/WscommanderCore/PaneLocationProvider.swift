@@ -551,6 +551,13 @@ public actor RemotePaneSessionRegistry {
         .connectionLost(String(localized: "Remote location disconnected.", bundle: .main, comment: "Remote session error after an explicit disconnect."))
     }
     public func state(profileID: String) -> PaneConnectionState { states[profileID] ?? .disconnected }
+
+    /// An interactive change operates on the user's current session and never waits for a
+    /// connection attempt or causes a disconnected profile to be reopened.
+    func connectedSession(profileID: String) throws -> any RemoteFileSystem {
+        guard let session = sessions[profileID], states[profileID] == .connected else { throw Self.disconnectedError }
+        return session
+    }
 }
 
 /// One connection generation of a remote profile, as handed out by `RemotePaneSessionRegistry`.
@@ -642,6 +649,9 @@ final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
     private func admit() throws {
         lock.lock(); defer { lock.unlock() }
         guard !invalidated else { throw RemotePaneSessionRegistry.disconnectedError }
+        // FTP and SFTP hold their serialized client slot across the whole call, including
+        // while delivering transfer progress. A UI rename must not wait for that slot.
+        if InteractiveRenameSource.current != nil, runningCalls > 0 { throw InteractiveRenameError.remoteBusy }
         runningCalls += 1
     }
     private func leave() {

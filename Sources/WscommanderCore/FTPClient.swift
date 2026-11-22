@@ -34,7 +34,7 @@ public actor FTPClient: RemoteFileSystem {
 
     /// Lists immediate remote directory entries using MLSD or a LIST fallback.
     public func list(path: String) async throws -> [RemoteEntry] {
-        await acquireOperation()
+        try await acquireDirectoryOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
         try await ensureConnected()
@@ -532,7 +532,7 @@ public actor FTPClient: RemoteFileSystem {
     }
 
     private func rename(from sourcePath: String, to destinationPath: String, acceptingUnconfirmedName: Bool) async throws {
-        await acquireOperation()
+        try await acquireDirectoryOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
         try await ensureConnected()
@@ -1140,6 +1140,15 @@ public actor FTPClient: RemoteFileSystem {
         } onCancel: {
             task.closeRead()
             task.closeWrite()
+        }
+    }
+
+    private func acquireDirectoryOperation() async throws {
+        if InteractiveRenameSource.current == nil {
+            await acquireOperation()
+        } else {
+            guard !operationInProgress else { throw InteractiveRenameError.remoteBusy }
+            operationInProgress = true
         }
     }
 

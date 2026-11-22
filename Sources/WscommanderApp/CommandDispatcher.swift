@@ -114,8 +114,24 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
     @discardableResult
     func route(_ event: NSEvent, scope: BindingScope, sender: Any? = nil) -> Bool {
         guard let binding = AppKitKeyBindingAdapter.binding(for: event, scope: scope) else { return false }
+        if invoke(binding, sender: sender ?? event) { return true }
+        guard case .function = binding.key else { return false }
+        // Brief view has its own navigation keys; function keys also belong to the pane.
+        if scope == .paneBrief,
+           invoke(KeyBinding(key: binding.key, modifiers: binding.modifiers, scope: .pane), sender: sender ?? event) {
+            return true
+        }
+        // AppKit can include Fn on the hardware F-key event. An explicit Fn binding gets
+        // the first chance, and the ordinary function-key binding still works.
+        guard binding.modifiers.contains(.function) else { return false }
+        let modifiers = binding.modifiers.subtracting(.function)
+        return invoke(KeyBinding(key: binding.key, modifiers: modifiers, scope: scope), sender: sender ?? event)
+            || (scope == .paneBrief && invoke(KeyBinding(key: binding.key, modifiers: modifiers, scope: .pane), sender: sender ?? event))
+    }
+
+    private func invoke(_ binding: KeyBinding, sender: Any) -> Bool {
         for definition in registry.commands where effectiveBindings(for: definition.id).contains(binding) {
-            if invoke(definition.id, sender: sender ?? event) { return true }
+            if invoke(definition.id, sender: sender) { return true }
         }
         return false
     }
