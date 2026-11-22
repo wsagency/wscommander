@@ -8377,6 +8377,11 @@ private extension AppKitSmoke {
                 return false
             }
             hotlistMenu.update()
+            if let failure = verifyHotlistConfigurePlacement(menu: hotlistMenu, window: window) {
+                fail(failure, timer: timer)
+                return false
+            }
+            print("SMOKE_HOTLIST_CONFIGURE_PLACEMENT_PASS")
             guard let add = hotlistMenu.item(withTitle: "Add Current Directory…") else {
                 fail("The local Directory Hotlist does not offer Add Current Directory.", timer: timer)
                 return false
@@ -8810,6 +8815,40 @@ private extension AppKitSmoke {
             return true
         default: return true
         }
+    }
+
+    private func verifyHotlistConfigurePlacement(menu: NSMenu, window: NSWindow) -> String? {
+        guard let configure = menu.items.first(where: {
+            ($0.representedObject as? CommandMenuInvocation)?.commandID == "navigation.hotlistConfigure"
+        }), let action = configure.action else {
+            return "The Directory Hotlist does not offer Configure."
+        }
+
+        let originalOrigin = window.frame.origin
+        defer { window.setFrameOrigin(originalOrigin) }
+        for offset: CGFloat in [0, 120] {
+            window.setFrameOrigin(NSPoint(x: originalOrigin.x + offset, y: originalOrigin.y))
+            guard let screen = window.screen,
+                  application.sendAction(action, to: configure.target, from: configure),
+                  let editor = application.windows.first(where: {
+                      $0.isVisible && $0.windowController is HotlistEditorWindowController
+                  }) else {
+                return "Configure did not present the Directory Hotlist editor on the commander window's screen."
+            }
+            defer { editor.close() }
+
+            let expected = WindowFramePlacement.centeredFrame(parentFrame: window.frame,
+                                                               auxiliarySize: editor.frame.size,
+                                                               visibleFrame: screen.visibleFrame)
+            guard abs(editor.frame.minX - expected.minX) <= 1, abs(editor.frame.minY - expected.minY) <= 1 else {
+                return "The Directory Hotlist editor opened at \(editor.frame.origin), expected \(expected.origin) for commander frame \(window.frame)."
+            }
+            guard application.sendAction(action, to: configure.target, from: configure),
+                  application.windows.filter({ $0.isVisible && $0.title == editor.title }) == [editor] else {
+                return "Configure opened a second editor while the first was still visible."
+            }
+        }
+        return nil
     }
 
     private func menu(named title: String) -> NSMenu? {

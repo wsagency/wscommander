@@ -61,6 +61,9 @@ extension AppDelegate {
             self.activePane.goToLocation(.local(URL(fileURLWithPath: path, isDirectory: true)))
         }
         dispatcher.register("navigation.hotlistAddCurrent") { [weak self] _ in self?.hotlistMenuController.addCurrentDirectory() }
-        dispatcher.register("navigation.hotlistConfigure") { [weak self] _ in self?.hotlistMenuController.configure() }
+        dispatcher.register("navigation.hotlistConfigure") { [weak self] _ in
+            guard let self else { return }
+            self.hotlistMenuController.configure(centeredOn: self.window)
+        }
     }
 }
