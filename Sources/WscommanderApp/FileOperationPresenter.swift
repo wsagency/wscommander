@@ -370,6 +370,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         )
     }
 
+    func updatePaneExecutor(_ executor: PaneFileOperations) async {
+        paneExecutor = executor
+        await paneQueue?.updatePaneExecutor(executor)
+    }
+
     /// The name sheet has been confirmed. Uses the same engine and prompts as a queued
     /// rename, without creating a row or giving Copy/Move's Pause control ownership of it.
     func renameInteractively(_ source: InteractiveRenameSource, to name: String, settings: OperationSettings,
@@ -563,6 +568,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     func cancelOperationsForTermination(completion: @escaping () -> Void) {
         isTerminating = true
+        admissionOrder.freeze()
         interactiveRenameTask?.cancel()
         cancelOutstandingConflict()
         terminationCompletions.append(completion)

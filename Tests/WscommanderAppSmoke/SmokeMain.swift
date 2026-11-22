@@ -788,6 +788,272 @@ private final class AppKitSmoke {
         }
 
     }
+    private func runTextShortcutSmoke() throws {
+        let window = appDelegate.window!
+        let dispatcher = appDelegate.commandDispatcher!
+        let pane = appDelegate.leftPane!
+        guard let content = window.contentView, let editMenu = menu(named: "Edit"),
+              let path = findView(content, identifier: "pane-left-path", as: NSTextField.self),
+              let command = findView(content, identifier: "command-line-input", as: NSTextField.self) else {
+            throw smokeFailure("Missing Edit menu or workspace text fields.")
+        }
+        let board = NSPasteboard.general
+        let savedItems = board.pasteboardItems?.map { item -> NSPasteboardItem in
+            let copy = NSPasteboardItem()
+            for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
+            return copy
+        } ?? []
+        let originalKeyWindow = dispatcher.menuKeyWindow
+        defer {
+            dispatcher.menuKeyWindow = originalKeyWindow
+            board.clearContents()
+            if !savedItems.isEmpty { board.writeObjects(savedItems) }
+        }
+
+        func press(_ key: String, _ code: UInt16, in window: NSWindow, modifiers: NSEvent.ModifierFlags = .command) {
+            let characters = modifiers.contains(.shift) ? key.uppercased() : key
+            application.sendEvent(functionMenuEvent(characters, keyCode: code, modifiers: modifiers, window: window))
+        }
+        func click(_ id: String, enabled: Bool = true) throws {
+            editMenu.update()
+            let index = editMenu.indexOfItem(withRepresentedObject: id)
+            guard index >= 0, let item = editMenu.item(at: index), item.isEnabled == enabled else {
+                throw smokeFailure("Edit item \(id) did not validate for the current responder.")
+            }
+            // Even a direct invocation of a disabled item must leave a read-only responder alone.
+            editMenu.performActionForItem(at: index)
+        }
+        func checkEditable(_ editor: NSTextView, in target: NSWindow, name: String) throws {
+            dispatcher.menuKeyWindow = { target }
+            let original = editor.string
+            defer { editor.string = original }
+            editor.string = "alpha bravo"
+            editor.setSelectedRange(NSRange(location: 0, length: 5))
+            press("c", 8, in: target)
+            guard board.string(forType: .string) == "alpha" else { throw smokeFailure("⌘C did not copy from \(name).") }
+            editor.setSelectedRange(NSRange(location: 6, length: 5))
+            press("v", 9, in: target)
+            guard editor.string == "alpha alpha" else { throw smokeFailure("⌘V did not replace text in \(name).") }
+            press("a", 0, in: target)
+            guard editor.selectedRange() == NSRange(location: 0, length: 11) else {
+                throw smokeFailure("⌘A did not select text in \(name).")
+            }
+            press("x", 7, in: target)
+            guard editor.string.isEmpty, board.string(forType: .string) == "alpha alpha" else {
+                throw smokeFailure("⌘X did not cut text in \(name).")
+            }
+            try click("file.pasteClipboard")
+            try click("pane.selectAll")
+            board.clearContents()
+            try click("file.copyClipboard")
+            guard board.string(forType: .string) == "alpha alpha" else {
+                throw smokeFailure("Edit > Copy did not copy the selected text in \(name).")
+            }
+            try click("file.cutClipboard")
+            guard editor.string.isEmpty, board.string(forType: .string) == "alpha alpha" else {
+                throw smokeFailure("Edit menu actions did not act on \(name).")
+            }
+        }
+        func checkField(_ field: NSTextField, in target: NSWindow, name: String) throws {
+            target.makeKeyAndOrderFront(nil)
+            field.selectText(nil)
+            guard let editor = field.currentEditor() as? NSTextView,
+                  target.firstResponder === editor, editor.isFieldEditor else {
+                throw smokeFailure("\(name) did not use an AppKit field editor.")
+            }
+            try checkEditable(editor, in: target, name: name)
+        }
+        func waitFor<Value>(_ name: String, _ ready: () -> Value?) throws -> Value {
+            let deadline = Date().addingTimeInterval(8)
+            repeat {
+                if let value = ready() { return value }
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            } while Date() < deadline
+            throw smokeFailure("Timed out waiting for \(name).")
+        }
+
+        _ = try waitFor("initial pane listing") { pane.listingSnapshot.entries.first { $0.name == "left-marker.txt" } }
+        guard pane.selectEntries(named: ["left-marker.txt"]).isEmpty else { throw smokeFailure("Missing pane selection fixture.") }
+        pane.onActivate?()
+        let initialSelection = pane.selectedEntries.map(\.id)
+        let initialOperations = appDelegate.operationTerminalSnapshot.generation
+        try checkField(path, in: window, name: "pane path")
+        try checkField(command, in: window, name: "command line")
+        appDelegate.showSettings()
+        guard let settings = application.windows.first(where: { $0.windowController is SettingsWindowController }),
+              let settingsSearch = settings.contentView.flatMap({ findView($0, identifier: "settings-search", as: NSSearchField.self) }) else {
+            throw smokeFailure("Could not open Settings for its text shortcut check.")
+        }
+        try checkField(settingsSearch, in: settings, name: "Settings search")
+        settings.close()
+        let search = SearchWindowController(root: leftPath, commandDispatcher: dispatcher)
+        search.showWindow(nil)
+        guard let searchWindow = search.window,
+              let query = searchWindow.contentView.flatMap({ findView($0, identifier: "search-query-field", as: NSSearchField.self) }) else {
+            throw smokeFailure("Could not open Find Files for its text shortcut check.")
+        }
+        try checkField(query, in: searchWindow, name: "Find Files query")
+        search.close()
+
+        let fixture = leftPath.appendingPathComponent("left-marker.txt")
+        let editors = appDelegate.textEditors
+        editors.open(fixture, parent: window) { _ in }
+        let editor = try waitFor("the built-in editor") { editors.controller(for: fixture) }
+        guard let editorWindow = editor.window, editorWindow.firstResponder === editor.textView else {
+            throw smokeFailure("The built-in editor didn't focus its text view.")
+        }
+        try checkEditable(editor.textView, in: editorWindow, name: "built-in editor")
+        // A registry invocation carries its pane meaning even while the editor is focused.
+        let editorSelection = editor.textView.selectedRange()
+        guard dispatcher.invokeForAutomation("pane.selectAll"), editor.textView.selectedRange() == editorSelection,
+              pane.selectedEntries.count == pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
+            throw smokeFailure("Automation Select All was redirected to the built-in editor.")
+        }
+        _ = pane.selectEntries(named: ["left-marker.txt"])
+        editor.close()
+
+        let lister = FileInspectorWindowController(url: leftPath.appendingPathComponent("notes.md"), commandDispatcher: dispatcher)
+        lister.showWindow(nil)
+        guard let listerWindow = lister.window, let listerContent = listerWindow.contentView else {
+            throw smokeFailure("Could not open the Lister.")
+        }
+        dispatcher.menuKeyWindow = { listerWindow }
+        func checkReadOnly(_ identifier: String, expected: String) throws {
+            let text = try waitFor(identifier) { () -> NSTextView? in
+                guard let view = findView(listerContent, identifier: identifier, as: NSTextView.self),
+                      view.string.hasPrefix(expected) else { return nil }
+                return view
+            }
+            guard !text.isEditable, listerWindow.makeFirstResponder(text) else {
+                throw smokeFailure("Lister didn't focus the expected read-only view.")
+            }
+            let original = text.string
+            text.setSelectedRange(NSRange(location: 0, length: 4))
+            press("c", 8, in: listerWindow)
+            guard board.string(forType: .string) == String(expected.prefix(4)) else {
+                throw smokeFailure("⌘C did not copy the Lister selection.")
+            }
+            press("a", 0, in: listerWindow)
+            guard text.selectedRange().length == (original as NSString).length else {
+                throw smokeFailure("⌘A did not select the Lister text.")
+            }
+            text.setSelectedRange(NSRange(location: 0, length: 0))
+            try click("pane.selectAll")
+            try click("file.copyClipboard")
+            guard board.string(forType: .string) == original else { throw smokeFailure("Edit menu did not copy the Lister text.") }
+
+            board.clearContents()
+            guard board.writeObjects([rightPath.appendingPathComponent("right-marker.txt") as NSURL]) else {
+                throw smokeFailure("Could not seed a file URL on the clipboard.")
+            }
+            let clipboardGeneration = board.changeCount
+            press("x", 7, in: listerWindow)
+            press("v", 9, in: listerWindow)
+            press("v", 9, in: listerWindow, modifiers: [.command, .option])
+            try click("file.cutClipboard", enabled: false)
+            try click("file.pasteClipboard", enabled: false)
+            try click("file.pasteMove", enabled: false)
+            guard board.changeCount == clipboardGeneration, text.string == original else {
+                throw smokeFailure("A cut or paste escaped the read-only Lister responder.")
+            }
+        }
+        try checkReadOnly("inspector-markdown-view", expected: "Project notes")
+        lister.inspect(fixture)
+        try checkReadOnly("inspector-text-view", expected: "left fixture")
+
+        lister.inspect(fixture, initialFormat: .hex)
+        let hex = try waitFor("Lister Hex rows") { () -> NSTableView? in
+            guard let table = findView(listerContent, identifier: "inspector-hex-table", as: NSTableView.self),
+                  table.numberOfRows == 1 else { return nil }
+            return table
+        }
+        guard listerWindow.makeFirstResponder(hex) else { throw smokeFailure("Could not focus the Hex table.") }
+        hex.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        press("c", 8, in: listerWindow)
+        let expectedRow = PagedFileReader.formatHexRow(try Data(contentsOf: fixture), offset: 0)
+        _ = try waitFor("the copied Hex row") { board.string(forType: .string) == expectedRow ? true : nil }
+
+        let html = targetPath.appendingPathComponent("read-only-clipboard.html")
+        let webSelection = "Read-only Web selection"
+        try Data("<input id='selection' readonly value='\(webSelection)'>".utf8).write(to: html)
+        defer { try? FileManager.default.removeItem(at: html) }
+        lister.inspect(html)
+        let web = try waitFor("the Lister's read-only Web input") { () -> WKWebView? in
+            guard let web = findView(listerContent, identifier: "inspector-web-view", as: WKWebView.self),
+                  web.url == html, !web.isLoading else { return nil }
+            return web
+        }
+        guard listerWindow.makeFirstResponder(web) else { throw smokeFailure("Could not focus the Web view.") }
+        var selectedWebText = false
+        web.evaluateJavaScript("const input = document.getElementById('selection'); input.focus(); input.select(); input.selectionEnd") { value, _ in
+            selectedWebText = (value as? Int) == webSelection.count
+        }
+        _ = try waitFor("the Web input's text selection") { selectedWebText ? true : nil }
+        try click("file.copyClipboard")
+        _ = try waitFor("the copied Web selection") { board.string(forType: .string) == webSelection ? true : nil }
+        board.clearContents()
+        board.writeObjects([rightPath.appendingPathComponent("right-marker.txt") as NSURL])
+        let webClipboardGeneration = board.changeCount
+        press("x", 7, in: listerWindow)
+        press("v", 9, in: listerWindow)
+        try click("file.cutClipboard", enabled: false)
+        try click("file.pasteClipboard", enabled: false)
+        guard board.changeCount == webClipboardGeneration else {
+            throw smokeFailure("A read-only Web shortcut reached the pane clipboard.")
+        }
+        guard pane.selectedEntries.map(\.id) == initialSelection,
+              !appDelegate.operationPresenter.hasPendingOperations,
+              appDelegate.operationTerminalSnapshot.generation == initialOperations else {
+            throw smokeFailure("Text shortcuts changed the workspace selection or started a file operation.")
+        }
+        lister.closeInspector()
+        print("SMOKE ASSERT PASS: AppKit key equivalents and Edit menu actions follow text fields, editor and Lister in Text, Markdown, Hex and Web")
+
+        let originalBindings = appDelegate.settingsCoordinator.settings.keyboard.bindings
+        defer { _ = try? appDelegate.settingsCoordinator.update(.setBindings(originalBindings)) }
+        var bindings = originalBindings
+        bindings["file.copyClipboard"] = [KeyBinding(key: .character("c"), modifiers: [.command, .shift], scope: .pane)]
+        bindings["pane.selectAll"] = [KeyBinding(key: .character("c"), modifiers: .command, scope: .pane)]
+        _ = try appDelegate.settingsCoordinator.update(.setBindings(bindings))
+        try checkField(command, in: window, name: "command line with customized pane shortcuts")
+        let clipboardGeneration = board.changeCount
+        press("c", 8, in: window, modifiers: [.command, .shift])
+        guard pane.selectedEntries.map(\.id) == initialSelection, board.changeCount == clipboardGeneration else {
+            throw smokeFailure("A custom file copy binding acted during text editing.")
+        }
+        pane.focusTable()
+        press("c", 8, in: window, modifiers: [.command, .shift])
+        guard board.string(forType: .string) == "left-marker.txt" else { throw smokeFailure("The custom file copy shortcut was lost on pane focus.") }
+        press("c", 8, in: window)
+        guard pane.selectedEntries.count == pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
+            let item = editMenu.items.first { ($0.representedObject as? String) == "pane.selectAll" }
+            throw smokeFailure("The pane could not reclaim a native text shortcut for a custom command. Selected \(pane.selectedEntries.count) of \(pane.displayedEntries.count), menu key \(item?.keyEquivalent.debugDescription ?? "missing"), first responder \(window.firstResponder.map { type(of: $0) } as Any).")
+        }
+        print("SMOKE ASSERT PASS: standard text shortcuts take priority and custom pane bindings resume on pane focus")
+
+        _ = try appDelegate.settingsCoordinator.update(.setBindings(originalBindings))
+        guard pane.selectEntries(named: ["left-marker.txt"]).isEmpty else { throw smokeFailure("Pane clipboard fixture disappeared.") }
+        press("c", 8, in: window)
+        let fileURLs = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        guard fileURLs == [fixture] else { throw smokeFailure("⌘C did not copy the selected pane file URL.") }
+        try click("file.cutClipboard")
+        appDelegate.rightPane.onActivate?()
+        appDelegate.rightPane.focusTable()
+        let movedFixture = rightPath.appendingPathComponent(fixture.lastPathComponent)
+        let generation = appDelegate.operationTerminalSnapshot.generation
+        press("v", 9, in: window)
+        guard awaitOperation(after: generation, titleContaining: fixture.lastPathComponent),
+              !FileManager.default.fileExists(atPath: fixture.path),
+              try Data(contentsOf: movedFixture) == Data("left fixture".utf8),
+              drainAttachedSheets(in: window, before: "restoring pane clipboard fixture") else {
+            throw smokeFailure("Edit > Cut Files and ⌘V did not move the selected pane file.")
+        }
+        try FileManager.default.moveItem(at: movedFixture, to: fixture)
+        pane.onActivate?()
+        pane.focusTable()
+        print("SMOKE ASSERT PASS: key equivalents and the Edit menu still perform file clipboard actions with pane focus")
+    }
+
     private func runTextEditorSmoke() throws {
         guard let window = application.windows.first(where: { $0.title == "WS Commander" }),
               let pane = appDelegate.leftPane,
@@ -968,24 +1234,29 @@ private final class AppKitSmoke {
         editor.reload()
         print("SMOKE ASSERT PASS: Save after Keep Editing confirmed before replacing the external change")
 
-        // Edit menu commands chosen with the mouse act on the key editor's text, not the panes.
-        // The smoke app is never active, so the key window is injected as AppKit would report it.
-        editors.keyWindow = { editorWindow }
-        defer { editors.keyWindow = { NSApp.keyWindow } }
+        // The inactive smoke app injects the key window for ordinary menu actions.
+        let dispatcher = appDelegate.commandDispatcher!
+        let originalKeyWindow = dispatcher.menuKeyWindow
+        dispatcher.menuKeyWindow = { editorWindow }
+        defer { dispatcher.menuKeyWindow = originalKeyWindow }
+        guard let editMenu = menu(named: "Edit") else { throw smokeFailure("Edit menu is missing.") }
+        let selectAllIndex = editMenu.indexOfItem(withRepresentedObject: "pane.selectAll")
+        guard selectAllIndex >= 0 else { throw smokeFailure("Edit > Select All is missing.") }
         let markedBefore = pane.selectedEntries.map(\.name)
-        guard let dispatcher = appDelegate.commandDispatcher, dispatcher.invoke("pane.selectAll"),
-              editor.textView.selectedRange() == NSRange(location: 0, length: (editor.textView.string as NSString).length),
+        editMenu.performActionForItem(at: selectAllIndex)
+        guard editor.textView.selectedRange() == NSRange(location: 0, length: (editor.textView.string as NSString).length),
               pane.selectedEntries.map(\.name) == markedBefore, markedBefore.count < pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
             throw smokeFailure("Edit > Select All did not act on the key editor.")
         }
         editor.textView.setSelectedRange(NSRange(location: 0, length: 0))
-        editors.keyWindow = { window }
-        guard dispatcher.invoke("pane.selectAll"), editor.textView.selectedRange().length == 0,
+        dispatcher.menuKeyWindow = { window }
+        editMenu.performActionForItem(at: selectAllIndex)
+        guard editor.textView.selectedRange().length == 0,
               pane.selectedEntries.count == pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
             throw smokeFailure("Edit > Select All did not fall back to the pane when the main window is key.")
         }
         _ = pane.selectEntries(named: [])
-        editors.keyWindow = { NSApp.keyWindow }
+        dispatcher.menuKeyWindow = originalKeyWindow
         print("SMOKE ASSERT PASS: Edit menu commands target the key editor")
 
         // Closing with unsaved changes asks first; Cancel keeps the window, Don’t Save discards.
@@ -1971,10 +2242,11 @@ private final class AppKitSmoke {
                     .write(to: source.appendingPathComponent(String(format: "part-%04d.bin", index)))
             }
         }
-        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+        let slowExecutor = PaneFileOperations(
             local: SlowProgressFileOperations(base: LocalFileOperations(), delay: 0.01, startupDelay: 1.0),
             remote: RemotePaneLocationProvider(profiles: [])
-        ))
+        )
+        await appDelegate.operationPresenter.updatePaneExecutor(slowExecutor)
         let rightPane = appDelegate.rightPane!
         if rightPane.navigation.location != .local(rightPath) {
             rightPane.goToLocation(.local(rightPath))
@@ -2093,6 +2365,8 @@ private final class AppKitSmoke {
             guard let index = row(named: fixtureNames[0]), let button = rowControl(index, "pause") else { return false }
             return button.title == String(localized: "Resume")
         }
+        // Connect updates the provider even if another operation is paused. Its row still owns the task.
+        await appDelegate.operationPresenter.updatePaneExecutor(slowExecutor)
         rowControl(row(named: fixtureNames[0])!, "pause")?.performClick(nil)
         try await wait("per-row Pause control after Resume") {
             guard let index = row(named: fixtureNames[0]), let button = rowControl(index, "pause") else { return false }
@@ -2111,6 +2385,7 @@ private final class AppKitSmoke {
             guard let index = row(named: fixtureNames[0]) else { return false }
             return cell(1, row: index) == String(localized: "Cancelled")
                 && panePause.isHidden && paneCancel.isHidden && firstProgress.isHidden
+                && !appDelegate.operationPresenter.hasPendingOperations
         }
         dismissSummaryIfPresent()
         print("SMOKE ASSERT PASS: destination pane Pause/Resume and Cancel stopped its targeted transfer")
@@ -3254,6 +3529,7 @@ private final class AppKitSmoke {
             guard !isRunningTextEditorSmoke else { return }
             isRunningTextEditorSmoke = true
             do {
+                try runTextShortcutSmoke()
                 try runTextEditorSmoke()
             } catch {
                 fail("Text editor phase failed: \(error.localizedDescription)", timer: timer)

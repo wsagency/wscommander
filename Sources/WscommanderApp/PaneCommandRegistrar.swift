@@ -33,18 +33,16 @@ extension AppDelegate {
         dispatcher.register("edit.undo") { sender in _ = NSApplication.shared.sendAction(NSSelectorFromString("undo:"), to: nil, from: sender) }
         dispatcher.register("edit.redo") { sender in _ = NSApplication.shared.sendAction(NSSelectorFromString("redo:"), to: nil, from: sender) }
         dispatcher.register("file.cutClipboard") { [weak self] _ in
-            if let self, !self.textEditors.performInKeyEditor(.cut) { self.writeClipboard(from: self.activePane, cutting: true) }
+            if let self { self.writeClipboard(from: self.activePane, cutting: true) }
         }
         dispatcher.register("file.copyClipboard") { [weak self] _ in
-            if let self, !self.textEditors.performInKeyEditor(.copy) { self.writeClipboard(from: self.activePane, cutting: false) }
+            if let self { self.writeClipboard(from: self.activePane, cutting: false) }
         }
         dispatcher.register("file.pasteClipboard") { [weak self] _ in
-            if let self, !self.textEditors.performInKeyEditor(.paste) { self.pasteClipboard(into: self.activePane, forceMove: false) }
+            if let self { self.pasteClipboard(into: self.activePane, forceMove: false) }
         }
         dispatcher.register("file.pasteMove") { [weak self] _ in if let self { self.pasteClipboard(into: self.activePane, forceMove: true) } }
-        dispatcher.register("pane.selectAll") { [weak self] _ in
-            if let self, !self.textEditors.performInKeyEditor(.selectAll) { self.activePane.selectAllVisibleEntries() }
-        }
+        dispatcher.register("pane.selectAll") { [weak self] _ in self?.activePane.selectAllVisibleEntries() }
         dispatcher.register("pane.selectGroup") { [weak self] _ in self?.promptForGroupSelection(selecting: true) }
         dispatcher.register("pane.unselectGroup") { [weak self] _ in self?.promptForGroupSelection(selecting: false) }
         dispatcher.register("navigation.back") { [weak self] _ in self?.goBack(nil) }

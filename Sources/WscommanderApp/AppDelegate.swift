@@ -501,7 +501,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 let router = locationRouter(sftpPassword: profile.protocolKind == .sftp ? password : nil)
                 leftPane.router = router
                 rightPane.router = router
-                operationPresenter.configurePaneOperations(PaneFileOperations(remote: router.remote))
+                await operationPresenter.updatePaneExecutor(PaneFileOperations(remote: router.remote))
                 do {
                     try await router.remote.connect(profileID: profile.id)
                 } catch let error as RemoteFileSystemError {
