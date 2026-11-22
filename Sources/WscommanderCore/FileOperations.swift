@@ -2242,6 +2242,15 @@ public struct LocalFileOperations: FileOperations {
         let isSMB: @Sendable (Int32) -> Bool
         /// Returns zero on success or an errno on failure.
         let rename: @Sendable (Int32, String, String, UInt32) -> Int32
+        let readReservation: @Sendable (Int32, inout stat) -> Int32
+
+        init(isSMB: @escaping @Sendable (Int32) -> Bool,
+             rename: @escaping @Sendable (Int32, String, String, UInt32) -> Int32,
+             readReservation: @escaping @Sendable (Int32, inout stat) -> Int32 = { Darwin.fstat($0, &$1) }) {
+            self.isSMB = isSMB
+            self.rename = rename
+            self.readReservation = readReservation
+        }
 
         static let darwin = Self(isSMB: { directory in
             var mount = statfs()
@@ -2334,17 +2343,29 @@ public struct LocalFileOperations: FileOperations {
     private func renameUsingSMBReservation(_ source: URL, to destination: URL, in directory: Int32,
                                           validateSource: () throws -> Void) throws {
         let name = destination.lastPathComponent
-        let descriptor = Darwin.openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        let descriptor = Darwin.openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
         defer { _ = Darwin.close(descriptor) }
         var reservation = stat()
-        guard Darwin.fstat(descriptor, &reservation) == 0 else {
+        guard Self.interactiveRenameSystem.readReservation(descriptor, &reservation) == 0 else {
             let error = CorePOSIXError(code: errno, path: destination.path)
             throw OperationFailure.stagedFileKept(error.localizedDescription, StagedEntry.kept(at: destination.path))
         }
         do {
+            // Establish the pathname version immediately after creation. A change time read
+            // from the newly opened SMB handle need not match the pathname's view of the same
+            // empty file. Keep the handle open as proof of identity and compare change times
+            // between pathname lookups for both publication and cleanup.
+            guard let named = try? fileStat(destination, in: directory) else {
+                throw InteractiveRenameError.destinationChanged
+            }
+            var initial = reservation
+            initial.st_ctimespec = named.st_ctimespec
+            guard sameSMBReservation(named, initial) else { throw InteractiveRenameError.destinationChanged }
+            reservation = named
+
             try validateSource()
-            guard let current = try? fileStat(destination, in: directory), sameContentVersion(current, reservation) else {
+            guard let current = try? fileStat(destination, in: directory), sameSMBReservation(current, reservation) else {
                 throw InteractiveRenameError.destinationChanged
             }
             let error = Self.interactiveRenameSystem.rename(directory, source.lastPathComponent, name, 0)
@@ -2358,7 +2379,7 @@ public struct LocalFileOperations: FileOperations {
             catch {
                 throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
             }
-            guard sameContentVersion(current, reservation) else {
+            guard sameSMBReservation(current, reservation) else {
                 throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
             }
             guard Darwin.unlinkat(directory, name, 0) == 0 || errno == ENOENT else {
@@ -2366,6 +2387,14 @@ public struct LocalFileOperations: FileOperations {
             }
             throw renameError
         }
+    }
+
+    private func sameSMBReservation(_ current: stat, _ expected: stat) -> Bool {
+        let entry = EntryVersion(info: current)
+        return entry.isRegularFile && current.st_ino != 0 && current.st_size == 0 && current.st_nlink == 1
+            && expected.st_nlink == 1 && entry.matchesIdentity(EntryVersion(info: expected))
+            && sameContentVersion(current, expected) && current.st_mode == expected.st_mode
+            && current.st_uid == expected.st_uid && current.st_gid == expected.st_gid && current.st_flags == expected.st_flags
     }
 
     private func renameExclusive(_ source: URL, to destination: URL, in directory: Int32? = nil,

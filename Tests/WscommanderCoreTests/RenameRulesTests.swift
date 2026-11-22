@@ -44,6 +44,79 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertEqual(try tree(folder), ["renamed.srt": "source", "dst.txt": "target"])
     }
 
+    func testMountedSMBReservationUsesPathChangeTimeForPublicationAndCleanup() async throws {
+        let longName = "Synthetic.Episode.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG - YTS.BZ].srt"
+        for (target, shouldFail) in [(longName, false), (longName, true), ("dst.txt", false), ("dst.txt", true)] {
+            let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-times-\(target)-\(shouldFail)")
+            let original = try XCTUnwrap(StagedEntry.identity(at: folder.appendingPathComponent("src.txt")))
+            let previous = try XCTUnwrap(StagedEntry.identity(at: folder.appendingPathComponent("dst.txt")))
+            let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { directory, from, to, flags in
+                if shouldFail && flags == 0 && from == "src.txt" { return EACCES }
+                return Self.simulatedSMBRename(directory, from, to, flags)
+            }, readReservation: { descriptor, info in
+                let result = Darwin.fstat(descriptor, &info)
+                if result == 0 { info.st_ctimespec.tv_sec -= 1 }
+                return result
+            })
+            let questions = ConflictLog()
+            let report = try await renameOnSimulatedSMB(folder, to: target, system: system, resolve: resolver(questions, .replace))
+            XCTAssertEqual(questions.conflicts.count, target == "dst.txt" ? 1 : 0)
+            if shouldFail {
+                guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+                XCTAssertTrue(message.contains(CorePOSIXError(EACCES).localizedDescription), message)
+                XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target"])
+                XCTAssertEqual(StagedEntry.identity(at: folder.appendingPathComponent("dst.txt")), previous)
+            } else {
+                XCTAssertTrue(report.succeeded, "\(report.items)")
+                XCTAssertEqual(StagedEntry.identity(at: folder.appendingPathComponent(target)), original)
+                XCTAssertEqual(try tree(folder), target == "dst.txt" ? [target: "source"] : [target: "source", "dst.txt": "target"])
+            }
+        }
+    }
+
+    func testMountedSMBReservationRefusesADifferentEmptyFileAtItsName() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-swapped")
+        let target = folder.appendingPathComponent("new.srt")
+        let moved = folder.appendingPathComponent("moved-reservation.srt")
+        let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { _, _, _, flags in
+            if flags == UInt32(RENAME_EXCL) { return ENOTSUP }
+            XCTFail("A competing file must prevent the native rename.")
+            return EIO
+        }, readReservation: { descriptor, info in
+            let result = Darwin.fstat(descriptor, &info)
+            guard result == 0 else { return result }
+            do {
+                try FileManager.default.moveItem(at: target, to: moved)
+                try Data().write(to: target, options: .withoutOverwriting)
+            } catch { XCTFail("Could not replace the reservation fixture: \(error)") }
+            return result
+        })
+        let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system)
+        guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertTrue(message.contains(target.path), message)
+        XCTAssertNotEqual(StagedEntry.identity(at: target), StagedEntry.identity(at: moved))
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": "", "moved-reservation.srt": ""])
+    }
+
+    func testMountedSMBReservationKeepsFileModifiedAfterPathSnapshot() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-metadata")
+        let target = folder.appendingPathComponent("new.srt")
+        let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: smbSystem { directory, _, name, flags in
+            if flags == UInt32(RENAME_EXCL) { return ENOTSUP }
+            // Changes ctime while keeping the same inode, length and modification time.
+            let value: UInt8 = 1
+            XCTAssertEqual(withUnsafePointer(to: value) {
+                Darwin.setxattr(target.path, "com.wsagency.rename-fixture", $0, 1, 0, XATTR_NOFOLLOW)
+            }, 0)
+            XCTAssertNotNil(StagedEntry.identity(named: name, in: directory))
+            return EACCES
+        })
+        guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertTrue(message.contains(target.path), message)
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": ""])
+        XCTAssertEqual(Darwin.getxattr(target.path, "com.wsagency.rename-fixture", nil, 0, 0, XATTR_NOFOLLOW), 1)
+    }
+
     func testMountedSMBInteractiveRenameRequiresOverwriteAndRechecksChangedOccupant() async throws {
         let folder = try makeLocalCase(.fileOntoFile, "smb-overwrite")
         let source = folder.appendingPathComponent("src.txt")
