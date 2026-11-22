@@ -177,25 +177,37 @@ enum TextEditAction: String, CaseIterable {
 
 @MainActor
 struct FocusedTextEditing {
-    private let text: NSText?
+    private let target: NSResponder?
+    private let isEditable: Bool
 
     init?(in window: NSWindow?) {
         let responder = window?.firstResponder
         let editor = (responder as? NSText) ?? (responder as? NSTextField)?.currentEditor()
-        text = editor?.isSelectable == true ? editor : nil
-        // The built-in editor also owns these shortcuts when focus is on one of its controls.
-        guard text != nil || window is TextEditorWindow else { return nil }
+        if let preview = (window as? ListerWindow)?.previewClipboardTarget?() {
+            target = preview
+            isEditable = false
+        } else if let editor, editor.isSelectable {
+            target = editor
+            isEditable = editor.isEditable
+        } else {
+            // The editor and Lister own these shortcuts even when focus is on a button.
+            guard window is TextEditorWindow || window is ListerWindow else { return nil }
+            target = nil
+            isEditable = false
+        }
     }
 
     func canPerform(_ action: TextEditAction) -> Bool {
-        guard let text, text.isEditable || (action != .cut && action != .paste) else { return false }
+        guard let target, target.responds(to: action.selector),
+              isEditable || (action != .cut && action != .paste) else { return false }
+        if let hex = target as? ListerHexTableView, action == .copy { return hex.canCopyRows }
         let item = NSMenuItem(title: "", action: action.selector, keyEquivalent: "")
-        return (text as? NSTextView)?.validateUserInterfaceItem(item) ?? true
+        return (target as? NSUserInterfaceValidations)?.validateUserInterfaceItem(item) ?? true
     }
 
     func perform(_ action: TextEditAction, sender: Any? = nil) {
         guard canPerform(action) else { return }
-        _ = text?.tryToPerform(action.selector, with: sender)
+        _ = target?.tryToPerform(action.selector, with: sender)
     }
 
     func performKeyEquivalent(_ event: NSEvent) -> Bool {

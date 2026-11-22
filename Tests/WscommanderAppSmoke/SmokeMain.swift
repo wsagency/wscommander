@@ -937,13 +937,54 @@ private final class AppKitSmoke {
         try checkReadOnly("inspector-markdown-view", expected: "Project notes")
         lister.inspect(fixture)
         try checkReadOnly("inspector-text-view", expected: "left fixture")
+
+        lister.inspect(fixture, initialFormat: .hex)
+        let hex = try waitFor("Lister Hex rows") { () -> NSTableView? in
+            guard let table = findView(listerContent, identifier: "inspector-hex-table", as: NSTableView.self),
+                  table.numberOfRows == 1 else { return nil }
+            return table
+        }
+        guard listerWindow.makeFirstResponder(hex) else { throw smokeFailure("Could not focus the Hex table.") }
+        hex.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        press("c", 8, in: listerWindow)
+        let expectedRow = PagedFileReader.formatHexRow(try Data(contentsOf: fixture), offset: 0)
+        _ = try waitFor("the copied Hex row") { board.string(forType: .string) == expectedRow ? true : nil }
+
+        let html = targetPath.appendingPathComponent("read-only-clipboard.html")
+        let webSelection = "Read-only Web selection"
+        try Data("<input id='selection' readonly value='\(webSelection)'>".utf8).write(to: html)
+        defer { try? FileManager.default.removeItem(at: html) }
+        lister.inspect(html)
+        let web = try waitFor("the Lister's read-only Web input") { () -> WKWebView? in
+            guard let web = findView(listerContent, identifier: "inspector-web-view", as: WKWebView.self),
+                  web.url == html, !web.isLoading else { return nil }
+            return web
+        }
+        guard listerWindow.makeFirstResponder(web) else { throw smokeFailure("Could not focus the Web view.") }
+        var selectedWebText = false
+        web.evaluateJavaScript("const input = document.getElementById('selection'); input.focus(); input.select(); input.selectionEnd") { value, _ in
+            selectedWebText = (value as? Int) == webSelection.count
+        }
+        _ = try waitFor("the Web input's text selection") { selectedWebText ? true : nil }
+        try click("file.copyClipboard")
+        _ = try waitFor("the copied Web selection") { board.string(forType: .string) == webSelection ? true : nil }
+        board.clearContents()
+        board.writeObjects([rightPath.appendingPathComponent("right-marker.txt") as NSURL])
+        let webClipboardGeneration = board.changeCount
+        press("x", 7, in: listerWindow)
+        press("v", 9, in: listerWindow)
+        try click("file.cutClipboard", enabled: false)
+        try click("file.pasteClipboard", enabled: false)
+        guard board.changeCount == webClipboardGeneration else {
+            throw smokeFailure("A read-only Web shortcut reached the pane clipboard.")
+        }
         guard pane.selectedEntries.map(\.id) == initialSelection,
               !appDelegate.operationPresenter.hasPendingOperations,
               appDelegate.operationTerminalSnapshot.generation == initialOperations else {
             throw smokeFailure("Text shortcuts changed the workspace selection or started a file operation.")
         }
         lister.closeInspector()
-        print("SMOKE ASSERT PASS: AppKit key equivalents and Edit menu actions follow the focused field editor, built-in editor, Lister text and Markdown")
+        print("SMOKE ASSERT PASS: AppKit key equivalents and Edit menu actions follow text fields, editor and Lister in Text, Markdown, Hex and Web")
 
         let originalBindings = appDelegate.settingsCoordinator.settings.keyboard.bindings
         defer { _ = try? appDelegate.settingsCoordinator.update(.setBindings(originalBindings)) }
