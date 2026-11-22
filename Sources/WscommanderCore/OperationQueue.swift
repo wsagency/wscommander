@@ -47,6 +47,7 @@ public struct QueuedFileOperationSnapshot: Sendable, Identifiable {
 public struct FileOperationQueueSnapshot: Sendable {
     public let operations: [QueuedFileOperationSnapshot]
     public let progress: FileOperationProgress
+    public let activeProgress: FileOperationProgress
 }
 
 /// A shared FIFO and the active claims of background work, a foreground transfer, and an
@@ -447,17 +448,10 @@ public actor FileOperationQueue {
             QueuedFileOperationSnapshot(id: entry.id, operation: entry.operation, state: entry.state,
                                         progress: progress, report: entry.report, speedBytesPerSecond: speed)
         }
-        let progresses = observed.map { $0.1 }
-        let total = progresses.reduce(0) { $0 + $1.totalItems }
-        let complete = progresses.reduce(0) { $0 + $1.completedItems }
-        let bytes = progresses.reduce(Int64(0)) { $0 + $1.bytesCopied }
-        let currentPath = observed.first(where: { $0.0.id == activeID })?.1.currentPath
-        return FileOperationQueueSnapshot(operations: snapshots, progress: FileOperationProgress(
-            completedItems: complete,
-            totalItems: total,
-            currentPath: currentPath,
-            bytesCopied: bytes
-        ))
+        let active = observed.first { $0.0.id == activeID }?.1
+        return FileOperationQueueSnapshot(operations: snapshots,
+            progress: .aggregate(observed.map { $0.1 }, currentPath: active?.currentPath),
+            activeProgress: active ?? .aggregate([]))
     }
     /// Drops terminal history after the UI has delivered operation completions.
     public func discardCompletedEntries() {
@@ -680,6 +674,7 @@ final class ProgressGate: @unchecked Sendable {
     private var paused: Bool
     private var cancelled = false
     private var progress: FileOperationProgress
+    private var discardedProgress: FileOperationProgress?
 
     init(paused: Bool, initialProgress: FileOperationProgress) {
         self.paused = paused
@@ -713,9 +708,21 @@ final class ProgressGate: @unchecked Sendable {
         while paused && !cancelled && !Task.isCancelled {
             condition.wait()
         }
-        guard !cancelled && !Task.isCancelled else { return false }
+        guard !cancelled && !Task.isCancelled else {
+            discardedProgress = value
+            return false
+        }
         progress = value
         return true
+    }
+
+    /// Pane transfers publish their final coverage after aborting staged work. Keep the
+    /// last such update once the task is finished, even when cancellation froze the row.
+    func settle() {
+        condition.lock()
+        defer { condition.unlock() }
+        if let discardedProgress { progress = discardedProgress }
+        discardedProgress = nil
     }
 
     func latestProgress() -> FileOperationProgress {

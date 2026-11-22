@@ -100,6 +100,38 @@ final class FTPClientTests: XCTestCase {
         XCTAssertTrue(server.commands.contains("FEAT"))
     }
 
+    func testPaneDownloadProgressUsesBinarySizeWhenOffered() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let payload = Data(repeating: 0x31, count: 512 * 1024)
+        for hasSize in [true, false] {
+            let name = hasSize ? "known" : "unknown"
+            let server = try ScriptedFTPServer(supportsSIZE: hasSize, files: ["/\(name)": payload])
+            let port = try await server.start()
+            defer { server.stop() }
+            let client = try makeClient(port: port)
+            let profile = RemoteConnectionProfile(id: "progress", host: "127.0.0.1", port: port, username: "user")
+            let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in client }
+            let samples = ByteProgressSamples()
+            let report = await PaneFileOperations(remote: provider).perform(
+                .copy([.remote(profileID: profile.id, path: "/\(name)")], to: .local(root)),
+                progress: { samples.record($0) })
+            await provider.disconnect(profileID: profile.id)
+
+            let size = Int64(payload.count)
+            XCTAssertEqual(report.items.map(\.outcome), [.completed])
+            XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent(name)), payload)
+            let inFlight = try XCTUnwrap(samples.values.first { 0 < $0.completedBytes && $0.completedBytes < size })
+            XCTAssertEqual(inFlight.totalBytes, hasSize ? size : nil)
+            XCTAssertEqual(samples.values.last?.completedBytes, size)
+            XCTAssertEqual(samples.values.last?.totalBytes, size)
+            let typeIndex = try XCTUnwrap(server.commands.firstIndex(of: "TYPE I"))
+            let sizeIndex = try XCTUnwrap(server.commands.firstIndex(of: "SIZE /\(name)"))
+            XCTAssertLessThan(typeIndex, sizeIndex)
+        }
+    }
+
     func testAuthenticationFailureIsMapped() async throws {
         let server = try ScriptedFTPServer(password: "correct")
         let port = try await server.start()
@@ -225,13 +257,18 @@ final class FTPClientTests: XCTestCase {
         let provider = RemotePaneLocationProvider(profiles: [profile],
                                                   credentials: MemoryCredentialStore(passwords: ["profile": "secret"]))
         // The file that took the name is asked about; the answer for it here is Skip.
+        let samples = ByteProgressSamples()
         let report = await PaneFileOperations(remote: provider)
-            .perform(.copy([remote("/source")], to: .local(root)), resolveConflict: { $0.isAskedAgain ? .skip : .replace })
+            .perform(.copy([remote("/source")], to: .local(root)), resolveConflict: { $0.isAskedAgain ? .skip : .replace },
+                     progress: { samples.record($0) })
         await provider.disconnect(profileID: "profile")
         XCTAssertEqual(try String(contentsOf: local, encoding: .utf8), "NEW IRREPLACEABLE LOCAL DATA",
                        "a file the user never saw was overwritten")
         XCTAssertEqual(try String(contentsOf: aside, encoding: .utf8), "APPROVED LOCAL OLD")
         XCTAssertEqual(report.items.map(\.outcome), [.skipped], "\(report.items)")
+        XCTAssertEqual(samples.values.last?.totalBytes, 10)
+        XCTAssertEqual(samples.values.last?.completedBytes, 0)
+        XCTAssertEqual(samples.values.last?.bytesCopied, 10)
 
         // And the client by itself, told to replace what is there when the download begins.
         try FileManager.default.removeItem(at: aside)

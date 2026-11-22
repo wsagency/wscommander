@@ -300,10 +300,18 @@ final class ForegroundTransferTests: XCTestCase {
         let transfer = PaneOperation.copy(fixture.references, to: .remote(profileID: profile.id, path: "/upload"))
         check(await pane.startForeground(transfer), .started)
         try await waitFor { await steps.entered("upload") }
+        let foreground = await row(transfer.id, in: pane)?.progress
+        XCTAssertEqual(foreground?.totalBytes, 11)
+        XCTAssertEqual(foreground?.completedBytes, 1)
+        XCTAssertEqual(foreground?.completedItems, 0)
         check(await pane.handoffForeground(transfer.id), .finishingCurrentItem)
+        check(await row(transfer.id, in: pane)?.progress, foreground)
+        check(await pane.paneSnapshot()?.activeProgress, foreground)
         await steps.release("upload")
         try await waitFor { await self.row(transfer.id, in: pane)?.phase == .backgroundWaiting }
         check(await row(transfer.id, in: pane)?.progress.bytesCopied, 5)
+        check(await pane.paneSnapshot()?.activeProgress.completedBytes, 5)
+        check(await pane.paneSnapshot()?.activeProgress.totalBytes, 11)
         check(await remote.uploads, ["/upload/first"])
 
         await initial.disconnect(profileID: profile.id)
@@ -319,6 +327,33 @@ final class ForegroundTransferTests: XCTestCase {
         XCTAssertTrue(reason.contains("disconnected"), reason)
         check(await replacement.uploads, ["/new/first"])
         check(await row(queued.id, in: pane)?.state, .completed)
+    }
+
+    func testCancelledPausedTransferDropsUnpublishedCoverageAndKeepsRateCounter() async throws {
+        let fixture = try makeFixture()
+        let steps = TransferSteps()
+        let server = TransferServer(steps: steps)
+        let profile = RemoteConnectionProfile(id: "progress", host: "fixture.invalid", username: "fixture", protocolKind: .sftp)
+        let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in server }
+        let queue = FileOperationQueue(paneOperations: PaneFileOperations(remote: provider))
+        addTeardownBlock { await queue.shutdown() }
+        let transfer = PaneOperation.copy([fixture.references[0]], to: .remote(profileID: profile.id, path: "/out"))
+        let id = await queue.enqueue(transfer)
+        try await waitFor { await steps.entered("upload") }
+        let running = await row(id, in: queue)?.progress
+        XCTAssertEqual(running?.completedBytes, 1)
+        XCTAssertEqual(running?.totalBytes, 5)
+
+        await queue.pause()
+        check(await row(id, in: queue)?.state, .paused)
+        check(await row(id, in: queue)?.progress, running)
+        check(await queue.cancel(id), true)
+        try await waitFor { await self.row(id, in: queue)?.report != nil }
+        let cancelled = await row(id, in: queue)
+        XCTAssertEqual(cancelled?.state, .cancelled)
+        XCTAssertEqual(cancelled?.progress.totalBytes, 5)
+        XCTAssertEqual(cancelled?.progress.completedBytes, 0)
+        XCTAssertEqual(cancelled?.progress.bytesCopied, 1)
     }
 
     func testHandoffBeforeFirstSelectedItemParksWithZeroProgress() async throws {
