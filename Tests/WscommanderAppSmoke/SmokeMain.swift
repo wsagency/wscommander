@@ -1065,6 +1065,81 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: binary file guard")
 
+        var supersededReadErrors = 0
+        var readErrors: [(URL, TextDocumentError)] = []
+        var readStatus: [String] = []
+        editors.open(binaryURL, parent: window, onOpenFailure: { _, _ in
+            supersededReadErrors += 1
+            return true
+        }) { readStatus.append($0) }
+        editors.open(binaryURL, parent: window, onOpenFailure: { url, error in
+            readErrors.append((url, error))
+            return true
+        }) { readStatus.append($0) }
+        let oversizeURL = directory.appendingPathComponent("oversize.md")
+        try Data().write(to: oversizeURL)
+        let oversize = try FileHandle(forWritingTo: oversizeURL)
+        let editorLimit = TextDocumentCodec.maximumEditableFileSize
+        try oversize.truncate(atOffset: editorLimit + 1)
+        try oversize.close()
+        editors.open(oversizeURL, parent: window, onOpenFailure: { url, error in
+            readErrors.append((url, error))
+            return true
+        }) { readStatus.append($0) }
+        try waitFor("binary and oversized editor fallback requests") { !editors.isOpening }
+        guard readErrors.count == 2, supersededReadErrors == 0, readStatus.isEmpty, window.attachedSheet == nil,
+              readErrors.contains(where: { $0.0 == binaryURL && $0.1 == .binaryContent }),
+              readErrors.contains(where: { $0.0 == oversizeURL && $0.1 == .tooLarge(size: editorLimit + 1, limit: editorLimit) }),
+              editors.controller(for: binaryURL) == nil, editors.controller(for: oversizeURL) == nil else {
+            throw smokeFailure("An editor read failure lost its URL/error, affected a newer request, or showed the default sheet after handoff.")
+        }
+        print("SMOKE ASSERT PASS: binary and oversized editor reads call only the active request's fallback")
+
+        let markdownURL = directory.appendingPathComponent("notes.MD")
+        let markdownFixture = try makeSmokeMarkdownFixture()
+        let markdownSource = markdownFixture.source
+        let markdownFormat = TextDocumentFormat(encoding: .utf8, includesByteOrderMark: true, lineEnding: .crlf)
+        let originalMarkdown = try TextDocumentCodec.encode(markdownSource, format: markdownFormat)
+        try originalMarkdown.write(to: markdownURL)
+        guard chmod(markdownURL.path, 0o640) == 0 else { throw smokeFailure("Could not set Markdown fixture mode.") }
+        let markdownEditor = try openEditor("notes.MD", url: markdownURL)
+        guard let markdownWindow = markdownEditor.window, let markdownContent = markdownWindow.contentView,
+              let toggle = findView(markdownContent, identifier: "text-editor-markdown-toggle", as: NSButton.self),
+              !toggle.isHidden, markdownEditor.textView.string == markdownSource else {
+            throw smokeFailure("The Markdown editor did not open its original editable source and preview toggle.")
+        }
+        toggle.performClick(nil)
+        func markdownPreview() -> NSTextView? { findView(markdownContent, identifier: "text-editor-markdown-view", as: NSTextView.self) }
+        try waitFor("inert Markdown editor preview") { isInertSmokeMarkdown(markdownPreview()) }
+        guard let preview = markdownPreview(), preview.frame.width > 0, markdownEditor.textView.frame.width > 0,
+              !markdownEditor.hasUnsavedChanges, markdownEditor.format == markdownFormat,
+              try Data(contentsOf: markdownURL) == originalMarkdown else {
+            throw smokeFailure("Showing Markdown preview changed the file, format, or source editing area.")
+        }
+        let marker = "\n\n## New paragraph\n"
+        let end = (markdownEditor.textView.string as NSString).length
+        markdownEditor.textView.insertText(marker, replacementRange: NSRange(location: end, length: 0))
+        try waitFor("preview of unsaved Markdown edits") { markdownPreview()?.string.contains("New paragraph") == true }
+        guard markdownEditor.textView.string == markdownSource + marker, markdownEditor.hasUnsavedChanges,
+              try Data(contentsOf: markdownURL) == originalMarkdown else {
+            throw smokeFailure("The Markdown preview altered editing or saved new text automatically.")
+        }
+        markdownWindow.performClose(nil)
+        try sheetButton("Cancel", on: markdownWindow, message: "Do you want to save the changes made to “notes.MD”?").performClick(nil)
+        try waitFor("Markdown dirty-close cancellation") { markdownWindow.attachedSheet == nil && markdownWindow.isVisible }
+        markdownEditor.saveDocument(nil)
+        let expectedMarkdown = try TextDocumentCodec.encode(markdownSource + marker, format: markdownFormat)
+        guard try Data(contentsOf: markdownURL) == expectedMarkdown,
+              stat(markdownURL.path, &info) == 0, info.st_mode & 0o7777 == 0o640, !markdownEditor.hasUnsavedChanges else {
+            throw smokeFailure("Saving with Markdown preview open changed its BOM, CRLF or mode.")
+        }
+        toggle.performClick(nil)
+        guard markdownPreview() == nil, !markdownFixture.receivedConnection() else {
+            throw smokeFailure("The editor left a hidden Markdown preview mounted or requested a loopback asset.")
+        }
+        markdownEditor.close()
+        print("SMOKE ASSERT PASS: Markdown editor preview follows unsaved edits and preserves source, BOM, CRLF, file mode, and close confirmation")
+
         // Shift+F4 creates a file in the active pane and opens it in the editor.
         try select("Makefile")
         pressF4(.shift)
@@ -11211,18 +11286,49 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
 
     let jsonURL = fixtureDirectory.appendingPathComponent("data.json")
     let pngURL = fixtureDirectory.appendingPathComponent("image.png")
+    let panoramaURL = fixtureDirectory.appendingPathComponent("panorama.png")
+    let largeImageURL = fixtureDirectory.appendingPathComponent("oversize.png")
+    let tooWideURL = fixtureDirectory.appendingPathComponent("too-wide.png")
+    let brokenImageURL = fixtureDirectory.appendingPathComponent("broken.png")
     let pdfURL = fixtureDirectory.appendingPathComponent("document.pdf")
     let htmlURL = fixtureDirectory.appendingPathComponent("page.html")
+    let markdownURL = fixtureDirectory.appendingPathComponent("notes.MD")
+    let brokenMarkdownURL = fixtureDirectory.appendingPathComponent("broken.md")
+    let binaryURL = fixtureDirectory.appendingPathComponent("unknown.bin")
+    let binaryTextURL = fixtureDirectory.appendingPathComponent("unknown.txt")
+    let svgURL = fixtureDirectory.appendingPathComponent("image.svg")
     let htmlSource = "<!doctype html><html><body><h1>Local HTML fixture</h1></body></html>"
+    let binary = Data([0, 0xFF, 0x81])
     try Data("{\"message\":\"Lister format fixture\"}".utf8).write(to: jsonURL)
-    let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 4, pixelsHigh: 4,
-                                  bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
-                                  isPlanar: false, colorSpaceName: .deviceRGB,
-                                  bytesPerRow: 0, bitsPerPixel: 0)!
-    try bitmap.representation(using: .png, properties: [:])!.write(to: pngURL)
+    func writePNG(width: Int, height: Int, to url: URL) throws {
+        guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                            isPlanar: false, colorSpaceName: .deviceRGB,
+                                            bytesPerRow: 0, bitsPerPixel: 0),
+              let bytes = bitmap.bitmapData else { throw smokeError("Could not allocate fixture PNG.") }
+        bytes.initialize(repeating: 0, count: bitmap.bytesPerPlane)
+        bitmap.setColor(NSColor(deviceRed: 1, green: 0, blue: 0, alpha: 1), atX: width / 2, y: height / 2)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else { throw smokeError("Could not encode fixture PNG.") }
+        try png.write(to: url)
+    }
+    try writePNG(width: 1400, height: 800, to: pngURL)
+    try writePNG(width: 5000, height: 64, to: panoramaURL)
+    try writePNG(width: 33_000, height: 2, to: tooWideURL)
+    try Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]).write(to: brokenImageURL)
+    try Data().write(to: largeImageURL)
+    let sparseImage = try FileHandle(forWritingTo: largeImageURL)
+    try sparseImage.truncate(atOffset: 64 * 1024 * 1024 + 1)
+    try sparseImage.close()
     let pdfCanvas = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 50))
     try pdfCanvas.dataWithPDF(inside: pdfCanvas.bounds).write(to: pdfURL)
     try Data(htmlSource.utf8).write(to: htmlURL)
+    let markdownFixture = try makeSmokeMarkdownFixture()
+    try Data(markdownFixture.source.utf8).write(to: markdownURL)
+    try binary.write(to: brokenMarkdownURL)
+    try binary.write(to: binaryURL)
+    try binary.write(to: binaryTextURL)
+    try Data(#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="20"><rect width="32" height="20"/></svg>"#.utf8)
+        .write(to: svgURL)
 
     let controller = FileInspectorWindowController(url: jsonURL, commandDispatcher: dispatcher)
     defer { controller.closeInspector() }
@@ -11247,24 +11353,85 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
         guard predicate() else { throw smokeError("Timed out waiting for \(description).") }
     }
     guard let mode = findView("inspector-mode", in: content) as? NSSegmentedControl,
-          let textView = findView("inspector-text-view", in: content) as? NSTextView else {
+          let textView = findView("inspector-text-view", in: content) as? NSTextView,
+          let scroll = findView("inspector-content-scroll", in: content) as? NSScrollView,
+          let status = findView("inspector-prefix-status", in: content) as? NSTextField else {
         throw smokeError("Lister formats smoke could not find the mode control or text view.")
     }
+    func clickMode(_ segment: Int) throws {
+        mode.selectedSegment = segment
+        guard let action = mode.action, mode.sendAction(action, to: mode.target) else {
+            throw smokeError("Lister mode segment did not dispatch its action.")
+        }
+    }
+    func quickLook() -> QLPreviewView? { scroll.documentView as? QLPreviewView }
+    func image() -> NSImageView? { scroll.documentView as? NSImageView }
     try waitFor("JSON Text mode and loaded text") { mode.selectedSegment == 0 && textView.string.contains("Lister format fixture") }
     print("SMOKE ASSERT PASS: .json opens in Text mode")
 
     controller.inspect(pngURL)
-    try waitFor("PNG Image mode") { mode.selectedSegment == 2 }
-    print("SMOKE ASSERT PASS: .png opens in Image mode")
+    try waitFor("PNG Image mode and native pixels") { mode.selectedSegment == 2 && image()?.image != nil }
+    func imageFitsViewport() -> Bool {
+        guard let view = image(), let size = view.image?.size else { return false }
+        let viewport = scroll.contentSize
+        return abs(size.width / size.height - 1.75) < 0.01
+            && abs(max(size.width / viewport.width, size.height / viewport.height) - 1) < 0.01
+            && abs(view.frame.width - viewport.width) <= 1 && abs(view.frame.height - viewport.height) <= 1
+    }
+    try waitFor("fitted image dimensions") { imageFitsViewport() }
+    window.setContentSize(NSSize(width: 720, height: 520))
+    try waitFor("the fitted image to resize with its viewport") { imageFitsViewport() }
+    controller.showImageActualSize()
+    guard image()?.image?.size == NSSize(width: 1400, height: 800),
+          image()?.frame.width == 1400, scroll.hasHorizontalScroller, scroll.hasVerticalScroller else {
+        throw smokeError("Actual size did not provide a scrollable source-sized canvas.")
+    }
+    controller.zoomInspectorImage(by: 0.1)
+    guard (image()?.image?.size.width ?? 0) > 1400 else { throw smokeError("Zoom did not enlarge the image.") }
+    controller.fitInspectorImage()
+    try waitFor("fit after zoom") { imageFitsViewport() && !scroll.hasHorizontalScroller && !scroll.hasVerticalScroller }
+    controller.inspect(panoramaURL)
+    try waitFor("display of a downsampled panorama") {
+        image()?.image?.representations.first?.pixelsWide == 4096
+    }
+    controller.showImageActualSize()
+    guard image()?.image?.size.width == 5000 else { throw smokeError("Downsampling changed the image's actual size.") }
+    controller.inspect(largeImageURL)
+    try waitFor("the encoded image size limit") { image()?.image == nil && status.stringValue.contains("exceeds the preview size limit") }
+    controller.inspect(tooWideURL)
+    try waitFor("the image dimension limit") { image()?.image == nil && status.stringValue.contains("exceeds the preview size limit") }
+    controller.inspect(brokenImageURL)
+    try waitFor("a malformed image failure") { image()?.image == nil && status.stringValue.contains("Unable to decode image") }
+    controller.inspect(svgURL)
+    try waitFor("SVG in Quick Look") { mode.selectedSegment == 3 && quickLook()?.previewItem?.previewItemURL == svgURL }
+    print("SMOKE ASSERT PASS: Image fit, resize, actual-size and zoom work; downsampling and size limits bound raster decoding")
 
     controller.inspect(pdfURL)
-    try waitFor("PDF Preview mode") { mode.selectedSegment == 3 }
-    print("SMOKE ASSERT PASS: .pdf opens in Preview mode")
+    try waitFor("the mounted PDF Quick Look preview") { quickLook()?.previewItem?.previewItemURL == pdfURL }
+    guard let firstPreview = quickLook(), firstPreview.window === window, firstPreview.frame.width > 0 else {
+        throw smokeError("Quick Look was not mounted in the viewport.")
+    }
+    try clickMode(0)
+    try clickMode(3)
+    try waitFor("PDF Quick Look after segment changes") {
+        quickLook() !== firstPreview && quickLook()?.previewItem?.previewItemURL == pdfURL
+    }
+    guard let closingPreview = quickLook() else { throw smokeError("Missing Quick Look view before closing.") }
+    controller.closeInspector()
+    guard !window.isVisible, closingPreview.window == nil else { throw smokeError("Closing the Lister retained its attached Quick Look view.") }
+    controller.inspect(pdfURL)
+    try clickMode(0)
+    try clickMode(3)
+    try waitFor("a fresh Quick Look view after reopening the same Lister") {
+        window.isVisible && quickLook() !== closingPreview && quickLook()?.previewItem?.previewItemURL == pdfURL
+    }
+    print("SMOKE ASSERT PASS: PDF Preview survives segment changes and closing and reopening the same Lister")
 
     controller.inspect(htmlURL)
     try waitFor("HTML Web mode and mounted WKWebView") {
         mode.selectedSegment == 4 && findView("inspector-web-view", in: content) is WKWebView
     }
+    let previousWeb = findView("inspector-web-view", in: content) as? WKWebView
     print("SMOKE ASSERT PASS: .html opens in Web mode with WKWebView")
 
     controller.setInspectorMode(0)
@@ -11272,6 +11439,158 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
         mode.selectedSegment == 0 && textView.string.contains("<h1>Local HTML fixture</h1>")
     }
     print("SMOKE ASSERT PASS: switching from Web to Text shows HTML source")
+
+    controller.inspect(markdownURL)
+    try waitFor("native Markdown preview") {
+        let preview = findView("inspector-markdown-view", in: content) as? NSTextView
+        return mode.selectedSegment == 5 && isInertSmokeMarkdown(preview)
+    }
+    guard !mode.isEnabled(forSegment: 3), !mode.isEnabled(forSegment: 4), quickLook() == nil,
+          findView("inspector-web-view", in: content) == nil else {
+        throw smokeError("A Markdown file could be handed to WebKit or Quick Look.")
+    }
+    if let previousWeb { controller.webViewWebContentProcessDidTerminate(previousWeb) }
+    guard mode.selectedSegment == 5 else { throw smokeError("A stale WebKit delegate event changed the Markdown mode.") }
+    try clickMode(0)
+    guard textView.string == markdownFixture.source else { throw smokeError("Markdown source was changed by rendering.") }
+    print("SMOKE ASSERT PASS: Markdown is styled natively with inert HTML, links and image references")
+
+    for bom in [Data(), Data([0xEF, 0xBB, 0xBF])] {
+        let sample = fixtureDirectory.appendingPathComponent("utf8-\(bom.count).txt")
+        let firstLine = "Čakovec 🐱\n"
+        var contents = bom + Data(firstLine.utf8)
+        let padding = LocalFileInspector.defaultPrefixLimit - contents.count - 1
+        contents.append(Data(repeating: 0x61, count: padding))
+        contents.append(Data("čitanje ostatka".utf8))
+        try contents.write(to: sample)
+        var usedFallback = false
+        controller.inspect(sample) { _ in
+            usedFallback = true
+            return false
+        }
+        try waitFor("UTF-8 text ending at a character boundary") {
+            mode.selectedSegment == 0 && textView.string == firstLine + String(repeating: "a", count: padding)
+        }
+        guard !usedFallback else { throw smokeError("A split UTF-8 character triggered automatic fallback.") }
+    }
+    print("SMOKE ASSERT PASS: a split Unicode character keeps a large UTF-8 file in Text")
+
+    var fallbackURLs: [URL] = []
+    func recordFallback(_ url: URL) -> Bool { fallbackURLs.append(url); return false }
+    controller.inspect(binaryURL, orderedFileURLs: [binaryURL, pngURL], initialFormat: .text, onAutomaticRenderFailure: recordFallback)
+    try waitFor("forced Text for undecodable bytes") { mode.selectedSegment == 0 && textView.string.contains("�") }
+    controller.moveToNextFile()
+    try waitFor("the next file's own format") { mode.selectedSegment == 2 && image()?.image != nil }
+    controller.inspect(markdownURL, initialFormat: .hex, onAutomaticRenderFailure: recordFallback)
+    try waitFor("forced Hex for Markdown") { mode.selectedSegment == 1 && scroll.documentView is NSTableView }
+    guard fallbackURLs.isEmpty else { throw smokeError("An explicit open format called the fallback handler.") }
+
+    controller.inspect(brokenImageURL, onAutomaticRenderFailure: recordFallback)
+    controller.inspect(jsonURL)
+    try waitFor("JSON after superseding a failed image") { mode.selectedSegment == 0 && textView.string.contains("Lister format fixture") }
+    controller.inspect(brokenImageURL, onAutomaticRenderFailure: recordFallback)
+    try clickMode(2)
+    try waitFor("an explicitly selected Image failure") { mode.selectedSegment == 2 && status.stringValue.contains("Unable to decode image") }
+    guard fallbackURLs.isEmpty else { throw smokeError("A stale or manually selected renderer called the open fallback.") }
+    controller.inspect(brokenImageURL, onAutomaticRenderFailure: recordFallback)
+    try waitFor("automatic Image failure") { fallbackURLs == [brokenImageURL] }
+    controller.inspect(brokenMarkdownURL, onAutomaticRenderFailure: recordFallback)
+    try waitFor("automatic Markdown failure") { fallbackURLs == [brokenImageURL, brokenMarkdownURL] && mode.selectedSegment == 1 }
+    controller.inspect(binaryTextURL, onAutomaticRenderFailure: recordFallback)
+    try waitFor("automatic Text decode failure") { fallbackURLs == [brokenImageURL, brokenMarkdownURL, binaryTextURL] && mode.selectedSegment == 1 }
+    controller.inspect(binaryURL) { url in
+        fallbackURLs.append(url)
+        controller.inspect(jsonURL)
+        return true
+    }
+    try waitFor("an automatic fallback with a reentrant replacement") {
+        fallbackURLs.last == binaryURL && window.isVisible && mode.selectedSegment == 0 && textView.string.contains("Lister format fixture")
+    }
+    controller.inspect(binaryURL) { url in
+        controller.inspect(url)
+        return true
+    }
+    try waitFor("the same file reopened by the fallback") { window.isVisible && mode.selectedSegment == 1 && scroll.documentView is NSTableView }
+    controller.inspect(binaryURL) { url in fallbackURLs.append(url); return true }
+    try waitFor("automatic Hex handing off and dismissing its Lister") { !window.isVisible && fallbackURLs.last == binaryURL }
+    let callsBeforeAutomation = fallbackURLs.count
+    ViewChangeTurn.automation { controller.inspect(pdfURL, onAutomaticRenderFailure: recordFallback) }
+    try waitFor("an automation-selected PDF in Hex") { window.isVisible && mode.selectedSegment == 1 && scroll.documentView is NSTableView }
+    ViewChangeTurn.automation { controller.inspect(htmlURL, onAutomaticRenderFailure: recordFallback) }
+    try waitFor("an automation-selected HTML file in Text") { mode.selectedSegment == 0 && textView.string == htmlSource }
+    guard controller.showsAutomationChosenFile, quickLook() == nil, findView("inspector-web-view", in: content) == nil,
+          fallbackURLs.count == callsBeforeAutomation else { throw smokeError("Automation activated an external renderer or fallback.") }
+    ViewChangeTurn.automation { controller.inspect(svgURL, onAutomaticRenderFailure: recordFallback) }
+    try waitFor("an automation-selected SVG as inert source") {
+        mode.selectedSegment == 0 && quickLook() == nil && textView.string.contains("<svg")
+    }
+    guard fallbackURLs.count == callsBeforeAutomation else { throw smokeError("An automation-selected SVG triggered a fallback app.") }
+    ViewChangeTurn.automation { controller.inspect(markdownURL, onAutomaticRenderFailure: recordFallback) }
+    try waitFor("automation's inert Markdown preview") {
+        mode.selectedSegment == 5 && isInertSmokeMarkdown(scroll.documentView as? NSTextView)
+    }
+    guard !markdownFixture.receivedConnection() else { throw smokeError("The native viewer requested a loopback asset.") }
+    print("SMOKE ASSERT PASS: request-scoped fallback honors forced modes, replacement requests and automation provenance")
+}
+
+private func makeSmokeMarkdownFixture() throws -> (source: String, receivedConnection: () -> Bool) {
+    let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard descriptor >= 0 else { throw smokeError("Could not create a loopback preview probe.") }
+    let listener = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    var addressLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+    let bound = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(descriptor, $0, addressLength) }
+    }
+    let resolved = withUnsafeMutablePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(descriptor, $0, &addressLength) }
+    }
+    guard bound == 0, resolved == 0, Darwin.listen(descriptor, 4) == 0,
+          fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0, address.sin_port != 0 else {
+        throw smokeError("Could not listen on a loopback port for preview requests.")
+    }
+    let base = "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))"
+    let markdown = """
+        # Native heading
+
+        A **bold** word, [loopback link](\(base)/link) and ![alt text](\(base)/image).
+
+        - List item
+
+        ```swift
+        let code = 1
+        ```
+
+        <script>new Image().src = "\(base)/script";</script>
+        <img src="\(base)/html-image">
+        """
+    return (markdown, {
+        let connection = Darwin.accept(listener.fileDescriptor, nil, nil)
+        guard connection >= 0 else { return errno != EAGAIN && errno != EWOULDBLOCK }
+        Darwin.close(connection)
+        return true
+    })
+}
+
+@MainActor
+private func isInertSmokeMarkdown(_ view: NSTextView?) -> Bool {
+    guard let view, let storage = view.textStorage, !view.isEditable,
+          storage.string.hasPrefix("Native heading"), storage.string.contains("• List item"),
+          storage.string.contains("let code = 1"), storage.string.contains("loopback link"),
+          storage.string.contains("alt text"), !storage.string.contains("**bold**") else { return false }
+    let title = storage.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+    let bodyRange = (storage.string as NSString).range(of: "word")
+    guard bodyRange.location != NSNotFound else { return false }
+    let body = storage.attribute(.font, at: bodyRange.location, effectiveRange: nil) as? NSFont
+    guard let title, let body, title.pointSize > body.pointSize else { return false }
+    var hasActiveAttributes = false
+    storage.enumerateAttributes(in: NSRange(location: 0, length: storage.length)) { attributes, _, stop in
+        if attributes[.link] != nil || attributes[.attachment] != nil { hasActiveAttributes = true; stop.pointee = true }
+    }
+    return !hasActiveAttributes
 }
 private struct SmokeTrashCapabilityProvider: TrashCapabilityProviding {
     let noTrashRoot: URL

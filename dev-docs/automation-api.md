@@ -128,6 +128,8 @@ Listings and deferred cursor changes preserve their origin. A background listing
 
 The Lister commands that stay (`lister.nextFile`, `lister.previousFile`, `lister.reload`) let a client choose the file the Lister shows. The Lister shows such a file by itself, from the file's bytes: an HTML file as its source in Text mode, and a file it would give to Quick Look (PDF, media, office documents) in Hex mode. This holds for that file until the user chooses Web or Preview in the Lister, moves to another file, or opens one. The modes a client may select are Text, Hex, and Image. In the app, for the user, nothing changes: an HTML file the user opens or moves to is shown in Web mode as before, with scripts and network access.
 
+Markdown files use the native Markdown preview, which displays HTML and external asset references as inert text. Automatic viewer fallback is skipped when a client chooses or reloads the file.
+
 A command invoked through the registry runs as the user's own work: outside the request's permission, which can be withdrawn while the work waits or runs, and without the protected locations. That is why no switch makes a file-changing command available here.
 
 ## Archive formats
