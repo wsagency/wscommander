@@ -23,9 +23,8 @@ struct OperationProgressDisplay {
             let (bytes, overflow) = bytesCopied.addingReportingOverflow(max(0, progress.bytesCopied))
             bytesCopied = overflow ? .max : bytes
             if isTransfer {
-                let measurement = Self.transferBytes(in: progress)
-                if let sum = totalBytes, let total = measurement.total, total >= 0 {
-                    completedBytes += Double(min(total, max(0, measurement.completed)))
+                if let sum = totalBytes, let total = progress.totalBytes, total >= 0 {
+                    completedBytes += Double(min(total, max(0, progress.completedBytes)))
                     totalBytes = sum + Double(total)
                 } else {
                     totalBytes = nil
@@ -71,10 +70,6 @@ struct OperationProgressDisplay {
 
     private static func clampedFraction(_ completed: Double, _ total: Double) -> Double {
         min(1, max(0, completed / total))
-    }
-
-    private static func transferBytes(in progress: FileOperationProgress) -> (completed: Int64, total: Int64?) {
-        (progress.bytesCopied, nil)
     }
 }
 
