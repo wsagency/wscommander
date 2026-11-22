@@ -651,9 +651,10 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     sendTransferSmokeKey(36, "\r", to: destinationSheet)
     let progress = try await waitForSheet("transfer-progress-queue")
     try await wait("the first file and the second item's checkpoint") {
-        gates[second]!.hasWaiter && row(first)?.progress.bytesCopied == Int64(payload(first).count)
+        gates[second]!.hasWaiter && row(first)?.progress.completedBytes == Int64(payload(first).count)
     }
-    let handoffID = row(first)!.id
+    let beforeHandoff = row(first)!
+    let handoffID = beforeHandoff.id
     let handoffSize = [first, second, third].reduce(0) { $0 + payload($1).count }
     let firstFraction = Double(payload(first).count) / Double(handoffSize)
     try check(sheetProgress(progress).map { !$0.isIndeterminate && abs($0.doubleValue - firstFraction) < 0.0001 } == true
@@ -666,7 +667,9 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     try await wait("F2 to close progress and finish the current item by the same ID") {
         window.attachedSheet == nil && state(handoffID) == "Finishing current item…"
     }
-    try check(row(first)?.id == handoffID && row(first)?.progress.bytesCopied == Int64(payload(first).count),
+    let handedOff = row(first)
+    try check(handedOff?.id == handoffID && handedOff?.progress.completedBytes == beforeHandoff.progress.completedBytes
+              && handedOff?.progress.bytesCopied == beforeHandoff.progress.bytesCopied,
               "Handoff changed the operation ID or lost its progress.")
     gates[second]!.open()
     try await wait("the handed-off task to park after its second item") {
@@ -712,7 +715,7 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     try await wait("handed-off completion and the queued failure") {
         state(handoffID) == "Completed" && state(retryID) == "Operation failed"
     }
-    try check(row(first)?.id == handoffID && row(first)?.progress.bytesCopied == Int64(handoffSize)
+    try check(row(first)?.id == handoffID && row(first)?.progress.completedBytes == Int64(handoffSize)
               && bytes(left, first) == payload(first) && bytes(left, third) == payload(third) && window.attachedSheet == nil,
               "The handed-off copy restarted, lost bytes, or opened a completion sheet.")
     func resultText(for id: UUID) -> String {
