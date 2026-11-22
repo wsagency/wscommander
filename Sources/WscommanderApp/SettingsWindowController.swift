@@ -11,9 +11,15 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private let tabs = NSTabView()
     private let searchField = NSSearchField()
     private var controls: [String: NSControl] = [:]
+    private let newThemeButton = NSButton()
+    private let editThemeButton = NSButton()
+    private let removeThemeButton = NSButton()
     private let status = NSTextField(wrappingLabelWithString: String(localized: "Changes are saved immediately.", comment: "Settings saved status."))
     private let keyboardController: KeyboardSettingsWindowController
     private let automationController: AutomationSettingsViewController
+    private lazy var fileOpenSettings = FileOpenSettingsControls(settings: settings) { [weak self] message in
+        self?.showError(message)
+    }
 
     init(settings: SettingsCoordinator, registry: CommandRegistry, automation: AutomationController? = nil) {
         self.settings = settings
@@ -48,11 +54,12 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             checkbox(String(localized: "Confirm destructive operations", comment: "Settings option to confirm destructive file operations."), id: "general.confirmDestructiveOperations", value: settings.settings.general.confirmDestructiveOperations),
             choiceRow(String(localized: "Quick search", comment: "Settings label for quick-search behavior."), id: "general.quickSearchMode", titles: [String(localized: "Type to filter", comment: "Quick-search mode."), String(localized: "Type to select", comment: "Quick-search mode.")], selected: settings.settings.general.quickSearchMode == .typeToFilter ? 0 : 1)
         ])
+        let panels = settings.settings.panels
         addTab(String(localized: "Panels", comment: "Settings tab title."), id: "panels", controls: [
-            choiceRow(String(localized: "Theme"), id: "panels.theme", titles: WorkspaceTheme.allCases.map(\.title),
-                      selected: WorkspaceTheme.allCases.firstIndex(of: settings.settings.panels.theme) ?? 0),
-            textRow(String(localized: "Font family (system or installed PostScript name)", comment: "Settings label for pane font family."), id: "panels.fontName", value: settings.settings.panels.fontName, placeholder: "system"),
-            numberRow(String(localized: "Font size", comment: "Settings label for pane font size."), id: "panels.fontSize", value: settings.settings.panels.fontSize, min: 8, max: 32),
+            workspaceThemeRow(),
+            workspaceThemeButtons(),
+            textRow(String(localized: "Font family (system or installed PostScript name)", comment: "Settings label for pane font family."), id: "panels.fontName", value: panels.selectedCustomTheme?.fontName ?? panels.fontName, placeholder: "system"),
+            numberRow(String(localized: "Font size", comment: "Settings label for pane font size."), id: "panels.fontSize", value: panels.selectedCustomTheme?.fontSize ?? panels.fontSize, min: 8, max: 32),
             choiceRow(String(localized: "Row density", comment: "Settings label for pane row density."), id: "panels.rowDensity", titles: [String(localized: "Compact", comment: "Pane row density."), String(localized: "Regular", comment: "Pane row density."), String(localized: "Comfortable", comment: "Pane row density.")], selected: densityIndex(settings.settings.panels.rowDensity)),
             choiceRow(String(localized: "Date format", comment: "Settings label for date formatting."), id: "panels.dateFormat", titles: [String(localized: "Locale", comment: "Date format option."), String(localized: "ISO 8601", comment: "International date and time format.")], selected: settings.settings.panels.dateFormat == .locale ? 0 : 1),
             choiceRow(String(localized: "File-size format", comment: "Settings label for file size formatting."), id: "panels.sizeFormat", titles: [String(localized: "Bytes", comment: "File-size unit."), String(localized: "Kilobytes", comment: "File-size unit."), String(localized: "Megabytes", comment: "File-size unit."), String(localized: "Dynamic", comment: "File size format option using suitable units.")], selected: sizeIndex(settings.settings.panels.sizeFormat)),
@@ -62,6 +69,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             buttonRow(String(localized: "Choose left-pane columns…", comment: "Button to configure columns in the left pane."), action: #selector(chooseLeftColumns(_:)), identifier: "settings-left-columns"),
             buttonRow(String(localized: "Choose right-pane columns…", comment: "Button to configure columns in the right pane."), action: #selector(chooseRightColumns(_:)), identifier: "settings-right-columns")
         ])
+        refreshWorkspaceThemeControls()
         addTab(String(localized: "Operations", comment: "Settings tab title."), id: "operations", controls: [
             checkbox(String(localized: "Verify copied files with SHA-256", comment: "Settings option to verify copies using a SHA-256 checksum."), id: "operations.verifyCopiesWithChecksum", value: settings.settings.operations.verifyCopiesWithChecksum),
             checkbox(String(localized: "Use APFS clone optimization", comment: "Settings option to use APFS file cloning when copying."), id: "operations.cloneEnabled", value: settings.settings.operations.cloneEnabled),
@@ -69,11 +77,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             checkbox(String(localized: "Confirm permanent deletion", comment: "Settings option to confirm permanent deletion."), id: "operations.confirmPermanentDelete", value: settings.settings.operations.confirmPermanentDelete),
             checkbox(String(localized: "Confirm copy/move destination", comment: "Settings option to show the editable F5/F6 destination before transferring."), id: "operations.confirmTransferDestination", value: settings.settings.operations.confirmTransferDestination)
         ])
-        addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: [
-            choiceRow(String(localized: "F3 viewer", comment: "Settings label for the F3 viewer."), id: "viewer.inspectorBehavior", titles: [String(localized: "Internal Lister", comment: "Viewer option using the built-in Lister."), String(localized: "External application", comment: "Viewer option using an external application.")], selected: settings.settings.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1),
-            textRow(String(localized: "External viewer bundle ID", comment: "Settings label for the external viewer bundle identifier."), id: "viewer.externalViewerBundleIdentifier", value: settings.settings.viewerEditorTerminal.externalViewerBundleIdentifier ?? "", placeholder: "com.example.Viewer"),
-            choiceRow(String(localized: "F4 editor", comment: "Settings label for the F4 editor."), id: "viewer.editorBehavior", titles: [String(localized: "Built-in editor", comment: "Editor option using the built-in text editor."), String(localized: "External application", comment: "Viewer option using an external application.")], selected: settings.settings.viewerEditorTerminal.editorBehavior == .builtInEditor ? 0 : 1),
-            textRow(String(localized: "F4 editor bundle ID", comment: "Settings label for the F4 editor bundle identifier."), id: "viewer.editorBundleIdentifier", value: settings.settings.viewerEditorTerminal.editorBundleIdentifier ?? "", placeholder: "com.example.Editor"),
+        addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: fileOpenSettings.makeRows() + [
             textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal")
         ])
         addTab(String(localized: "Keyboard", comment: "Settings tab title."), id: "keyboard", controller: keyboardController)
@@ -123,7 +127,11 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         window?.contentView = root
         window?.initialFirstResponder = searchField
         let tabStrips = tabs.subviews.compactMap { $0 as? NSSegmentedControl }
-        let focusOrder: [NSView] = [searchField] + tabStrips + controls.keys.sorted().compactMap { controls[$0] }
+        let focusOrder: [NSView] = [searchField] + tabStrips + controls.keys.sorted().flatMap { id -> [NSView] in
+            guard let control = controls[id] else { return [] }
+            if id == "panels.theme" { return [control, newThemeButton, editThemeButton, removeThemeButton] }
+            return [control]
+        }
         for (current, next) in zip(focusOrder, focusOrder.dropFirst()) { current.nextKeyView = next }
         focusOrder.last?.nextKeyView = searchField
     }
@@ -172,9 +180,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         }
         let terms: [String: String] = [
             "general": String(localized: "startup locations hidden files confirmations destructive quick search filter select", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "panels": String(localized: "font size density date icons directories sorting case sensitivity custom columns metadata Finder tags iCloud permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "panels": String(localized: "theme appearance colors font size density date icons directories sorting case sensitivity custom columns metadata Finder tags iCloud permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "operations": String(localized: "verify checksum clone trash permanent delete confirmation", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4 extension override fallback Preview text hex", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "keyboard": String(localized: "shortcut key binding preset command conflict", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "remote": String(localized: "TLS FTP SFTP connect read write timeout", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "automation": String(localized: "automation API MCP agent script socket audit log permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
@@ -236,6 +244,107 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         choice.action = #selector(valueChanged(_:))
         controls[id] = choice
         return row(title, control: choice)
+    }
+
+    private func workspaceThemeRow() -> NSView {
+        let choice = NSPopUpButton()
+        choice.setAccessibilityIdentifier("settings-panels-theme")
+        choice.target = self
+        choice.action = #selector(chooseWorkspaceTheme(_:))
+        controls["panels.theme"] = choice
+        return row(String(localized: "Theme"), control: choice)
+    }
+
+    private func workspaceThemeButtons() -> NSView {
+        newThemeButton.title = String(localized: "New Theme…")
+        editThemeButton.title = String(localized: "Edit Theme…")
+        removeThemeButton.title = String(localized: "Remove Theme…")
+        let actions: [(NSButton, String, Selector)] = [
+            (newThemeButton, "settings-theme-new", #selector(newWorkspaceTheme(_:))),
+            (editThemeButton, "settings-theme-edit", #selector(editWorkspaceTheme(_:))),
+            (removeThemeButton, "settings-theme-remove", #selector(removeWorkspaceTheme(_:)))
+        ]
+        for (button, id, action) in actions {
+            button.bezelStyle = .rounded
+            button.target = self
+            button.action = action
+            button.setAccessibilityIdentifier(id)
+        }
+        let buttons = NSStackView(views: [newThemeButton, editThemeButton, removeThemeButton])
+        buttons.spacing = 8
+        return buttons
+    }
+
+    private func refreshWorkspaceThemeControls() {
+        let panels = settings.settings.panels
+        if let choice = controls["panels.theme"] as? NSPopUpButton {
+            choice.menu?.items = panels.workspaceThemeMenuItems()
+            if let selected = choice.itemArray.first(where: {
+                $0.representedObject as? WorkspaceThemeSelection == panels.themeSelection
+            }) { choice.select(selected) }
+        }
+        let isCustom = panels.selectedCustomTheme != nil
+        editThemeButton.isEnabled = isCustom
+        removeThemeButton.isEnabled = isCustom
+        controls["panels.fontName"]?.isEnabled = !isCustom
+        controls["panels.fontSize"]?.isEnabled = !isCustom
+    }
+
+    @objc private func chooseWorkspaceTheme(_ choice: NSPopUpButton) {
+        guard let selection = choice.selectedItem?.representedObject as? WorkspaceThemeSelection else { return }
+        do { try settings.updateWorkspaceThemes { $0.selectTheme(selection) } }
+        catch {
+            refreshWorkspaceThemeControls()
+            showError(error.localizedDescription)
+        }
+    }
+
+    @objc private func newWorkspaceTheme(_ sender: NSButton) {
+        let panels = settings.settings.panels
+        let current = panels.selectedCustomTheme
+        let draft = CustomWorkspaceTheme(name: "", base: panels.theme, colors: current?.colors ?? .init(),
+                                         fontName: current?.fontName ?? panels.fontName, fontSize: current?.fontSize ?? panels.fontSize)
+        openWorkspaceThemeEditor(draft, title: String(localized: "New Theme"))
+    }
+
+    @objc private func editWorkspaceTheme(_ sender: NSButton) {
+        guard let preset = settings.settings.panels.selectedCustomTheme else { return }
+        openWorkspaceThemeEditor(preset, title: String(localized: "Edit Theme"))
+    }
+
+    private func openWorkspaceThemeEditor(_ draft: CustomWorkspaceTheme, title: String) {
+        guard let window, window.attachedSheet == nil else { return }
+        let editor = WorkspaceThemeEditor(preset: draft, title: title) { [settings] preset in
+            if WorkspaceTheme.allCases.contains(where: { $0.title.caseInsensitiveCompare(preset.name) == .orderedSame }) ||
+                settings.settings.panels.customThemes.contains(where: {
+                $0.id != preset.id && $0.name.caseInsensitiveCompare(preset.name) == .orderedSame
+            }) {
+                return String(localized: "A theme with this name already exists.")
+            }
+            do {
+                try settings.updateWorkspaceThemes {
+                    $0.saveCustomTheme(preset)
+                    $0.selectTheme(.custom(preset.id))
+                }
+                return nil
+            } catch { return error.localizedDescription }
+        }
+        editor.present(on: window)
+    }
+
+    @objc private func removeWorkspaceTheme(_ sender: NSButton) {
+        guard let window, window.attachedSheet == nil, let preset = settings.settings.panels.selectedCustomTheme else { return }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Remove the theme “\(preset.name)”?", comment: "Confirmation before removing a custom workspace theme.")
+        alert.addButton(withTitle: String(localized: "Cancel"))
+        let remove = alert.addButton(withTitle: String(localized: "Remove"))
+        remove.hasDestructiveAction = true
+        remove.setAccessibilityIdentifier("settings-theme-confirm-remove")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertSecondButtonReturn, let self else { return }
+            do { try self.settings.updateWorkspaceThemes { $0.removeCustomTheme(id: preset.id) } }
+            catch { self.showError(error.localizedDescription) }
+        }
     }
 
     private func buttonRow(_ title: String, action: Selector, identifier: String) -> NSView {
@@ -309,15 +418,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         let isOn = (sender as? NSButton)?.state == .on
         let selectedIndex = (sender as? NSPopUpButton)?.indexOfSelectedItem ?? 0
         switch id {
-        case "panels.theme":
-            let themes = WorkspaceTheme.allCases
-            guard themes.indices.contains(selectedIndex) else { return }
-            do { try settings.update(.setWorkspaceTheme(themes[selectedIndex])) }
-            catch {
-                refreshControls()
-                showError(error.localizedDescription)
-            }
-            return
         case "general.startupLeft":
             let raw = (sender as? NSTextField)?.stringValue ?? ""
             guard raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || paneLocation(raw) != nil else {
@@ -352,7 +452,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             updated.panels.fontName = fontName
             changed = [.panels]
         case "panels.fontSize":
-            guard let value = doubleValue(sender), (8...32).contains(value) else { showError(String(localized: "Font size must be between 8 and 32 points.", comment: "Settings validation error.")); return }
+            guard let value = (sender.objectValue as? NSNumber)?.doubleValue, (8...32).contains(value) else { showError(String(localized: "Font size must be between 8 and 32 points.", comment: "Settings validation error.")); return }
             updated.panels.fontSize = value
             changed = [.panels]
         case "panels.rowDensity":
@@ -388,18 +488,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "operations.confirmTransferDestination":
             updated.operations.confirmTransferDestination = isOn
             changed = [.operations]
-        case "viewer.inspectorBehavior":
-            updated.viewerEditorTerminal.inspectorBehavior = selectedIndex == 0 ? .internalLister : .externalApplication
-            changed = [.viewerEditorTerminal]
-        case "viewer.externalViewerBundleIdentifier":
-            updated.viewerEditorTerminal.externalViewerBundleIdentifier = optionalString((sender as? NSTextField)?.stringValue)
-            changed = [.viewerEditorTerminal]
-        case "viewer.editorBehavior":
-            updated.viewerEditorTerminal.editorBehavior = selectedIndex == 0 ? .builtInEditor : .externalApplication
-            changed = [.viewerEditorTerminal]
-        case "viewer.editorBundleIdentifier":
-            updated.viewerEditorTerminal.editorBundleIdentifier = optionalString((sender as? NSTextField)?.stringValue)
-            changed = [.viewerEditorTerminal]
         case "viewer.terminalBundleIdentifier":
             let value = (sender as? NSTextField)?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !value.isEmpty else { showError(String(localized: "Terminal bundle ID cannot be empty.", comment: "Validation error for an empty terminal bundle identifier.")); return }
@@ -433,7 +521,13 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     }
 
     @objc private func settingsDidChange(_ notification: Notification) {
+        if let changed = notification.userInfo?["changedKeys"] as? Set<SettingsChangedKey>, changed.contains(.workspaceTheme) {
+            refreshWorkspaceThemeControls()
+        }
         refreshControls()
+        if (notification.userInfo?["changedKeys"] as? Set<SettingsChangedKey>)?.contains(.viewerEditorTerminal) == true {
+            fileOpenSettings.refresh()
+        }
         keyboardController.refresh()
         automationController.refresh()
         status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
@@ -443,15 +537,13 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         let value = settings.settings
         for (id, control) in controls {
             switch id {
-            case "panels.theme":
-                (control as? NSPopUpButton)?.selectItem(at: WorkspaceTheme.allCases.firstIndex(of: value.panels.theme) ?? 0)
             case "general.startupLeft": (control as? NSTextField)?.stringValue = locationString(value.general.startupLeft)
             case "general.startupRight": (control as? NSTextField)?.stringValue = locationString(value.general.startupRight)
             case "general.showHiddenFiles": (control as? NSButton)?.state = value.general.showHiddenFiles ? .on : .off
             case "general.confirmDestructiveOperations": (control as? NSButton)?.state = value.general.confirmDestructiveOperations ? .on : .off
             case "general.quickSearchMode": (control as? NSPopUpButton)?.selectItem(at: value.general.quickSearchMode == .typeToFilter ? 0 : 1)
-            case "panels.fontName": (control as? NSTextField)?.stringValue = value.panels.fontName
-            case "panels.fontSize": (control as? NSTextField)?.doubleValue = value.panels.fontSize
+            case "panels.fontName": (control as? NSTextField)?.stringValue = value.panels.selectedCustomTheme?.fontName ?? value.panels.fontName
+            case "panels.fontSize": (control as? NSTextField)?.doubleValue = value.panels.selectedCustomTheme?.fontSize ?? value.panels.fontSize
             case "panels.rowDensity": (control as? NSPopUpButton)?.selectItem(at: densityIndex(value.panels.rowDensity))
             case "panels.dateFormat": (control as? NSPopUpButton)?.selectItem(at: value.panels.dateFormat == .locale ? 0 : 1)
             case "panels.sizeFormat": (control as? NSPopUpButton)?.selectItem(at: sizeIndex(value.panels.sizeFormat))
@@ -463,10 +555,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             case "operations.deleteBehavior": (control as? NSPopUpButton)?.selectItem(at: value.operations.deleteBehavior == .trash ? 0 : 1)
             case "operations.confirmPermanentDelete": (control as? NSButton)?.state = value.operations.confirmPermanentDelete ? .on : .off
             case "operations.confirmTransferDestination": (control as? NSButton)?.state = value.operations.confirmTransferDestination ? .on : .off
-            case "viewer.inspectorBehavior": (control as? NSPopUpButton)?.selectItem(at: value.viewerEditorTerminal.inspectorBehavior == .internalLister ? 0 : 1)
-            case "viewer.externalViewerBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.externalViewerBundleIdentifier ?? ""
-            case "viewer.editorBehavior": (control as? NSPopUpButton)?.selectItem(at: value.viewerEditorTerminal.editorBehavior == .builtInEditor ? 0 : 1)
-            case "viewer.editorBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.editorBundleIdentifier ?? ""
             case "viewer.terminalBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.terminalBundleIdentifier
             case "remote.tlsDefault": (control as? NSPopUpButton)?.selectItem(at: value.remote.tlsDefault == .tls ? 0 : 1)
             case "remote.connectTimeout": (control as? NSTextField)?.doubleValue = value.remote.connectTimeout
@@ -533,11 +621,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     private func doubleValue(_ control: NSControl) -> Double? {
         guard let field = control as? NSTextField, let value = Double(field.stringValue), value.isFinite else { return nil }
         return value
-    }
-
-    private func optionalString(_ raw: String?) -> String? {
-        let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        return value.isEmpty ? nil : value
     }
 
     private func normalizedFontName(_ raw: String) -> String {

@@ -2,18 +2,18 @@
 set -euo pipefail
 
 if [[ ( $# -ne 1 && $# -ne 3 ) || ! -x "$1" ]]; then
-  echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|transfer-conflicts|api]" >&2
+  echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]" >&2
   exit 2
 fi
 phase_args=()
 phase_requested=0
 if [[ $# -eq 3 ]]; then
   if [[ "$2" != "--phase" ]]; then
-    echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|transfer-conflicts|api]" >&2
+    echo "usage: $0 /path/to/WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]" >&2
     exit 2
   fi
   case "$3" in
-    pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|transfer-conflicts|api)
+    pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api)
       phase_args=(--phase "$3")
       phase_requested=1
       ;;

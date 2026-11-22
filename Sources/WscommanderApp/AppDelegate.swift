@@ -55,6 +55,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     var fileInspectorWindowController: FileInspectorWindowController?
     private var inspectorStagingURL: URL?
     private var inspectorStagingRoots: Set<URL> = []
+    private struct FileOpenRequest {
+        let id = UUID()
+        let pane: PaneViewController
+        let tabID: UUID
+        let location: PaneLocation
+        let allowsExternal: Bool
+    }
+    private var fileOpenRequest: FileOpenRequest?
+    private var automaticViewerHandoffID: UUID?
+    private var builtInEdit: (url: URL, externalApplication: FileOpenApplication?)?
     private var isTerminating = false
     private var clipboardCutReferences: [PaneEntryReference] = []
     private var filePromiseDelegates: [UUID: PaneFilePromiseDelegate] = [:]
@@ -239,6 +249,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
     func applicationWillTerminate(_ notification: Notification) {
         automationController?.stop()
+        removeInspectorStaging()
     }
     func windowDidResize(_ notification: Notification) {
         if window.frame.width < 900 {
@@ -358,12 +369,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             rightPane.refresh()
             persistWorkspace()
         }
-        if changed.contains(.panels) || changed.contains(.quickSearchMode) {
+        if changed.contains(.workspaceTheme) { applyWorkspaceTheme() }
+        if !changed.isDisjoint(with: [.panels, .quickSearchMode, .workspaceTheme]) {
             let current = settingsCoordinator.settings
             leftPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
             rightPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
         }
-        if changed.contains(.workspaceTheme) { applyWorkspaceTheme() }
         if changed.contains(.showHiddenFiles) || changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
             refreshCommandSurfaces()
         }
@@ -679,12 +690,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return self.commandDispatcher.route(event, scope: pane.commandBindingScope)
         }
         pane.onViewModeChanged = { [weak self] in self?.syncPaneViewModeToolbar() }
-        pane.onCursorChanged = { [weak self] in
+        pane.onCursorChanged = { [weak self, weak pane] in
+            if let pane { self?.invalidateFileOpenRequest(from: pane) }
             self?.refreshCommandSurfaces()
             self?.scheduleQuickViewUpdate()
         }
-        pane.onNavigationChanged = { [weak self] in
+        pane.onNavigationChanged = { [weak self, weak pane] in
             guard let self else { return }
+            if let pane { self.invalidateFileOpenRequest(from: pane) }
             self.persistWorkspace()
             self.refreshAdvancedBars()
             self.refreshCommandSurfaces()
@@ -718,6 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func disconnectRemoteCommand(_ sender: Any?) { disconnectRemote() }
 
     private func setActivePane(_ index: Int) {
+        if activePaneIndex != index { invalidateFileOpenRequest() }
         if quickViewController != nil, quickViewActivePaneIndex != index { restoreQuickViewPane() }
         let tree = treePanelController
         if treePanelItem != nil { removeTreePanel() }
@@ -1078,177 +1092,324 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             ))
         }
     }
+    // A selection, tab, or Lister navigation supersedes pending staging and launch failures.
+    func invalidateFileOpenRequest(from pane: PaneViewController? = nil) {
+        if let pane, fileOpenRequest?.pane !== pane { return }
+        fileOpenRequest = nil
+        automaticViewerHandoffID = nil
+        builtInEdit = nil
+    }
+
+    private func beginFileOpen(in pane: PaneViewController, createsFile: Bool = false) -> FileOpenRequest? {
+        guard ViewChangeTurn.origin() != .automation, !isTerminating, !pane.hasPendingLocationChange else { return nil }
+        let request = FileOpenRequest(pane: pane, tabID: pane.tabs.activeID, location: pane.navigation.location,
+                                      allowsExternal: createsFile || !pane.previewProvenance.selectionIsFromAutomation)
+        fileOpenRequest = request
+        builtInEdit = nil
+        return request
+    }
+
+    private func isCurrentFileOpen(_ request: FileOpenRequest) -> Bool {
+        !isTerminating && fileOpenRequest?.id == request.id && activePane === request.pane
+            && request.pane.tabs.activeID == request.tabID && request.pane.navigation.location == request.location
+            && !request.pane.hasPendingLocationChange
+    }
+
     @objc func inspectSelectedFile(_ sender: Any?) {
-        let selected = activePane.selectedEntries
+        let pane = activePane
+        guard let request = beginFileOpen(in: pane) else { return }
+        let selected = pane.selectedEntries
         guard selected.count == 1, let entry = selected.first, !entry.isDirectory else {
-            activePane.setStatus(String(localized: "Select one file to inspect."))
+            pane.setStatus(String(localized: "Select one file to inspect."))
             return
         }
-        let viewerSettings = settingsCoordinator.settings.viewerEditorTerminal
-        if viewerSettings.inspectorBehavior == .externalApplication {
-            guard let url = activePane.localURLs(for: [entry]).first else {
-                activePane.setStatus(String(localized: "External viewers are available only for local files. Select Internal Lister to inspect archive or remote entries."))
-                return
+        guard case .local(let url) = entry.reference else {
+            stageForInspection(entry.reference, request: request)
+            return
+        }
+        let preferences = settingsCoordinator.settings.viewerEditorTerminal
+        if request.allowsExternal, case .application(let application) = preferences.viewer(for: url) {
+            openFile(url, in: application, request: request) { [weak self] message in
+                self?.openViewerFallback(for: url, request: request, excluding: application, after: message)
             }
-            guard let bundleID = viewerSettings.externalViewerBundleIdentifier,
-                  let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-                activePane.setStatus(String(localized: "Choose an installed external viewer bundle ID in Settings."))
-                return
-            }
-            applicationLauncher.open([url], withApplicationAt: applicationURL) { [weak self] error in
-                guard let error else { return }
-                Task { @MainActor [weak self] in
-                    self?.activePane.setStatus(String.localizedStringWithFormat(
-                        String(localized: "Could not open external viewer: %1$@"), error.localizedDescription
-                    ))
+        } else {
+            let fallback: ((URL) -> Bool)?
+            if request.allowsExternal, preferences.externalViewerFallback != nil || preferences.viewerReadOnlyFallback != nil {
+                fallback = { [weak self] failedURL in
+                    guard let self, self.isCurrentFileOpen(request) else { return false }
+                    self.automaticViewerHandoffID = request.id
+                    self.openViewerFallback(for: failedURL, request: request, excluding: nil, after: nil)
+                    return true
                 }
+            } else {
+                fallback = nil
             }
-            return
+            presentInspector(for: url, orderedFileURLs: pane.orderedFileURLs, request: request,
+                             initialView: request.allowsExternal ? nil : .text,
+                             onAutomaticRenderFailure: fallback)
         }
-        if let local = activePane.localURLs(for: [entry]).first {
-            presentInspector(for: local, orderedFileURLs: activePane.orderedFileURLs)
-            return
-        }
-        let staging = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-inspect-\(UUID().uuidString)", isDirectory: true)
-        do { try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false) }
-        catch {
-            activePane.setStatus(String.localizedStringWithFormat(
+    }
+
+    private func stageForInspection(_ entry: PaneEntryReference, request: FileOpenRequest) {
+        let staging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-inspect-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            request.pane.setStatus(String.localizedStringWithFormat(
                 String(localized: "Could not prepare inspection: %1$@"), error.localizedDescription
             ))
             return
         }
-        run(PaneOperation.copy([entry.reference], to: .local(staging))) { [weak self] report in
-            guard let self else { try? FileManager.default.removeItem(at: staging); return }
-            guard report.succeeded else { try? FileManager.default.removeItem(at: staging); return }
-            let materializedPath: String
-            switch entry.reference {
-            case .archive(_, let path): materializedPath = path
-            case .remote(_, let path): materializedPath = (path as NSString).lastPathComponent
-            case .local(let url): materializedPath = url.lastPathComponent
+        let operation = PaneOperation.copy([entry], to: .local(staging)).withSettings(settingsCoordinator.settings.operations)
+        operationPresenter.run(operation, in: window) { [weak self] report in
+            guard let self, self.isCurrentFileOpen(request) else {
+                try? FileManager.default.removeItem(at: staging)
+                return
+            }
+            guard let item = report.items.first, item.outcome == .completed, case .local(let url)? = item.destination else {
+                try? FileManager.default.removeItem(at: staging)
+                switch report.items.first?.outcome {
+                case .failed(let message), .unsupported(let message): request.pane.setStatus(message)
+                case .cancelled: request.pane.setStatus(String(localized: "Operation cancelled."))
+                default: request.pane.setStatus(String(localized: "Could not stage the selected file for viewing."))
+                }
+                return
             }
             self.inspectorStagingRoots.insert(staging)
-            let materialized = staging.appendingPathComponent(materializedPath)
-            self.presentInspector(for: materialized, orderedFileURLs: [materialized])
+            self.presentInspector(for: url, orderedFileURLs: [url], request: request,
+                                  initialView: request.allowsExternal ? nil : .text)
         }
     }
-    private func presentInspector(for url: URL, orderedFileURLs: [URL]) {
+
+    private func openViewerFallback(for url: URL, request: FileOpenRequest,
+                                    excluding attempted: FileOpenApplication?, after message: String?) {
+        guard isCurrentFileOpen(request), case .local = request.location else { return }
+        let preferences = settingsCoordinator.settings.viewerEditorTerminal
+        let showReadOnly: (String?) -> Void = { [weak self] failure in
+            guard let self, self.isCurrentFileOpen(request) else { return }
+            if let failure { request.pane.setStatus(failure) }
+            self.presentInspector(for: url, orderedFileURLs: request.pane.orderedFileURLs, request: request,
+                                  initialView: preferences.viewerReadOnlyFallback)
+        }
+        if request.allowsExternal, let fallback = preferences.externalViewerFallback,
+           !FileApplicationCatalog.identifiesSameApplication(attempted, fallback) {
+            openFile(url, in: fallback, request: request, isViewerFallback: true) { detail in
+                showReadOnly(detail ?? message)
+            }
+        } else {
+            showReadOnly(message)
+        }
+    }
+
+    private func presentInspector(for url: URL, orderedFileURLs: [URL], request: FileOpenRequest,
+                                  initialView: ReadOnlyFileView? = nil,
+                                  onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
+        guard isCurrentFileOpen(request) else { return }
+        automaticViewerHandoffID = nil
+        let format: ListerFormat? = initialView.map { $0 == .text ? .text : .hex }
         let controller: FileInspectorWindowController
         if let existing = fileInspectorWindowController {
             controller = existing
-            controller.inspect(url, orderedFileURLs: orderedFileURLs)
+            controller.inspect(url, orderedFileURLs: orderedFileURLs, initialFormat: format,
+                               selectionIsFromAutomation: !request.allowsExternal,
+                               onAutomaticRenderFailure: onAutomaticRenderFailure)
         } else {
             let viewSettings = settingsCoordinator.settings.viewerEditorTerminal
             controller = FileInspectorWindowController(url: url, orderedFileURLs: orderedFileURLs,
                                                        commandDispatcher: commandDispatcher,
                                                        wordWrap: viewSettings.inspectorWordWrap,
                                                        fontSize: CGFloat(viewSettings.inspectorFontSize),
-                                                       onViewSettingsChanged: { [weak self] wordWrap, fontSize in
-                guard let self else { return }
-                var updated = self.settingsCoordinator.settings
-                updated.viewerEditorTerminal.inspectorWordWrap = wordWrap
-                updated.viewerEditorTerminal.inspectorFontSize = Double(fontSize)
-                do {
-                    _ = try self.settingsCoordinator.replace(with: updated, changedKeys: [.viewerEditorTerminal])
-                } catch {
-                    self.activePane.setStatus(error.localizedDescription)
-                }
-            })
+                                                       initialFormat: format,
+                                                       selectionIsFromAutomation: !request.allowsExternal,
+                                                       onAutomaticRenderFailure: onAutomaticRenderFailure)
             fileInspectorWindowController = controller
+        }
+        controller.onViewSettingsChanged = { [weak self, weak pane = request.pane] wordWrap, fontSize in
+            guard let self else { return }
+            var updated = self.settingsCoordinator.settings
+            updated.viewerEditorTerminal.inspectorWordWrap = wordWrap
+            updated.viewerEditorTerminal.inspectorFontSize = Double(fontSize)
+            do {
+                _ = try self.settingsCoordinator.replace(with: updated, changedKeys: [.viewerEditorTerminal])
+            } catch {
+                pane?.setStatus(error.localizedDescription)
+            }
         }
         controller.onWillClose = { [weak self] in
             guard let self else { return }
-            for root in inspectorStagingRoots { try? FileManager.default.removeItem(at: root) }
-            inspectorStagingRoots.removeAll()
+            // The Lister closes when it hands off to the fallback application. Keep that request
+            // current so a later launch error can still open the configured read-only view.
+            if automaticViewerHandoffID == request.id {
+                automaticViewerHandoffID = nil
+            } else if fileOpenRequest?.id == request.id {
+                invalidateFileOpenRequest()
+            }
+            removeInspectorStaging()
         }
         controller.showWindow(self)
         WindowCentering.center(controller.window, on: window)
         controller.window?.makeKeyAndOrderFront(self)
     }
+
+    private func removeInspectorStaging() {
+        for root in inspectorStagingRoots { try? FileManager.default.removeItem(at: root) }
+        inspectorStagingRoots.removeAll()
+    }
+
     private(set) lazy var textEditors = TextEditorCoordinator(actions: .init(
         fontSize: { [unowned self] in CGFloat(self.settingsCoordinator.settings.viewerEditorTerminal.inspectorFontSize) },
         wordWrap: { [unowned self] in self.settingsCoordinator.settings.viewerEditorTerminal.inspectorWordWrap },
-        externalEditorConfigured: { [unowned self] in self.settingsCoordinator.settings.viewerEditorTerminal.editorBundleIdentifier != nil },
-        viewInLister: { [unowned self] url, hex in
-            self.presentInspector(for: url, orderedFileURLs: [url])
-            if hex { self.fileInspectorWindowController?.setInspectorMode(1) }
+        externalEditorConfigured: { [unowned self] in
+            self.fileOpenRequest?.allowsExternal == true && self.builtInEdit?.externalApplication != nil
         },
-        openExternally: { [unowned self] url in self.openInExternalEditor(url) },
-        openWithDefaultApplication: { [unowned self] url in _ = self.applicationLauncher.open(url) }
+        viewInLister: { [unowned self] url, hex in
+            guard let request = self.currentBuiltInEdit(for: url) else { return }
+            self.presentInspector(for: url, orderedFileURLs: [url], request: request,
+                                  initialView: hex ? .hex : (request.allowsExternal ? nil : .text))
+        },
+        openExternally: { [unowned self] url in
+            guard let request = self.currentBuiltInEdit(for: url), request.allowsExternal,
+                  let application = self.builtInEdit?.externalApplication else { return }
+            self.openFile(url, in: application, request: request) { message in
+                if let message { request.pane.setStatus(message) }
+            }
+        },
+        openWithDefaultApplication: { [unowned self] url in
+            guard let request = self.currentBuiltInEdit(for: url) else { return }
+            guard request.allowsExternal else {
+                request.pane.setStatus(String(localized: "Select the file in the pane before opening it in another application."))
+                return
+            }
+            // This action is available only from the user's explicit choice in the editor sheet.
+            guard let appURL = NSWorkspace.shared.urlForApplication(toOpen: url),
+                  let application = FileApplicationCatalog.application(at: appURL) else {
+                request.pane.setStatus(String(localized: "No default application is available for this file."))
+                return
+            }
+            self.openFile(url, in: application, request: request) { message in
+                if let message { request.pane.setStatus(message) }
+            }
+        }
     ))
 
+    private func currentBuiltInEdit(for url: URL) -> FileOpenRequest? {
+        guard let request = fileOpenRequest, isCurrentFileOpen(request),
+              builtInEdit?.url == TextEditorCoordinator.key(for: url) else { return nil }
+        return request
+    }
+
     @objc func editSelectedFile(_ sender: Any?) {
-        guard let entry = activePane.selectedEntries.first, !entry.isDirectory,
-              let url = activePane.localURLs(for: [entry]).first else {
-            activePane.setStatus(String(localized: "Edit is available only for local text files."))
-            return
-        }
-        guard settingsCoordinator.settings.viewerEditorTerminal.editorBehavior == .externalApplication else {
-            openInBuiltInEditor(url)
-            return
-        }
-        let type = UTType(filenameExtension: url.pathExtension)
-        guard type?.conforms(to: .text) == true else {
-            activePane.setStatus(String(localized: "The selected file is not recognized as plain text."))
-            return
-        }
-        openInExternalEditor(url)
-    }
-
-    private func openInBuiltInEditor(_ url: URL) {
         let pane = activePane
-        textEditors.open(url, parent: window) { [weak pane] message in pane?.setStatus(message) }
-    }
-
-    private func openInExternalEditor(_ url: URL) {
-        guard let bundleID = settingsCoordinator.settings.viewerEditorTerminal.editorBundleIdentifier else {
-            activePane.setStatus(String(localized: "No external editor is configured. Choose one in Settings > Viewer, Editor & Terminal."))
+        guard let request = beginFileOpen(in: pane) else { return }
+        guard let entry = pane.selectedEntries.first, !entry.isDirectory, case .local(let url) = entry.reference else {
+            pane.setStatus(String(localized: "Edit is available only for local files."))
             return
         }
-        guard let applicationURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
-            activePane.setStatus(String(localized: "The configured editor application is not installed."))
+        routeEditor(for: url, request: request)
+    }
+
+    private func routeEditor(for url: URL, request: FileOpenRequest) {
+        guard isCurrentFileOpen(request) else { return }
+        if let existing = textEditors.controller(for: url) {
+            existing.present()
+            return
+        }
+        let preferences = settingsCoordinator.settings.viewerEditorTerminal
+        if request.allowsExternal, case .application(let application) = preferences.editor(for: url) {
+            openFile(url, in: application, request: request) { [weak self] message in
+                self?.openEditorFallback(for: url, request: request, after: message)
+            }
+        } else {
+            openInBuiltInEditor(url, request: request,
+                                externalApplication: request.allowsExternal ? preferences.configuredEditorApplication : nil)
+        }
+    }
+
+    private func openEditorFallback(for url: URL, request: FileOpenRequest, after message: String?) {
+        guard isCurrentFileOpen(request) else { return }
+        if let message { request.pane.setStatus(message) }
+        if !presentEditorReadOnlyFallback(for: url, request: request) {
+            openInBuiltInEditor(url, request: request, externalApplication: nil)
+        }
+    }
+
+    private func presentEditorReadOnlyFallback(for url: URL, request: FileOpenRequest) -> Bool {
+        guard isCurrentFileOpen(request), let mode = settingsCoordinator.settings.viewerEditorTerminal.editorReadOnlyFallback else { return false }
+        presentInspector(for: url, orderedFileURLs: [url], request: request, initialView: mode)
+        return true
+    }
+
+    private func openInBuiltInEditor(_ url: URL, request: FileOpenRequest, externalApplication: FileOpenApplication?) {
+        builtInEdit = (TextEditorCoordinator.key(for: url), externalApplication)
+        textEditors.open(url, parent: window, mayPresent: { [weak self] in
+            self?.isCurrentFileOpen(request) == true
+        }, onOpenFailure: { [weak self] failedURL, _ in
+            guard let self, self.isCurrentFileOpen(request) else { return true }
+            return self.presentEditorReadOnlyFallback(for: failedURL, request: request)
+        }) { [weak self] message in
+            guard let self, self.isCurrentFileOpen(request) else { return }
+            request.pane.setStatus(message)
+        }
+    }
+
+    private func openFile(_ url: URL, in application: FileOpenApplication, request: FileOpenRequest,
+                          isViewerFallback: Bool = false, onFailure: @escaping (String?) -> Void) {
+        guard isCurrentFileOpen(request), request.allowsExternal, case .local = request.location else { return }
+        let file = url.resolvingSymlinksInPath()
+        guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            onFailure(String(localized: "The selected file is unavailable."))
+            return
+        }
+        guard let applicationURL = FileApplicationCatalog.url(for: application) else {
+            onFailure(String(localized: "Application “\(application.bundleIdentifier)” is unavailable."))
+            return
+        }
+        if isViewerFallback,
+           application.bundleIdentifier.caseInsensitiveCompare(FileOpenApplication.previewBundleIdentifier) == .orderedSame,
+           !FileApplicationCatalog.previewSupports(file, applicationURL: applicationURL) {
+            onFailure(nil)
             return
         }
         applicationLauncher.open([url], withApplicationAt: applicationURL) { [weak self] error in
             guard let error else { return }
             Task { @MainActor [weak self] in
-                self?.activePane.setStatus(String.localizedStringWithFormat(
-                    String(localized: "Could not open editor: %1$@"), error.localizedDescription
-                ))
+                guard let self, self.isCurrentFileOpen(request) else { return }
+                let name = FileApplicationCatalog.name(at: applicationURL)
+                onFailure(String(localized: "“\(name)” could not open the file. \(error.localizedDescription)"))
             }
         }
     }
 
     @objc func createTextFile(_ sender: Any?) {
+        let pane = activePane
+        guard let request = beginFileOpen(in: pane, createsFile: true) else { return }
+        guard case .local(let directory) = request.location else {
+            pane.setStatus(String(localized: "New text files can only be created in local folders."))
+            return
+        }
         promptForName(title: String(localized: "New Text File"),
                       message: String(localized: "Enter a file name."),
                       initialValue: String(localized: "New Text File.txt")) { [weak self] value in
-            guard let self, let name = self.validName(value, in: self.activePane) else { return }
-            guard case .local(let directory) = self.activePane.navigation.location else {
-                self.activePane.setStatus(String(localized: "New text files can only be created in local folders."))
-                return
-            }
+            guard let self, self.isCurrentFileOpen(request), let value,
+                  let name = self.validName(value, in: pane) else { return }
             let url = directory.appendingPathComponent(name)
             let descriptor = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH))
             guard descriptor >= 0 else {
-                self.activePane.setStatus(String.localizedStringWithFormat(
+                pane.setStatus(String.localizedStringWithFormat(
                     String(localized: "Could not create %1$@; an item with that name may already exist."), name
                 ))
                 return
             }
             guard Darwin.close(descriptor) == 0 else {
-                self.activePane.setStatus(String.localizedStringWithFormat(
+                pane.setStatus(String.localizedStringWithFormat(
                     String(localized: "Could not finish creating %1$@."), name
                 ))
                 return
             }
-            self.activePane.refresh()
-            if self.settingsCoordinator.settings.viewerEditorTerminal.editorBehavior == .builtInEditor { self.openInBuiltInEditor(url) }
-            else if UTType(filenameExtension: url.pathExtension)?.conforms(to: .text) == true { self.openInExternalEditor(url) }
-            else {
-                self.activePane.setStatus(String.localizedStringWithFormat(
-                    String(localized: "Created %1$@; choose a text-file extension to edit it."), name
-                ))
-            }
+            pane.refresh()
+            self.routeEditor(for: url, request: request)
         }
     }
 
@@ -2261,44 +2422,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let main = commandMenuBuilder.buildMainMenu()
         commandMenuBuilder.menuItem(for: "navigation.hotlistMenu")?.submenu =
             hotlistMenuController.makeMenu(dispatcher: commandDispatcher)
-        if let themeMenu = commandMenuBuilder.menuItem(for: "view.themeMenu")?.submenu {
-            for theme in WorkspaceTheme.allCases {
-                if theme == .macSystem || theme == .glassSystem || theme == .commanderClassic {
-                    themeMenu.addItem(.separator())
-                }
-                let item = NSMenuItem(title: theme.title, action: #selector(chooseWorkspaceTheme(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = theme.rawValue
-                themeMenu.addItem(item)
-            }
-        }
         refreshWorkspaceThemeMenu()
         NSApplication.shared.mainMenu = main
     }
 
     @objc private func chooseWorkspaceTheme(_ item: NSMenuItem) {
-        guard let rawValue = item.representedObject as? String,
-              let theme = WorkspaceTheme(rawValue: rawValue) else { return }
-        do { try settingsCoordinator.update(.setWorkspaceTheme(theme)) }
+        guard let selection = item.representedObject as? WorkspaceThemeSelection else { return }
+        do { try settingsCoordinator.updateWorkspaceThemes { $0.selectTheme(selection) } }
         catch { activePane.setStatus(error.localizedDescription) }
     }
 
     private func applyWorkspaceTheme() {
-        let theme = settingsCoordinator.settings.panels.theme
-        NSApplication.shared.appearance = theme.appearanceName.flatMap { NSAppearance(named: $0) }
+        let appearance = settingsCoordinator.settings.panels.workspaceAppearance
+        let theme = appearance.theme
+        let app = NSApplication.shared
+        if app.appearance?.name != theme.appearanceName {
+            app.appearance = theme.appearanceName.flatMap { NSAppearance(named: $0) }
+        }
         window.toolbarStyle = theme.usesNativeStyle ? .unified : .automatic
         window.titlebarSeparatorStyle = theme.usesGlass ? .none : .automatic
-        workspaceController.applyTheme(theme)
-        leftPane.applyTheme(theme)
-        rightPane.applyTheme(theme)
+        workspaceController.applyTheme(appearance)
         refreshWorkspaceThemeMenu()
     }
 
     private func refreshWorkspaceThemeMenu() {
-        let current = settingsCoordinator.settings.panels.theme.rawValue
-        for item in commandMenuBuilder.menuItem(for: "view.themeMenu")?.submenu?.items ?? [] {
-            item.state = item.representedObject as? String == current ? .on : .off
-        }
+        commandMenuBuilder.menuItem(for: "view.themeMenu")?.submenu?.items =
+            settingsCoordinator.settings.panels.workspaceThemeMenuItems(target: self, action: #selector(chooseWorkspaceTheme(_:)))
     }
 }
 
