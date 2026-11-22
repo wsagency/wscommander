@@ -28,6 +28,7 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
 
     private var snapshot: PanePresentationSnapshot?
     private var palette: WorkspacePalette?
+    private var titleFont = NSFont.systemFont(ofSize: 12)
     private var defaultBackgroundColors: [NSColor] = []
     private var thumbnailCache = ThumbnailLRUCache(maximumEntries: 256)
     private var thumbnailRequests: [PaneEntryID: ThumbnailRequest] = [:]
@@ -75,10 +76,13 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     }
 
     func render(_ snapshot: PanePresentationSnapshot) {
-        if self.snapshot?.settings.theme != snapshot.settings.theme {
-            palette = snapshot.settings.theme.palette
-            collectionView.backgroundColors = palette.map { [$0.list] } ?? defaultBackgroundColors
+        let appearance = snapshot.settings.workspaceAppearance
+        if palette != appearance.palette {
+            palette = appearance.palette
+            collectionView.backgroundColors = appearance.palette.list.map { [$0] } ?? defaultBackgroundColors
         }
+        let typography = PaneTypography(snapshot.settings)
+        titleFont = typography.regular
         self.snapshot = snapshot
         collectionView.setAccessibilityIdentifier("pane-\(snapshot.paneID)-collection-view")
         collectionView.mode = snapshot.mode
@@ -88,7 +92,7 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
             layout.itemSize = NSSize(width: 180, height: snapshot.rowHeight)
         } else {
             let size = CGFloat(thumbnailSizeSlider.doubleValue)
-            layout.itemSize = NSSize(width: size + 16, height: size + 48)
+            layout.itemSize = NSSize(width: size + 16, height: size + max(48, typography.lineHeight * 2 + 12))
         }
         scrollView.hasVerticalScroller = !brief
         scrollView.hasHorizontalScroller = brief
@@ -126,6 +130,11 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         collectionView.scrollToItems(at: [IndexPath(item: row, section: 0)], scrollPosition: position)
     }
 
+    func isItemVisible(at row: Int) -> Bool {
+        guard let attributes = collectionView.layoutAttributesForItem(at: IndexPath(item: row, section: 0)) else { return false }
+        return collectionView.visibleRect.intersects(attributes.frame)
+    }
+
     func setNextFocusView(_ view: NSView?) {
         collectionView.nextKeyView = view
     }
@@ -152,7 +161,8 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
                                            for: indexPath) as! PaneCollectionViewItem
         guard let snapshot, snapshot.entries.indices.contains(indexPath.item) else { return item }
         item.configure(entry: snapshot.entries[indexPath.item], mode: snapshot.mode,
-                       thumbnailSize: CGFloat(thumbnailSizeSlider.doubleValue), paneID: snapshot.paneID, palette: palette)
+                       thumbnailSize: CGFloat(thumbnailSizeSlider.doubleValue), paneID: snapshot.paneID,
+                       palette: palette, font: titleFont)
         return item
     }
 
@@ -298,11 +308,13 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
         thumbnailImageView.isHidden = false
     }
 
-    func configure(entry: PaneEntry, mode: PaneViewMode, thumbnailSize: CGFloat, paneID: String, palette: WorkspacePalette?) {
+    func configure(entry: PaneEntry, mode: PaneViewMode, thumbnailSize: CGFloat, paneID: String,
+                   palette: WorkspacePalette?, font: NSFont) {
         self.entryID = entry.id
         self.paneID = paneID
         entryName = entry.name
         self.palette = palette
+        titleLabel.font = font
         titleLabel.textColor = palette?.text ?? .labelColor
         updateSelectionAppearance()
         let displayName = entry.displayName
@@ -341,9 +353,11 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
     }
 
     private func updateSelectionAppearance() {
-        stack.wantsLayer = palette != nil
+        let accent = palette?.accent
+        stack.layer?.backgroundColor = nil
+        stack.wantsLayer = accent != nil
         stack.layer?.cornerRadius = 6
-        stack.layer?.backgroundColor = isSelected ? palette?.accent.withAlphaComponent(0.32).cgColor : nil
+        stack.layer?.backgroundColor = isSelected ? accent?.withAlphaComponent(0.32).cgColor : nil
     }
 }
 

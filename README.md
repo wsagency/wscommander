@@ -155,7 +155,9 @@ For access to protected folders without per-folder prompts, grant WS Commander F
 
 ## Appearance
 
-Choose a workspace theme in **View > Theme** or **Settings > Panels**. The default is WS Commander. macOS and Glass offer System, Light, and Dark appearances. Glass uses AppKit's glass material on macOS 26 and later, with interactive glass on macOS 27 and a system material on older versions. Commander Classic, Nord, Dracula, and Solarized Light color the file panes and workspace.
+Choose a workspace theme in **View > Theme** or **Settings > Panels**. The default **WS Commander (System)** follows the system appearance. **WS Commander Light** and **WS Commander Dark** let you set it explicitly. macOS and Glass also offer System, Light and Dark appearances. Glass uses AppKit's glass material on macOS 26 and later, with interactive glass on macOS 27 and a system material on older versions. Commander Classic, Nord, Dracula and Solarized Light color the file panes and workspace.
+
+To create a named preset, use **Settings > Panels > New Theme…** and choose a base. Set the font and size, then inherit or override the workspace, panel background, alternate row, text and accent colors. Saved themes appear in **View > Theme** and **Settings > Panels**, where you can edit or remove them.
 
 ## Physical function keys
 
