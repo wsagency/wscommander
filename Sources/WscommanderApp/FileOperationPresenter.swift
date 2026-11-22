@@ -162,6 +162,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var smoothedBytesPerSecond: Double?
         var transferKind: PaneOperationKind?
         var destination: PaneLocation?
+        var isDirectCopy = false
         var usesPaneQueue = false
         var phase: PaneOperationPhase?
         var hasStarted = false
@@ -437,6 +438,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let id = operation.id
         addPaneRow(operation, phase: .foreground, completion: completion)
         let progress = TransferProgressSheet(
+            directCopy: operation.directCopy != nil,
             onCancel: { [weak self] in self?.cancelRow(id) },
             onQueue: { [weak self] in self?.handoffForeground(id) }
         )
@@ -563,7 +565,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows.append(OperationRow(
             id: id, title: Self.title(for: operation),
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
-            transferKind: transferKind, destination: operation.destination, usesPaneQueue: true,
+            transferKind: transferKind, destination: operation.destination, isDirectCopy: operation.directCopy != nil, usesPaneQueue: true,
             phase: phase, reportsInOperations: reportsInOperations, startPermission: startPermission, authority: authority
         ))
         paneCompletions[id] = completion
@@ -590,7 +592,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows[index].hasUnfinishedWork = false
         let presentsSummary = !rows[index].reportsInOperations
         if !presentsSummary {
-            let summary = OperationPresentationCoordinator.summary(for: .pane(report))
+            let summary = OperationPresentationCoordinator.summary(for: .pane(report),
+                directCopyDestination: rows[index].isDirectCopy ? rows[index].destination : nil)
             rows[index].result = summary.messageText + "\n" + summary.informativeText
             if selectedOperationID == nil { selectedOperationID = id }
         }
@@ -670,7 +673,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         text.setAccessibilityIdentifier("operation-queue-cell-\(identifier.rawValue)-\(row)")
         switch identifier.rawValue {
         case "operation-state":
-            text.stringValue = Self.stateTitle(item)
+            text.stringValue = Self.stateTitle(item, isQueuePaused: isQueuePaused)
             text.toolTip = text.stringValue
         case "operation-progress":
             let display = OperationProgressDisplay([item.progress], isTransfer: item.transferKind != nil, isActive: item.isActive)
@@ -686,7 +689,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             pause.setAccessibilityIdentifier("operation-\(item.id.uuidString)-pause")
             pause.setAccessibilityLabel(pause.title)
             pause.isEnabled = !isTerminating && item.canPause
-            let cancel = NSButton(title: String(localized: "Cancel"), target: self, action: #selector(cancelOperation(_:)))
+            let cancel = NSButton(title: item.isDirectCopy ? String(localized: "Stop") : String(localized: "Cancel"),
+                                  target: self, action: #selector(cancelOperation(_:)))
             cancel.bezelStyle = .smallSquare
             cancel.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):cancel")
             cancel.setAccessibilityIdentifier("operation-\(item.id.uuidString)-cancel")
@@ -1480,7 +1484,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             destination = (destination as NSString).appendingPathComponent(name)
         }
         switch operation.kind {
-        case .copy: return "\(String(localized: "Copy")) \(source) → \(destination)"
+        case .copy:
+            let title = operation.directCopy == nil ? String(localized: "Copy") : String(localized: "Direct Copy (SMB)")
+            return "\(title) \(source) → \(destination)"
         case .move: return "\(String(localized: "Move")) \(source) → \(destination)"
         case .rename: return "\(String(localized: "Rename")) \(source)"
         case .createDirectory: return "\(String(localized: "Create folder")) \(operation.name ?? "")"
@@ -1508,9 +1514,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         ], wasCancelled: false)
     }
 
-    private static func stateTitle(_ row: OperationRow) -> String {
+    private static func stateTitle(_ row: OperationRow, isQueuePaused: Bool = false) -> String {
         if row.hasUnfinishedWork && row.cancelRequested { return String(localized: "Cancelling…") }
         if row.phase == .finishingCurrentItem { return String(localized: "Finishing current item…") }
+        if row.isDirectCopy, row.phase == .backgroundRunning, row.state == .running,
+           isQueuePaused || row.individuallyPaused { return String(localized: "Pausing after current item…") }
         switch row.state {
         case .queued: return String(localized: "Queued")
         case .running: return row.phase == .foreground ? String(localized: "Foreground") : String(localized: "Running")

@@ -42,6 +42,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     var remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     var operationPresenter = FileOperationPresenter()
+    var directCopyHelper: URL? = Bundle.main.url(forResource: "wsc-direct-copy", withExtension: nil, subdirectory: "bin")
     private(set) var automationController: AutomationController?
     var trashCapabilityProvider: any TrashCapabilityProviding = SystemTrashCapabilityProvider()
     var showHiddenFiles = false
@@ -183,13 +184,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         userCommandBar.onStatus = { [weak self] message in self?.activePane.setStatus(message) }
         userCommandBar.onInternalCommand = { [weak self] identifier in self?.runInternalUserCommand(identifier) }
         userCommandBar.onDirectCopy = { [weak self] routePath, selection in
-            guard let self else { return }
-            let destination = self.otherPane
-            let location = destination.navigation.location
-            self.commandLineBar.runDirectCopy(routePath: routePath, selection: selection) { [weak destination] in
-                guard let destination, destination.navigation.location == location else { return }
-                destination.refresh(origin: .ambient)
-            }
+            self?.copyUsingButton(routePath: routePath, selection: selection)
         }
         hotlistMenuController = HotlistMenuController { [weak self] in
             guard let self, case .local(let url) = self.activePane.navigation.location else { return nil }
@@ -305,7 +300,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return .terminateCancel
         }
         isTerminating = true
-        commandLineBar?.cancelDirectCopy()
         operationPresenter.cancelOperationsForTermination(in: window) {
             NestedArchiveCache.cleanupSession()
             sender.reply(toApplicationShouldTerminate: true)
@@ -1782,10 +1776,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func copySelection() {
         guard !isTerminating else { return }
-        let selected = activePane.selectedEntries
-        guard !selected.isEmpty else { activePane.setStatus(String(localized: "Select one or more items to copy.")); return }
+        let sourcePane = activePane
+        let selected = sourcePane.selectedEntries
+        guard !selected.isEmpty else { sourcePane.setStatus(String(localized: "Select one or more items to copy.")); return }
         if promptForTransferDestination(.copy, entries: selected) { return }
-        runUserTransfer(.copy(selected.map(\.reference), to: otherPane.navigation.location), from: activePane)
+        let destination = otherPane.navigation.location
+        let operation = PaneOperation.copy(selected.map(\.reference), to: destination)
+        if !commandDispatcher.isInvokingForAutomation,
+           case .local(let sourceFolder) = sourcePane.navigation.location, case .local(let folder) = destination {
+            submitUserCopy(operation, sourceFolder: sourceFolder, destination: .intoDirectory(folder), action: .confirm, from: sourcePane)
+        } else {
+            runUserTransfer(operation, from: sourcePane)
+        }
     }
 
     func moveSelection() {
@@ -1816,6 +1818,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         let text = otherFolder.path.hasSuffix("/") ? otherFolder.path : otherFolder.path + "/"
         let sourcePane = activePane
+        let mayUseDirectCopy = kind == .copy && !commandDispatcher.isInvokingForAutomation
         TransferDestinationSheet.present(
             on: window, message: message, confirmTitle: kind == .copy ? String(localized: "Copy") : String(localized: "Move"),
             text: text, selection: NSRange(location: 0, length: (text as NSString).length),
@@ -1827,10 +1830,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             submit: { [weak self, weak sourcePane] destination, action in
                 guard let sourcePane else { return }
                 let operation = TransferDestinationResolver.operation(kind, sources: sources, destination: destination)
-                self?.runUserTransfer(operation, action: action, from: sourcePane)
+                if mayUseDirectCopy {
+                    self?.submitUserCopy(operation, sourceFolder: folder, destination: destination, action: action, from: sourcePane)
+                } else {
+                    self?.runUserTransfer(operation, action: action, from: sourcePane)
+                }
             }
         )
         return true
+    }
+
+    private func submitUserCopy(_ operation: PaneOperation, sourceFolder: URL, destination: TransferDestination,
+                                action: TransferDestinationSheet.Action, from sourcePane: PaneViewController) {
+        if userCommandBar.hasNoConfiguredDirectCopy {
+            runUserTransfer(operation, action: action, from: sourcePane)
+            return
+        }
+        let target: URL = switch destination {
+        case .intoDirectory(let url), .item(let url): url
+        }
+        Task { [weak self, weak sourcePane] in
+            guard let self, !isTerminating else { return }
+            let paths = await userCommandBar.configuredDirectCopyPaths()
+            let route = await Task.detached(priority: .userInitiated) {
+                DirectCopyRoute.matching(paths: paths, source: sourceFolder, destination: target)
+            }.value
+            guard let sourcePane else { return }
+            let copy = route.map { route in
+                // Compare the spelling the helper will use. Swift String equality also
+                // considers some names with different filesystem bytes equal.
+                let name: String?
+                if case .item(let url) = destination, case .local(let source) = operation.sources.first,
+                   !source.lastPathComponent.utf8.elementsEqual(url.lastPathComponent.utf8) {
+                    name = url.lastPathComponent
+                } else {
+                    name = operation.name
+                }
+                return directCopyOperation(operation, route: route, sourceFolder: sourceFolder, name: name)
+            } ?? operation
+            runUserTransfer(copy, action: action, from: sourcePane)
+        }
+    }
+
+    private func copyUsingButton(routePath: String, selection: UserCommandParameters) {
+        guard !isTerminating, let source = selection.sourcePath, let target = selection.targetPath else { return }
+        let sourcePane = activePane
+        let sourceFolder = URL(fileURLWithPath: source, isDirectory: true)
+        let folder = URL(fileURLWithPath: target, isDirectory: true)
+        let references = selection.selectedPaths.map { PaneEntryReference.local(URL(fileURLWithPath: $0)) }
+        Task { [weak self, weak sourcePane] in
+            let route = await Task.detached(priority: .userInitiated) { Result { try DirectCopyRoute(path: routePath) } }.value
+            guard let self, let sourcePane, !isTerminating else { return }
+            switch route {
+            case .success(let route):
+                let copy = directCopyOperation(.copy(references, to: .local(folder)), route: route, sourceFolder: sourceFolder)
+                runUserTransfer(copy, from: sourcePane)
+            case .failure(let error):
+                commandLineBar.setCommandStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    private func directCopyOperation(_ copy: PaneOperation, route: DirectCopyRoute, sourceFolder: URL,
+                                     name: String? = nil) -> PaneOperation {
+        PaneOperation(id: copy.id, kind: .copy, sources: copy.sources, destination: copy.destination, name: name,
+                      directCopy: DirectCopyPlan(route: route, sourceFolder: sourceFolder, helper: directCopyHelper))
     }
 
     private func runUserTransfer(_ operation: PaneOperation, action: TransferDestinationSheet.Action = .confirm,
@@ -1840,7 +1904,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         operationPresenter.runUserTransfer(operation, action: action, in: window,
             onStatus: { [weak sourcePane] in sourcePane?.setStatus($0) }
         ) { [weak self, weak sourcePane] report, presentsSummary in
-            self?.finishPaneOperation(report, presentsSummary: presentsSummary, statusPane: sourcePane)
+            self?.finishPaneOperation(report, presentsSummary: presentsSummary, statusPane: sourcePane,
+                directCopyDestination: operation.directCopy == nil ? nil : operation.destination)
         }
     }
     private struct ClipboardPayload: Codable {
@@ -2449,6 +2514,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func finishPaneOperation(_ report: PaneOperationReport, presentsSummary: Bool,
                                      afterAutomationOperation: Bool = false, statusPane: PaneViewController? = nil,
+                                     directCopyDestination: PaneLocation? = nil,
                                      afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
         if !isTerminating { refreshPanes(afterAutomationOperation: afterAutomationOperation) }
         afterRefresh?(report)
@@ -2470,6 +2536,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             ? String(localized: "Operation cancelled.", comment: "Pane status after a pane operation.")
             : firstIssue ?? String(localized: "Operation complete.", comment: "Pane status after a pane operation."))
         if presentsSummary {
+            if let directCopyDestination {
+                let summary = OperationPresentationCoordinator.summary(for: .pane(report), directCopyDestination: directCopyDestination)
+                operationPresenter.presentSummary(.pane(report), in: window, summary: summary)
+                return
+            }
             let unsupported = report.items.lazy.compactMap { item -> String? in
                 if case .unsupported(let message) = item.outcome { return message }
                 return nil

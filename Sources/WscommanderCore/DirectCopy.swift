@@ -1,0 +1,228 @@
+import Darwin
+import Foundation
+
+/// A button's route file as it was when the copy was submitted. The helper validates
+/// its full schema and checks both mounts before transferring any file contents.
+public struct DirectCopyRoute: Sendable {
+    private struct Mounts: Decodable {
+        let sourceMount: String
+        let destinationMount: String
+    }
+
+    fileprivate let contents: Data
+
+    public init(path: String) throws {
+        let expanded = (path as NSString).expandingTildeInPath
+        guard expanded.hasPrefix("/"), !expanded.utf8.contains(0) else { throw DirectCopyError.routeFile }
+        let descriptor = open(expanded, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else { throw DirectCopyError.routeFile }
+        let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        var info = stat()
+        let limit = 16 * 1024
+        guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_size <= limit,
+              let bytes = try file.read(upToCount: limit + 1), bytes.count <= limit else {
+            throw DirectCopyError.routeFile
+        }
+        contents = bytes
+    }
+
+    /// The first configured button whose mount paths contain both folders. This is a
+    /// path match even when a matching mount is missing or contains the wrong share.
+    public static func matching(paths: [String], source: URL, destination: URL) -> Self? {
+        guard !paths.isEmpty else { return nil }
+        let sourcePaths = matchingPaths(source)
+        let destinationPaths = matchingPaths(destination)
+        for path in paths {
+            guard let route = try? Self(path: path),
+                  let mounts = try? JSONDecoder().decode(Mounts.self, from: route.contents),
+                  mounts.sourceMount.hasPrefix("/"), mounts.destinationMount.hasPrefix("/") else { continue }
+            if contains(sourcePaths, in: mounts.sourceMount), contains(destinationPaths, in: mounts.destinationMount) {
+                return route
+            }
+        }
+        return nil
+    }
+
+    private static func contains(_ paths: [[String]], in mount: String) -> Bool {
+        // Compare path components to keep sibling mounts such as Media and Media-1 distinct.
+        // A same-object spelling also selects the route. The helper checks the spelling
+        // and mount before copying, and refuses paths that require following symlinks.
+        let root = URL(fileURLWithPath: mount, isDirectory: true).standardizedFileURL
+        let components = root.pathComponents
+        return paths.contains { path in
+            if path.starts(with: components) { return true }
+            let prefix = path.prefix(components.count)
+            guard prefix.map({ $0.lowercased() }) == components.map({ $0.lowercased() }) else { return false }
+            let alternate = NSURL.fileURL(withPathComponents: Array(prefix))
+            guard let alternate, let expected = StagedEntry.identity(at: root) else { return false }
+            return StagedEntry.identity(at: alternate) == expected
+        }
+    }
+
+    private static func matchingPaths(_ url: URL) -> [[String]] {
+        [url.standardizedFileURL.pathComponents, url.resolvingSymlinksInPath().standardizedFileURL.pathComponents]
+    }
+}
+
+public struct DirectCopyPlan: Sendable {
+    let route: DirectCopyRoute
+    let sourceFolder: URL
+    let helper: URL?
+
+    public init(route: DirectCopyRoute, sourceFolder: URL, helper: URL?) {
+        self.route = route
+        self.sourceFolder = sourceFolder
+        self.helper = helper
+    }
+
+    func perform(_ operation: PaneOperation, beforeItem: PaneFileOperations.TransferCheckpoint?,
+                 progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
+        var items: [PaneOperationItemResult] = []
+        var output: PaneEntryReference?
+        do {
+            try Task.checkCancellation()
+            guard case .local(let destination) = operation.destination, operation.name == nil else {
+                throw DirectCopyError.namedTarget
+            }
+            guard let helper else { throw DirectCopyError.helperMissing }
+            let local = LocalFileOperations()
+            let destinationVersion = try local.directoryVersion(at: destination)
+            let sources = try operation.sources.map { reference -> (URL, LocalFileOperations.EntryAndParent) in
+                guard case .local(let source) = reference,
+                      source.deletingLastPathComponent().path.utf8.elementsEqual(sourceFolder.path.utf8) else {
+                    throw DirectCopyError.selection
+                }
+                return (source, try local.entryAndParent(at: source))
+            }
+
+            let scratch = try TemporaryDirectory()
+            defer { try? FileManager.default.removeItem(at: scratch.url) }
+            let routeFile = scratch.url.appendingPathComponent("route.json")
+            try route.contents.write(to: routeFile)
+            let cleanPerl = ["PERL5OPT", "PERL5LIB", "PERLLIB", "PERL_UNICODE", "PERLIO"].flatMap { ["-u", $0] }
+            let arguments = cleanPerl + ["/usr/bin/perl", helper.path, routeFile.path, sourceFolder.path, destination.path]
+            var bytesCopied: Int64 = 0
+            for (index, item) in sources.enumerated() {
+                let (source, expected) = item
+                output = nil
+                try Task.checkCancellation()
+                _ = try await beforeItem?()
+                try Task.checkCancellation()
+                try OperationAuthority.current?.requireFileChanges()
+                guard let currentDestination = try? local.directoryVersion(at: destination),
+                      destinationVersion.matchesIdentity(currentDestination) else {
+                    throw DirectCopyError.changedDestination(destination.path)
+                }
+                guard let current = try? local.entryAndParent(at: source), expected.parent == current.parent,
+                      expected.version.matchesIdentity(current.version) else {
+                    throw DirectCopyError.changedSource(source.path)
+                }
+                let target = destination.appendingPathComponent(source.lastPathComponent)
+                let previousBytes = bytesCopied
+                let counters = DirectCopyCounters { written, total in
+                    progress(FileOperationProgress(completedItems: index, totalItems: sources.count,
+                        currentPath: target.path, bytesCopied: FileOperationProgress.addingBytes(previousBytes, written),
+                        totalBytes: sources.count == 1 ? total : nil))
+                }
+                progress(FileOperationProgress(completedItems: index, totalItems: sources.count,
+                                               currentPath: target.path, bytesCopied: bytesCopied))
+                output = .local(target)
+                let result = try await CommandLineInterpreter.executeProgram(executable: "/usr/bin/env",
+                    arguments: arguments + [source.path], workingDirectory: scratch.url, outputLimit: 16 * 1024,
+                    streamFullStandardOutput: true, onStandardOutput: { counters.receive($0) })
+                guard result.exitStatus == 0 else {
+                    let diagnostic = result.standardError.trimmingCharacters(in: .whitespacesAndNewlines)
+                    throw DirectCopyError.workerFailure(target.path, diagnostic)
+                }
+                let count = counters.latest
+                bytesCopied = FileOperationProgress.addingBytes(bytesCopied, count.written)
+                items.append(.init(source: operation.sources[index], destination: output, outcome: .completed))
+                progress(FileOperationProgress(completedItems: index + 1, totalItems: sources.count,
+                    currentPath: target.path, bytesCopied: bytesCopied, totalBytes: sources.count == 1 ? count.total : nil))
+            }
+        } catch is CancellationError {
+            for (offset, source) in operation.sources.dropFirst(items.count).enumerated() {
+                items.append(.init(source: source, destination: offset == 0 ? output : nil, outcome: .cancelled))
+            }
+            return PaneOperationReport(items: items, wasCancelled: true)
+        } catch {
+            items.append(.init(source: operation.sources.dropFirst(items.count).first, destination: output,
+                               outcome: .failed(error.localizedDescription)))
+        }
+        return PaneOperationReport(items: items, wasCancelled: false)
+    }
+
+    private struct TemporaryDirectory {
+        let url: URL
+
+        init() throws {
+            let template = FileManager.default.temporaryDirectory.appendingPathComponent("wscommander-direct.XXXXXX")
+            var bytes = Array(template.path.utf8CString)
+            guard let path = bytes.withUnsafeMutableBufferPointer({ buffer in
+                mkdtemp(buffer.baseAddress!).map { String(cString: $0) }
+            }) else { throw DirectCopyError.routeFile }
+            url = URL(fileURLWithPath: path, isDirectory: true)
+        }
+    }
+}
+
+/// A checked record reports logical bytes written. Neither it nor the helper's
+/// human-readable messages mark a selected item complete.
+final class DirectCopyCounters: @unchecked Sendable {
+    private let lock = NSLock()
+    private var pending = Data()
+    private var discardingLine = false
+    private var written: Int64 = 0
+    private var total: Int64?
+    private let update: @Sendable (Int64, Int64) -> Void
+
+    init(update: @escaping @Sendable (Int64, Int64) -> Void) { self.update = update }
+
+    var latest: (written: Int64, total: Int64?) { lock.withLock { (written, total) } }
+
+    func receive(_ bytes: Data) {
+        lock.withLock {
+            pending.append(bytes)
+            while let newline = pending.firstIndex(of: 0x0A) {
+                if !discardingLine, newline - pending.startIndex <= 128 {
+                    let fields = pending[..<newline].split(separator: 0x20, omittingEmptySubsequences: false)
+                    if fields.count == 3, fields[0].elementsEqual("WSC-DIRECT-PROGRESS".utf8),
+                       let next = Self.decimal(fields[1]), let size = Self.decimal(fields[2]),
+                       (total == nil || total == size), next >= written, next <= size {
+                        written = next
+                        total = size
+                        update(next, size)
+                    }
+                }
+                pending.removeSubrange(...newline)
+                discardingLine = false
+            }
+            if pending.count > 128 {
+                pending.removeAll(keepingCapacity: true)
+                discardingLine = true
+            }
+        }
+    }
+
+    private static func decimal(_ bytes: Data.SubSequence) -> Int64? {
+        guard !bytes.isEmpty, bytes.allSatisfy({ (0x30...0x39).contains($0) }) else { return nil }
+        return Int64(String(decoding: bytes, as: UTF8.self))
+    }
+}
+
+enum DirectCopyError: LocalizedError {
+    case routeFile, helperMissing, namedTarget, selection, changedDestination(String), changedSource(String), workerFailure(String, String)
+
+    var errorDescription: String? {
+        switch self {
+        case .routeFile: String(localized: "Could not read or prepare the Direct Copy route file.", bundle: .main)
+        case .helperMissing: String(localized: "The bundled Direct Copy helper is missing.", bundle: .main)
+        case .namedTarget: String(localized: "Direct Copy keeps the original name. Choose a destination folder to use this route.", bundle: .main)
+        case .selection: String(localized: "Direct Copy requires selected items directly inside the source pane folder.", bundle: .main)
+        case .changedDestination(let path): String(localized: "The destination folder changed during the transfer: \(path)", bundle: .main, comment: "Transfer error when the selected destination path leads to a different folder.")
+        case .changedSource(let path): String(localized: "The selected Direct Copy source changed: \(path)", bundle: .main)
+        case .workerFailure(let path, let diagnostic):
+            [String(localized: "Direct Copy failed at \(path).", bundle: .main), diagnostic].filter { !$0.isEmpty }.joined(separator: "\n")
+        }
+    }
+}

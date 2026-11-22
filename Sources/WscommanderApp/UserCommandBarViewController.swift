@@ -14,6 +14,7 @@ public final class UserCommandBarViewController: NSViewController {
     private var commands = try! UserCommands()
     private let stack = NSStackView()
     private var editor: UserCommandEditorWindowController?
+    private var commandLoad: Task<UserCommands, Never>?
     private var generation = 0
     public weak var contextProvider: (any UserCommandContextProvider)?
     public var onInternalCommand: ((String) -> Void)?
@@ -63,9 +64,27 @@ public final class UserCommandBarViewController: NSViewController {
     }
     public func reload() {
         generation += 1; let current = generation; let store = self.store
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            let loaded = (try? store.load()) ?? (try! UserCommands())
-            DispatchQueue.main.async { guard let self, self.generation == current else { return }; self.commands = loaded; self.render() }
+        let load = Task.detached(priority: .utility) { (try? store.load()) ?? (try! UserCommands()) }
+        commandLoad = load
+        Task { [weak self] in
+            let loaded = await load.value
+            guard let self, self.generation == current else { return }
+            self.commandLoad = nil
+            self.commands = loaded
+            self.render()
+        }
+    }
+
+    var hasNoConfiguredDirectCopy: Bool { commandLoad == nil && Self.directCopyPaths(in: commands).isEmpty }
+
+    func configuredDirectCopyPaths() async -> [String] {
+        Self.directCopyPaths(in: await commandLoad?.value ?? commands)
+    }
+
+    private static func directCopyPaths(in commands: UserCommands) -> [String] {
+        commands.entries.compactMap { entry in
+            if case .directSMBCopy(let path) = entry.kind { return path }
+            return nil
         }
     }
     private func render() {
@@ -98,7 +117,7 @@ public final class UserCommandBarViewController: NSViewController {
         let providedContext = contextProvider?.userCommandParameters()
         if case .directSMBCopy(let routePath) = entry.kind {
             guard let providedContext, providedContext.targetPath != nil, !providedContext.selectedPaths.isEmpty else {
-                onStatus?(String(localized: "Direct Copy requires two mounted SMB panes and selected source files."))
+                onStatus?(String(localized: "Direct Copy requires two mounted SMB panes and selected source items."))
                 return
             }
             onDirectCopy?(routePath, providedContext)

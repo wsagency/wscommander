@@ -73,7 +73,7 @@ public enum CommandLineInterpreter {
                                  timeout: timeout, outputLimit: outputLimit, terminationGracePeriod: terminationGracePeriod)
     }
 
-    /// Runs an executable directly, with optional streaming stdout and bounded final output.
+    /// Runs an executable directly. Final output is bounded; streaming can observe the full stdout.
     public static func executeProgram(
         executable: String,
         arguments: [String],
@@ -81,6 +81,7 @@ public enum CommandLineInterpreter {
         timeout: TimeInterval? = nil,
         outputLimit: Int = 1024 * 1024,
         terminationGracePeriod: TimeInterval = 0.5,
+        streamFullStandardOutput: Bool = false,
         onStandardOutput: (@Sendable (Data) -> Void)? = nil
     ) async throws -> CommandExecutionResult {
         guard outputLimit >= 0,
@@ -96,6 +97,7 @@ public enum CommandLineInterpreter {
             outputLimit: outputLimit,
             timeout: timeout,
             gracePeriod: terminationGracePeriod,
+            streamFullStandardOutput: streamFullStandardOutput,
             onStandardOutput: onStandardOutput
         )
         return try await withTaskCancellationHandler {
@@ -204,11 +206,13 @@ private final class BoundedCapture: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
     private let onOutput: (@Sendable (Data) -> Void)?
+    private let streamFullOutput: Bool
     private var captured = Data()
     private var wasTruncated = false
 
-    init(limit: Int, onOutput: (@Sendable (Data) -> Void)? = nil) {
+    init(limit: Int, streamFullOutput: Bool = false, onOutput: (@Sendable (Data) -> Void)? = nil) {
         self.limit = limit
+        self.streamFullOutput = streamFullOutput
         self.onOutput = onOutput
     }
 
@@ -219,7 +223,8 @@ private final class BoundedCapture: @unchecked Sendable {
         let accepted = min(count, remaining)
         if accepted > 0 { captured.append(buffer.assumingMemoryBound(to: UInt8.self), count: accepted) }
         lock.unlock()
-        if let onOutput, accepted > 0 { onOutput(Data(bytes: buffer, count: accepted)) }
+        let streamed = streamFullOutput ? count : accepted
+        if let onOutput, streamed > 0 { onOutput(Data(bytes: buffer, count: streamed)) }
     }
 
     var data: Data {
@@ -309,13 +314,14 @@ private final class ShellExecutionSession: @unchecked Sendable {
     private var stderrReader: PipeCaptureReader?
 
     init(executable: String, arguments: [String], workingDirectory: URL, outputLimit: Int,
-         timeout: TimeInterval?, gracePeriod: TimeInterval, onStandardOutput: (@Sendable (Data) -> Void)?) {
+         timeout: TimeInterval?, gracePeriod: TimeInterval, streamFullStandardOutput: Bool,
+         onStandardOutput: (@Sendable (Data) -> Void)?) {
         self.executable = executable
         self.arguments = arguments
         self.workingDirectory = workingDirectory
         self.timeout = timeout
         self.gracePeriod = gracePeriod
-        stdoutCapture = BoundedCapture(limit: outputLimit, onOutput: onStandardOutput)
+        stdoutCapture = BoundedCapture(limit: outputLimit, streamFullOutput: streamFullStandardOutput, onOutput: onStandardOutput)
         stderrCapture = BoundedCapture(limit: outputLimit)
     }
 

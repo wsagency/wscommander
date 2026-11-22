@@ -195,7 +195,7 @@ final class OperationPresentationCoordinator {
         fileReports.removeAll()
     }
 
-    static func summary(for report: OperationReport) -> OperationSummary {
+    static func summary(for report: OperationReport, directCopyDestination: PaneLocation? = nil) -> OperationSummary {
         switch report {
         case .file(let report):
             let lines = report.items.map { result -> String in
@@ -260,6 +260,19 @@ final class OperationPresentationCoordinator {
                 case .failed, .unsupported, .copied: true
                 default: false
                 }
+            }
+            if let directCopyDestination {
+                let destination = directCopyDestination.displayString
+                let message = if report.wasCancelled { String(localized: "Direct Copy stop requested") }
+                    else if hasFailure { String(localized: "Direct Copy failed") }
+                    else { String(localized: "Direct Copy complete") }
+                var details = [String(localized: "Direct Copy (SMB) to \(destination)\n")] + lines
+                if report.wasCancelled, let item = report.items.first(where: { $0.outcome == .cancelled }),
+                   case .local(let url) = item.destination {
+                    details.append(String(localized: "Check for completed or incomplete output at \(url.path)."))
+                }
+                return OperationSummary(alertStyle: hasFailure || report.wasCancelled ? .warning : .informational,
+                                        messageText: message, informativeText: details.joined(separator: "\n"))
             }
             return OperationSummary(
                 alertStyle: hasFailure || report.wasCancelled ? .warning : .informational,

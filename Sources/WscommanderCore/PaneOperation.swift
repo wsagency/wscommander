@@ -49,6 +49,8 @@ public struct PaneOperation: Sendable {
     public let packOptions: ArchivePackOptions
     public let unpackOptions: ArchiveUnpackOptions
     public let conflictPolicy: PaneConflictPolicy
+    /// Set only by the app for an interactive copy using a configured SMB route.
+    public let directCopy: DirectCopyPlan?
     /// Set for automation API operations: a local source that is renamed, moved, or deleted is
     /// checked against these locations again immediately before it is touched.
     public let protectedLocations: ProtectedLocations?
@@ -57,7 +59,7 @@ public struct PaneOperation: Sendable {
                 packOptions: ArchivePackOptions = ArchivePackOptions(),
                 unpackOptions: ArchiveUnpackOptions = ArchiveUnpackOptions(),
                 conflictPolicy: PaneConflictPolicy = .ask,
-                protectedLocations: ProtectedLocations? = nil) {
+                protectedLocations: ProtectedLocations? = nil, directCopy: DirectCopyPlan? = nil) {
         self.id = id
         self.kind = kind
         self.sources = sources
@@ -69,24 +71,25 @@ public struct PaneOperation: Sendable {
         self.unpackOptions = unpackOptions
         self.conflictPolicy = conflictPolicy
         self.protectedLocations = protectedLocations
+        self.directCopy = kind == .copy ? directCopy : nil
     }
     public func withSettings(_ settings: OperationSettings) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
-             protectedLocations: protectedLocations)
+             protectedLocations: protectedLocations, directCopy: directCopy)
     }
     public func withConflictPolicy(_ conflictPolicy: PaneConflictPolicy) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
-             protectedLocations: protectedLocations)
+             protectedLocations: protectedLocations, directCopy: directCopy)
     }
     public func protecting(_ protectedLocations: ProtectedLocations) -> Self {
         Self(id: id, kind: kind, sources: sources, destination: destination, name: name,
              compressionMethod: compressionMethod, settings: settings,
              packOptions: packOptions, unpackOptions: unpackOptions, conflictPolicy: conflictPolicy,
-             protectedLocations: protectedLocations)
+             protectedLocations: protectedLocations, directCopy: directCopy)
     }
     /// Copies sources into `destination`; a `name` gives the single source a new name there.
     public static func copy(_ sources: [PaneEntryReference], to destination: PaneLocation, named name: String? = nil) -> Self {
@@ -258,7 +261,10 @@ public struct PaneFileOperations: Sendable {
                  confirmUnconfirmedName: @escaping UnconfirmedNameConfirmation,
                  remoteGenerations: [String: Int]?, beforeTransferItem: TransferCheckpoint?,
                  progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
-        await Self.$pinnedRemoteGenerations.withValue(remoteGenerations) {
+        if let directCopy = operation.directCopy {
+            return await directCopy.perform(operation, beforeItem: beforeTransferItem, progress: progress)
+        }
+        return await Self.$pinnedRemoteGenerations.withValue(remoteGenerations) {
             await performItems(operation, resolveConflict: resolveConflict, confirmUnconfirmedName: confirmUnconfirmedName,
                                beforeTransferItem: beforeTransferItem, progress: progress)
         }
