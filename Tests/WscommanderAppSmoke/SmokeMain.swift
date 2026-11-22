@@ -185,6 +185,7 @@ enum WscommanderAppSmoke {
                 let application = NSApplication.shared
                 application.setActivationPolicy(.regular)
                 try runNetworkConnectSmoke(home: home)
+                try runNetworkVolumesSmoke(home: home)
                 print("SMOKE PHASE PASS: network-connect")
                 return 0
             }
@@ -8947,7 +8948,7 @@ private extension PaneLocation {
     }
 }
 
-private struct SmokeRemoteFileSystem: RemoteFileSystem {
+struct SmokeRemoteFileSystem: RemoteFileSystem {
     func list(path: String) async throws -> [RemoteEntry] { [] }
     func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
                   progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
@@ -11035,12 +11036,12 @@ private func runSFTPPasswordConnectionSmoke() throws {
     controller.close()
 }
 
-private func smokeError(_ message: String) -> NSError {
+func smokeError(_ message: String) -> NSError {
     NSError(domain: "WscommanderAppSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
 }
 
 @MainActor
-private func waitForSmokeCondition(_ message: String, seconds: TimeInterval = 10, _ condition: () -> Bool) throws {
+func waitForSmokeCondition(_ message: String, seconds: TimeInterval = 10, _ condition: () -> Bool) throws {
     let deadline = Date().addingTimeInterval(seconds)
     while !condition(), Date() < deadline {
         RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
@@ -11372,7 +11373,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     try? FileManager.default.removeItem(at: root)
 }
 
-private actor SmokeInjectedCredentialStore: RemoteCredentialStore {
+actor SmokeInjectedCredentialStore: RemoteCredentialStore {
     private var storedPassword: String?
     init(password: String?) { storedPassword = password }
     func password(for profileID: String) async throws -> String? { storedPassword }
@@ -12044,7 +12045,7 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
 }
 
 @MainActor
-private func findSmokeView(_ identifier: String, in root: NSView) -> NSView? {
+func findSmokeView(_ identifier: String, in root: NSView) -> NSView? {
     if root.accessibilityIdentifier() == identifier { return root }
     for child in root.subviews {
         if let found = findSmokeView(identifier, in: child) { return found }
@@ -12060,7 +12061,10 @@ private final class FakeNearbyServiceBrowser: NearbyServiceBrowsing {
     ]
     private(set) var stopped = false
     private(set) var startCount = 0
-    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) { startCount += 1; update(records) }
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void, onUnavailable: @escaping () -> Void) {
+        startCount += 1
+        update(records)
+    }
     func stop() { stopped = true }
     func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService {
         ResolvedNearbyService(host: record.type == .smb ? "smb.example.local" : "sftp.example.local",
@@ -12079,7 +12083,7 @@ private final class PendingNearbyServiceBrowser: NearbyServiceBrowsing {
     private(set) var completedCount = 0
     private(set) var stopped = false
 
-    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) { update(records) }
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void, onUnavailable: @escaping () -> Void) { update(records) }
     func stop() { stopped = true }
 
     func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService {
@@ -12220,9 +12224,8 @@ private func runNetworkConnectSmoke(home: URL) throws {
         nearbyBrowser: fake
     )
     var remoteController: RemoteConnectionWindowController?
-    controller.onRemoteServiceSelected = { type, resolved in
-        let remote = RemoteConnectionWindowController(profiles: [])
-        remote.prefillNearbyServer(host: resolved.host, port: resolved.port, protocolKind: type)
+    controller.onRemoteAddress = { address in
+        let remote = RemoteConnectionWindowController(profiles: [], address: address)
         remoteController = remote
         remote.showWindow(nil)
     }

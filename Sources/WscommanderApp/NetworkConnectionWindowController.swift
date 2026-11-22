@@ -23,13 +23,19 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     private let nearbyScrollView = NSScrollView()
     private let nearbyServicePicker = NSPopUpButton()
     private let browseButton = NSButton(title: String(localized: "Browse", comment: "Start discovering nearby network servers."), target: nil, action: nil)
+    private let mountedVolumePicker = NSPopUpButton()
+    private var mountedVolumeRow: NSStackView?
     private var nearbyServers: [NearbyServer] = []
-    var onRemoteServiceSelected: ((BonjourServerProtocol, ResolvedNearbyService) -> Void)?
+    var onRemoteAddress: ((URL) -> Void)?
     private var mountTask: Task<Void, Never>?
     private var nearbyResolutionTask: Task<Void, Never>?
     private var nearbyResolutionGeneration = 0
     private var isReloadingNearbyResults = false
+    private var isDismissed = false
+    private var onDismiss: (() -> Void)?
     private(set) var parsedAddress: NetworkServerAddress?
+    private(set) weak var presentationParent: NSWindow?
+    var onMountsChanged: (() -> Void)?
     var onMounted: ((URL) -> Void)?
 
     init(recentStore: RecentServersStore, mountOperation: @escaping MountOperation, nearbyBrowser: (any NearbyServiceBrowsing)? = nil) {
@@ -118,6 +124,11 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         nearbyListRow.addArrangedSubview(nearbyScrollView)
         form.addArrangedSubview(nearbyListRow)
         addRow(String(localized: "Service type", comment: "Select a protocol advertised by the selected nearby server."), nearbyServicePicker, to: form)
+        mountedVolumePicker.target = self
+        mountedVolumePicker.action = #selector(selectMountedVolume(_:))
+        mountedVolumePicker.setAccessibilityIdentifier("network-mounted-volume")
+        mountedVolumeRow = addRow(String(localized: "Volume to open"), mountedVolumePicker, to: form)
+        mountedVolumeRow?.isHidden = true
         normalizedAddress.maximumNumberOfLines = 2
         normalizedAddress.lineBreakMode = .byWordWrapping
         validationMessage.maximumNumberOfLines = 3
@@ -155,6 +166,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             nearbyListRow.widthAnchor.constraint(equalTo: form.widthAnchor),
             nearbyScrollView.widthAnchor.constraint(equalTo: form.widthAnchor, constant: -130),
             nearbyServicePicker.widthAnchor.constraint(equalTo: form.widthAnchor, constant: -130),
+            mountedVolumePicker.widthAnchor.constraint(equalTo: addressField.widthAnchor),
             nearbyTable.widthAnchor.constraint(equalTo: nearbyScrollView.widthAnchor),
             normalizedAddress.widthAnchor.constraint(equalTo: form.widthAnchor),
             validationMessage.widthAnchor.constraint(equalTo: form.widthAnchor),
@@ -164,12 +176,14 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         browseButton.nextKeyView = nearbyTable
         nearbyTable.nextKeyView = nearbyServicePicker
         nearbyServicePicker.nextKeyView = addressField
-        addressField.nextKeyView = cancelButton
+        addressField.nextKeyView = mountedVolumePicker
+        mountedVolumePicker.nextKeyView = cancelButton
         cancelButton.nextKeyView = connectButton
         connectButton.nextKeyView = recentServers
     }
 
-    private func addRow(_ title: String, _ control: NSView, to stack: NSStackView) {
+    @discardableResult
+    private func addRow(_ title: String, _ control: NSView, to stack: NSStackView) -> NSStackView {
         control.setAccessibilityLabel(title)
         let row = NSStackView()
         row.orientation = .horizontal
@@ -180,6 +194,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         row.addArrangedSubview(label)
         row.addArrangedSubview(control)
         stack.addArrangedSubview(row)
+        return row
     }
 
     func controlTextDidChange(_ notification: Notification) {
@@ -189,6 +204,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     }
 
     func validateAddress() {
+        guard !isChoosingVolume else { return }
         let trimmed = addressField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             parsedAddress = nil
@@ -200,12 +216,13 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         if trimmed != addressField.stringValue { addressField.stringValue = trimmed }
         do {
             let address = try NetworkServerAddress(trimmed)
+            if let scheme = address.url.scheme, RemoteProtocol(rawValue: scheme) != nil, address.url.port == 0 {
+                throw NetworkVolumeError.invalidAddress
+            }
             parsedAddress = address
             normalizedAddress.stringValue = String(localized: "Connect to \(address.url.absoluteString)", comment: "Summary of the normalized server address.")
-            validationMessage.stringValue = address.passwordWasIgnored
-                ? String(localized: "Passwords in server addresses are ignored; macOS will request credentials securely.", comment: "Security notice that embedded server passwords are ignored.")
-                : ""
-            validationMessage.textColor = address.passwordWasIgnored ? .secondaryLabelColor : .systemRed
+            validationMessage.stringValue = addressHint(address)
+            validationMessage.textColor = .secondaryLabelColor
             connectButton.isEnabled = mountTask == nil
         } catch {
             parsedAddress = nil
@@ -213,6 +230,21 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             validationMessage.stringValue = error.localizedDescription
             validationMessage.textColor = .systemRed
             connectButton.isEnabled = false
+        }
+    }
+
+    private func addressHint(_ address: NetworkServerAddress) -> String {
+        if address.passwordWasIgnored {
+            if let scheme = address.url.scheme, RemoteProtocol(rawValue: scheme) != nil {
+                return String(localized: "Passwords in server addresses are ignored. Enter the password in the remote connection window.")
+            }
+            return String(localized: "Passwords in server addresses are ignored; macOS will request credentials securely.", comment: "Security notice that embedded server passwords are ignored.")
+        }
+        guard address.url.path.isEmpty || address.url.path == "/" else { return "" }
+        switch address.url.scheme {
+        case "nfs": return String(localized: "If required, enter the full NFS export address (nfs://server/export).")
+        case "http", "https": return String(localized: "If required, enter the full WebDAV address, including its path.")
+        default: return ""
         }
     }
 
@@ -245,22 +277,19 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
     }
 
     @objc private func connectClicked(_ sender: Any?) {
+        guard !isDismissed, mountTask == nil else { return }
+        if isChoosingVolume {
+            guard let url = mountedVolumePicker.selectedItem?.representedObject as? URL else { return }
+            onMounted?(url)
+            dismiss()
+            return
+        }
         cancelNearbyResolution()
-        guard mountTask == nil else { return }
         validateAddress()
         guard let address = parsedAddress else { return }
         if address.url.scheme == "sftp" || address.url.scheme == "ftp" {
-            guard let host = address.url.host else { return }
-            let type: BonjourServerProtocol = address.url.scheme == "ftp" ? .ftp : .sftp
-            guard let port = UInt16(exactly: address.url.port ?? Int(type.defaultPort)) else {
-                parsedAddress = nil
-                connectButton.isEnabled = false
-                validationMessage.stringValue = NetworkVolumeError.invalidAddress.localizedDescription
-                validationMessage.textColor = .systemRed
-                return
-            }
-            onRemoteServiceSelected?(type, ResolvedNearbyService(host: host, port: port))
-            finishSheet()
+            dismiss()
+            onRemoteAddress?(address.url)
             return
         }
         setMounting(true)
@@ -268,28 +297,65 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             guard let self else { return }
             defer {
                 mountTask = nil
-                setMounting(false)
+                if !isDismissed { setMounting(false) }
             }
             do {
+                try Task.checkCancellation()
                 let mountedURLs = try await mountOperation(address, true)
+                try Task.checkCancellation()
                 guard let mountedURL = mountedURLs.first else {
                     validationMessage.stringValue = String(localized: "The server connected but returned no mounted volumes.", comment: "Error status when the server connection has no mounted volume.")
                     validationMessage.textColor = .systemRed
                     return
                 }
-                onMounted?(mountedURL)
+                onMountsChanged?()
+                var savedRecent = true
                 do {
                     try recentStore.record(address)
-                    finishSheet()
                 } catch {
+                    savedRecent = false
                     validationMessage.stringValue = String(localized: "Connected, but could not save this server to recents: \(error.localizedDescription)", comment: "Error status when a connected server cannot be saved to recents.")
                     validationMessage.textColor = .systemRed
                 }
+                if mountedURLs.count == 1 {
+                    onMounted?(mountedURL)
+                    if savedRecent { dismiss() }
+                } else {
+                    showMountedVolumes(mountedURLs)
+                }
             } catch {
+                guard !Task.isCancelled else { return }
                 validationMessage.stringValue = error.localizedDescription
                 validationMessage.textColor = .systemRed
+                if let mountError = error as? NetworkVolumeError, case .notFound = mountError,
+                   (address.url.scheme == "smb" || address.url.scheme == "afp"),
+                   address.url.path.isEmpty || address.url.path == "/" {
+                    validationMessage.stringValue = String(localized: "No shares were available. Enter a full share address and try again.")
+                }
             }
         }
+    }
+
+    private var isChoosingVolume: Bool { mountedVolumeRow?.isHidden == false }
+
+    private func showMountedVolumes(_ urls: [URL]) {
+        mountedVolumePicker.removeAllItems()
+        mountedVolumePicker.addItem(withTitle: String(localized: "Choose a mounted volume…"))
+        mountedVolumePicker.item(at: 0)?.isEnabled = false
+        let byName = Dictionary(grouping: urls, by: \.lastPathComponent)
+        for url in urls {
+            let name = url.lastPathComponent
+            let title = byName[name]?.count == 1 ? name : url.path
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.representedObject = url
+            mountedVolumePicker.menu?.addItem(item)
+        }
+        mountedVolumePicker.selectItem(at: 0)
+        mountedVolumeRow?.isHidden = false
+    }
+
+    @objc private func selectMountedVolume(_ sender: Any?) {
+        connectButton.isEnabled = mountedVolumePicker.selectedItem?.representedObject is URL
     }
 
     private func setMounting(_ mounting: Bool) {
@@ -298,36 +364,56 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             progressIndicator.startAnimation(nil)
             NSAccessibility.post(element: validationMessage, notification: .announcementRequested, userInfo: [.announcement: String(localized: "Connecting to server.", comment: "Announcement when connecting to a network server."), .priority: NSAccessibilityPriorityLevel.medium.rawValue])
         } else { progressIndicator.stopAnimation(nil) }
-        addressField.isEnabled = !mounting
-        recentServers.isEnabled = !mounting
-        connectButton.isEnabled = !mounting && parsedAddress != nil
-        cancelButton.isEnabled = true
+        let canEditAddress = !mounting && !isChoosingVolume
+        addressField.isEnabled = canEditAddress
+        recentServers.isEnabled = canEditAddress
+        browseButton.isEnabled = canEditAddress
+        nearbyServicePicker.isEnabled = canEditAddress
+        if isChoosingVolume {
+            connectButton.title = String(localized: "Open")
+            selectMountedVolume(nil)
+            window?.makeFirstResponder(mountedVolumePicker)
+        } else {
+            connectButton.isEnabled = canEditAddress && parsedAddress != nil
+        }
         cancelButton.title = mounting ? String(localized: "Cancel Connection", comment: "Network connection cancel button title.") : String(localized: "Cancel", comment: "Network connection cancel button title.")
     }
 
-    @objc private func cancelClicked(_ sender: Any?) {
-        if let mountTask {
-            cancelButton.isEnabled = false
-            validationMessage.stringValue = String(localized: "Cancelling connection…", comment: "Network connection status while cancelling.")
-            validationMessage.textColor = .secondaryLabelColor
-            mountTask.cancel()
-        } else {
-            finishSheet()
+    @objc private func cancelClicked(_ sender: Any?) { dismiss() }
+
+    func present(asSheetFor parent: NSWindow, address: URL? = nil, startConnecting: Bool = false,
+                 onDismiss: (() -> Void)? = nil) {
+        guard let window else { return }
+        presentationParent = parent
+        self.onDismiss = onDismiss
+        if let address {
+            addressField.stringValue = address.absoluteString
+            validateAddress()
         }
-    }
-
-    func present(asSheetFor parent: NSWindow, onDismiss: (() -> Void)? = nil) {
-        guard let window else { return }
-        parent.beginSheet(window) { _ in onDismiss?() }
+        parent.beginSheet(window) { [weak self] _ in
+            self?.didDismiss()
+        }
         window.makeFirstResponder(addressField)
+        if startConnecting { connectClicked(nil) }
     }
 
-    private func finishSheet() {
-        cancelNearbyResolution()
-        nearbyBrowser.stop()
-        guard let window else { return }
+    func dismiss() {
+        guard !isDismissed, let window else { return }
+        didDismiss()
         if let parent = window.sheetParent { parent.endSheet(window) }
         else { window.close() }
+    }
+
+    private func didDismiss() {
+        guard !isDismissed else { return }
+        isDismissed = true
+        presentationParent = nil
+        mountTask?.cancel()
+        cancelNearbyResolution()
+        nearbyBrowser.stop()
+        let completion = onDismiss
+        onDismiss = nil
+        completion?()
     }
 
     private func cancelNearbyResolution() {
@@ -339,14 +425,28 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
 
 @MainActor
 protocol NearbyServiceBrowsing: AnyObject {
-    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void)
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void, onUnavailable: @escaping () -> Void)
     func stop()
     func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService
+}
+
+extension NearbyServiceBrowsing {
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) {
+        start(update, onUnavailable: {})
+    }
 }
 
 struct ResolvedNearbyService: Sendable {
     let host: String
     let port: UInt16
+
+    static func sameHost(_ first: String, _ second: String) -> Bool {
+        func normalized(_ host: String) -> String {
+            if host.hasPrefix("["), host.hasSuffix("]") { return host.dropFirst().dropLast().lowercased() }
+            return host.hasSuffix(".") ? host.dropLast().lowercased() : host.lowercased()
+        }
+        return normalized(first) == normalized(second)
+    }
 }
 
 @MainActor
@@ -354,14 +454,34 @@ final class BonjourNearbyServiceBrowser: NearbyServiceBrowsing {
     private var browsers: [NWBrowser] = []
     private var records: Set<BonjourServiceRecord> = []
     private var update: (([BonjourServiceRecord]) -> Void)?
+    private var unavailable: Set<BonjourServerProtocol> = []
+    private var generation = 0
 
-    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) {
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void, onUnavailable: @escaping () -> Void) {
         stop()
         self.update = update
+        let generation = self.generation
         for type in BonjourServerProtocol.allCases {
             let browser = NWBrowser(for: .bonjour(type: type.rawValue, domain: nil), using: .tcp)
             browser.browseResultsChangedHandler = { [weak self] results, _ in
-                Task { @MainActor in self?.replaceResults(results, type: type) }
+                Task { @MainActor in
+                    guard let self, self.generation == generation else { return }
+                    self.replaceResults(results, type: type)
+                }
+            }
+            browser.stateUpdateHandler = { [weak self] state in
+                Task { @MainActor in
+                    guard let self, self.generation == generation else { return }
+                    switch state {
+                    case .ready:
+                        self.unavailable.remove(type)
+                        self.update?(Array(self.records))
+                    case .waiting, .failed:
+                        self.unavailable.insert(type)
+                        if self.unavailable.count == BonjourServerProtocol.allCases.count { onUnavailable() }
+                    default: break
+                    }
+                }
             }
             browser.start(queue: .main)
             browsers.append(browser)
@@ -369,9 +489,11 @@ final class BonjourNearbyServiceBrowser: NearbyServiceBrowsing {
     }
 
     func stop() {
+        generation += 1
         browsers.forEach { $0.cancel() }
         browsers.removeAll()
         records.removeAll()
+        unavailable.removeAll()
         update = nil
     }
 
@@ -500,6 +622,8 @@ enum NearbyResolutionError: LocalizedError {
 extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewDelegate, NSWindowDelegate {
     func numberOfRows(in tableView: NSTableView) -> Int { nearbyServers.count }
 
+    func selectionShouldChange(in tableView: NSTableView) -> Bool { mountTask == nil && !isChoosingVolume }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard nearbyServers.indices.contains(row) else { return nil }
         let server = nearbyServers[row]
@@ -542,7 +666,7 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
     }
 
     @objc func selectNearbyService(_ sender: Any?) {
-        guard nearbyServers.indices.contains(nearbyTable.selectedRow),
+        guard mountTask == nil, !isChoosingVolume, nearbyServers.indices.contains(nearbyTable.selectedRow),
               let type = nearbyServicePicker.selectedItem?.representedObject as? BonjourServerProtocol else { return }
         let server = nearbyServers[nearbyTable.selectedRow]
         let record = BonjourServiceRecord(name: server.name, domain: server.domain, type: type)
@@ -577,6 +701,7 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
     }
 
     @objc func browseNearby(_ sender: Any?) {
+        guard mountTask == nil, !isChoosingVolume else { return }
         cancelNearbyResolution()
         validationMessage.stringValue = String(localized: "Searching the local network…", comment: "Status while searching for nearby Bonjour servers.")
         validationMessage.textColor = .secondaryLabelColor
@@ -612,8 +737,7 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
     }
 
     func windowWillClose(_ notification: Notification) {
-        cancelNearbyResolution()
-        nearbyBrowser.stop()
+        didDismiss()
     }
 }
 

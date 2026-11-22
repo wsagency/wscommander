@@ -988,6 +988,36 @@ final class PaneLocationTests: XCTestCase {
         XCTAssertEqual(created, 2)
     }
 
+    func testConfirmedDisconnectOnlyInvalidatesTheCapturedGeneration() async throws {
+        let profile = RemoteConnectionProfile(host: "example.test", username: "user", protocolKind: .sftp)
+        let registry = RemotePaneSessionRegistry()
+        let factory = RecordingSessionFactory()
+        let provider = RemotePaneLocationProvider(profiles: [profile], sessions: registry) { _ in await factory.make() }
+        try await provider.connect(profileID: profile.id)
+        let firstSnapshot = await registry.connectedProfile(profileID: profile.id)
+        let first = try XCTUnwrap(firstSnapshot)
+        await provider.disconnect(profileID: profile.id)
+        try await provider.connect(profileID: profile.id)
+        let secondSnapshot = await registry.connectedProfile(profileID: profile.id)
+        let second = try XCTUnwrap(secondSnapshot)
+        XCTAssertNotEqual(first.generationID, second.generationID)
+
+        let staleConfirmation = await registry.disconnect(profileID: profile.id, expectedGeneration: first.generationID)
+        XCTAssertFalse(staleConfirmation)
+        let state = await provider.connectionState(profileID: profile.id)
+        XCTAssertEqual(state, .connected)
+        let clients = await factory.created
+        let oldDisconnects = await clients[0].disconnectCount
+        let replacementDisconnects = await clients[1].disconnectCount
+        XCTAssertEqual(oldDisconnects, 1)
+        XCTAssertEqual(replacementDisconnects, 0)
+
+        let confirmed = await registry.disconnect(profileID: profile.id, expectedGeneration: second.generationID)
+        XCTAssertTrue(confirmed)
+        let remaining = await registry.connectedProfile(profileID: profile.id)
+        XCTAssertNil(remaining)
+    }
+
     func testArchiveFolderCopiedToRemoteKeepsItsRelativePaths() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
