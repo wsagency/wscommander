@@ -46,7 +46,8 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     private var snapshot: PanePresentationSnapshot?
-    private var palette: WorkspacePalette?
+    private var appearance: WorkspaceAppearance?
+    private var palette: WorkspacePalette? { appearance?.palette }
     private var defaultTableBackground: NSColor!
     private var defaultScrollBackground: NSColor!
     private var mountedVolumes: [MountedVolume] = []
@@ -89,11 +90,12 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     func render(_ snapshot: PanePresentationSnapshot) {
-        let theme = snapshot.settings.theme
-        if self.snapshot?.settings.theme != theme {
-            palette = theme.palette
+        let appearance = snapshot.settings.workspaceAppearance
+        if self.appearance != appearance {
+            let theme = appearance.theme
+            self.appearance = appearance
             tableView.style = theme.usesNativeStyle ? .inset : .fullWidth
-            tableView.usesAlternatingRowBackgroundColors = !theme.usesNativeStyle && palette == nil
+            tableView.usesAlternatingRowBackgroundColors = !theme.usesNativeStyle && palette?.list == nil && palette?.alternate == nil
             tableView.backgroundColor = palette?.list ?? defaultTableBackground
             scrollView.backgroundColor = palette?.list ?? defaultScrollBackground
             for column in tableView.tableColumns where column.identifier.rawValue != "path" {
@@ -106,12 +108,10 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         } else {
             mountedVolumes = []
         }
-        let size = CGFloat(snapshot.settings.fontSize)
-        regularRowFont = snapshot.settings.fontName == "system"
-            ? .systemFont(ofSize: size)
-            : (NSFont(name: snapshot.settings.fontName, size: size) ?? .systemFont(ofSize: size))
-        monospacedRowFont = .monospacedSystemFont(ofSize: size, weight: .regular)
-        monospacedDigitRowFont = .monospacedDigitSystemFont(ofSize: size, weight: .regular)
+        let typography = PaneTypography(snapshot.settings)
+        regularRowFont = typography.regular
+        monospacedRowFont = typography.monospaced
+        monospacedDigitRowFont = typography.monospacedDigits
         tableView.setAccessibilityIdentifier("\(snapshot.paneID)-pane-table")
         tableView.rowHeight = snapshot.rowHeight
         let columns = snapshot.settings.columns(forPaneID: snapshot.paneID)
@@ -363,8 +363,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         default:
             if let column = PaneColumn(rawValue: columnID.rawValue) {
                 let value = snapshot.metadataValue(entry, column)
-                if column == .finderTags { cell.textField?.attributedStringValue = finderTagText(value) }
-                else { cell.textField?.stringValue = value }
+                cell.textField?.stringValue = value
                 cell.textField?.font = column == .permissions ? monospacedRowFont : regularRowFont
             } else {
                 cell.textField?.stringValue = ""
@@ -375,7 +374,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             cell.textField?.attributedStringValue = finderTagText(cell.textField?.stringValue ?? "")
         } else {
             cell.textField?.textColor = snapshot.cutEntryIDs.contains(entry.id)
-                ? (palette?.text.withAlphaComponent(0.72) ?? .secondaryLabelColor)
+                ? (palette?.text?.withAlphaComponent(0.72) ?? .secondaryLabelColor)
                 : (palette?.text ?? .labelColor)
         }
         if columnID.rawValue == "name" {
@@ -394,10 +393,10 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        guard let palette else { return nil }
-        let view = PaletteTableRowView(accent: palette.accent)
-        view.backgroundColor = row.isMultiple(of: 2) ? palette.list : palette.alternate
-        return view
+        guard let palette, palette.list != nil || palette.alternate != nil || palette.accent != nil else { return nil }
+        let alternate = palette.alternate ?? (palette.list != nil && appearance?.theme.usesNativeStyle == false
+            ? NSColor.alternatingContentBackgroundColors.last : nil)
+        return PaletteTableRowView(fillColor: row.isMultiple(of: 2) ? palette.list : alternate, accent: palette.accent)
     }
 
     private func icon(for entry: PaneEntry) -> NSImage? {
@@ -432,6 +431,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         let labels = NSWorkspace.shared.fileLabels
         let colors = NSWorkspace.shared.fileLabelColors
         let fullRange = NSRange(value.startIndex..<value.endIndex, in: value)
+        if let text = palette?.text { result.addAttribute(.foregroundColor, value: text, range: fullRange) }
         var searchRange = fullRange
         while searchRange.length > 0 {
             let dotRange = (value as NSString).range(of: "●", options: [], range: searchRange)
@@ -454,19 +454,31 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
 }
 
 @MainActor
-private final class PaletteTableRowView: NSTableRowView {
-    private let accent: NSColor
+final class PaletteTableRowView: NSTableRowView {
+    let fillColor: NSColor?
+    private let accent: NSColor?
 
-    init(accent: NSColor) {
+    init(fillColor: NSColor?, accent: NSColor?) {
+        self.fillColor = fillColor
         self.accent = accent
         super.init(frame: .zero)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
+    override var interiorBackgroundStyle: NSView.BackgroundStyle {
+        accent == nil ? super.interiorBackgroundStyle : .normal
+    }
+
+    override func drawBackground(in dirtyRect: NSRect) {
+        // NSTableView assigns its own backgroundColor when it installs a row view.
+        guard let fillColor else { super.drawBackground(in: dirtyRect); return }
+        fillColor.setFill()
+        dirtyRect.fill()
+    }
 
     override func drawSelection(in dirtyRect: NSRect) {
+        guard let accent else { super.drawSelection(in: dirtyRect); return }
         guard selectionHighlightStyle != .none else { return }
         accent.withAlphaComponent(isEmphasized ? 0.34 : 0.20).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 4, yRadius: 4).fill()

@@ -187,10 +187,71 @@ public enum PaneColumn: String, Codable, Sendable, CaseIterable, Hashable {
 }
 
 public enum WorkspaceTheme: String, Codable, CaseIterable, Sendable {
-    case original
+    case original, originalLight, originalDark
     case macSystem, macLight, macDark
     case glassSystem, glassLight, glassDark
     case commanderClassic, nord, dracula, solarizedLight
+}
+
+public enum WorkspaceThemeSelection: Equatable, Sendable {
+    case builtIn(WorkspaceTheme)
+    case custom(UUID)
+}
+
+/// Each sRGB override is stored as 0xRRGGBB. A missing color inherits from the base theme.
+public struct WorkspaceThemeColors: Codable, Equatable, Sendable {
+    public var chrome: UInt32?
+    public var list: UInt32?
+    public var alternate: UInt32?
+    public var text: UInt32?
+    public var accent: UInt32?
+
+    public init(chrome: UInt32? = nil, list: UInt32? = nil, alternate: UInt32? = nil,
+                text: UInt32? = nil, accent: UInt32? = nil) {
+        self.chrome = chrome
+        self.list = list
+        self.alternate = alternate
+        self.text = text
+        self.accent = accent
+    }
+
+    fileprivate var validated: Self {
+        func rgb(_ value: UInt32?) -> UInt32? {
+            value.flatMap { $0 <= 0xFF_FF_FF ? $0 : nil }
+        }
+        return Self(chrome: rgb(chrome), list: rgb(list), alternate: rgb(alternate),
+                    text: rgb(text), accent: rgb(accent))
+    }
+}
+
+public struct CustomWorkspaceTheme: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public var name: String
+    public var base: WorkspaceTheme
+    public var colors: WorkspaceThemeColors
+    public var fontName: String
+    public var fontSize: Double
+
+    public init(id: UUID = UUID(), name: String, base: WorkspaceTheme, colors: WorkspaceThemeColors = .init(),
+                fontName: String, fontSize: Double) {
+        self.id = id
+        self.name = name
+        self.base = base
+        self.colors = colors
+        self.fontName = fontName
+        self.fontSize = fontSize
+    }
+
+    fileprivate var validated: Self? {
+        var theme = self
+        theme.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !theme.name.isEmpty else { return nil }
+        theme.fontName = fontName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if theme.fontName.isEmpty { theme.fontName = "system" }
+        theme.fontSize = fontSize.isFinite ? min(max(fontSize, 8), 32) : 12
+        theme.colors = colors.validated
+        return theme
+    }
 }
 
 public struct PanelSettings: Codable, Equatable, Sendable {
@@ -204,7 +265,24 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     public var sortCaseSensitive: Bool
     public var leftColumns: [PaneColumn]
     public var rightColumns: [PaneColumn]
-    public var theme: WorkspaceTheme
+    public private(set) var themeSelection: WorkspaceThemeSelection
+    public private(set) var customThemes: [CustomWorkspaceTheme] = []
+
+    /// The active built-in theme, or the base of the active custom theme.
+    public var theme: WorkspaceTheme {
+        get {
+            switch themeSelection {
+            case .builtIn(let theme): theme
+            case .custom: selectedCustomTheme?.base ?? .original
+            }
+        }
+        set { themeSelection = .builtIn(newValue) }
+    }
+
+    public var selectedCustomTheme: CustomWorkspaceTheme? {
+        guard case .custom(let id) = themeSelection else { return nil }
+        return customThemes.first { $0.id == id }
+    }
 
     public init(fontName: String = "system", fontSize: Double = 12,
                 rowDensity: RowDensity = .regular, dateFormat: PanelDateFormat = .locale,
@@ -223,7 +301,27 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         self.sortCaseSensitive = sortCaseSensitive
         self.leftColumns = Self.normalized(leftColumns)
         self.rightColumns = Self.normalized(rightColumns)
-        self.theme = theme
+        themeSelection = .builtIn(theme)
+    }
+
+    public mutating func selectTheme(_ selection: WorkspaceThemeSelection) {
+        if case .custom(let id) = selection, !customThemes.contains(where: { $0.id == id }) { return }
+        themeSelection = selection
+    }
+
+    public mutating func saveCustomTheme(_ preset: CustomWorkspaceTheme) {
+        guard let preset = preset.validated,
+              !customThemes.contains(where: { $0.id != preset.id && $0.name.caseInsensitiveCompare(preset.name) == .orderedSame }) else { return }
+        if let index = customThemes.firstIndex(where: { $0.id == preset.id }) {
+            customThemes[index] = preset
+        } else {
+            customThemes.append(preset)
+        }
+    }
+
+    public mutating func removeCustomTheme(id: UUID) {
+        if themeSelection == .custom(id) { themeSelection = .builtIn(theme) }
+        customThemes.removeAll { $0.id == id }
     }
 
     public func columns(forPaneID paneID: String) -> [PaneColumn] {
@@ -239,6 +337,7 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case fontName, fontSize, rowDensity, dateFormat, sizeFormat, iconsEnabled
         case directoriesFirst, sortCaseSensitive, leftColumns, rightColumns, theme
+        case customThemes, selectedCustomThemeID
     }
 
     public init(from decoder: Decoder) throws {
@@ -255,6 +354,40 @@ public struct PanelSettings: Codable, Equatable, Sendable {
                   leftColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .leftColumns) ?? [.name, .extension, .size, .modified, .attributes],
                   rightColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .rightColumns) ?? [.name, .extension, .size, .modified, .attributes],
                   theme: theme ?? .original)
+        if var presets = try? values.nestedUnkeyedContainer(forKey: .customThemes) {
+            var ids = Set<UUID>()
+            var names = Set<String>()
+            while !presets.isAtEnd {
+                // A malformed or future preset should never discard other application preferences.
+                guard let element = try? presets.superDecoder() else { break }
+                guard let preset = (try? CustomWorkspaceTheme(from: element))?.validated,
+                      !ids.contains(preset.id),
+                      names.insert(preset.name.lowercased()).inserted else { continue }
+                ids.insert(preset.id)
+                customThemes.append(preset)
+            }
+        }
+        if let id = try? values.decode(UUID.self, forKey: .selectedCustomThemeID) {
+            selectTheme(.custom(id))
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(fontName, forKey: .fontName)
+        try values.encode(fontSize, forKey: .fontSize)
+        try values.encode(rowDensity, forKey: .rowDensity)
+        try values.encode(dateFormat, forKey: .dateFormat)
+        try values.encode(sizeFormat, forKey: .sizeFormat)
+        try values.encode(iconsEnabled, forKey: .iconsEnabled)
+        try values.encode(directoriesFirst, forKey: .directoriesFirst)
+        try values.encode(sortCaseSensitive, forKey: .sortCaseSensitive)
+        try values.encode(leftColumns, forKey: .leftColumns)
+        try values.encode(rightColumns, forKey: .rightColumns)
+        // Keep the built-in ID readable by releases that predate custom themes.
+        try values.encode(theme, forKey: .theme)
+        if !customThemes.isEmpty { try values.encode(customThemes, forKey: .customThemes) }
+        if case .custom(let id) = themeSelection { try values.encode(id, forKey: .selectedCustomThemeID) }
     }
 }
 
@@ -286,33 +419,158 @@ public struct OperationSettings: Codable, Equatable, Sendable {
     }
 }
 
+public struct FileOpenApplication: Codable, Equatable, Sendable {
+    public static let previewBundleIdentifier = "com.apple.Preview"
+
+    public let bundleIdentifier: String
+    /// An explicitly selected bundle can live outside Launch Services' registered applications.
+    public let bundlePath: String?
+
+    public init(bundleIdentifier: String, bundlePath: String? = nil) {
+        self.bundleIdentifier = bundleIdentifier
+        self.bundlePath = bundlePath
+    }
+}
+
+public enum FileOpenChoice: Codable, Equatable, Sendable {
+    case builtIn
+    case application(FileOpenApplication)
+}
+
+public enum ReadOnlyFileView: String, Codable, Sendable {
+    case text
+    case hex
+}
+
+public struct FileExtensionOverride: Codable, Equatable, Sendable {
+    public var viewer: FileOpenChoice?
+    public var editor: FileOpenChoice?
+
+    public init(viewer: FileOpenChoice? = nil, editor: FileOpenChoice? = nil) {
+        self.viewer = viewer
+        self.editor = editor
+    }
+}
+
 public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
     public var inspectorBehavior: InspectorBehavior
     public var externalViewerBundleIdentifier: String?
+    public var externalViewerApplicationPath: String?
     public var editorBehavior: EditorBehavior
     public var editorBundleIdentifier: String?
+    public var editorApplicationPath: String?
     public var terminalBundleIdentifier: String
     public var inspectorWordWrap: Bool
     public var inspectorFontSize: Double
+    public private(set) var extensionOverrides: [String: FileExtensionOverride]
+    public var externalViewerFallback: FileOpenApplication?
+    /// A nil viewer fallback uses the Lister's normal automatic format selection.
+    public var viewerReadOnlyFallback: ReadOnlyFileView?
+    /// A nil editor fallback uses the built-in editor and its existing failure dialogs.
+    public var editorReadOnlyFallback: ReadOnlyFileView?
 
     public init(inspectorBehavior: InspectorBehavior = .internalLister,
                 externalViewerBundleIdentifier: String? = nil,
                 editorBehavior: EditorBehavior = .builtInEditor,
                 editorBundleIdentifier: String? = nil,
                 terminalBundleIdentifier: String = "com.apple.Terminal",
-                inspectorWordWrap: Bool = true, inspectorFontSize: Double = 12) {
+                inspectorWordWrap: Bool = true, inspectorFontSize: Double = 12,
+                externalViewerApplicationPath: String? = nil, editorApplicationPath: String? = nil,
+                extensionOverrides: [String: FileExtensionOverride] = [:],
+                externalViewerFallback: FileOpenApplication? = nil,
+                viewerReadOnlyFallback: ReadOnlyFileView? = nil, editorReadOnlyFallback: ReadOnlyFileView? = nil) {
         self.inspectorBehavior = inspectorBehavior
         self.externalViewerBundleIdentifier = externalViewerBundleIdentifier
+        self.externalViewerApplicationPath = externalViewerApplicationPath
         self.editorBehavior = editorBehavior
         self.editorBundleIdentifier = editorBundleIdentifier
+        self.editorApplicationPath = editorApplicationPath
         self.terminalBundleIdentifier = terminalBundleIdentifier
         self.inspectorWordWrap = inspectorWordWrap
         self.inspectorFontSize = min(48, max(6, inspectorFontSize))
+        self.externalViewerFallback = externalViewerFallback
+        self.viewerReadOnlyFallback = viewerReadOnlyFallback
+        self.editorReadOnlyFallback = editorReadOnlyFallback
+        self.extensionOverrides = [:]
+        for key in extensionOverrides.keys.sorted() {
+            guard let ext = Self.normalizedExtension(key), let rule = extensionOverrides[key],
+                  rule.viewer != nil || rule.editor != nil else { continue }
+            if ext == key || self.extensionOverrides[ext] == nil { self.extensionOverrides[ext] = rule }
+        }
+    }
+
+    public var configuredViewerApplication: FileOpenApplication? {
+        externalViewerBundleIdentifier.map { .init(bundleIdentifier: $0, bundlePath: externalViewerApplicationPath) }
+    }
+
+    public var configuredEditorApplication: FileOpenApplication? {
+        editorBundleIdentifier.map { .init(bundleIdentifier: $0, bundlePath: editorApplicationPath) }
+    }
+
+    public var defaultViewer: FileOpenChoice {
+        get {
+            guard inspectorBehavior == .externalApplication, let app = configuredViewerApplication else { return .builtIn }
+            return .application(app)
+        }
+        set {
+            switch newValue {
+            case .builtIn: inspectorBehavior = .internalLister
+            case .application(let app):
+                inspectorBehavior = .externalApplication
+                externalViewerBundleIdentifier = app.bundleIdentifier
+                externalViewerApplicationPath = app.bundlePath
+            }
+        }
+    }
+
+    public var defaultEditor: FileOpenChoice {
+        get {
+            guard editorBehavior == .externalApplication, let app = configuredEditorApplication else { return .builtIn }
+            return .application(app)
+        }
+        set {
+            switch newValue {
+            case .builtIn: editorBehavior = .builtInEditor
+            case .application(let app):
+                editorBehavior = .externalApplication
+                editorBundleIdentifier = app.bundleIdentifier
+                editorApplicationPath = app.bundlePath
+            }
+        }
+    }
+
+    public func viewer(for url: URL) -> FileOpenChoice {
+        override(for: url)?.viewer ?? defaultViewer
+    }
+
+    public func editor(for url: URL) -> FileOpenChoice {
+        override(for: url)?.editor ?? defaultEditor
+    }
+
+    public mutating func setOverride(_ rule: FileExtensionOverride?, forExtension value: String) {
+        guard let ext = Self.normalizedExtension(value) else { return }
+        if let rule, rule.viewer != nil || rule.editor != nil { extensionOverrides[ext] = rule }
+        else { extensionOverrides.removeValue(forKey: ext) }
+    }
+
+    public static func normalizedExtension(_ input: String) -> String? {
+        var value = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.hasPrefix(".") { value.removeFirst() }
+        let invalid = CharacterSet.whitespacesAndNewlines.union(.controlCharacters)
+            .union(CharacterSet(charactersIn: ".:/\\*?"))
+        guard !value.isEmpty, value.rangeOfCharacter(from: invalid) == nil else { return nil }
+        return value.lowercased().precomposedStringWithCanonicalMapping
+    }
+
+    private func override(for url: URL) -> FileExtensionOverride? {
+        Self.normalizedExtension(url.pathExtension).flatMap { extensionOverrides[$0] }
     }
 
     private enum CodingKeys: String, CodingKey {
         case inspectorBehavior, externalViewerBundleIdentifier, editorBehavior, editorBundleIdentifier
         case terminalBundleIdentifier, inspectorWordWrap, inspectorFontSize
+        case externalViewerApplicationPath, editorApplicationPath, extensionOverrides
+        case externalViewerFallback, viewerReadOnlyFallback, editorReadOnlyFallback
     }
 
     public init(from decoder: Decoder) throws {
@@ -325,7 +583,13 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
                   editorBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .editorBundleIdentifier),
                   terminalBundleIdentifier: try values.decodeIfPresent(String.self, forKey: .terminalBundleIdentifier) ?? "com.apple.Terminal",
                   inspectorWordWrap: try values.decodeIfPresent(Bool.self, forKey: .inspectorWordWrap) ?? true,
-                  inspectorFontSize: try values.decodeIfPresent(Double.self, forKey: .inspectorFontSize) ?? 12)
+                  inspectorFontSize: try values.decodeIfPresent(Double.self, forKey: .inspectorFontSize) ?? 12,
+                  externalViewerApplicationPath: try values.decodeIfPresent(String.self, forKey: .externalViewerApplicationPath),
+                  editorApplicationPath: try values.decodeIfPresent(String.self, forKey: .editorApplicationPath),
+                  extensionOverrides: try values.decodeIfPresent([String: FileExtensionOverride].self, forKey: .extensionOverrides) ?? [:],
+                  externalViewerFallback: try values.decodeIfPresent(FileOpenApplication.self, forKey: .externalViewerFallback),
+                  viewerReadOnlyFallback: try values.decodeIfPresent(ReadOnlyFileView.self, forKey: .viewerReadOnlyFallback),
+                  editorReadOnlyFallback: try values.decodeIfPresent(ReadOnlyFileView.self, forKey: .editorReadOnlyFallback))
     }
 }
 
@@ -447,7 +711,7 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
             result.keyboard.bindings = value
             changedKey = .keyBindings
         case .setWorkspaceTheme(let value):
-            guard result.panels.theme != value else {
+            guard result.panels.themeSelection != .builtIn(value) else {
                 return SettingsChange(settings: self, revision: revision, changedKeys: [])
             }
             result.panels.theme = value
@@ -548,7 +812,15 @@ public struct SettingsStore: Sendable {
             }
             do {
                 let document = try JSONDecoder().decode(Document.self, from: data)
-                return SettingsLoadResult(settings: document.settings)
+                let panels = (root["settings"] as? [String: Any])?["panels"] as? [String: Any]
+                let rawPresets = panels?["customThemes"]
+                let savedCount = (rawPresets as? [Any])?.count
+                let skippedPresets = rawPresets != nil && !(rawPresets is NSNull)
+                    && savedCount != document.settings.panels.customThemes.count
+                let diagnostic = skippedPresets
+                    ? String(localized: "Some custom themes could not be loaded.", bundle: .main, comment: "Settings load diagnostic when invalid presets are skipped.")
+                    : nil
+                return SettingsLoadResult(settings: document.settings, diagnostic: diagnostic)
             } catch {
                 return try backupInvalidDocument(diagnostic: String(localized: "The settings document is malformed: \(error.localizedDescription)", bundle: .main, comment: "Settings load diagnostic."))
             }
