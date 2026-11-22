@@ -136,7 +136,7 @@ final class RunningRevocationTests: XCTestCase {
         XCTAssertEqual(uploadQuestions.destinations, ["a.txt"], "upload")
         XCTAssertEqual(row.report?.items.map(\.outcome), [.skipped], "upload")
 
-        // Local: the switch is turned off while the bytes are copied (the progress callback).
+        // Local: the switch is turned off after payload progress and before publication.
         for kind in ["copy", "merge", "pack"] {
             permissions.set(everything)
             let folder = fixture.left.appendingPathComponent(kind, isDirectory: true), out = destination.appendingPathComponent(kind, isDirectory: true)
@@ -154,7 +154,7 @@ final class RunningRevocationTests: XCTestCase {
             let report = await OperationAuthority.$current.withValue(authority()) {
                 await localOperations.perform(operation.withConflictPolicy(.overwrite),
                                               resolveConflict: { questions.answer($0, .skip) },
-                                              progress: { if $0.bytesCopied > 0 { permissions.set(noDestructive) } })
+                                              progress: { if $0.completedBytes > 0 { permissions.set(noDestructive) } })
             }
             let kept = kind == "pack" ? "docs.zip" : "docs/big.bin"
             XCTAssertEqual(read(out.appendingPathComponent(kept)), kind == "pack" ? "OLD ARCHIVE" : "OLD", "\(kind): \(report.items)")
@@ -205,9 +205,9 @@ final class RunningRevocationTests: XCTestCase {
         }
         let sources = ["a", "b", "c"].map { PaneEntryReference.local(fixture.left.appendingPathComponent($0)) }
         let questions = PaneQuestions(), permissions = permissions!, noDestructive = noDestructive
-        // The progress counts the whole operation: b's own bytes have been copied, under the
-        // answer remembered from a, once it is past what a alone accounts for.
-        let copiedWithA = Int64("incoming a".utf8.count), revoked = Flag()
+        // Progress includes the whole operation. Coverage past a means that b has started
+        // under the answer remembered for a, including when b can be cloned.
+        let bytesInA = Int64("incoming a".utf8.count), revoked = Flag()
 
         let report = await OperationAuthority.$current.withValue(authority()) {
             await localOperations.perform(.copy(sources, to: .local(destination)), resolveConflict: { conflict in
@@ -215,14 +215,14 @@ final class RunningRevocationTests: XCTestCase {
                 let answer = questions.answer(conflict, conflict.destination == .local(self.destination.appendingPathComponent("a")) ? .replaceAll : .skip)
                 return answer
             }, progress: { progress in
-                guard progress.currentPath == self.fixture.left.appendingPathComponent("b").path, progress.bytesCopied > copiedWithA,
+                guard progress.currentPath == self.fixture.left.appendingPathComponent("b").path, progress.completedBytes > bytesInA,
                       revoked.set() else { return }
                 XCTAssertEqual(questions.destinations, ["a"], "b was asked about before its copy: the switch was not turned off during its transfer")
                 permissions.set(noDestructive)
             })
         }
 
-        XCTAssertTrue(revoked.isSet, "the switch was never turned off: b's copy reported no bytes of its own")
+        XCTAssertTrue(revoked.isSet, "the switch was never turned off: b's copy reported no payload progress")
         XCTAssertEqual(questions.destinations, ["a", "b", "c"], "b's copy was in flight and is asked for again; c is asked about")
         XCTAssertEqual(["a", "b", "c"].map { read(destination.appendingPathComponent($0)) }, ["incoming a", "old b", "old c"])
         XCTAssertEqual(report.items.map(\.outcome), [.completed, .skipped, .skipped])
