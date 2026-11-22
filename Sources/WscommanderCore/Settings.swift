@@ -699,8 +699,8 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
         case .setPaneColumnLayout(let location, let layout):
             result.paneColumnLayouts.setOverride(layout, for: location)
             changedKey = .paneColumnLayouts
-        case .setDefaultPaneColumnLayout(let location, let layout):
-            result.paneColumnLayouts.setDefault(layout, for: location)
+        case .setDefaultPaneColumnLayout(let layout):
+            result.paneColumnLayouts.setDefault(layout)
             changedKey = .paneColumnLayouts
         case .setShowHiddenFiles(let value):
             guard result.general.showHiddenFiles != value else {
@@ -734,7 +734,7 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
 
 public enum SettingsMutation: Sendable {
     case setPaneColumnLayout(PaneLocation, PaneColumnLayout?)
-    case setDefaultPaneColumnLayout(PaneLocation, PaneColumnLayout)
+    case setDefaultPaneColumnLayout(PaneColumnLayout)
     case setShowHiddenFiles(Bool)
     case setKeyboardPreset(KeyBindingPreset)
     case setBindings([CommandID: [KeyBinding]])

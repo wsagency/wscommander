@@ -64,9 +64,9 @@ final class PaneColumnLayoutTests: XCTestCase {
         XCTAssertEqual(try edit(.setPaneColumnLayout(first, layout)).changedKeys, [.paneColumnLayouts])
         XCTAssertEqual(columns(at: same, pane: "right"), layout)
         XCTAssertNotEqual(columns(at: second), layout)
-        _ = try edit(.setDefaultPaneColumnLayout(first, columns(at: first)))
+        _ = try edit(.setDefaultPaneColumnLayout(columns(at: first)))
         XCTAssertEqual(columns(at: second), layout)
-        XCTAssertEqual(try edit(.setDefaultPaneColumnLayout(first, layout)).changedKeys, [])
+        XCTAssertEqual(try edit(.setDefaultPaneColumnLayout(layout)).changedKeys, [])
         try store.save(settings)
         settings = try store.loadOrBackup().settings
         XCTAssertEqual(columns(at: first), layout)
@@ -76,17 +76,17 @@ final class PaneColumnLayoutTests: XCTestCase {
 
         var nextDefault = PaneColumnLayout(visibleColumns: [.name, .modified])
         nextDefault.setWidth(212, for: .modified)
-        _ = try edit(.setDefaultPaneColumnLayout(second, nextDefault))
+        _ = try edit(.setDefaultPaneColumnLayout(nextDefault))
         XCTAssertEqual(columns(at: first), layout)
         _ = try edit(.setPaneColumnLayout(first, nil))
         XCTAssertEqual(columns(at: first, pane: "right"), nextDefault)
-        _ = try edit(.setDefaultPaneColumnLayout(second, layout))
+        _ = try edit(.setDefaultPaneColumnLayout(layout))
         XCTAssertEqual(columns(at: first), layout)
         try store.save(settings)
         XCTAssertFalse(try store.loadOrBackup().settings.paneColumnLayouts.hasOverride(for: first))
     }
 
-    func testTypedKeysAndIndependentDefaults() throws {
+    func testTypedOverridesAndSharedDefaultAcrossProviders() throws {
         let path = "/path/one.zip"
         let url = URL(fileURLWithPath: path)
         let local = PaneLocation.local(url)
@@ -100,20 +100,25 @@ final class PaneColumnLayoutTests: XCTestCase {
         let remoteLayout = PaneColumnLayout(visibleColumns: [.name, .extension])
         var localLayout = PaneColumnLayout(visibleColumns: [.name, .kind])
         localLayout.setWidth(160, for: .kind)
+        var sharedDefault = PaneColumnLayout(visibleColumns: [.modified, .name, .kind])
+        sharedDefault.setWidth(151, for: .modified)
         var settings = ApplicationSettings.default
         for (location, layout) in [(local, localLayout), (archive, archiveLayout), (remote, remoteLayout)] {
             settings = try settings.applying(.setPaneColumnLayout(location, layout), revision: .init(0)).settings
         }
-        settings = try settings.applying(.setDefaultPaneColumnLayout(archive, archiveLayout), revision: .init(0)).settings
+        settings = try settings.applying(.setDefaultPaneColumnLayout(sharedDefault), revision: .init(0)).settings
         let layouts = settings.paneColumnLayouts
         XCTAssertEqual(layouts.layout(for: local, migrationColumns: [.name]), localLayout)
         XCTAssertEqual(layouts.layout(for: sameArchive, migrationColumns: [.name]), archiveLayout)
         XCTAssertTrue(layouts.hasOverride(for: sameArchive))
-        XCTAssertEqual(layouts.layout(for: anotherArchiveFolder, migrationColumns: [.name]), archiveLayout)
+        XCTAssertEqual(layouts.layout(for: .local(url.deletingLastPathComponent()), migrationColumns: [.name]), sharedDefault)
+        var supportedDefault = sharedDefault
+        supportedDefault.setVisibleColumns([.name, .modified])
+        XCTAssertEqual(layouts.layout(for: anotherArchiveFolder, migrationColumns: [.name]), supportedDefault)
         XCTAssertFalse(layouts.hasOverride(for: anotherArchiveFolder))
         XCTAssertEqual(layouts.layout(for: sameRemote, migrationColumns: [.name]), remoteLayout)
         XCTAssertTrue(layouts.hasOverride(for: sameRemote))
-        XCTAssertEqual(layouts.layout(for: anotherProfile, migrationColumns: [.name]).visibleColumns, [.name])
+        XCTAssertEqual(layouts.layout(for: anotherProfile, migrationColumns: [.name]), supportedDefault)
     }
 
     func testHiddenColumnKeepsItsOrderAndWidthWhenToggled() {

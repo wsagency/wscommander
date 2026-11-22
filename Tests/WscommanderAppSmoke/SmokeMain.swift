@@ -5521,7 +5521,8 @@ private final class AppKitSmoke {
         header.mouseDown(with: down)
     }
 
-    private func dragHeader(in table: NSTableView, from start: CGFloat, to end: CGFloat) throws {
+    private func dragHeader(in table: NSTableView, from start: CGFloat, to end: CGFloat,
+                            duringTracking: (() throws -> Void)? = nil) throws {
         guard let header = table.headerView, let window = table.window else {
             throw smokeFailure("The table header is not attached to a window.")
         }
@@ -5538,6 +5539,25 @@ private final class AppKitSmoke {
         let down = try event(.leftMouseDown, x: start)
         let up = try event(.leftMouseUp, x: end)
         let drags = try (1...3).map { try event(.leftMouseDragged, x: start + (end - start) * CGFloat($0) / 3) }
+        if let duringTracking {
+            var didRun = false
+            var error: Error?
+            let timer = Timer(timeInterval: 0.1, repeats: false) { _ in
+                MainActor.assumeIsolated {
+                    didRun = true
+                    do { try duringTracking() } catch let failure { error = failure }
+                    NSApp.postEvent(up, atStart: true)
+                    NSApp.postEvent(drags[2], atStart: true)
+                }
+            }
+            RunLoop.current.add(timer, forMode: .eventTracking)
+            application.postEvent(drags[0], atStart: true)
+            header.mouseDown(with: down)
+            timer.invalidate()
+            if let error { throw error }
+            guard didRun else { throw smokeFailure("The native header drag did not enter event tracking.") }
+            return
+        }
         application.postEvent(up, atStart: true)
         for drag in drags.reversed() { application.postEvent(drag, atStart: true) }
         header.mouseDown(with: down)
@@ -5665,7 +5685,8 @@ private final class AppKitSmoke {
         try require(visible(in: rightTable) == sharedOrder, "The reset path did not follow a subsequent default change.")
 
         try navigate(left, to: .archive(archiveURL: archiveURL, innerPath: ""))
-        try require(column(.attributes, in: leftTable)?.isHidden == false, "A local default was applied to an archive.")
+        try require(visible(in: leftTable) == sharedOrder && column(.name, in: leftTable)?.width == nameWidth,
+                    "The archive did not inherit the shared default and its preferred width.")
         try navigate(left, to: leftLocation)
         try require(visible(in: leftTable) == sharedOrder && column(.name, in: leftTable)?.width == nameWidth,
                     "Navigating away and back lost the saved layout.")
@@ -5685,6 +5706,59 @@ private final class AppKitSmoke {
         let finalSettings = loaded.paneColumnLayouts.layout(for: leftLocation, migrationColumns: [])
         try require(finalSettings.visibleColumns.map(\.rawValue) == sharedOrder && loaded.panels == coordinator.settings.panels,
                     "Reloaded settings did not retain the saved order and other pane preferences.")
+
+        // AppKit keeps old menu items alive while the pane can finish an asynchronous listing.
+        guard let oldMenu = header.menu else { throw smokeFailure("Missing file-list column menu.") }
+        let staleActions = [PaneColumn.attributes.title, String(localized: "Set as Default"), String(localized: "Reset to Default")]
+        let beforeNavigationEdits = coordinator.revision
+        try navigate(left, to: targetLocation)
+        for title in staleActions {
+            guard let item = oldMenu.item(withTitle: title), let action = item.action else {
+                throw smokeFailure("The old header menu lost its \(title) action.")
+            }
+            application.sendAction(action, to: item.target, from: item)
+        }
+        try require(coordinator.revision == beforeNavigationEdits,
+                    "An old header menu wrote column settings after navigation.")
+
+        guard let sizeColumn = column(.size, in: leftTable) else { throw smokeFailure("Missing Size column.") }
+        let targetSizeWidth = sizeColumn.width
+        try navigate(left, to: leftLocation)
+        let sizeEdge = header.headerRect(ofColumn: leftTable.column(withIdentifier: sizeColumn.identifier)).maxX - 1
+        try dragHeader(in: leftTable, from: sizeEdge, to: sizeEdge + 44) {
+            try navigate(left, to: targetLocation)
+        }
+        try require(sizeColumn.width == targetSizeWidth && coordinator.revision == beforeNavigationEdits,
+                    "A resize in the old folder changed the new folder's displayed width or preferences.")
+
+        let lowPermissionName = "zzz-permission-sort.txt"
+        let highPermissionName = "aaa-permission-sort.txt"
+        for folder in [leftPath, targetPath] {
+            for (name, mode) in [(lowPermissionName, 0o400), (highPermissionName, 0o644)] {
+                let fixture = folder.appendingPathComponent(name)
+                try Data(name.utf8).write(to: fixture)
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: fixture.path)
+            }
+        }
+        try navigate(left, to: leftLocation)
+        try choose(PaneColumn.permissions.title, in: leftTable)
+        left.sort = .permissionsAscending
+
+        func checkPermissionOrder() throws {
+            let expected = [lowPermissionName, highPermissionName]
+            let deadline = Date().addingTimeInterval(4)
+            while Date() < deadline {
+                window.displayIfNeeded()
+                if left.displayedEntries.map(\.name).filter(expected.contains) == expected { return }
+                _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+            }
+            throw smokeFailure("The pane did not sort by Permissions with its current layout.")
+        }
+        try checkPermissionOrder()
+        try navigate(left, to: targetLocation)
+        try require(column(.permissions, in: leftTable)?.isHidden == true && left.sort == .permissionsAscending,
+                    "The target layout changed its column visibility or the pane's sort.")
+        try checkPermissionOrder()
     }
 
     private func awaitListing(_ pane: PaneViewController, after generation: UInt64,

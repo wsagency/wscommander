@@ -63,16 +63,6 @@ private enum PaneColumnLocation: Codable, Hashable, Sendable {
     case archive(filePath: String, nestedMembers: [String], innerPath: String)
     case remote(profileID: String, path: String)
 
-    enum Kind: String, Codable, Sendable { case local, archive, remote }
-
-    var kind: Kind {
-        switch self {
-        case .local: .local
-        case .archive: .archive
-        case .remote: .remote
-        }
-    }
-
     init(_ location: PaneLocation) {
         switch location {
         case .local(let url):
@@ -96,7 +86,7 @@ private enum PaneColumnLocation: Codable, Hashable, Sendable {
 }
 
 public struct PaneColumnLayouts: Codable, Equatable, Sendable {
-    private var defaults: [PaneColumnLocation.Kind: PaneColumnLayout] = [:]
+    private var defaultLayout: PaneColumnLayout?
     private var overrides: [PaneColumnLocation: PaneColumnLayout] = [:]
 
     public init() {}
@@ -104,7 +94,7 @@ public struct PaneColumnLayouts: Codable, Equatable, Sendable {
     public func layout(for location: PaneLocation, migrationColumns: [PaneColumn]) -> PaneColumnLayout {
         let key = PaneColumnLocation(location)
         let available = PaneColumn.available(in: location)
-        guard var layout = overrides[key] ?? defaults[key.kind] else {
+        guard var layout = overrides[key] ?? defaultLayout else {
             return PaneColumnLayout(visibleColumns: migrationColumns.filter { available.contains($0) })
         }
         layout.setVisibleColumns(Set(layout.visibleColumns).intersection(available))
@@ -117,7 +107,7 @@ public struct PaneColumnLayouts: Codable, Equatable, Sendable {
         overrides[PaneColumnLocation(location)] = layout
     }
 
-    mutating func setDefault(_ layout: PaneColumnLayout, for location: PaneLocation) {
-        defaults[PaneColumnLocation(location).kind] = layout
+    mutating func setDefault(_ layout: PaneColumnLayout) {
+        defaultLayout = layout
     }
 }
