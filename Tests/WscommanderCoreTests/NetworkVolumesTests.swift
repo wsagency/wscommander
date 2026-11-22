@@ -70,10 +70,10 @@ final class NetworkVolumesTests: XCTestCase {
                        "smb://192.168.0.128/")
     }
 
-    func testBonjourFriendlyLabelsPreferenceAndSSHDeDuplication() {
+    func testBonjourServiceChoicesKeepBothSSHAndSFTP() {
         let services: Set<BonjourServerProtocol> = [.ftp, .ssh, .sftp, .webdav, .webdavs, .afp, .smb]
         XCTAssertEqual(BonjourServerProtocol.preferredServices(in: services).map(\.displayName),
-                       ["SMB", "AFP", "WebDAV (HTTPS)", "WebDAV", "SFTP", "FTP"])
+                       ["SMB", "AFP", "WebDAV (HTTPS)", "WebDAV", "SFTP", "SSH", "FTP"])
     }
 
     func testNearbyLocalComputerIsMarkedAndSortedLast() {

@@ -1,10 +1,31 @@
 import AppKit
 import WscommanderCore
 
+private struct RemoteAccount: Equatable {
+    let kind: RemoteProtocol
+    let host: String
+    let port: UInt16
+    let username: String
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.kind == rhs.kind && lhs.port == rhs.port && lhs.username.utf8.elementsEqual(rhs.username.utf8) &&
+            ResolvedNearbyService.sameHost(lhs.host, rhs.host)
+    }
+}
+
+extension RemoteConnectionProfile {
+    fileprivate var account: RemoteAccount {
+        RemoteAccount(kind: protocolKind, host: host, port: port, username: username)
+    }
+
+    func matchesAccount(_ other: Self) -> Bool { account == other.account }
+}
+
 @MainActor
 final class RemoteConnectionWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate {
     var onConnect: ((RemoteConnectionProfile, String?, Bool) -> Void)?
     var onDisconnect: (() -> Void)?
+    var onClose: (() -> Void)?
     private let credentialStore: any RemoteCredentialStore
     private let savedProfiles: [RemoteConnectionProfile]
     private let remoteSettings: RemoteSettings
@@ -30,12 +51,14 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     private var plaintextFTPConfirmed = false
     private var credentialLoad: Task<Void, Never>?
     private var passwordIsFromStore = false
+    private var displayedProtocol: RemoteProtocol = .ftp
+    private var previousAccount: RemoteAccount?
     private let sftpNote = NSTextField(wrappingLabelWithString: String(localized: "SFTP host keys are verified against ~/.ssh/known_hosts.", comment: "Security note describing SFTP host key verification."))
     private let validation = NSTextField(labelWithString: "")
     private let saveButton = NSButton(title: String(localized: "Save Profile", comment: "Save or update the remote server profile."), target: nil, action: nil)
 
     init(profiles: [RemoteConnectionProfile], credentialStore: any RemoteCredentialStore = KeychainRemoteCredentialStore(),
-         selectedProfileID: String? = nil, selectDefaultProfile: Bool = true, remoteSettings: RemoteSettings = .init()) {
+         selectedProfileID: String? = nil, address: URL? = nil, remoteSettings: RemoteSettings = .init()) {
         self.savedProfiles = profiles
         self.credentialStore = credentialStore
         self.remoteSettings = remoteSettings
@@ -44,28 +67,49 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         super.init(window: window)
         window.delegate = self
         buildContent()
-        let selected = selectedProfileID ?? (selectDefaultProfile ? savedProfiles.first?.id : nil)
-        if let selected, let index = savedProfiles.firstIndex(where: { $0.id == selected }) {
+        if let address {
+            prefill(address)
+        } else if let selected = selectedProfileID ?? savedProfiles.first?.id,
+                  let index = savedProfiles.firstIndex(where: { $0.id == selected }) {
             saved.selectItem(at: index + 1)
             selectSavedProfile(nil)
         }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-    func prefillNearbyServer(host: String, port: UInt16, protocolKind: BonjourServerProtocol) {
-        saved.selectItem(at: 0)
-        selectSavedProfile(nil)
-        protocolPicker.selectItem(at: protocolKind == .ftp ? 0 : 1)
-        protocolChanged(nil)
-        self.host.stringValue = host
-        self.port.stringValue = String(port)
-        window?.makeFirstResponder(self.host)
+    private func prefill(_ address: URL) {
+        guard let components = URLComponents(url: address, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme, let kind = RemoteProtocol(rawValue: scheme),
+              let server = address.host,
+              let portNumber = UInt16(exactly: components.port ?? (kind == .ftp ? 21 : 22)) else { return }
+        let suppliedUser = components.user
+        let matches = savedProfiles.indices.filter { index in
+            let profile = savedProfiles[index]
+            return profile.protocolKind == kind && profile.port == portNumber &&
+                ResolvedNearbyService.sameHost(profile.host, server) &&
+                (suppliedUser.map { $0.utf8.elementsEqual(profile.username.utf8) } ?? true)
+        }
+        if matches.count == 1, let index = matches.first {
+            saved.selectItem(at: index + 1)
+            selectSavedProfile(nil)
+        } else {
+            protocolPicker.selectItem(at: kind == .ftp ? 0 : 1)
+            protocolChanged(nil)
+        }
+        host.stringValue = server
+        port.stringValue = String(portNumber)
+        if let suppliedUser { username.stringValue = suppliedUser }
+        if !components.path.isEmpty { path.stringValue = components.path }
+        previousAccount = currentAccount
     }
 
     private func buildContent() {
         guard let window, let content = window.contentView else { return }
         saved.addItem(withTitle: String(localized: "New Connection", comment: "Start creating a new remote connection profile."))
-        for profile in savedProfiles { saved.addItem(withTitle: "\(profile.protocolKind.rawValue.uppercased()) · \(profile.username)@\(profile.host)") }
+        for profile in savedProfiles {
+            let title = "\(profile.protocolKind.rawValue.uppercased()) · \(profile.username)@\(profile.host):\(profile.port)"
+            saved.menu?.addItem(NSMenuItem(title: title, action: nil, keyEquivalent: ""))
+        }
         saved.target = self; saved.action = #selector(selectSavedProfile(_:))
         protocolPicker.addItems(withTitles: ["FTP", "SFTP"])
         protocolPicker.selectItem(at: 0)
@@ -184,16 +228,20 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     }
 
     @objc private func protocolChanged(_ sender: Any?) {
-        if sender != nil { accountChanged() }
-        let isFTP = protocolPicker.indexOfSelectedItem == 0
+        let kind = protocolKind
+        let isFTP = kind == .ftp
+        if kind != displayedProtocol {
+            let previousDefaultPort = displayedProtocol == .ftp ? "21" : "22"
+            if port.stringValue == previousDefaultPort { port.stringValue = isFTP ? "21" : "22" }
+            displayedProtocol = kind
+            if sender != nil { accountChanged() }
+        }
         tls.isHidden = !isFTP
         passive.isHidden = !isFTP
         tlsRow?.isHidden = !isFTP
         sftpAuthenticationRow?.isHidden = isFTP
         sftpAuthentication.isHidden = isFTP
         sftpNote.isHidden = isFTP
-        if isFTP && port.stringValue == "22" { port.stringValue = "21" }
-        if !isFTP && port.stringValue == "21" { port.stringValue = "22" }
         updatePasswordVisibility()
         updatePlaintextConfirmationVisibility()
     }
@@ -229,6 +277,9 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     }
 
     private func accountChanged() {
+        let account = currentAccount
+        guard account != previousAccount else { return }
+        previousAccount = account
         credentialLoad?.cancel()
         if passwordIsFromStore { password.stringValue = "" }
         passwordIsFromStore = false
@@ -240,6 +291,8 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         credentialLoad?.cancel()
         password.stringValue = ""
         passwordIsFromStore = false
+        if let window, let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
+        onClose?()
     }
 
     private func updatePlaintextConfirmationVisibility() {
@@ -264,15 +317,17 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         rememberPassword.state = .off
         protocolChanged(nil)
         port.stringValue = String(profile.port)
+        previousAccount = currentAccount
         credentialLoad = Task { [weak self, credentialStore] in
             let stored = try? await credentialStore.password(for: profile.id)
-            guard !Task.isCancelled else { return }
-            self?.password.stringValue = stored ?? ""
-            self?.passwordIsFromStore = stored != nil
+            guard let self, !Task.isCancelled, currentAccount == profile.account else { return }
+            password.stringValue = stored ?? ""
+            passwordIsFromStore = stored != nil
         }
     }
 
     @objc private func connectClicked(_ sender: Any?) {
+        accountChanged()
         guard let profile = makeProfile() else { return }
         guard profile.protocolKind != .ftp || profile.tlsMode != .none || profile.allowsInsecureFTP else {
             validation.stringValue = String(localized: "Plain FTP sends your password and file contents without encryption. Confirm the warning before connecting.", comment: "Security warning shown when connecting with unencrypted FTP.")
@@ -286,7 +341,10 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         connectClicked(sender)
     }
 
-    @objc private func disconnectClicked(_ sender: Any?) { onDisconnect?() }
+    @objc private func disconnectClicked(_ sender: Any?) {
+        validation.stringValue = ""
+        onDisconnect?()
+    }
 
     func showValidation(_ message: String) {
         validation.stringValue = message
@@ -306,24 +364,43 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         }
     }
 
+    private var protocolKind: RemoteProtocol { protocolPicker.indexOfSelectedItem == 0 ? .ftp : .sftp }
+
+    private var currentAccount: RemoteAccount? {
+        let server = host.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = username.stringValue
+        guard !server.isEmpty, !server.hasPrefix("-"), !server.contains(where: \.isWhitespace),
+              !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              user.rangeOfCharacter(from: .controlCharacters) == nil,
+              let portNumber = UInt16(port.stringValue), portNumber > 0 else { return nil }
+        return RemoteAccount(kind: protocolKind, host: server, port: portNumber, username: user)
+    }
+
+    func matchingProfile(in profiles: [RemoteConnectionProfile]) -> RemoteConnectionProfile? {
+        guard let account = currentAccount else { return nil }
+        let matches = profiles.filter { $0.account == account }
+        if saved.indexOfSelectedItem > 0 {
+            let selected = savedProfiles[saved.indexOfSelectedItem - 1]
+            if let chosen = matches.first(where: { $0.id == selected.id }) { return chosen }
+        }
+        return matches.count == 1 ? matches.first : nil
+    }
+
     private func makeProfile() -> RemoteConnectionProfile? {
         validation.stringValue = ""
-        let server = host.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        let user = username.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !server.isEmpty, !server.hasPrefix("-"), !server.contains(where: \.isWhitespace),
-              !user.isEmpty, let portNumber = UInt16(port.stringValue), portNumber > 0 else {
+        guard let account = currentAccount else {
             validation.stringValue = String(localized: "Enter a host, username, and valid port.", comment: "Validation error for missing or invalid remote connection details."); return nil
         }
-        let kind: RemoteProtocol = protocolPicker.indexOfSelectedItem == 0 ? .ftp : .sftp
+        let kind = account.kind
         let sftpMethod: SFTPAuthenticationMethod = sftpAuthentication.indexOfSelectedItem == 1 ? .password : .keyOrAgent
         if kind == .sftp, sftpMethod == .password, password.stringValue.isEmpty {
             validation.stringValue = String(localized: "Enter a password for SFTP password authentication.", comment: "Validation error when password-based SFTP has no password."); return nil
         }
         let mode: RemoteTLSMode = switch tls.indexOfSelectedItem { case 1: .explicit; case 2: .implicit; default: .none }
-        let existing = savedProfiles.first { $0.host == server && $0.username == user && $0.port == portNumber && $0.protocolKind == kind }
+        let existing = matchingProfile(in: savedProfiles)
         let confirmedForCurrentConnection = insecureFTPConfirmation.state == .on && plaintextFTPConfirmed
-        return RemoteConnectionProfile(id: existing?.id ?? UUID().uuidString, host: server, port: portNumber,
-                                       username: user, protocolKind: kind, sftpAuthentication: sftpMethod,
+        return RemoteConnectionProfile(id: existing?.id ?? UUID().uuidString, host: account.host, port: account.port,
+                                       username: account.username, protocolKind: kind, sftpAuthentication: sftpMethod,
                                        initialPath: path.stringValue, passive: passive.state == .on,
                                        tlsMode: kind == .ftp ? mode : .none,
                                        allowsInsecureFTP: kind == .ftp && mode == .none && confirmedForCurrentConnection)

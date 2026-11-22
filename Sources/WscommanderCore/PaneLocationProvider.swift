@@ -443,17 +443,22 @@ public actor RemotePaneSessionRegistry {
     /// else: the profile's state and session are the later one's.
     public func connect(profileID: String, profile: RemoteConnectionProfile,
                         factory: @escaping RemotePaneLocationProvider.FileSystemFactory) async throws {
+        try Task.checkCancellation()
         // A session that is there, or that a lookup is creating, is other work's: the listing
         // goes through it. One that was there before this Connect stays when the listing fails.
         if !disconnectedProfiles.contains(profileID), sessions[profileID] != nil || creations[profileID] != nil {
             let hadSession = sessions[profileID] != nil
-            let session = try await session(profileID: profileID, profile: profile, factory: factory)
+            guard let session = try await session(profileID: profileID, profile: profile, factory: factory) as? RemotePaneSession else {
+                throw Self.disconnectedError
+            }
             do {
                 _ = try await session.list(path: profile.initialPath)
             } catch {
-                if !hadSession, let made = session as? RemotePaneSession { await connectFailed(profileID: profileID, session: made, error: error) }
+                if !hadSession { await connectFailed(profileID: profileID, session: session, error: error) }
                 throw error
             }
+            try Task.checkCancellation()
+            guard sessions[profileID] === session else { throw Self.disconnectedError }
             return
         }
         nextConnectID += 1
@@ -464,11 +469,13 @@ public actor RemotePaneSessionRegistry {
         states[profileID] = .connecting
         var made: RemotePaneSession?
         do {
-            let session = RemotePaneSession(try await factory(profile))
+            let session = RemotePaneSession(try await factory(profile), profile: profile)
             made = session
+            try Task.checkCancellation()
             guard connecting[profileID]?.id == attempt else { throw Self.disconnectedError }
             connecting[profileID]?.session = session
             _ = try await session.list(path: profile.initialPath)
+            try Task.checkCancellation()
             guard connecting[profileID]?.id == attempt else { throw Self.disconnectedError }
             connecting[profileID] = nil
             disconnectedProfiles.remove(profileID)
@@ -477,7 +484,7 @@ public actor RemotePaneSessionRegistry {
         } catch {
             if connecting[profileID]?.id == attempt {
                 connecting[profileID] = nil
-                states[profileID] = .failed(error.localizedDescription)
+                states[profileID] = error is CancellationError ? .disconnected : .failed(error.localizedDescription)
             }
             made?.invalidate()
             await made?.closeWhenIdle()
@@ -526,7 +533,7 @@ public actor RemotePaneSessionRegistry {
             await fileSystem.disconnect()
             return session
         }
-        let session = RemotePaneSession(fileSystem)
+        let session = RemotePaneSession(fileSystem, profile: profile)
         sessions[profileID] = session
         states[profileID] = .connected
         return session
@@ -536,6 +543,24 @@ public actor RemotePaneSessionRegistry {
         creations[profileID].flatMap { creationWaiters[$0.id]?.count } ?? 0
     }
     public func disconnect(profileID: String) async {
+        let session = invalidate(profileID: profileID)
+        await session?.closeWhenIdle()
+    }
+
+    public func connectedProfile(profileID: String) -> (profile: RemoteConnectionProfile, generationID: UUID)? {
+        guard let session = sessions[profileID] else { return nil }
+        return (session.profile, session.generationID)
+    }
+
+    /// A confirmation applies only to the session that was connected when it was shown.
+    public func disconnect(profileID: String, expectedGeneration: UUID) async -> Bool {
+        guard !Task.isCancelled, sessions[profileID]?.generationID == expectedGeneration else { return false }
+        let session = invalidate(profileID: profileID)
+        await session?.closeWhenIdle()
+        return true
+    }
+
+    private func invalidate(profileID: String) -> RemotePaneSession? {
         // Publish the disconnect before suspending so concurrent listings cannot observe or recreate the old session,
         // and end the session's generation so callers still holding it cannot reopen its transport.
         let session = sessions.removeValue(forKey: profileID)
@@ -545,7 +570,7 @@ public actor RemotePaneSessionRegistry {
         states[profileID] = .disconnected
         disconnectedProfiles.insert(profileID)
         disconnectEpochs[profileID, default: 0] += 1
-        await session?.closeWhenIdle()
+        return session
     }
     static var disconnectedError: RemoteFileSystemError {
         .connectionLost(String(localized: "Remote location disconnected.", bundle: .main, comment: "Remote session error after an explicit disconnect."))
@@ -559,13 +584,18 @@ public actor RemotePaneSessionRegistry {
 /// reconnect a profile the user disconnected. After `invalidate()` every call fails with
 /// "Remote location disconnected."; calls already running finish before the transport is closed.
 final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
+    let generationID = UUID()
+    let profile: RemoteConnectionProfile
     private let fileSystem: any RemoteFileSystem
     private let lock = NSLock()
     private var invalidated = false
     private var runningCalls = 0
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
 
-    init(_ fileSystem: any RemoteFileSystem) { self.fileSystem = fileSystem }
+    init(_ fileSystem: any RemoteFileSystem, profile: RemoteConnectionProfile) {
+        self.fileSystem = fileSystem
+        self.profile = profile
+    }
 
     func list(path: String) async throws -> [RemoteEntry] {
         try await admitted { try await self.fileSystem.list(path: path) }

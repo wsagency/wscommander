@@ -435,5 +435,6 @@ final class NetworkVolumesWindowController: NSWindowController, NSWindowDelegate
         refreshTask?.cancel()
         actionTask?.cancel()
         onClose?()
+        if let window, let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
     }
 }

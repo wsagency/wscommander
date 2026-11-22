@@ -5,8 +5,9 @@ import WscommanderCore
 func runNetworkVolumesSmoke(home: URL) throws {
     let root = home.appendingPathComponent("NetworkVolumes", isDirectory: true)
     let team = root.appendingPathComponent("Team", isDirectory: true)
+    let photos = root.appendingPathComponent("Photos", isDirectory: true)
     let archiveFolder = root.appendingPathComponent("archive-source", isDirectory: true)
-    for folder in [team, archiveFolder] {
+    for folder in [team, photos, archiveFolder] {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
     }
     try Data("fixture".utf8).write(to: archiveFolder.appendingPathComponent("entry.txt"))
@@ -15,12 +16,14 @@ func runNetworkVolumesSmoke(home: URL) throws {
     let profileStore = RemoteProfileStore(fileURL: home.appendingPathComponent("Library/Application Support/Wscommander/remote-profiles.json"))
     let sftp = RemoteConnectionProfile(id: "volumes-sftp", host: "NAS.example.", port: 2222, username: "ssh-user",
                                        protocolKind: .sftp, initialPath: "/home/ssh-user")
+    let ssh = RemoteConnectionProfile(id: "volumes-ssh", host: "nas.example", port: 22, username: "ssh-user",
+                                      protocolKind: .sftp)
     let ftp = RemoteConnectionProfile(id: "volumes-ftp", host: "nas.example", username: "ftp-user", protocolKind: .ftp)
-    try profileStore.save([ftp, sftp])
+    try profileStore.save([ftp, sftp, ssh])
 
     let teamVolume = NetworkVolumeInfo(name: "Team", url: team, serverURL: URL(string: "smb://nas.example/Team"), protocolName: "SMB")
     let otherVolumes = [
-        NetworkVolumeInfo(name: "Photos", url: root.appendingPathComponent("Photos", isDirectory: true),
+        NetworkVolumeInfo(name: "Photos", url: photos,
                           serverURL: URL(string: "afp://Media._afpovertcp._tcp.local/Photos"), protocolName: "AFP"),
         NetworkVolumeInfo(name: "Builds", url: root.appendingPathComponent("Builds", isDirectory: true),
                           serverURL: nil, protocolName: "NFS"),
@@ -30,11 +33,13 @@ func runNetworkVolumesSmoke(home: URL) throws {
                           serverURL: URL(string: "smb://nas.example:1445/Other"), protocolName: "SMB")
     ]
     let mounts = NetworkMountTableFixture()
+    let delayedMount = NetworkMountGate()
+    defer { delayedMount.release([]) }
     var browsers: [NetworkVolumesBonjourFixture] = []
     var mountRequests: [NetworkServerAddress] = []
     var unmountAttempts = 0
     let app = AppDelegate()
-    app.remoteCredentials = SmokeInjectedCredentialStore(password: nil)
+    app.remoteCredentials = SmokeInjectedCredentialStore(password: "fixture-saved-password")
     app.remoteFileSystemFactory = { _ in SmokeRemoteFileSystem() }
     app.networkNearbyBrowserFactory = {
         let browser = NetworkVolumesBonjourFixture()
@@ -45,11 +50,13 @@ func runNetworkVolumesSmoke(home: URL) throws {
     app.networkVolumeMountOperation = { address, interactive in
         try expect(interactive, "Connecting did not hand authentication to macOS.")
         mountRequests.append(address)
+        if address.url.host == "late.example" { return await delayedMount.wait() }
         if address.url.path == "/" { throw NetworkVolumeError.notFound(code: ENOENT) }
+        mounts.replace(with: [teamVolume] + otherVolumes)
+        if address.url.path == "/Single" { return [team] }
         try expect(address.url.absoluteString == "smb://user@nas.example/Team" && address.passwordWasIgnored,
                    "The mount call did not receive the sanitized manual share address.")
-        mounts.replace(with: [teamVolume] + otherVolumes)
-        return [team, otherVolumes[0].url]
+        return [team, photos]
     }
     app.networkVolumeUnmountOperation = { url in
         try expect(url == team, "Disconnect targeted a different mounted share.")
@@ -67,7 +74,7 @@ func runNetworkVolumesSmoke(home: URL) throws {
     let right = app.rightPane!
     let archive = PaneLocation.archive(archiveURL: archiveURL, innerPath: "")
     right.goToLocation(archive)
-    try waitForSmokeCondition("The archive pane did not load.") { right.navigation.location == archive }
+    try waitForSmokeCondition("The archive pane did not load.") { right.navigation.location == archive && !right.isListingInProgress }
     let browser = try openVolumes(from: right, side: "right", in: app)
     guard let discovery = browsers.first else { throw smokeError("The volume window did not use the injected browser.") }
     let connected: NSTableView = try control("network-volumes-connected", in: browser)
@@ -91,7 +98,7 @@ func runNetworkVolumesSmoke(home: URL) throws {
                "A discovery failure did not offer a manual connection path.")
     discovery.isUnavailable = false
     try click("network-volumes-browse", in: browser)
-    try expect(discovery.starts == 2 && nearby.numberOfRows == 6 && mountRequests.isEmpty,
+    try expect(discovery.starts == 2 && nearby.numberOfRows == 7 && mountRequests.isEmpty,
                "Browsing did not list injected advertisements without starting a connection.")
     try select("Offline", column: "server", in: nearby)
     try click("network-volumes-connect", in: browser)
@@ -111,15 +118,36 @@ func runNetworkVolumesSmoke(home: URL) throws {
         throw smokeError("The SMB connection did not use the existing window as a sheet.")
     }
     try expect(mountRequests.map(\.url.absoluteString) == ["smb://nas.example/"], "NetFS did not receive a share-free server address.")
+    ViewChangeTurn.automation { right.selectEntry(named: "archive-source") }
+    try expect(right.previewProvenance.isPausedByAutomation, "Automation did not pause the origin pane's preview.")
     left.onActivate?()
     sheet.addressField.stringValue = "smb://user:ignored@nas.example/Team"
     sheet.validateAddress()
     try expect(sheet.parsedAddress?.url.password == nil, "The manual share address retained an embedded password.")
     sheet.connectButton.performClick(nil)
-    try waitForSmokeCondition("The manual SMB share did not open in the archive pane or refresh the mount list.") {
-        app.networkConnectionWindowController == nil && right.navigation.location == .local(team) && connected.numberOfRows == 5
+    let picker = try waitForVolumePicker(in: sheet)
+    try waitForSmokeCondition("All volumes did not appear in Connected while the choice was pending.") {
+        connected.numberOfRows == 5
     }
-    try expect(left.navigation.location != .local(team), "The successful connection targeted the pane made active after opening the window.")
+    try expect(picker.itemTitles.suffix(2) == ["Team", "Photos"] && !sheet.connectButton.isEnabled && right.navigation.location == archive,
+               "The mount did not offer both named volumes before changing the pane.")
+    picker.selectItem(withTitle: "Photos")
+    try sendAction(picker)
+    sheet.connectButton.performClick(nil)
+    try waitForSmokeCondition("The selected second volume did not finish listing in the original pane.") {
+        app.networkConnectionWindowController == nil && right.navigation.location == .local(photos) && !right.isListingInProgress
+    }
+    try expect(left.navigation.location != .local(photos) && app.activePane === left && !right.previewProvenance.isPausedByAutomation,
+               "The mounted volume lost the originating pane or the user's preview provenance.")
+    let cancelChoice = try connectAddress("smb://user:ignored@nas.example/Team", in: browser, app: app)
+    _ = try waitForVolumePicker(in: cancelChoice)
+    cancelChoice.cancelButton.performClick(nil)
+    try expect(app.networkConnectionWindowController == nil && connected.numberOfRows == 5 && right.navigation.location == .local(photos),
+               "Cancelling the choice opened a volume or hid mounted shares.")
+    _ = try connectAddress("smb://nas.example/Single", in: browser, app: app)
+    try waitForSmokeCondition("A single volume did not open directly in the originating pane.") {
+        app.networkConnectionWindowController == nil && right.navigation.location == .local(team) && !right.isListingInProgress
+    }
     try waitForSmokeCondition("The discovered SMB row did not match the mounted share by host and port.") {
         rowValue("volumes", in: nearby, row: rowIndex("SMB", column: "protocol", server: "Storage", in: nearby)) == "Team"
     }
@@ -133,11 +161,11 @@ func runNetworkVolumesSmoke(home: URL) throws {
     try waitForSmokeCondition("WebDAV did not open the editable server address.") {
         app.networkConnectionWindowController?.addressField.stringValue == "https://nas.example/"
     }
-    try expect(mountRequests.count == 2, "A WebDAV advertisement started mounting before the path was confirmed.")
+    try expect(mountRequests.count == 4, "A WebDAV advertisement started mounting before the path was confirmed.")
     app.networkConnectionWindowController?.cancelButton.performClick(nil)
     try waitForSmokeCondition("The WebDAV sheet did not close.") { app.networkConnectionWindowController == nil }
 
-    for (type, profile) in [("SFTP", sftp), ("FTP", ftp)] {
+    for (type, profile) in [("SFTP", sftp), ("SSH", ssh), ("FTP", ftp)] {
         try select(type, column: "protocol", in: nearby)
         try click("network-volumes-connect", in: browser)
         let title = String(localized: "Connect to Remote Server")
@@ -150,17 +178,52 @@ func runNetworkVolumesSmoke(home: URL) throws {
         let username: NSTextField = try control("remote-username", in: remote)
         let host: NSTextField = try control("remote-host", in: remote)
         let port: NSTextField = try control("remote-port", in: remote)
-        try expect(username.stringValue == profile.username && host.stringValue == profile.host && port.stringValue == String(profile.port),
+        try expect(username.stringValue == profile.username && host.stringValue == "nas.example" && port.stringValue == String(profile.port),
                    "The discovered \(type) endpoint did not reuse the matching saved profile.")
+        _ = ViewChangeTurn.automation { right.selectEntries(named: []) }
+        try expect(right.previewProvenance.isPausedByAutomation, "The remote connect fixture did not start with preview paused.")
+        let previousListing = right.listingSnapshot.generation
         try click("remote-connect", in: remote)
         let location = PaneLocation.remote(profileID: profile.id, path: profile.initialPath)
         try waitForSmokeCondition("The \(type) profile did not become an actionable connected row.") {
-            right.navigation.location == location && rowIndex(type, column: "protocol", in: connected) >= 0
+            right.navigation.location == location && right.listingSnapshot.generation > previousListing && !right.isListingInProgress
         }
+        try expect(!right.previewProvenance.isPausedByAutomation && !right.previewProvenance.selectionIsFromAutomation,
+                   "The deferred \(type) listing did not inherit the user-initiated connection.")
         remote.close()
     }
+    try waitForSmokeCondition("The SSH and SFTP rows did not match their separate ports.") {
+        rowValue("volumes", in: nearby, row: rowIndex("SSH", column: "protocol", server: "Storage", in: nearby)) == ssh.username &&
+            rowValue("volumes", in: nearby, row: rowIndex("SFTP", column: "protocol", server: "Storage", in: nearby)) == "ssh-user · /home/ssh-user"
+    }
+    try profileStore.upsert(RemoteConnectionProfile(id: "volumes-sftp-alternate", host: sftp.host, port: sftp.port,
+                                                   username: "alternate-user", protocolKind: .sftp, initialPath: "/alternate"))
+    try checkManualRemoteForms(in: browser, app: app, pane: right, connected: connected)
     let reopened = try openVolumes(from: right, side: "right", in: app)
     try expect(reopened === browser, "The remote pane opened a second Network Volumes window.")
+    try select("FTP", column: "protocol", in: connected)
+    try click("network-volumes-disconnect", in: browser)
+    try waitForSmokeCondition("The first FTP disconnect confirmation did not open.") { browser.attachedSheet != nil }
+    app.disconnectRemote()
+    try waitForSmokeCondition("The first FTP session did not disconnect.") { right.currentConnectionState == .disconnected }
+    var reconnectResult: Result<Void, Error>?
+    Task {
+        do {
+            try await right.router.remote.connect(profileID: ftp.id)
+            right.refresh()
+            reconnectResult = .success(())
+        } catch { reconnectResult = .failure(error) }
+    }
+    try waitForSmokeCondition("The FTP replacement did not finish connecting.") { reconnectResult != nil }
+    try reconnectResult?.get()
+    try waitForSmokeCondition("The FTP pane did not list its replacement connection.") {
+        right.currentConnectionState == .connected && !right.isListingInProgress
+    }
+    try answerDisconnect(in: browser, confirm: true)
+    try waitForSmokeCondition("The old confirmation did not detect the replaced FTP session.") {
+        actionStatus.stringValue == String(localized: "The remote session changed. Select it again to disconnect.") &&
+            rowIndex("FTP", column: "protocol", in: connected) >= 0 && right.currentConnectionState == .connected
+    }
     try select("FTP", column: "protocol", in: connected)
     try click("network-volumes-disconnect", in: browser)
     try answerDisconnect(in: browser, confirm: true)
@@ -202,11 +265,181 @@ func runNetworkVolumesSmoke(home: URL) throws {
     mounts.replace(with: [])
     try click("network-volumes-refresh", in: localBrowser)
     try waitForSmokeCondition("Refresh did not reflect external mount removal.") { localConnected.numberOfRows == 1 }
-    print("SMOKE NETWORK ASSERT PASS: pane menu, connected mounts and remotes, Bonjour matching, share selection fallback, refresh, and confirmed disconnect")
+
+    _ = try connectAddress("smb://late.example/share", in: localBrowser, app: app)
+    try waitForSmokeCondition("The mount did not reach the gate before swapping panes.") { delayedMount.isPending }
+    try expect(app.commandDispatcher.invoke("pane.swap"), "Could not swap panes during a pending mount.")
+    let swapped = (left.navigationRequestID, right.navigationRequestID)
+    delayedMount.release([team])
+    try waitForSmokeCondition("The mount after a pane swap did not finish.") { app.networkConnectionWindowController == nil }
+    try expect(swapped == (left.navigationRequestID, right.navigationRequestID), "The old mount redirected a pane after its tab was swapped.")
+
+    let closingChoice = try connectAddress("smb://user:ignored@nas.example/Team", in: localBrowser, app: app)
+    let closingPicker = try waitForVolumePicker(in: closingChoice)
+    let beforeClose = right.navigationRequestID
+    localBrowser.close()
+    try expect(app.networkVolumesWindowController == nil && app.networkConnectionWindowController == nil,
+               "Closing Network Volumes retained the mounted-volume choice.")
+    closingPicker.selectItem(withTitle: "Team")
+    try sendAction(closingPicker)
+    try sendAction(closingChoice.connectButton)
+    try expect(right.navigationRequestID == beforeClose, "A dismissed mount choice could still navigate.")
+
+    for closesWorkspace in [false, true] {
+        let mountingBrowser = try openVolumes(from: right, side: "right", in: app)
+        _ = try connectAddress("smb://late.example/share", in: mountingBrowser, app: app)
+        try waitForSmokeCondition("The mount did not reach the gate before closing.") { delayedMount.isPending }
+        let origin = right.navigation.location
+        let request = right.navigationRequestID
+        if closesWorkspace { app.window.performClose(nil) } else { mountingBrowser.close() }
+        try expect(app.networkVolumesWindowController == nil && app.networkConnectionWindowController == nil,
+                   "Closing the window left a mount sheet running.")
+        delayedMount.release([team])
+        try waitForSmokeCondition("The late mount did not observe cancellation.") { delayedMount.wasCancelled == true }
+        try expect(right.navigation.location == origin && right.navigationRequestID == request,
+                   "The cancelled mount started navigation on a closed window's behalf.")
+    }
+    try expect(!app.window.isVisible, "The workspace did not close.")
+    try checkSavedCredentialEdits()
+    print("SMOKE NETWORK ASSERT PASS: named mounts, pane swaps and close, endpoint matching, exact disconnect and replacement, URL prefill, and preview provenance")
+}
+
+@MainActor
+private func connectAddress(_ address: String, in browser: NSWindow, app: AppDelegate) throws -> NetworkConnectionWindowController {
+    try click("network-volumes-address", in: browser)
+    guard let sheet = app.networkConnectionWindowController else { throw smokeError("The address sheet did not open.") }
+    sheet.addressField.stringValue = address
+    sheet.validateAddress()
+    try expect(sheet.connectButton.isEnabled && sheet.parsedAddress?.url.password == nil,
+               "The test address was rejected or carried a URL password into the connection.")
+    sheet.connectButton.performClick(nil)
+    return sheet
+}
+
+@MainActor
+private func waitForVolumePicker(in sheet: NetworkConnectionWindowController) throws -> NSPopUpButton {
+    guard let window = sheet.window else { throw smokeError("The connected-volume choice lost its window.") }
+    let picker: NSPopUpButton = try control("network-mounted-volume", in: window)
+    try waitForSmokeCondition("The mounted-volume picker did not become visible.") { !picker.isHiddenOrHasHiddenAncestor }
+    return picker
+}
+
+@MainActor
+private func checkManualRemoteForms(in browser: NSWindow, app: AppDelegate, pane: PaneViewController,
+                                    connected: NSTableView) throws {
+    func openForm(_ address: String) throws -> NSWindow {
+        _ = try connectAddress(address, in: browser, app: app)
+        let title = String(localized: "Connect to Remote Server")
+        try waitForSmokeCondition("The URL did not open the remote form.") {
+            NSApp.windows.contains { $0.title == title && $0.isVisible }
+        }
+        guard let form = NSApp.windows.first(where: { $0.title == title && $0.isVisible }) else {
+            throw smokeError("The remote form closed unexpectedly.")
+        }
+        return form
+    }
+
+    for (address, user, path, hasSavedProfile) in [
+        ("sftp://other-user:ignored@nas.example:2222/desired%20files/", "other-user", "/desired files/", false),
+        ("sftp://ssh-user:ignored@nas.example:2222/explicit", "ssh-user", "/explicit", true),
+        ("ftp://ftp-user:ignored@nas.example/manual%20ftp", "ftp-user", "/manual ftp", true),
+        ("sftp://ssh-user@nas.example:2222/", "ssh-user", "/", true)
+    ] {
+        let form = try openForm(address)
+        let username: NSTextField = try control("remote-username", in: form)
+        let initialPath: NSTextField = try control("remote-initial-path", in: form)
+        let profiles: NSPopUpButton = try control("remote-profile-picker", in: form)
+        let password: NSSecureTextField = try control("remote-password", in: form)
+        try expect(username.stringValue == user && initialPath.stringValue == path && (profiles.indexOfSelectedItem > 0) == hasSavedProfile,
+                   "The manual URL did not preserve the supplied account and path or selected an unrelated profile.")
+        if hasSavedProfile {
+            try waitForSmokeCondition("The exact saved account's credential did not load.") { password.stringValue == "fixture-saved-password" }
+        } else {
+            try click("remote-disconnect", in: form)
+            let validation: NSTextField = try control("remote-validation", in: form)
+            try expect(validation.stringValue == String(localized: "No connected session matches this server and account.") &&
+                       password.stringValue.isEmpty && form.attachedSheet == nil && pane.currentConnectionState == .connected,
+                       "An unmatched URL loaded a credential or targeted the originating pane's previous session.")
+        }
+        form.close()
+    }
+
+    let form = try openForm("sftp://ssh-user@nas.example:22/")
+    try click("remote-disconnect", in: form)
+    try answerDisconnect(in: form, confirm: false)
+    try waitForSmokeCondition("Cancelling the form confirmation did not leave the matching session connected.") {
+        form.attachedSheet == nil && rowIndex("ssh-user", column: "name", in: connected) >= 0
+    }
+    try click("remote-disconnect", in: form)
+    try answerDisconnect(in: form, confirm: true)
+    try waitForSmokeCondition("The form did not disconnect the exact matching server port and account.") {
+        rowIndex("ssh-user", column: "name", in: connected) == -1
+    }
+    try expect(pane.currentConnectionState == .connected && rowIndex("FTP", column: "protocol", in: connected) >= 0 &&
+               rowIndex("ssh-user · /home/ssh-user", column: "name", in: connected) >= 0,
+               "The form disconnected a session at another endpoint.")
+    form.close()
+}
+
+@MainActor
+private func checkSavedCredentialEdits() throws {
+    let credentials = NetworkCredentialGate()
+    defer { credentials.release(nil) }
+    let profile = RemoteConnectionProfile(host: "nas.example", port: 21, username: "test-user", protocolKind: .sftp,
+                                          sftpAuthentication: .password)
+    let controller = RemoteConnectionWindowController(profiles: [profile], credentialStore: credentials)
+    guard let form = controller.window else { throw smokeError("The saved credentials form did not open.") }
+    controller.showWindow(nil)
+    defer { controller.close() }
+    let password: NSSecureTextField = try control("remote-password", in: form)
+    let protocolPicker: NSPopUpButton = try control("remote-protocol-picker", in: form)
+    let profiles: NSPopUpButton = try control("remote-profile-picker", in: form)
+    let host: NSTextField = try control("remote-host", in: form)
+    let port: NSTextField = try control("remote-port", in: form)
+    let user: NSTextField = try control("remote-username", in: form)
+    try waitForSmokeCondition("No credential read started for the saved profile.") { credentials.isPending }
+    try sendAction(protocolPicker)
+    credentials.release("fixture-only")
+    try waitForSmokeCondition("Selecting the already-active protocol cancelled the saved password read.") { password.stringValue == "fixture-only" }
+    try sendAction(protocolPicker)
+    try expect(password.stringValue == "fixture-only" && port.stringValue == "21",
+               "Selecting the active protocol cleared its credential or changed its saved port.")
+
+    func loadSavedPassword() throws {
+        try sendAction(profiles)
+        try waitForSmokeCondition("No replacement credential read started.") { credentials.isPending }
+        credentials.release("fixture-only")
+        try waitForSmokeCondition("The saved credential did not load.") { password.stringValue == "fixture-only" }
+    }
+
+    for (field, value) in [(host, "other.example"), (port, "2222"), (user, "other-user")] {
+        field.stringValue = value
+        controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: field))
+        try expect(password.stringValue.isEmpty, "Editing the remote account left its old saved password in the form.")
+        try loadSavedPassword()
+    }
+    protocolPicker.selectItem(at: 0)
+    try sendAction(protocolPicker)
+    try expect(password.stringValue.isEmpty, "Switching protocols left the previous credential in the form.")
+
+    try sendAction(profiles)
+    try waitForSmokeCondition("No delayed credential read started.") { credentials.isPending }
+    host.stringValue = "other.example"
+    controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: host))
+    credentials.release("fixture-only")
+    try waitForSmokeCondition("Editing an account did not cancel its pending credential read.") { credentials.wasCancelled == true }
+    try expect(password.stringValue.isEmpty, "A previous account's delayed credential filled in the edited form.")
 }
 
 private func expect(_ condition: Bool, _ message: String) throws {
     guard condition else { throw smokeError(message) }
+}
+
+@MainActor
+private func sendAction(_ control: NSControl) throws {
+    guard let action = control.action, NSApp.sendAction(action, to: control.target, from: control) else {
+        throw smokeError("Could not dispatch the network control's action.")
+    }
 }
 
 @MainActor
@@ -279,6 +512,49 @@ private final class NetworkMountTableFixture: @unchecked Sendable {
 }
 
 @MainActor
+private final class NetworkMountGate {
+    private var continuation: CheckedContinuation<[URL], Never>?
+    private(set) var wasCancelled: Bool?
+    var isPending: Bool { continuation != nil }
+
+    func wait() async -> [URL] {
+        wasCancelled = nil
+        let result = await withCheckedContinuation { continuation = $0 }
+        wasCancelled = Task.isCancelled
+        return result
+    }
+
+    func release(_ urls: [URL]) {
+        let pending = continuation
+        continuation = nil
+        pending?.resume(returning: urls)
+    }
+}
+
+@MainActor
+private final class NetworkCredentialGate: RemoteCredentialStore {
+    private var continuation: CheckedContinuation<String?, Never>?
+    private(set) var wasCancelled: Bool?
+    var isPending: Bool { continuation != nil }
+
+    func password(for profileID: String) async throws -> String? {
+        wasCancelled = nil
+        let result = await withCheckedContinuation { continuation = $0 }
+        wasCancelled = Task.isCancelled
+        return result
+    }
+
+    func release(_ password: String?) {
+        let pending = continuation
+        continuation = nil
+        pending?.resume(returning: password)
+    }
+
+    func setPassword(_ password: String, for profileID: String) async throws {}
+    func removePassword(for profileID: String) async throws {}
+}
+
+@MainActor
 private final class NetworkVolumesBonjourFixture: NearbyServiceBrowsing {
     private(set) var starts = 0
     private(set) var stops = 0
@@ -287,7 +563,8 @@ private final class NetworkVolumesBonjourFixture: NearbyServiceBrowsing {
         starts += 1
         if isUnavailable { onUnavailable(); return }
         update([.init(name: "Storage", type: .smb), .init(name: "Media", type: .afp), .init(name: "Storage", type: .webdavs),
-                .init(name: "Storage", type: .sftp), .init(name: "Storage", type: .ftp), .init(name: "Offline", type: .smb)])
+                .init(name: "Storage", type: .sftp), .init(name: "Storage", type: .ssh), .init(name: "Storage", type: .ftp),
+                .init(name: "Offline", type: .smb)])
     }
     func stop() { stops += 1 }
     func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService {

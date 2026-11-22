@@ -11326,9 +11326,8 @@ private func runNetworkConnectSmoke(home: URL) throws {
         nearbyBrowser: fake
     )
     var remoteController: RemoteConnectionWindowController?
-    controller.onRemoteServiceSelected = { type, resolved in
-        let remote = RemoteConnectionWindowController(profiles: [])
-        remote.prefillNearbyServer(host: resolved.host, port: resolved.port, protocolKind: type)
+    controller.onRemoteAddress = { address in
+        let remote = RemoteConnectionWindowController(profiles: [], address: address)
         remoteController = remote
         remote.showWindow(nil)
     }

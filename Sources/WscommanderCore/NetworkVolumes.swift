@@ -382,7 +382,8 @@ public enum BonjourServerProtocol: String, CaseIterable, Sendable {
         case .afp: "AFP"
         case .webdav: "WebDAV"
         case .webdavs: "WebDAV (HTTPS)"
-        case .sftp, .ssh: "SFTP"
+        case .sftp: "SFTP"
+        case .ssh: "SSH"
         case .ftp: "FTP"
         }
     }
@@ -399,11 +400,10 @@ public enum BonjourServerProtocol: String, CaseIterable, Sendable {
     }
 
     public static func preferredServices(in services: Set<Self>) -> [Self] {
-        var seen: Set<String> = []
-        return services.sorted {
+        services.sorted {
             if $0.preferenceRank != $1.preferenceRank { return $0.preferenceRank < $1.preferenceRank }
             return $0.rawValue < $1.rawValue
-        }.filter { seen.insert($0.displayName).inserted }
+        }
     }
 
     public var displayScheme: String {
