@@ -63,6 +63,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let allowsExternal: Bool
     }
     private var fileOpenRequest: FileOpenRequest?
+    private var automaticViewerHandoffID: UUID?
     private var builtInEdit: (url: URL, externalApplication: FileOpenApplication?)?
     private var isTerminating = false
     private var clipboardCutReferences: [PaneEntryReference] = []
@@ -1086,6 +1087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func invalidateFileOpenRequest(from pane: PaneViewController? = nil) {
         if let pane, fileOpenRequest?.pane !== pane { return }
         fileOpenRequest = nil
+        automaticViewerHandoffID = nil
         builtInEdit = nil
     }
 
@@ -1122,8 +1124,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 self?.openViewerFallback(for: url, request: request, excluding: application, after: message)
             }
         } else {
+            let fallback: ((URL) -> Bool)?
+            if request.allowsExternal, preferences.externalViewerFallback != nil || preferences.viewerReadOnlyFallback != nil {
+                fallback = { [weak self] failedURL in
+                    guard let self, self.isCurrentFileOpen(request) else { return false }
+                    self.automaticViewerHandoffID = request.id
+                    self.openViewerFallback(for: failedURL, request: request, excluding: nil, after: nil)
+                    return true
+                }
+            } else {
+                fallback = nil
+            }
             presentInspector(for: url, orderedFileURLs: pane.orderedFileURLs, request: request,
-                             initialView: request.allowsExternal ? nil : .text)
+                             initialView: request.allowsExternal ? nil : .text,
+                             onAutomaticRenderFailure: fallback)
         }
     }
 
@@ -1160,7 +1174,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
-    /// The Lister's automatic-render failure hook can enter this chain for the original local file.
     private func openViewerFallback(for url: URL, request: FileOpenRequest,
                                     excluding attempted: FileOpenApplication?, after message: String?) {
         guard isCurrentFileOpen(request), case .local = request.location else { return }
@@ -1182,18 +1195,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func presentInspector(for url: URL, orderedFileURLs: [URL], request: FileOpenRequest,
-                                  initialView: ReadOnlyFileView? = nil) {
+                                  initialView: ReadOnlyFileView? = nil,
+                                  onAutomaticRenderFailure: ((URL) -> Bool)? = nil) {
         guard isCurrentFileOpen(request) else { return }
+        automaticViewerHandoffID = nil
+        let format: ListerFormat? = initialView.map { $0 == .text ? .text : .hex }
         let controller: FileInspectorWindowController
         if let existing = fileInspectorWindowController {
             controller = existing
-            controller.inspect(url, orderedFileURLs: orderedFileURLs)
+            controller.inspect(url, orderedFileURLs: orderedFileURLs, initialFormat: format,
+                               onAutomaticRenderFailure: onAutomaticRenderFailure)
         } else {
             let viewSettings = settingsCoordinator.settings.viewerEditorTerminal
             controller = FileInspectorWindowController(url: url, orderedFileURLs: orderedFileURLs,
                                                        commandDispatcher: commandDispatcher,
                                                        wordWrap: viewSettings.inspectorWordWrap,
-                                                       fontSize: CGFloat(viewSettings.inspectorFontSize))
+                                                       fontSize: CGFloat(viewSettings.inspectorFontSize),
+                                                       initialFormat: format,
+                                                       onAutomaticRenderFailure: onAutomaticRenderFailure)
             fileInspectorWindowController = controller
         }
         controller.onViewSettingsChanged = { [weak self, weak pane = request.pane] wordWrap, fontSize in
@@ -1209,10 +1228,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         controller.onWillClose = { [weak self] in
             guard let self else { return }
-            if fileOpenRequest?.id == request.id { invalidateFileOpenRequest() }
+            // The Lister closes when it hands off to the fallback application. Keep that request
+            // current so a later launch error can still open the configured read-only view.
+            if automaticViewerHandoffID == request.id {
+                automaticViewerHandoffID = nil
+            } else if fileOpenRequest?.id == request.id {
+                invalidateFileOpenRequest()
+            }
             removeInspectorStaging()
         }
-        if let initialView { controller.setInspectorMode(initialView == .text ? 0 : 1) }
         controller.showWindow(self)
         WindowCentering.center(controller.window, on: window)
         controller.window?.makeKeyAndOrderFront(self)
@@ -1304,7 +1328,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func openInBuiltInEditor(_ url: URL, request: FileOpenRequest, externalApplication: FileOpenApplication?) {
         builtInEdit = (TextEditorCoordinator.key(for: url), externalApplication)
-        textEditors.open(url, parent: window) { [weak self] message in
+        textEditors.open(url, parent: window, onOpenFailure: { [weak self] failedURL, _ in
+            guard let self, self.isCurrentFileOpen(request) else { return true }
+            return self.presentEditorReadOnlyFallback(for: failedURL, request: request)
+        }) { [weak self] message in
             guard let self, self.isCurrentFileOpen(request) else { return }
             request.pane.setStatus(message)
         }

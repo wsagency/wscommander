@@ -19,9 +19,11 @@ enum FileOpenRoutingSmoke {
         let text = directory.appendingPathComponent("ordinary.TXT")
         let binary = directory.appendingPathComponent("sample.BIN")
         let pdf = directory.appendingPathComponent("document.PDF")
+        let brokenImage = directory.appendingPathComponent("broken.png")
         try Data("ordinary text\n".utf8).write(to: text)
         try Data([0, 1, 2, 0xff]).write(to: binary)
         try Data("%PDF-1.4\n".utf8).write(to: pdf)
+        try Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x81]).write(to: brokenImage)
 
         func update(_ change: (inout ViewerEditorTerminalSettings) -> Void) throws {
             var settings = app.settingsCoordinator.settings
@@ -172,7 +174,60 @@ enum FileOpenRoutingSmoke {
         closeLister()
         recording.completeOpenWithApplication = nil
 
-        try update { $0.defaultEditor = $0.defaultViewer }
+        try update {
+            $0.defaultViewer = .builtIn
+            $0.viewerReadOnlyFallback = .text
+        }
+        try select(brokenImage.lastPathComponent)
+        var finishPreview: ((Error?) -> Void)?
+        recording.completeOpenWithApplication = { _, _, complete in finishPreview = complete }
+        let failedImageStart = recording.requests.count
+        _ = dispatcher.invoke("file.inspect")
+        try wait("automatic Lister failure handing the PNG to Preview") {
+            finishPreview != nil && app.fileInspectorWindowController?.window?.isVisible == false
+        }
+        try check(launches(since: failedImageStart, for: brokenImage) == [FileOpenApplication.previewBundleIdentifier],
+                  "The Lister did not use the configured Preview fallback after image decoding failed.")
+        finishPreview?(rejected)
+        try expectLister(brokenImage.lastPathComponent, mode: 0)
+        try wait("decoded replacement characters in read-only Text") {
+            guard let content = app.fileInspectorWindowController?.window?.contentView,
+                  let textView: NSTextView = find("inspector-text-view", in: content) else { return false }
+            return textView.string.contains("�")
+        }
+        closeLister()
+
+        finishPreview = nil
+        _ = dispatcher.invoke("file.inspect")
+        try wait("an outstanding native Preview handoff") { finishPreview != nil }
+        try select(text.lastPathComponent)
+        _ = dispatcher.invoke("file.inspect")
+        try expectLister(text.lastPathComponent, mode: 0)
+        finishPreview?(rejected)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        try check(app.fileInspectorWindowController?.window?.title.hasSuffix(text.lastPathComponent) == true,
+                  "A stale native Preview handoff replaced a newer Lister request.")
+        closeLister()
+        recording.completeOpenWithApplication = nil
+
+        try update {
+            $0.defaultEditor = .builtIn
+            $0.editorReadOnlyFallback = .hex
+            $0.setOverride(.init(viewer: .builtIn, editor: .builtIn), forExtension: "bin")
+        }
+        try select(binary.lastPathComponent)
+        let builtInEditorStart = recording.requests.count
+        _ = dispatcher.invoke("file.edit")
+        try expectLister(binary.lastPathComponent, mode: 1)
+        try check(mainWindow.attachedSheet == nil && recording.requests.count == builtInEditorStart,
+                  "An unsupported built-in editor read departed from the configured Hex fallback.")
+        closeLister()
+        print("SMOKE ASSERT PASS: native failures use the configured viewer and editor fallbacks")
+
+        try update {
+            $0.defaultViewer = .application(.init(bundleIdentifier: editorID))
+            $0.defaultEditor = $0.defaultViewer
+        }
         try select(text.lastPathComponent, origin: .automation)
         left.userRequestedPreview()
         let automationStart = recording.requests.count
