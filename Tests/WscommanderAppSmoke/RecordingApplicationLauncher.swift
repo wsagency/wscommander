@@ -10,10 +10,12 @@ final class RecordingApplicationLauncher: ExternalApplicationLaunching {
                              script: String, appURL: URL, commandURL: URL)
     }
     private(set) var requests: [Request] = []
+    var completeOpenWithApplication: (([URL], URL, @escaping (Error?) -> Void) -> Void)?
 
     func open(_ urls: [URL], withApplicationAt appURL: URL, completion: @escaping (Error?) -> Void) {
         requests.append(.openWithApplication(urls: urls, appURL: appURL))
-        completion(nil)
+        if let completeOpenWithApplication { completeOpenWithApplication(urls, appURL, completion) }
+        else { completion(nil) }
     }
 
     func open(_ url: URL) -> Bool {

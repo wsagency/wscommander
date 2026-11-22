@@ -83,6 +83,13 @@ final class SettingsCoordinator {
         let change = try settings.applying(mutation, revision: revision)
         return try commit(change)
     }
+
+    func updateWorkspaceThemes(_ update: (inout PanelSettings) -> Void) throws {
+        var updated = settings
+        update(&updated.panels)
+        try replace(with: updated, changedKeys: [.workspaceTheme])
+    }
+
     func recordRecentCommand(_ id: CommandID) {
         var updated = settings
         let recent = ([id] + updated.keyboard.recentCommands.filter { $0 != id }).prefix(20)
@@ -109,7 +116,7 @@ final class SettingsCoordinator {
     func resetToDefaults() throws -> SettingsChange {
         try replace(with: .default,
                     changedKeys: [.showHiddenFiles, .keyboardPreset, .keyBindings, .recentCommands, .startupLocations,
-                                  .confirmations, .quickSearchMode, .panels, .workspaceTheme, .operations, .viewerEditorTerminal,
+                                  .confirmations, .quickSearchMode, .paneColumnLayouts, .panels, .workspaceTheme, .operations, .viewerEditorTerminal,
                                   .remote, .logging, .automation])
     }
 
