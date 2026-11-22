@@ -8968,23 +8968,27 @@ private extension AppKitSmoke {
         }
         return nil
     }
+    private var workspaceThemeMenu: NSMenu? {
+        application.mainMenu?.items.compactMap(\.submenu).flatMap(\.items)
+            .first { ($0.representedObject as? String) == "view.themeMenu" }?.submenu
+    }
+
     private func verifyWorkspaceThemes(window: NSWindow, pane: PaneViewController, table: NSTableView,
                                        choice: NSPopUpButton) -> String? {
-        let themes = WorkspaceTheme.allCases
-        guard let menu = application.mainMenu?.items.compactMap(\.submenu).flatMap(\.items)
-            .first(where: { ($0.representedObject as? String) == "view.themeMenu" })?.submenu,
-              choice.numberOfItems == themes.count,
+        guard let menu = workspaceThemeMenu,
+              choice.itemArray.compactMap({ $0.representedObject as? WorkspaceThemeSelection }).count == WorkspaceTheme.allCases.count,
               let content = window.contentView else { return "The workspace theme switchers are missing." }
         let selection = table.selectedRowIndexes
         let generation = pane.listingSnapshot.generation
         let settingsFile = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             .appendingPathComponent("Library/Application Support/Wscommander/settings.json")
-        for (index, theme) in themes.enumerated() {
-            guard let option = menu.items.first(where: { ($0.representedObject as? String) == theme.rawValue }),
+        for theme in WorkspaceTheme.allCases {
+            let expected = WorkspaceThemeSelection.builtIn(theme)
+            guard let option = menu.items.first(where: { $0.representedObject as? WorkspaceThemeSelection == expected }),
                   let action = option.action,
                   application.sendAction(action, to: option.target, from: option),
-                  option.state == .on, menu.items.filter({ $0.state == .on }).count == 1,
-                  choice.indexOfSelectedItem == index else {
+                  menu.items.filter({ $0.state == .on }).compactMap({ $0.representedObject as? WorkspaceThemeSelection }) == [expected],
+                  choice.selectedItem?.representedObject as? WorkspaceThemeSelection == expected else {
                 return "Theme menu and Settings did not agree for \(theme.rawValue)."
             }
             guard (try? SettingsStore(url: settingsFile).loadOrBackup().settings.panels.theme) == theme,
@@ -8994,7 +8998,7 @@ private extension AppKitSmoke {
                   table.selectedRowIndexes == selection, pane.listingSnapshot.generation == generation else {
                 return "Theme \(theme.rawValue) failed to apply, persist, or preserve the pane."
             }
-            if let palette = theme.palette, table.backgroundColor != palette.list {
+            if let listColor = WorkspaceAppearance(theme: theme).palette.list, table.backgroundColor != listColor {
                 return "Theme \(theme.rawValue) did not update the file list palette."
             }
             let glass = findView(content, identifier: "workspace-glass-controls", as: NSView.self)
@@ -9016,6 +9020,159 @@ private extension AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: all workspace themes switch live, preserve the pane, and persist")
         return nil
+    }
+
+    private func verifyCustomWorkspaceThemes(settingsWindow: NSWindow, mainWindow: NSWindow, content: NSView,
+                                             panes: [PaneViewController], table: NSTableView, choice: NSPopUpButton) throws {
+        func control<T: NSView>(_ id: String, in root: NSView, as type: T.Type) throws -> T {
+            guard let result = findView(root, identifier: id, as: type), !(result.accessibilityLabel() ?? "").isEmpty else {
+                throw smokeFailure("Theme control \(id) is missing or has no accessibility label.")
+            }
+            return result
+        }
+        func editor(opening button: NSButton) throws -> NSView {
+            button.performClick(nil)
+            try waitForSmokeCondition("The theme editor sheet did not open.") { settingsWindow.attachedSheet?.contentView != nil }
+            guard let sheet = settingsWindow.attachedSheet?.contentView else { throw smokeFailure("Missing theme editor content.") }
+            return sheet
+        }
+        func choose(_ target: WorkspaceThemeSelection, in menu: NSMenu) throws {
+            guard let item = menu.items.first(where: { $0.representedObject as? WorkspaceThemeSelection == target }) else {
+                throw smokeFailure("A theme was missing from its switcher.")
+            }
+            menu.performActionForItem(at: menu.index(of: item))
+            guard appDelegate.settingsCoordinator.settings.panels.themeSelection == target else {
+                throw smokeFailure("A theme switcher did not apply the chosen theme.")
+            }
+        }
+        let newTheme = try control("settings-theme-new", in: content, as: NSButton.self)
+        let editTheme = try control("settings-theme-edit", in: content, as: NSButton.self)
+        let removeTheme = try control("settings-theme-remove", in: content, as: NSButton.self)
+        guard let menu = workspaceThemeMenu, let popupMenu = choice.menu,
+              panes.count == 2, !editTheme.isEnabled, !removeTheme.isEnabled,
+              let marker = rowIndex(named: "left-marker.txt", in: table),
+              let project = rowIndex(named: "Projects", in: table) else {
+            throw smokeFailure("The theme switchers or selection fixtures are missing.")
+        }
+        let right = panes[1]
+        let rightMode = right.viewMode
+        right.setViewMode(.brief)
+        defer { right.setViewMode(rightMode) }
+        guard let brief = findView(right.view, identifier: "pane-right-collection-view", as: NSCollectionView.self),
+              let briefLayout = brief.collectionViewLayout as? NSCollectionViewFlowLayout,
+              let rightEntry = right.displayedEntries.first else {
+            throw smokeFailure("The Brief pane was unavailable for the custom-theme check.")
+        }
+        table.selectRowIndexes(IndexSet(integer: max(project, marker)), byExtendingSelection: false)
+        table.selectRowIndexes(IndexSet(integer: min(project, marker)), byExtendingSelection: true)
+        right.selectEntry(named: rightEntry.name)
+        let generations = panes.map { $0.listingSnapshot.generation }
+        let marks = panes.map { $0.selectedEntries.map(\.id) }
+        let cursors = panes.map { $0.cursorEntry?.id }
+        let settings = appDelegate.settingsCoordinator.settings.panels
+        let store = SettingsStore(url: appDelegate.settingsCoordinator.settingsURL)
+
+        let create = try editor(opening: newTheme)
+        let name = try control("theme-editor-name", in: create, as: NSTextField.self)
+        let base = try control("theme-editor-base", in: create, as: NSPopUpButton.self)
+        let font = try control("theme-editor-font", in: create, as: NSComboBox.self)
+        let size = try control("theme-editor-size", in: create, as: NSTextField.self)
+        let save = try control("theme-editor-save", in: create, as: NSButton.self)
+        save.performClick(nil)
+        guard settingsWindow.attachedSheet != nil, appDelegate.settingsCoordinator.settings.panels == settings,
+              let error = findView(create, identifier: "theme-editor-error", as: NSTextField.self), !error.isHidden else {
+            throw smokeFailure("An empty theme name was accepted.")
+        }
+        name.stringValue = "Studio"
+        base.selectItem(withTitle: WorkspaceTheme.macDark.title)
+        font.stringValue = "Menlo-Regular"
+        size.stringValue = "32"
+        let colors: [(String, UInt32)] = [
+            ("chrome", 0x212631), ("list", 0x192231), ("alternate", 0x202834), ("text", 0xFFEEDD), ("accent", 0x77AAFF)
+        ]
+        for (role, value) in colors {
+            let inherit = try control("theme-editor-inherit-\(role)", in: create, as: NSButton.self)
+            let well = try control("theme-editor-color-\(role)", in: create, as: NSColorWell.self)
+            inherit.performClick(nil)
+            guard well.isEnabled else { throw smokeFailure("The \(role) color override did not enable its color well.") }
+            well.color = WorkspacePalette.color(value)
+        }
+        save.performClick(nil)
+        try waitForSmokeCondition("Saving a custom theme did not close the editor.") { settingsWindow.attachedSheet == nil }
+        mainWindow.contentView?.layoutSubtreeIfNeeded()
+        guard let preset = appDelegate.settingsCoordinator.settings.panels.selectedCustomTheme,
+              preset.name == "Studio", preset.base == .macDark, preset.fontName == "Menlo-Regular", preset.fontSize == 32,
+              preset.colors == WorkspaceThemeColors(chrome: 0x212631, list: 0x192231, alternate: 0x202834, text: 0xFFEEDD, accent: 0x77AAFF),
+              try store.loadOrBackup().settings.panels.selectedCustomTheme == preset,
+              editTheme.isEnabled, removeTheme.isEnabled else {
+            throw smokeFailure("The custom theme did not persist or become editable after saving.")
+        }
+        guard mainWindow.toolbarStyle == .unified, table.style == .inset, application.appearance?.name == .darkAqua else {
+            throw smokeFailure("The custom theme did not keep its macOS Dark layout.")
+        }
+        mainWindow.contentView?.displayIfNeeded()
+        let renderedColors: [(String, NSColor?, UInt32)] = [
+            ("chrome", mainWindow.contentView?.layer?.backgroundColor.flatMap(NSColor.init(cgColor:)), 0x212631),
+            ("Full background", table.backgroundColor, 0x192231),
+            ("Brief background", brief.backgroundColors.first, 0x192231),
+            ("alternate row", (table.rowView(atRow: 1, makeIfNecessary: true) as? PaletteTableRowView)?.fillColor, 0x202834)
+        ]
+        for (role, color, rgb) in renderedColors where color.flatMap(WorkspacePalette.rgb) != rgb {
+            throw smokeFailure("The custom theme did not render the \(role) color.")
+        }
+        guard briefLayout.itemSize.height == table.rowHeight,
+              let cell = table.view(atColumn: 0, row: marker, makeIfNecessary: true) as? NSTableCellView,
+              let label = cell.textField, label.font?.fontName == "Menlo-Regular", label.font?.pointSize == 32,
+              label.textColor == WorkspacePalette.color(0xFFEEDD), table.rowHeight >= label.fittingSize.height else {
+            throw smokeFailure("The custom theme did not render its large font or size both file lists to fit it.")
+        }
+        let custom = WorkspaceThemeSelection.custom(preset.id)
+        try choose(.builtIn(.original), in: menu)
+        try choose(custom, in: popupMenu)
+        try choose(.builtIn(.originalDark), in: menu)
+        try choose(custom, in: menu)
+
+        let edit = try editor(opening: editTheme)
+        let editName = try control("theme-editor-name", in: edit, as: NSTextField.self)
+        let editBase = try control("theme-editor-base", in: edit, as: NSPopUpButton.self)
+        let editAccent = try control("theme-editor-inherit-accent", in: edit, as: NSButton.self)
+        let editSave = try control("theme-editor-save", in: edit, as: NSButton.self)
+        editName.stringValue = "Studio Glass"
+        editName.currentEditor()?.string = editName.stringValue
+        editBase.selectItem(withTitle: WorkspaceTheme.glassSystem.title)
+        editAccent.performClick(nil)
+        editSave.performClick(nil)
+        try waitForSmokeCondition("Saving an edited theme did not close the editor.") { settingsWindow.attachedSheet == nil }
+        let edited = try store.loadOrBackup().settings.panels.selectedCustomTheme
+        guard edited?.id == preset.id, edited?.name == "Studio Glass", edited?.base == .glassSystem, edited?.colors.accent == nil,
+              application.appearance == nil, mainWindow.titlebarSeparatorStyle == .none,
+              let mainContent = mainWindow.contentView,
+              findView(mainContent, identifier: "workspace-glass-controls", as: NSView.self) != nil,
+              menu.items.first(where: { $0.representedObject as? WorkspaceThemeSelection == custom })?.title == "Studio Glass",
+              choice.selectedItem?.title == "Studio Glass" else {
+            throw smokeFailure("Editing the selected preset did not update both switchers or preserve the Glass base.")
+        }
+        removeTheme.performClick(nil)
+        try waitForSmokeCondition("Removing a theme did not ask for confirmation.") { settingsWindow.attachedSheet?.contentView != nil }
+        guard let confirmation = settingsWindow.attachedSheet?.contentView else { throw smokeFailure("Missing theme removal sheet.") }
+        try control("settings-theme-confirm-remove", in: confirmation, as: NSButton.self).performClick(nil)
+        try waitForSmokeCondition("The custom theme was not removed.") {
+            settingsWindow.attachedSheet == nil && appDelegate.settingsCoordinator.settings.panels.customThemes.isEmpty
+        }
+        guard appDelegate.settingsCoordinator.settings.panels.themeSelection == .builtIn(.glassSystem),
+              !menu.items.contains(where: { $0.representedObject as? WorkspaceThemeSelection == custom }),
+              !choice.itemArray.contains(where: { $0.representedObject as? WorkspaceThemeSelection == custom }) else {
+            throw smokeFailure("Removing the active preset did not return to its built-in base.")
+        }
+        try choose(.builtIn(.original), in: menu)
+        guard try store.loadOrBackup().settings.panels == settings,
+              panes.allSatisfy({ !$0.isListingInProgress }),
+              panes.map({ $0.listingSnapshot.generation }) == generations,
+              panes.map({ $0.selectedEntries.map(\.id) }) == marks,
+              panes.map({ $0.cursorEntry?.id }) == cursors else {
+            throw smokeFailure("The theme settings workflow changed unrelated panel preferences, listings, cursors, or selections.")
+        }
+        print("SMOKE ASSERT PASS: Settings creates, edits and removes persisted themes and both switchers apply them live")
     }
 
     private func verifyMCPConfigurationPreview(window: NSWindow, content: NSView, tabs: NSTabView) throws {
@@ -9093,6 +9250,12 @@ private extension AppKitSmoke {
         if let failure = verifyWorkspaceThemes(window: window, pane: pane, table: table, choice: themeChoice) {
             settingsWindow.close()
             return failure
+        }
+        do { try verifyCustomWorkspaceThemes(settingsWindow: settingsWindow, mainWindow: window, content: content,
+                                            panes: panes, table: table, choice: themeChoice) }
+        catch {
+            settingsWindow.close()
+            return error.localizedDescription
         }
         density.selectItem(at: 0)
         guard let densityAction = density.action,

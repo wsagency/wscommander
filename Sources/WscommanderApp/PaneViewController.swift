@@ -281,40 +281,54 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
-        let themeChanged = panelSettings.theme != panels.theme
+        let previous = panelSettings
         panelSettings = panels
         self.quickSearchMode = quickSearchMode
-        guard isViewLoaded else { return }
-        if themeChanged { updateThemeChrome() }
-        pathField.font = .systemFont(ofSize: CGFloat(panelSettings.fontSize), weight: .regular)
-        updatePresentation()
-        updateVisibleRows()
+        guard isViewLoaded, previous != panels else { return }
+        if previous.workspaceAppearance != panels.workspaceAppearance || previous.fontSize != panels.fontSize {
+            updateThemeChrome()
+        }
+        if previous.directoriesFirst != panels.directoriesFirst || previous.sortCaseSensitive != panels.sortCaseSensitive ||
+            previous.columns(forPaneID: paneID) != panels.columns(forPaneID: paneID) {
+            updatePresentation()
+            updateVisibleRows()
+        } else {
+            refreshAppearancePreservingSelection()
+            if previous.sizeFormat != panels.sizeFormat { updateStatus() }
+        }
     }
 
-    func applyTheme(_ theme: WorkspaceTheme) {
-        guard panelSettings.theme != theme else { return }
-        panelSettings.theme = theme
-        guard isViewLoaded else { return }
-        updateThemeChrome()
+    private func refreshAppearancePreservingSelection() {
         let selection = currentSelectedIndexes
+        let cursor = currentCursorIndex
         isUpdatingCollectionSelection = true
         defer { isUpdatingCollectionSelection = false }
-        refreshFullPresentation()
-        refreshCollectionPresentation()
+        let snapshot = presentationSnapshot()
+        fullPresentation.render(snapshot)
+        collectionPresentation.render(snapshot)
         if usesCollectionPresentation {
             collectionPresentation.applySelection(selection)
-        } else {
-            table.selectRowIndexes(selection, byExtendingSelection: false)
+        } else if table.selectedRowIndexes != selection || table.selectedRow != cursor {
+            // In Full mode the most recently selected row can be anywhere in the marked rows.
+            if cursor >= 0, selection.contains(cursor) {
+                let lastSelection = IndexSet(integer: cursor)
+                table.selectRowIndexes(selection.subtracting(lastSelection), byExtendingSelection: false)
+                table.selectRowIndexes(lastSelection, byExtendingSelection: true)
+            } else {
+                table.selectRowIndexes(selection, byExtendingSelection: false)
+            }
         }
     }
 
     private func updateThemeChrome() {
-        let theme = panelSettings.theme
-        (view as? PaneRootView)?.theme = theme
-        headerHeightConstraint?.constant = theme.usesNativeStyle ? 36 : 28
-        filterWidthConstraint?.constant = theme.usesNativeStyle ? 130 : 180
-        status.textColor = theme.palette?.text ?? .secondaryLabelColor
-        tabStripAdapter.applyTheme(theme)
+        let appearance = panelSettings.workspaceAppearance
+        let native = appearance.theme.usesNativeStyle
+        (view as? PaneRootView)?.workspaceAppearance = appearance
+        pathField.font = .systemFont(ofSize: CGFloat(min(max(panelSettings.fontSize, 8), 32)))
+        headerHeightConstraint?.constant = max(native ? 36 : 28, pathField.intrinsicContentSize.height + 4)
+        filterWidthConstraint?.constant = native ? 130 : 180
+        status.textColor = appearance.palette.text ?? .secondaryLabelColor
+        tabStripAdapter.applyTheme(appearance.theme)
     }
 
     private var headerHeightConstraint: NSLayoutConstraint?
@@ -327,7 +341,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         case .regular: base = 20
         case .comfortable: base = 24
         }
-        return base + (panelSettings.theme.usesNativeStyle ? 3 : 0)
+        // A compact row reserves two points for padding. Keep the density differences for taller fonts.
+        let extraFontHeight = max(0, PaneTypography(panelSettings).lineHeight + 2 - 18)
+        let nativePadding: CGFloat = panelSettings.theme.usesNativeStyle ? 3 : 0
+        return base + extraFontHeight + nativePadding
     }
     private func presentationSnapshot() -> PanePresentationSnapshot {
         PanePresentationSnapshot(paneID: paneID, location: navigation.location,
@@ -359,6 +376,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     override func loadView() {
         let root = PaneRootView()
+        root.wantsLayer = true
         root.onEffectiveAppearanceChanged = { [weak self] in
             self?.table.headerView?.needsDisplay = true
             self?.table.headerView?.displayIfNeeded()
@@ -369,7 +387,6 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         pathField.setAccessibilityIdentifier("pane-\(paneID)-path")
         pathField.setAccessibilityLabel(String(localized: "Pane path"))
         pathField.setAccessibilityHelp(String(localized: "Enter a folder path and press Return"))
-        pathField.font = .systemFont(ofSize: CGFloat(panelSettings.fontSize), weight: .regular)
         pathField.cell?.lineBreakMode = .byTruncatingHead
         pathField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         pathField.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
@@ -1708,13 +1725,12 @@ private extension PaneConnectionState {
 
 @MainActor
 private final class PaneRootView: AppearanceAwareBackgroundView {
-    var theme: WorkspaceTheme = .original {
-        didSet { background = theme.palette?.chrome ?? .windowBackgroundColor }
+    var workspaceAppearance = WorkspaceAppearance() {
+        didSet { background = workspaceAppearance.palette.chrome ?? .windowBackgroundColor }
     }
     var onEffectiveAppearanceChanged: (() -> Void)?
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
         onEffectiveAppearanceChanged?()
     }
     var isActivePane = false {
@@ -1724,9 +1740,10 @@ private final class PaneRootView: AppearanceAwareBackgroundView {
     override func updateLayer() {
         super.updateLayer()
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.cornerRadius = theme.usesNativeStyle ? 8 : 3
-            layer?.borderWidth = theme.usesNativeStyle ? (isActivePane ? 1 : 0) : (isActivePane ? 2 : 1)
-            let accent = theme.palette?.accent ?? .controlAccentColor
+            let native = workspaceAppearance.theme.usesNativeStyle
+            layer?.cornerRadius = native ? 8 : 3
+            layer?.borderWidth = native ? (isActivePane ? 1 : 0) : (isActivePane ? 2 : 1)
+            let accent = workspaceAppearance.palette.accent ?? .controlAccentColor
             layer?.borderColor = (isActivePane ? accent : NSColor.separatorColor).cgColor
         }
     }

@@ -292,6 +292,63 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertTrue(same.changedKeys.isEmpty)
         XCTAssertEqual(same.revision, changed.revision)
     }
+
+    func testCustomWorkspaceThemesRoundTripAndRemoveToBase() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SettingsStore(url: directory.appendingPathComponent("settings.json"))
+        let panels = PanelSettings(fontName: "Helvetica", fontSize: 15, rowDensity: .compact, dateFormat: .iso8601,
+                                   iconsEnabled: false, directoriesFirst: false, sortCaseSensitive: true,
+                                   leftColumns: [.name, .kind], rightColumns: [.name, .permissions], theme: .macDark)
+        var settings = ApplicationSettings(panels: panels)
+        var studio = CustomWorkspaceTheme(name: "Studio", base: .macDark,
+                                          colors: WorkspaceThemeColors(chrome: 0x181818, list: 0x000000,
+                                                                       alternate: 0x202020, text: 0xFFFFFF, accent: 0x3399FF),
+                                          fontName: "Menlo", fontSize: 32)
+        let system = CustomWorkspaceTheme(name: "Sustav", base: .original, fontName: "system", fontSize: 12.5)
+        settings.panels.saveCustomTheme(studio)
+        settings.panels.saveCustomTheme(system)
+        settings.panels.selectTheme(.custom(studio.id))
+        try store.save(settings)
+
+        let loaded = try store.loadOrBackup()
+        XCTAssertNil(loaded.diagnostic)
+        XCTAssertEqual(loaded.settings, settings)
+        XCTAssertEqual(loaded.settings.panels.selectedCustomTheme, studio)
+        let switched = try loaded.settings.applying(.setWorkspaceTheme(.macDark), revision: SettingsRevision(1))
+        XCTAssertEqual(switched.settings.panels.themeSelection, .builtIn(.macDark))
+        XCTAssertEqual(switched.changedKeys, [.workspaceTheme])
+        XCTAssertEqual(switched.settings.panels.customThemes, [studio, system])
+
+        var edited = loaded.settings
+        studio.name = "Renamed Studio"
+        studio.colors.accent = nil
+        edited.panels.saveCustomTheme(studio)
+        edited.panels.removeCustomTheme(id: system.id)
+        XCTAssertEqual(edited.panels.customThemes, [studio])
+        XCTAssertEqual(edited.panels.selectedCustomTheme, studio)
+        edited.panels.removeCustomTheme(id: studio.id)
+        XCTAssertEqual(edited.panels, panels)
+    }
+
+    func testLegacyThemeIDsAndDanglingPresetReferencesLoadWithBuiltInFallback() throws {
+        let decoder = JSONDecoder()
+        for theme in [WorkspaceTheme.original, .macDark, .glassLight, .dracula] {
+            let legacy = Data(#"{"theme":"\#(theme.rawValue)","fontSize":15,"rowDensity":"comfortable","iconsEnabled":false}"#.utf8)
+            let loaded = try decoder.decode(PanelSettings.self, from: legacy)
+            XCTAssertEqual(loaded.themeSelection, .builtIn(theme))
+            XCTAssertTrue(loaded.customThemes.isEmpty)
+            XCTAssertEqual(loaded.fontSize, 15)
+            XCTAssertEqual(loaded.rowDensity, .comfortable)
+            XCTAssertFalse(loaded.iconsEnabled)
+        }
+        let missingPreset = Data(#"{"theme":"originalDark","selectedCustomThemeID":"\#(UUID().uuidString)","customThemes":[],"fontSize":15}"#.utf8)
+        let loaded = try decoder.decode(PanelSettings.self, from: missingPreset)
+        XCTAssertEqual(loaded.themeSelection, .builtIn(.originalDark))
+        XCTAssertEqual(loaded.fontSize, 15)
+        XCTAssertNil(loaded.selectedCustomTheme)
+    }
+
     func testColumnAvailabilityDependsOnLocationKind() {
         let local = PaneColumn.available(in: .local(URL(fileURLWithPath: "/tmp")))
         let archive = PaneColumn.available(in: .archive(archiveURL: URL(fileURLWithPath: "/tmp/a.zip"), innerPath: ""))

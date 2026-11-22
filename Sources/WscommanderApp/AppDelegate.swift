@@ -356,12 +356,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             rightPane.refresh()
             persistWorkspace()
         }
-        if changed.contains(.panels) || changed.contains(.quickSearchMode) {
+        if changed.contains(.workspaceTheme) { applyWorkspaceTheme() }
+        if !changed.isDisjoint(with: [.panels, .quickSearchMode, .workspaceTheme]) {
             let current = settingsCoordinator.settings
             leftPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
             rightPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
         }
-        if changed.contains(.workspaceTheme) { applyWorkspaceTheme() }
         if changed.contains(.showHiddenFiles) || changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
             refreshCommandSurfaces()
         }
@@ -2252,44 +2252,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let main = commandMenuBuilder.buildMainMenu()
         commandMenuBuilder.menuItem(for: "navigation.hotlistMenu")?.submenu =
             hotlistMenuController.makeMenu(dispatcher: commandDispatcher)
-        if let themeMenu = commandMenuBuilder.menuItem(for: "view.themeMenu")?.submenu {
-            for theme in WorkspaceTheme.allCases {
-                if theme == .macSystem || theme == .glassSystem || theme == .commanderClassic {
-                    themeMenu.addItem(.separator())
-                }
-                let item = NSMenuItem(title: theme.title, action: #selector(chooseWorkspaceTheme(_:)), keyEquivalent: "")
-                item.target = self
-                item.representedObject = theme.rawValue
-                themeMenu.addItem(item)
-            }
-        }
         refreshWorkspaceThemeMenu()
         NSApplication.shared.mainMenu = main
     }
 
     @objc private func chooseWorkspaceTheme(_ item: NSMenuItem) {
-        guard let rawValue = item.representedObject as? String,
-              let theme = WorkspaceTheme(rawValue: rawValue) else { return }
-        do { try settingsCoordinator.update(.setWorkspaceTheme(theme)) }
+        guard let selection = item.representedObject as? WorkspaceThemeSelection else { return }
+        do { try settingsCoordinator.updateWorkspaceThemes { $0.selectTheme(selection) } }
         catch { activePane.setStatus(error.localizedDescription) }
     }
 
     private func applyWorkspaceTheme() {
-        let theme = settingsCoordinator.settings.panels.theme
-        NSApplication.shared.appearance = theme.appearanceName.flatMap { NSAppearance(named: $0) }
+        let appearance = settingsCoordinator.settings.panels.workspaceAppearance
+        let theme = appearance.theme
+        let app = NSApplication.shared
+        if app.appearance?.name != theme.appearanceName {
+            app.appearance = theme.appearanceName.flatMap { NSAppearance(named: $0) }
+        }
         window.toolbarStyle = theme.usesNativeStyle ? .unified : .automatic
         window.titlebarSeparatorStyle = theme.usesGlass ? .none : .automatic
-        workspaceController.applyTheme(theme)
-        leftPane.applyTheme(theme)
-        rightPane.applyTheme(theme)
+        workspaceController.applyTheme(appearance)
         refreshWorkspaceThemeMenu()
     }
 
     private func refreshWorkspaceThemeMenu() {
-        let current = settingsCoordinator.settings.panels.theme.rawValue
-        for item in commandMenuBuilder.menuItem(for: "view.themeMenu")?.submenu?.items ?? [] {
-            item.state = item.representedObject as? String == current ? .on : .off
-        }
+        commandMenuBuilder.menuItem(for: "view.themeMenu")?.submenu?.items =
+            settingsCoordinator.settings.panels.workspaceThemeMenuItems(target: self, action: #selector(chooseWorkspaceTheme(_:)))
     }
 }
 
