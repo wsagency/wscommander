@@ -2,6 +2,7 @@ import AppKit
 import WscommanderCore
 
 struct OperationProgressDisplay {
+    private let isTransfer: Bool
     let fraction: Double?
     let isIndeterminate: Bool
     let animates: Bool
@@ -10,6 +11,7 @@ struct OperationProgressDisplay {
     let percentageText: String?
 
     init(_ snapshots: [FileOperationProgress], isTransfer: Bool, isActive: Bool) {
+        self.isTransfer = isTransfer
         var completedItems = 0
         var totalItems = 0
         var bytesCopied: Int64 = 0
@@ -55,14 +57,16 @@ struct OperationProgressDisplay {
     }
 
     func rowText(bytesPerSecond: Double?) -> String {
-        let progress = percentageText ?? byteText
-        guard let bytesPerSecond, bytesPerSecond.isFinite else { return progress }
-        let speed = bytesPerSecond < Double(Int64.max) ? Int64(max(0, bytesPerSecond)) : Int64.max
-        let rate = String.localizedStringWithFormat(
-            String(localized: "%@/s"),
-            ByteCountFormatter.string(fromByteCount: speed, countStyle: .file)
-        )
-        return String.localizedStringWithFormat(String(localized: "%1$@ · %2$@"), progress, rate)
+        var parts = [percentageText].compactMap { $0 }
+        if isTransfer { parts.append(byteText) }
+        if let bytesPerSecond, bytesPerSecond.isFinite {
+            let speed = bytesPerSecond < Double(Int64.max) ? Int64(max(0, bytesPerSecond)) : Int64.max
+            parts.append(String.localizedStringWithFormat(
+                String(localized: "%@/s"),
+                ByteCountFormatter.string(fromByteCount: speed, countStyle: .file)
+            ))
+        }
+        return parts.joined(separator: " · ")
     }
 
     private static func clampedFraction(_ completed: Double, _ total: Double) -> Double {

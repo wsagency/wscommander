@@ -1030,7 +1030,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     private func ensureOperationsPanel() {
         guard operationsPanel == nil else { return }
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 780, height: 350), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 806, height: 350), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = String(localized: "Operations")
         panel.isReleasedWhenClosed = false
         panel.delegate = self
@@ -1077,7 +1077,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         for (identifier, title, width) in [
             ("operation-name", String(localized: "Operation"), 240.0),
             ("operation-state", String(localized: "State"), 145.0),
-            ("operation-progress", String(localized: "Progress"), 150.0),
+            ("operation-progress", String(localized: "Progress"), 182.0),
             ("operation-options", String(localized: "Options"), 185.0)
         ] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
