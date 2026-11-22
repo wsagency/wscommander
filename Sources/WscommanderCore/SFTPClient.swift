@@ -82,7 +82,7 @@ public actor SFTPClient: RemoteFileSystem {
 
     /// Lists entries using OPENDIR and READDIR.
     public func list(path: String) async throws -> [RemoteEntry] {
-        await acquireOperation()
+        try await acquireDirectoryOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
         try await ensureInitialized()
@@ -363,7 +363,7 @@ public actor SFTPClient: RemoteFileSystem {
 
     /// Renames a remote path without replacing an existing destination.
     public func rename(from sourcePath: String, to destinationPath: String) async throws {
-        await acquireOperation()
+        try await acquireDirectoryOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
         try await ensureInitialized()
@@ -411,7 +411,7 @@ public actor SFTPClient: RemoteFileSystem {
     /// Whether the server offers `posix-rename@openssh.com`, the only SFTP request that replaces
     /// an existing file in one atomic step.
     public func canRenameReplacingFile() async -> Bool {
-        await acquireOperation()
+        guard (try? await acquireDirectoryOperation()) != nil else { return false }
         defer { releaseOperation() }
         guard (try? await ensureInitialized()) != nil else { return false }
         return supportsPosixRename
@@ -420,7 +420,7 @@ public actor SFTPClient: RemoteFileSystem {
     /// Renames a file onto an existing file with `posix-rename@openssh.com`. Nothing is deleted
     /// first, a folder on either side is refused, and a server without the extension is refused.
     public func renameReplacingFile(from sourcePath: String, to destinationPath: String) async throws {
-        await acquireOperation()
+        try await acquireDirectoryOperation()
         defer { releaseOperation() }
         try Task.checkCancellation()
         try await ensureInitialized()
@@ -878,6 +878,15 @@ public actor SFTPClient: RemoteFileSystem {
     private func allocateRequestID() -> UInt32 {
         defer { nextRequestID &+= 1 }
         return nextRequestID
+    }
+
+    private func acquireDirectoryOperation() async throws {
+        if InteractiveRenameSource.current == nil {
+            await acquireOperation()
+        } else {
+            guard !operationInProgress else { throw InteractiveRenameError.remoteBusy }
+            operationInProgress = true
+        }
     }
 
     private func acquireOperation() async {
