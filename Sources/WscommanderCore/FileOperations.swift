@@ -2075,6 +2075,7 @@ public struct LocalFileOperations: FileOperations {
             let size = Int64(output?.st_size ?? opened.st_size)
             if isSelectedRoot { streamingBuffer.transfer?.expect(size) }
             streamingBuffer.transfer?.credit(size)
+            streamingBuffer.transfer?.flush()
             return CopiedEntry(info: opened, output: created.identity, copiedPayloadSize: size)
         }
         let size = try copyRegularFile(sourceDescriptor: sourceDescriptor, sourceName: sourceName,
