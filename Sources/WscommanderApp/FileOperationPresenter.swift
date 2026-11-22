@@ -1165,12 +1165,15 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         guard let aggregateIndicator else { return }
         let unfinished = rows.filter(\.hasUnfinishedWork)
         let transfers = unfinished.filter { $0.transferKind != nil }
+        let otherOperations = unfinished.filter { $0.transferKind == nil }
+        let hasRunningTransfer = transfers.contains(where: \.isActive)
+        let showsTransferProgress = !transfers.isEmpty && (hasRunningTransfer || !otherOperations.contains(where: \.isActive))
         // Waiting jobs have not measured their sources. Include them once they start so
         // an unmeasured job in the FIFO cannot hide the current file's byte progress.
         let startedTransfers = transfers.filter(\.hasStarted)
-        let progressRows = transfers.isEmpty ? unfinished : (startedTransfers.isEmpty ? transfers : startedTransfers)
-        let display = OperationProgressDisplay(progressRows.map(\.progress), isTransfer: !transfers.isEmpty,
-                                               isActive: transfers.contains(where: \.isActive))
+        let progressRows = showsTransferProgress ? (startedTransfers.isEmpty ? transfers : startedTransfers) : otherOperations
+        let display = OperationProgressDisplay(progressRows.map(\.progress), isTransfer: showsTransferProgress,
+                                               isActive: hasRunningTransfer)
         aggregateLabel?.stringValue = display.detailText
         aggregateIndicator.show(display, allowsAnimation: !isTerminating && operationsPanel?.isVisible == true)
     }
