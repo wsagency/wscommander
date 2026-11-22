@@ -15,6 +15,7 @@ private enum SmokePhase: String {
     case paneInteractions = "pane-interactions"
     case quickFilter = "quick-filter"
     case paneViewModes = "pane-view-modes"
+    case paneColumns = "pane-columns"
     case appIntents = "app-intents"
     case settings = "settings"
     case listerSearch = "lister-search"
@@ -24,6 +25,7 @@ private enum SmokePhase: String {
     case transferControls = "transfer-controls"
     case contextMenu = "context-menu"
     case textEditor = "text-editor"
+    case fileOpenRouting = "file-open-routing"
     case transferConflicts = "transfer-conflicts"
     case transferDestination = "transfer-destination"
     case api = "api"
@@ -158,7 +160,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|transfer-conflicts|api]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|transfer-controls|transfer-destination|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -207,9 +209,11 @@ enum WscommanderAppSmoke {
             setupPhaseStartedAt = Date()
             try runExternalArchiverPaneSmoke(home: home)
             print("SMOKE_SETUP_PHASE_DURATION name=external-archiver seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
-            setupPhaseStartedAt = Date()
-            try runSearchCriteriaSmoke(home: home)
-            print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            if requestedPhase != .paneColumns {
+                setupPhaseStartedAt = Date()
+                try runSearchCriteriaSmoke(home: home)
+                print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+            }
             setupPhaseStartedAt = Date()
             try runWorkspacePersistenceCoordinatorSmoke(home: home)
             try runPaneRestoreFallbackSmoke(home: home)
@@ -2934,6 +2938,23 @@ private final class AppKitSmoke {
             }
             return
         }
+        if requestedPhase == .fileOpenRouting {
+            recordSmokePhase("file-open-routing")
+            timer.invalidate()
+            do {
+                try FileOpenRoutingSmoke.run(app: appDelegate, root: targetPath, archive: archiveURL, remote: remoteProfile)
+            } catch {
+                fail("File routing phase failed: \(error.localizedDescription)", timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: file-open-routing")
+            fflush(stdout)
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
+            return
+        }
         if requestedPhase == .textEditor {
             recordSmokePhase("text-editor")
             guard !isRunningTextEditorSmoke else { return }
@@ -2989,6 +3010,34 @@ private final class AppKitSmoke {
             finishSmokePhase()
             succeeded = true
             print("SMOKE PHASE PASS: lister-search")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
+            return
+        }
+        if requestedPhase == .paneColumns {
+            recordSmokePhase("pane-columns")
+            guard let window = appDelegate.window, let left = appDelegate.leftPane, let right = appDelegate.rightPane,
+                  left.listingSnapshot.generation > 0, right.listingSnapshot.generation > 0,
+                  !left.isListingInProgress, !right.isListingInProgress else { return }
+            isRunningPaneInteractionSmoke = true
+            defer { isRunningPaneInteractionSmoke = false }
+            do {
+                try verifyColumnLayouts(window: window, left: left, right: right)
+            } catch {
+                fail(error.localizedDescription, timer: timer)
+                return
+            }
+            guard let content = window.contentView,
+                  let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+                  verifyMetadataColumnsSmoke(leftPane: left, table: table) else {
+                fail("Rich column values, sorting, or header reordering failed.", timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: pane-columns drag resize and reorder, toggles, cross-pane selection, defaults, reset, and reload")
             fflush(stdout)
             timer.invalidate()
             utilityModalAutomationTimer?.invalidate()
@@ -5471,6 +5520,247 @@ private final class AppKitSmoke {
         application.postEvent(up, atStart: true)
         header.mouseDown(with: down)
     }
+
+    private func dragHeader(in table: NSTableView, from start: CGFloat, to end: CGFloat,
+                            duringTracking: (() throws -> Void)? = nil) throws {
+        guard let header = table.headerView, let window = table.window else {
+            throw smokeFailure("The table header is not attached to a window.")
+        }
+        func event(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            let location = header.convert(NSPoint(x: x, y: header.bounds.midY), to: nil)
+            guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil,
+                                                 eventNumber: 1, clickCount: 1, pressure: 1) else {
+                throw smokeFailure("Could not create a table-header drag event.")
+            }
+            return event
+        }
+        let down = try event(.leftMouseDown, x: start)
+        let up = try event(.leftMouseUp, x: end)
+        let drags = try (1...3).map { try event(.leftMouseDragged, x: start + (end - start) * CGFloat($0) / 3) }
+        if let duringTracking {
+            var didRun = false
+            var error: Error?
+            let timer = Timer(timeInterval: 0.1, repeats: false) { _ in
+                MainActor.assumeIsolated {
+                    didRun = true
+                    do { try duringTracking() } catch let failure { error = failure }
+                    NSApp.postEvent(up, atStart: true)
+                    NSApp.postEvent(drags[2], atStart: true)
+                }
+            }
+            RunLoop.current.add(timer, forMode: .eventTracking)
+            application.postEvent(drags[0], atStart: true)
+            header.mouseDown(with: down)
+            timer.invalidate()
+            if let error { throw error }
+            guard didRun else { throw smokeFailure("The native header drag did not enter event tracking.") }
+            return
+        }
+        application.postEvent(up, atStart: true)
+        for drag in drags.reversed() { application.postEvent(drag, atStart: true) }
+        header.mouseDown(with: down)
+    }
+
+    private func verifyColumnLayouts(window: NSWindow, left: PaneViewController, right: PaneViewController) throws {
+        guard let content = window.contentView,
+              let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+              let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self),
+              let header = leftTable.headerView else { throw smokeFailure("Both Full-view tables are required.") }
+        let coordinator = appDelegate.settingsCoordinator!
+        let originalFrame = window.frame
+        let leftLocation = PaneLocation.local(leftPath)
+        let targetLocation = PaneLocation.local(targetPath)
+
+        func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+            guard condition() else { throw smokeFailure(message) }
+        }
+        func column(_ id: PaneColumn, in table: NSTableView) -> NSTableColumn? {
+            table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(id.rawValue))
+        }
+        func visible(in table: NSTableView) -> [String] {
+            table.tableColumns.filter { !$0.isHidden }.map(\.identifier.rawValue)
+        }
+        func choose(_ title: String, in table: NSTableView) throws {
+            guard let item = table.headerView?.menu?.item(withTitle: title), item.isEnabled, let action = item.action,
+                  application.sendAction(action, to: item.target, from: item) else {
+                throw smokeFailure("Could not invoke the Full-view header action \(title).")
+            }
+        }
+        func navigate(_ pane: PaneViewController, to location: PaneLocation) throws {
+            let generation = pane.listingSnapshot.generation
+            pane.goToLocation(location)
+            try require(awaitListing(pane, after: generation, matching: { $0.location == location }) != nil,
+                        "Could not navigate to the column-layout fixture \(location.displayString).")
+        }
+        func resizeWindow(to width: CGFloat) {
+            var frame = originalFrame
+            frame.size.width = width
+            window.setFrame(frame, display: true)
+            content.layoutSubtreeIfNeeded()
+        }
+        func waitForAttributes(hidden: Bool) throws {
+            let deadline = Date().addingTimeInterval(2)
+            while column(.attributes, in: leftTable)?.isHidden != hidden, Date() < deadline {
+                _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+            }
+            let width = leftTable.enclosingScrollView?.contentView.bounds.width ?? -1
+            try require(column(.attributes, in: leftTable)?.isHidden == hidden,
+                        "Attributes did not become \(hidden ? "hidden" : "visible") at window width \(window.frame.width) and pane width \(width).")
+        }
+        func resize(_ id: PaneColumn, by delta: CGFloat) throws -> CGFloat {
+            guard let column = column(id, in: leftTable), !column.isHidden,
+                  let index = leftTable.tableColumns.firstIndex(of: column) else {
+                throw smokeFailure("Column \(id) is unavailable for resizing.")
+            }
+            let previous = column.width
+            let revision = coordinator.revision.rawValue
+            let edge = header.headerRect(ofColumn: index).maxX - 1
+            try dragHeader(in: leftTable, from: edge, to: edge + delta)
+            try require(abs(column.width - previous - delta) < 3, "Header drag did not resize \(id) by \(delta) points.")
+            try require(coordinator.revision.rawValue == revision + 1, "A multi-event resize must commit exactly once.")
+            return column.width
+        }
+
+        try navigate(right, to: leftLocation)
+        left.selectEntries(named: ["left-marker.txt", "notes.md"])
+        right.selectEntries(named: ["notes.md"])
+        let leftSelection = leftTable.selectedRowIndexes
+        let rightSelection = rightTable.selectedRowIndexes
+        let initialSettings = try Data(contentsOf: coordinator.settingsURL)
+        let initialRevision = coordinator.revision
+        resizeWindow(to: 780)
+        try waitForAttributes(hidden: true)
+        resizeWindow(to: originalFrame.width)
+        try waitForAttributes(hidden: false)
+        try require(coordinator.revision == initialRevision, "A responsive resize produced a settings edit.")
+        let settingsAfterResize = try Data(contentsOf: coordinator.settingsURL)
+        try require(settingsAfterResize == initialSettings, "A responsive resize wrote the settings file.")
+
+        let attributesWidth = try resize(.attributes, by: 25)
+        let sizeIndex = leftTable.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.size.rawValue))
+        let extensionIndex = leftTable.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.extension.rawValue))
+        let reorderRevision = coordinator.revision.rawValue
+        try dragHeader(in: leftTable, from: header.headerRect(ofColumn: sizeIndex).midX,
+                       to: header.headerRect(ofColumn: extensionIndex).minX + 5)
+        let expectedOrder = ["name", "size", "extension", "modified", "attributes"]
+        try require(visible(in: leftTable) == expectedOrder && visible(in: rightTable) == expectedOrder,
+                    "Header drag did not persist the order in both views of the same path.")
+        try require(coordinator.revision.rawValue == reorderRevision + 1, "A reorder must commit exactly once.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        resizeWindow(to: 780)
+        resizeWindow(to: originalFrame.width)
+        try require(column(.attributes, in: leftTable)?.isHidden == true && column(.attributes, in: rightTable)?.isHidden == true,
+                    "Widening brought back explicitly hidden Attributes.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        try require(visible(in: leftTable) == expectedOrder && column(.attributes, in: leftTable)?.width == attributesWidth,
+                    "Toggling Attributes lost its preferred width or position.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        let nameWidth = try resize(.name, by: -35)
+        try require(column(.name, in: rightTable)?.width == nameWidth && leftTable.selectedRowIndexes == leftSelection
+                    && rightTable.selectedRowIndexes == rightSelection, "The shared layout lost a preferred width or selection.")
+
+        try navigate(right, to: targetLocation)
+        try require(visible(in: rightTable) != visible(in: leftTable), "A path override was applied to a different folder.")
+        right.selectEntries(named: ["target-marker.txt"])
+        let targetSelection = rightTable.selectedRowIndexes
+        resizeWindow(to: 780)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        resizeWindow(to: originalFrame.width)
+        let sharedOrder = Array(expectedOrder.dropLast())
+        try require(visible(in: rightTable) == sharedOrder && column(.name, in: rightTable)?.width == nameWidth
+                    && rightTable.selectedRowIndexes == targetSelection, "An inheriting path did not adopt the saved default and keep selection.")
+
+        try choose(PaneColumn.size.title, in: rightTable)
+        try choose(PaneColumn.kind.title, in: leftTable)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        try require(column(.kind, in: rightTable)?.isHidden == true && column(.size, in: rightTable)?.isHidden == true,
+                    "Changing the default replaced an existing path override.")
+        try choose(String(localized: "Reset to Default"), in: rightTable)
+        try require(visible(in: rightTable) == sharedOrder + ["kind"] && rightTable.selectedRowIndexes == targetSelection,
+                    "Reset did not apply the current default while keeping the selection.")
+        try choose(PaneColumn.kind.title, in: leftTable)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        try require(visible(in: rightTable) == sharedOrder, "The reset path did not follow a subsequent default change.")
+
+        try navigate(left, to: .archive(archiveURL: archiveURL, innerPath: ""))
+        try require(visible(in: leftTable) == sharedOrder && column(.name, in: leftTable)?.width == nameWidth,
+                    "The archive did not inherit the shared default and its preferred width.")
+        try navigate(left, to: leftLocation)
+        try require(visible(in: leftTable) == sharedOrder && column(.name, in: leftTable)?.width == nameWidth,
+                    "Navigating away and back lost the saved layout.")
+
+        let loaded = try SettingsCoordinator(url: coordinator.settingsURL).load().settings
+        try require(loaded.paneColumnLayouts.hasOverride(for: leftLocation) && !loaded.paneColumnLayouts.hasOverride(for: targetLocation),
+                    "The settings reload did not distinguish an override from a reset path.")
+        let restored = PaneViewController(paneID: "right", tabLocations: [leftLocation], activeTabIndex: 0,
+                                          sort: .nameAscending, showHidden: false, recents: [], router: left.router)
+        restored.applySettings(panels: loaded.panels, quickSearchMode: loaded.general.quickSearchMode)
+        restored.applyColumnLayouts(loaded.paneColumnLayouts)
+        guard let restoredTable = findView(restored.view, identifier: "right-pane-table", as: CommanderTableView.self) else {
+            throw smokeFailure("The fresh pane did not create a Full-view table.")
+        }
+        try require(column(.name, in: restoredTable)?.width == nameWidth && column(.attributes, in: restoredTable)?.isHidden == true,
+                    "A new pane did not restore the persisted width and visibility.")
+        let finalSettings = loaded.paneColumnLayouts.layout(for: leftLocation, migrationColumns: [])
+        try require(finalSettings.visibleColumns.map(\.rawValue) == sharedOrder && loaded.panels == coordinator.settings.panels,
+                    "Reloaded settings did not retain the saved order and other pane preferences.")
+
+        // AppKit keeps old menu items alive while the pane can finish an asynchronous listing.
+        guard let oldMenu = header.menu else { throw smokeFailure("Missing file-list column menu.") }
+        let staleActions = [PaneColumn.attributes.title, String(localized: "Set as Default"), String(localized: "Reset to Default")]
+        let beforeNavigationEdits = coordinator.revision
+        try navigate(left, to: targetLocation)
+        for title in staleActions {
+            guard let item = oldMenu.item(withTitle: title), let action = item.action else {
+                throw smokeFailure("The old header menu lost its \(title) action.")
+            }
+            application.sendAction(action, to: item.target, from: item)
+        }
+        try require(coordinator.revision == beforeNavigationEdits,
+                    "An old header menu wrote column settings after navigation.")
+
+        guard let sizeColumn = column(.size, in: leftTable) else { throw smokeFailure("Missing Size column.") }
+        let targetSizeWidth = sizeColumn.width
+        try navigate(left, to: leftLocation)
+        let sizeEdge = header.headerRect(ofColumn: leftTable.column(withIdentifier: sizeColumn.identifier)).maxX - 1
+        try dragHeader(in: leftTable, from: sizeEdge, to: sizeEdge + 44) {
+            try navigate(left, to: targetLocation)
+        }
+        try require(sizeColumn.width == targetSizeWidth && coordinator.revision == beforeNavigationEdits,
+                    "A resize in the old folder changed the new folder's displayed width or preferences.")
+
+        let lowPermissionName = "zzz-permission-sort.txt"
+        let highPermissionName = "aaa-permission-sort.txt"
+        for folder in [leftPath, targetPath] {
+            for (name, mode) in [(lowPermissionName, 0o400), (highPermissionName, 0o644)] {
+                let fixture = folder.appendingPathComponent(name)
+                try Data(name.utf8).write(to: fixture)
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: fixture.path)
+            }
+        }
+        try navigate(left, to: leftLocation)
+        try choose(PaneColumn.permissions.title, in: leftTable)
+        left.sort = .permissionsAscending
+
+        func checkPermissionOrder() throws {
+            let expected = [lowPermissionName, highPermissionName]
+            let deadline = Date().addingTimeInterval(4)
+            while Date() < deadline {
+                window.displayIfNeeded()
+                if left.displayedEntries.map(\.name).filter(expected.contains) == expected { return }
+                _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+            }
+            throw smokeFailure("The pane did not sort by Permissions with its current layout.")
+        }
+        try checkPermissionOrder()
+        try navigate(left, to: targetLocation)
+        try require(column(.permissions, in: leftTable)?.isHidden == true && left.sort == .permissionsAscending,
+                    "The target layout changed its column visibility or the pane's sort.")
+        try checkPermissionOrder()
+    }
+
     private func awaitListing(_ pane: PaneViewController, after generation: UInt64,
                               timeout: TimeInterval = 10,
                               matching isReady: @escaping (PaneListingSnapshot) -> Bool) -> PaneListingSnapshot? {
@@ -5912,7 +6202,7 @@ private final class AppKitSmoke {
               pack.keyEquivalent == "\u{F708}", pack.keyEquivalentModifierMask == .option,
               let unpack = findMenuItem(title: "Unpack…", in: application.mainMenu),
               unpack.keyEquivalent == "\u{F70C}", unpack.keyEquivalentModifierMask == .option,
-              let editFile = findMenuItem(title: "Edit Selected Text File", in: application.mainMenu),
+              let editFile = findMenuItem(title: "Edit Selected File", in: application.mainMenu),
               editFile.keyEquivalent == "\u{F707}", editFile.keyEquivalentModifierMask.isEmpty,
               let newText = findMenuItem(title: "New Text File…", in: application.mainMenu),
               newText.keyEquivalent == "\u{F707}", newText.keyEquivalentModifierMask == .shift,
@@ -6044,9 +6334,6 @@ private final class AppKitSmoke {
         }
         let originalNavigation = leftPane.navigation
         let originalSort = leftPane.sort
-        let originalColumns = PaneColumn.allCases.filter { column in
-            table.headerView?.menu?.items.first(where: { $0.title == column.title })?.state == .on
-        }
         let originalSelection = leftPane.selectedEntries.map(\.name)
         let fixture = leftPath.appendingPathComponent("metadata-smoke", isDirectory: true)
         do {
@@ -6082,7 +6369,7 @@ private final class AppKitSmoke {
         func restore() {
             guard !restored else { return }
             restored = true
-            leftPane.onColumnsChanged?(originalColumns)
+            _ = try? appDelegate.settingsCoordinator.update(.setPaneColumnLayout(.local(fixture), nil))
             leftPane.sort = originalSort
             leftPane.navigation = originalNavigation
             leftPane.refresh()
@@ -6181,12 +6468,21 @@ private final class AppKitSmoke {
             return false
         }
 
-        guard let dimensionsIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "dimensions" }),
+        guard let header = table.headerView,
+              let dimensionsIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "dimensions" }),
               let kindIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "kind" }) else {
             fputs("SMOKE FAIL: metadata columns could not be found for reordering.\n", stderr)
             return false
         }
-        table.moveColumn(dimensionsIndex, toColumn: kindIndex)
+        table.scrollColumnToVisible(dimensionsIndex)
+        do {
+            try dragHeader(in: table, from: header.headerRect(ofColumn: dimensionsIndex).midX,
+                           to: header.headerRect(ofColumn: kindIndex).minX + 5)
+        } catch {
+            fputs("SMOKE FAIL: \(error.localizedDescription)\n", stderr)
+            return false
+        }
+        table.scrollColumnToVisible(table.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.name.rawValue)))
         let reordered = table.tableColumns.compactMap { column -> PaneColumn? in
             guard !column.isHidden, column.identifier.rawValue != "path" else { return nil }
             return PaneColumn(rawValue: column.identifier.rawValue)
@@ -9118,23 +9414,27 @@ private extension AppKitSmoke {
         }
         return nil
     }
+    private var workspaceThemeMenu: NSMenu? {
+        application.mainMenu?.items.compactMap(\.submenu).flatMap(\.items)
+            .first { ($0.representedObject as? String) == "view.themeMenu" }?.submenu
+    }
+
     private func verifyWorkspaceThemes(window: NSWindow, pane: PaneViewController, table: NSTableView,
                                        choice: NSPopUpButton) -> String? {
-        let themes = WorkspaceTheme.allCases
-        guard let menu = application.mainMenu?.items.compactMap(\.submenu).flatMap(\.items)
-            .first(where: { ($0.representedObject as? String) == "view.themeMenu" })?.submenu,
-              choice.numberOfItems == themes.count,
+        guard let menu = workspaceThemeMenu,
+              choice.itemArray.compactMap({ $0.representedObject as? WorkspaceThemeSelection }).count == WorkspaceTheme.allCases.count,
               let content = window.contentView else { return "The workspace theme switchers are missing." }
         let selection = table.selectedRowIndexes
         let generation = pane.listingSnapshot.generation
         let settingsFile = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
             .appendingPathComponent("Library/Application Support/Wscommander/settings.json")
-        for (index, theme) in themes.enumerated() {
-            guard let option = menu.items.first(where: { ($0.representedObject as? String) == theme.rawValue }),
+        for theme in WorkspaceTheme.allCases {
+            let expected = WorkspaceThemeSelection.builtIn(theme)
+            guard let option = menu.items.first(where: { $0.representedObject as? WorkspaceThemeSelection == expected }),
                   let action = option.action,
                   application.sendAction(action, to: option.target, from: option),
-                  option.state == .on, menu.items.filter({ $0.state == .on }).count == 1,
-                  choice.indexOfSelectedItem == index else {
+                  menu.items.filter({ $0.state == .on }).compactMap({ $0.representedObject as? WorkspaceThemeSelection }) == [expected],
+                  choice.selectedItem?.representedObject as? WorkspaceThemeSelection == expected else {
                 return "Theme menu and Settings did not agree for \(theme.rawValue)."
             }
             guard (try? SettingsStore(url: settingsFile).loadOrBackup().settings.panels.theme) == theme,
@@ -9144,7 +9444,7 @@ private extension AppKitSmoke {
                   table.selectedRowIndexes == selection, pane.listingSnapshot.generation == generation else {
                 return "Theme \(theme.rawValue) failed to apply, persist, or preserve the pane."
             }
-            if let palette = theme.palette, table.backgroundColor != palette.list {
+            if let listColor = WorkspaceAppearance(theme: theme).palette.list, table.backgroundColor != listColor {
                 return "Theme \(theme.rawValue) did not update the file list palette."
             }
             let glass = findView(content, identifier: "workspace-glass-controls", as: NSView.self)
@@ -9166,6 +9466,225 @@ private extension AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: all workspace themes switch live, preserve the pane, and persist")
         return nil
+    }
+
+    private func verifyCustomWorkspaceThemes(settingsWindow: NSWindow, mainWindow: NSWindow, content: NSView,
+                                             panes: [PaneViewController], table: NSTableView, choice: NSPopUpButton) throws {
+        func control<T: NSView>(_ id: String, in root: NSView, as type: T.Type) throws -> T {
+            guard let result = findView(root, identifier: id, as: type), !(result.accessibilityLabel() ?? "").isEmpty else {
+                throw smokeFailure("Theme control \(id) is missing or has no accessibility label.")
+            }
+            return result
+        }
+        func editor(opening button: NSButton) throws -> NSView {
+            button.performClick(nil)
+            try waitForSmokeCondition("The theme editor sheet did not open.") { settingsWindow.attachedSheet?.contentView != nil }
+            guard let sheet = settingsWindow.attachedSheet?.contentView else { throw smokeFailure("Missing theme editor content.") }
+            return sheet
+        }
+        func choose(_ target: WorkspaceThemeSelection, in menu: NSMenu) throws {
+            guard let item = menu.items.first(where: { $0.representedObject as? WorkspaceThemeSelection == target }) else {
+                throw smokeFailure("A theme was missing from its switcher.")
+            }
+            menu.performActionForItem(at: menu.index(of: item))
+            guard appDelegate.settingsCoordinator.settings.panels.themeSelection == target else {
+                throw smokeFailure("A theme switcher did not apply the chosen theme.")
+            }
+        }
+        let newTheme = try control("settings-theme-new", in: content, as: NSButton.self)
+        let editTheme = try control("settings-theme-edit", in: content, as: NSButton.self)
+        let removeTheme = try control("settings-theme-remove", in: content, as: NSButton.self)
+        guard let menu = workspaceThemeMenu, let popupMenu = choice.menu,
+              panes.count == 2, !editTheme.isEnabled, !removeTheme.isEnabled,
+              let marker = rowIndex(named: "left-marker.txt", in: table),
+              let project = rowIndex(named: "Projects", in: table) else {
+            throw smokeFailure("The theme switchers or selection fixtures are missing.")
+        }
+        let right = panes[1]
+        let rightMode = right.viewMode
+        right.setViewMode(.brief)
+        defer { right.setViewMode(rightMode) }
+        guard let brief = findView(right.view, identifier: "pane-right-collection-view", as: NSCollectionView.self),
+              let briefLayout = brief.collectionViewLayout as? NSCollectionViewFlowLayout,
+              let rightEntry = right.displayedEntries.first else {
+            throw smokeFailure("The Brief pane was unavailable for the custom-theme check.")
+        }
+        table.selectRowIndexes(IndexSet(integer: max(project, marker)), byExtendingSelection: false)
+        table.selectRowIndexes(IndexSet(integer: min(project, marker)), byExtendingSelection: true)
+        right.selectEntry(named: rightEntry.name)
+        let generations = panes.map { $0.listingSnapshot.generation }
+        let marks = panes.map { $0.selectedEntries.map(\.id) }
+        let cursors = panes.map { $0.cursorEntry?.id }
+        let settings = appDelegate.settingsCoordinator.settings.panels
+        let store = SettingsStore(url: appDelegate.settingsCoordinator.settingsURL)
+
+        let create = try editor(opening: newTheme)
+        let name = try control("theme-editor-name", in: create, as: NSTextField.self)
+        let base = try control("theme-editor-base", in: create, as: NSPopUpButton.self)
+        let font = try control("theme-editor-font", in: create, as: NSComboBox.self)
+        let size = try control("theme-editor-size", in: create, as: NSTextField.self)
+        let save = try control("theme-editor-save", in: create, as: NSButton.self)
+        save.performClick(nil)
+        guard settingsWindow.attachedSheet != nil, appDelegate.settingsCoordinator.settings.panels == settings,
+              let error = findView(create, identifier: "theme-editor-error", as: NSTextField.self), !error.isHidden,
+              name.currentEditor() != nil else {
+            throw smokeFailure("An empty theme name was accepted or lost focus.")
+        }
+        name.stringValue = "Studio"
+        name.currentEditor()?.string = name.stringValue
+        base.selectItem(withTitle: WorkspaceTheme.macDark.title)
+        font.stringValue = "Menlo-Regular"
+        let pointSize = 31.756
+        size.stringValue = pointSize.formatted(.number.precision(.fractionLength(0...3)))
+        let colors: [(String, UInt32)] = [
+            ("chrome", 0x212631), ("list", 0x192231), ("alternate", 0x202834), ("text", 0xFFEEDD), ("accent", 0x77AAFF)
+        ]
+        for (role, value) in colors {
+            let inherit = try control("theme-editor-inherit-\(role)", in: create, as: NSButton.self)
+            let well = try control("theme-editor-color-\(role)", in: create, as: NSColorWell.self)
+            inherit.performClick(nil)
+            guard well.isEnabled else { throw smokeFailure("The \(role) color override did not enable its color well.") }
+            well.color = WorkspacePalette.color(value)
+        }
+        save.performClick(nil)
+        try waitForSmokeCondition("Saving a custom theme did not close the editor.") { settingsWindow.attachedSheet == nil }
+        mainWindow.contentView?.layoutSubtreeIfNeeded()
+        guard let preset = appDelegate.settingsCoordinator.settings.panels.selectedCustomTheme,
+              preset.name == "Studio", preset.base == .macDark, preset.fontName == "Menlo-Regular", preset.fontSize == pointSize,
+              preset.colors == WorkspaceThemeColors(chrome: 0x212631, list: 0x192231, alternate: 0x202834, text: 0xFFEEDD, accent: 0x77AAFF),
+              try store.loadOrBackup().settings.panels.selectedCustomTheme == preset,
+              editTheme.isEnabled, removeTheme.isEnabled else {
+            throw smokeFailure("The custom theme did not persist or become editable after saving.")
+        }
+        guard mainWindow.toolbarStyle == .unified, table.style == .inset, application.appearance?.name == .darkAqua else {
+            throw smokeFailure("The custom theme did not keep its macOS Dark layout.")
+        }
+        mainWindow.contentView?.displayIfNeeded()
+        let renderedColors: [(String, NSColor?, UInt32)] = [
+            ("chrome", mainWindow.contentView?.layer?.backgroundColor.flatMap(NSColor.init(cgColor:)), 0x212631),
+            ("Full background", table.backgroundColor, 0x192231),
+            ("Brief background", brief.backgroundColors.first, 0x192231),
+            ("alternate row", (table.rowView(atRow: 1, makeIfNecessary: true) as? PaletteTableRowView)?.fillColor, 0x202834)
+        ]
+        for (role, color, rgb) in renderedColors where color.flatMap(WorkspacePalette.rgb) != rgb {
+            throw smokeFailure("The custom theme did not render the \(role) color.")
+        }
+        guard briefLayout.itemSize.height == table.rowHeight,
+              let cell = table.view(atColumn: 0, row: marker, makeIfNecessary: true) as? NSTableCellView,
+              let label = cell.textField, label.font?.fontName == "Menlo-Regular",
+              abs((label.font?.pointSize ?? 0) - pointSize) < 0.01,
+              label.textColor == WorkspacePalette.color(0xFFEEDD), table.rowHeight >= label.fittingSize.height else {
+            throw smokeFailure("The custom theme did not render its large font or size both file lists to fit it.")
+        }
+        let custom = WorkspaceThemeSelection.custom(preset.id)
+        try choose(.builtIn(.original), in: menu)
+        try choose(custom, in: popupMenu)
+        try choose(.builtIn(.originalDark), in: menu)
+        try choose(custom, in: menu)
+
+        let edit = try editor(opening: editTheme)
+        let editName = try control("theme-editor-name", in: edit, as: NSTextField.self)
+        let editBase = try control("theme-editor-base", in: edit, as: NSPopUpButton.self)
+        let editAccent = try control("theme-editor-inherit-accent", in: edit, as: NSButton.self)
+        let editSave = try control("theme-editor-save", in: edit, as: NSButton.self)
+        editName.stringValue = "Studio Glass"
+        editName.currentEditor()?.string = editName.stringValue
+        editBase.selectItem(withTitle: WorkspaceTheme.glassSystem.title)
+        editAccent.performClick(nil)
+        editSave.performClick(nil)
+        try waitForSmokeCondition("Saving an edited theme did not close the editor.") { settingsWindow.attachedSheet == nil }
+        let edited = try store.loadOrBackup().settings.panels.selectedCustomTheme
+        guard edited?.id == preset.id, edited?.name == "Studio Glass", edited?.base == .glassSystem,
+              edited?.colors.accent == nil, edited?.fontSize == pointSize,
+              application.appearance == nil, mainWindow.titlebarSeparatorStyle == .none,
+              let mainContent = mainWindow.contentView,
+              findView(mainContent, identifier: "workspace-glass-controls", as: NSView.self) != nil,
+              menu.items.first(where: { $0.representedObject as? WorkspaceThemeSelection == custom })?.title == "Studio Glass (Custom)",
+              choice.selectedItem?.title == "Studio Glass (Custom)" else {
+            throw smokeFailure("Editing the selected preset did not update both switchers or preserve the Glass base.")
+        }
+        let lightPalette = WorkspaceAppearance(theme: .macLight, overrides: .init(list: 0x191E25, text: 0xFFFFFF)).palette
+        let darkPalette = WorkspaceAppearance(theme: .macLight, overrides: .init(chrome: 0x191E25)).palette
+        guard lightPalette.statusText == .secondaryLabelColor, darkPalette.statusText == .white else {
+            throw smokeFailure("Pane status contrast used the file-list text color.")
+        }
+        removeTheme.performClick(nil)
+        try waitForSmokeCondition("Removing a theme did not ask for confirmation.") { settingsWindow.attachedSheet?.contentView != nil }
+        guard let confirmation = settingsWindow.attachedSheet?.contentView else { throw smokeFailure("Missing theme removal sheet.") }
+        try control("settings-theme-confirm-remove", in: confirmation, as: NSButton.self).performClick(nil)
+        try waitForSmokeCondition("The custom theme was not removed.") {
+            settingsWindow.attachedSheet == nil && appDelegate.settingsCoordinator.settings.panels.customThemes.isEmpty
+        }
+        guard appDelegate.settingsCoordinator.settings.panels.themeSelection == .builtIn(.glassSystem),
+              !menu.items.contains(where: { $0.representedObject as? WorkspaceThemeSelection == custom }),
+              !choice.itemArray.contains(where: { $0.representedObject as? WorkspaceThemeSelection == custom }) else {
+            throw smokeFailure("Removing the active preset did not return to its built-in base.")
+        }
+        try choose(.builtIn(.original), in: menu)
+        guard try store.loadOrBackup().settings.panels == settings,
+              panes.allSatisfy({ !$0.isListingInProgress }),
+              panes.map({ $0.listingSnapshot.generation }) == generations,
+              panes.map({ $0.selectedEntries.map(\.id) }) == marks,
+              panes.map({ $0.cursorEntry?.id }) == cursors else {
+            throw smokeFailure("The theme settings workflow changed unrelated panel preferences, listings, cursors, or selections.")
+        }
+        print("SMOKE ASSERT PASS: Settings creates, edits and removes persisted themes and both switchers apply them live")
+    }
+
+    private func verifyThemeKeepsCursorVisible() throws {
+        let folder = targetPath.appendingPathComponent("theme-scroll", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for index in 0..<80 {
+            try Data().write(to: folder.appendingPathComponent(String(format: "entry-%03d.txt", index)))
+        }
+        let paneID = "theme-scroll-smoke"
+        let pane = PaneViewController(paneID: paneID, tabLocations: [.local(folder)], activeTabIndex: 0,
+                                      sort: .nameAscending, showHidden: false, recents: [],
+                                      router: PaneLocationRouter(remote: RemotePaneLocationProvider(profiles: [])))
+        let viewport = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
+                                styleMask: [.titled], backing: .buffered, defer: false)
+        viewport.isReleasedWhenClosed = false
+        viewport.contentViewController = pane
+        viewport.setContentSize(NSSize(width: 440, height: 420))
+        viewport.orderFront(nil)
+        defer { viewport.close() }
+        try waitForSmokeCondition("The theme scroll fixture did not list the deep cursor.") {
+            !pane.isListingInProgress && pane.displayedEntries.contains { $0.name == "entry-064.txt" }
+        }
+        let settings = PanelSettings(fontSize: 12, theme: .macLight)
+        var magnified = settings
+        let large = CustomWorkspaceTheme(name: "Large", base: .macLight, fontName: "system", fontSize: 32)
+        magnified.saveCustomTheme(large)
+        magnified.selectTheme(.custom(large.id))
+        for mode in [PaneViewMode.full, .brief] {
+            pane.setViewMode(mode)
+            pane.applySettings(panels: settings, quickSearchMode: .typeToFilter)
+            viewport.contentView?.layoutSubtreeIfNeeded()
+            pane.selectEntry(named: "entry-064.txt")
+            guard let cursor = pane.cursorEntry, let row = pane.displayedEntries.firstIndex(where: { $0.id == cursor.id }) else {
+                throw smokeFailure("The theme scroll fixture has no cursor.")
+            }
+            if let table = pane.focusView as? NSTableView {
+                table.scrollRowToVisible(row)
+            } else if let collection = pane.focusView as? NSCollectionView {
+                collection.scrollToItems(at: [IndexPath(item: row, section: 0)], scrollPosition: .centeredHorizontally)
+            }
+            func cursorIsVisible() -> Bool {
+                if let table = pane.focusView as? NSTableView {
+                    return table.visibleRect.intersects(table.rect(ofRow: row))
+                }
+                guard let collection = pane.focusView as? NSCollectionView,
+                      let item = collection.layoutAttributesForItem(at: IndexPath(item: row, section: 0)) else { return false }
+                return collection.visibleRect.intersects(item.frame)
+            }
+            try waitForSmokeCondition("The \(mode) cursor at row \(row) was offscreen before applying a larger font.") { cursorIsVisible() }
+            pane.applySettings(panels: magnified, quickSearchMode: .typeToFilter)
+            try waitForSmokeCondition("The larger font hid the cursor in \(mode).") {
+                pane.cursorEntry?.id == cursor.id && cursorIsVisible()
+            }
+        }
+        print("SMOKE ASSERT PASS: Full and Brief keep a visible deep cursor after changing the theme font")
     }
 
     private func verifyMCPConfigurationPreview(window: NSWindow, content: NSView, tabs: NSTabView) throws {
@@ -9243,6 +9762,15 @@ private extension AppKitSmoke {
         if let failure = verifyWorkspaceThemes(window: window, pane: pane, table: table, choice: themeChoice) {
             settingsWindow.close()
             return failure
+        }
+        do {
+            try verifyCustomWorkspaceThemes(settingsWindow: settingsWindow, mainWindow: window, content: content,
+                                            panes: panes, table: table, choice: themeChoice)
+            try verifyThemeKeepsCursorVisible()
+        }
+        catch {
+            settingsWindow.close()
+            return error.localizedDescription
         }
         density.selectItem(at: 0)
         guard let densityAction = density.action,
