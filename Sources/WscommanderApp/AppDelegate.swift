@@ -484,14 +484,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @MainActor
     private struct NetworkDestination {
         let pane: PaneViewController
+        let tabID: UUID
         let requestID: UUID
 
         init(_ pane: PaneViewController) {
             self.pane = pane
+            tabID = pane.tabs.activeID
             requestID = pane.navigationRequestID
         }
 
-        var isCurrent: Bool { pane.navigationRequestID == requestID && !pane.hasPendingLocationChange }
+        var isCurrent: Bool {
+            pane.tabs.activeID == tabID && pane.navigationRequestID == requestID && !pane.hasPendingLocationChange
+        }
     }
 
     private var canUseNetworkWindows: Bool { !isWorkspaceClosed && !isTerminating && window != nil }
@@ -499,6 +503,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     func showRemoteConnectionWindow(profileID: String? = nil, address: URL? = nil, from pane: PaneViewController? = nil) {
         guard canUseNetworkWindows else { return }
         let originatingPane = pane ?? activePane
+        presentRemoteConnection(profileID: profileID, address: address) { NetworkDestination(originatingPane) }
+    }
+
+    private func presentRemoteConnection(profileID: String? = nil, address: URL? = nil,
+                                         destination: @escaping () -> NetworkDestination) {
+        guard canUseNetworkWindows else { return }
         remoteConnectionWindowController?.close()
         let controller = RemoteConnectionWindowController(profiles: loadRemoteProfiles(), credentialStore: remoteCredentials,
                                                           selectedProfileID: profileID, address: address,
@@ -506,7 +516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         controller.onConnect = { [weak self, weak controller] profile, password, remember in
             guard let controller else { return }
             self?.connectRemote(profile, password: password, rememberPassword: remember, controller: controller,
-                                to: NetworkDestination(originatingPane))
+                                to: destination())
         }
         controller.onDisconnect = { [weak self, weak controller] in
             guard let self, let controller, let parent = controller.window, parent.attachedSheet == nil else { return }
@@ -644,17 +654,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     func showNetworkConnectionWindow() {
-        presentNetworkConnection(asSheetFor: window)
+        guard canUseNetworkWindows else { return }
+        let pane = activePane
+        presentNetworkConnection(asSheetFor: window) { NetworkDestination(pane) }
     }
 
-    private func presentNetworkConnection(asSheetFor parent: NSWindow, from pane: PaneViewController? = nil,
-                                          address: URL? = nil, startConnecting: Bool = false) {
+    private func presentNetworkConnection(asSheetFor parent: NSWindow, address: URL? = nil, startConnecting: Bool = false,
+                                          destination captureDestination: @escaping () -> NetworkDestination) {
         guard canUseNetworkWindows else { return }
         if let controller = networkConnectionWindowController {
             controller.window?.sheetParent?.makeKeyAndOrderFront(nil)
             return
         }
-        let destination = NetworkDestination(pane ?? activePane)
+        let destination = captureDestination()
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wscommander", isDirectory: true)
         let recentURL = networkRecentServersFileURL ?? support.appendingPathComponent("recent-network-servers.json")
@@ -664,7 +676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         )
         controller.onRemoteAddress = { [weak self] address in
             guard destination.isCurrent else { return }
-            self?.showRemoteConnectionWindow(address: address, from: destination.pane)
+            self?.presentRemoteConnection(address: address, destination: captureDestination)
         }
         controller.onMountsChanged = { [weak self] in self?.networkVolumesWindowController?.refreshConnections() }
         controller.onMounted = { [weak self] mountURL in
@@ -734,21 +746,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             case .remote(let profile): try await confirmRemoteDisconnect(profile, in: parent)
             }
         }
-        controller.onConnect = { [weak self, weak controller] type, endpoint in
-            guard let self, let parent = controller?.window else { return }
-            guard let url = BonjourAddressFormatter.url(for: type, host: endpoint.host, port: endpoint.port) else {
-                throw NearbyResolutionError.missingAddress
-            }
-            if type.usesRemoteConnectionWindow {
-                showRemoteConnectionWindow(address: url, from: networkVolumesPane)
-            } else {
-                presentNetworkConnection(asSheetFor: parent, from: networkVolumesPane, address: url,
-                                         startConnecting: type == .smb || type == .afp)
+        controller.prepareConnect = { [weak self, weak controller] type in
+            guard let self, canUseNetworkWindows, let pane = networkVolumesPane,
+                  let parent = controller?.window else { return nil }
+            let destination = NetworkDestination(pane)
+            return { [weak self, weak parent] endpoint in
+                guard let self, let parent, canUseNetworkWindows, destination.isCurrent else { throw CancellationError() }
+                guard let url = BonjourAddressFormatter.url(for: type, host: endpoint.host, port: endpoint.port) else {
+                    throw NearbyResolutionError.missingAddress
+                }
+                if type.usesRemoteConnectionWindow {
+                    presentRemoteConnection(address: url) { destination }
+                } else {
+                    presentNetworkConnection(asSheetFor: parent, address: url, startConnecting: type == .smb || type == .afp) {
+                        destination
+                    }
+                }
             }
         }
         controller.onConnectByAddress = { [weak self, weak controller] in
-            guard let self, let parent = controller?.window else { return }
-            presentNetworkConnection(asSheetFor: parent, from: networkVolumesPane)
+            guard let self, let pane = networkVolumesPane, let parent = controller?.window else { return }
+            presentNetworkConnection(asSheetFor: parent) { NetworkDestination(pane) }
         }
         controller.onClose = { [weak self, weak controller] in
             guard let self, let controller, networkVolumesWindowController === controller else { return }

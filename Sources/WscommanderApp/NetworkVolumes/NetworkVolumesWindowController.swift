@@ -65,9 +65,12 @@ enum ConnectedNetworkLocation {
 
 @MainActor
 final class NetworkVolumesWindowController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
+    typealias ConnectResolvedService = (ResolvedNearbyService) throws -> Void
+
     var onOpen: ((ConnectedNetworkLocation) async throws -> Void)?
     var onDisconnect: ((ConnectedNetworkLocation) async throws -> Void)?
-    var onConnect: ((BonjourServerProtocol, ResolvedNearbyService) throws -> Void)?
+    /// Captures the connection's destination in the click handler, before resolving the service.
+    var prepareConnect: ((BonjourServerProtocol) -> ConnectResolvedService?)?
     var onConnectByAddress: (() -> Void)?
     var onClose: (() -> Void)?
 
@@ -412,12 +415,14 @@ final class NetworkVolumesWindowController: NSWindowController, NSWindowDelegate
     }
 
     @objc private func connectSelected(_ sender: Any?) {
-        guard (sender as? NSTableView)?.clickedRow != -1, let record = selectedService else { return }
+        guard !isPerformingAction, (sender as? NSTableView)?.clickedRow != -1, let record = selectedService,
+              let connect = prepareConnect?(record.type) else { return }
         perform(String(localized: "Resolving nearby server…")) { controller in
+            try Task.checkCancellation()
             let endpoint = try await controller.browser.resolve(record)
             try Task.checkCancellation()
             guard controller.nearby.contains(record) else { throw NearbyResolutionError.serviceUnavailable }
-            try controller.onConnect?(record.type, endpoint)
+            try connect(endpoint)
         }
     }
 

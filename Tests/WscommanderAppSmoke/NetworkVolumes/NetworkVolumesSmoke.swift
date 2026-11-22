@@ -36,6 +36,7 @@ func runNetworkVolumesSmoke(home: URL) throws {
     let delayedMount = NetworkMountGate()
     defer { delayedMount.release([]) }
     var browsers: [NetworkVolumesBonjourFixture] = []
+    defer { browsers.forEach { $0.finishResolution() } }
     var mountRequests: [NetworkServerAddress] = []
     var unmountAttempts = 0
     let app = AppDelegate()
@@ -108,8 +109,46 @@ func runNetworkVolumesSmoke(home: URL) throws {
     try expect(app.networkConnectionWindowController == nil && mountRequests.isEmpty,
                "A failing Bonjour lookup attempted a network mount.")
 
-    try select("SMB", column: "protocol", server: "Storage", in: nearby)
-    try click("network-volumes-connect", in: browser)
+    guard let volumes = app.networkVolumesWindowController else { throw smokeError("The volume browser was released.") }
+    let remoteTitle = String(localized: "Connect to Remote Server")
+    try beginDelayedNearbyConnect(.smb, in: browser, with: discovery)
+    let originTab = right.tabs.activeID
+    try expect(app.commandDispatcher.invoke("pane.swap"), "Could not swap panes during Nearby resolution.")
+    let replacementTab = right.tabs.activeID
+    let swappedRequests = (left.navigationRequestID, right.navigationRequestID)
+    try expect(left.tabs.activeID == originTab && replacementTab != originTab, "The swap did not move the original tab.")
+    try waitForSmokeCondition("The swapped panes did not finish listing.", seconds: 5) {
+        !left.isListingInProgress && !right.isListingInProgress
+    }
+    discovery.finishResolution()
+    try waitForSmokeCondition("The stale Nearby mount resolution did not finish.", seconds: 5) { !volumes.isPerformingAction }
+    try expect(app.networkConnectionWindowController == nil && mountRequests.isEmpty &&
+               swappedRequests == (left.navigationRequestID, right.navigationRequestID) && right.tabs.activeID == replacementTab,
+               "A pending Nearby mount was handed off to the replacement tab after a pane swap.")
+    try expect(app.commandDispatcher.invoke("pane.swap"), "Could not restore the original pane layout.")
+    try waitForSmokeCondition("The original tab did not return to the right pane.", seconds: 5) {
+        right.tabs.activeID == originTab && right.navigation.location == archive && !right.isListingInProgress
+    }
+
+    try beginDelayedNearbyConnect(.sftp, in: browser, with: discovery)
+    right.goToLocation(.local(root))
+    try waitForSmokeCondition("The origin tab did not finish its newer navigation.", seconds: 5) {
+        right.navigation.location == .local(root) && !right.isListingInProgress
+    }
+    let newerRequest = right.navigationRequestID
+    discovery.finishResolution()
+    try waitForSmokeCondition("The stale Nearby remote resolution did not finish.", seconds: 5) { !volumes.isPerformingAction }
+    try expect(right.tabs.activeID == originTab && right.navigationRequestID == newerRequest &&
+               !NSApp.windows.contains { $0.title == remoteTitle && $0.isVisible },
+               "A stale Nearby SFTP result opened a form for a different navigation.")
+    right.goToLocation(archive)
+    try waitForSmokeCondition("The archive did not reload in the origin tab.", seconds: 5) {
+        right.navigation.location == archive && !right.isListingInProgress
+    }
+
+    try beginDelayedNearbyConnect(.smb, in: browser, with: discovery)
+    left.onActivate?()
+    discovery.finishResolution()
     try waitForSmokeCondition("The server-only SMB action did not open the NetFS fallback sheet.") {
         app.networkConnectionWindowController?.validationMessage.stringValue ==
             String(localized: "No shares were available. Enter a full share address and try again.")
@@ -120,7 +159,6 @@ func runNetworkVolumesSmoke(home: URL) throws {
     try expect(mountRequests.map(\.url.absoluteString) == ["smb://nas.example/"], "NetFS did not receive a share-free server address.")
     ViewChangeTurn.automation { right.selectEntry(named: "archive-source") }
     try expect(right.previewProvenance.isPausedByAutomation, "Automation did not pause the origin pane's preview.")
-    left.onActivate?()
     sheet.addressField.stringValue = "smb://user:ignored@nas.example/Team"
     sheet.validateAddress()
     try expect(sheet.parsedAddress?.url.password == nil, "The manual share address retained an embedded password.")
@@ -165,16 +203,26 @@ func runNetworkVolumesSmoke(home: URL) throws {
     app.networkConnectionWindowController?.cancelButton.performClick(nil)
     try waitForSmokeCondition("The WebDAV sheet did not close.") { app.networkConnectionWindowController == nil }
 
+    try select("SFTP", column: "protocol", in: nearby)
+    try click("network-volumes-connect", in: browser)
+    let authorizedForm = try visibleRemoteForm(titled: remoteTitle)
+    right.goToLocation(.local(root))
+    try waitForSmokeCondition("The pane did not navigate while the Nearby form was open.", seconds: 5) {
+        right.navigation.location == .local(root) && !right.isListingInProgress
+    }
+    let requestBeforeConnect = right.navigationRequestID
+    try click("remote-connect", in: authorizedForm)
+    try waitForSmokeCondition("The authorized SFTP connection did not appear in Connected.", seconds: 5) {
+        rowIndex("ssh-user · /home/ssh-user", column: "name", in: connected) >= 0
+    }
+    try expect(right.tabs.activeID == originTab && right.navigationRequestID == requestBeforeConnect &&
+               right.navigation.location == .local(root), "The Nearby form redirected a newer navigation after connecting.")
+    authorizedForm.close()
+
     for (type, profile) in [("SFTP", sftp), ("SSH", ssh), ("FTP", ftp)] {
         try select(type, column: "protocol", in: nearby)
         try click("network-volumes-connect", in: browser)
-        let title = String(localized: "Connect to Remote Server")
-        try waitForSmokeCondition("The \(type) row did not hand off to the remote connector.") {
-            NSApp.windows.contains { $0.title == title && $0.isVisible }
-        }
-        guard let remote = NSApp.windows.first(where: { $0.title == title && $0.isVisible }) else {
-            throw smokeError("The remote connection window disappeared.")
-        }
+        let remote = try visibleRemoteForm(titled: remoteTitle)
         let username: NSTextField = try control("remote-username", in: remote)
         let host: NSTextField = try control("remote-host", in: remote)
         let port: NSTextField = try control("remote-port", in: remote)
@@ -285,6 +333,21 @@ func runNetworkVolumesSmoke(home: URL) throws {
     try sendAction(closingChoice.connectButton)
     try expect(right.navigationRequestID == beforeClose, "A dismissed mount choice could still navigate.")
 
+    let resolvingBrowser = try openVolumes(from: right, side: "right", in: app)
+    guard let resolvingVolumes = app.networkVolumesWindowController, let resolvingDiscovery = browsers.last else {
+        throw smokeError("Reopening Network Volumes did not create its resolver.")
+    }
+    try click("network-volumes-browse", in: resolvingBrowser)
+    try beginDelayedNearbyConnect(.ftp, in: resolvingBrowser, with: resolvingDiscovery)
+    let requestBeforeClose = right.navigationRequestID
+    resolvingBrowser.close()
+    resolvingDiscovery.finishResolution()
+    try waitForSmokeCondition("Closing Network Volumes did not cancel the resolver.", seconds: 5) {
+        resolvingDiscovery.resolutionWasCancelled == true && !resolvingVolumes.isPerformingAction
+    }
+    try expect(!NSApp.windows.contains { $0.title == remoteTitle && $0.isVisible } &&
+               right.navigationRequestID == requestBeforeClose, "A late resolver result reopened a connection after close.")
+
     for closesWorkspace in [false, true] {
         let mountingBrowser = try openVolumes(from: right, side: "right", in: app)
         _ = try connectAddress("smb://late.example/share", in: mountingBrowser, app: app)
@@ -301,7 +364,29 @@ func runNetworkVolumesSmoke(home: URL) throws {
     }
     try expect(!app.window.isVisible, "The workspace did not close.")
     try checkSavedCredentialEdits()
+    print("SMOKE NETWORK ASSERT PASS: delayed Nearby Connect keeps its click-time origin and cancels on close")
     print("SMOKE NETWORK ASSERT PASS: named mounts, pane swaps and close, endpoint matching, exact disconnect and replacement, URL prefill, and preview provenance")
+}
+
+@MainActor
+private func beginDelayedNearbyConnect(_ type: BonjourServerProtocol, in window: NSWindow,
+                                       with discovery: NetworkVolumesBonjourFixture) throws {
+    let table: NSTableView = try control("network-volumes-nearby", in: window)
+    try select(type.displayName, column: "protocol", server: "Storage", in: table)
+    discovery.holdNextResolution = type
+    try click("network-volumes-connect", in: window)
+    try waitForSmokeCondition("The Nearby resolver did not reach the gate.", seconds: 5) { discovery.isResolving }
+}
+
+@MainActor
+private func visibleRemoteForm(titled title: String) throws -> NSWindow {
+    try waitForSmokeCondition("Nearby did not open the remote connection form.", seconds: 5) {
+        NSApp.windows.contains { $0.title == title && $0.isVisible }
+    }
+    guard let form = NSApp.windows.first(where: { $0.title == title && $0.isVisible }) else {
+        throw smokeError("The remote connection form disappeared.")
+    }
+    return form
 }
 
 @MainActor
@@ -559,6 +644,10 @@ private final class NetworkVolumesBonjourFixture: NearbyServiceBrowsing {
     private(set) var starts = 0
     private(set) var stops = 0
     var isUnavailable = false
+    var holdNextResolution: BonjourServerProtocol?
+    private var pendingResolution: CheckedContinuation<Void, Never>?
+    private(set) var resolutionWasCancelled: Bool?
+    var isResolving: Bool { pendingResolution != nil }
     func start(_ update: @escaping ([BonjourServiceRecord]) -> Void, onUnavailable: @escaping () -> Void) {
         starts += 1
         if isUnavailable { onUnavailable(); return }
@@ -569,6 +658,18 @@ private final class NetworkVolumesBonjourFixture: NearbyServiceBrowsing {
     func stop() { stops += 1 }
     func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService {
         if record.name == "Offline" { throw NearbyResolutionError.timedOut }
+        if holdNextResolution == record.type {
+            holdNextResolution = nil
+            resolutionWasCancelled = nil
+            await withCheckedContinuation { pendingResolution = $0 }
+            resolutionWasCancelled = Task.isCancelled
+        }
         return .init(host: "nas.example", port: record.type == .sftp ? 2222 : record.type.defaultPort)
+    }
+
+    func finishResolution() {
+        let pending = pendingResolution
+        pendingResolution = nil
+        pending?.resume()
     }
 }
