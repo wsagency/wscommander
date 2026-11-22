@@ -96,6 +96,20 @@ final class DirectCopyTests: XCTestCase {
         XCTAssertTrue(unattemptedReason.contains("before this item was attempted"))
     }
 
+    func testPreflightFailureReportsTheMissingSourceWithoutStartingOtherItems() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let missing = fixture.sourceFolder.appendingPathComponent("missing.txt")
+        let copy = try fixture.copy(extraSources: [missing], helperScript: "die 'Unexpected helper launch';")
+        let report = await fixture.executor.perform(copy)
+        XCTAssertEqual(report.items.map(\.source), [.local(fixture.source), .local(missing)])
+        guard case .failed(let first)? = report.items.first?.outcome,
+              case .failed(let last)? = report.items.last?.outcome else { return XCTFail("Expected both result rows") }
+        XCTAssertTrue(first.contains("before this item was attempted"))
+        XCTAssertTrue(last.contains(missing.lastPathComponent))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.output.path))
+    }
+
     func testVerificationArgumentUsesCapturedSettingAndPlainABIStaysCompatible() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

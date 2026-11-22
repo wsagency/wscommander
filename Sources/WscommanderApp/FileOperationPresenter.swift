@@ -169,6 +169,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var reportsInOperations = false
         var result: String?
         var hasUnfinishedWork = true
+        var preparingSubmission = false
         var cancelRequested = false
         var individuallyPaused = false
         /// Set for automation API operations.
@@ -442,11 +443,15 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         if isBackground { onStatus(String(localized: "Transfer queued in Operations.")) }
         enqueueSequencer.submit(id) { [weak self, weak window] in
             guard let self else { return }
-            guard !isTerminating, let window else { forgetRemovedOperation(id); return }
+            guard !isTerminating, let window, let initialIndex = rows.firstIndex(where: { $0.id == id }) else {
+                forgetRemovedOperation(id)
+                return
+            }
             // Reserve the slot before route lookup. Its result goes directly to this queue
             // turn, ahead of later submissions and controls, under the original ID.
             let prepared: PaneOperation
             do {
+                rows[initialIndex].preparingSubmission = prepare != nil
                 prepared = try await prepare?(operation) ?? operation
             } catch {
                 guard !isTerminating, let index = rows.firstIndex(where: { $0.id == id }) else {
@@ -454,6 +459,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                     return
                 }
                 rows[index].isDirectCopy = true
+                rows[index].preparingSubmission = false
                 rows[index].title = Self.title(for: operation, directCopy: true)
                 let cancelled = rows[index].cancelRequested
                 let outcome: PaneOperationOutcome = cancelled ? .cancelled : .failed(error.localizedDescription)
@@ -466,6 +472,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 forgetRemovedOperation(id)
                 return
             }
+            rows[index].preparingSubmission = false
             rows[index].isDirectCopy = prepared.directCopy != nil
             rows[index].title = Self.title(for: prepared)
             if rows[index].cancelRequested {
@@ -868,7 +875,12 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     @discardableResult
     private func removeQueuedRow(_ id: UUID, permitted: (() -> Bool)? = nil) -> Task<Bool, Never>? {
         guard !isTerminating, let index = rows.firstIndex(where: { $0.id == id && $0.canRemove }) else { return nil }
-        // An operation whose enqueue has not begun is dropped now, before it reaches its queue.
+        // A submission waiting for route lookup still has no Core queue entry.
+        if rows[index].preparingSubmission {
+            guard permitted?() != false else { return Task { false } }
+            forgetRemovedOperation(id)
+            return Task { true }
+        }
         if enqueueSequencer.dropUnenqueued(id) {
             forgetRemovedOperation(id)
             return Task { true }

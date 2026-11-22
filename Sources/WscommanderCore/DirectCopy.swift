@@ -163,6 +163,7 @@ public struct DirectCopyPlan: Sendable {
                  progress: @escaping @Sendable (FileOperationProgress) -> Void) async -> PaneOperationReport {
         var items: [PaneOperationItemResult] = []
         var output: PaneEntryReference?
+        var failureIndex = 0
         do {
             try Task.checkCancellation()
             guard case .local(let destination) = operation.destination, operation.name == nil else {
@@ -171,14 +172,17 @@ public struct DirectCopyPlan: Sendable {
             guard let helper else { throw DirectCopyError.helperMissing }
             let local = LocalFileOperations()
             let destinationVersion = try local.directoryVersion(at: destination)
-            let sources = try operation.sources.map { reference -> (URL, LocalFileOperations.EntryAndParent) in
+            var sources: [(URL, LocalFileOperations.EntryAndParent)] = []
+            for (index, reference) in operation.sources.enumerated() {
+                failureIndex = index
                 guard case .local(let source) = reference,
                       source.deletingLastPathComponent().path.utf8.elementsEqual(sourceFolder.path.utf8) else {
                     throw DirectCopyError.selection
                 }
-                return (source, try local.entryAndParent(at: source))
+                sources.append((source, try local.entryAndParent(at: source)))
             }
 
+            failureIndex = 0
             let scratch = try TemporaryDirectory()
             defer { try? FileManager.default.removeItem(at: scratch.url) }
             let routeFile = scratch.url.appendingPathComponent("route.json")
@@ -189,6 +193,7 @@ public struct DirectCopyPlan: Sendable {
                 + [routeFile.path, sourceFolder.path, destination.path]
             var bytesCopied: Int64 = 0
             for (index, item) in sources.enumerated() {
+                failureIndex = index
                 let (source, expected) = item
                 output = nil
                 try Task.checkCancellation()
@@ -232,11 +237,15 @@ public struct DirectCopyPlan: Sendable {
             }
             return PaneOperationReport(items: items, wasCancelled: true)
         } catch {
-            items.append(.init(source: operation.sources.dropFirst(items.count).first, destination: output,
-                               outcome: .failed(error.localizedDescription)))
             let unattempted = String(localized: "Direct Copy stopped before this item was attempted.", bundle: .main)
-            items += operation.sources.dropFirst(items.count).map {
-                .init(source: $0, destination: nil, outcome: .failed(unattempted))
+            if operation.sources.isEmpty {
+                items.append(.init(source: nil, destination: nil, outcome: .failed(error.localizedDescription)))
+            }
+            items += operation.sources.enumerated().dropFirst(items.count).map { index, source in
+                if index == failureIndex {
+                    return .init(source: source, destination: output, outcome: .failed(error.localizedDescription))
+                }
+                return .init(source: source, destination: nil, outcome: .failed(unattempted))
             }
         }
         return PaneOperationReport(items: items, wasCancelled: false)

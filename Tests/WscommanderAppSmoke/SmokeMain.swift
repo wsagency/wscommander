@@ -2754,6 +2754,40 @@ private final class AppKitSmoke {
         try await wait("both sequenced transfers to complete") { completionOrder.count == 2 }
         guard completionOrder == [earlier.id, later.id] else { throw smokeFailure("Transfers completed out of FIFO order.") }
         print("SMOKE ASSERT PASS: asynchronous transfer preparation preserved settings, endpoints and shared queue order")
+
+        let removalLookup = SmokeAsyncGate()
+        defer { removalLookup.open() }
+        let removedFolder = editedFolder.appendingPathComponent("removed-during-lookup", isDirectory: true)
+        try FileManager.default.createDirectory(at: removedFolder, withIntermediateDirectories: false)
+        let removed = PaneOperation.copy([.local(source)], to: .local(removedFolder))
+        var preparingRemoval = false
+        var removedCompleted = false
+        appDelegate.operationPresenter.runUserTransfer(removed, action: .queue, in: mainWindow, prepare: { copy in
+            preparingRemoval = true
+            await removalLookup.wait()
+            return copy
+        }, onStatus: { _ in }) { _, _, _ in removedCompleted = true }
+        try await wait("the removable copy to enter route lookup") { preparingRemoval }
+        let removeButton = NSButton()
+        removeButton.identifier = NSUserInterfaceItemIdentifier(removed.id.uuidString)
+        guard NSApp.sendAction(NSSelectorFromString("removeQueuedOperation:"), to: appDelegate.operationPresenter, from: removeButton) else {
+            throw smokeFailure("The queued copy Remove action was unavailable.")
+        }
+        try await wait("the copy to be removed before route lookup resolves") {
+            !appDelegate.operationPresenter.automationOperations.contains { $0.id == removed.id }
+        }
+        let sentinelFolder = editedFolder.appendingPathComponent("after-removal", isDirectory: true)
+        try FileManager.default.createDirectory(at: sentinelFolder, withIntermediateDirectories: false)
+        var sentinelCompleted = false
+        appDelegate.operationPresenter.run(.copy([.local(source)], to: .local(sentinelFolder)), in: mainWindow) { report in
+            sentinelCompleted = report.succeeded
+        }
+        removalLookup.open()
+        try await wait("a later transfer to finish after removal") { sentinelCompleted }
+        guard !removedCompleted, !exists(removedFolder.appendingPathComponent(source.lastPathComponent)) else {
+            throw smokeFailure("A transfer removed during route lookup still started.")
+        }
+        print("SMOKE ASSERT PASS: Remove prevented enqueue while Direct Copy route lookup was pending")
     }
     private func runTransferControlsSmoke() async throws {
         let fixtureNames = ["transfer-pane-cancel", "transfer-fifo-one", "transfer-fifo-two", "transfer-row-cancel",
