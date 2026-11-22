@@ -74,7 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var quickViewActivePaneIndex: Int?
     private var quickViewUpdateWork: DispatchWorkItem?
     private weak var packCompressionChoice: NSPopUpButton?
-    private var toolbarTransferIndicators: [String: NSProgressIndicator] = [:]
+    private var toolbarTransferIndicators: [String: OperationProgressIndicator] = [:]
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -2369,10 +2369,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             button.setAccessibilityLabel(title)
             button.toolTip = item.toolTip
             button.isEnabled = item.isEnabled
-            let indicator = NSProgressIndicator(frame: NSRect(x: 0, y: 0, width: 12, height: 12))
+            let indicator = OperationProgressIndicator(frame: NSRect(x: 0, y: 0, width: 12, height: 12))
             indicator.style = .spinning
             indicator.controlSize = .small
             indicator.isIndeterminate = true
+            indicator.minValue = 0
+            indicator.maxValue = 1
             indicator.isDisplayedWhenStopped = true
             indicator.isHidden = true
             indicator.setAccessibilityIdentifier("toolbar-transfer-indicator-\(id.rawValue)")
@@ -2399,12 +2401,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         _ = commandDispatcher.invoke(BuiltInCommands.toolbarViewModeCommandIDs[index], sender: sender)
     }
     private func updateToolbarTransferIndicators() {
-        let isRunning = operationPresenter.isTransferRunning
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let progress = operationPresenter.activeTransferProgress
         for indicator in toolbarTransferIndicators.values {
-            indicator.isHidden = !isRunning
-            if isRunning && !reduceMotion { indicator.startAnimation(nil) }
-            else { indicator.stopAnimation(nil) }
+            indicator.isHidden = progress == nil
+            indicator.show(progress)
         }
     }
     private func commandID(for mode: PaneViewMode) -> CommandID {

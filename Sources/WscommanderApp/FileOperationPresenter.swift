@@ -155,7 +155,6 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private struct OperationRow {
         let id: UUID
         let title: String
-        let totalItems: Int
         var state: FileOperationQueueState = .queued
         var progress: FileOperationProgress
         var lastSpeedBytes: Int64 = 0
@@ -178,6 +177,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
         var canPause: Bool { hasUnfinishedWork && !cancelRequested && phase != .foreground }
         var canRemove: Bool { canPause && state == .queued && !hasStarted }
+        var isActive: Bool { hasUnfinishedWork && state == .running && !cancelRequested }
     }
     var onActivityChange: (() -> Void)?
 
@@ -228,7 +228,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var selectedOperationID: UUID?
     private var isReloadingOperations = false
     private var aggregateLabel: NSTextField?
-    private var aggregateIndicator: NSProgressIndicator?
+    private var aggregateIndicator: OperationProgressIndicator?
     private var pauseButton: NSButton?
     private var resumeButton: NSButton?
     private var cancelActiveButton: NSButton?
@@ -245,7 +245,6 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var snapshotRevision: UInt64 = 0
     private var didDrainQueues = false
     private var terminationCompletion: (() -> Void)?
-    private var aggregateProgress = FileOperationProgress(completedItems: 0, totalItems: 0, currentPath: nil, bytesCopied: 0)
 
     private var terminalObservers: [UUID: (FileOperationTerminalSnapshot) -> Void] = [:]
     private(set) var terminalSnapshot = FileOperationTerminalSnapshot(
@@ -295,8 +294,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     })
 
     var hasPendingOperations: Bool { interactiveRenameTask != nil || rows.contains(where: \.hasUnfinishedWork) }
-    var isTransferRunning: Bool {
-        rows.contains { $0.hasUnfinishedWork && $0.transferKind.map { _ in true } == true && $0.state == .running }
+    var activeTransferProgress: OperationProgressDisplay? {
+        let transfers = rows.filter { $0.transferKind != nil && $0.isActive }
+        guard !transfers.isEmpty, !isTerminating else { return nil }
+        return OperationProgressDisplay(transfers.map(\.progress), isTransfer: true, isActive: true)
     }
 
     /// `mayStart` and `authority` are given for automation API operations: see `withdrawUnpermittedOperations`.
@@ -309,13 +310,17 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
         ownerWindow = window
         let totalItems = Self.itemCount(for: operation)
+        let transferKind: PaneOperationKind? = switch operation {
+        case .copy, .copyItem: .copy
+        case .move, .moveItem: .move
+        default: nil
+        }
         let permission = mayStart.map(StartPermission.init)
         rows.append(OperationRow(
             id: id,
             title: Self.title(for: operation),
-            totalItems: totalItems,
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
-            startPermission: permission, authority: authority
+            transferKind: transferKind, startPermission: permission, authority: authority
         ))
         completions[id] = completion
         progressRegistry.register(id)
@@ -556,7 +561,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         default: transferKind = nil
         }
         rows.append(OperationRow(
-            id: id, title: Self.title(for: operation), totalItems: totalItems,
+            id: id, title: Self.title(for: operation),
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
             transferKind: transferKind, destination: operation.destination, usesPaneQueue: true,
             phase: phase, reportsInOperations: reportsInOperations, startPermission: startPermission, authority: authority
@@ -606,6 +611,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         ensureOperationsPanel()
         if operationsPanel?.isVisible == true { operationsPanel?.orderOut(nil) }
         else { showOperationsPanel() }
+        updateAggregateProgress()
     }
 
     func cancelOperationsForTermination(in window: NSWindow?, completion: @escaping () -> Void) {
@@ -642,6 +648,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         guard sender === operationsPanel else { return true }
         if isTerminating { return true }
         sender.orderOut(nil)
+        updateAggregateProgress()
         return false
     }
 
@@ -666,17 +673,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             text.stringValue = Self.stateTitle(item)
             text.toolTip = text.stringValue
         case "operation-progress":
-            let percent = item.totalItems > 0 ? Int((Double(item.progress.completedItems) / Double(item.totalItems) * 100).rounded()) : 0
-            if item.hasUnfinishedWork {
-                let bytesPerSecond = item.smoothedBytesPerSecond ?? 0
-                let rate = String.localizedStringWithFormat(
-                    String(localized: "%@/s"),
-                    ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond), countStyle: .file)
-                )
-                text.stringValue = String.localizedStringWithFormat(String(localized: "%1$lld%% · %2$@"), Int64(percent), rate)
-            } else {
-                text.stringValue = String.localizedStringWithFormat(String(localized: "%lld%%"), Int64(percent))
-            }
+            let display = OperationProgressDisplay([item.progress], isTransfer: item.transferKind != nil, isActive: item.isActive)
+            text.stringValue = display.rowText(bytesPerSecond: item.hasUnfinishedWork ? item.smoothedBytesPerSecond ?? 0 : nil)
+            text.toolTip = display.detailText
+            text.setAccessibilityValueDescription(display.valueDescription)
         case "operation-name": text.stringValue = item.title
         case "operation-options":
             let pause = NSButton(title: item.individuallyPaused ? String(localized: "Resume") : String(localized: "Pause"),
@@ -977,14 +977,6 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         // The monitor and controls can both request snapshots. An older turn must never
         // put a row back into foreground or replace the bytes already shown at handoff.
         guard revision == snapshotRevision else { return }
-        if let pane {
-            aggregateProgress = FileOperationProgress(
-                completedItems: local.progress.completedItems + pane.progress.completedItems,
-                totalItems: local.progress.totalItems + pane.progress.totalItems,
-                currentPath: pane.progress.currentPath ?? local.progress.currentPath,
-                bytesCopied: local.progress.bytesCopied + pane.progress.bytesCopied
-            )
-        } else { aggregateProgress = local.progress }
         // Snapshots are read across suspensions; a row finished meanwhile keeps its terminal state.
         for operation in local.operations {
             guard let index = rows.firstIndex(where: { $0.id == operation.id && $0.hasUnfinishedWork }) else { continue }
@@ -1066,11 +1058,13 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         let aggregate = NSTextField(labelWithString: String(localized: "Aggregate operation progress"))
         aggregate.setAccessibilityIdentifier("operation-queue-aggregate")
         aggregate.setAccessibilityLabel(String(localized: "Aggregate operation progress"))
-        let indicator = NSProgressIndicator()
+        let indicator = OperationProgressIndicator()
         indicator.isIndeterminate = false
         indicator.minValue = 0
         indicator.maxValue = 1
         indicator.doubleValue = 0
+        indicator.isDisplayedWhenStopped = true
+        indicator.setAccessibilityLabel(String(localized: "Aggregate operation progress"))
         indicator.setAccessibilityIdentifier("operation-queue-progress")
 
         let table = NSTableView()
@@ -1156,18 +1150,23 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
         isReloadingOperations = false
         updateOperationResult()
-        let progress = aggregateProgress
-        let byteText = ByteCountFormatter.string(fromByteCount: progress.bytesCopied, countStyle: .file)
-        aggregateLabel?.stringValue = String.localizedStringWithFormat(
-            String(localized: "%1$lld of %2$lld items completed · %3$@"),
-            Int64(progress.completedItems), Int64(progress.totalItems), byteText
-        )
-        aggregateIndicator?.doubleValue = progress.totalItems > 0 ? Double(progress.completedItems) / Double(progress.totalItems) : 0
+        updateAggregateProgress()
         pauseButton?.isEnabled = !isTerminating && !isQueuePaused
         resumeButton?.isEnabled = !isTerminating && isQueuePaused
         let activeBackground = admissionOrder.activeBackgroundID.flatMap { id in rows.first { $0.id == id } }
         cancelActiveButton?.isEnabled = !isTerminating && activeBackground.map { $0.hasUnfinishedWork && !$0.cancelRequested } == true
         onActivityChange?()
+    }
+
+    private func updateAggregateProgress() {
+        guard let aggregateIndicator else { return }
+        let unfinished = rows.filter(\.hasUnfinishedWork)
+        let transfers = unfinished.filter { $0.transferKind != nil }
+        let progressRows = transfers.isEmpty ? unfinished : transfers
+        let display = OperationProgressDisplay(progressRows.map(\.progress), isTransfer: !transfers.isEmpty,
+                                               isActive: transfers.contains(where: \.isActive))
+        aggregateLabel?.stringValue = display.detailText
+        aggregateIndicator.show(display, allowsAnimation: !isTerminating && operationsPanel?.isVisible == true)
     }
 
     private func updateOperationResult() {

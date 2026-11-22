@@ -1,6 +1,103 @@
 import AppKit
 import WscommanderCore
 
+struct OperationProgressDisplay {
+    let fraction: Double?
+    let isIndeterminate: Bool
+    let animates: Bool
+    let byteText: String
+    let detailText: String
+    let percentageText: String?
+
+    init(_ snapshots: [FileOperationProgress], isTransfer: Bool, isActive: Bool) {
+        var completedItems = 0
+        var totalItems = 0
+        var bytesCopied: Int64 = 0
+        var completedBytes = 0.0
+        var totalBytes: Double? = 0
+        for progress in snapshots {
+            completedItems += progress.completedItems
+            totalItems += progress.totalItems
+            let (bytes, overflow) = bytesCopied.addingReportingOverflow(max(0, progress.bytesCopied))
+            bytesCopied = overflow ? .max : bytes
+            if isTransfer {
+                let measurement = Self.transferBytes(in: progress)
+                if let sum = totalBytes, let total = measurement.total, total >= 0 {
+                    completedBytes += Double(min(total, max(0, measurement.completed)))
+                    totalBytes = sum + Double(total)
+                } else {
+                    totalBytes = nil
+                }
+            }
+        }
+
+        if isTransfer {
+            fraction = totalBytes.flatMap { $0 > 0 ? Self.clampedFraction(completedBytes, $0) : nil }
+            isIndeterminate = totalBytes == nil
+        } else {
+            fraction = totalItems > 0 ? Self.clampedFraction(Double(completedItems), Double(totalItems)) : 0
+            isIndeterminate = false
+        }
+        animates = isActive && isIndeterminate
+        byteText = ByteCountFormatter.string(fromByteCount: bytesCopied, countStyle: .file)
+        detailText = String.localizedStringWithFormat(
+            String(localized: "%1$lld of %2$lld items completed · %3$@"),
+            Int64(completedItems), Int64(totalItems), byteText
+        )
+        percentageText = fraction.map { fraction in
+            let percent = (fraction * 100).rounded(isTransfer ? .down : .toNearestOrAwayFromZero)
+            return String.localizedStringWithFormat(String(localized: "%lld%%"), Int64(percent))
+        }
+    }
+
+    var valueDescription: String {
+        [percentageText, detailText].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    func rowText(bytesPerSecond: Double?) -> String {
+        let progress = percentageText ?? byteText
+        guard let bytesPerSecond, bytesPerSecond.isFinite else { return progress }
+        let speed = bytesPerSecond < Double(Int64.max) ? Int64(max(0, bytesPerSecond)) : Int64.max
+        let rate = String.localizedStringWithFormat(
+            String(localized: "%@/s"),
+            ByteCountFormatter.string(fromByteCount: speed, countStyle: .file)
+        )
+        return String.localizedStringWithFormat(String(localized: "%1$@ · %2$@"), progress, rate)
+    }
+
+    private static func clampedFraction(_ completed: Double, _ total: Double) -> Double {
+        min(1, max(0, completed / total))
+    }
+
+    private static func transferBytes(in progress: FileOperationProgress) -> (completed: Int64, total: Int64?) {
+        (progress.bytesCopied, nil)
+    }
+}
+
+@MainActor
+final class OperationProgressIndicator: NSProgressIndicator {
+    private(set) var isAnimatingProgress = false
+
+    func show(_ display: OperationProgressDisplay?, allowsAnimation: Bool = true) {
+        let indeterminate = display?.isIndeterminate == true
+        if isIndeterminate != indeterminate {
+            setAnimating(false)
+            isIndeterminate = indeterminate
+        }
+        if !indeterminate { doubleValue = display?.fraction ?? 0 }
+        setAnimating(display?.animates == true && allowsAnimation && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        let description = display?.valueDescription
+        toolTip = description
+        setAccessibilityValueDescription(description)
+    }
+
+    private func setAnimating(_ animate: Bool) {
+        guard isAnimatingProgress != animate else { return }
+        isAnimatingProgress = animate
+        if animate { startAnimation(nil) } else { stopAnimation(nil) }
+    }
+}
+
 @MainActor
 struct OperationSummary {
     let alertStyle: NSAlert.Style
