@@ -74,9 +74,41 @@ else
     printf 'WARNING: No Apple Development or Developer ID Application signing identity is available. This ad-hoc build will make macOS re-ask for folder access after every rebuild.\n' >&2
 fi
 
+counter_file="${WSCOMMANDER_RELEASE_COUNTER_FILE:-}"
+if [[ -z "$counter_file" ]]; then
+    git_common_dir="$(git rev-parse --git-common-dir)"
+    counter_file="$git_common_dir/wscommander-release-build-number"
+fi
+
+# Keep the lock on a separate file whose inode survives updates to the counter.
+exec 9>>"$counter_file.lock"
+/usr/bin/lockf 9
+
+# The existing 1.0.0 shipped with CFBundleVersion 1.
+last_build_number=1
+if [[ -e "$counter_file" || -L "$counter_file" ]]; then
+    if [[ ! -f "$counter_file" ]]; then
+        printf 'Release counter is not a regular file: %s\n' "$counter_file" >&2
+        exit 1
+    fi
+    last_build_number="$(<"$counter_file")"
+fi
+if [[ ! "$last_build_number" =~ ^[1-9][0-9]{0,17}$ ]]; then
+    printf 'Invalid release build number in %s\n' "$counter_file" >&2
+    exit 1
+fi
+version="1.0.$last_build_number"
+build_number=$((last_build_number + 1))
+build_settings+=("MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$build_number")
+
+counter_update="$(mktemp "$counter_file.XXXXXX")"
+trap 'rm -f -- "$counter_update"' EXIT
+printf '%s\n' "$build_number" >"$counter_update"
+
 log_file="$repo_root/build/release-build.log"
 app_path="$repo_root/build/DerivedData/Build/Products/Release/WS Commander.app"
 mkdir -p "$repo_root/build"
+printf 'Building Release %s (build %s)\n' "$version" "$build_number"
 if xcodebuild build \
     -project Wscommander.xcodeproj \
     -scheme Wscommander \
@@ -91,6 +123,15 @@ else
     tail -n 80 "$log_file" >&2
     exit "$build_status"
 fi
+
+info_plist="$app_path/Contents/Info.plist"
+if [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$info_plist")" != "$version" ||
+      "$(/usr/bin/plutil -extract CFBundleVersion raw "$info_plist")" != "$build_number" ||
+      "$("$app_path/Contents/Resources/bin/wsc" --version)" != "wsc $version" ]]; then
+    printf 'Release version verification failed for %s (expected %s, build %s)\n' "$app_path" "$version" "$build_number" >&2
+    exit 1
+fi
+mv -f -- "$counter_update" "$counter_file"
 
 printf 'Built app: %s\n' "$app_path"
 printf 'Designated requirement:\n'
