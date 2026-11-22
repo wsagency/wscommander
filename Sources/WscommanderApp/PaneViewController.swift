@@ -96,6 +96,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var cutEntryIDs: Set<PaneEntryID> = []
     private var isUpdatingVisibleRows = false
     private var panelSettings = PanelSettings()
+    private var columnLayouts = PaneColumnLayouts()
     private var quickSearchMode = QuickSearchMode.typeToFilter
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
 
@@ -109,6 +110,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     var listingSnapshot: PaneListingSnapshot { listingModel.snapshot }
     var isListingInProgress: Bool { isListing }
+    var hasPendingLocationChange: Bool {
+        guard let listingRequest else { return false }
+        return listingRequest.destination != navigation.location
+    }
     var currentConnectionState: PaneConnectionState { connectionState }
     var currentStatusText: String { status.stringValue }
     @discardableResult
@@ -140,7 +145,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onActivate: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
-    var onColumnsChanged: (([PaneColumn]) -> Void)?
+    var onColumnLayoutEdit: ((SettingsMutation) -> Bool)?
     var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
     var onViewModeChanged: (() -> Void)?
@@ -161,7 +166,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         onNavigationChanged?()
     }
     /// The user asked for the preview: what is under the cursor now is theirs to see.
-    func userRequestedPreview() { previewProvenance.record(.user) }
+    func userRequestedPreview() { previewProvenance.resumePreview() }
     var onSortChanged: (() -> Void)?
     var onTogglePaneTransfers: (() -> Void)?
     var onCancelPaneTransfers: (() -> Void)?
@@ -257,11 +262,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             setStatus: { [weak self] message in self?.setStatus(message) }
         ))
         volumeStatusAdapter.onChange = { [weak self] in self?.updateStatus() }
-        fullPresentation.onColumnsChanged = { [weak self] columns in
-            guard let self else { return }
-            if self.paneID == "left" { self.panelSettings.leftColumns = columns }
-            else { self.panelSettings.rightColumns = columns }
-            self.onColumnsChanged?(columns)
+        fullPresentation.onColumnLayoutEdit = { [weak self] edit in
+            self?.onColumnLayoutEdit?(edit) ?? false
         }
         fullPresentation.onSort = { [weak self] column in
             guard let self else { return }
@@ -296,41 +298,69 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-    func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
-        let themeChanged = panelSettings.theme != panels.theme
-        panelSettings = panels
-        self.quickSearchMode = quickSearchMode
-        guard isViewLoaded else { return }
-        if themeChanged { updateThemeChrome() }
-        pathField.font = .systemFont(ofSize: CGFloat(panelSettings.fontSize), weight: .regular)
-        updatePresentation()
-        updateVisibleRows()
+    func applyColumnLayouts(_ layouts: PaneColumnLayouts) {
+        columnLayouts = layouts
+        if isViewLoaded { fullPresentation.updateColumnLayouts(layouts) }
     }
 
-    func applyTheme(_ theme: WorkspaceTheme) {
-        guard panelSettings.theme != theme else { return }
-        panelSettings.theme = theme
-        guard isViewLoaded else { return }
-        updateThemeChrome()
+    func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
+        let previous = panelSettings
+        panelSettings = panels
+        self.quickSearchMode = quickSearchMode
+        guard isViewLoaded, previous != panels else { return }
+        if previous.workspaceAppearance != panels.workspaceAppearance || previous.fontSize != panels.fontSize {
+            updateThemeChrome()
+        }
+        if previous.directoriesFirst != panels.directoriesFirst || previous.sortCaseSensitive != panels.sortCaseSensitive ||
+            previous.columns(forPaneID: paneID) != panels.columns(forPaneID: paneID) {
+            updatePresentation()
+            updateVisibleRows()
+        } else {
+            refreshAppearancePreservingSelection()
+            if previous.sizeFormat != panels.sizeFormat { updateStatus() }
+        }
+    }
+
+    private func refreshAppearancePreservingSelection() {
         let selection = currentSelectedIndexes
+        let cursor = currentCursorIndex
+        let wasVisible = cursor >= 0 && (usesCollectionPresentation
+            ? collectionPresentation.isItemVisible(at: cursor) : table.visibleRect.intersects(table.rect(ofRow: cursor)))
         isUpdatingCollectionSelection = true
         defer { isUpdatingCollectionSelection = false }
-        refreshFullPresentation()
-        refreshCollectionPresentation()
+        let snapshot = presentationSnapshot()
+        fullPresentation.render(snapshot)
+        collectionPresentation.render(snapshot)
         if usesCollectionPresentation {
             collectionPresentation.applySelection(selection)
+        } else if table.selectedRowIndexes != selection || table.selectedRow != cursor {
+            // In Full mode the most recently selected row can be anywhere in the marked rows.
+            if cursor >= 0, selection.contains(cursor) {
+                let lastSelection = IndexSet(integer: cursor)
+                table.selectRowIndexes(selection.subtracting(lastSelection), byExtendingSelection: false)
+                table.selectRowIndexes(lastSelection, byExtendingSelection: true)
+            } else {
+                table.selectRowIndexes(selection, byExtendingSelection: false)
+            }
+        }
+        guard wasVisible else { return }
+        view.layoutSubtreeIfNeeded()
+        if usesCollectionPresentation {
+            if !collectionPresentation.isItemVisible(at: cursor) { collectionPresentation.scrollToItem(at: cursor) }
         } else {
-            table.selectRowIndexes(selection, byExtendingSelection: false)
+            table.scrollRowToVisible(cursor)
         }
     }
 
     private func updateThemeChrome() {
-        let theme = panelSettings.theme
-        (view as? PaneRootView)?.theme = theme
-        headerHeightConstraint?.constant = theme.usesNativeStyle ? 36 : 28
-        filterWidthConstraint?.constant = theme.usesNativeStyle ? 130 : 180
-        status.textColor = theme.palette?.text ?? .secondaryLabelColor
-        tabStripAdapter.applyTheme(theme)
+        let appearance = panelSettings.workspaceAppearance
+        let native = appearance.theme.usesNativeStyle
+        (view as? PaneRootView)?.workspaceAppearance = appearance
+        pathField.font = .systemFont(ofSize: CGFloat(min(max(panelSettings.fontSize, 8), 32)))
+        headerHeightConstraint?.constant = max(native ? 36 : 28, pathField.intrinsicContentSize.height + 4)
+        filterWidthConstraint?.constant = native ? 130 : 180
+        status.textColor = appearance.palette.statusText
+        tabStripAdapter.applyTheme(appearance.theme)
     }
 
     private var headerHeightConstraint: NSLayoutConstraint?
@@ -343,7 +373,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         case .regular: base = 20
         case .comfortable: base = 24
         }
-        return base + (panelSettings.theme.usesNativeStyle ? 3 : 0)
+        // A compact row reserves two points for padding. Keep the density differences for taller fonts.
+        let extraFontHeight = max(0, PaneTypography(panelSettings).lineHeight + 2 - 18)
+        let nativePadding: CGFloat = panelSettings.theme.usesNativeStyle ? 3 : 0
+        return base + extraFontHeight + nativePadding
     }
     private func presentationSnapshot() -> PanePresentationSnapshot {
         PanePresentationSnapshot(paneID: paneID, location: navigation.location,
@@ -354,6 +387,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                  mode: tabs.activeViewMode,
                                  isBranchView: branchViewAdapter.isActive,
                                  rowHeight: rowHeight(for: panelSettings.rowDensity),
+                                 columnLayouts: columnLayouts,
                                  metadataValue: { [weak self] entry, column in
                                      self?.metadataValue(for: entry, column: column) ?? "?"
                                  })
@@ -375,6 +409,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     override func loadView() {
         let root = PaneRootView()
+        root.wantsLayer = true
         root.onEffectiveAppearanceChanged = { [weak self] in
             self?.table.headerView?.needsDisplay = true
             self?.table.headerView?.displayIfNeeded()
@@ -385,7 +420,6 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         pathField.setAccessibilityIdentifier("pane-\(paneID)-path")
         pathField.setAccessibilityLabel(String(localized: "Pane path"))
         pathField.setAccessibilityHelp(String(localized: "Enter a folder path and press Return"))
-        pathField.font = .systemFont(ofSize: CGFloat(panelSettings.fontSize), weight: .regular)
         pathField.cell?.lineBreakMode = .byTruncatingHead
         pathField.setContentHuggingPriority(.defaultLow, for: .horizontal)
         pathField.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
@@ -573,8 +607,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         guard tabs.activeViewMode != mode || wasBranchView else { return }
         tabs.activeViewMode = mode
         updatePresentation()
-        if wasBranchView { loadDirectory() } else { updateVisibleRows() }
-        navigationChanged()
+        if wasBranchView { loadDirectory(origin: .ambient) } else { updateVisibleRows(origin: .ambient) }
+        // Switching presentation does not make the current selection a new user selection.
+        onNavigationChanged?()
         onViewModeChanged?()
     }
     private func updatePresentation() {
@@ -849,7 +884,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func metadataValue(for entry: PaneEntry, column: PaneColumn) -> String {
-        let columns = Set(panelSettings.columns(forPaneID: paneID)).subtracting([.name, .extension, .size, .modified])
+        var columns = fullPresentation.metadataColumns
+        if let sortColumn = PaneVisibleRows.metadataSortColumn(for: sort), !branchViewAdapter.isActive {
+            columns.insert(sortColumn)
+        }
         return metadataLoader.value(
             for: entry,
             column: column,
@@ -863,6 +901,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                    values[sortColumn] != nil {
                     self.updateVisibleRows(origin: .ambient, showsProgress: false)
                 } else {
+                    if let sortColumn = PaneVisibleRows.metadataSortColumn(for: self.sort),
+                       !columns.contains(sortColumn), !self.branchViewAdapter.isActive {
+                        // The sort may have changed while the other metadata was loading.
+                        _ = self.metadataValue(for: self.visibleEntries[row], column: sortColumn)
+                    }
                     self.table.reloadData(forRowIndexes: IndexSet(integer: row),
                                           columnIndexes: IndexSet(integersIn: 0..<self.table.numberOfColumns))
                 }
@@ -871,17 +914,29 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func visibleTableEntryIDs() -> Set<PaneEntryID>? {
+        visibleTableRowRange().map { Set(visibleEntries[$0].map(\.id)) }
+    }
+
+    private func visibleTableRowRange() -> Range<Int>? {
         guard !table.isHidden, table.numberOfRows > 0 else { return nil }
         let visibleRows = table.rows(in: table.visibleRect)
         guard visibleRows.location >= 0, visibleRows.length > 0 else { return nil }
         let lower = min(visibleRows.location, visibleEntries.count)
         let upper = min(visibleRows.location + visibleRows.length, visibleEntries.count)
-        return Set(visibleEntries[lower..<max(lower, upper)].map(\.id))
+        return lower..<max(lower, upper)
     }
 
     @objc private func visibleTableRowsDidChange(_ notification: Notification) {
-        guard let visibleEntryIDs = visibleTableEntryIDs() else { return }
-        metadataLoader.cancelOffscreenEntries(visibleEntryIDs)
+        guard let rows = visibleTableRowRange() else { return }
+        metadataLoader.cancelOffscreenEntries(Set(visibleEntries[rows].map(\.id)))
+        // A folder can hide the sort column. Load its metadata for visible entries independently of the header.
+        guard !branchViewAdapter.isActive,
+              let sortColumn = PaneVisibleRows.metadataSortColumn(for: sort),
+              !fullPresentation.metadataColumns.contains(sortColumn),
+              case .local = navigation.location else { return }
+        for entry in visibleEntries[rows] where entry.name != ".." {
+            _ = metadataValue(for: entry, column: sortColumn)
+        }
     }
 
     private func tableSelectionDidChange(_ indexes: IndexSet) {
@@ -903,12 +958,6 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func controlTextDidBeginEditing(_ notification: Notification) {
         onActivate?()
-        if notification.object as? NSTextField === pathField {
-            if case .local(let url) = navigation.location {
-                pathField.stringValue = url.path
-                pathField.setAccessibilityValue(pathField.stringValue)
-            }
-        }
     }
     func controlTextDidEndEditing(_ notification: Notification) {
         if notification.object as? NSTextField === pathField { updatePathDisplay() }
@@ -1756,13 +1805,12 @@ private extension PaneConnectionState {
 
 @MainActor
 private final class PaneRootView: AppearanceAwareBackgroundView {
-    var theme: WorkspaceTheme = .original {
-        didSet { background = theme.palette?.chrome ?? .windowBackgroundColor }
+    var workspaceAppearance = WorkspaceAppearance() {
+        didSet { background = workspaceAppearance.palette.chrome ?? .windowBackgroundColor }
     }
     var onEffectiveAppearanceChanged: (() -> Void)?
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
         onEffectiveAppearanceChanged?()
     }
     var isActivePane = false {
@@ -1772,9 +1820,10 @@ private final class PaneRootView: AppearanceAwareBackgroundView {
     override func updateLayer() {
         super.updateLayer()
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.cornerRadius = theme.usesNativeStyle ? 8 : 3
-            layer?.borderWidth = theme.usesNativeStyle ? (isActivePane ? 1 : 0) : (isActivePane ? 2 : 1)
-            let accent = theme.palette?.accent ?? .controlAccentColor
+            let native = workspaceAppearance.theme.usesNativeStyle
+            layer?.cornerRadius = native ? 8 : 3
+            layer?.borderWidth = native ? (isActivePane ? 1 : 0) : (isActivePane ? 2 : 1)
+            let accent = workspaceAppearance.palette.accent ?? .controlAccentColor
             layer?.borderColor = (isActivePane ? accent : NSColor.separatorColor).cgColor
         }
     }

@@ -18,6 +18,7 @@ final class TextEditorCoordinator {
         let id = UUID()
         let url: URL
         let parent: NSWindow?
+        let mayPresent: () -> Bool
         let onOpenFailure: ((URL, TextDocumentError) -> Bool)?
         let status: (String) -> Void
         let task: Task<Result<LoadedTextDocument, TextDocumentError>, Never>
@@ -30,9 +31,6 @@ final class TextEditorCoordinator {
     }
     private var pendingOpens: [URL: OpenRequest] = [:]
     private var keyMonitor: Any?
-    /// The window receiving main-menu commands; the smoke, which never activates the app, injects it.
-    var keyWindow: () -> NSWindow? = { NSApp.keyWindow }
-
     init(actions: Actions,
          loadDocument: @escaping @Sendable (URL) throws -> LoadedTextDocument = { try TextDocumentFile.load(from: $0) }) {
         self.actions = actions
@@ -48,7 +46,8 @@ final class TextEditorCoordinator {
 
     /// The callback may handle a binary, undecodable, or oversized file and return true to
     /// suppress the default sheet. Other read failures are reported through `status`.
-    func open(_ url: URL, parent: NSWindow?, onOpenFailure: ((URL, TextDocumentError) -> Bool)? = nil,
+    func open(_ url: URL, parent: NSWindow?, mayPresent: @escaping () -> Bool = { true },
+              onOpenFailure: ((URL, TextDocumentError) -> Bool)? = nil,
               status: @escaping (String) -> Void) {
         let key = Self.key(for: url)
         if let existing = controller(for: key) {
@@ -64,7 +63,8 @@ final class TextEditorCoordinator {
             catch let error as TextDocumentError { return .failure(error) }
             catch { return .failure(.ioFailure(EIO)) }
         }
-        let request = OpenRequest(url: url, parent: parent, onOpenFailure: fallback, status: status, task: worker)
+        let request = OpenRequest(url: url, parent: parent, mayPresent: mayPresent,
+                                  onOpenFailure: fallback, status: status, task: worker)
         pendingOpens.updateValue(request, forKey: key)?.task.cancel()
         Task { [weak self, requestID = request.id] in
             let result = await worker.value
@@ -75,6 +75,7 @@ final class TextEditorCoordinator {
     private func finishOpening(_ url: URL, requestID: UUID, result: Result<LoadedTextDocument, TextDocumentError>) {
         guard let request = pendingOpens[url], request.id == requestID else { return }
         pendingOpens.removeValue(forKey: url)
+        guard request.mayPresent() else { return }
         if let existing = controller(for: url) {
             existing.present()
             return
@@ -156,17 +157,15 @@ final class TextEditorCoordinator {
 
     static func key(for url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
 
-    /// Performs a main-menu Edit command chosen while an editor window is key. Returns false when no
-    /// editor is key, so the command acts on the panes. (Shortcuts never reach the menu: the key
-    /// monitor below handles them first.)
-    func performInKeyEditor(_ command: TextEditorWindowController.MenuEditCommand) -> Bool {
-        guard let controller = keyWindow()?.windowController as? TextEditorWindowController,
+    /// Shows the editor's Find bar when its window is key.
+    func showFind(in window: NSWindow?) -> Bool {
+        guard let controller = window?.windowController as? TextEditorWindowController,
               controllers.contains(where: { $0 === controller }) else { return false }
-        controller.perform(command)
+        controller.runTextFinder(.showFindInterface)
         return true
     }
 
-    /// Editor shortcuts must win over the registry-built main menu, whose ⌘C/⌘V/⌘A/⌘F and function
+    /// Editor shortcuts must win over the registry-built main menu, whose ⌘F and function
     /// keys act on panes. A local monitor sees key events for editor windows before any key-equivalent
     /// dispatch, so it is installed only while an editor is open.
     private func updateKeyMonitor() {
@@ -501,6 +500,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
 
     func handleKeyEquivalent(_ event: NSEvent) -> Bool {
         guard event.type == .keyDown else { return false }
+        if FocusedTextEditing(in: window)?.performKeyEquivalent(event) == true { return true }
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let characters = event.charactersIgnoringModifiers ?? ""
         // Function keys are pane commands in the main menu (F5 copy, F8 delete…); never let them
@@ -510,17 +510,12 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         }
         guard flags.contains(.command) else { return false }
         let finder = runTextFinder
-        let send = sendToFocusedText
         switch (characters.lowercased(), flags.subtracting(.command)) {
         case ("s", []): saveDocument(nil)
         case ("s", [.shift]): saveDocumentAs(nil)
         case ("w", []): window?.performClose(nil)
         case ("z", []): undoManagerForEditing?.undo()
         case ("z", [.shift]): undoManagerForEditing?.redo()
-        case ("x", []): send(#selector(NSText.cut(_:)))
-        case ("c", []): send(#selector(NSText.copy(_:)))
-        case ("v", []): send(#selector(NSText.paste(_:)))
-        case ("a", []): send(#selector(NSText.selectAll(_:)))
         case ("f", []): finder(.showFindInterface)
         case ("f", [.option]): finder(.showReplaceInterface)
         case ("g", []): finder(.nextMatch)
@@ -532,22 +527,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         return true
     }
 
-    /// Main-menu Edit commands that act on the editor's text instead of the panes.
-    enum MenuEditCommand { case cut, copy, paste, selectAll, find }
-
-    func perform(_ command: MenuEditCommand) {
-        switch command {
-        case .cut: sendToFocusedText(#selector(NSText.cut(_:)))
-        case .copy: sendToFocusedText(#selector(NSText.copy(_:)))
-        case .paste: sendToFocusedText(#selector(NSText.paste(_:)))
-        case .selectAll: sendToFocusedText(#selector(NSText.selectAll(_:)))
-        case .find: runTextFinder(.showFindInterface)
-        }
-    }
-
-    private func sendToFocusedText(_ action: Selector) { _ = window?.firstResponder?.tryToPerform(action, with: nil) }
-
-    private func runTextFinder(_ action: NSTextFinder.Action) {
+    fileprivate func runTextFinder(_ action: NSTextFinder.Action) {
         let sender = NSMenuItem()
         sender.tag = action.rawValue
         textView.performTextFinderAction(sender)

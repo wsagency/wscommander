@@ -39,6 +39,7 @@ public struct PaneEntry: Sendable, Identifiable {
     public let modifiedAt: Date?
     public let attributes: String?
     public let networkVolumeLabel: String?
+    fileprivate(set) var remoteSessionGeneration: UUID?
 
     public var displayName: String {
         guard let networkVolumeLabel else { return name }
@@ -342,12 +343,14 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
         guard case .remote(let profileID, let path) = location, let profile = profiles[profileID] else {
             throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane location error or entry attribute note."))
         }
-        let fs = try await sessions.session(profileID: profileID, profile: profile, factory: factory)
+        let fs = try await sessions.establishedSession(profileID: profileID, profile: profile, factory: factory)
         let entries = try await fs.list(path: path).map { item in
             let child = Self.join(path, item.name)
-            return PaneEntry(id: .remote(profileID, child), reference: .remote(profileID: profileID, path: child), name: item.name,
-                             kind: item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file), size: item.size,
-                             modifiedAt: item.modified, attributes: item.permissions)
+            var entry = PaneEntry(id: .remote(profileID, child), reference: .remote(profileID: profileID, path: child), name: item.name,
+                                  kind: item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file), size: item.size,
+                                  modifiedAt: item.modified, attributes: item.permissions)
+            entry.remoteSessionGeneration = fs.generationID
+            return entry
         }
         return PaneListing(entries: entries, capabilities: .localWritable.subtracting(.watch), connectionState: .connected)
     }
@@ -388,7 +391,7 @@ public actor RemotePaneSessionRegistry {
     }
     /// Lookups waiting for a creation, by creation and then by lookup. Each one resumes on its own, so a cancelled
     /// lookup returns without waiting for the client and the others keep waiting.
-    private var creationWaiters: [Int: [Int: CheckedContinuation<any RemoteFileSystem, Error>]] = [:]
+    private var creationWaiters: [Int: [Int: CheckedContinuation<RemotePaneSession, Error>]] = [:]
     private var nextWaiterID = 0
     public init() {}
 
@@ -413,11 +416,12 @@ public actor RemotePaneSessionRegistry {
     /// Concurrent lookups share one creation, so a profile has at most one session per connection generation.
     public func session(profileID: String, profile: RemoteConnectionProfile,
                         factory: @escaping RemotePaneLocationProvider.FileSystemFactory) async throws -> any RemoteFileSystem {
-        try await session(profileID: profileID, profile: profile, factory: factory, requiring: nil)
+        try await establishedSession(profileID: profileID, profile: profile, factory: factory)
     }
 
-    func session(profileID: String, profile: RemoteConnectionProfile, factory: @escaping RemotePaneLocationProvider.FileSystemFactory,
-                 requiring generation: Int?) async throws -> any RemoteFileSystem {
+    func establishedSession(profileID: String, profile: RemoteConnectionProfile,
+                            factory: @escaping RemotePaneLocationProvider.FileSystemFactory,
+                            requiring generation: Int? = nil) async throws -> RemotePaneSession {
         guard let epoch = self.generation(for: profileID), generation == nil || generation == epoch else {
             throw Self.disconnectedError
         }
@@ -472,11 +476,11 @@ public actor RemotePaneSessionRegistry {
         // goes through it. One that was there before this Connect stays when the listing fails.
         if generation(for: profileID) != nil, sessions[profileID] != nil || creations[profileID] != nil {
             let hadSession = sessions[profileID] != nil
-            let session = try await session(profileID: profileID, profile: profile, factory: factory)
+            let session = try await establishedSession(profileID: profileID, profile: profile, factory: factory)
             do {
                 _ = try await session.list(path: profile.initialPath)
             } catch {
-                if !hadSession, let made = session as? RemotePaneSession { await connectFailed(profileID: profileID, session: made, error: error) }
+                if !hadSession { await connectFailed(profileID: profileID, session: session, error: error) }
                 throw error
             }
             return
@@ -525,7 +529,7 @@ public actor RemotePaneSessionRegistry {
     }
     private func runCreation(profileID: String, profile: RemoteConnectionProfile, epoch: Int, creationID: Int,
                              factory: RemotePaneLocationProvider.FileSystemFactory) async {
-        let result: Result<any RemoteFileSystem, Error>
+        let result: Result<RemotePaneSession, Error>
         do { result = .success(try await createSession(profileID: profileID, profile: profile, epoch: epoch, creationID: creationID, factory: factory)) }
         catch { result = .failure(error) }
         creationWaiters.removeValue(forKey: creationID)?.values.forEach { $0.resume(with: result) }
@@ -577,8 +581,9 @@ public actor RemotePaneSessionRegistry {
 
     /// An interactive change operates on the user's current session and never waits for a
     /// connection attempt or causes a disconnected profile to be reopened.
-    func connectedSession(profileID: String) throws -> any RemoteFileSystem {
+    func connectedSession(profileID: String, expectedGeneration: UUID) throws -> any RemoteFileSystem {
         guard let session = sessions[profileID], states[profileID] == .connected else { throw Self.disconnectedError }
+        guard session.generationID == expectedGeneration else { throw InteractiveRenameError.sourceChanged }
         return session
     }
 }
@@ -589,6 +594,7 @@ public actor RemotePaneSessionRegistry {
 /// reconnect a profile the user disconnected. After `invalidate()` every call fails with
 /// "Remote location disconnected."; calls already running finish before the transport is closed.
 final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
+    let generationID = UUID()
     private let fileSystem: any RemoteFileSystem
     private let lock = NSLock()
     private var invalidated = false

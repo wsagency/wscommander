@@ -30,6 +30,48 @@ final class RenameRulesTests: XCTestCase {
 
     private var localOperations: PaneFileOperations { PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [])) }
 
+    func testInteractiveRenameRejectsRetargetedParentWithSameHardLink() async throws {
+        let files = FileManager.default
+        for duringConflict in [false, true] {
+            let first = try makeLocalCase(.fileOntoFile, "rename-parent-\(duringConflict)")
+            let second = try makeLocalCase(.fileOntoFile, "rename-other-parent-\(duringConflict)")
+            let alias = fixture.left.appendingPathComponent("rename-alias-\(duringConflict)")
+            let original = first.appendingPathComponent("src.txt")
+            let other = second.appendingPathComponent("src.txt")
+            try files.removeItem(at: other)
+            try files.linkItem(at: original, to: other)
+            try files.createSymbolicLink(at: alias, withDestinationURL: first)
+            let listing = try await LocalPaneLocationProvider().list(.local(alias))
+            let entry = try XCTUnwrap(listing.entries.first { $0.name == "src.txt" })
+            let selection = try await InteractiveRenameSource(capturing: entry)
+            let retarget: @Sendable () throws -> Void = {
+                try FileManager.default.removeItem(at: alias)
+                try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: second)
+            }
+            if !duringConflict { try retarget() }
+            let newName = duringConflict ? "dst.txt" : "renamed.txt"
+            let report = await localOperations.renameInteractively(
+                selection, to: newName, settings: .init(), admission: OperationAdmissionOrder(),
+                resolveConflict: { _ in
+                    do { try retarget(); return .replace }
+                    catch { XCTFail("Could not retarget fixture alias: \(error)"); return .cancelRemaining }
+                }, confirmUnconfirmedName: { _ in false }
+            )
+            guard case .failed(let reason)? = report.items.first?.outcome else {
+                XCTFail("Expected a changed source, received \(report.items).")
+                continue
+            }
+            XCTAssertTrue(reason.contains(InteractiveRenameError.sourceChanged.localizedDescription), reason)
+            XCTAssertEqual(try String(contentsOf: original, encoding: .utf8), "source")
+            XCTAssertEqual(try String(contentsOf: other, encoding: .utf8), "source")
+            if duringConflict {
+                XCTAssertEqual(try String(contentsOf: second.appendingPathComponent(newName), encoding: .utf8), "target")
+            } else {
+                XCTAssertFalse(files.fileExists(atPath: second.appendingPathComponent(newName).path))
+            }
+        }
+    }
+
     /// A fresh folder under the scratch root holding the source and the occupant of the new name.
     private func makeLocalCase(_ shape: Shape, _ label: String) throws -> URL {
         let folder = fixture.left.appendingPathComponent("\(shape.rawValue)-\(label)", isDirectory: true)
@@ -231,6 +273,37 @@ final class RenameRulesTests: XCTestCase {
     }
 
     // MARK: SFTP (stub)
+
+    func testInteractiveRemoteRenameStaysWithListingSession() async throws {
+        let original = RenameRulesRemote(files: ["source.txt"], folders: [], atomicReplace: false)
+        let replacement = RenameRulesRemote(files: ["source.txt"], folders: [], atomicReplace: false)
+        let sessions = RemotePaneSessionRegistry()
+        let firstProfile = RemoteConnectionProfile(id: "srv", host: "first.invalid", username: "u", protocolKind: .sftp)
+        let secondProfile = RemoteConnectionProfile(id: "srv", host: "second.invalid", username: "u", protocolKind: .sftp)
+        let first = RemotePaneLocationProvider(profiles: [firstProfile], sessions: sessions, factory: { _ in original })
+        let second = RemotePaneLocationProvider(profiles: [secondProfile], sessions: sessions, factory: { _ in replacement })
+        let root = PaneLocation.remote(profileID: firstProfile.id, path: "/")
+        let listing = try await first.list(root)
+        let selected = try await InteractiveRenameSource(capturing: XCTUnwrap(listing.entries.first))
+        await first.disconnect(profileID: firstProfile.id)
+        try await second.connect(profileID: secondProfile.id)
+        let operations = PaneFileOperations(remote: second)
+        func rename(_ source: InteractiveRenameSource) async -> PaneOperationReport {
+            await operations.renameInteractively(source, to: "renamed.txt", settings: .init(), admission: .init(),
+                                                 resolveConflict: { _ in .cancelRemaining }, confirmUnconfirmedName: { _ in false })
+        }
+        let report = await rename(selected)
+        XCTAssertEqual(report.items.first?.outcome, .failed(InteractiveRenameError.sourceChanged.localizedDescription))
+        let writes = await replacement.log
+        XCTAssertEqual(writes, [])
+
+        let current = try await second.list(root)
+        let refreshed = try await InteractiveRenameSource(capturing: XCTUnwrap(current.entries.first))
+        let success = await rename(refreshed)
+        XCTAssertEqual(success.items.map(\.outcome), [.completed])
+        let successfulWrites = await replacement.log
+        XCTAssertEqual(successfulWrites, ["rename /source.txt /renamed.txt"])
+    }
 
     private func remoteOperations(_ stub: RenameRulesRemote) -> PaneFileOperations {
         let profile = RemoteConnectionProfile(id: "srv", host: "example.invalid", username: "u", protocolKind: .sftp)

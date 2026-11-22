@@ -793,14 +793,13 @@ public struct LocalFileOperations: FileOperations {
         /// For overwrites: the destination entry the decision was made about.
         var replacedDestinationInfo: stat?
         var isCaseOnlyRename = false
+        let interactiveRename = item.kind == .rename ? InteractiveRenameSource.current : nil
         if let source = item.source, let destination = item.destination {
             do {
-                let currentSource = try fileStat(source)
-                sourceInfo = currentSource
-                if item.kind == .rename, let expected = InteractiveRenameSource.current?.localVersion,
-                   !sameContentVersion(currentSource, expected.info) {
-                    throw InteractiveRenameError.sourceChanged
+                let currentSource = try withInteractiveRenameParent(of: source, matching: interactiveRename) {
+                    try fileStat(source, in: $0)
                 }
+                sourceInfo = currentSource
                 if source.standardizedFileURL == destination.standardizedFileURL {
                     let outcome: FileOperationOutcome
                     switch item.kind {
@@ -824,12 +823,10 @@ public struct LocalFileOperations: FileOperations {
                 }
                 if isCaseOnlyRename {
                     do {
-                        if let expected = InteractiveRenameSource.current?.localVersion,
-                           !sameContentVersion(try fileStat(source), expected.info) {
-                            throw InteractiveRenameError.sourceChanged
-                        }
                         try protectedLocations?.validate(source)
-                        try renameCaseOnly(source, to: destination)
+                        try withInteractiveRenameParent(of: source, matching: interactiveRename) {
+                            try renameCaseOnly(source, to: destination, in: $0)
+                        }
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                     } catch let failure as PartialCaseRenameFailure {
                         return FileOperationItemResult(source: source, destination: failure.stagingURL, outcome: .partialOutput(failure.stagingURL, failure.localizedDescription))
@@ -963,7 +960,6 @@ public struct LocalFileOperations: FileOperations {
                 }
             case .move, .rename:
                 guard let source = item.source, let destination = item.destination else { throw OperationFailure.invalidRequest }
-                let interactiveRename = item.kind == .rename ? InteractiveRenameSource.current : nil
                 if source.standardizedFileURL == destination.standardizedFileURL {
                     return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                 }
@@ -979,16 +975,16 @@ public struct LocalFileOperations: FileOperations {
                     // was about: same device, inode, and type.
                     if let sourceInfo {
                         let current = try fileStat(source)
-                        if let expected = interactiveRename?.localVersion, !sameContentVersion(current, expected.info) {
-                            throw InteractiveRenameError.sourceChanged
-                        }
                         guard sameIdentity(current, sourceInfo) else { throw OperationFailure.sourceChanged(source.path) }
                         try requireStagedTree(sourceInfo, at: source)
                     }
                     if replacementDestination != nil {
                         try confirmReplacement(of: destination)
-                        if let backup = try moveReplacingDestination(source, sourceInfo: sourceInfo, to: destination,
-                                                                     expected: replacedDestinationInfo) {
+                        let backup = try withInteractiveRenameParent(of: source, matching: interactiveRename) {
+                            try moveReplacingDestination(source, sourceInfo: sourceInfo, to: destination,
+                                                         expected: replacedDestinationInfo, in: $0)
+                        }
+                        if let backup {
                             return FileOperationItemResult(
                                 source: source,
                                 destination: destination,
@@ -999,9 +995,11 @@ public struct LocalFileOperations: FileOperations {
                     }
                     // Coordinating an iCloud source can take long: the permission is asked again after it.
                     try OperationAuthority.current?.requireFileChanges()
-                    let renamed = renameExclusive(source, to: destination)
-                    if renamed == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
-                    if errno != EXDEV || interactiveRename != nil { throw CorePOSIXError(code: errno, path: destination.path) }
+                    let renameError = try withInteractiveRenameParent(of: source, matching: interactiveRename) {
+                        renameExclusive(source, to: destination, in: $0) == 0 ? 0 : errno
+                    }
+                    if renameError == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
+                    if renameError != EXDEV || interactiveRename != nil { throw CorePOSIXError(code: renameError, path: destination.path) }
                 }
                 // An interactive rename is a change to a directory entry. In particular a
                 // mounted volume root may name another device than its containing folder.
@@ -1227,6 +1225,28 @@ public struct LocalFileOperations: FileOperations {
         catch let error as CorePOSIXError where error.code == ENOENT { return nil }
     }
 
+    func interactiveRenameSnapshot(at source: URL) throws -> (EntryVersion, StagedEntry.Identity) {
+        let parent = try openDirectory(source.deletingLastPathComponent(), flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
+        defer { _ = Darwin.close(parent) }
+        guard let identity = StagedEntry.identity(of: parent) else { throw InteractiveRenameError.sourceChanged }
+        return (EntryVersion(info: try fileStat(source, in: parent)), identity)
+    }
+
+    /// Follow the selected path to the original parent, then keep that directory open while
+    /// checking the entry and applying the rename. A later alias change cannot redirect a write.
+    private func withInteractiveRenameParent<T>(of source: URL, matching snapshot: InteractiveRenameSource?,
+                                               _ perform: (Int32?) throws -> T) throws -> T {
+        guard let snapshot else { return try perform(nil) }
+        try Task.checkCancellation()
+        let parent = try openDirectory(source.deletingLastPathComponent(), flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
+        defer { _ = Darwin.close(parent) }
+        guard let expectedParent = snapshot.localParent, StagedEntry.identity(of: parent) == expectedParent,
+              let version = snapshot.localVersion, sameContentVersion(try fileStat(source, in: parent), version.info) else {
+            throw InteractiveRenameError.sourceChanged
+        }
+        return try perform(parent)
+    }
+
     /// Publishes `staged`, a finished file in the destination's folder that something other than
     /// this engine produced (a download, a new archive), under `destination`.
     ///
@@ -1324,24 +1344,29 @@ public struct LocalFileOperations: FileOperations {
     /// Stages the source next to the destination and swaps it in. What was staged must be the
     /// item the conflict decision was about (`sourceInfo`), whatever its path came to name while
     /// the decision was pending; otherwise it is moved back and nothing is replaced.
-    private func moveReplacingDestination(_ source: URL, sourceInfo: stat?, to destination: URL, expected: stat?) throws -> URL? {
+    private func moveReplacingDestination(_ source: URL, sourceInfo: stat?, to destination: URL,
+                                         expected: stat?, in directory: Int32? = nil) throws -> URL? {
         let staged = stagingSibling(for: destination)
-        guard renameExclusive(source, to: staged) == 0 else {
+        guard renameExclusive(source, to: staged, in: directory) == 0 else {
             throw CorePOSIXError(code: errno, path: source.path)
         }
         // What the rename moved; only that entry is put in place, or given its name back.
-        let moved = StagedEntry.identity(at: staged)
+        let moved = (try? fileStat(staged, in: directory)).map(StagedEntry.Identity.init)
         do {
-            if let sourceInfo, !sameIdentity(try fileStat(staged), sourceInfo) {
+            if let sourceInfo, !sameIdentity(try fileStat(staged, in: directory), sourceInfo) {
                 throw OperationFailure.sourceChanged(source.path)
+            }
+            if let directory {
+                return try commitReplacement(in: directory, staged: staged.lastPathComponent, created: moved,
+                                             destination: destination.lastPathComponent, destinationURL: destination, expected: expected)
             }
             return try commitReplacement(staged, created: moved, to: destination, expected: expected)
         } catch {
-            guard pathExists(staged) else { throw error }
-            guard let moved, StagedEntry.identity(at: staged) == moved else {
+            guard let current = try? fileStat(staged, in: directory) else { throw error }
+            guard let moved, StagedEntry.Identity(current) == moved else {
                 throw OperationFailure.stagedFileKept(error.localizedDescription, StagedEntry.kept(at: staged.path))
             }
-            if renameExclusive(staged, to: source) != 0 {
+            if renameExclusive(staged, to: source, in: directory) != 0 {
                 throw CorePOSIXError(code: errno, path: staged.path)
             }
             throw error
@@ -1400,8 +1425,8 @@ public struct LocalFileOperations: FileOperations {
         if let coordinationError { throw coordinationError }
     }
 
-    private func openDirectory(_ url: URL) throws -> Int32 {
-        let descriptor = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.open($0, O_RDONLY | O_DIRECTORY) } ?? -1 }
+    private func openDirectory(_ url: URL, flags: Int32 = O_RDONLY | O_DIRECTORY) throws -> Int32 {
+        let descriptor = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.open($0, flags) } ?? -1 }
         guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
         return descriptor
     }
@@ -1978,14 +2003,15 @@ public struct LocalFileOperations: FileOperations {
         return pathIsAtOrBelow(destinationPath, root: sourceRoot, caseSensitive: capabilities.isCaseSensitive(at: source))
     }
 
-    private func renameCaseOnly(_ source: URL, to destination: URL) throws {
+    private func renameCaseOnly(_ source: URL, to destination: URL, in directory: Int32? = nil) throws {
         let temporary = source.deletingLastPathComponent().appendingPathComponent(".wscommander-rename-\(UUID().uuidString)")
-        guard renameExclusive(source, to: temporary) == 0 else { throw CorePOSIXError(code: errno, path: source.path) }
-        let moved = StagedEntry.identity(at: temporary)
-        guard renameExclusive(temporary, to: destination) != 0 else { return }
+        guard renameExclusive(source, to: temporary, in: directory) == 0 else { throw CorePOSIXError(code: errno, path: source.path) }
+        let moved = (try? fileStat(temporary, in: directory)).map(StagedEntry.Identity.init)
+        guard renameExclusive(temporary, to: destination, in: directory) != 0 else { return }
         let destinationError = errno
         // Only the entry that was moved aside gets the name back, and it replaces nothing.
-        guard moved != nil, StagedEntry.identity(at: temporary) == moved, renameExclusive(temporary, to: source) == 0 else {
+        guard let moved, let current = try? fileStat(temporary, in: directory), StagedEntry.Identity(current) == moved,
+              renameExclusive(temporary, to: source, in: directory) == 0 else {
             throw PartialCaseRenameFailure(
                 stagingURL: temporary,
                 reason: String(localized: "Case-only rename failed (\(String(cString: strerror(destinationError)))) and restoring the original name also failed (\(String(cString: strerror(errno)))).", bundle: .main, comment: "File operation item failure.")
@@ -1994,8 +2020,15 @@ public struct LocalFileOperations: FileOperations {
         throw CorePOSIXError(code: destinationError, path: destination.path)
     }
 
-    private func renameExclusive(_ source: URL, to destination: URL) -> Int32 {
-        source.withUnsafeFileSystemRepresentation { sourcePath -> Int32 in
+    private func renameExclusive(_ source: URL, to destination: URL, in directory: Int32? = nil) -> Int32 {
+        if let directory {
+            return source.lastPathComponent.withCString { sourceName in
+                destination.lastPathComponent.withCString { destinationName in
+                    Darwin.renameatx_np(directory, sourceName, directory, destinationName, UInt32(RENAME_EXCL))
+                }
+            }
+        }
+        return source.withUnsafeFileSystemRepresentation { sourcePath -> Int32 in
             guard let sourcePath else { return -1 }
             return destination.withUnsafeFileSystemRepresentation { destinationPath -> Int32 in
                 guard let destinationPath else { return -1 }
@@ -2879,9 +2912,14 @@ private func mountedVolumeName(for url: URL) -> String? {
 }
 
 
-private func fileStat(_ url: URL) throws -> stat {
+private func fileStat(_ url: URL, in directory: Int32? = nil) throws -> stat {
     var info = stat()
-    let result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.lstat($0, &info) } ?? -1 }
+    let result: Int32
+    if let directory {
+        result = url.lastPathComponent.withCString { Darwin.fstatat(directory, $0, &info, AT_SYMLINK_NOFOLLOW) }
+    } else {
+        result = url.withUnsafeFileSystemRepresentation { path in path.map { Darwin.lstat($0, &info) } ?? -1 }
+    }
     guard result == 0 else { throw CorePOSIXError(code: errno, path: url.path) }
     return info
 }

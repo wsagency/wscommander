@@ -1480,12 +1480,15 @@ public struct PaneFileOperations: Sendable {
     private func remoteFileSystem(_ id: String) async throws -> AuthorizedRemoteFileSystem {
         guard let profile = remote.profile(profileID: id) else { throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane operation error.")) }
         let authority = OperationAuthority.current
-        if InteractiveRenameSource.current != nil {
-            return AuthorizedRemoteFileSystem(base: try await remote.sessions.connectedSession(profileID: id), authority: authority)
+        if let interactiveRename = InteractiveRenameSource.current {
+            guard let generation = interactiveRename.remoteSessionGeneration else { throw InteractiveRenameError.sourceChanged }
+            let session = try await remote.sessions.connectedSession(profileID: id, expectedGeneration: generation)
+            return AuthorizedRemoteFileSystem(base: session, authority: authority)
         }
         if let generations = Self.pinnedRemoteGenerations {
             guard let generation = generations[id] else { throw RemotePaneSessionRegistry.disconnectedError }
-            let session = try await remote.sessions.session(profileID: id, profile: profile, factory: remote.factory, requiring: generation)
+            let session = try await remote.sessions.establishedSession(profileID: id, profile: profile,
+                                                                       factory: remote.factory, requiring: generation)
             return AuthorizedRemoteFileSystem(base: session, authority: authority)
         }
         // list() creates/obtains the session lazily; a zero-side-effect profile handshake is not exposed.
