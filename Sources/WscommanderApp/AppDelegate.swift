@@ -11,6 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     var networkVolumeMountOperation: NetworkConnectionWindowController.MountOperation = { address, allowUserInteraction in
         try await NetworkVolumeMounter().mount(address, allowUserInteraction: allowUserInteraction)
     }
+    var networkMountedVolumes: @Sendable () -> [NetworkVolumeInfo] = { NetworkVolumeMounter.mountedNetworkVolumes() }
+    var networkVolumeUnmountOperation: (URL) async throws -> Void = { try await NetworkVolumeMounter().unmount($0) }
     var networkRecentServersFileURL: URL?
     var window: NSWindow!
     private var splitController: NSSplitViewController!
@@ -37,7 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var pendingRemoteProfileStoreError: String?
     private var didPresentRemoteProfileStoreError = false
     private let remoteSessions = RemotePaneSessionRegistry()
-    private let remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
+    var remoteCredentials: any RemoteCredentialStore = KeychainRemoteCredentialStore()
     var remoteFileSystemFactory: RemotePaneLocationProvider.FileSystemFactory?
     var operationPresenter = FileOperationPresenter()
     private(set) var automationController: AutomationController?
@@ -51,6 +53,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var batchRenameWindowController: BatchRenameWindowController?
     private var remoteConnectionWindowController: RemoteConnectionWindowController?
     private(set) var networkConnectionWindowController: NetworkConnectionWindowController?
+    private(set) var networkVolumesWindowController: NetworkVolumesWindowController?
+    private weak var networkVolumesPane: PaneViewController?
     var networkUnmountInProgress = false
     var fileInspectorWindowController: FileInspectorWindowController?
     private var inspectorStagingURL: URL?
@@ -236,6 +240,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         presentPendingRemoteProfileStoreError()
     }
     func applicationWillTerminate(_ notification: Notification) {
+        networkVolumesWindowController?.close()
         automationController?.stop()
     }
     func windowDidResize(_ notification: Notification) {
@@ -288,6 +293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func windowWillClose(_ notification: Notification) {
         guard notification.object as? NSWindow === window else { return }
+        networkVolumesWindowController?.close()
         persistWorkspace()
     }
     func windowDidEndSheet(_ notification: Notification) {
@@ -445,15 +451,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alert.beginSheetModal(for: window)
     }
 
-    func showRemoteConnectionWindow(profileID: String? = nil) {
+    func showRemoteConnectionWindow(profileID: String? = nil,
+                                    nearby: (BonjourServerProtocol, ResolvedNearbyService)? = nil,
+                                    from pane: PaneViewController? = nil) {
         let profiles = loadRemoteProfiles()
-        let controller = RemoteConnectionWindowController(profiles: profiles, credentialStore: remoteCredentials,
-                                                          selectedProfileID: profileID,
-                                                          remoteSettings: settingsCoordinator.settings.remote)
-        controller.onConnect = { [weak self] profile, password, remember in
-            self?.connectRemote(profile, password: password, rememberPassword: remember, controller: controller)
+        let nearbyProfileID = nearby.flatMap { type, endpoint -> String? in
+            let matches = profiles.filter { profile in
+                profile.protocolKind == (type == .ftp ? .ftp : .sftp) && profile.port == endpoint.port &&
+                    ResolvedNearbyService.sameHost(profile.host, endpoint.host)
+            }
+            return matches.count == 1 ? matches.first?.id : nil
         }
-        controller.onDisconnect = { [weak self] in self?.disconnectRemote() }
+        let controller = RemoteConnectionWindowController(profiles: profiles, credentialStore: remoteCredentials,
+                                                          selectedProfileID: profileID ?? nearbyProfileID,
+                                                          selectDefaultProfile: nearby == nil,
+                                                          remoteSettings: settingsCoordinator.settings.remote)
+        if let (type, endpoint) = nearby, nearbyProfileID == nil {
+            controller.prefillNearbyServer(host: endpoint.host, port: endpoint.port, protocolKind: type)
+        }
+        controller.onConnect = { [weak self, weak controller, weak pane] profile, password, remember in
+            self?.connectRemote(profile, password: password, rememberPassword: remember, controller: controller, from: pane)
+        }
+        controller.onDisconnect = { [weak self, weak pane] in
+            guard let self else { return }
+            disconnectRemote(in: pane ?? activePane)
+        }
         remoteConnectionWindowController = controller
         controller.showWindow(self)
         WindowCentering.center(controller.window, on: window)
@@ -471,8 +493,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func connectRemote(_ profile: RemoteConnectionProfile, password: String?,
                                rememberPassword: Bool = false,
-                               controller: RemoteConnectionWindowController? = nil) {
-        Task { @MainActor [weak self] in
+                               controller: RemoteConnectionWindowController? = nil,
+                               from pane: PaneViewController? = nil) {
+        Task { @MainActor [weak self, weak pane] in
             guard let self else { return }
             do {
                 if let password, !password.isEmpty,
@@ -502,36 +525,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                     }
                 }
                 let location = PaneLocation.remote(profileID: profile.id, path: profile.initialPath)
-                activePane.goToLocation(location)
-                activePane.setStatus(String.localizedStringWithFormat(
+                let destinationPane = pane ?? activePane
+                destinationPane.goToLocation(location)
+                destinationPane.setStatus(String.localizedStringWithFormat(
                     String(localized: "Connected to %1$@"), router.displayString(for: location)
                 ))
                 persistWorkspace()
+                networkVolumesWindowController?.refreshConnections()
             } catch {
                 ApplicationLog.record("Remote connection failed.", level: .errors)
                 controller?.showValidation(error.localizedDescription)
-                activePane.setStatus(error.localizedDescription)
+                (pane ?? activePane).setStatus(error.localizedDescription)
+                networkVolumesWindowController?.refreshConnections()
             }
         }
     }
     func disconnectRemote() {
-        let pane = activePane
+        disconnectRemote(in: activePane)
+    }
+
+    private func disconnectRemote(in pane: PaneViewController) {
         guard case .remote(let profileID, _) = pane.navigation.location else {
             pane.setStatus(String(localized: "The active pane is not remote."))
             return
         }
-        let sessions = remoteSessions
-        Task { @MainActor [weak pane] in
-            await sessions.disconnect(profileID: profileID)
-            guard let pane,
-                  case .remote(let currentProfileID, _) = pane.navigation.location,
-                  currentProfileID == profileID else { return }
+        Task { [weak self] in await self?.disconnectRemote(profileID: profileID) }
+    }
+
+    private func disconnectRemote(profileID: String) async {
+        await remoteSessions.disconnect(profileID: profileID)
+        for pane in [leftPane, rightPane].compactMap({ $0 }) {
+            guard case .remote(let currentProfileID, _) = pane.navigation.location, currentProfileID == profileID else { continue }
             pane.refresh()
             pane.setStatus(String(localized: "Remote location disconnected."))
         }
+        networkVolumesWindowController?.refreshConnections()
     }
+
     func showNetworkConnectionWindow() {
-        guard networkConnectionWindowController == nil else { return }
+        presentNetworkConnection(asSheetFor: window)
+    }
+
+    private func presentNetworkConnection(asSheetFor parent: NSWindow, from pane: PaneViewController? = nil,
+                                          address: URL? = nil, startConnecting: Bool = false) {
+        if let controller = networkConnectionWindowController {
+            controller.window?.sheetParent?.makeKeyAndOrderFront(nil)
+            return
+        }
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Wscommander", isDirectory: true)
         let recentURL = networkRecentServersFileURL ?? support.appendingPathComponent("recent-network-servers.json")
@@ -539,27 +579,95 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             recentStore: RecentServersStore(fileURL: recentURL),
             mountOperation: networkVolumeMountOperation, nearbyBrowser: networkNearbyBrowserFactory()
         )
-        controller.onRemoteServiceSelected = { [weak self] type, resolved in
-            guard let self else { return }
-            self.showRemoteConnectionWindow()
-            self.remoteConnectionWindowController?.prefillNearbyServer(
-                host: resolved.host, port: resolved.port, protocolKind: type
-            )
+        controller.onRemoteServiceSelected = { [weak self, weak pane] type, resolved in
+            self?.showRemoteConnectionWindow(nearby: (type, resolved), from: pane)
         }
-        controller.onMounted = { [weak self] mountURL in
+        controller.onMounted = { [weak self, weak pane] mountURL in
             guard let self else { return }
-            activePane.goToLocation(.local(mountURL))
-            activePane.setStatus(String.localizedStringWithFormat(
+            let destinationPane = pane ?? activePane
+            destinationPane.goToLocation(.local(mountURL))
+            destinationPane.setStatus(String.localizedStringWithFormat(
                 String(localized: "Connected to %1$@"), mountURL.absoluteString
             ))
             persistWorkspace()
+            networkVolumesWindowController?.refreshConnections()
         }
         networkConnectionWindowController = controller
-        controller.present(asSheetFor: window) { [weak self, weak controller] in
+        controller.present(asSheetFor: parent, address: address, startConnecting: startConnecting) { [weak self, weak controller] in
             if self?.networkConnectionWindowController === controller {
                 self?.networkConnectionWindowController = nil
             }
         }
+    }
+
+    private func showNetworkVolumes(from pane: PaneViewController) {
+        pane.onActivate?()
+        if let controller = networkVolumesWindowController {
+            if !controller.isPerformingAction && controller.window?.attachedSheet == nil { networkVolumesPane = pane }
+            controller.window?.makeKeyAndOrderFront(self)
+            controller.refreshConnections()
+            return
+        }
+        networkVolumesPane = pane
+        let sessions = remoteSessions
+        let store = remoteProfileStore!
+        let controller = NetworkVolumesWindowController(browser: networkNearbyBrowserFactory(), mountedVolumes: networkMountedVolumes) {
+            let profiles = try await Task.detached { try store.load() }.value
+            var connected: [RemoteConnectionProfile] = []
+            for profile in profiles {
+                try Task.checkCancellation()
+                if await sessions.state(profileID: profile.id) == .connected { connected.append(profile) }
+            }
+            return connected
+        }
+        controller.onOpen = { [weak self] item in
+            guard let self, let pane = networkVolumesPane else { return }
+            switch item {
+            case .mounted(let volume):
+                guard await isStillMounted(volume) else { throw NetworkVolumeError.noLongerMounted }
+            case .remote(let profile):
+                guard await remoteSessions.state(profileID: profile.id) == .connected else {
+                    throw RemoteFileSystemError.io(String(localized: "Remote location disconnected."))
+                }
+            }
+            try Task.checkCancellation()
+            window.makeKeyAndOrderFront(nil)
+            pane.onActivate?()
+            ViewChangeTurn.user { pane.goToLocation(item.location) }
+            pane.focusTable()
+        }
+        controller.onDisconnect = { [weak self, weak controller] item in
+            guard let self, let parent = controller?.window else { return }
+            try await confirmDisconnect(item, in: parent)
+            switch item {
+            case .mounted(let volume): try await unmountNetworkVolume(volume)
+            case .remote(let profile): await disconnectRemote(profileID: profile.id)
+            }
+        }
+        controller.onConnect = { [weak self, weak controller] type, endpoint in
+            guard let self, let parent = controller?.window else { return }
+            if type.usesRemoteConnectionWindow {
+                showRemoteConnectionWindow(nearby: (type, endpoint), from: networkVolumesPane)
+            } else {
+                guard let url = BonjourAddressFormatter.url(for: type, host: endpoint.host, port: endpoint.port) else {
+                    throw NearbyResolutionError.missingAddress
+                }
+                presentNetworkConnection(asSheetFor: parent, from: networkVolumesPane, address: url,
+                                         startConnecting: type == .smb || type == .afp)
+            }
+        }
+        controller.onConnectByAddress = { [weak self, weak controller] in
+            guard let self, let parent = controller?.window else { return }
+            presentNetworkConnection(asSheetFor: parent, from: networkVolumesPane)
+        }
+        controller.onClose = { [weak self] in
+            self?.networkVolumesWindowController = nil
+            self?.networkVolumesPane = nil
+        }
+        networkVolumesWindowController = controller
+        WindowCentering.center(controller.window, on: window)
+        controller.showWindow(self)
+        controller.refreshConnections()
     }
 
     func mountedNetworkVolume(containing location: PaneLocation) -> NetworkVolumeInfo? {
@@ -571,39 +679,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         guard !networkUnmountInProgress,
               let volume = mountedNetworkVolume(containing: activePane.navigation.location) else { return }
         let pane = activePane
+        Task { [weak self, weak pane] in
+            guard let self else { return }
+            do {
+                try await confirmDisconnect(.mounted(volume), in: window)
+                try await unmountNetworkVolume(volume)
+                pane?.setStatus(String.localizedStringWithFormat(
+                    String(localized: "Disconnected network volume %1$@."), volume.name
+                ))
+            } catch is CancellationError {} catch {
+                pane?.setStatus(error.localizedDescription)
+            }
+        }
+    }
+
+    private func confirmDisconnect(_ item: ConnectedNetworkLocation, in parent: NSWindow) async throws {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = String(localized: "Disconnect Network Volume")
+        let server: String
+        switch item {
+        case .mounted(let volume):
+            alert.messageText = String(localized: "Disconnect Network Volume")
+            server = volume.serverURL?.absoluteString ?? volume.url.path
+        case .remote:
+            alert.messageText = String(localized: "Disconnect Remote")
+            server = item.server
+        }
         alert.informativeText = String.localizedStringWithFormat(
-            String(localized: "Disconnect %1$@ from %2$@?"),
-            volume.name, volume.serverURL?.absoluteString ?? volume.url.path
+            String(localized: "Disconnect %1$@ from %2$@?"), item.name, server
         )
         alert.addButton(withTitle: String(localized: "Disconnect"))
         alert.addButton(withTitle: String(localized: "Cancel"))
-        alert.beginSheetModal(for: window) { [weak self, weak pane] response in
-            guard response == .alertFirstButtonReturn, let self, let pane else { return }
-            self.networkUnmountInProgress = true
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer { self.networkUnmountInProgress = false }
-                do {
-                    try await NetworkVolumeMounter().unmount(volume.url)
-                    if case .local(let currentURL) = pane.navigation.location {
-                        let currentPath = currentURL.standardizedFileURL.path
-                        let rootPath = volume.url.standardizedFileURL.path
-                        if currentPath == rootPath || currentPath.hasPrefix(rootPath == "/" ? "/" : rootPath + "/") {
-                            pane.goHome()
-                        }
-                    }
-                    pane.setStatus(String.localizedStringWithFormat(
-                        String(localized: "Disconnected network volume %1$@."), volume.name
-                    ))
-                    self.persistWorkspace()
-                } catch {
-                    pane.setStatus(error.localizedDescription)
-                }
+        let response = await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: parent) { response in
+                continuation.resume(returning: response)
             }
         }
+        guard response == .alertFirstButtonReturn else { throw CancellationError() }
+        try Task.checkCancellation()
+    }
+
+    private func isStillMounted(_ volume: NetworkVolumeInfo) async -> Bool {
+        let snapshot = networkMountedVolumes
+        return await Task.detached {
+            snapshot().contains { $0.url == volume.url && $0.serverURL == volume.serverURL && $0.protocolName == volume.protocolName }
+        }.value
+    }
+
+    private func unmountNetworkVolume(_ volume: NetworkVolumeInfo) async throws {
+        guard !networkUnmountInProgress else { throw NetworkVolumeError.disconnectInProgress }
+        networkUnmountInProgress = true
+        defer {
+            networkUnmountInProgress = false
+            refreshCommandSurfaces()
+            networkVolumesWindowController?.refreshConnections()
+        }
+        guard await isStillMounted(volume) else { throw NetworkVolumeError.noLongerMounted }
+        try Task.checkCancellation()
+        try await networkVolumeUnmountOperation(volume.url)
+        let root = volume.url.standardizedFileURL.pathComponents
+        for pane in [leftPane, rightPane].compactMap({ $0 }) {
+            let url: URL
+            switch pane.navigation.location {
+            case .local(let local): url = local
+            case .archive(let archive, _): url = archive
+            case .remote: continue
+            }
+            if url.standardizedFileURL.pathComponents.starts(with: root) { pane.goHome() }
+        }
+        persistWorkspace()
     }
 
     private func registerCommandHandlers() {
@@ -663,6 +807,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         pane.onActivate = { [weak self] in
             guard let self, self.activePaneIndex != index else { return }
             self.setActivePane(index)
+        }
+        pane.onOpenNetworkVolumes = { [weak self, weak pane] in
+            guard let pane else { return }
+            self?.showNetworkVolumes(from: pane)
         }
         pane.onSwitchPane = { [weak self] in self?.switchPane() }
         pane.onRouteCommand = { [weak self, weak pane] event in

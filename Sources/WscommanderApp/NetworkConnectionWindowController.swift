@@ -202,10 +202,8 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             let address = try NetworkServerAddress(trimmed)
             parsedAddress = address
             normalizedAddress.stringValue = String(localized: "Connect to \(address.url.absoluteString)", comment: "Summary of the normalized server address.")
-            validationMessage.stringValue = address.passwordWasIgnored
-                ? String(localized: "Passwords in server addresses are ignored; macOS will request credentials securely.", comment: "Security notice that embedded server passwords are ignored.")
-                : ""
-            validationMessage.textColor = address.passwordWasIgnored ? .secondaryLabelColor : .systemRed
+            validationMessage.stringValue = addressHint(address)
+            validationMessage.textColor = .secondaryLabelColor
             connectButton.isEnabled = mountTask == nil
         } catch {
             parsedAddress = nil
@@ -213,6 +211,18 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             validationMessage.stringValue = error.localizedDescription
             validationMessage.textColor = .systemRed
             connectButton.isEnabled = false
+        }
+    }
+
+    private func addressHint(_ address: NetworkServerAddress) -> String {
+        if address.passwordWasIgnored {
+            return String(localized: "Passwords in server addresses are ignored; macOS will request credentials securely.", comment: "Security notice that embedded server passwords are ignored.")
+        }
+        guard address.url.path.isEmpty || address.url.path == "/" else { return "" }
+        switch address.url.scheme {
+        case "nfs": return String(localized: "If required, enter the full NFS export address (nfs://server/export).")
+        case "http", "https": return String(localized: "If required, enter the full WebDAV address, including its path.")
+        default: return ""
         }
     }
 
@@ -272,6 +282,7 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             }
             do {
                 let mountedURLs = try await mountOperation(address, true)
+                try Task.checkCancellation()
                 guard let mountedURL = mountedURLs.first else {
                     validationMessage.stringValue = String(localized: "The server connected but returned no mounted volumes.", comment: "Error status when the server connection has no mounted volume.")
                     validationMessage.textColor = .systemRed
@@ -288,6 +299,11 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
             } catch {
                 validationMessage.stringValue = error.localizedDescription
                 validationMessage.textColor = .systemRed
+                if let mountError = error as? NetworkVolumeError, case .notFound = mountError,
+                   (address.url.scheme == "smb" || address.url.scheme == "afp"),
+                   address.url.path.isEmpty || address.url.path == "/" {
+                    validationMessage.stringValue = String(localized: "No shares were available. Enter a full share address and try again.")
+                }
             }
         }
     }
@@ -300,6 +316,8 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         } else { progressIndicator.stopAnimation(nil) }
         addressField.isEnabled = !mounting
         recentServers.isEnabled = !mounting
+        browseButton.isEnabled = !mounting
+        nearbyServicePicker.isEnabled = !mounting
         connectButton.isEnabled = !mounting && parsedAddress != nil
         cancelButton.isEnabled = true
         cancelButton.title = mounting ? String(localized: "Cancel Connection", comment: "Network connection cancel button title.") : String(localized: "Cancel", comment: "Network connection cancel button title.")
@@ -316,10 +334,21 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
         }
     }
 
-    func present(asSheetFor parent: NSWindow, onDismiss: (() -> Void)? = nil) {
+    func present(asSheetFor parent: NSWindow, address: URL? = nil, startConnecting: Bool = false,
+                 onDismiss: (() -> Void)? = nil) {
         guard let window else { return }
-        parent.beginSheet(window) { _ in onDismiss?() }
+        if let address {
+            addressField.stringValue = address.absoluteString
+            validateAddress()
+        }
+        parent.beginSheet(window) { [weak self] _ in
+            self?.cancelNearbyResolution()
+            self?.nearbyBrowser.stop()
+            self?.mountTask?.cancel()
+            onDismiss?()
+        }
         window.makeFirstResponder(addressField)
+        if startConnecting { connectClicked(nil) }
     }
 
     private func finishSheet() {
@@ -339,14 +368,28 @@ final class NetworkConnectionWindowController: NSWindowController, NSTextFieldDe
 
 @MainActor
 protocol NearbyServiceBrowsing: AnyObject {
-    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void)
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void, onUnavailable: @escaping () -> Void)
     func stop()
     func resolve(_ record: BonjourServiceRecord) async throws -> ResolvedNearbyService
+}
+
+extension NearbyServiceBrowsing {
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) {
+        start(update, onUnavailable: {})
+    }
 }
 
 struct ResolvedNearbyService: Sendable {
     let host: String
     let port: UInt16
+
+    static func sameHost(_ first: String, _ second: String) -> Bool {
+        func normalized(_ host: String) -> String {
+            if host.hasPrefix("["), host.hasSuffix("]") { return host.dropFirst().dropLast().lowercased() }
+            return host.hasSuffix(".") ? host.dropLast().lowercased() : host.lowercased()
+        }
+        return normalized(first) == normalized(second)
+    }
 }
 
 @MainActor
@@ -354,14 +397,34 @@ final class BonjourNearbyServiceBrowser: NearbyServiceBrowsing {
     private var browsers: [NWBrowser] = []
     private var records: Set<BonjourServiceRecord> = []
     private var update: (([BonjourServiceRecord]) -> Void)?
+    private var unavailable: Set<BonjourServerProtocol> = []
+    private var generation = 0
 
-    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void) {
+    func start(_ update: @escaping ([BonjourServiceRecord]) -> Void, onUnavailable: @escaping () -> Void) {
         stop()
         self.update = update
+        let generation = self.generation
         for type in BonjourServerProtocol.allCases {
             let browser = NWBrowser(for: .bonjour(type: type.rawValue, domain: nil), using: .tcp)
             browser.browseResultsChangedHandler = { [weak self] results, _ in
-                Task { @MainActor in self?.replaceResults(results, type: type) }
+                Task { @MainActor in
+                    guard let self, self.generation == generation else { return }
+                    self.replaceResults(results, type: type)
+                }
+            }
+            browser.stateUpdateHandler = { [weak self] state in
+                Task { @MainActor in
+                    guard let self, self.generation == generation else { return }
+                    switch state {
+                    case .ready:
+                        self.unavailable.remove(type)
+                        self.update?(Array(self.records))
+                    case .waiting, .failed:
+                        self.unavailable.insert(type)
+                        if self.unavailable.count == BonjourServerProtocol.allCases.count { onUnavailable() }
+                    default: break
+                    }
+                }
             }
             browser.start(queue: .main)
             browsers.append(browser)
@@ -369,9 +432,11 @@ final class BonjourNearbyServiceBrowser: NearbyServiceBrowsing {
     }
 
     func stop() {
+        generation += 1
         browsers.forEach { $0.cancel() }
         browsers.removeAll()
         records.removeAll()
+        unavailable.removeAll()
         update = nil
     }
 
@@ -542,7 +607,7 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
     }
 
     @objc func selectNearbyService(_ sender: Any?) {
-        guard nearbyServers.indices.contains(nearbyTable.selectedRow),
+        guard mountTask == nil, nearbyServers.indices.contains(nearbyTable.selectedRow),
               let type = nearbyServicePicker.selectedItem?.representedObject as? BonjourServerProtocol else { return }
         let server = nearbyServers[nearbyTable.selectedRow]
         let record = BonjourServiceRecord(name: server.name, domain: server.domain, type: type)
@@ -577,6 +642,7 @@ extension NetworkConnectionWindowController: NSTableViewDataSource, NSTableViewD
     }
 
     @objc func browseNearby(_ sender: Any?) {
+        guard mountTask == nil else { return }
         cancelNearbyResolution()
         validationMessage.stringValue = String(localized: "Searching the local network…", comment: "Status while searching for nearby Bonjour servers.")
         validationMessage.textColor = .secondaryLabelColor

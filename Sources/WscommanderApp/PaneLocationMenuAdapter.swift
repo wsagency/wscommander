@@ -6,6 +6,7 @@ import WscommanderCore
 final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     let control = NSPopUpButton()
     var onSelectLocation: ((PaneLocation) -> Void)?
+    var onOpenNetworkVolumes: (() -> Void)?
     private(set) var isMenuOpen = false
 
     private var location: PaneLocation?
@@ -59,6 +60,11 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         if let location = sender.representedObject as? PaneLocation {
             onSelectLocation?(location)
         }
+    }
+
+    @objc private func openNetworkVolumes(_ sender: NSMenuItem) {
+        control.selectItem(at: 0)
+        onOpenNetworkVolumes?()
     }
 
     private func rebuildMenu() {
@@ -115,18 +121,17 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 let item = addMenuItem(title: title, location: .local(volume.url))
                 item.image = volumeIcon(volume)
             }
-            let mountedNetworkVolumes = volumes.compactMap(\.networkVolume)
-            if !mountedNetworkVolumes.isEmpty {
-                control.menu?.addItem(.separator())
-                let networkHeader = NSMenuItem(title: String(localized: "Network Volumes"), action: nil, keyEquivalent: "")
-                networkHeader.isEnabled = false
-                control.menu?.addItem(networkHeader)
-                for volume in mountedNetworkVolumes {
-                    let item = addMenuItem(title: volume.name, location: .local(volume.url))
-                    item.image = networkIcon
-                    item.toolTip = volume.serverURL?.absoluteString ?? volume.url.path
-                }
-            }
+        }
+        control.menu?.addItem(.separator())
+        let networkVolumes = NSMenuItem(title: String(localized: "Network Volumes…"),
+                                        action: #selector(openNetworkVolumes(_:)), keyEquivalent: "")
+        networkVolumes.target = self
+        networkVolumes.image = networkIcon
+        control.menu?.addItem(networkVolumes)
+        for volume in volumes.compactMap(\.networkVolume) {
+            let item = addMenuItem(title: volume.name, location: .local(volume.url))
+            item.image = networkIcon
+            item.toolTip = volume.serverURL?.absoluteString ?? volume.url.path
         }
     }
 

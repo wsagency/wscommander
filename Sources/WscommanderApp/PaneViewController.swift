@@ -127,6 +127,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var showHiddenFiles: Bool
     var onSwitchPane: (() -> Void)?
     var onActivate: (() -> Void)?
+    var onOpenNetworkVolumes: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
     var onColumnsChanged: (([PaneColumn]) -> Void)?
@@ -217,6 +218,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         branchViewAdapter.onStateChange = { [weak self] in self?.updateStatus() }
         branchViewAdapter.onFailure = { [weak self] error in self?.setStatus(String(localized: "Branch view failed: \(error.localizedDescription)")) }
         locationMenuAdapter.onSelectLocation = { [weak self] in self?.navigate(.openLocation($0)) }
+        locationMenuAdapter.onOpenNetworkVolumes = { [weak self] in self?.onOpenNetworkVolumes?() }
         tabStripAdapter.onCreateTab = { [weak self] in self?.createTab() }
         tabStripAdapter.onCloseActiveTab = { [weak self] in self?.closeTab() }
         tabStripAdapter.onSelectTab = { [weak self] in self?.selectTab(at: $0) }

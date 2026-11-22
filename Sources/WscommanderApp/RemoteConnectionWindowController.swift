@@ -28,12 +28,14 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     private let passwordRow = NSStackView()
     private let rememberPassword = NSButton(checkboxWithTitle: String(localized: "Remember password in Keychain", comment: "Save the remote account password in Keychain."), target: nil, action: nil)
     private var plaintextFTPConfirmed = false
+    private var credentialLoad: Task<Void, Never>?
+    private var passwordIsFromStore = false
     private let sftpNote = NSTextField(wrappingLabelWithString: String(localized: "SFTP host keys are verified against ~/.ssh/known_hosts.", comment: "Security note describing SFTP host key verification."))
     private let validation = NSTextField(labelWithString: "")
     private let saveButton = NSButton(title: String(localized: "Save Profile", comment: "Save or update the remote server profile."), target: nil, action: nil)
 
     init(profiles: [RemoteConnectionProfile], credentialStore: any RemoteCredentialStore = KeychainRemoteCredentialStore(),
-         selectedProfileID: String? = nil, remoteSettings: RemoteSettings = .init()) {
+         selectedProfileID: String? = nil, selectDefaultProfile: Bool = true, remoteSettings: RemoteSettings = .init()) {
         self.savedProfiles = profiles
         self.credentialStore = credentialStore
         self.remoteSettings = remoteSettings
@@ -42,7 +44,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         super.init(window: window)
         window.delegate = self
         buildContent()
-        let selected = selectedProfileID ?? savedProfiles.first?.id
+        let selected = selectedProfileID ?? (selectDefaultProfile ? savedProfiles.first?.id : nil)
         if let selected, let index = savedProfiles.firstIndex(where: { $0.id == selected }) {
             saved.selectItem(at: index + 1)
             selectSavedProfile(nil)
@@ -84,6 +86,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         host.delegate = self
         port.delegate = self
         username.delegate = self
+        password.delegate = self
         protocolPicker.target = self; protocolPicker.action = #selector(protocolChanged(_:))
         tls.target = self; tls.action = #selector(tlsChanged(_:))
         sftpAuthentication.addItems(withTitles: [String(localized: "Key / Agent", comment: "SFTP authentication method using a key or SSH agent."), String(localized: "Password", comment: "SFTP authentication method using a password.")])
@@ -181,6 +184,7 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     }
 
     @objc private func protocolChanged(_ sender: Any?) {
+        if sender != nil { accountChanged() }
         let isFTP = protocolPicker.indexOfSelectedItem == 0
         tls.isHidden = !isFTP
         passive.isHidden = !isFTP
@@ -215,10 +219,27 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     }
 
     func controlTextDidChange(_ notification: Notification) {
-        guard let field = notification.object as? NSTextField,
-              field === host || field === port || field === username else { return }
+        guard let field = notification.object as? NSTextField else { return }
+        if field === password {
+            credentialLoad?.cancel()
+            passwordIsFromStore = false
+        } else if field === host || field === port || field === username {
+            accountChanged()
+        }
+    }
+
+    private func accountChanged() {
+        credentialLoad?.cancel()
+        if passwordIsFromStore { password.stringValue = "" }
+        passwordIsFromStore = false
         insecureFTPConfirmation.state = .off
         plaintextFTPConfirmed = false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        credentialLoad?.cancel()
+        password.stringValue = ""
+        passwordIsFromStore = false
     }
 
     private func updatePlaintextConfirmationVisibility() {
@@ -227,10 +248,13 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
     }
 
     @objc private func selectSavedProfile(_ sender: Any?) {
+        credentialLoad?.cancel()
+        passwordIsFromStore = false
+        password.stringValue = ""
         guard saved.indexOfSelectedItem > 0 else { return }
         let profile = savedProfiles[saved.indexOfSelectedItem - 1]
         protocolPicker.selectItem(at: profile.protocolKind == .ftp ? 0 : 1)
-        host.stringValue = profile.host; port.stringValue = String(profile.port)
+        host.stringValue = profile.host
         username.stringValue = profile.username; path.stringValue = profile.initialPath
         passive.state = profile.passive ? .on : .off
         tls.selectItem(at: profile.tlsMode == .none ? 0 : (profile.tlsMode == .explicit ? 1 : 2))
@@ -239,8 +263,12 @@ final class RemoteConnectionWindowController: NSWindowController, NSWindowDelega
         plaintextFTPConfirmed = profile.allowsInsecureFTP
         rememberPassword.state = .off
         protocolChanged(nil)
-        Task {
-            password.stringValue = (try? await credentialStore.password(for: profile.id)) ?? ""
+        port.stringValue = String(profile.port)
+        credentialLoad = Task { [weak self, credentialStore] in
+            let stored = try? await credentialStore.password(for: profile.id)
+            guard !Task.isCancelled else { return }
+            self?.password.stringValue = stored ?? ""
+            self?.passwordIsFromStore = stored != nil
         }
     }
 

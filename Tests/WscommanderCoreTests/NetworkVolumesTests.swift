@@ -3,6 +3,21 @@ import XCTest
 @testable import WscommanderCore
 
 final class NetworkVolumesTests: XCTestCase {
+    func testNetFSUsesServerOnlyAddressesForNativeShareSelection() throws {
+        for address in ["smb://nas.example/", "afp://account@nas.example:1548/"] {
+            let input = try NetworkServerAddress(address)
+            XCTAssertEqual(input.netFSMountURL.absoluteString, String(address.dropLast()))
+            XCTAssertEqual(input.url.absoluteString, address)
+        }
+        for address in ["smb://nas.example", "smb://nas.example/Shared%20Files", "afp://nas.example/Photos",
+                        "nfs://nas.example/", "nfs://nas.example/export", "https://nas.example/dav", "https://nas.example/"] {
+            let input = try NetworkServerAddress(address)
+            XCTAssertEqual(input.netFSMountURL, input.url)
+        }
+        let sanitized = try NetworkServerAddress("smb://account:password@nas.example/")
+        XCTAssertEqual(sanitized.netFSMountURL.absoluteString, "smb://account@nas.example")
+    }
+
     func testAddressParsingAndNormalization() throws {
         XCTAssertEqual(try NetworkServerAddress("server").url.absoluteString, "smb://server")
         XCTAssertEqual(try NetworkServerAddress("server/share").url.absoluteString, "smb://server/share")
