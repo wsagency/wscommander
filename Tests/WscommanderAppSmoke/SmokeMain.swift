@@ -746,20 +746,45 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     try check(bytes(right, "rename-after.txt") == Data(rename.utf8) && bytes(right, rename) == nil
               && row(rename, verb: "Rename") == nil, "Interactive F2 Rename changed bytes or acquired a queue row.")
 
-    let remoteFS = NoReplaceUploadFileSystem(names: [])
+    let uploadGate = SmokeAsyncGate()
+    defer { uploadGate.open() }
+    let remoteFS = NoReplaceUploadFileSystem(names: [], uploadGate: uploadGate)
     let profile = RemoteConnectionProfile(id: "handoff-sftp", host: "example.invalid", username: "smoke", protocolKind: .sftp)
     let remote = RemotePaneLocationProvider(profiles: [profile], factory: { _ in remoteFS })
     try await remote.connect(profileID: profile.id)
     await presenter.updatePaneExecutor(PaneFileOperations(remote: remote))
-    let upload = PaneOperation.move([.local(right.appendingPathComponent(moving))], to: .remote(profileID: profile.id, path: "/"))
-    presenter.runUserTransfer(upload, action: .queue, in: window, onStatus: { _ in }) { _, _ in }
-    try await wait("the queued remote move to finish as copied") { state(upload.id) == "Completed" }
+    let targetPane = app.leftPane!
+    let originalRouter = targetPane.router
+    let remoteLocation = PaneLocation.remote(profileID: profile.id, path: "/")
+    targetPane.router = PaneLocationRouter(remote: remote)
+    targetPane.goToLocation(remoteLocation)
+    try await wait("the injected remote destination") {
+        targetPane.navigation.location == remoteLocation && !targetPane.isListingInProgress
+    }
+    try setTransferSmokeConfirmation(true, app: app)
+    let priorIDs = Set(presenter.automationOperations.map(\.id))
+    try await invoke([moving], key: 97, characters: "\u{f709}")
+    let remoteProgress = try await waitForSheet("transfer-progress-queue")
+    try await wait("the direct remote move to start") { uploadGate.hasWaiter }
+    let uploadID = presenter.automationOperations.first { !priorIDs.contains($0.id) }!.id
+    sendTransferSmokeKey(120, "\u{f705}", to: remoteProgress)
+    try await wait("the remote move to take the empty background slot") {
+        window.attachedSheet == nil && state(uploadID) == "Running"
+    }
+    uploadGate.open()
+    try await wait("the handed-off remote move to finish as copied") { state(uploadID) == "Completed" }
     let remoteNames = await remoteFS.names
     try check(remoteNames == [moving] && bytes(right, moving) == Data(moving.utf8)
-              && resultText(for: upload.id).contains("its source was kept") && window.attachedSheet == nil,
-              "The queued remote move did not report its copied result and kept source in Operations.")
+              && resultText(for: uploadID).contains("its source was kept") && window.attachedSheet == nil,
+              "The handed-off remote move did not report its copied result and kept source in Operations.")
     print("SMOKE ASSERT PASS: parked and foreground cancellation, serialized conflict and summary sheets, interactive rename, and copied results")
 
+    try setTransferSmokeConfirmation(false, app: app)
+    targetPane.router = originalRouter
+    targetPane.goToLocation(.local(left))
+    try await wait("the local destination to return") {
+        targetPane.navigation.location == .local(left) && !targetPane.isListingInProgress
+    }
     await presenter.updatePaneExecutor(PaneFileOperations(local: GatedTransferSmokeOperations(gates: gates), remote: remote))
     try await invoke([parkedNext], key: 96, characters: "\u{f708}")
     try await wait("a foreground transfer waiting during quit") { gates[parkedNext]!.hasWaiter }
@@ -9338,7 +9363,11 @@ private actor UnvouchedRenameFileSystem: RemoteFileSystem {
 private actor NoReplaceUploadFileSystem: RemoteFileSystem {
     private(set) var names: Set<String>
     private(set) var replacements = 0
-    init(names: Set<String>) { self.names = names }
+    private let uploadGate: SmokeAsyncGate?
+    init(names: Set<String>, uploadGate: SmokeAsyncGate? = nil) {
+        self.names = names
+        self.uploadGate = uploadGate
+    }
     func list(path: String) async throws -> [RemoteEntry] {
         names.sorted().map { RemoteEntry(name: $0, isDirectory: false, isSymlink: false, size: 1, modified: nil, permissions: nil) }
     }
@@ -9346,6 +9375,7 @@ private actor NoReplaceUploadFileSystem: RemoteFileSystem {
                   progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome { .completed }
     func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
                 progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        await uploadGate?.wait()
         let name = (remotePath as NSString).lastPathComponent
         if conflict == .replace { replacements += 1 }
         guard !names.contains(name) else {
