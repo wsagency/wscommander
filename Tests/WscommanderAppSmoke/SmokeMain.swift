@@ -1095,6 +1095,46 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: binary and oversized editor reads call only the active request's fallback")
 
+        let replacementURL = directory.appendingPathComponent("replacement.txt")
+        try Data([0, 1, 0xff]).write(to: replacementURL)
+        let didReadOldFile = DispatchSemaphore(value: 0)
+        let finishOldRead = DispatchSemaphore(value: 0)
+        defer { finishOldRead.signal() }
+        let overlappingEditor = TextEditorCoordinator(actions: .init(
+            fontSize: { 12 }, wordWrap: { true }, externalEditorConfigured: { false },
+            viewInLister: { _, _ in }, openExternally: { _ in }, openWithDefaultApplication: { _ in }
+        ), loadDocument: { url in
+            do { return try TextDocumentFile.load(from: url) }
+            catch {
+                didReadOldFile.signal()
+                _ = finishOldRead.wait(timeout: .now() + 8)
+                throw error
+            }
+        })
+        var overlappingFailures = 0
+        func openReplacement() {
+            overlappingEditor.open(replacementURL, parent: window, onOpenFailure: { _, _ in
+                overlappingFailures += 1
+                return true
+            }) { readStatus.append($0) }
+        }
+        openReplacement()
+        guard didReadOldFile.wait(timeout: .now() + 5) == .success else {
+            throw smokeFailure("The editor did not read the original file.")
+        }
+        let replacementText = "A newer text file.\n"
+        try Data(replacementText.utf8).write(to: replacementURL, options: .atomic)
+        openReplacement()
+        finishOldRead.signal()
+        try waitFor("a new editor loading the replacement file") {
+            overlappingEditor.controller(for: replacementURL)?.textView.string == replacementText
+        }
+        guard overlappingFailures == 0, readStatus.isEmpty else {
+            throw smokeFailure("The superseded editor read was reported to the new request.")
+        }
+        overlappingEditor.controller(for: replacementURL)?.close()
+        print("SMOKE ASSERT PASS: a repeated editor open reads the replacement file")
+
         let markdownURL = directory.appendingPathComponent("notes.MD")
         let markdownFixture = try makeSmokeMarkdownFixture()
         let markdownSource = markdownFixture.source
@@ -11425,6 +11465,14 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     try waitFor("a fresh Quick Look view after reopening the same Lister") {
         window.isVisible && quickLook() !== closingPreview && quickLook()?.previewItem?.previewItemURL == pdfURL
     }
+    try clickMode(0)
+    try clickMode(3)
+    window.orderOut(nil)
+    RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+    controller.showWindow(nil)
+    try waitFor("the preview item after hiding and showing the Lister") {
+        window.isVisible && quickLook()?.previewItem?.previewItemURL == pdfURL
+    }
     print("SMOKE ASSERT PASS: PDF Preview survives segment changes and closing and reopening the same Lister")
 
     controller.inspect(htmlURL)
@@ -11472,6 +11520,13 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
             mode.selectedSegment == 0 && textView.string == firstLine + String(repeating: "a", count: padding)
         }
         guard !usedFallback else { throw smokeError("A split UTF-8 character triggered automatic fallback.") }
+    }
+    let extensionless = fixtureDirectory.appendingPathComponent("extensionless")
+    let extensionlessText = String(repeating: "a", count: 511) + "čitanje\n"
+    try Data(extensionlessText.utf8).write(to: extensionless)
+    controller.inspect(extensionless)
+    try waitFor("an extensionless UTF-8 file in Text") {
+        mode.selectedSegment == 0 && textView.string == extensionlessText
     }
     print("SMOKE ASSERT PASS: a split Unicode character keeps a large UTF-8 file in Text")
 

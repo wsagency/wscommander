@@ -302,7 +302,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
-        if inspection != nil, displayedFormat == .preview, quickLookView == nil { mountQuickLook() }
+        if inspection != nil, displayedFormat == .preview, quickLookView?.previewItem == nil { mountQuickLook() }
     }
 
     private func loadPreview() {
@@ -513,15 +513,23 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
 
     private func mountQuickLook() {
         guard !showsAutomationChosenFile, let window, window.isVisible else { return }
-        guard let view = QLPreviewView(frame: NSRect(origin: .zero, size: contentScroll.contentSize), style: .normal) else {
-            let fallback: ListerFormat = inspection?.decodesAsText == true ? .text : .hex
-            showRendererFailure(String(localized: "Quick Look is unavailable for this system.", comment: "Message shown when Quick Look is unavailable."), fallback: fallback)
-            return
+        let view: QLPreviewView
+        if let mountedView = quickLookView {
+            view = mountedView
+        } else {
+            guard let newView = QLPreviewView(frame: NSRect(origin: .zero, size: contentScroll.contentSize), style: .normal) else {
+                let fallback: ListerFormat = inspection?.decodesAsText == true ? .text : .hex
+                showRendererFailure(String(localized: "Quick Look is unavailable for this system.", comment: "Message shown when Quick Look is unavailable."), fallback: fallback)
+                return
+            }
+            view = newView
+            quickLookView = view
+            view.shouldCloseWithWindow = false
+            view.autoresizingMask = [.width, .height]
+            showDocument(view, vertical: false)
         }
-        quickLookView = view
-        view.shouldCloseWithWindow = false
-        view.autoresizingMask = [.width, .height]
-        showDocument(view, vertical: false)
+        guard view.previewItem == nil else { return }
+        renderTask?.cancel()
         let generation = renderGeneration
         let url = self.url
         renderTask = Task { [weak self, weak view] in

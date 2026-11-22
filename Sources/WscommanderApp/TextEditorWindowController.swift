@@ -15,13 +15,16 @@ final class TextEditorCoordinator {
     }
 
     private struct OpenRequest {
+        let id = UUID()
         let url: URL
         let parent: NSWindow?
         let onOpenFailure: ((URL, TextDocumentError) -> Bool)?
         let status: (String) -> Void
+        let task: Task<Result<LoadedTextDocument, TextDocumentError>, Never>
     }
 
     private let actions: Actions
+    private let loadDocument: @Sendable (URL) throws -> LoadedTextDocument
     private(set) var controllers: [TextEditorWindowController] = [] {
         didSet { updateKeyMonitor() }
     }
@@ -30,7 +33,11 @@ final class TextEditorCoordinator {
     /// The window receiving main-menu commands; the smoke, which never activates the app, injects it.
     var keyWindow: () -> NSWindow? = { NSApp.keyWindow }
 
-    init(actions: Actions) { self.actions = actions }
+    init(actions: Actions,
+         loadDocument: @escaping @Sendable (URL) throws -> LoadedTextDocument = { try TextDocumentFile.load(from: $0) }) {
+        self.actions = actions
+        self.loadDocument = loadDocument
+    }
 
     var hasUnsavedChanges: Bool { controllers.contains { $0.hasUnsavedChanges } }
     func controller(for url: URL) -> TextEditorWindowController? {
@@ -49,21 +56,25 @@ final class TextEditorCoordinator {
             return
         }
         let fallback = ViewChangeTurn.origin(ofPendingWork: .user) == .automation ? nil : onOpenFailure
-        let request = OpenRequest(url: url, parent: parent, onOpenFailure: fallback, status: status)
-        guard pendingOpens.updateValue(request, forKey: key) == nil else { return }
-        let worker = Task.detached(priority: .userInitiated) { () -> Result<LoadedTextDocument, TextDocumentError> in
-            do { return .success(try TextDocumentFile.load(from: key)) }
+        let worker = Task.detached(priority: .userInitiated) { [loadDocument] () -> Result<LoadedTextDocument, TextDocumentError> in
+            do {
+                try Task.checkCancellation()
+                return .success(try loadDocument(key))
+            }
             catch let error as TextDocumentError { return .failure(error) }
             catch { return .failure(.ioFailure(EIO)) }
         }
-        Task { [weak self] in
+        let request = OpenRequest(url: url, parent: parent, onOpenFailure: fallback, status: status, task: worker)
+        pendingOpens.updateValue(request, forKey: key)?.task.cancel()
+        Task { [weak self, requestID = request.id] in
             let result = await worker.value
-            self?.finishOpening(key, result: result)
+            self?.finishOpening(key, requestID: requestID, result: result)
         }
     }
 
-    private func finishOpening(_ url: URL, result: Result<LoadedTextDocument, TextDocumentError>) {
-        guard let request = pendingOpens.removeValue(forKey: url) else { return }
+    private func finishOpening(_ url: URL, requestID: UUID, result: Result<LoadedTextDocument, TextDocumentError>) {
+        guard let request = pendingOpens[url], request.id == requestID else { return }
+        pendingOpens.removeValue(forKey: url)
         if let existing = controller(for: url) {
             existing.present()
             return
