@@ -328,7 +328,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 operationFinished(id, report: FileOperationReport(items: [], wasCancelled: true))
                 return
             }
-            _ = await queue.enqueue(operation, id: id, mayStart: permission.map { permission in { permission.stillHolds() } },
+            _ = await queue.enqueue(operation, id: id, mayStart: permission.map { permission in { @Sendable in permission.stillHolds() } },
                                     authority: authority)
             await refreshQueueSnapshot()
         }
@@ -415,9 +415,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     func run(_ operation: PaneOperation, in window: NSWindow, mayStart: (@Sendable () -> Bool)? = nil,
              authority: OperationAuthority? = nil,
              completion: @escaping (PaneOperationReport) -> Void) {
-        enqueuePaneOperation(operation, in: window, mayStart: mayStart, authority: authority) { report, _ in
-            completion(report)
-        }
+        enqueuePaneOperation(operation, in: window, mayStart: mayStart, authority: authority,
+                             completion: { report, _ in completion(report) })
     }
 
     func runUserTransfer(_ operation: PaneOperation, action: TransferDestinationSheet.Action, in window: NSWindow,
@@ -540,7 +539,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 completePaneRow(id, report: PaneOperationReport(items: [], wasCancelled: true))
                 return
             }
-            _ = await paneQueue.enqueue(operation, id: id, mayStart: permission.map { permission in { permission.stillHolds() } },
+            _ = await paneQueue.enqueue(operation, id: id, mayStart: permission.map { permission in { @Sendable in permission.stillHolds() } },
                                         authority: authority)
             startPaneMonitor()
         }
@@ -857,10 +856,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         for row in rows where row.hasUnfinishedWork {
             _ = row.authority?.mayActUnattended()
             guard let permission = row.startPermission, !permission.stillHolds() else { continue }
+            let queueID = row.id
             let usesPaneQueue = row.usesPaneQueue
             // After the row's enqueue, like a row control; an operation that started first stays.
-            enqueueSequencer.control(row.id) { [self] in
-                let withdrawn = usesPaneQueue ? await paneQueue?.withdrawQueued(row.id) : await queue.withdrawQueued(row.id)
+            enqueueSequencer.control(queueID) { [self] in
+                let withdrawn = usesPaneQueue ? await paneQueue?.withdrawQueued(queueID) : await queue.withdrawQueued(queueID)
                 await refreshQueueSnapshot()
                 return withdrawn ?? false
             }
