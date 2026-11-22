@@ -358,15 +358,20 @@ final class FileOperationsTests: XCTestCase {
         try contents.write(to: source)
 
         let capabilities = CloneRecordingCapabilities()
+        let samples = ByteProgressSamples()
         let report = await LocalFileOperations(capabilities: capabilities).perform(
             .copy(sources: [source], destinationDirectory: destination),
             resolveConflict: { _ in .cancelRemaining },
-            progress: { _ in }
+            progress: { samples.record($0) }
         )
 
         XCTAssertEqual(report.items.map(\.outcome), [.completed])
         XCTAssertEqual(capabilities.cloneAttempts, 1)
         XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("clone-source.bin")), contents)
+        let progress = try XCTUnwrap(samples.values.last)
+        XCTAssertEqual(progress.totalBytes, Int64(contents.count))
+        XCTAssertEqual(progress.completedBytes, Int64(contents.count))
+        XCTAssertEqual(progress.bytesCopied, capabilities.didClone ? 0 : Int64(contents.count))
     }
 
     func testSmallStreamingCopyPreservesStatMetadataWithoutExtendedAttributes() async throws {
@@ -1136,6 +1141,7 @@ private struct CrossVolumeCapabilities: FileSystemCapabilities {
 private final class CloneRecordingCapabilities: FileSystemCapabilities, @unchecked Sendable {
     private let lock = NSLock()
     private var attempts = 0
+    private var cloned = false
     private let platform = DarwinFileSystemCapabilities()
 
     var cloneAttempts: Int {
@@ -1144,12 +1150,15 @@ private final class CloneRecordingCapabilities: FileSystemCapabilities, @uncheck
         return attempts
     }
 
+    var didClone: Bool { lock.withLock { cloned } }
+
     func volumeIdentifier(for url: URL) throws -> UInt64 { try platform.volumeIdentifier(for: url) }
 
     func cloneFile(from source: URL, to destination: URL) throws -> Bool {
         let cloned = try platform.cloneFile(from: source, to: destination)
         lock.lock()
         attempts += 1
+        self.cloned = cloned
         lock.unlock()
         return cloned
     }
