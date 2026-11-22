@@ -9,11 +9,12 @@ final class UserCommandsTests: XCTestCase {
         let commands = try UserCommands(entries: [
             UserCommandEntry(title: "Copy", symbolName: "doc.on.doc", kind: .shell(command: "cp"), parameterTemplate: "%P %T"),
             UserCommandEntry(title: "Editor", symbolName: "pencil", kind: .openApplication(bundlePath: "/Applications/Edit.app")),
-            UserCommandEntry(title: "Refresh", symbolName: "arrow.clockwise", kind: .internalCommand(identifier: "refresh"))
+            UserCommandEntry(title: "Refresh", symbolName: "arrow.clockwise", kind: .internalCommand(identifier: "refresh")),
+            UserCommandEntry(title: "Direct Copy", symbolName: "doc.on.doc", kind: .directSMBCopy(routePath: "~/Library/Application Support/Wscommander/direct-copy.json"))
         ])
         var reordered = commands
         try reordered.move(from: 2, to: 0)
-        XCTAssertEqual(reordered.entries.map(\.title), ["Refresh", "Copy", "Editor"])
+        XCTAssertEqual(reordered.entries.map(\.title), ["Refresh", "Copy", "Editor", "Direct Copy"])
 
         let store = UserCommandsStore(url: root.appendingPathComponent("nested/user-commands.json"))
         try store.save(reordered)

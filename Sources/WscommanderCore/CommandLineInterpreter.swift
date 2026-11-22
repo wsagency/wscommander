@@ -69,6 +69,20 @@ public enum CommandLineInterpreter {
         outputLimit: Int = 1024 * 1024,
         terminationGracePeriod: TimeInterval = 0.5
     ) async throws -> CommandExecutionResult {
+        try await executeProgram(executable: "/bin/zsh", arguments: ["-lc", command], workingDirectory: workingDirectory,
+                                 timeout: timeout, outputLimit: outputLimit, terminationGracePeriod: terminationGracePeriod)
+    }
+
+    /// Runs an executable directly, with optional streaming stdout and bounded final output.
+    public static func executeProgram(
+        executable: String,
+        arguments: [String],
+        workingDirectory: URL,
+        timeout: TimeInterval? = nil,
+        outputLimit: Int = 1024 * 1024,
+        terminationGracePeriod: TimeInterval = 0.5,
+        onStandardOutput: (@Sendable (Data) -> Void)? = nil
+    ) async throws -> CommandExecutionResult {
         guard outputLimit >= 0,
               terminationGracePeriod >= 0,
               timeout == nil || timeout! > 0 else {
@@ -76,11 +90,13 @@ public enum CommandLineInterpreter {
         }
         try Task.checkCancellation()
         let session = ShellExecutionSession(
-            command: command,
+            executable: executable,
+            arguments: arguments,
             workingDirectory: workingDirectory,
             outputLimit: outputLimit,
             timeout: timeout,
-            gracePeriod: terminationGracePeriod
+            gracePeriod: terminationGracePeriod,
+            onStandardOutput: onStandardOutput
         )
         return try await withTaskCancellationHandler {
             let result = try await session.run()
@@ -187,21 +203,23 @@ public enum CommandLineExecutionError: Error, LocalizedError, Sendable {
 private final class BoundedCapture: @unchecked Sendable {
     private let lock = NSLock()
     private let limit: Int
+    private let onOutput: (@Sendable (Data) -> Void)?
     private var captured = Data()
     private var wasTruncated = false
 
-    init(limit: Int) {
+    init(limit: Int, onOutput: (@Sendable (Data) -> Void)? = nil) {
         self.limit = limit
+        self.onOutput = onOutput
     }
 
     func append(_ buffer: UnsafeRawPointer, count: Int) {
         lock.lock()
-        defer { lock.unlock() }
         let remaining = max(0, limit - captured.count)
         if count > remaining { wasTruncated = true }
-        if remaining > 0 {
-            captured.append(buffer.assumingMemoryBound(to: UInt8.self), count: min(count, remaining))
-        }
+        let accepted = min(count, remaining)
+        if accepted > 0 { captured.append(buffer.assumingMemoryBound(to: UInt8.self), count: accepted) }
+        lock.unlock()
+        if let onOutput, accepted > 0 { onOutput(Data(bytes: buffer, count: accepted)) }
     }
 
     var data: Data {
@@ -275,7 +293,8 @@ private struct PipePair {
 }
 
 private final class ShellExecutionSession: @unchecked Sendable {
-    private let command: String
+    private let executable: String
+    private let arguments: [String]
     private let workingDirectory: URL
     private let stdoutCapture: BoundedCapture
     private let stderrCapture: BoundedCapture
@@ -289,12 +308,14 @@ private final class ShellExecutionSession: @unchecked Sendable {
     private var stdoutReader: PipeCaptureReader?
     private var stderrReader: PipeCaptureReader?
 
-    init(command: String, workingDirectory: URL, outputLimit: Int, timeout: TimeInterval?, gracePeriod: TimeInterval) {
-        self.command = command
+    init(executable: String, arguments: [String], workingDirectory: URL, outputLimit: Int,
+         timeout: TimeInterval?, gracePeriod: TimeInterval, onStandardOutput: (@Sendable (Data) -> Void)?) {
+        self.executable = executable
+        self.arguments = arguments
         self.workingDirectory = workingDirectory
         self.timeout = timeout
         self.gracePeriod = gracePeriod
-        stdoutCapture = BoundedCapture(limit: outputLimit)
+        stdoutCapture = BoundedCapture(limit: outputLimit, onOutput: onStandardOutput)
         stderrCapture = BoundedCapture(limit: outputLimit)
     }
 
@@ -415,8 +436,8 @@ private final class ShellExecutionSession: @unchecked Sendable {
     private func spawn(stdin: Int32, stdout: PipePair, stderr: PipePair) throws -> pid_t {
         do {
             return try ProcessGroupRunner.spawnProcess(
-                executable: "/bin/zsh",
-                arguments: ["-lc", command],
+                executable: executable,
+                arguments: arguments,
                 stdinDescriptor: stdin,
                 stdoutDescriptor: stdout.writeDescriptor,
                 stderrDescriptor: stderr.writeDescriptor,
