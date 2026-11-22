@@ -1185,7 +1185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                   initialView: preferences.viewerReadOnlyFallback)
         }
         if request.allowsExternal, let fallback = preferences.externalViewerFallback,
-           attempted?.bundleIdentifier.caseInsensitiveCompare(fallback.bundleIdentifier) != .orderedSame {
+           !FileApplicationCatalog.identifiesSameApplication(attempted, fallback) {
             openFile(url, in: fallback, request: request, isViewerFallback: true) { detail in
                 showReadOnly(detail ?? message)
             }
@@ -1204,6 +1204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if let existing = fileInspectorWindowController {
             controller = existing
             controller.inspect(url, orderedFileURLs: orderedFileURLs, initialFormat: format,
+                               selectionIsFromAutomation: !request.allowsExternal,
                                onAutomaticRenderFailure: onAutomaticRenderFailure)
         } else {
             let viewSettings = settingsCoordinator.settings.viewerEditorTerminal
@@ -1212,6 +1213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                                        wordWrap: viewSettings.inspectorWordWrap,
                                                        fontSize: CGFloat(viewSettings.inspectorFontSize),
                                                        initialFormat: format,
+                                                       selectionIsFromAutomation: !request.allowsExternal,
                                                        onAutomaticRenderFailure: onAutomaticRenderFailure)
             fileInspectorWindowController = controller
         }
@@ -1301,6 +1303,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func routeEditor(for url: URL, request: FileOpenRequest) {
         guard isCurrentFileOpen(request) else { return }
+        if let existing = textEditors.controller(for: url) {
+            existing.present()
+            return
+        }
         let preferences = settingsCoordinator.settings.viewerEditorTerminal
         if request.allowsExternal, case .application(let application) = preferences.editor(for: url) {
             openFile(url, in: application, request: request) { [weak self] message in
@@ -1328,7 +1334,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     private func openInBuiltInEditor(_ url: URL, request: FileOpenRequest, externalApplication: FileOpenApplication?) {
         builtInEdit = (TextEditorCoordinator.key(for: url), externalApplication)
-        textEditors.open(url, parent: window, onOpenFailure: { [weak self] failedURL, _ in
+        textEditors.open(url, parent: window, mayPresent: { [weak self] in
+            self?.isCurrentFileOpen(request) == true
+        }, onOpenFailure: { [weak self] failedURL, _ in
             guard let self, self.isCurrentFileOpen(request) else { return true }
             return self.presentEditorReadOnlyFallback(for: failedURL, request: request)
         }) { [weak self] message in

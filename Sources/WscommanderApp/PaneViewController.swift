@@ -561,8 +561,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         guard tabs.activeViewMode != mode || wasBranchView else { return }
         tabs.activeViewMode = mode
         updatePresentation()
-        if wasBranchView { loadDirectory() } else { updateVisibleRows() }
-        navigationChanged()
+        if wasBranchView { loadDirectory(origin: .ambient) } else { updateVisibleRows(origin: .ambient) }
+        // Switching presentation does not make the current selection a new user selection.
+        onNavigationChanged?()
         onViewModeChanged?()
     }
     private func updatePresentation() {

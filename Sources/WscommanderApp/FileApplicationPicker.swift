@@ -54,6 +54,14 @@ enum FileApplicationCatalog {
         return url.standardizedFileURL
     }
 
+    @MainActor
+    static func identifiesSameApplication(_ attempted: FileOpenApplication?, _ fallback: FileOpenApplication) -> Bool {
+        guard let attempted else { return false }
+        if attempted == fallback { return true }
+        guard let first = url(for: attempted), let second = url(for: fallback) else { return false }
+        return first.resolvingSymlinksInPath() == second.resolvingSymlinksInPath()
+    }
+
     static func name(at url: URL) -> String {
         let name = FileManager.default.displayName(atPath: url.path)
         return name.lowercased().hasSuffix(".app") ? String(name.dropLast(4)) : name

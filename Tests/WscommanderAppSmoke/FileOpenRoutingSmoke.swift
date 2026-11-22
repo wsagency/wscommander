@@ -20,10 +20,13 @@ enum FileOpenRoutingSmoke {
         let binary = directory.appendingPathComponent("sample.BIN")
         let pdf = directory.appendingPathComponent("document.PDF")
         let brokenImage = directory.appendingPathComponent("broken.png")
+        let html = directory.appendingPathComponent("sample.html")
         try Data("ordinary text\n".utf8).write(to: text)
         try Data([0, 1, 2, 0xff]).write(to: binary)
         try Data("%PDF-1.4\n".utf8).write(to: pdf)
         try Data([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x81]).write(to: brokenImage)
+        let htmlSource = "<!doctype html><title>Routing fixture</title><p>Read-only source</p>"
+        try Data(htmlSource.utf8).write(to: html)
 
         func update(_ change: (inout ViewerEditorTerminalSettings) -> Void) throws {
             var settings = app.settingsCoordinator.settings
@@ -175,7 +178,19 @@ enum FileOpenRoutingSmoke {
         recording.completeOpenWithApplication = nil
 
         try update {
+            let missingCopy = directory.appendingPathComponent("Missing TextEdit.app")
+            $0.defaultViewer = .application(.init(bundleIdentifier: editorID, bundlePath: missingCopy.path))
+            $0.externalViewerFallback = .init(bundleIdentifier: editorID)
+        }
+        try select(text.lastPathComponent)
+        let distinctAppStart = recording.requests.count
+        _ = dispatcher.invoke("file.inspect")
+        try check(launches(since: distinctAppStart, for: text) == [editorID],
+                  "An unavailable app path suppressed a working copy with the same bundle ID.")
+
+        try update {
             $0.defaultViewer = .builtIn
+            $0.externalViewerFallback = FileApplicationCatalog.systemPreview
             $0.viewerReadOnlyFallback = .text
         }
         try select(brokenImage.lastPathComponent)
@@ -224,13 +239,56 @@ enum FileOpenRoutingSmoke {
         closeLister()
         print("SMOKE ASSERT PASS: native failures use the configured viewer and editor fallbacks")
 
+        try select(text.lastPathComponent)
+        _ = dispatcher.invoke("file.edit")
+        try select(binary.lastPathComponent)
+        _ = dispatcher.invoke("file.inspect")
+        try wait("a superseded successful editor read") { !app.textEditors.isOpening }
+        try check(app.textEditors.controller(for: text) == nil, "A superseded F4 displayed its editor window.")
+        closeLister()
+        try update { $0.editorReadOnlyFallback = nil }
+        _ = dispatcher.invoke("file.edit")
+        try select(text.lastPathComponent)
+        _ = dispatcher.invoke("file.inspect")
+        try wait("a superseded unsupported editor read") { !app.textEditors.isOpening }
+        try check(mainWindow.attachedSheet == nil, "A superseded F4 displayed a failure sheet.")
+        closeLister()
+
+        _ = dispatcher.invoke("file.edit")
+        try wait("an editor with an existing buffer") { app.textEditors.controller(for: text) != nil }
+        guard let existingEditor = app.textEditors.controller(for: text) else { throw failure("Missing existing editor.") }
+        existingEditor.textView.insertText("unsaved ", replacementRange: .init(location: 0, length: 0))
+        try check(existingEditor.hasUnsavedChanges, "The existing editor fixture was not dirty.")
+        try update { $0.defaultEditor = .application(.init(bundleIdentifier: editorID)) }
+        let dirtyEditorStart = recording.requests.count
+        _ = dispatcher.invoke("file.edit")
+        try check(recording.requests.count == dirtyEditorStart && existingEditor.hasUnsavedChanges
+                    && existingEditor.window?.firstResponder === existingEditor.textView,
+                  "F4 did not focus the existing dirty editor after choosing a new default app.")
+        existingEditor.close()
+        print("SMOKE ASSERT PASS: F4 discards superseded reads and focuses an existing editor")
+
         try update {
             $0.defaultViewer = .application(.init(bundleIdentifier: editorID))
             $0.defaultEditor = $0.defaultViewer
         }
-        try select(text.lastPathComponent, origin: .automation)
+        try select(html.lastPathComponent, origin: .automation)
         left.userRequestedPreview()
         let automationStart = recording.requests.count
+        _ = dispatcher.invoke("file.inspect")
+        try expectLister(html.lastPathComponent, mode: 0)
+        guard let lister = app.fileInspectorWindowController else { throw failure("Missing inert Lister.") }
+        lister.reloadInspectorFile()
+        try wait("a user-reloaded automation-selected HTML file as source") {
+            guard let content = lister.window?.contentView,
+                  let textView: NSTextView = find("inspector-text-view", in: content) else { return false }
+            return lister.showsAutomationChosenFile && textView.string == htmlSource
+        }
+        closeLister()
+        try select(text.lastPathComponent, origin: .automation)
+        left.setViewMode(.brief)
+        defer { left.setViewMode(.full) }
+        try check(left.previewProvenance.selectionIsFromAutomation, "A view-mode change reassigned an automation selection to the user.")
         _ = dispatcher.invoke("file.inspect")
         try expectLister(text.lastPathComponent, mode: 0)
         closeLister()
@@ -238,6 +296,7 @@ enum FileOpenRoutingSmoke {
         try wait("built-in editor for automation-selected file") { app.textEditors.controller(for: text) != nil }
         app.textEditors.controller(for: text)?.window?.close()
         try check(recording.requests.count == automationStart, "F3 or F4 sent an automation-selected file to another app.")
+        left.setViewMode(.full)
 
         func expectStagedFile(_ location: PaneLocation, name: String) throws {
             try navigate(left, location)
