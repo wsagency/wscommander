@@ -460,12 +460,13 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                 self.imageView.display(decoded, in: self.contentScroll.contentSize)
                 self.fileInfo.stringValue = self.fileSummary + String(localized: " · Image \(decoded.width) × \(decoded.height)", comment: "Inspector file summary suffix with image pixel dimensions.")
             case .failure(let error):
-                guard !self.handOffAutomaticFailure() else { return }
                 if self.explicitFormat == nil, self.url.pathExtension.lowercased() == "svg",
-                   self.inspection?.decodesAsText == true {
-                    self.selectFormat(.text)
+                   let file = self.inspection, file.decodesAsText, file.text.prefix(4096).contains("<svg") {
+                    self.selectFormat(self.showsAutomationChosenFile ? .text : .preview)
                     self.renderInspection()
+                    return
                 }
+                guard !self.handOffAutomaticFailure() else { return }
                 let reason = (error as? ListerImageDecoder.DecodeError)?.errorDescription
                     ?? String(localized: "Unable to decode image.", comment: "Status for an unreadable or unsupported raster image.")
                 self.fileInfo.stringValue = self.fileSummary + " · " + reason
@@ -513,7 +514,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private func mountQuickLook() {
         guard !showsAutomationChosenFile, let window, window.isVisible else { return }
         guard let view = QLPreviewView(frame: NSRect(origin: .zero, size: contentScroll.contentSize), style: .normal) else {
-            showRendererFailure(String(localized: "Quick Look is unavailable for this system.", comment: "Message shown when Quick Look is unavailable."), fallback: .hex)
+            let fallback: ListerFormat = inspection?.decodesAsText == true ? .text : .hex
+            showRendererFailure(String(localized: "Quick Look is unavailable for this system.", comment: "Message shown when Quick Look is unavailable."), fallback: fallback)
             return
         }
         quickLookView = view
@@ -1020,9 +1022,10 @@ private struct ListerFile: Sendable {
     init(url: URL, prefixLimit: Int, fallback: InspectorTextEncoding?) throws {
         try Task.checkCancellation()
         reader = try PagedFileReader(url: url)
-        let data = try reader.read(offset: 0, count: prefixLimit)
+        let prefix = try reader.read(offset: 0, count: prefixLimit)
+        let data = try Self.trimIncompleteUTF8Scalar(prefix, reader: reader)
         bytesRead = UInt64(data.count)
-        format = ListerFormatClassifier.mode(for: url, prefix: Data(data.prefix(512)))
+        format = ListerFormatClassifier.mode(for: url, prefix: data)
         let preferred = Self.preferredEncoding(for: data, fallback: fallback)
         let decoded = PagedFileReader.decode(data, encoding: preferred)
         // The raw view can show replacement characters. Automatic mode and the editor
@@ -1033,6 +1036,29 @@ private struct ListerFile: Sendable {
         encoding = decodesAsText ? decoded.encoding : .utf8
         let displayText = decodesAsText ? decoded.text : String(decoding: data, as: UTF8.self)
         text = displayText.replacingOccurrences(of: "\0", with: "�")
+    }
+
+    /// Skip a scalar the prefix cuts short, after verifying the rest of its bytes on disk.
+    /// A lookahead of at most three bytes distinguishes this from an invalid UTF-8 sequence.
+    private static func trimIncompleteUTF8Scalar(_ prefix: Data, reader: PagedFileReader) throws -> Data {
+        guard prefix.count < reader.fileSize, !prefix.isEmpty else { return prefix }
+        var lead = prefix.index(before: prefix.endIndex)
+        while lead > prefix.startIndex, prefix.endIndex - lead < 4, prefix[lead] & 0xc0 == 0x80 {
+            lead -= 1
+        }
+        let scalarLength: Int
+        switch prefix[lead] {
+        case 0xc2...0xdf: scalarLength = 2
+        case 0xe0...0xef: scalarLength = 3
+        case 0xf0...0xf4: scalarLength = 4
+        default: return prefix
+        }
+        let needed = scalarLength - (prefix.endIndex - lead)
+        guard needed > 0 else { return prefix }
+        let remainder = try reader.read(offset: UInt64(prefix.count), count: needed)
+        guard remainder.count == needed,
+              String(data: prefix.suffix(from: lead) + remainder, encoding: .utf8) != nil else { return prefix }
+        return prefix.prefix(upTo: lead)
     }
 
     static func preferredEncoding(for data: Data, fallback: InspectorTextEncoding?) -> InspectorTextEncoding? {

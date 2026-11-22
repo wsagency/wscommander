@@ -19,9 +19,10 @@ actor ListerImageDecoder {
     // ImageIO receives bytes from the open descriptor. Restrict it to raster types that do
     // not refer to external resources (in particular, do not render SVG through AppKit).
     private static let rasterTypes: Set<String> = [
-        "public.jpeg", "public.png", "com.compuserve.gif", "public.heic", "public.heif",
+        "public.jpeg", "public.png", "com.compuserve.gif", "public.heic", "public.heics", "public.heif",
         "public.tiff", "com.microsoft.bmp", "org.webmproject.webp", "com.microsoft.ico",
-        "com.apple.icns", "public.avif", "public.jpeg-2000", "public.jpeg-xl", "com.adobe.photoshop-image"
+        "com.apple.icns", "public.avif", "public.avis", "public.jpeg-2000", "public.jpeg-xl",
+        "com.adobe.photoshop-image", "com.truevision.tga-image"
     ]
 
     enum DecodeError: LocalizedError {

@@ -11385,7 +11385,7 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     controller.inspect(brokenImageURL)
     try waitFor("a malformed image failure") { image()?.image == nil && status.stringValue.contains("Unable to decode image") }
     controller.inspect(svgURL)
-    try waitFor("SVG fallback to source") { mode.selectedSegment == 0 && textView.string.contains("<svg") }
+    try waitFor("SVG in Quick Look") { mode.selectedSegment == 3 && quickLook()?.previewItem?.previewItemURL == svgURL }
     print("SMOKE ASSERT PASS: Image fit, resize, actual-size and zoom work; downsampling and size limits bound raster decoding")
 
     controller.inspect(pdfURL)
@@ -11437,6 +11437,26 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     guard textView.string == markdownFixture.source else { throw smokeError("Markdown source was changed by rendering.") }
     print("SMOKE ASSERT PASS: Markdown is styled natively with inert HTML, links and image references")
 
+    for bom in [Data(), Data([0xEF, 0xBB, 0xBF])] {
+        let sample = fixtureDirectory.appendingPathComponent("utf8-\(bom.count).txt")
+        let firstLine = "Čakovec 🐱\n"
+        var contents = bom + Data(firstLine.utf8)
+        let padding = LocalFileInspector.defaultPrefixLimit - contents.count - 1
+        contents.append(Data(repeating: 0x61, count: padding))
+        contents.append(Data("čitanje ostatka".utf8))
+        try contents.write(to: sample)
+        var usedFallback = false
+        controller.inspect(sample) { _ in
+            usedFallback = true
+            return false
+        }
+        try waitFor("UTF-8 text ending at a character boundary") {
+            mode.selectedSegment == 0 && textView.string == firstLine + String(repeating: "a", count: padding)
+        }
+        guard !usedFallback else { throw smokeError("A split UTF-8 character triggered automatic fallback.") }
+    }
+    print("SMOKE ASSERT PASS: a split Unicode character keeps a large UTF-8 file in Text")
+
     var fallbackURLs: [URL] = []
     func recordFallback(_ url: URL) -> Bool { fallbackURLs.append(url); return false }
     controller.inspect(binaryURL, orderedFileURLs: [binaryURL, pngURL], initialFormat: .text, onAutomaticRenderFailure: recordFallback)
@@ -11482,6 +11502,11 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     try waitFor("an automation-selected HTML file in Text") { mode.selectedSegment == 0 && textView.string == htmlSource }
     guard controller.showsAutomationChosenFile, quickLook() == nil, findView("inspector-web-view", in: content) == nil,
           fallbackURLs.count == callsBeforeAutomation else { throw smokeError("Automation activated an external renderer or fallback.") }
+    ViewChangeTurn.automation { controller.inspect(svgURL, onAutomaticRenderFailure: recordFallback) }
+    try waitFor("an automation-selected SVG as inert source") {
+        mode.selectedSegment == 0 && quickLook() == nil && textView.string.contains("<svg")
+    }
+    guard fallbackURLs.count == callsBeforeAutomation else { throw smokeError("An automation-selected SVG triggered a fallback app.") }
     ViewChangeTurn.automation { controller.inspect(markdownURL, onAutomaticRenderFailure: recordFallback) }
     try waitFor("automation's inert Markdown preview") {
         mode.selectedSegment == 5 && isInertSmokeMarkdown(scroll.documentView as? NSTextView)
