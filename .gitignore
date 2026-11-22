@@ -1,3 +1,4 @@
 build/
+/.wt/
 .DS_Store
 *.profraw
