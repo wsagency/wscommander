@@ -982,6 +982,7 @@
     "Pane status" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Status okna" } } } },
     "Pack Archive" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zapakiraj arhivu" } } } },
     "Progress" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Napredak" } } } },
+    "Queue (F2)" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Stavi u red čekanja (F2)" } } } },
     "Queued" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "U redu čekanja" } } } },
     "Right pane" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Desno okno" } } } },
     "Right pane tabs" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Kartice desnog okna" } } } },
