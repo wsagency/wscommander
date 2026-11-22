@@ -386,6 +386,15 @@ public enum ConflictNaming {
         return index >= 2
     }
 
+    static func baseName(forKeepBothName candidate: String, isDirectory: Bool) -> String? {
+        let suffix = isDirectory ? "" : (candidate as NSString).pathExtension
+        let stem = suffix.isEmpty ? candidate : (candidate as NSString).deletingPathExtension
+        guard stem.hasSuffix(")"), let separator = stem.range(of: " (", options: .backwards),
+              let number = Int(stem[separator.upperBound...].dropLast()), number >= 2 else { return nil }
+        let base = stem[..<separator.lowerBound]
+        return suffix.isEmpty ? String(base) : "\(base).\(suffix)"
+    }
+
     private static func keepBothParts(for name: String, isDirectory: Bool) -> (prefix: String, suffix: String) {
         let nsName = name as NSString
         let pathExtension = isDirectory ? "" : nsName.pathExtension

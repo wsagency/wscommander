@@ -130,6 +130,37 @@ final class ForegroundTransferTests: XCTestCase {
         try await waitFor { await pane.snapshot().operations.first?.state == .completed }
     }
 
+    func testDisjointOutputsCanTransferIntoTheSameFolder() async throws {
+        let fixture = try makeFixture()
+        let destinations = try fixture.collisions()
+        let held = TransferSteps()
+        let pane = PaneOperationQueue(executor: fixture.executor, resolveConflict: { conflict in
+            if case .local(let url) = conflict.destination, url == destinations[0] {
+                await held.hold("first conflict")
+                return .keepBoth
+            }
+            return .replace
+        })
+        addTeardownBlock { await pane.shutdown() }
+        let background = await pane.enqueue(.copy([fixture.references[0]], to: .local(fixture.target)))
+        try await waitFor { await held.entered("first conflict") }
+
+        let sameOutput = PaneOperation.copy([fixture.references[1]], to: .local(fixture.target), named: "first")
+        let alternateName = PaneOperation.copy([fixture.references[1]], to: .local(fixture.target), named: "first (2)")
+        check(await pane.startForeground(sameOutput), .overlap)
+        check(await pane.startForeground(alternateName), .overlap)
+        let independent = PaneOperation.copy([fixture.references[1]], to: .local(fixture.target))
+        check(await pane.startForeground(independent), .started)
+        await pane.waitUntilFinished(independent.id)
+        XCTAssertEqual(try String(contentsOf: destinations[1], encoding: .utf8), "second")
+        XCTAssertEqual(try String(contentsOf: destinations[0], encoding: .utf8), "old")
+
+        await held.release("first conflict")
+        await pane.waitUntilFinished(background)
+        let kept = fixture.target.appendingPathComponent("first (2)")
+        XCTAssertEqual(try String(contentsOf: kept, encoding: .utf8), "first")
+    }
+
     func testAdoptsImmediatelyAndCompletionWinsTheLastItemRace() async throws {
         let fixture = try makeFixture()
         let held = TransferSteps()
