@@ -212,6 +212,7 @@ public actor SFTPClient: RemoteFileSystem {
             outputDescriptor = -1
             complete = true
             try RemoteDownload.publish(staging, created: created, as: destination, replacing: existing)
+            if totalSize == 0 { progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: 0)) }
             return .completed
         } catch {
             // A partial download is removed; when it cannot be, the error says where it remains.
@@ -292,6 +293,7 @@ public actor SFTPClient: RemoteFileSystem {
                 replacingExisting: existingAttributes != nil,
                 sentFrom: localURL
             )
+            if size == 0 { progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: 0)) }
             return .completed
         } catch {
             // A staged upload that is not published is deleted, while its name still holds what

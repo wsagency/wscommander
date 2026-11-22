@@ -183,7 +183,7 @@ final class EighthReviewCasesTests: XCTestCase {
         try Data("KEEP".utf8).write(to: target)
 
         let report = await LocalFileOperations().perform(.copyItem(source: incoming, destination: target), resolveConflict: { _ in .replace },
-                                                         progress: { if $0.bytesCopied > 0 { chmod(dir.path, 0o500) } })
+                                                         progress: { if $0.completedBytes > 0 { chmod(dir.path, 0o500) } })
 
         XCTAssertEqual(chmod(dir.path, 0o700), 0)
         XCTAssertEqual(read(target), "KEEP")

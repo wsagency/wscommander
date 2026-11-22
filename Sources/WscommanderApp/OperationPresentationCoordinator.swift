@@ -1,6 +1,86 @@
 import AppKit
 import WscommanderCore
 
+struct OperationProgressDisplay {
+    private let isTransfer: Bool
+    let fraction: Double?
+    let isIndeterminate: Bool
+    let animates: Bool
+    let byteText: String
+    let detailText: String
+    let percentageText: String?
+
+    init(_ snapshots: [FileOperationProgress], isTransfer: Bool, isActive: Bool) {
+        self.isTransfer = isTransfer
+        let progress = snapshots.count == 1 ? snapshots[0] : FileOperationProgress.aggregate(snapshots)
+        if isTransfer {
+            fraction = progress.totalBytes.flatMap {
+                $0 > 0 ? Self.clampedFraction(Double(progress.completedBytes), Double($0)) : nil
+            }
+            isIndeterminate = progress.totalBytes == nil
+        } else {
+            fraction = progress.totalItems > 0
+                ? Self.clampedFraction(Double(progress.completedItems), Double(progress.totalItems)) : 0
+            isIndeterminate = false
+        }
+        animates = isActive && isIndeterminate
+        byteText = ByteCountFormatter.string(fromByteCount: progress.bytesCopied, countStyle: .file)
+        detailText = String.localizedStringWithFormat(
+            String(localized: "%1$lld of %2$lld items completed · %3$@"),
+            Int64(progress.completedItems), Int64(progress.totalItems), byteText
+        )
+        percentageText = fraction.map { fraction in
+            let percent = (fraction * 100).rounded(isTransfer ? .down : .toNearestOrAwayFromZero)
+            return String.localizedStringWithFormat(String(localized: "%lld%%"), Int64(percent))
+        }
+    }
+
+    var valueDescription: String {
+        [percentageText, detailText].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    func rowText(bytesPerSecond: Double?) -> String {
+        var parts = [percentageText].compactMap { $0 }
+        if isTransfer { parts.append(byteText) }
+        if let bytesPerSecond, bytesPerSecond.isFinite {
+            let speed = bytesPerSecond < Double(Int64.max) ? Int64(max(0, bytesPerSecond)) : Int64.max
+            parts.append(String.localizedStringWithFormat(
+                String(localized: "%@/s"),
+                ByteCountFormatter.string(fromByteCount: speed, countStyle: .file)
+            ))
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    private static func clampedFraction(_ completed: Double, _ total: Double) -> Double {
+        min(1, max(0, completed / total))
+    }
+}
+
+@MainActor
+final class OperationProgressIndicator: NSProgressIndicator {
+    private(set) var isAnimatingProgress = false
+
+    func show(_ display: OperationProgressDisplay?, allowsAnimation: Bool = true) {
+        let indeterminate = display?.isIndeterminate == true
+        if isIndeterminate != indeterminate {
+            setAnimating(false)
+            isIndeterminate = indeterminate
+        }
+        if !indeterminate { doubleValue = display?.fraction ?? 0 }
+        setAnimating(display?.animates == true && allowsAnimation && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+        let description = display?.valueDescription
+        toolTip = description
+        setAccessibilityValueDescription(description)
+    }
+
+    private func setAnimating(_ animate: Bool) {
+        guard isAnimatingProgress != animate else { return }
+        isAnimatingProgress = animate
+        if animate { startAnimation(nil) } else { stopAnimation(nil) }
+    }
+}
+
 @MainActor
 struct OperationSummary {
     let alertStyle: NSAlert.Style
@@ -52,6 +132,7 @@ final class OperationPresentationCoordinator {
     private struct PendingReport {
         let report: OperationReport
         let context: OperationContext
+        let summary: OperationSummary?
     }
 
     private let presenter: any OperationSummaryPresenting
@@ -61,6 +142,7 @@ final class OperationPresentationCoordinator {
     private var presentingSheet = false
 
     var isPresenting: Bool { presentingSheet }
+    var hasPendingReports: Bool { !fileReports.isEmpty || !paneReports.isEmpty }
 
     init() {
         presenter = AppKitOperationSummaryPresenter()
@@ -70,9 +152,9 @@ final class OperationPresentationCoordinator {
         self.presenter = presenter
     }
 
-    func accept(_ report: OperationReport, context: OperationContext) {
+    func accept(_ report: OperationReport, context: OperationContext, summary: OperationSummary? = nil) {
         guard !isStopped else { return }
-        let pending = PendingReport(report: report, context: context)
+        let pending = PendingReport(report: report, context: context, summary: summary)
         switch report {
         case .file:
             fileReports.append(pending)
@@ -81,7 +163,7 @@ final class OperationPresentationCoordinator {
         }
     }
 
-    func presentNext(in window: NSWindow) {
+    func presentNext(in window: NSWindow, advance: (() -> Void)? = nil) {
         guard !isStopped, !presentingSheet, window.attachedSheet == nil else { return }
         let pending: PendingReport
         if !paneReports.isEmpty {
@@ -93,11 +175,13 @@ final class OperationPresentationCoordinator {
         }
 
         presentingSheet = true
-        presenter.present(Self.summary(for: pending.report), in: window) { [weak self, weak window] in
+        presenter.present(pending.summary ?? Self.summary(for: pending.report), in: window) { [weak self, weak window] in
             guard let self else { return }
             self.presentingSheet = false
             pending.context.afterDismissal?()
-            guard !self.isStopped, let window else { return }
+            guard !self.isStopped else { return }
+            if let advance { advance(); return }
+            guard let window else { return }
             DispatchQueue.main.async { [weak self, weak window] in
                 guard let self, let window else { return }
                 self.presentNext(in: window)
@@ -111,7 +195,7 @@ final class OperationPresentationCoordinator {
         fileReports.removeAll()
     }
 
-    private static func summary(for report: OperationReport) -> OperationSummary {
+    static func summary(for report: OperationReport) -> OperationSummary {
         switch report {
         case .file(let report):
             let lines = report.items.map { result -> String in

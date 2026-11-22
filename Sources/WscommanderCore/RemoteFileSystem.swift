@@ -134,6 +134,11 @@ public struct RemoteEntry: Sendable, Equatable, Identifiable {
     /// Stable identity for a directory row.
     public var id: String { name }
 
+    var transferPayloadSize: Int64? {
+        guard !isDirectory, !isSymlink, let size else { return nil }
+        return Int64(exactly: size)
+    }
+
     public init(
         name: String,
         isDirectory: Bool,
