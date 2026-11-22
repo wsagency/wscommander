@@ -539,7 +539,8 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     let moving = "queued-move.txt", concurrent = "concurrent.txt", conflict = "conflict.txt", later = "later.txt"
     let parkedFirst = "parked-a.txt", parkedNext = "parked-b.txt"
     let rename = "rename-before.txt"
-    let gates = Dictionary(uniqueKeysWithValues: [second, moving, concurrent, conflict, later, parkedFirst].map { ($0, SmokeAsyncGate()) })
+    let gatedNames = [second, moving, concurrent, conflict, later, parkedFirst, parkedNext]
+    let gates = Dictionary(uniqueKeysWithValues: gatedNames.map { ($0, SmokeAsyncGate()) })
     defer { gates.values.forEach { $0.open() } }
     let names = [first, second, third, moving, concurrent, conflict, later, parkedFirst, parkedNext, rename]
     for name in names { try Data(name.utf8).write(to: right.appendingPathComponent(name)) }
@@ -758,6 +759,27 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
               && resultText(for: upload.id).contains("its source was kept") && window.attachedSheet == nil,
               "The queued remote move did not report its copied result and kept source in Operations.")
     print("SMOKE ASSERT PASS: parked and foreground cancellation, serialized conflict and summary sheets, interactive rename, and copied results")
+
+    await presenter.updatePaneExecutor(PaneFileOperations(local: GatedTransferSmokeOperations(gates: gates), remote: remote))
+    try await invoke([parkedNext], key: 96, characters: "\u{f708}")
+    try await wait("a foreground transfer waiting during quit") { gates[parkedNext]!.hasWaiter }
+    let foregroundAtQuit = row(parkedNext)!.id
+    try Data("keep on quit".utf8).write(to: other.appendingPathComponent(conflict))
+    let backgroundAtQuit = UUID()
+    presenter.run(.copy(sources: [right.appendingPathComponent(conflict)], destinationDirectory: other),
+                  id: backgroundAtQuit, in: window) { _ in }
+    _ = try await waitForSheet("operation-conflict-skip")
+    let queuedAtQuit = PaneOperation.createDirectory(named: "quit-must-not-start", in: .local(other))
+    presenter.run(queuedAtQuit, in: window) { _ in }
+    var drained = false
+    presenter.cancelOperationsForTermination(in: window) { drained = true }
+    try await wait("quit to dismiss prompts and drain the foreground and both queues") { drained }
+    try check(window.attachedSheet == nil && state(foregroundAtQuit) == "Cancelled" && state(backgroundAtQuit) == "Cancelled"
+              && state(queuedAtQuit.id) == "Cancelled" && bytes(left, parkedNext) == nil
+              && bytes(other, conflict) == Data("keep on quit".utf8)
+              && !FileManager.default.fileExists(atPath: other.appendingPathComponent("quit-must-not-start").path),
+              "Quit returned before cleanup or allowed queued work to start.")
+    print("SMOKE ASSERT PASS: quit froze admission, dismissed the conflict, and drained both queues")
 }
 
 @MainActor
