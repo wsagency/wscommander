@@ -168,14 +168,15 @@ func runTransferSheetsSmoke(home: URL) throws {
         queued += 1
         dismissOnQueue?()
     })
-    let initial = FileOperationProgress(completedItems: 1, totalItems: 4, currentPath: source.path, bytesCopied: 2_048)
+    let initial = FileOperationProgress(completedItems: 1, totalItems: 4, currentPath: source.path,
+                                        bytesCopied: 2_048, totalBytes: 16_384, completedBytes: 8_192)
     progress.update(initial)
     try checkTransferSheet(progress.present(on: parent), "The progress sheet could not attach to a free window.")
     sheet = try openSheet()
     let title: NSTextField = try visibleTransferControl("transfer-progress-title", in: sheet)
     let item: NSTextField = try visibleTransferControl("transfer-progress-item", in: sheet)
     let counts: NSTextField = try visibleTransferControl("transfer-progress-counts", in: sheet)
-    let indicator: NSProgressIndicator = try visibleTransferControl("transfer-progress-indicator", in: sheet)
+    let indicator: OperationProgressIndicator = try visibleTransferControl("transfer-progress-indicator", in: sheet)
     let queue: NSButton = try visibleTransferControl("transfer-progress-queue", in: sheet)
     let cancel: NSButton = try visibleTransferControl("transfer-progress-cancel", in: sheet)
     let progressTitle = isCroatian ? "Kopiranje ili premještanje u tijeku" : "Copy or move in progress"
@@ -183,7 +184,7 @@ func runTransferSheetsSmoke(home: URL) throws {
     let initialBytes = ByteCountFormatter.string(fromByteCount: initial.bytesCopied, countStyle: .file)
     try checkTransferSheet(title.stringValue == progressTitle && queue.title == queueTitle && cancel.title == cancelTitle
                            && item.stringValue == source.path && counts.stringValue == "\(expectedCounts) · \(initialBytes)"
-                           && !indicator.isIndeterminate && indicator.doubleValue == 0.25,
+                           && !indicator.isIndeterminate && indicator.doubleValue == 0.5,
                            "The progress sheet did not show localized controls, the item, counts and bytes (\(counts.stringValue)).")
     let savedSheetWidth = sheet.frame.width
     let longPath = home.path + "/" + String(repeating: "godišnji-izvještaj/資料/📁/", count: 70) + "datoteka.txt"
@@ -220,9 +221,11 @@ func runTransferSheetsSmoke(home: URL) throws {
     let conflictSheet = try openSheet()
     try checkTransferSheet(!progress.present(on: parent), "Progress could present over an active conflict.")
     let secondPath = home.appendingPathComponent("second.txt").path
-    let later = FileOperationProgress(completedItems: 3, totalItems: 4, currentPath: secondPath, bytesCopied: 8_192)
+    let later = FileOperationProgress(completedItems: 3, totalItems: 4, currentPath: secondPath,
+                                      bytesCopied: 8_192, totalBytes: 16_384, completedBytes: 14_336)
     let restoredPath = longPath + "\nPregled.txt"
-    progress.update(FileOperationProgress(completedItems: 3, totalItems: 4, currentPath: restoredPath, bytesCopied: 8_192))
+    progress.update(FileOperationProgress(completedItems: 3, totalItems: 4, currentPath: restoredPath,
+                                          bytesCopied: 8_192, totalBytes: 16_384, completedBytes: 14_336))
     parent.endSheet(conflictSheet)
     try waitForDismissal()
     try checkTransferSheet(queued == 1 && cancelled == 0 && progress.present(on: parent),
@@ -231,8 +234,21 @@ func runTransferSheetsSmoke(home: URL) throws {
     try checkProgressLayout(in: resumedSheet, path: restoredPath)
     progress.update(later)
     let laterBytes = ByteCountFormatter.string(fromByteCount: later.bytesCopied, countStyle: .file)
-    try checkTransferSheet(resumedSheet === sheet && item.stringValue == secondPath && indicator.doubleValue == 0.75
+    try checkTransferSheet(resumedSheet === sheet && item.stringValue == secondPath && indicator.doubleValue == 0.875
                            && counts.stringValue.hasSuffix(" · \(laterBytes)"), "The resumed sheet lost its latest snapshot.")
+    let unknown = FileOperationProgress(completedItems: 1, totalItems: 4, currentPath: secondPath, bytesCopied: 8_192)
+    progress.update(unknown)
+    let allowsMotion = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+    try checkTransferSheet(indicator.isIndeterminate && indicator.isAnimatingProgress == allowsMotion
+                           && indicator.accessibilityValueDescription()?.contains("%") == false,
+                           "Unknown bytes exposed a percentage or did not respect Reduce Motion.")
+    progress.update(unknown, isActive: false)
+    try checkTransferSheet(indicator.isIndeterminate && !indicator.isAnimatingProgress,
+                           "Inactive progress animated with an unknown total.")
+    progress.update(FileOperationProgress(completedItems: 0, totalItems: 1, currentPath: secondPath, bytesCopied: 0, totalBytes: 0))
+    try checkTransferSheet(!indicator.isIndeterminate && !indicator.isAnimatingProgress && indicator.doubleValue == 0
+                           && indicator.accessibilityValueDescription()?.contains("%") == false,
+                           "A known empty transfer was treated as a running indeterminate transfer.")
     queue.performClick(nil)
     cancel.performClick(nil)
     sendKey("\u{1b}", code: 53, in: resumedSheet)
