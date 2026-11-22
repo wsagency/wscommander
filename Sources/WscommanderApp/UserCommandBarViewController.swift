@@ -17,6 +17,7 @@ public final class UserCommandBarViewController: NSViewController {
     private var generation = 0
     public weak var contextProvider: (any UserCommandContextProvider)?
     public var onInternalCommand: ((String) -> Void)?
+    var onDirectCopy: ((String, UserCommandParameters) -> Void)?
     public var onStatus: ((String) -> Void)?
     public var onCommandsChanged: ((Bool) -> Void)?
     public var hasCommands: Bool { !commands.entries.isEmpty }
@@ -95,6 +96,14 @@ public final class UserCommandBarViewController: NSViewController {
               let id = UUID(uuidString: String(rawIdentifier.dropFirst(identifierPrefix.count))),
               let entry = commands.entries.first(where: { $0.id == id }) else { return }
         let providedContext = contextProvider?.userCommandParameters()
+        if case .directSMBCopy(let routePath) = entry.kind {
+            guard let providedContext, providedContext.targetPath != nil, !providedContext.selectedPaths.isEmpty else {
+                onStatus?(String(localized: "Direct Copy requires two mounted SMB panes and selected source files."))
+                return
+            }
+            onDirectCopy?(routePath, providedContext)
+            return
+        }
         var tokens = Self.parameterTokens(in: entry.parameterTemplate)
         if case .shell(let command) = entry.kind { tokens.formUnion(Self.parameterTokens(in: command)) }
         if !tokens.isEmpty {
@@ -135,6 +144,7 @@ public final class UserCommandBarViewController: NSViewController {
                 if let error { DispatchQueue.main.async { self?.onStatus?(String(localized: "Could not open application: \(error.localizedDescription)", comment: "User command status.")) } }
             }
         case .internalCommand(let identifier): onInternalCommand?(identifier)
+        case .directSMBCopy: break // Handled before expanding shell parameters.
         }
     }
     private static func parameterTokens(in template: String) -> Set<Character> {
@@ -161,6 +171,7 @@ public final class UserCommandBarViewController: NSViewController {
         case .shell: return String(localized: "Run shell command", comment: "Accessibility help for a shell user command button.")
         case .openApplication: return String(localized: "Open selection in application", comment: "Accessibility help for an application user command button.")
         case .internalCommand(let identifier): return String(localized: "Run internal command \(identifier)", comment: "Accessibility help for an internal user command button.")
+        case .directSMBCopy: return String(localized: "Copy selected files directly from the configured source Mac to the destination SMB mount.")
         }
     }
 }
@@ -211,7 +222,18 @@ private final class UserCommandEditorWindowController: NSWindowController, NSTab
     func numberOfRows(in tableView: NSTableView) -> Int { entries.count }
     func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
         guard entries.indices.contains(row), let id = tableColumn?.identifier.rawValue else { return nil }; let entry = entries[row]
-        switch id { case "title": return entry.title; case "symbol": return entry.symbolName; case "kind": switch entry.kind { case .shell(let command): return String(localized: "Shell: \(command)", comment: "User command row displaying the configured shell command."); case .openApplication(let path): return String(localized: "Application: \(path)", comment: "User command row displaying the application path."); case .internalCommand(let name): return String(localized: "Internal: \(name)", comment: "User command row displaying the internal command identifier.") }; default: return nil }
+        switch id {
+        case "title": return entry.title
+        case "symbol": return entry.symbolName
+        case "kind":
+            switch entry.kind {
+            case .shell(let command): return String(localized: "Shell: \(command)", comment: "User command row displaying the configured shell command.")
+            case .openApplication(let path): return String(localized: "Application: \(path)", comment: "User command row displaying the application path.")
+            case .internalCommand(let name): return String(localized: "Internal: \(name)", comment: "User command row displaying the internal command identifier.")
+            case .directSMBCopy(let path): return String(localized: "Direct Copy: \(path)")
+            }
+        default: return nil
+        }
     }
     @objc private func addCommand() { edit(nil) }
     @objc private func editCommand() { guard entries.indices.contains(table.selectedRow) else { return }; edit(table.selectedRow) }
@@ -273,7 +295,9 @@ private final class UserCommandEditWindowController: NSWindowController, UserCom
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     private func buildUI() {
-        kind.addItems(withTitles: [String(localized: "Shell command", comment: "User command action that runs a shell command."), String(localized: "Open application", comment: "User command action that opens an application."), String(localized: "Internal command", comment: "User command action that invokes an application command.")])
+        kind.addItems(withTitles: [String(localized: "Shell command", comment: "User command action that runs a shell command."), String(localized: "Open application", comment: "User command action that opens an application."), String(localized: "Internal command", comment: "User command action that invokes an application command."), String(localized: "Direct Copy (SMB)")])
+        kind.target = self
+        kind.action = #selector(updateActionFields)
         let fields: [(String, NSView)] = [(String(localized: "Title", comment: "Label for the user command title field."), titleField), (String(localized: "SF Symbol", comment: "Label for the SF Symbol field."), symbolField), (String(localized: "Action", comment: "Label for the user command action type."), kind), (String(localized: "Command / path / identifier", comment: "Label for the command or application path field."), commandField), (String(localized: "Parameter template", comment: "Label for the parameter template field."), parametersField), (String(localized: "Start in path (optional)", comment: "Label for the optional working directory field."), startPathField)]
         for (label, control) in fields { control.setAccessibilityLabel(label) }
         let grid = NSGridView(views: fields.map { [NSTextField(labelWithString: $0.0), $0.1] }); grid.rowSpacing = 9; grid.columnSpacing = 10
@@ -303,7 +327,19 @@ private final class UserCommandEditWindowController: NSWindowController, UserCom
     }
     private func populate(_ entry: UserCommandEntry?) {
         guard let entry else { return }; titleField.stringValue = entry.title; symbolField.stringValue = entry.symbolName; parametersField.stringValue = entry.parameterTemplate; startPathField.stringValue = entry.startInPath ?? ""
-        switch entry.kind { case .shell(let value): kind.selectItem(at: 0); commandField.stringValue = value; case .openApplication(let value): kind.selectItem(at: 1); commandField.stringValue = value; case .internalCommand(let value): kind.selectItem(at: 2); commandField.stringValue = value }
+        switch entry.kind {
+        case .shell(let value): kind.selectItem(at: 0); commandField.stringValue = value
+        case .openApplication(let value): kind.selectItem(at: 1); commandField.stringValue = value
+        case .internalCommand(let value): kind.selectItem(at: 2); commandField.stringValue = value
+        case .directSMBCopy(let path): kind.selectItem(at: 3); commandField.stringValue = path
+        }
+        updateActionFields()
+    }
+    @objc private func updateActionFields() {
+        let direct = kind.indexOfSelectedItem == 3
+        commandField.placeholderString = direct ? String(localized: "Path to Direct Copy route JSON") : nil
+        parametersField.isEnabled = !direct
+        startPathField.isEnabled = !direct
     }
     @objc private func dispatchSave() { _ = commandDispatcher.invoke("userCommandEditor.save", sender: self) }
     @objc private func dispatchCancel() { _ = commandDispatcher.invoke("userCommandEditor.cancel", sender: self) }
@@ -316,12 +352,21 @@ private final class UserCommandEditWindowController: NSWindowController, UserCom
         switch kind.indexOfSelectedItem {
         case 0: action = .shell(command: commandField.stringValue)
         case 1: action = .openApplication(bundlePath: commandField.stringValue)
+        case 3:
+            let routePath = commandField.stringValue as NSString
+            guard routePath.expandingTildeInPath.hasPrefix("/") else {
+                NSSound.beep()
+                window?.makeFirstResponder(commandField)
+                return
+            }
+            action = .directSMBCopy(routePath: routePath as String)
         default: action = .internalCommand(identifier: commandField.stringValue)
         }
+        let direct = kind.indexOfSelectedItem == 3
         let result = UserCommandEntry(id: existing?.id ?? UUID(), title: titleField.stringValue,
                                       symbolName: symbolField.stringValue, kind: action,
-                                      parameterTemplate: parametersField.stringValue,
-                                      startInPath: startPathField.stringValue.isEmpty ? nil : startPathField.stringValue)
+                                      parameterTemplate: direct ? "" : parametersField.stringValue,
+                                      startInPath: direct || startPathField.stringValue.isEmpty ? nil : startPathField.stringValue)
         completion(result)
         finish()
     }

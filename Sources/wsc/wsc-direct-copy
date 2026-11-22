@@ -1,0 +1,424 @@
+#!/usr/bin/perl
+use strict;
+use warnings;
+use Encode qw(encode_utf8);
+use Fcntl qw(:DEFAULT :mode);
+use IO::Handle;
+use IO::Select;
+use JSON::PP qw(decode_json);
+use POSIX qw(WNOHANG);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+
+# The app bundles this helper. It also sends this same program to the trusted Mac as
+# an argument to Perl. SSH stdin carries only a short-lived lease; the files stay on
+# the source Mac and its SMB mount.
+my $lease_seconds = 8;
+
+sub fail { die "Direct Copy: $_[0]\n" }
+
+sub display {
+    my ($value) = @_;
+    $value =~ s/([\x00-\x1f\x7f])/sprintf('\\x%02x', ord($1))/ge;
+    return $value;
+}
+
+sub absolute_path {
+    my ($path) = @_;
+    return defined($path) && $path =~ m{\A/[^\0]+\z} && $path !~ m{//|/\.{1,2}(?:/|\z)|/\z};
+}
+
+sub relative_to {
+    my ($path, $root) = @_;
+    fail('Paths must be absolute and contain no dot components or trailing slash.')
+        unless absolute_path($path) && absolute_path($root);
+    return '' if $path eq $root;
+    fail('A pane or selection is outside the configured route.') unless index($path, "$root/") == 0;
+    return substr($path, length($root) + 1);
+}
+
+sub shell_quote {
+    my ($value) = @_;
+    $value =~ s/'/'\\''/g;
+    return "'$value'";
+}
+
+sub remote_perl {
+    # Shell startup files can add Perl flags or encodings. Keep the worker's
+    # arguments and the control pipe byte-oriented without changing the SSH account.
+    return '/usr/bin/env -u PERL5OPT -u PERL5LIB -u PERLLIB -u PERL_UNICODE -u PERLIO /usr/bin/perl';
+}
+
+sub read_file {
+    my ($path, $limit) = @_;
+    sysopen(my $file, $path, O_RDONLY | O_NONBLOCK) or fail('Cannot read ' . display($path) . ": $!");
+    fail('Expected a regular file at ' . display($path) . '.') unless -f $file;
+    binmode($file, ':raw');
+    my $size = read($file, my $contents, $limit + 1);
+    fail('Cannot read ' . display($path) . ' within its size limit.')
+        unless defined($size) && $size <= $limit;
+    return $contents;
+}
+
+sub share_identity {
+    my ($name, $allow_account) = @_;
+    $name =~ s{\A//[^/]*@}{//} if $allow_account;
+    return unless $name =~ m{\A//([^/\s@?#]+)(/[^/\0\r\n]+)\z};
+    return lc($1) . $2;
+}
+
+sub share_name {
+    my ($name) = @_;
+    return substr($name, index($name, '/', 2) + 1);
+}
+
+sub route_from_file {
+    my ($path) = @_;
+    my $route = eval { decode_json(read_file($path, 16 * 1024)) };
+    fail('Cannot read the Direct Copy route JSON.') unless ref($route) eq 'HASH';
+    my @paths = qw(sourceMount destinationMount sourceMacFolder sourceMacDestinationMount);
+    my @shares = qw(sourceShare destinationShare sourceMacDestinationShare);
+    for my $key (@paths, @shares, 'sshAlias') {
+        fail("Missing or invalid route field $key.")
+            unless defined($route->{$key}) && !ref($route->{$key});
+        $route->{$key} = encode_utf8($route->{$key});
+    }
+    fail('Unsupported route schemaVersion.')
+        unless defined($route->{schemaVersion}) && !ref($route->{schemaVersion}) && $route->{schemaVersion} eq '1';
+    for my $key (@paths) {
+        fail("Invalid route path $key.") unless absolute_path($route->{$key});
+    }
+    for my $key (@shares) {
+        fail("Invalid route share $key. Use //server/share without an account.")
+            unless defined share_identity($route->{$key}, 0);
+    }
+    fail('The route requires distinct source and destination mounts and shares.')
+        if $route->{sourceMount} eq $route->{destinationMount}
+        || share_identity($route->{sourceShare}, 0) eq share_identity($route->{destinationShare}, 0);
+    fail('The destination mounts must name the same share.')
+        unless share_name($route->{destinationShare}) eq share_name($route->{sourceMacDestinationShare});
+    fail('Use a plain SSH host alias from your SSH configuration.')
+        unless $route->{sshAlias} =~ /\A[A-Za-z0-9][A-Za-z0-9_.-]*\z/;
+    return $route;
+}
+
+sub directory_handle {
+    my ($path) = @_;
+    sysopen(my $directory, $path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        or fail('Cannot open directory ' . display($path) . " without following symlinks: $!");
+    return $directory;
+}
+
+sub enter_directory {
+    my ($directory) = @_;
+    chdir($directory) or fail("Cannot enter a verified directory: $!");
+}
+
+# Resolve each component against an open directory. A destination file is always
+# created relative to the verified directory, even if its mount path disappears.
+sub open_directory {
+    my ($root, $path) = @_;
+    my $relative = relative_to($path, $root);
+    enter_directory(directory_handle('/'));
+    for my $component (split('/', substr($root, 1))) {
+        enter_directory(directory_handle($component));
+    }
+    my $root_device = (stat('.'))[0];
+    fail('Cannot identify the route root.') unless defined $root_device;
+    for my $component (split('/', $relative)) {
+        enter_directory(directory_handle($component));
+        my $device = (stat('.'))[0];
+        fail('A nested directory crosses a mounted filesystem.')
+            unless defined($device) && $device == $root_device;
+    }
+    return directory_handle('.');
+}
+
+sub filesystem {
+    my ($filter) = @_;
+    local $ENV{LC_ALL} = 'C';
+    # df stats the inherited working directory. -P uses fixed numeric columns
+    # between the filesystem name and mount path. -n avoids refreshing free space.
+    open(my $df, '-|', '/bin/df', '-n', '-P', @$filter, '.')
+        or fail("Cannot inspect the filesystem: $!");
+    my $output = do { local $/; <$df> };
+    my $ok = close($df);
+    return {} unless $ok && defined($output);
+    return parse_filesystem($output);
+}
+
+sub parse_filesystem {
+    my ($output) = @_;
+    return {} unless $output =~ /\A[^\n]*\n([^\r\n]+?)[ \t]+-?\d+[ \t]+-?\d+[ \t]+-?\d+[ \t]+(?:-?\d+%|-)[ \t]+(\/[^\r\n]*)\n\z/;
+    return {name => $1, 'mounted-on' => $2};
+}
+
+sub verify_smb {
+    my ($mount, $expected) = @_;
+    my $volume = filesystem(['-T', 'smbfs']);
+    my $actual = share_identity($volume->{name} // '', 1);
+    fail('Expected SMB share ' . display($expected) . ' at ' . display($mount) . '.')
+        unless ($volume->{'mounted-on'} // '') eq $mount
+        && defined($actual) && $actual eq share_identity($expected, 0);
+}
+
+sub selected_names {
+    my ($source, @paths) = @_;
+    fail('Select one or more regular files in the source pane.') unless @paths;
+    my %seen;
+    return map {
+        my $name = relative_to($_, $source);
+        fail('Select distinct files directly inside the source pane folder.')
+            if $name eq '' || $name =~ m{/} || $seen{$name}++;
+        $name;
+    } @paths;
+}
+
+sub regular_files {
+    my (@names) = @_;
+    return map {
+        fail('Invalid file name.') if !length || m{[/\0]} || /\A\.{1,2}\z/;
+        my @info = lstat($_);
+        fail('Only regular files can be copied: ' . display($_)) unless @info && S_ISREG($info[2]);
+        \@info;
+    } @names;
+}
+
+sub selection_signature {
+    my ($info) = @_;
+    return "$info->[7]:$info->[9]";
+}
+
+sub verified_source_files {
+    my (@selection) = @_;
+    fail('Missing or invalid source selection.') unless @selection && @selection % 2 == 0;
+    my (@names, @expected);
+    while (@selection) {
+        push @names, shift @selection;
+        push @expected, shift @selection;
+    }
+    my @files = regular_files(@names);
+    for my $index (0 .. $#files) {
+        fail('Source does not match the selected SMB file (size or modification time): ' . display($names[$index]))
+            unless $expected[$index] eq selection_signature($files[$index]);
+    }
+    return (\@names, \@files);
+}
+
+sub check_lease {
+    my ($stdin, $last, $wait) = @_;
+    # A final heartbeat may still be queued when SSH closes the pipe.
+    while ($stdin->can_read($wait)) {
+        my $n = sysread(STDIN, my $data, 4096);
+        fail('The SSH control connection closed. Copy stopped.') unless $n;
+        $$last = clock_gettime(CLOCK_MONOTONIC);
+        $wait = 0;
+    }
+    fail('The SSH control connection stopped responding. Copy stopped.')
+        if clock_gettime(CLOCK_MONOTONIC) - $$last >= $lease_seconds;
+}
+
+sub same_file {
+    my ($first, $second) = @_;
+    return @$second && S_ISREG($second->[2])
+        && join(':', @$first[0, 1, 7, 9, 10]) eq join(':', @$second[0, 1, 7, 9, 10]);
+}
+
+sub copy_file {
+    my ($name, $info, $number, $count, $check, $source, $destination) = @_;
+    my $label = display($name);
+    enter_directory($source);
+    sysopen(my $input, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        or fail("Cannot open source $label: $!");
+    fail("Source changed: $label") unless same_file($info, [stat($input)]);
+    enter_directory($destination);
+    $check->();
+    unless (sysopen(my $output, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666)) {
+        my $reason = $!{EEXIST} ? 'already exists' : "$!";
+        fail("Cannot create $label: $reason.");
+    } else {
+        my $ok = eval {
+            print "Copying $number/$count: $label ($info->[7] bytes)\n" or fail('Cannot report progress over SSH.');
+            my $bytes = 0;
+            my $next_update = clock_gettime(CLOCK_MONOTONIC) + 1;
+            while ($bytes < $info->[7]) {
+                $check->();
+                my $remaining = $info->[7] - $bytes;
+                my $n = sysread($input, my $buffer, $remaining < 1024 * 1024 ? $remaining : 1024 * 1024);
+                fail("Cannot read the expected source bytes: $label") unless $n;
+                $check->();
+                for (my $offset = 0; $offset < $n;) {
+                    my $written = syswrite($output, $buffer, $n - $offset, $offset);
+                    fail("Cannot write $label: $!") unless $written;
+                    $offset += $written;
+                }
+                $bytes += $n;
+                my $now = clock_gettime(CLOCK_MONOTONIC);
+                if ($now >= $next_update) {
+                    print "File $number/$count: $bytes / $info->[7] bytes written\n" or fail('Cannot report progress over SSH.');
+                    $next_update = $now + 1;
+                }
+            }
+            fail("Source changed during copy: $label") unless same_file($info, [stat($input)]);
+            $check->();
+            $output->sync or fail("Cannot sync $label: $!");
+            $check->();
+            my @written = stat($output);
+            fail("Destination changed during copy: $label")
+                unless @written && $written[7] == $info->[7] && same_file(\@written, [lstat($name)]);
+            close($output) or fail("Cannot close $label: $!");
+            $check->();
+            1;
+        };
+        if (!$ok) {
+            print STDERR $@ || "Direct Copy: Failed while writing $label.\n";
+            fail("An incomplete file may remain at the destination: $label");
+        }
+    }
+    print "Copied $number/$count: $label\n" or fail('Cannot report the result over SSH.');
+}
+
+sub worker {
+    my ($source_root, $source_path, $mount, $destination_path, $share, @selection) = @_;
+    local $SIG{PIPE} = 'IGNORE';
+    local @SIG{qw(HUP INT TERM)} = (sub { fail('Copy stopped.') }) x 3;
+    my $stdin = IO::Select->new(\*STDIN);
+    my $last = clock_gettime(CLOCK_MONOTONIC) - $lease_seconds;
+    check_lease($stdin, \$last, $lease_seconds);
+    my $source = open_directory($source_root, $source_path);
+    fail('The source Mac folder must be on a local filesystem.') unless filesystem(['-l'])->{'mounted-on'};
+    my ($names, $files) = verified_source_files(@selection);
+    my $destination = open_directory($mount, $destination_path);
+    verify_smb($mount, $share);
+    STDOUT->autoflush(1);
+    for my $index (0 .. $#$files) {
+        copy_file($names->[$index], $files->[$index], $index + 1, scalar(@$files),
+            sub { check_lease($stdin, \$last, 0) }, $source, $destination);
+    }
+    check_lease($stdin, \$last, 0);
+    print 'Direct Copy complete. Copied ' . scalar(@$files) . " file(s).\n";
+}
+
+sub ssh_options {
+    return ('-T', '-e', 'none', map { ('-o', $_) } qw(
+        BatchMode=yes StrictHostKeyChecking=yes UpdateHostKeys=no KnownHostsCommand=none
+        ForwardAgent=no ForwardX11=no ClearAllForwardings=yes Tunnel=no
+        ProxyCommand=none ProxyJump=none PermitLocalCommand=no
+        ControlMaster=no ControlPath=none ForkAfterAuthentication=no StdinNull=no
+        SessionType=default RemoteCommand=none ConnectTimeout=10 ConnectionAttempts=1
+        ServerAliveInterval=3 ServerAliveCountMax=2
+    ));
+}
+
+sub execute_ssh {
+    exec('/usr/bin/ssh', ssh_options(), '--', @_) or fail("Cannot start SSH: $!");
+}
+
+sub run_ssh {
+    my ($alias, $command, $count) = @_;
+    my $parent = getppid();
+    fail('The local Direct Copy session has closed.') if $parent <= 1;
+    pipe(my $read, my $write) or fail("Cannot open the SSH control pipe: $!");
+    pipe(my $output, my $child_output) or fail("Cannot open the SSH output pipe: $!");
+    my $flags = fcntl($write, F_GETFL, 0);
+    fail("Cannot configure the SSH control pipe: $!")
+        unless defined($flags) && fcntl($write, F_SETFL, $flags | O_NONBLOCK);
+    my $pid = fork();
+    fail("Cannot start SSH: $!") unless defined $pid;
+    if (!$pid) {
+        close($write);
+        close($output);
+        open(STDIN, '<&', $read) or fail("Cannot attach the SSH control pipe: $!");
+        open(STDOUT, '>&', $child_output) or fail("Cannot attach the SSH output pipe: $!");
+        close($read);
+        close($child_output);
+        execute_ssh($alias, $command);
+    }
+    close($read);
+    close($child_output);
+    local $SIG{PIPE} = 'IGNORE';
+    STDOUT->autoflush(1);
+    my $lease_open = 1;
+    my $reader = IO::Select->new($output);
+    my $next_heartbeat = 0;
+    my ($status, $tail);
+    $tail = '';
+    while (!defined($status) || $reader->count) {
+        if (!defined($status)) {
+            my $waited = waitpid($pid, WNOHANG);
+            $status = $? if $waited == $pid || ($waited < 0 && !$!{EINTR});
+        }
+        my $now = clock_gettime(CLOCK_MONOTONIC);
+        if ($lease_open && ($now >= $next_heartbeat || getppid() != $parent)) {
+            my $sent = getppid() == $parent && syswrite($write, '+');
+            if (!$sent && (getppid() != $parent || (!$!{EAGAIN} && !$!{EINTR}))) {
+                close($write);
+                $lease_open = 0;
+            }
+            $next_heartbeat = $now + 0.25;
+        }
+        if (!$reader->count) {
+            sleep(0.1) unless defined($status);
+            next;
+        }
+        next unless $reader->can_read(0.1);
+        my $n = sysread($output, my $data, 64 * 1024);
+        next if !defined($n) && $!{EINTR};
+        if (!$n) {
+            $reader->remove($output);
+            close($output);
+            next;
+        }
+        if (!print STDOUT $data) {
+            close($write) if $lease_open;
+            $lease_open = 0;
+        }
+        $tail .= $data;
+        $tail = substr($tail, -256) if length($tail) > 256;
+    }
+    close($write) if $lease_open;
+    fail('SSH disconnected before confirming the result. Check the destination for completed or incomplete files.')
+        if $status == -1 || ($status & 127) || ($status >> 8) == 255
+        || ($status == 0 && $tail !~ /(?:\A|\n)Direct Copy complete\. Copied \Q$count\E file\(s\)\.\n\z/);
+    return $status >> 8;
+}
+
+sub client {
+    my ($route_path, $source, $destination, @selection) = @_;
+    fail('Usage: wsc-direct-copy ROUTE SOURCE-PANE DESTINATION-PANE FILE...') unless @selection;
+    my $program = read_file(__FILE__, 32 * 1024);
+    my $route = route_from_file($route_path);
+    my $source_suffix = relative_to($source, $route->{sourceMount});
+    my $destination_suffix = relative_to($destination, $route->{destinationMount});
+    my @names = selected_names($source, @selection);
+    enter_directory(open_directory($route->{sourceMount}, $source));
+    verify_smb($route->{sourceMount}, $route->{sourceShare});
+    my @files = regular_files(@names);
+    my @items = map { ($names[$_], selection_signature($files[$_])) } 0 .. $#files;
+    enter_directory(open_directory($route->{destinationMount}, $destination));
+    verify_smb($route->{destinationMount}, $route->{destinationShare});
+    my $remote_source = $route->{sourceMacFolder} . ($source_suffix eq '' ? '' : "/$source_suffix");
+    my $remote_destination = $route->{sourceMacDestinationMount} . ($destination_suffix eq '' ? '' : "/$destination_suffix");
+    my $command = 'exec ' . remote_perl() . ' -e ' . join(' ', map { shell_quote($_) }
+        ($program, '--', '--worker', $route->{sourceMacFolder}, $remote_source,
+         $route->{sourceMacDestinationMount}, $remote_destination, $route->{sourceMacDestinationShare}, @items));
+    fail('The selection is too large for one Direct Copy. Copy a smaller batch.') if length($command) > 48 * 1024;
+    return run_ssh($route->{sshAlias}, $command, scalar(@names));
+}
+
+unless (caller) {
+    my $status = eval {
+        if (@ARGV && $ARGV[0] eq '--worker') {
+            shift @ARGV;
+            worker(@ARGV);
+            0;
+        } else {
+            client(@ARGV);
+        }
+    };
+    if ($@) {
+        print STDERR $@;
+        exit 1;
+    }
+    exit $status;
+}
+1;

@@ -57,6 +57,25 @@ final class CommandLineInterpreterTests: XCTestCase {
         XCTAssertTrue(truncated.outputTruncated)
     }
 
+    func testProgramStreamsBoundedOutputWithoutShellExpansion() async throws {
+        let directory = try makeTemporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let argument = "-Ž file'\n$(touch injected)"
+        let (stream, continuation) = AsyncStream<Data>.makeStream()
+        let result = try await CommandLineInterpreter.executeProgram(
+            executable: "/usr/bin/printf", arguments: ["%s", argument], workingDirectory: directory,
+            outputLimit: argument.utf8.count - 1, onStandardOutput: { chunk in continuation.yield(chunk) }
+        )
+        continuation.finish()
+        var streamed = Data()
+        for await chunk in stream { streamed.append(chunk) }
+        XCTAssertEqual(streamed, Data(argument.utf8.dropLast()))
+        XCTAssertEqual(result.standardOutput, String(argument.dropLast()))
+        XCTAssertTrue(result.outputTruncated)
+        XCTAssertEqual(result.exitStatus, 0)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("injected").path))
+    }
+
     func testShellStdinIsNullAndBackgroundProcessesStopOnTimeoutOrCancellation() async throws {
         let directory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }

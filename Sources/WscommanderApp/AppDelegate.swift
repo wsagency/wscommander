@@ -182,6 +182,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         userCommandBar.contextProvider = self
         userCommandBar.onStatus = { [weak self] message in self?.activePane.setStatus(message) }
         userCommandBar.onInternalCommand = { [weak self] identifier in self?.runInternalUserCommand(identifier) }
+        userCommandBar.onDirectCopy = { [weak self] routePath, selection in
+            guard let self else { return }
+            let destination = self.otherPane
+            let location = destination.navigation.location
+            self.commandLineBar.runDirectCopy(routePath: routePath, selection: selection) { [weak destination] in
+                guard let destination, destination.navigation.location == location else { return }
+                destination.refresh(origin: .ambient)
+            }
+        }
         hotlistMenuController = HotlistMenuController { [weak self] in
             guard let self, case .local(let url) = self.activePane.navigation.location else { return nil }
             return url
@@ -296,6 +305,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return .terminateCancel
         }
         isTerminating = true
+        commandLineBar?.cancelDirectCopy()
         operationPresenter.cancelOperationsForTermination(in: window) {
             NestedArchiveCache.cleanupSession()
             sender.reply(toApplicationShouldTerminate: true)

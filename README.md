@@ -167,6 +167,36 @@ Choose a workspace theme in **View > Theme** or **Settings > Panels**. The defau
 
 To create a named preset, use **Settings > Panels > New Theme…** and choose a base. Set the font and size, then inherit or override the workspace, panel background, alternate row, text and accent colors. Saved themes appear in **View > Theme** and **Settings > Panels**, where you can edit or remove them.
 
+## Direct Copy between mounted SMB shares
+
+Use **Direct Copy (SMB)** when the Mac hosting the source share already has the destination share mounted. It copies selected regular files from that Mac's local folder to its destination SMB mount. SSH carries the worker, control messages, and progress. File contents travel directly from the source Mac to the destination SMB server.
+
+1. Use a trusted, noninteractive SSH alias for the source Mac. Its host key must already be known, and both SMB shares must already be mounted in WS Commander. The source Mac needs a local directory that corresponds to the root of the source share and its own mount of the destination share.
+2. Save a route JSON file on the Mac running WS Commander, for example at `~/Library/Application Support/Wscommander/direct-copy.json`. Use the mount paths and the server and share names reported by `/sbin/mount -t smbfs` on each Mac. Omit any `account@` prefix. The two destination mounts can report different spellings of the same server.
+
+   ```json
+   {
+     "schemaVersion": 1,
+     "sshAlias": "source-mac",
+     "sourceMount": "/Volumes/Downloads",
+     "sourceShare": "//source-mac.local/Downloads",
+     "destinationMount": "/Volumes/Media",
+     "destinationShare": "//nas.local/Media",
+     "sourceMacFolder": "/Users/example/Downloads",
+     "sourceMacDestinationMount": "/Volumes/Media",
+     "sourceMacDestinationShare": "//nas._smb._tcp.local/Media"
+   }
+   ```
+
+3. Show the button bar from **View > Show User Command Bar**, then choose **Edit buttons… > Add**. Use the title `Direct Copy`, choose the **Direct Copy (SMB)** action, and enter the JSON file path. Save the button. WS Commander sends its bundled worker over SSH for each run, so the source Mac uses its existing SSH account and stock macOS tools.
+4. Open the source and destination folders in opposite panes, select regular files directly inside the active source pane folder, and click the button. The output drawer shows the run and provides **Stop**. Either pane may show a subfolder of its configured mount. Direct Copy checks the configured share at each end and exits on a mismatch or an existing destination name.
+
+The route's author must verify that `sourceMacFolder` exports the configured source share and that both destination share addresses refer to the same SMB share. Before copying, the source Mac checks that each selected file's size and modification time, at whole-second precision, match the mounted source. The check reads file metadata on the Mac running WS Commander.
+
+Direct Copy copies file contents with the destination's default permissions. Use F5 for folders, symbolic links, or metadata preservation. Each file appears under its final name as it is written. If a copy fails, is stopped, or loses its SSH connection, an incomplete file can remain under that name. Completed files stay in place. Check the output and destination before retrying. Stop closes the local SSH session. The source worker stops when it detects the closed connection or missing control messages, after any pending filesystem call returns.
+
+Run `/usr/bin/perl Tests/wsc/test-direct-copy.pl` for the route, copy, and cancellation fixtures. The fixtures use temporary directories and open no SSH connections.
+
 ## Physical function keys
 
 When the top row controls media, hold **Fn** or **Globe** to send F1–F12 to WS Commander. The physical keyboard mode is a system setting under **System Settings > Keyboard > Keyboard Shortcuts > Function Keys**. [Apple's function-key guide](https://support.apple.com/en-gb/102439)

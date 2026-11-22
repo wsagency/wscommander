@@ -5,6 +5,7 @@ public enum UserCommandKind: Codable, Equatable, Sendable {
     case shell(command: String)
     case openApplication(bundlePath: String)
     case internalCommand(identifier: String)
+    case directSMBCopy(routePath: String)
 }
 
 /// A single ordered user-command button definition.
