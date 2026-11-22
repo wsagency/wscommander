@@ -30,6 +30,251 @@ final class RenameRulesTests: XCTestCase {
 
     private var localOperations: PaneFileOperations { PaneFileOperations(remote: RemotePaneLocationProvider(profiles: [])) }
 
+    func testMountedSMBInteractiveRenameToFreeNameKeepsTheFileIdentity() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-free")
+        let source = folder.appendingPathComponent("src.txt")
+        let target = folder.appendingPathComponent("renamed.srt")
+        let before = try XCTUnwrap(StagedEntry.identity(at: source))
+        let questions = ConflictLog()
+        let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, resolve: resolver(questions, .cancelRemaining))
+        XCTAssertTrue(report.succeeded, "\(report.items)")
+        XCTAssertTrue(questions.conflicts.isEmpty)
+        XCTAssertNil(StagedEntry.identity(at: source))
+        XCTAssertEqual(StagedEntry.identity(at: target), before)
+        XCTAssertEqual(try tree(folder), ["renamed.srt": "source", "dst.txt": "target"])
+    }
+
+    func testMountedSMBInteractiveRenameRequiresOverwriteAndRechecksChangedOccupant() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-overwrite")
+        let source = folder.appendingPathComponent("src.txt")
+        let target = folder.appendingPathComponent("dst.txt")
+        let before = try XCTUnwrap(StagedEntry.identity(at: source))
+        let skipped = ConflictLog()
+        let skip = try await renameOnSimulatedSMB(folder, to: "dst.txt", resolve: resolver(skipped, .skip))
+        XCTAssertEqual(skip.items.first?.outcome, .skipped)
+        XCTAssertEqual(skipped.conflicts.count, 1)
+        XCTAssertEqual(skipped.conflicts.first?.canOverwrite, true)
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target"])
+
+        let repeated = ConflictLog()
+        let changed = try await renameOnSimulatedSMB(folder, to: "dst.txt", resolve: { conflict in
+            repeated.add(conflict)
+            if repeated.conflicts.count > 1 { return .skip }
+            do { try Data("changed target".utf8).write(to: target, options: .atomic) }
+            catch { XCTFail("Could not change fixture target: \(error)"); return .cancelRemaining }
+            return .replace
+        })
+        XCTAssertEqual(changed.items.first?.outcome, .skipped)
+        XCTAssertEqual(repeated.conflicts.map(\.isAskedAgain), [false, true])
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "changed target"])
+
+        let approved = ConflictLog()
+        let report = try await renameOnSimulatedSMB(folder, to: "dst.txt", resolve: resolver(approved, .replace))
+        XCTAssertTrue(report.succeeded, "\(report.items)")
+        XCTAssertEqual(approved.conflicts.count, 1)
+        XCTAssertEqual(StagedEntry.identity(at: target), before)
+        XCTAssertEqual(try tree(folder), ["dst.txt": "source"])
+    }
+
+    func testMountedSMBInteractiveRenameRejectsNameTakenBeforeReservation() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-new-occupant")
+        let target = folder.appendingPathComponent("new.srt")
+        let questions = ConflictLog()
+        let report = try await renameOnSimulatedSMB(folder, to: "new.srt", system: smbSystem { directory, from, to, flags in
+            if flags == UInt32(RENAME_EXCL) {
+                do { try Data("late arrival".utf8).write(to: target, options: .withoutOverwriting) }
+                catch { XCTFail("Could not occupy fixture name: \(error)") }
+                return EOPNOTSUPP
+            }
+            XCTFail("A taken name must prevent the native rename.")
+            return EIO
+        }, resolve: resolver(questions, .cancelRemaining))
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertTrue(questions.conflicts.isEmpty)
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": "late arrival"])
+    }
+
+    func testMountedSMBInteractiveRenameFailureKeepsSourceAndRollsBackApprovedTarget() async throws {
+        for (name, removesReservation) in [("dst.txt", true), ("new.srt", true), ("new.srt", false)] {
+            let folder = try makeLocalCase(.fileOntoFile, "smb-failed-\(name)-\(removesReservation)")
+            let before = try tree(folder)
+            let target = folder.appendingPathComponent("dst.txt")
+            let original = try XCTUnwrap(StagedEntry.identity(at: target))
+            let report = try await renameOnSimulatedSMB(folder, to: name, system: smbSystem { directory, from, to, flags in
+                if flags == 0 && from == "src.txt" && to == name {
+                    if removesReservation { XCTAssertEqual(Darwin.unlinkat(directory, to, 0), 0) }
+                    return EACCES
+                }
+                return Self.simulatedSMBRename(directory, from, to, flags)
+            }, resolve: { _ in .replace })
+            guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+            XCTAssertEqual(try tree(folder), before)
+            XCTAssertEqual(StagedEntry.identity(at: target), original)
+        }
+    }
+
+    func testMountedSMBInteractiveRenameKeepsBackupWhenRollbackNameWasTaken() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-failed-rollback")
+        let target = folder.appendingPathComponent("dst.txt")
+        let original = try XCTUnwrap(StagedEntry.identity(at: target))
+        let report = try await renameOnSimulatedSMB(folder, to: "dst.txt", system: smbSystem { directory, from, to, flags in
+            if flags == 0 && from == "src.txt" && to == "dst.txt" {
+                XCTAssertEqual(Darwin.unlinkat(directory, to, 0), 0)
+                do { try Data("late arrival".utf8).write(to: target, options: .withoutOverwriting) }
+                catch { XCTFail("Could not occupy fixture name: \(error)") }
+                return EEXIST
+            }
+            return Self.simulatedSMBRename(directory, from, to, flags)
+        }, resolve: { _ in .replace })
+        guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        let contents = try tree(folder)
+        let backup = try XCTUnwrap(contents.keys.first { $0.hasPrefix("wscommander-rename-backup-") })
+        XCTAssertTrue(message.contains(backup), message)
+        XCTAssertEqual(StagedEntry.identity(at: folder.appendingPathComponent(backup)), original)
+        XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "late arrival", backup: "target"])
+    }
+
+    func testMountedSMBInteractiveRenameReservesBackupOfReconfirmedDestination() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-backup-admission")
+        let target = folder.appendingPathComponent("dst.txt")
+        let admission = OperationAdmissionOrder()
+        let questions = ConflictLog()
+        let report = try await renameOnSimulatedSMB(folder, to: "dst.txt", system: smbSystem { directory, from, to, flags in
+            if flags == 0 && from == "src.txt" && to == "dst.txt" {
+                let names = try? FileManager.default.contentsOfDirectory(atPath: folder.path)
+                guard let backup = names?.first(where: { $0.hasPrefix(InteractiveRenameSource.smbBackupNamePrefix) }) else {
+                    XCTFail("Expected the in-flight SMB backup.")
+                    return EIO
+                }
+                let deletion = PaneOperation.delete([.local(folder.appendingPathComponent(backup))])
+                XCTAssertTrue(admission.register(deletion.id))
+                XCTAssertFalse(admission.start(deletion.id, operation: .pane(deletion)))
+                admission.release(deletion.id)
+                return EACCES
+            }
+            return Self.simulatedSMBRename(directory, from, to, flags)
+        }, admission: admission, resolve: { conflict in
+            questions.add(conflict)
+            if !conflict.isAskedAgain {
+                do { try Data("reconfirmed target".utf8).write(to: target, options: .atomic) }
+                catch { XCTFail("Could not change fixture target: \(error)"); return .cancelRemaining }
+            }
+            return .replace
+        })
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertEqual(questions.conflicts.map(\.isAskedAgain), [false, true])
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "reconfirmed target"])
+    }
+
+    func testMountedSMBInteractiveRenameRechecksSourceAfterUnsupportedExclusiveRename() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-source-swapped")
+        let source = folder.appendingPathComponent("src.txt")
+        let report = try await renameOnSimulatedSMB(folder, to: "new.srt", system: smbSystem { _, _, _, flags in
+            if flags == UInt32(RENAME_EXCL) {
+                do { try Data("different source".utf8).write(to: source, options: .atomic) }
+                catch { XCTFail("Could not change fixture source: \(error)") }
+                return ENOTSUP
+            }
+            XCTFail("A changed source must prevent the native rename.")
+            return EIO
+        })
+        guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertEqual(message, InteractiveRenameError.sourceChanged.localizedDescription)
+        XCTAssertEqual(try tree(folder), ["src.txt": "different source", "dst.txt": "target"])
+    }
+
+    func testMountedSMBInteractiveCaseOnlyRenameUsesNativeRename() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-case-only")
+        let source = folder.appendingPathComponent("src.txt")
+        let uppercase = folder.appendingPathComponent("SRC.TXT")
+        guard StagedEntry.identity(at: source) == StagedEntry.identity(at: uppercase) else {
+            throw XCTSkip("Case-only alias fixture needs a case-insensitive scratch volume.")
+        }
+        let report = try await renameOnSimulatedSMB(folder, to: "SRC.TXT")
+        XCTAssertTrue(report.succeeded, "\(report.items)")
+        XCTAssertEqual(try tree(folder), ["SRC.TXT": "source", "dst.txt": "target"])
+    }
+
+    func testMountedSMBInteractiveFolderRenameDoesNotUseFileReservation() async throws {
+        let folder = try makeLocalCase(.folderOntoFile, "smb-folder")
+        let before = try tree(folder)
+        let report = try await renameOnSimulatedSMB(folder, sourceName: "src", to: "renamed")
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertEqual(try tree(folder), before)
+    }
+
+    func testMountedSMBInteractiveCaseOnlyFallbackRequiresARegularFile() async throws {
+        let folder = try makeLocalCase(.folderOntoFile, "smb-case-non-regular")
+        let files = FileManager.default
+        try files.createSymbolicLink(atPath: folder.appendingPathComponent("link").path,
+                                     withDestinationPath: "dst.txt")
+        let entries = try files.contentsOfDirectory(atPath: folder.path).sorted()
+        for name in ["src", "link"] {
+            let upper = name.uppercased()
+            guard StagedEntry.identity(at: folder.appendingPathComponent(name)) ==
+                  StagedEntry.identity(at: folder.appendingPathComponent(upper)) else {
+                throw XCTSkip("Case-only alias fixture needs a case-insensitive scratch volume.")
+            }
+            let report = try await renameOnSimulatedSMB(folder, sourceName: name, to: upper)
+            guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+            XCTAssertEqual(try files.contentsOfDirectory(atPath: folder.path).sorted(), entries)
+        }
+    }
+
+    func testUnsupportedExclusiveRenameOnOtherFilesystemDoesNotUseSMBFallback() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "non-smb")
+        let before = try tree(folder)
+        let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in false }, rename: Self.simulatedSMBRename)
+        let report = try await renameOnSimulatedSMB(folder, to: "new.srt", system: system)
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertEqual(try tree(folder), before)
+    }
+
+    func testMountedSMBFallbackIsUnavailableToAutomationAuthority() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-automation")
+        let before = try tree(folder)
+        let report = try await OperationAuthority.$current.withValue(OperationAuthority(holds: { true })) {
+            try await renameOnSimulatedSMB(folder, to: "dst.txt", resolve: { _ in .replace })
+        }
+        guard case .failed? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertEqual(try tree(folder), before)
+    }
+
+    private func smbSystem(rename: @escaping @Sendable (Int32, String, String, UInt32) -> Int32 = RenameRulesTests.simulatedSMBRename)
+        -> LocalFileOperations.InteractiveRenameSystem {
+        .init(isSMB: { _ in true }, rename: rename)
+    }
+
+    private func renameOnSimulatedSMB(
+        _ folder: URL, sourceName: String = "src.txt", to name: String,
+        system: LocalFileOperations.InteractiveRenameSystem? = nil,
+        admission: OperationAdmissionOrder = OperationAdmissionOrder(),
+        resolve: @escaping PaneFileOperations.ConflictResolver = { _ in XCTFail("Unexpected conflict"); return .cancelRemaining }
+    ) async throws -> PaneOperationReport {
+        let listing = try await LocalPaneLocationProvider().list(.local(folder))
+        let source = try await InteractiveRenameSource(capturing: XCTUnwrap(listing.entries.first { $0.name == sourceName }))
+        return await LocalFileOperations.$interactiveRenameSystem.withValue(system ?? smbSystem()) {
+            await localOperations.renameInteractively(source, to: name, settings: .init(), admission: admission,
+                                                      resolveConflict: resolve, confirmUnconfirmedName: { _ in false })
+        }
+    }
+
+    /// Model smbfs: flag-based rename is unavailable. An ordinary rename removes a distinct
+    /// target first, then sends a server rename that refuses a taken name.
+    private static let simulatedSMBRename: @Sendable (Int32, String, String, UInt32) -> Int32 = { directory, source, target, flags in
+        guard flags == 0 else { return ENOTSUP }
+        let native = LocalFileOperations.InteractiveRenameSystem.darwin
+        var destination = stat()
+        if Darwin.fstatat(directory, target, &destination, AT_SYMLINK_NOFOLLOW) == 0 {
+            if StagedEntry.identity(named: source, in: directory) == StagedEntry.Identity(destination) {
+                return native.rename(directory, source, target, 0)
+            }
+            let flags = destination.st_mode & S_IFMT == S_IFDIR ? AT_REMOVEDIR : 0
+            guard Darwin.unlinkat(directory, target, flags) == 0 else { return errno }
+        }
+        return native.rename(directory, source, target, UInt32(RENAME_EXCL))
+    }
+
     func testInteractiveRenameRejectsRetargetedParentWithSameHardLink() async throws {
         let files = FileManager.default
         for duringConflict in [false, true] {

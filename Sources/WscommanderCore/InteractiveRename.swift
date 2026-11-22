@@ -3,6 +3,7 @@ import Foundation
 /// The selected entry as it was before the user edited its name.
 public struct InteractiveRenameSource: Sendable {
     @TaskLocal static var current: InteractiveRenameSource?
+    static let smbBackupNamePrefix = "wscommander-rename-backup-"
 
     private let entry: PaneEntry
     let localVersion: LocalFileOperations.EntryVersion?
@@ -170,7 +171,8 @@ enum AdmittedOperation: Sendable {
                     guard accessed.count > parent.count, accessed.starts(with: parent) else { return false }
                     let sibling = accessed[parent.count]
                     return sibling.hasPrefix(".wscommander-") || (keepBoth && (
-                        ConflictNaming.isKeepBothName(sibling, for: name, isDirectory: false)
+                        sibling.hasPrefix(InteractiveRenameSource.smbBackupNamePrefix)
+                        || ConflictNaming.isKeepBothName(sibling, for: name, isDirectory: false)
                         || ConflictNaming.isKeepBothName(sibling, for: name, isDirectory: true)
                     ))
                 }
