@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import os
 import XCTest
 @testable import WscommanderCore
 
@@ -100,9 +101,7 @@ final class RenameRulesTests: XCTestCase {
         guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
         XCTAssertTrue(message.contains(target.path), message)
         XCTAssertNotEqual(StagedEntry.identity(at: target), StagedEntry.identity(at: moved))
-        var contents = try tree(folder)
-        XCTAssertTrue(try XCTUnwrap(contents.removeValue(forKey: moved.lastPathComponent)).hasPrefix("WS Commander rename reservation "))
-        XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "target", "new.srt": ""])
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": "", "moved-reservation.srt": ""])
     }
 
     func testMountedSMBReservationRefusesAChangedMarkerBeforeItsFirstSnapshot() async throws {
@@ -114,6 +113,8 @@ final class RenameRulesTests: XCTestCase {
             return EIO
         }, readReservation: { descriptor, info in
             // Change the contents in place before either metadata baseline is recorded.
+            let result = Darwin.fstat(descriptor, &info)
+            guard result == 0, info.st_size > 0 else { return result }
             let writer = Darwin.open(target.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
             guard writer >= 0 else { XCTFail("Could not open reservation fixture"); return -1 }
             defer { _ = Darwin.close(writer) }
@@ -139,15 +140,15 @@ final class RenameRulesTests: XCTestCase {
             return EACCES
         }, readReservation: { descriptor, info in
             let result = Darwin.fstat(descriptor, &info)
-            guard result == 0 else { return result }
+            guard result == 0, info.st_size > 0 else { return result }
+            // Add an attribute after marker preparation but before it has a ctime baseline.
             if Darwin.getxattr(target.path, attribute, nil, 0, 0, XATTR_NOFOLLOW) < 0 {
                 let value: UInt8 = 1
                 XCTAssertEqual(withUnsafePointer(to: value) {
                     Darwin.setxattr(target.path, attribute, $0, 1, 0, XATTR_NOFOLLOW)
                 }, 0)
             }
-            info.st_ctimespec.tv_sec -= 1
-            return result
+            return Darwin.fstat(descriptor, &info)
         })
         let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system)
         guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
@@ -177,6 +178,80 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(contents.removeValue(forKey: target.lastPathComponent)).hasPrefix("WS Commander rename reservation "))
         XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "target"])
         XCTAssertEqual(Darwin.getxattr(target.path, "com.wsagency.rename-fixture", nil, 0, 0, XATTR_NOFOLLOW), 1)
+    }
+
+    func testMountedSMBReservationProtectsReplacementAfterMarkerReaderCloses() async throws {
+        for rollback in [false, true] {
+            let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-reader-close-\(rollback)")
+            let target = folder.appendingPathComponent(rollback ? "dst.txt" : "new.srt")
+            let moved = folder.appendingPathComponent("moved-reservation.srt")
+            let targetCloses = OSAllocatedUnfairLock(initialState: 0)
+            let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { directory, from, to, flags in
+                if flags != 0 { return ENOTSUP }
+                if to == target.lastPathComponent {
+                    if rollback && from == "src.txt" { return EACCES }
+                    XCTFail("A replacement after the reader closed must prevent the native rename.")
+                }
+                return Self.simulatedSMBRename(directory, from, to, flags)
+            }, closeReservationReader: { descriptor in
+                let identity = StagedEntry.identity(of: descriptor)
+                let readsTarget = identity != nil && identity == StagedEntry.identity(at: target)
+                let result = Darwin.close(descriptor)
+                if readsTarget {
+                    let count = targetCloses.withLock { count in
+                        count += 1
+                        return count
+                    }
+                    // Publication closes twice, plus a cleanup read on failure. Close
+                    // twice more to reach the final verification for the rollback rename.
+                    if count == (rollback ? 5 : 2) { Self.swapSMBReservation(at: target, movingTo: moved) }
+                }
+                return result
+            })
+            let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system, resolve: { _ in .replace })
+            guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+            XCTAssertTrue(message.contains(target.path), message)
+            let contents = try tree(folder)
+            XCTAssertEqual(contents[target.lastPathComponent], "late occupant")
+            XCTAssertEqual(contents["src.txt"], "source")
+            XCTAssertTrue(try XCTUnwrap(contents[moved.lastPathComponent]).hasPrefix("WS Commander rename reservation "))
+            if rollback {
+                let backup = try XCTUnwrap(contents.first { $0.key.hasPrefix(InteractiveRenameSource.smbBackupNamePrefix) })
+                XCTAssertEqual(backup.value, "target")
+                XCTAssertTrue(message.contains(backup.key), message)
+            } else {
+                XCTAssertEqual(contents["dst.txt"], "target")
+            }
+        }
+    }
+
+    func testMountedSMBReservationProtectsReplacementDuringCleanupHandleRead() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-cleanup-path")
+        let target = folder.appendingPathComponent("new.srt")
+        let moved = folder.appendingPathComponent("moved-reservation.srt")
+        let replacing = OSAllocatedUnfairLock(initialState: false)
+        let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { _, _, _, flags in
+            if flags != 0 { return ENOTSUP }
+            replacing.withLock { $0 = true }
+            return EACCES
+        }, readReservation: { descriptor, info in
+            let result = Darwin.fstat(descriptor, &info)
+            if replacing.withLock({ $0 }) { Self.swapSMBReservation(at: target, movingTo: moved) }
+            return result
+        })
+        let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system)
+        guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertTrue(message.contains(target.path), message)
+        var contents = try tree(folder)
+        XCTAssertTrue(try XCTUnwrap(contents.removeValue(forKey: moved.lastPathComponent)).hasPrefix("WS Commander rename reservation "))
+        XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "target", "new.srt": "late occupant"])
+    }
+
+    private static func swapSMBReservation(at target: URL, movingTo moved: URL) {
+        do {
+            try FileManager.default.moveItem(at: target, to: moved)
+            try Data("late occupant".utf8).write(to: target, options: .withoutOverwriting)
+        } catch { XCTFail("Could not swap fixture reservation: \(error)") }
     }
 
     func testMountedSMBInteractiveRenameRequiresOverwriteAndRechecksChangedOccupant() async throws {

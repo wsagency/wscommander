@@ -2243,13 +2243,16 @@ public struct LocalFileOperations: FileOperations {
         /// Returns zero on success or an errno on failure.
         let rename: @Sendable (Int32, String, String, UInt32) -> Int32
         let readReservation: @Sendable (Int32, inout stat) -> Int32
+        let closeReservationReader: @Sendable (Int32) -> Int32
 
         init(isSMB: @escaping @Sendable (Int32) -> Bool,
              rename: @escaping @Sendable (Int32, String, String, UInt32) -> Int32,
-             readReservation: @escaping @Sendable (Int32, inout stat) -> Int32 = { Darwin.fstat($0, &$1) }) {
+             readReservation: @escaping @Sendable (Int32, inout stat) -> Int32 = { Darwin.fstat($0, &$1) },
+             closeReservationReader: @escaping @Sendable (Int32) -> Int32 = { Darwin.close($0) }) {
             self.isSMB = isSMB
             self.rename = rename
             self.readReservation = readReservation
+            self.closeReservationReader = closeReservationReader
         }
 
         static let darwin = Self(isSMB: { directory in
@@ -2347,60 +2350,95 @@ public struct LocalFileOperations: FileOperations {
         guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
         defer { _ = Darwin.close(descriptor) }
 
-        // Compare the reservation's contents through a fresh open of its name. Append
-        // through the creating handle so even a concurrent write to it cannot be overwritten.
+        func readCreatingHandle() throws -> stat {
+            var info = stat()
+            guard Self.interactiveRenameSystem.readReservation(descriptor, &info) == 0 else {
+                throw CorePOSIXError(code: errno, path: destination.path)
+            }
+            return info
+        }
+
         let marker = Array("WS Commander rename reservation \(UUID().uuidString)\n".utf8)
-        let written = marker.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress, $0.count) }
-        guard written == marker.count, Darwin.fsync(descriptor) == 0 else {
-            let error = CorePOSIXError(code: written >= 0 && written != marker.count ? EIO : errno, path: destination.path)
+        let opened: stat
+        let emptyPath: stat
+        let initialACL: Data?
+        do {
+            let empty = try readCreatingHandle()
+            guard isSMBReservation(empty, size: 0),
+                  !hasCopyableExtendedAttributes(descriptor, unsupportedIsEmpty: true) else {
+                throw InteractiveRenameError.destinationChanged
+            }
+            initialACL = try smbReservationACL(descriptor, at: destination)
+            emptyPath = try fileStat(destination, in: directory)
+            guard sameIdentity(emptyPath, empty), isSMBReservation(emptyPath, size: 0),
+                  sameSMBReservation(try readCreatingHandle(), empty) else {
+                throw InteractiveRenameError.destinationChanged
+            }
+            // This app's write uses the creating handle in append mode. Other SMB clients
+            // can still write independently, so verification requires exactly our marker.
+            let written = marker.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress, $0.count) }
+            guard written == marker.count, Darwin.fsync(descriptor) == 0 else {
+                throw CorePOSIXError(code: written >= 0 && written != marker.count ? EIO : errno, path: destination.path)
+            }
+            opened = try readCreatingHandle()
+            // Our write can change size, mtime and ctime. Require the other metadata to
+            // match the freshly created file before accepting a new version.
+            guard isSMBReservation(opened, size: marker.count), sameSMBReservationMetadata(opened, empty),
+                  !hasCopyableExtendedAttributes(descriptor, unsupportedIsEmpty: true),
+                  try smbReservationACL(descriptor, at: destination) == initialACL else {
+                throw InteractiveRenameError.destinationChanged
+            }
+        } catch {
             throw OperationFailure.stagedFileKept(error.localizedDescription, StagedEntry.kept(at: destination.path))
         }
-        var opened = stat()
-        guard Self.interactiveRenameSystem.readReservation(descriptor, &opened) == 0 else {
-            let error = CorePOSIXError(code: errno, path: destination.path)
-            throw OperationFailure.stagedFileKept(error.localizedDescription, StagedEntry.kept(at: destination.path))
-        }
-        guard isSMBReservation(opened, markerSize: marker.count) else {
-            throw OperationFailure.stagedFileKept(InteractiveRenameError.destinationChanged.localizedDescription,
-                                                  StagedEntry.kept(at: destination.path))
-        }
+
         func descriptorIsUnchanged() -> Bool {
-            var current = stat()
-            return Self.interactiveRenameSystem.readReservation(descriptor, &current) == 0
-                && sameSMBReservation(current, opened)
+            guard let current = try? readCreatingHandle() else { return false }
+            return sameSMBReservation(current, opened)
         }
+
         func namedVersion() throws -> stat {
             let namedDescriptor = Darwin.openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
             guard namedDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
-            defer { _ = Darwin.close(namedDescriptor) }
+            defer { _ = Self.interactiveRenameSystem.closeReservationReader(namedDescriptor) }
 
             var info = stat()
             guard Darwin.fstat(namedDescriptor, &info) == 0,
-                  sameIdentity(info, opened), isSMBReservation(info, markerSize: marker.count) else {
+                  sameIdentity(info, opened), isSMBReservation(info, size: marker.count) else {
                 throw InteractiveRenameError.destinationChanged
             }
             var contents = [UInt8](repeating: 0, count: marker.count)
             let size = contents.withUnsafeMutableBytes { Darwin.read(namedDescriptor, $0.baseAddress, $0.count) }
             var afterRead = stat()
-            guard size == marker.count, contents == marker, Darwin.fstat(namedDescriptor, &afterRead) == 0,
+            guard size == marker.count, contents == marker,
+                  !hasCopyableExtendedAttributes(namedDescriptor, unsupportedIsEmpty: true),
+                  try smbReservationACL(namedDescriptor, at: destination) == initialACL,
+                  Darwin.fstat(namedDescriptor, &afterRead) == 0,
                   sameSMBReservation(afterRead, info) else { throw InteractiveRenameError.destinationChanged }
             return afterRead
         }
-        var namedReservation: stat?
+
+        func pathIsUnchanged(_ expected: stat) -> Bool {
+            guard let path = try? fileStat(destination, in: directory) else { return false }
+            return sameSMBReservation(path, expected)
+        }
+
+        var reservation: (reader: stat, path: stat)?
         do {
-            // Establish the pathname baseline between matching reads on the held descriptor.
-            // Compare each view against its own baseline from here on.
             let named = try namedVersion()
-            guard descriptorIsUnchanged() else {
+            let path = try fileStat(destination, in: directory)
+            guard sameSMBReservationMetadata(path, emptyPath), isSMBReservation(path, size: marker.count),
+                  descriptorIsUnchanged() else {
                 throw InteractiveRenameError.destinationChanged
             }
-            namedReservation = named
+            reservation = (named, path)
 
-            try validateSource()
             guard descriptorIsUnchanged(), let current = try? namedVersion(),
                   sameSMBReservation(current, named) else {
                 throw InteractiveRenameError.destinationChanged
             }
+            try validateSource()
+            guard pathIsUnchanged(path) else { throw InteractiveRenameError.destinationChanged }
             let error = Self.interactiveRenameSystem.rename(directory, source.lastPathComponent, name, 0)
             guard error == 0 else { throw CorePOSIXError(code: error, path: destination.path) }
         } catch let renameError {
@@ -2408,11 +2446,12 @@ public struct LocalFileOperations: FileOperations {
             // still has the version we created, leaving any competing entry in place.
             let current: stat
             do { current = try namedVersion() }
-            catch let lookup as CorePOSIXError where lookup.code == ENOENT && namedReservation != nil { throw renameError }
+            catch let lookup as CorePOSIXError where lookup.code == ENOENT && reservation != nil { throw renameError }
             catch {
                 throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
             }
-            guard let namedReservation, descriptorIsUnchanged(), sameSMBReservation(current, namedReservation) else {
+            guard let reservation, descriptorIsUnchanged(), sameSMBReservation(current, reservation.reader),
+                  pathIsUnchanged(reservation.path) else {
                 throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
             }
             guard Darwin.unlinkat(directory, name, 0) == 0 else {
@@ -2422,15 +2461,33 @@ public struct LocalFileOperations: FileOperations {
         }
     }
 
-    private func isSMBReservation(_ info: stat, markerSize: Int) -> Bool {
-        EntryVersion(info: info).isRegularFile && info.st_ino != 0 && info.st_size == markerSize && info.st_nlink == 1
+    private func isSMBReservation(_ info: stat, size: Int) -> Bool {
+        EntryVersion(info: info).isRegularFile && info.st_ino != 0 && info.st_size == size && info.st_nlink == 1
     }
 
     private func sameSMBReservation(_ current: stat, _ expected: stat) -> Bool {
-        let entry = EntryVersion(info: current)
-        return current.st_nlink == expected.st_nlink && entry.matchesIdentity(EntryVersion(info: expected))
-            && sameContentVersion(current, expected) && current.st_mode == expected.st_mode
+        sameSMBReservationMetadata(current, expected) && sameContentVersion(current, expected)
+    }
+
+    private func sameSMBReservationMetadata(_ current: stat, _ expected: stat) -> Bool {
+        current.st_nlink == expected.st_nlink && EntryVersion(info: current).matchesIdentity(EntryVersion(info: expected))
+            && current.st_mode == expected.st_mode
             && current.st_uid == expected.st_uid && current.st_gid == expected.st_gid && current.st_flags == expected.st_flags
+    }
+
+    private func smbReservationACL(_ descriptor: Int32, at url: URL) throws -> Data? {
+        guard let acl = Darwin.acl_get_fd_np(descriptor, ACL_TYPE_EXTENDED) else {
+            let code = errno
+            if code == ENOENT || code == ENOTSUP || code == EOPNOTSUPP { return nil }
+            throw CorePOSIXError(code: code, path: url.path)
+        }
+        defer { Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
+        let size = Darwin.acl_size(acl)
+        guard size >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        var value = Data(count: size)
+        let copied = value.withUnsafeMutableBytes { Darwin.acl_copy_ext($0.baseAddress, acl, $0.count) }
+        guard copied >= 0 else { throw CorePOSIXError(code: errno, path: url.path) }
+        return value
     }
 
     private func renameExclusive(_ source: URL, to destination: URL, in directory: Int32? = nil,
@@ -2559,10 +2616,10 @@ public struct LocalFileOperations: FileOperations {
         return size
     }
 
-    private func hasCopyableExtendedAttributes(_ descriptor: Int32) -> Bool {
+    private func hasCopyableExtendedAttributes(_ descriptor: Int32, unsupportedIsEmpty: Bool = false) -> Bool {
         withUnsafeTemporaryAllocation(of: CChar.self, capacity: 512) { names in
             let nameSize = Darwin.flistxattr(descriptor, names.baseAddress, names.count, 0)
-            guard nameSize >= 0 else { return true }
+            guard nameSize >= 0 else { return !(unsupportedIsEmpty && (errno == ENOTSUP || errno == EOPNOTSUPP)) }
             if nameSize == 0 { return false }
 
             // macOS 26 automatically attaches this system-managed provenance
