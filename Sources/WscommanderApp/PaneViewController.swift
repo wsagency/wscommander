@@ -6,7 +6,18 @@ import os
 final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchFieldDelegate {
     private struct PendingSelection {
         let id = UUID()
-        let name: String
+        enum Target {
+            case name(String)
+            case entry(PaneEntryID)
+
+            func matches(_ entry: PaneEntry) -> Bool {
+                switch self {
+                case .name(let name): entry.name == name
+                case .entry(let id): entry.id == id
+                }
+            }
+        }
+        let target: Target
         let origin: PaneViewChangeOrigin
     }
 
@@ -218,8 +229,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             })
             self.refreshFullPresentation()
             self.updateStatus()
+            self.selectPendingEntryIfAvailable()
         }
-        branchViewAdapter.onStateChange = { [weak self] in self?.updateStatus() }
+        branchViewAdapter.onStateChange = { [weak self] in
+            guard let self else { return }
+            if !branchViewAdapter.isLoading, case .entry = pendingSelection?.target { pendingSelection = nil }
+            updateStatus()
+        }
         branchViewAdapter.onFailure = { [weak self] error in self?.setStatus(String(localized: "Branch view failed: \(error.localizedDescription)")) }
         locationMenuAdapter.onSelectLocation = { [weak self] in self?.navigate(.openLocation($0)) }
         tabStripAdapter.onCreateTab = { [weak self] in self?.createTab() }
@@ -657,7 +673,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         cancelPendingDirectoryListingForBranchView()
         branchViewAdapter.start(selectedOnly: selectedOnly, roots: roots)
     }
-    private func restartBranchView() { branchViewAdapter.restart() }
+    private func restartBranchView() {
+        // Watcher reconciliation can follow the rename refresh. Keep its exact selection
+        // in the flat listing, where files in several folders can have the same name.
+        if pendingSelection == nil, selectedIDs.count == 1, let id = selectedIDs.first {
+            pendingSelection = PendingSelection(target: .entry(id), origin: .ambient)
+        }
+        branchViewAdapter.restart()
+    }
     @discardableResult
     func cancelBranchListing() -> Bool { branchViewAdapter.cancelListing() }
     
@@ -1128,19 +1151,42 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func refresh(selecting name: String? = nil, origin: PaneViewChangeOrigin? = nil) {
         let origin = ViewChangeTurn.origin(ofPendingWork: pendingAutomationOrigin ?? origin)
         // A plain refresh while a listing is loading or awaiting its cursor placement keeps that listing's target.
-        if name != nil || !isListing { pendingSelection = name.map { PendingSelection(name: $0, origin: origin) } }
+        if let name {
+            pendingSelection = PendingSelection(target: .name(name), origin: origin)
+        } else if !isListing, !branchViewAdapter.isActive {
+            pendingSelection = nil
+        }
         refreshVolumeCapacity(force: true)
         loadDirectory(selecting: name, origin: origin)
     }
 
     private func selectPendingEntryIfAvailable() {
         guard let selection = pendingSelection,
-              let row = visibleEntries.firstIndex(where: { $0.name == selection.name }) else { return }
+              let row = visibleEntries.firstIndex(where: selection.target.matches) else { return }
         pendingSelection = nil
         setSelectedRows(IndexSet(integer: row), origin: selection.origin)
     }
     func selectEntry(named name: String) {
-        let selection = PendingSelection(name: name, origin: ViewChangeTurn.origin())
+        let selection = PendingSelection(target: .name(name), origin: ViewChangeTurn.origin())
+        requestSelection(selection)
+    }
+
+    func showsRenameOrigin(tab: UUID, location: PaneLocation) -> Bool {
+        tabs.activeID == tab && navigation.location == location
+            && (listingRequest?.destination ?? location) == location
+    }
+
+    func refreshAfterRename(selecting reference: PaneEntryReference) {
+        let id: PaneEntryID = switch reference {
+        case .local(let url): .local(url.standardizedFileURL.path)
+        case .archive(let url, let path): .archive(url.standardizedFileURL.path, path)
+        case .remote(let profile, let path): .remote(profile, path)
+        }
+        pendingSelection = PendingSelection(target: .entry(id), origin: .user)
+        loadDirectory(origin: .user)
+    }
+
+    private func requestSelection(_ selection: PendingSelection) {
         pendingSelection = selection
         selectPendingEntryIfAvailable()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -1239,6 +1285,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
 
     private func displayActiveTab() {
+        pendingSelection = nil
         cancelBranchView()
         cancelThumbnailRequests()
         metadataLoader.invalidateRequests()
@@ -1606,6 +1653,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func loadDirectory(using plan: NavigationPlan? = nil, selecting selectionName: String? = nil,
                                origin: PaneViewChangeOrigin? = nil, showsProgress: Bool = true) {
+        if plan != nil { pendingSelection = nil }
         let inheritedOrigin = plan == nil ? pendingAutomationOrigin : nil
         let origin = ViewChangeTurn.origin(ofPendingWork: inheritedOrigin ?? origin)
         pendingChangeOrigin = origin
@@ -1697,7 +1745,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 sourceEntries = listing.entries
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }
-                if let name = listingRequest.cursorTargetName { pendingSelection = PendingSelection(name: name, origin: origin) }
+                if let name = listingRequest.cursorTargetName { pendingSelection = PendingSelection(target: .name(name), origin: origin) }
                 updateVisibleRows(origin: origin, showsProgress: showsProgress)
             } catch is CancellationError {
                 guard generation == request else { return }
