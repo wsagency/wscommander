@@ -98,6 +98,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     var listingSnapshot: PaneListingSnapshot { listingModel.snapshot }
     var isListingInProgress: Bool { isListing }
+    var hasPendingLocationChange: Bool {
+        guard let listingRequest else { return false }
+        return listingRequest.destination != navigation.location
+    }
     var currentConnectionState: PaneConnectionState { connectionState }
     var currentStatusText: String { status.stringValue }
     @discardableResult
@@ -150,7 +154,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         onNavigationChanged?()
     }
     /// The user asked for the preview: what is under the cursor now is theirs to see.
-    func userRequestedPreview() { previewProvenance.record(.user) }
+    func userRequestedPreview() { previewProvenance.resumePreview() }
     var onSortChanged: (() -> Void)?
     var onTogglePaneTransfers: (() -> Void)?
     var onCancelPaneTransfers: (() -> Void)?
