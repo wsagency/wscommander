@@ -49,14 +49,20 @@ public struct FileOperationQueueSnapshot: Sendable {
     public let progress: FileOperationProgress
 }
 
-/// One start order shared by several serial queues: an operation may start only when every
-/// operation enqueued before it, in any participating queue, has finished or been removed.
+/// One start order shared by several serial queues. A confirmed interactive rename can run
+/// alongside their head when the paths and remote profiles are disjoint.
 public final class OperationAdmissionOrder: @unchecked Sendable {
     private let lock = NSLock()
     private var order: [UUID] = []
+    private var active: (id: UUID, scope: AdmittedOperation.Scope)?
+    private var interactiveRename: (id: UUID, access: AdmittedOperation.RenameAccess)?
     private var observers: [@Sendable () -> Void] = []
+    private var frozen = false
 
     public init() {}
+
+    /// Stops both queues from admitting new work while the app drains and cancels pending entries.
+    public func freeze() { lock.withLock { frozen = true } }
 
     func register(_ id: UUID) {
         lock.lock()
@@ -67,13 +73,37 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
     func mayStart(_ id: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return order.first == id
+        return !frozen && order.first == id
+    }
+
+    func start(_ id: UUID, operation: AdmittedOperation) -> Bool {
+        // Filesystem probes can block (for example on a mounted volume). Run them outside
+        // the lock, then check and record admission together before beginning any writes.
+        let scope = operation.scope
+        return lock.withLock {
+            guard !frozen, order.first == id, active == nil else { return false }
+            if let interactiveRename, scope.conflict(with: interactiveRename.access) != nil { return false }
+            active = (id, scope)
+            return true
+        }
+    }
+
+    func beginInteractiveRename(_ id: UUID, source: PaneEntryReference, name: String) throws {
+        let access = AdmittedOperation.RenameAccess(source: source, newName: name)
+        try lock.withLock {
+            guard !frozen else { throw CancellationError() }
+            guard interactiveRename == nil else { throw InteractiveRenameError.renameInProgress }
+            if let conflict = active?.scope.conflict(with: access) { throw conflict }
+            interactiveRename = (id, access)
+        }
     }
 
     /// Releases an operation's place; the participating queues re-check their head.
     func release(_ id: UUID) {
         lock.lock()
-        let wasRegistered = order.contains(id)
+        let wasRegistered = order.contains(id) || interactiveRename?.id == id
+        if active?.id == id { active = nil }
+        if interactiveRename?.id == id { interactiveRename = nil }
         order.removeAll { $0 == id }
         let observers = self.observers
         lock.unlock()
@@ -341,6 +371,7 @@ public actor FileOperationQueue {
         return await typedQueue.enqueue(operation, id: id, mayStart: mayStart, authority: authority)
     }
     public func paneSnapshot() async -> PaneOperationQueueSnapshot? { await typedQueue?.snapshot() }
+    public func updatePaneExecutor(_ executor: PaneFileOperations) async { await typedQueue?.updateExecutor(executor) }
     public func discardPaneCompletedEntries() async { await typedQueue?.discardCompletedEntries() }
     public func discardPaneCompletedEntry(_ id: UUID) async { await typedQueue?.discardCompletedEntry(id) }
 
@@ -484,18 +515,20 @@ public actor FileOperationQueue {
 
     private func startNextIfPossible() {
         guard !isPaused, activeID == nil, let i = entries.firstIndex(where: { $0.state == .queued }) else { return }
-        guard !entries[i].individuallyPaused, admission?.mayStart(entries[i].id) ?? true else { return }
+        let id = entries[i].id
+        let operation = entries[i].operation
+        guard !entries[i].individuallyPaused,
+              admission?.mayStart(id) ?? true,
+              admission?.start(id, operation: .file(operation)) ?? true else { return }
         // Asked here, in the step that starts it: what allowed the operation when it was queued
         // may have been withdrawn while it waited.
         if let mayStart = entries[i].mayStart, !mayStart() {
             withdraw(at: i)
             return startNextIfPossible()
         }
-        let id = entries[i].id
         activeID = id
         entries[i].state = .running
         let gate = entries[i].gate
-        let operation = entries[i].operation
         let operations = self.operations
         let resolveConflict = self.resolveConflict
         let authority = entries[i].authority

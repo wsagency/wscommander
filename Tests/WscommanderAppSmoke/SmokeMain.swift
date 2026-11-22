@@ -15,6 +15,7 @@ private enum SmokePhase: String {
     case paneInteractions = "pane-interactions"
     case quickFilter = "quick-filter"
     case paneViewModes = "pane-view-modes"
+    case paneColumns = "pane-columns"
     case appIntents = "app-intents"
     case settings = "settings"
     case listerSearch = "lister-search"
@@ -27,6 +28,7 @@ private enum SmokePhase: String {
     case fileOpenRouting = "file-open-routing"
     case transferConflicts = "transfer-conflicts"
     case transferDestination = "transfer-destination"
+    case interactiveRename = "interactive-rename"
     case api = "api"
 }
 
@@ -200,26 +202,30 @@ enum WscommanderAppSmoke {
             try Data("right fixture".utf8).write(to: rightLocation.appendingPathComponent("right-marker.txt"))
             try Data("target fixture".utf8).write(to: targetLocation.appendingPathComponent("target-marker.txt"))
             let application = NSApplication.shared
-            var setupPhaseStartedAt = Date()
-            try runRemoteProfileStoreSmoke(home: home)
-            print("SMOKE_SETUP_PHASE_DURATION name=remote-profiles seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
-            setupPhaseStartedAt = Date()
-            try runRemoteConnectionSecuritySmoke()
-            print("SMOKE_SETUP_PHASE_DURATION name=remote-security seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
-            setupPhaseStartedAt = Date()
-            try runExternalArchiverPaneSmoke(home: home)
-            print("SMOKE_SETUP_PHASE_DURATION name=external-archiver seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
-            setupPhaseStartedAt = Date()
-            try runSearchCriteriaSmoke(home: home)
-            print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
-            setupPhaseStartedAt = Date()
-            try runWorkspacePersistenceCoordinatorSmoke(home: home)
-            try runPaneRestoreFallbackSmoke(home: home)
-            if requestedPhase == nil || requestedPhase == .paneStatus {
-                try runBackgroundListingStatusSmoke(home: home)
+            if requestedPhase != .interactiveRename {
+                var setupPhaseStartedAt = Date()
+                try runRemoteProfileStoreSmoke(home: home)
+                print("SMOKE_SETUP_PHASE_DURATION name=remote-profiles seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+                setupPhaseStartedAt = Date()
+                try runRemoteConnectionSecuritySmoke()
+                print("SMOKE_SETUP_PHASE_DURATION name=remote-security seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+                setupPhaseStartedAt = Date()
+                try runExternalArchiverPaneSmoke(home: home)
+                print("SMOKE_SETUP_PHASE_DURATION name=external-archiver seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+                if requestedPhase != .paneColumns {
+                    setupPhaseStartedAt = Date()
+                    try runSearchCriteriaSmoke(home: home)
+                    print("SMOKE_SETUP_PHASE_DURATION name=search-criteria seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
+                }
+                setupPhaseStartedAt = Date()
+                try runWorkspacePersistenceCoordinatorSmoke(home: home)
+                try runPaneRestoreFallbackSmoke(home: home)
+                if requestedPhase == nil || requestedPhase == .paneStatus {
+                    try runBackgroundListingStatusSmoke(home: home)
+                }
+                try runOperationPresentationCoordinatorSmoke()
+                print("SMOKE_SETUP_PHASE_DURATION name=coordinators seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
             }
-            try runOperationPresentationCoordinatorSmoke()
-            print("SMOKE_SETUP_PHASE_DURATION name=coordinators seconds=\(String(format: "%.3f", Date().timeIntervalSince(setupPhaseStartedAt)))")
 
             fflush(stdout)
             let archiveSource = home.appendingPathComponent("archive-source", isDirectory: true)
@@ -242,6 +248,11 @@ enum WscommanderAppSmoke {
             try FileManager.default.createDirectory(at: remoteRoot, withIntermediateDirectories: false)
             let remoteProfile = RemoteConnectionProfile(id: "smoke-sftp", host: "127.0.0.1", username: "smoke",
                                                         protocolKind: .sftp, initialPath: remoteRoot.path)
+            let ftpProfile = RemoteConnectionProfile(id: "smoke-rename-ftp", host: "127.0.0.1", username: "smoke",
+                                                     protocolKind: .ftp, initialPath: "/folder",
+                                                     tlsMode: .none, allowsInsecureFTP: true)
+            let renameTransferGate = requestedPhase == .interactiveRename ? SmokeAsyncGate() : nil
+            let ftpFixture = UnvouchedRenameFileSystem(names: ["ftp-old.txt", "ftp-taken.txt"])
             let uploadSource = targetLocation.appendingPathComponent("upload-source", isDirectory: true)
             let downloadTarget = targetLocation.appendingPathComponent("download-target", isDirectory: true)
             let smokeOutput = targetLocation.appendingPathComponent("smoke-output", isDirectory: true)
@@ -261,7 +272,8 @@ enum WscommanderAppSmoke {
             let appSupport = home.appendingPathComponent("Library/Application Support/Wscommander", isDirectory: true)
             let workspace = WorkspaceStore(fileURL: appSupport.appendingPathComponent("workspace.json"))
             try workspace.save(WorkspaceState(leftLocation: .local(leftLocation), rightLocation: .local(rightLocation), windowWidth: 1100, windowHeight: 680))
-            try JSONEncoder().encode([remoteProfile]).write(to: appSupport.appendingPathComponent("remote-profiles.json"))
+            let profiles = requestedPhase == .interactiveRename ? [remoteProfile, ftpProfile] : [remoteProfile]
+            try JSONEncoder().encode(profiles).write(to: appSupport.appendingPathComponent("remote-profiles.json"))
             var smokeSettings = ApplicationSettings.default
             smokeSettings.viewerEditorTerminal.inspectorBehavior = .internalLister
             smokeSettings.viewerEditorTerminal.externalViewerBundleIdentifier = "com.apple.TextEdit"
@@ -279,8 +291,9 @@ enum WscommanderAppSmoke {
             )
             appDelegate.networkNearbyBrowserFactory = { FakeNearbyServiceBrowser() }
             appDelegate.applicationLauncher = RecordingApplicationLauncher()
-            appDelegate.remoteFileSystemFactory = { profile in
-                SFTPClient(profile: profile, transport: SmokeSFTPTransport(root: remoteRoot))
+            appDelegate.remoteFileSystemFactory = { profile -> any RemoteFileSystem in
+                if profile.id == ftpProfile.id { return ftpFixture }
+                return SFTPClient(profile: profile, transport: SmokeSFTPTransport(root: remoteRoot, readGate: renameTransferGate))
             }
             application.delegate = appDelegate
             application.setActivationPolicy(.regular)
@@ -289,7 +302,8 @@ enum WscommanderAppSmoke {
                                     rightPath: rightLocation, targetPath: targetLocation,
                                     archiveURL: archiveURL, tarGzipArchiveURL: tarGzipArchiveURL,
                                     cpioArchiveURL: cpioArchiveURL, remoteRoot: remoteRoot,
-                                    remoteProfile: remoteProfile, requestedPhase: requestedPhase)
+                                    remoteProfile: remoteProfile, requestedPhase: requestedPhase,
+                                    renameTransferGate: renameTransferGate)
             smoke.start()
             print("SMOKE_SETUP_DURATION seconds=\(String(format: "%.3f", Date().timeIntervalSince(smokeRunStartedAt)))")
             fflush(stdout)
@@ -479,6 +493,7 @@ private final class AppKitSmoke {
     private let remoteRoot: URL
     private let remoteProfile: RemoteConnectionProfile
     private let requestedPhase: SmokePhase?
+    private let renameTransferGate: SmokeAsyncGate?
     private var smokeOutput: URL { targetPath.appendingPathComponent("smoke-output", isDirectory: true) }
     private var tarGzipOutput: URL { targetPath.appendingPathComponent("tar-gzip-output", isDirectory: true) }
     private var uploadSource: URL { targetPath.appendingPathComponent("upload-source", isDirectory: true) }
@@ -707,7 +722,8 @@ private final class AppKitSmoke {
     }
     init(application: NSApplication, appDelegate: AppDelegate, leftPath: URL, rightPath: URL,
          targetPath: URL, archiveURL: URL, tarGzipArchiveURL: URL, cpioArchiveURL: URL,
-         remoteRoot: URL, remoteProfile: RemoteConnectionProfile, requestedPhase: SmokePhase?) {
+         remoteRoot: URL, remoteProfile: RemoteConnectionProfile, requestedPhase: SmokePhase?,
+         renameTransferGate: SmokeAsyncGate? = nil) {
         self.application = application
         self.appDelegate = appDelegate
         self.leftPath = leftPath
@@ -719,6 +735,7 @@ private final class AppKitSmoke {
         self.remoteRoot = remoteRoot
         self.remoteProfile = remoteProfile
         self.requestedPhase = requestedPhase
+        self.renameTransferGate = renameTransferGate
     }
     func start() {
         let mainTimer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
@@ -766,6 +783,272 @@ private final class AppKitSmoke {
         }
 
     }
+    private func runTextShortcutSmoke() throws {
+        let window = appDelegate.window!
+        let dispatcher = appDelegate.commandDispatcher!
+        let pane = appDelegate.leftPane!
+        guard let content = window.contentView, let editMenu = menu(named: "Edit"),
+              let path = findView(content, identifier: "pane-left-path", as: NSTextField.self),
+              let command = findView(content, identifier: "command-line-input", as: NSTextField.self) else {
+            throw smokeFailure("Missing Edit menu or workspace text fields.")
+        }
+        let board = NSPasteboard.general
+        let savedItems = board.pasteboardItems?.map { item -> NSPasteboardItem in
+            let copy = NSPasteboardItem()
+            for type in item.types { if let data = item.data(forType: type) { copy.setData(data, forType: type) } }
+            return copy
+        } ?? []
+        let originalKeyWindow = dispatcher.menuKeyWindow
+        defer {
+            dispatcher.menuKeyWindow = originalKeyWindow
+            board.clearContents()
+            if !savedItems.isEmpty { board.writeObjects(savedItems) }
+        }
+
+        func press(_ key: String, _ code: UInt16, in window: NSWindow, modifiers: NSEvent.ModifierFlags = .command) {
+            let characters = modifiers.contains(.shift) ? key.uppercased() : key
+            application.sendEvent(functionMenuEvent(characters, keyCode: code, modifiers: modifiers, window: window))
+        }
+        func click(_ id: String, enabled: Bool = true) throws {
+            editMenu.update()
+            let index = editMenu.indexOfItem(withRepresentedObject: id)
+            guard index >= 0, let item = editMenu.item(at: index), item.isEnabled == enabled else {
+                throw smokeFailure("Edit item \(id) did not validate for the current responder.")
+            }
+            // Even a direct invocation of a disabled item must leave a read-only responder alone.
+            editMenu.performActionForItem(at: index)
+        }
+        func checkEditable(_ editor: NSTextView, in target: NSWindow, name: String) throws {
+            dispatcher.menuKeyWindow = { target }
+            let original = editor.string
+            defer { editor.string = original }
+            editor.string = "alpha bravo"
+            editor.setSelectedRange(NSRange(location: 0, length: 5))
+            press("c", 8, in: target)
+            guard board.string(forType: .string) == "alpha" else { throw smokeFailure("⌘C did not copy from \(name).") }
+            editor.setSelectedRange(NSRange(location: 6, length: 5))
+            press("v", 9, in: target)
+            guard editor.string == "alpha alpha" else { throw smokeFailure("⌘V did not replace text in \(name).") }
+            press("a", 0, in: target)
+            guard editor.selectedRange() == NSRange(location: 0, length: 11) else {
+                throw smokeFailure("⌘A did not select text in \(name).")
+            }
+            press("x", 7, in: target)
+            guard editor.string.isEmpty, board.string(forType: .string) == "alpha alpha" else {
+                throw smokeFailure("⌘X did not cut text in \(name).")
+            }
+            try click("file.pasteClipboard")
+            try click("pane.selectAll")
+            board.clearContents()
+            try click("file.copyClipboard")
+            guard board.string(forType: .string) == "alpha alpha" else {
+                throw smokeFailure("Edit > Copy did not copy the selected text in \(name).")
+            }
+            try click("file.cutClipboard")
+            guard editor.string.isEmpty, board.string(forType: .string) == "alpha alpha" else {
+                throw smokeFailure("Edit menu actions did not act on \(name).")
+            }
+        }
+        func checkField(_ field: NSTextField, in target: NSWindow, name: String) throws {
+            target.makeKeyAndOrderFront(nil)
+            field.selectText(nil)
+            guard let editor = field.currentEditor() as? NSTextView,
+                  target.firstResponder === editor, editor.isFieldEditor else {
+                throw smokeFailure("\(name) did not use an AppKit field editor.")
+            }
+            try checkEditable(editor, in: target, name: name)
+        }
+        func waitFor<Value>(_ name: String, _ ready: () -> Value?) throws -> Value {
+            let deadline = Date().addingTimeInterval(8)
+            repeat {
+                if let value = ready() { return value }
+                _ = RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            } while Date() < deadline
+            throw smokeFailure("Timed out waiting for \(name).")
+        }
+
+        _ = try waitFor("initial pane listing") { pane.listingSnapshot.entries.first { $0.name == "left-marker.txt" } }
+        guard pane.selectEntries(named: ["left-marker.txt"]).isEmpty else { throw smokeFailure("Missing pane selection fixture.") }
+        pane.onActivate?()
+        let initialSelection = pane.selectedEntries.map(\.id)
+        let initialOperations = appDelegate.operationTerminalSnapshot.generation
+        try checkField(path, in: window, name: "pane path")
+        try checkField(command, in: window, name: "command line")
+        appDelegate.showSettings()
+        guard let settings = application.windows.first(where: { $0.windowController is SettingsWindowController }),
+              let settingsSearch = settings.contentView.flatMap({ findView($0, identifier: "settings-search", as: NSSearchField.self) }) else {
+            throw smokeFailure("Could not open Settings for its text shortcut check.")
+        }
+        try checkField(settingsSearch, in: settings, name: "Settings search")
+        settings.close()
+        let search = SearchWindowController(root: leftPath, commandDispatcher: dispatcher)
+        search.showWindow(nil)
+        guard let searchWindow = search.window,
+              let query = searchWindow.contentView.flatMap({ findView($0, identifier: "search-query-field", as: NSSearchField.self) }) else {
+            throw smokeFailure("Could not open Find Files for its text shortcut check.")
+        }
+        try checkField(query, in: searchWindow, name: "Find Files query")
+        search.close()
+
+        let fixture = leftPath.appendingPathComponent("left-marker.txt")
+        let editors = appDelegate.textEditors
+        editors.open(fixture, parent: window) { _ in }
+        let editor = try waitFor("the built-in editor") { editors.controller(for: fixture) }
+        guard let editorWindow = editor.window, editorWindow.firstResponder === editor.textView else {
+            throw smokeFailure("The built-in editor didn't focus its text view.")
+        }
+        try checkEditable(editor.textView, in: editorWindow, name: "built-in editor")
+        // A registry invocation carries its pane meaning even while the editor is focused.
+        let editorSelection = editor.textView.selectedRange()
+        guard dispatcher.invokeForAutomation("pane.selectAll"), editor.textView.selectedRange() == editorSelection,
+              pane.selectedEntries.count == pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
+            throw smokeFailure("Automation Select All was redirected to the built-in editor.")
+        }
+        _ = pane.selectEntries(named: ["left-marker.txt"])
+        editor.close()
+
+        let lister = FileInspectorWindowController(url: leftPath.appendingPathComponent("notes.md"), commandDispatcher: dispatcher)
+        lister.showWindow(nil)
+        guard let listerWindow = lister.window, let listerContent = listerWindow.contentView else {
+            throw smokeFailure("Could not open the Lister.")
+        }
+        dispatcher.menuKeyWindow = { listerWindow }
+        func checkReadOnly(_ identifier: String, expected: String) throws {
+            let text = try waitFor(identifier) { () -> NSTextView? in
+                guard let view = findView(listerContent, identifier: identifier, as: NSTextView.self),
+                      view.string.hasPrefix(expected) else { return nil }
+                return view
+            }
+            guard !text.isEditable, listerWindow.makeFirstResponder(text) else {
+                throw smokeFailure("Lister didn't focus the expected read-only view.")
+            }
+            let original = text.string
+            text.setSelectedRange(NSRange(location: 0, length: 4))
+            press("c", 8, in: listerWindow)
+            guard board.string(forType: .string) == String(expected.prefix(4)) else {
+                throw smokeFailure("⌘C did not copy the Lister selection.")
+            }
+            press("a", 0, in: listerWindow)
+            guard text.selectedRange().length == (original as NSString).length else {
+                throw smokeFailure("⌘A did not select the Lister text.")
+            }
+            text.setSelectedRange(NSRange(location: 0, length: 0))
+            try click("pane.selectAll")
+            try click("file.copyClipboard")
+            guard board.string(forType: .string) == original else { throw smokeFailure("Edit menu did not copy the Lister text.") }
+
+            board.clearContents()
+            guard board.writeObjects([rightPath.appendingPathComponent("right-marker.txt") as NSURL]) else {
+                throw smokeFailure("Could not seed a file URL on the clipboard.")
+            }
+            let clipboardGeneration = board.changeCount
+            press("x", 7, in: listerWindow)
+            press("v", 9, in: listerWindow)
+            press("v", 9, in: listerWindow, modifiers: [.command, .option])
+            try click("file.cutClipboard", enabled: false)
+            try click("file.pasteClipboard", enabled: false)
+            try click("file.pasteMove", enabled: false)
+            guard board.changeCount == clipboardGeneration, text.string == original else {
+                throw smokeFailure("A cut or paste escaped the read-only Lister responder.")
+            }
+        }
+        try checkReadOnly("inspector-markdown-view", expected: "Project notes")
+        lister.inspect(fixture)
+        try checkReadOnly("inspector-text-view", expected: "left fixture")
+
+        lister.inspect(fixture, initialFormat: .hex)
+        let hex = try waitFor("Lister Hex rows") { () -> NSTableView? in
+            guard let table = findView(listerContent, identifier: "inspector-hex-table", as: NSTableView.self),
+                  table.numberOfRows == 1 else { return nil }
+            return table
+        }
+        guard listerWindow.makeFirstResponder(hex) else { throw smokeFailure("Could not focus the Hex table.") }
+        hex.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        press("c", 8, in: listerWindow)
+        let expectedRow = PagedFileReader.formatHexRow(try Data(contentsOf: fixture), offset: 0)
+        _ = try waitFor("the copied Hex row") { board.string(forType: .string) == expectedRow ? true : nil }
+
+        let html = targetPath.appendingPathComponent("read-only-clipboard.html")
+        let webSelection = "Read-only Web selection"
+        try Data("<input id='selection' readonly value='\(webSelection)'>".utf8).write(to: html)
+        defer { try? FileManager.default.removeItem(at: html) }
+        lister.inspect(html)
+        let web = try waitFor("the Lister's read-only Web input") { () -> WKWebView? in
+            guard let web = findView(listerContent, identifier: "inspector-web-view", as: WKWebView.self),
+                  web.url == html, !web.isLoading else { return nil }
+            return web
+        }
+        guard listerWindow.makeFirstResponder(web) else { throw smokeFailure("Could not focus the Web view.") }
+        var selectedWebText = false
+        web.evaluateJavaScript("const input = document.getElementById('selection'); input.focus(); input.select(); input.selectionEnd") { value, _ in
+            selectedWebText = (value as? Int) == webSelection.count
+        }
+        _ = try waitFor("the Web input's text selection") { selectedWebText ? true : nil }
+        try click("file.copyClipboard")
+        _ = try waitFor("the copied Web selection") { board.string(forType: .string) == webSelection ? true : nil }
+        board.clearContents()
+        board.writeObjects([rightPath.appendingPathComponent("right-marker.txt") as NSURL])
+        let webClipboardGeneration = board.changeCount
+        press("x", 7, in: listerWindow)
+        press("v", 9, in: listerWindow)
+        try click("file.cutClipboard", enabled: false)
+        try click("file.pasteClipboard", enabled: false)
+        guard board.changeCount == webClipboardGeneration else {
+            throw smokeFailure("A read-only Web shortcut reached the pane clipboard.")
+        }
+        guard pane.selectedEntries.map(\.id) == initialSelection,
+              !appDelegate.operationPresenter.hasPendingOperations,
+              appDelegate.operationTerminalSnapshot.generation == initialOperations else {
+            throw smokeFailure("Text shortcuts changed the workspace selection or started a file operation.")
+        }
+        lister.closeInspector()
+        print("SMOKE ASSERT PASS: AppKit key equivalents and Edit menu actions follow text fields, editor and Lister in Text, Markdown, Hex and Web")
+
+        let originalBindings = appDelegate.settingsCoordinator.settings.keyboard.bindings
+        defer { _ = try? appDelegate.settingsCoordinator.update(.setBindings(originalBindings)) }
+        var bindings = originalBindings
+        bindings["file.copyClipboard"] = [KeyBinding(key: .character("c"), modifiers: [.command, .shift], scope: .pane)]
+        bindings["pane.selectAll"] = [KeyBinding(key: .character("c"), modifiers: .command, scope: .pane)]
+        _ = try appDelegate.settingsCoordinator.update(.setBindings(bindings))
+        try checkField(command, in: window, name: "command line with customized pane shortcuts")
+        let clipboardGeneration = board.changeCount
+        press("c", 8, in: window, modifiers: [.command, .shift])
+        guard pane.selectedEntries.map(\.id) == initialSelection, board.changeCount == clipboardGeneration else {
+            throw smokeFailure("A custom file copy binding acted during text editing.")
+        }
+        pane.focusTable()
+        press("c", 8, in: window, modifiers: [.command, .shift])
+        guard board.string(forType: .string) == "left-marker.txt" else { throw smokeFailure("The custom file copy shortcut was lost on pane focus.") }
+        press("c", 8, in: window)
+        guard pane.selectedEntries.count == pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
+            let item = editMenu.items.first { ($0.representedObject as? String) == "pane.selectAll" }
+            throw smokeFailure("The pane could not reclaim a native text shortcut for a custom command. Selected \(pane.selectedEntries.count) of \(pane.displayedEntries.count), menu key \(item?.keyEquivalent.debugDescription ?? "missing"), first responder \(window.firstResponder.map { type(of: $0) } as Any).")
+        }
+        print("SMOKE ASSERT PASS: standard text shortcuts take priority and custom pane bindings resume on pane focus")
+
+        _ = try appDelegate.settingsCoordinator.update(.setBindings(originalBindings))
+        guard pane.selectEntries(named: ["left-marker.txt"]).isEmpty else { throw smokeFailure("Pane clipboard fixture disappeared.") }
+        press("c", 8, in: window)
+        let fileURLs = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        guard fileURLs == [fixture] else { throw smokeFailure("⌘C did not copy the selected pane file URL.") }
+        try click("file.cutClipboard")
+        appDelegate.rightPane.onActivate?()
+        appDelegate.rightPane.focusTable()
+        let movedFixture = rightPath.appendingPathComponent(fixture.lastPathComponent)
+        let generation = appDelegate.operationTerminalSnapshot.generation
+        press("v", 9, in: window)
+        guard awaitOperation(after: generation, titleContaining: fixture.lastPathComponent),
+              !FileManager.default.fileExists(atPath: fixture.path),
+              try Data(contentsOf: movedFixture) == Data("left fixture".utf8),
+              drainAttachedSheets(in: window, before: "restoring pane clipboard fixture") else {
+            throw smokeFailure("Edit > Cut Files and ⌘V did not move the selected pane file.")
+        }
+        try FileManager.default.moveItem(at: movedFixture, to: fixture)
+        pane.onActivate?()
+        pane.focusTable()
+        print("SMOKE ASSERT PASS: key equivalents and the Edit menu still perform file clipboard actions with pane focus")
+    }
+
     private func runTextEditorSmoke() throws {
         guard let window = application.windows.first(where: { $0.title == "WS Commander" }),
               let pane = appDelegate.leftPane,
@@ -946,24 +1229,29 @@ private final class AppKitSmoke {
         editor.reload()
         print("SMOKE ASSERT PASS: Save after Keep Editing confirmed before replacing the external change")
 
-        // Edit menu commands chosen with the mouse act on the key editor's text, not the panes.
-        // The smoke app is never active, so the key window is injected as AppKit would report it.
-        editors.keyWindow = { editorWindow }
-        defer { editors.keyWindow = { NSApp.keyWindow } }
+        // The inactive smoke app injects the key window for ordinary menu actions.
+        let dispatcher = appDelegate.commandDispatcher!
+        let originalKeyWindow = dispatcher.menuKeyWindow
+        dispatcher.menuKeyWindow = { editorWindow }
+        defer { dispatcher.menuKeyWindow = originalKeyWindow }
+        guard let editMenu = menu(named: "Edit") else { throw smokeFailure("Edit menu is missing.") }
+        let selectAllIndex = editMenu.indexOfItem(withRepresentedObject: "pane.selectAll")
+        guard selectAllIndex >= 0 else { throw smokeFailure("Edit > Select All is missing.") }
         let markedBefore = pane.selectedEntries.map(\.name)
-        guard let dispatcher = appDelegate.commandDispatcher, dispatcher.invoke("pane.selectAll"),
-              editor.textView.selectedRange() == NSRange(location: 0, length: (editor.textView.string as NSString).length),
+        editMenu.performActionForItem(at: selectAllIndex)
+        guard editor.textView.selectedRange() == NSRange(location: 0, length: (editor.textView.string as NSString).length),
               pane.selectedEntries.map(\.name) == markedBefore, markedBefore.count < pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
             throw smokeFailure("Edit > Select All did not act on the key editor.")
         }
         editor.textView.setSelectedRange(NSRange(location: 0, length: 0))
-        editors.keyWindow = { window }
-        guard dispatcher.invoke("pane.selectAll"), editor.textView.selectedRange().length == 0,
+        dispatcher.menuKeyWindow = { window }
+        editMenu.performActionForItem(at: selectAllIndex)
+        guard editor.textView.selectedRange().length == 0,
               pane.selectedEntries.count == pane.listingSnapshot.entries.filter({ $0.name != ".." }).count else {
             throw smokeFailure("Edit > Select All did not fall back to the pane when the main window is key.")
         }
         _ = pane.selectEntries(named: [])
-        editors.keyWindow = { NSApp.keyWindow }
+        dispatcher.menuKeyWindow = originalKeyWindow
         print("SMOKE ASSERT PASS: Edit menu commands target the key editor")
 
         // Closing with unsaved changes asks first; Cancel keeps the window, Don’t Save discards.
@@ -1445,6 +1733,266 @@ private final class AppKitSmoke {
             }
         }
     }
+    private func runInteractiveRenameSmoke() async throws {
+        guard let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }),
+              let pane = appDelegate.leftPane, let other = appDelegate.rightPane,
+              let table = findView(pane.view, identifier: "left-pane-table", as: CommanderTableView.self),
+              let readGate = renameTransferGate else {
+            throw smokeFailure("The rename fixture's pane and table were unavailable.")
+        }
+        let files = FileManager.default
+        let payload = Data("interactive rename fixture".utf8)
+        let app = appDelegate
+        defer { readGate.open() }
+        func wait(_ description: String, until condition: () -> Bool) async throws {
+            let deadline = Date().addingTimeInterval(6)
+            while !condition(), Date() < deadline { try await Task.sleep(nanoseconds: 20_000_000) }
+            guard condition() else { throw smokeFailure("Timed out waiting for \(description).") }
+        }
+        func button(_ identifier: String, in window: NSWindow?) -> NSButton? {
+            window?.contentView.flatMap { findView($0, identifier: identifier, as: NSButton.self) }
+        }
+        func field(_ identifier: String) -> NSTextField? {
+            mainWindow.attachedSheet?.contentView.flatMap { findView($0, identifier: identifier, as: NSTextField.self) }
+        }
+        func containsText(_ text: String, in view: NSView) -> Bool {
+            (view as? NSTextField)?.stringValue.contains(text) == true
+                || view.subviews.contains { containsText(text, in: $0) }
+        }
+        func openRename(_ name: String, shift: Bool) async throws -> NSTextField {
+            try await wait("\(name) to be listed") { !pane.isListingInProgress && pane.displayedEntries.contains { $0.name == name } }
+            pane.onActivate?()
+            guard pane.selectEntries(named: [name]).isEmpty,
+                  pane.selectedEntries.map(\.name) == [name] else { throw smokeFailure("Could not select \(name).") }
+            let event = functionMenuEvent(shift ? "\u{F709}" : "\u{F705}", keyCode: shift ? 97 : 120,
+                                          modifiers: shift ? [.shift, .function] : [.function], window: mainWindow)
+            if pane.viewMode == .brief && !pane.isBranchViewActive,
+               let collection = findView(pane.view, identifier: "pane-left-collection-view", as: NSCollectionView.self) {
+                collection.keyDown(with: event)
+            } else {
+                table.keyDown(with: event)
+            }
+            try await wait("the native rename sheet for \(name)") { field("transfer-destination-field") != nil }
+            guard let editor = field("transfer-destination-field"), editor.stringValue == name,
+                  editor.currentEditor()?.selectedRange == TransferDestinationResolver.editableNameRange(name, isDirectory: false) else {
+                throw smokeFailure("Rename did not prefill and select the base name of \(name).")
+            }
+            return editor
+        }
+        func confirm(_ field: NSTextField, with name: String) throws {
+            guard let apply = button("transfer-destination-confirm", in: mainWindow.attachedSheet) else {
+                throw smokeFailure("The rename confirmation was unavailable.")
+            }
+            field.stringValue = name
+            apply.performClick(nil)
+        }
+        func acknowledgeRename(containing expected: String) async throws {
+            try await wait("rename result containing \(expected)") { button("operation-summary-acknowledge", in: mainWindow.attachedSheet) != nil }
+            guard let content = mainWindow.attachedSheet?.contentView,
+                  containsText(expected, in: content) else {
+                throw smokeFailure("Rename result did not contain “\(expected)”.")
+            }
+            button("operation-summary-acknowledge", in: mainWindow.attachedSheet)?.performClick(nil)
+            try await wait("the rename result to close") { mainWindow.attachedSheet == nil }
+        }
+        func rename(_ name: String, to newName: String, shift: Bool) async throws {
+            try confirm(try await openRename(name, shift: shift), with: newName)
+        }
+        func navigate(_ location: PaneLocation) async throws {
+            pane.goToLocation(location)
+            try await wait("the origin pane to display \(location)") { pane.navigation.location == location && !pane.isListingInProgress }
+        }
+        appDelegate.operationPresenter.toggleOperations(in: mainWindow)
+        let panel = application.windows.first { $0.title == "Operations" }
+        defer { panel?.orderOut(nil) }
+        guard let pause = button("operation-queue-pause", in: panel),
+              let resume = button("operation-queue-resume", in: panel),
+              let queue = panel?.contentView.flatMap({ findView($0, identifier: "operation-queue-table", as: NSTableView.self) }) else {
+            throw smokeFailure("The transfer queue controls were unavailable.")
+        }
+        pause.performClick(nil)
+        let transferSource = rightPath.appendingPathComponent("right-marker.txt")
+        let transferOutput = targetPath.appendingPathComponent(transferSource.lastPathComponent)
+        app.run(.copy([.local(transferSource)], to: .local(targetPath)), presentsSummary: false)
+        let generation = appDelegate.operationTerminalSnapshot.generation
+        _ = try app.settingsCoordinator.update(.setKeyboardPreset(.macOSStandard))
+        pane.setViewMode(.brief)
+        try await rename("left-marker.txt", to: "marker-f2.txt", shift: false)
+        try await acknowledgeRename(containing: "left-marker.txt — Completed")
+        guard (try? Data(contentsOf: leftPath.appendingPathComponent("marker-f2.txt"))) == Data("left fixture".utf8),
+              !files.fileExists(atPath: leftPath.appendingPathComponent("left-marker.txt").path) else {
+            throw smokeFailure("F2 in macOS Standard / Brief did not rename the local file.")
+        }
+        print("SMOKE ASSERT PASS: macOS Standard F2 used the native Brief responder while unrelated Copy stayed paused")
+
+        _ = try app.settingsCoordinator.update(.setKeyboardPreset(.totalCommander))
+        pane.setViewMode(.full)
+        let nested = leftPath.appendingPathComponent("z-branch", isDirectory: true)
+        try files.createDirectory(at: nested, withIntermediateDirectories: false)
+        let old = nested.appendingPathComponent("branch.Å.txt")
+        let new = nested.appendingPathComponent("new-branch.txt")
+        let duplicate = leftPath.appendingPathComponent(new.lastPathComponent)
+        try payload.write(to: old)
+        try Data("other folder".utf8).write(to: duplicate)
+        pane.toggleBranchView(selectedOnly: false)
+        try await rename(old.lastPathComponent, to: old.lastPathComponent, shift: true)
+        try await wait("the unchanged name sheet to close") { mainWindow.attachedSheet == nil }
+        guard try Data(contentsOf: old) == payload, queue.numberOfRows == 1,
+              !files.fileExists(atPath: leftPath.appendingPathComponent(old.lastPathComponent).path) else {
+            throw smokeFailure("Confirming an unchanged name moved a nested Branch View item.")
+        }
+        let branchField = try await openRename(old.lastPathComponent, shift: true)
+        for invalid in ["/new-branch.txt", "../new-branch.txt", "another/new-branch.txt", ".."] {
+            try confirm(branchField, with: invalid)
+            guard let error = field("transfer-destination-error"), !error.isHidden else {
+                throw smokeFailure("The rename sheet accepted a path: \(invalid).")
+            }
+        }
+        try confirm(branchField, with: new.lastPathComponent)
+        try await acknowledgeRename(containing: "branch.Å.txt — Completed")
+        try await wait("the renamed branch entry to be selected by path") {
+            pane.isBranchViewActive && !pane.canCancelBranchListing
+                && pane.selectedEntries.map(\.id) == [.local(new.standardizedFileURL.path)]
+        }
+        guard pane.navigation.location.localStandardizedURL == leftPath.standardizedFileURL,
+              (try? Data(contentsOf: new)) == payload, !files.fileExists(atPath: old.path),
+              (try? Data(contentsOf: duplicate)) == Data("other folder".utf8) else {
+            throw smokeFailure("Shift+F6 moved the nested branch item or selected/changed the same name in another folder.")
+        }
+        print("SMOKE ASSERT PASS: Total Commander Shift+F6 rejected paths, retained Branch View, and selected the renamed nested file by path")
+        pane.toggleBranchView(selectedOnly: false)
+
+        let sourceChanged = leftPath.appendingPathComponent("changed-in-sheet.txt")
+        try payload.write(to: sourceChanged)
+        pane.refresh()
+        let changedField = try await openRename(sourceChanged.lastPathComponent, shift: false)
+        let replacement = Data("replacement while sheet is open".utf8)
+        try replacement.write(to: sourceChanged, options: .atomic)
+        try confirm(changedField, with: "must-stay-missing.txt")
+        try await acknowledgeRename(containing: String(localized: "The item changed while the rename was open. Select it again to rename it."))
+        guard try Data(contentsOf: sourceChanged) == replacement,
+              !files.fileExists(atPath: leftPath.appendingPathComponent("must-stay-missing.txt").path) else {
+            throw smokeFailure("Rename moved a replacement that arrived while the name sheet was open.")
+        }
+
+        let servedRename = remoteRoot.appendingPathComponent("sftp-old.txt")
+        let servedNew = remoteRoot.appendingPathComponent("sftp-new.txt")
+        let servedCopy = remoteRoot.appendingPathComponent("blocked-sftp.txt")
+        for path in [servedRename, servedCopy] { try payload.write(to: path) }
+        let sftp = PaneLocation.remote(profileID: remoteProfile.id, path: remoteRoot.path)
+        try await pane.router.remote.connect(profileID: remoteProfile.id)
+        try await navigate(sftp)
+        _ = try app.settingsCoordinator.update(.setKeyboardPreset(.macOSStandard))
+        try await rename(servedRename.lastPathComponent, to: servedNew.lastPathComponent, shift: true)
+        try await acknowledgeRename(containing: "sftp-old.txt — Completed")
+        guard (try? Data(contentsOf: servedNew)) == payload, !files.fileExists(atPath: servedRename.path),
+              !files.fileExists(atPath: transferOutput.path), queue.numberOfRows == 1,
+              appDelegate.operationTerminalSnapshot.generation == generation else {
+            throw smokeFailure("A rename used the transfer list or resumed the paused copy.")
+        }
+        print("SMOKE ASSERT PASS: SFTP rename used RENAME while the unrelated copy remained queued")
+        resume.performClick(nil)
+        try await wait("the resumed transfer and its refresh to finish") {
+            !app.operationPresenter.hasPendingOperations && !pane.isListingInProgress
+        }
+
+        // Keep the real app's SFTP client in a download at its first READ packet.
+        app.run(.copy([.remote(profileID: remoteProfile.id, path: servedCopy.path)], to: .local(targetPath)), presentsSummary: false)
+        try await wait("the SFTP download to reach READ") { readGate.hasWaiter }
+        try await rename(servedNew.lastPathComponent, to: "remote-while-busy.txt", shift: false)
+        try await acknowledgeRename(containing: String(localized: "The remote connection is busy. Finish or cancel its current operation and try again."))
+        guard (try? Data(contentsOf: servedNew)) == payload else { throw smokeFailure("Rename changed the busy SFTP profile.") }
+
+        try await navigate(.local(leftPath))
+        try await rename("marker-f2.txt", to: "while-sftp-reads.txt", shift: true)
+        try await acknowledgeRename(containing: "marker-f2.txt — Completed")
+        guard files.fileExists(atPath: leftPath.appendingPathComponent("while-sftp-reads.txt").path) else {
+            throw smokeFailure("A disjoint local rename waited for the SFTP download.")
+        }
+        try await navigate(.local(targetPath))
+        try await rename("target-marker.txt", to: "while-target-busy.txt", shift: false)
+        try await acknowledgeRename(containing: String(localized: "An active file operation uses this item or its destination. Finish or cancel that operation and try again."))
+        guard files.fileExists(atPath: targetPath.appendingPathComponent("target-marker.txt").path),
+              !files.fileExists(atPath: targetPath.appendingPathComponent("while-target-busy.txt").path) else {
+            throw smokeFailure("The rename mutated the running transfer's destination tree.")
+        }
+        print("SMOKE ASSERT PASS: blocked SFTP refused its busy session and overlapping local destination, while disjoint local rename completed")
+
+        let ftpID = "smoke-rename-ftp"
+        let ftp = PaneLocation.remote(profileID: ftpID, path: "/folder")
+        try await pane.router.remote.connect(profileID: ftpID)
+        try await navigate(ftp)
+        let ftpField = try await openRename("ftp-old.txt", shift: false)
+        try confirm(ftpField, with: "..\\ftp-taken.txt")
+        guard let error = field("transfer-destination-error"), !error.isHidden else {
+            throw smokeFailure("The FTP rename sheet accepted a path with a backslash.")
+        }
+        try confirm(ftpField, with: "ftp-taken.txt")
+        try await wait("the FTP name conflict") { button("operation-conflict-skip", in: mainWindow.attachedSheet) != nil }
+        guard button("operation-conflict-overwrite", in: mainWindow.attachedSheet) == nil else {
+            throw smokeFailure("FTP offered to overwrite a known occupied name.")
+        }
+        button("operation-conflict-skip", in: mainWindow.attachedSheet)?.performClick(nil)
+        try await acknowledgeRename(containing: "ftp-old.txt — Skipped")
+        try await rename("ftp-old.txt", to: "ftp-new.txt", shift: true)
+        try await wait("the FTP unconfirmed-name warning") { button("operation-unconfirmed-name-continue", in: mainWindow.attachedSheet) != nil }
+        let otherSelection = other.selectedEntries.map(\.id)
+        other.onActivate?()
+        button("operation-unconfirmed-name-continue", in: mainWindow.attachedSheet)?.performClick(nil)
+        try await acknowledgeRename(containing: "ftp-old.txt — Completed")
+        try await wait("FTP rename to select the new name in the origin pane") {
+            pane.selectedEntries.map(\.id) == [.remote(ftpID, "/folder/ftp-new.txt")]
+        }
+        guard pane.navigation.location == ftp, other.selectedEntries.map(\.id) == otherSelection,
+              !pane.displayedEntries.contains(where: { $0.name == "ftp-old.txt" }),
+              pane.displayedEntries.contains(where: { $0.name == "ftp-taken.txt" }), queue.numberOfRows == 2,
+              readGate.hasWaiter else { throw smokeFailure("FTP rename damaged another item, used the queue, or followed the active pane.") }
+        print("SMOKE ASSERT PASS: FTP conflict and warning were preserved, and a different active pane did not take the selection")
+        readGate.open()
+        try await wait("the blocked SFTP transfer to finish") { !self.appDelegate.operationPresenter.hasPendingOperations }
+        guard try Data(contentsOf: targetPath.appendingPathComponent(servedCopy.lastPathComponent)) == payload else {
+            throw smokeFailure("The disjoint renames changed the downloaded bytes.")
+        }
+        try await navigate(.local(leftPath))
+
+        // A transfer submitted during a conflicting rename must also honor the reservation.
+        let renameSource = leftPath.appendingPathComponent("while-sftp-reads.txt")
+        let reservedCopy = targetPath.appendingPathComponent(renameSource.lastPathComponent)
+        try await rename(renameSource.lastPathComponent, to: "new-branch.txt", shift: false)
+        try await wait("the local name conflict") { button("operation-conflict-skip", in: mainWindow.attachedSheet) != nil }
+        app.run(.copy([.local(renameSource)], to: .local(targetPath)), presentsSummary: false)
+        let overlappingRow = queue.numberOfRows - 1
+        try await Task.sleep(nanoseconds: 300_000_000)
+        guard (queue.view(atColumn: 1, row: overlappingRow, makeIfNecessary: true) as? NSTextField)?.stringValue == String(localized: "Queued"),
+              !files.fileExists(atPath: reservedCopy.path) else {
+            throw smokeFailure("Copy started over a source with a rename decision pending.")
+        }
+        button("operation-conflict-skip", in: mainWindow.attachedSheet)?.performClick(nil)
+        try await acknowledgeRename(containing: "while-sftp-reads.txt — Skipped")
+        try await wait("the newly admitted transfer to finish") { !app.operationPresenter.hasPendingOperations }
+        guard try Data(contentsOf: reservedCopy) == Data("left fixture".utf8),
+              try Data(contentsOf: duplicate) == Data("other folder".utf8) else {
+            throw smokeFailure("An overlapping copy did not resume, or Skip changed an existing file.")
+        }
+        print("SMOKE ASSERT PASS: a new overlapping transfer stayed queued until the rename decision finished")
+
+        let readOnly = leftPath.appendingPathComponent("rename-read-only", isDirectory: true)
+        try files.createDirectory(at: readOnly, withIntermediateDirectories: false)
+        let protectedFile = readOnly.appendingPathComponent("no-write.txt")
+        try payload.write(to: protectedFile)
+        try files.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnly.path)
+        defer { try? files.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnly.path) }
+        try await navigate(.local(readOnly))
+        try await rename(protectedFile.lastPathComponent, to: "forbidden.txt", shift: true)
+        try await acknowledgeRename(containing: "no-write.txt — Failed")
+        guard try Data(contentsOf: protectedFile) == payload,
+              !files.fileExists(atPath: readOnly.appendingPathComponent("forbidden.txt").path) else {
+            throw smokeFailure("Rename bypassed the mounted/local filesystem permission check.")
+        }
+        print("SMOKE ASSERT PASS: an unwritable local directory refused rename and kept the bytes")
+        try await navigate(.local(leftPath))
+    }
+
     private func runTransferDestinationSmoke() async throws {
         guard let mainWindow = application.windows.first(where: { $0.title == "WS Commander" }),
               let content = mainWindow.contentView,
@@ -1508,16 +2056,14 @@ private final class AppKitSmoke {
                 } == nil
             }
         }
-        // Every finished operation attaches a summary sheet in the same main-actor turn that publishes its
-        // terminal snapshot; acknowledge it so the next F5/F6 is not queued behind it.
-        func acknowledgeSummary(after generation: UInt64, expecting line: String) async throws {
+        func acknowledgeSummary(after generation: UInt64?, expecting line: String) async throws {
             func acknowledge() -> NSButton? {
                 mainWindow.attachedSheet?.contentView.flatMap {
                     findView($0, identifier: "operation-summary-acknowledge", as: NSButton.self)
                 }
             }
             try await wait("the operation summary showing \(line)") {
-                self.appDelegate.operationTerminalSnapshot.generation > generation && acknowledge() != nil
+                (generation.map { self.appDelegate.operationTerminalSnapshot.generation > $0 } ?? true) && acknowledge() != nil
             }
             let text = sheetText(mainWindow.attachedSheet?.contentView)
             guard text.contains("Operation complete"), text.contains(line) else {
@@ -1601,11 +2147,10 @@ private final class AppKitSmoke {
         print("SMOKE ASSERT PASS: Return during an input-method composition commits it without confirming")
         renameField.stringValue = "destination-renamed.txt"
         guard let editor = renameField.currentEditor() else { throw smokeFailure("The rename field is not being edited.") }
-        generation = terminalGeneration
         editor.keyDown(with: functionMenuEvent("\r", keyCode: 36, modifiers: [], window: sheet))
         try await waitForSheetToClose()
         let renamed = leftPath.appendingPathComponent("destination-renamed.txt")
-        try await acknowledgeSummary(after: generation, expecting: "\(copy.lastPathComponent) — Completed")
+        try await acknowledgeSummary(after: nil, expecting: "\(copy.lastPathComponent) — Completed")
         guard exists(renamed), !exists(copy) else {
             throw smokeFailure("Shift+F6 did not rename \(copy.lastPathComponent) to \(renamed.lastPathComponent).")
         }
@@ -1618,7 +2163,6 @@ private final class AppKitSmoke {
         try await select(renamed.lastPathComponent)
         sheet = try await openSheet(keyCode: 97, modifiers: [.shift])
         try control(sheet, "transfer-destination-field", as: NSTextField.self).stringValue = occupied.lastPathComponent
-        generation = terminalGeneration
         try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
         try await wait("the rename conflict sheet") {
             mainWindow.attachedSheet?.contentView.flatMap {
@@ -1629,7 +2173,7 @@ private final class AppKitSmoke {
             findView($0, identifier: "operation-conflict-skip", as: NSButton.self)
         }) else { throw smokeFailure("The rename conflict sheet has no Skip button.") }
         skip.performClick(nil)
-        try await acknowledgeSummary(after: generation, expecting: "\(renamed.lastPathComponent) — Skipped")
+        try await acknowledgeSummary(after: nil, expecting: "\(renamed.lastPathComponent) — Skipped")
         guard (try? Data(contentsOf: occupied)) == occupiedPayload, (try? Data(contentsOf: renamed)) == payload else {
             throw smokeFailure("Renaming onto an existing name changed a file without a conflict decision.")
         }
@@ -1646,13 +2190,9 @@ private final class AppKitSmoke {
             mainWindow.attachedSheet?.contentView.flatMap { findView($0, identifier: identifier, as: NSButton.self) }
         }
         try await select(renameFolder.lastPathComponent)
-        generation = terminalGeneration
-        table.keyDown(with: f2Event(for: mainWindow))
-        try await wait("the F2 name sheet") { self.findEditableTextField(mainWindow.attachedSheet?.contentView) != nil }
-        guard let nameSheet = mainWindow.attachedSheet?.contentView, let nameField = findEditableTextField(nameSheet),
-              let confirmName = findButton(nameSheet, title: "Continue") else {
-            throw smokeFailure("The F2 name sheet has no name field or Continue button.")
-        }
+        sheet = try await openSheet(keyCode: 120)
+        let nameField = try control(sheet, "transfer-destination-field", as: NSTextField.self)
+        let confirmName = try control(sheet, "transfer-destination-confirm", as: NSButton.self)
         nameField.stringValue = occupiedFolder.lastPathComponent
         confirmName.performClick(nil)
         try await wait("the folder rename conflict sheet") { conflictButton("operation-conflict-skip") != nil }
@@ -1661,7 +2201,7 @@ private final class AppKitSmoke {
             throw smokeFailure("Renaming a folder onto an existing folder offered Overwrite, or no Keep Both: \(sheetText(mainWindow.attachedSheet?.contentView)).")
         }
         skipFolder.performClick(nil)
-        try await acknowledgeSummary(after: generation, expecting: "\(renameFolder.lastPathComponent) — Skipped")
+        try await acknowledgeSummary(after: nil, expecting: "\(renameFolder.lastPathComponent) — Skipped")
         guard (try? FileManager.default.contentsOfDirectory(atPath: renameFolder.path)) == ["a.txt"],
               (try? FileManager.default.contentsOfDirectory(atPath: occupiedFolder.path)) == ["b.txt"] else {
             throw smokeFailure("Renaming a folder onto an existing folder merged or changed the folders.")
@@ -1697,10 +2237,11 @@ private final class AppKitSmoke {
                     .write(to: source.appendingPathComponent(String(format: "part-%04d.bin", index)))
             }
         }
-        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+        let slowExecutor = PaneFileOperations(
             local: SlowProgressFileOperations(base: LocalFileOperations(), delay: 0.01, startupDelay: 1.0),
             remote: RemotePaneLocationProvider(profiles: [])
-        ))
+        )
+        await appDelegate.operationPresenter.updatePaneExecutor(slowExecutor)
         let rightPane = appDelegate.rightPane!
         if rightPane.navigation.location != .local(rightPath) {
             rightPane.goToLocation(.local(rightPath))
@@ -1819,6 +2360,8 @@ private final class AppKitSmoke {
             guard let index = row(named: fixtureNames[0]), let button = rowControl(index, "pause") else { return false }
             return button.title == String(localized: "Resume")
         }
+        // Connect updates the provider even if another operation is paused. Its row still owns the task.
+        await appDelegate.operationPresenter.updatePaneExecutor(slowExecutor)
         rowControl(row(named: fixtureNames[0])!, "pause")?.performClick(nil)
         try await wait("per-row Pause control after Resume") {
             guard let index = row(named: fixtureNames[0]), let button = rowControl(index, "pause") else { return false }
@@ -1837,6 +2380,7 @@ private final class AppKitSmoke {
             guard let index = row(named: fixtureNames[0]) else { return false }
             return cell(1, row: index) == String(localized: "Cancelled")
                 && panePause.isHidden && paneCancel.isHidden && firstProgress.isHidden
+                && !appDelegate.operationPresenter.hasPendingOperations
         }
         dismissSummaryIfPresent()
         print("SMOKE ASSERT PASS: destination pane Pause/Resume and Cancel stopped its targeted transfer")
@@ -2831,6 +3375,28 @@ private final class AppKitSmoke {
 
     private func advance(_ timer: Timer) {
         guard !isRunningPaneInteractionSmoke else { return }
+        if requestedPhase == .interactiveRename {
+            recordSmokePhase("interactive-rename")
+            guard !isRunningTransferDestinationSmoke,
+                  let pane = appDelegate.leftPane, pane.listingSnapshot.generation > 0,
+                  !pane.isListingInProgress else { return }
+            isRunningTransferDestinationSmoke = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try await runInteractiveRenameSmoke()
+                    finishSmokePhase()
+                    succeeded = true
+                    print("SMOKE PHASE PASS: interactive-rename")
+                    fflush(stdout)
+                    timer.invalidate()
+                    stopApplication()
+                } catch {
+                    fail("Interactive rename phase failed: \(error.localizedDescription)", timer: timer)
+                }
+            }
+            return
+        }
         if requestedPhase == .transferDestination {
             recordSmokePhase("transfer-destination")
             guard !isRunningTransferDestinationSmoke,
@@ -2958,6 +3524,7 @@ private final class AppKitSmoke {
             guard !isRunningTextEditorSmoke else { return }
             isRunningTextEditorSmoke = true
             do {
+                try runTextShortcutSmoke()
                 try runTextEditorSmoke()
             } catch {
                 fail("Text editor phase failed: \(error.localizedDescription)", timer: timer)
@@ -3008,6 +3575,34 @@ private final class AppKitSmoke {
             finishSmokePhase()
             succeeded = true
             print("SMOKE PHASE PASS: lister-search")
+            fflush(stdout)
+            timer.invalidate()
+            utilityModalAutomationTimer?.invalidate()
+            stopApplication()
+            return
+        }
+        if requestedPhase == .paneColumns {
+            recordSmokePhase("pane-columns")
+            guard let window = appDelegate.window, let left = appDelegate.leftPane, let right = appDelegate.rightPane,
+                  left.listingSnapshot.generation > 0, right.listingSnapshot.generation > 0,
+                  !left.isListingInProgress, !right.isListingInProgress else { return }
+            isRunningPaneInteractionSmoke = true
+            defer { isRunningPaneInteractionSmoke = false }
+            do {
+                try verifyColumnLayouts(window: window, left: left, right: right)
+            } catch {
+                fail(error.localizedDescription, timer: timer)
+                return
+            }
+            guard let content = window.contentView,
+                  let table = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+                  verifyMetadataColumnsSmoke(leftPane: left, table: table) else {
+                fail("Rich column values, sorting, or header reordering failed.", timer: timer)
+                return
+            }
+            finishSmokePhase()
+            succeeded = true
+            print("SMOKE PHASE PASS: pane-columns drag resize and reorder, toggles, cross-pane selection, defaults, reset, and reload")
             fflush(stdout)
             timer.invalidate()
             utilityModalAutomationTimer?.invalidate()
@@ -4822,19 +5417,24 @@ private final class AppKitSmoke {
             advance(22)
         case 22:
             let folder = remoteRoot.appendingPathComponent("smoke-remote-folder", isDirectory: true)
-            guard FileManager.default.fileExists(atPath: folder.path) else { return }
-            if waitingForOperationSummaryDismissal || window.attachedSheet != nil {
-                guard acknowledgeOperationSummary(in: window) else { return }
+            guard FileManager.default.fileExists(atPath: folder.path),
+                  !appDelegate.operationPresenter.hasPendingOperations else { return }
+            if waitingForOperationSummaryDismissal {
+                guard window.attachedSheet == nil else { return }
+                waitingForOperationSummaryDismissal = false
+            } else if window.attachedSheet != nil {
+                _ = acknowledgeOperationSummary(in: window)
+                return
             }
-            guard let row = rowIndex(named: "remote-upload.txt", in: leftTable) else { return }
-            leftTable.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            guard !panes[0].isListingInProgress,
+                  panes[0].selectEntries(named: ["remote-upload.txt"]).isEmpty,
+                  panes[0].selectedEntries.map(\.name) == ["remote-upload.txt"] else { return }
             leftTable.keyDown(with: f2Event(for: window))
             advance(23)
         case 23:
             guard let sheet = window.attachedSheet, let sheetContent = sheet.contentView,
-                  containsLabel("Rename Item", in: sheetContent),
-                  let field = findEditableTextField(sheetContent),
-                  let rename = findButton(sheetContent, title: "Continue") else { return }
+                  let field = findView(sheetContent, identifier: "transfer-destination-field", as: NSTextField.self),
+                  let rename = findView(sheetContent, identifier: "transfer-destination-confirm", as: NSButton.self) else { return }
             field.stringValue = "remote-renamed.txt"
             rename.performClick(nil)
             advance(24)
@@ -5490,6 +6090,247 @@ private final class AppKitSmoke {
         application.postEvent(up, atStart: true)
         header.mouseDown(with: down)
     }
+
+    private func dragHeader(in table: NSTableView, from start: CGFloat, to end: CGFloat,
+                            duringTracking: (() throws -> Void)? = nil) throws {
+        guard let header = table.headerView, let window = table.window else {
+            throw smokeFailure("The table header is not attached to a window.")
+        }
+        func event(_ type: NSEvent.EventType, x: CGFloat) throws -> NSEvent {
+            let location = header.convert(NSPoint(x: x, y: header.bounds.midY), to: nil)
+            guard let event = NSEvent.mouseEvent(with: type, location: location, modifierFlags: [],
+                                                 timestamp: ProcessInfo.processInfo.systemUptime,
+                                                 windowNumber: window.windowNumber, context: nil,
+                                                 eventNumber: 1, clickCount: 1, pressure: 1) else {
+                throw smokeFailure("Could not create a table-header drag event.")
+            }
+            return event
+        }
+        let down = try event(.leftMouseDown, x: start)
+        let up = try event(.leftMouseUp, x: end)
+        let drags = try (1...3).map { try event(.leftMouseDragged, x: start + (end - start) * CGFloat($0) / 3) }
+        if let duringTracking {
+            var didRun = false
+            var error: Error?
+            let timer = Timer(timeInterval: 0.1, repeats: false) { _ in
+                MainActor.assumeIsolated {
+                    didRun = true
+                    do { try duringTracking() } catch let failure { error = failure }
+                    NSApp.postEvent(up, atStart: true)
+                    NSApp.postEvent(drags[2], atStart: true)
+                }
+            }
+            RunLoop.current.add(timer, forMode: .eventTracking)
+            application.postEvent(drags[0], atStart: true)
+            header.mouseDown(with: down)
+            timer.invalidate()
+            if let error { throw error }
+            guard didRun else { throw smokeFailure("The native header drag did not enter event tracking.") }
+            return
+        }
+        application.postEvent(up, atStart: true)
+        for drag in drags.reversed() { application.postEvent(drag, atStart: true) }
+        header.mouseDown(with: down)
+    }
+
+    private func verifyColumnLayouts(window: NSWindow, left: PaneViewController, right: PaneViewController) throws {
+        guard let content = window.contentView,
+              let leftTable = findView(content, identifier: "left-pane-table", as: CommanderTableView.self),
+              let rightTable = findView(content, identifier: "right-pane-table", as: CommanderTableView.self),
+              let header = leftTable.headerView else { throw smokeFailure("Both Full-view tables are required.") }
+        let coordinator = appDelegate.settingsCoordinator!
+        let originalFrame = window.frame
+        let leftLocation = PaneLocation.local(leftPath)
+        let targetLocation = PaneLocation.local(targetPath)
+
+        func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
+            guard condition() else { throw smokeFailure(message) }
+        }
+        func column(_ id: PaneColumn, in table: NSTableView) -> NSTableColumn? {
+            table.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(id.rawValue))
+        }
+        func visible(in table: NSTableView) -> [String] {
+            table.tableColumns.filter { !$0.isHidden }.map(\.identifier.rawValue)
+        }
+        func choose(_ title: String, in table: NSTableView) throws {
+            guard let item = table.headerView?.menu?.item(withTitle: title), item.isEnabled, let action = item.action,
+                  application.sendAction(action, to: item.target, from: item) else {
+                throw smokeFailure("Could not invoke the Full-view header action \(title).")
+            }
+        }
+        func navigate(_ pane: PaneViewController, to location: PaneLocation) throws {
+            let generation = pane.listingSnapshot.generation
+            pane.goToLocation(location)
+            try require(awaitListing(pane, after: generation, matching: { $0.location == location }) != nil,
+                        "Could not navigate to the column-layout fixture \(location.displayString).")
+        }
+        func resizeWindow(to width: CGFloat) {
+            var frame = originalFrame
+            frame.size.width = width
+            window.setFrame(frame, display: true)
+            content.layoutSubtreeIfNeeded()
+        }
+        func waitForAttributes(hidden: Bool) throws {
+            let deadline = Date().addingTimeInterval(2)
+            while column(.attributes, in: leftTable)?.isHidden != hidden, Date() < deadline {
+                _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+            }
+            let width = leftTable.enclosingScrollView?.contentView.bounds.width ?? -1
+            try require(column(.attributes, in: leftTable)?.isHidden == hidden,
+                        "Attributes did not become \(hidden ? "hidden" : "visible") at window width \(window.frame.width) and pane width \(width).")
+        }
+        func resize(_ id: PaneColumn, by delta: CGFloat) throws -> CGFloat {
+            guard let column = column(id, in: leftTable), !column.isHidden,
+                  let index = leftTable.tableColumns.firstIndex(of: column) else {
+                throw smokeFailure("Column \(id) is unavailable for resizing.")
+            }
+            let previous = column.width
+            let revision = coordinator.revision.rawValue
+            let edge = header.headerRect(ofColumn: index).maxX - 1
+            try dragHeader(in: leftTable, from: edge, to: edge + delta)
+            try require(abs(column.width - previous - delta) < 3, "Header drag did not resize \(id) by \(delta) points.")
+            try require(coordinator.revision.rawValue == revision + 1, "A multi-event resize must commit exactly once.")
+            return column.width
+        }
+
+        try navigate(right, to: leftLocation)
+        left.selectEntries(named: ["left-marker.txt", "notes.md"])
+        right.selectEntries(named: ["notes.md"])
+        let leftSelection = leftTable.selectedRowIndexes
+        let rightSelection = rightTable.selectedRowIndexes
+        let initialSettings = try Data(contentsOf: coordinator.settingsURL)
+        let initialRevision = coordinator.revision
+        resizeWindow(to: 780)
+        try waitForAttributes(hidden: true)
+        resizeWindow(to: originalFrame.width)
+        try waitForAttributes(hidden: false)
+        try require(coordinator.revision == initialRevision, "A responsive resize produced a settings edit.")
+        let settingsAfterResize = try Data(contentsOf: coordinator.settingsURL)
+        try require(settingsAfterResize == initialSettings, "A responsive resize wrote the settings file.")
+
+        let attributesWidth = try resize(.attributes, by: 25)
+        let sizeIndex = leftTable.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.size.rawValue))
+        let extensionIndex = leftTable.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.extension.rawValue))
+        let reorderRevision = coordinator.revision.rawValue
+        try dragHeader(in: leftTable, from: header.headerRect(ofColumn: sizeIndex).midX,
+                       to: header.headerRect(ofColumn: extensionIndex).minX + 5)
+        let expectedOrder = ["name", "size", "extension", "modified", "attributes"]
+        try require(visible(in: leftTable) == expectedOrder && visible(in: rightTable) == expectedOrder,
+                    "Header drag did not persist the order in both views of the same path.")
+        try require(coordinator.revision.rawValue == reorderRevision + 1, "A reorder must commit exactly once.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        resizeWindow(to: 780)
+        resizeWindow(to: originalFrame.width)
+        try require(column(.attributes, in: leftTable)?.isHidden == true && column(.attributes, in: rightTable)?.isHidden == true,
+                    "Widening brought back explicitly hidden Attributes.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        try require(visible(in: leftTable) == expectedOrder && column(.attributes, in: leftTable)?.width == attributesWidth,
+                    "Toggling Attributes lost its preferred width or position.")
+        try choose(PaneColumn.attributes.title, in: leftTable)
+        let nameWidth = try resize(.name, by: -35)
+        try require(column(.name, in: rightTable)?.width == nameWidth && leftTable.selectedRowIndexes == leftSelection
+                    && rightTable.selectedRowIndexes == rightSelection, "The shared layout lost a preferred width or selection.")
+
+        try navigate(right, to: targetLocation)
+        try require(visible(in: rightTable) != visible(in: leftTable), "A path override was applied to a different folder.")
+        right.selectEntries(named: ["target-marker.txt"])
+        let targetSelection = rightTable.selectedRowIndexes
+        resizeWindow(to: 780)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        resizeWindow(to: originalFrame.width)
+        let sharedOrder = Array(expectedOrder.dropLast())
+        try require(visible(in: rightTable) == sharedOrder && column(.name, in: rightTable)?.width == nameWidth
+                    && rightTable.selectedRowIndexes == targetSelection, "An inheriting path did not adopt the saved default and keep selection.")
+
+        try choose(PaneColumn.size.title, in: rightTable)
+        try choose(PaneColumn.kind.title, in: leftTable)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        try require(column(.kind, in: rightTable)?.isHidden == true && column(.size, in: rightTable)?.isHidden == true,
+                    "Changing the default replaced an existing path override.")
+        try choose(String(localized: "Reset to Default"), in: rightTable)
+        try require(visible(in: rightTable) == sharedOrder + ["kind"] && rightTable.selectedRowIndexes == targetSelection,
+                    "Reset did not apply the current default while keeping the selection.")
+        try choose(PaneColumn.kind.title, in: leftTable)
+        try choose(String(localized: "Set as Default"), in: leftTable)
+        try require(visible(in: rightTable) == sharedOrder, "The reset path did not follow a subsequent default change.")
+
+        try navigate(left, to: .archive(archiveURL: archiveURL, innerPath: ""))
+        try require(visible(in: leftTable) == sharedOrder && column(.name, in: leftTable)?.width == nameWidth,
+                    "The archive did not inherit the shared default and its preferred width.")
+        try navigate(left, to: leftLocation)
+        try require(visible(in: leftTable) == sharedOrder && column(.name, in: leftTable)?.width == nameWidth,
+                    "Navigating away and back lost the saved layout.")
+
+        let loaded = try SettingsCoordinator(url: coordinator.settingsURL).load().settings
+        try require(loaded.paneColumnLayouts.hasOverride(for: leftLocation) && !loaded.paneColumnLayouts.hasOverride(for: targetLocation),
+                    "The settings reload did not distinguish an override from a reset path.")
+        let restored = PaneViewController(paneID: "right", tabLocations: [leftLocation], activeTabIndex: 0,
+                                          sort: .nameAscending, showHidden: false, recents: [], router: left.router)
+        restored.applySettings(panels: loaded.panels, quickSearchMode: loaded.general.quickSearchMode)
+        restored.applyColumnLayouts(loaded.paneColumnLayouts)
+        guard let restoredTable = findView(restored.view, identifier: "right-pane-table", as: CommanderTableView.self) else {
+            throw smokeFailure("The fresh pane did not create a Full-view table.")
+        }
+        try require(column(.name, in: restoredTable)?.width == nameWidth && column(.attributes, in: restoredTable)?.isHidden == true,
+                    "A new pane did not restore the persisted width and visibility.")
+        let finalSettings = loaded.paneColumnLayouts.layout(for: leftLocation, migrationColumns: [])
+        try require(finalSettings.visibleColumns.map(\.rawValue) == sharedOrder && loaded.panels == coordinator.settings.panels,
+                    "Reloaded settings did not retain the saved order and other pane preferences.")
+
+        // AppKit keeps old menu items alive while the pane can finish an asynchronous listing.
+        guard let oldMenu = header.menu else { throw smokeFailure("Missing file-list column menu.") }
+        let staleActions = [PaneColumn.attributes.title, String(localized: "Set as Default"), String(localized: "Reset to Default")]
+        let beforeNavigationEdits = coordinator.revision
+        try navigate(left, to: targetLocation)
+        for title in staleActions {
+            guard let item = oldMenu.item(withTitle: title), let action = item.action else {
+                throw smokeFailure("The old header menu lost its \(title) action.")
+            }
+            application.sendAction(action, to: item.target, from: item)
+        }
+        try require(coordinator.revision == beforeNavigationEdits,
+                    "An old header menu wrote column settings after navigation.")
+
+        guard let sizeColumn = column(.size, in: leftTable) else { throw smokeFailure("Missing Size column.") }
+        let targetSizeWidth = sizeColumn.width
+        try navigate(left, to: leftLocation)
+        let sizeEdge = header.headerRect(ofColumn: leftTable.column(withIdentifier: sizeColumn.identifier)).maxX - 1
+        try dragHeader(in: leftTable, from: sizeEdge, to: sizeEdge + 44) {
+            try navigate(left, to: targetLocation)
+        }
+        try require(sizeColumn.width == targetSizeWidth && coordinator.revision == beforeNavigationEdits,
+                    "A resize in the old folder changed the new folder's displayed width or preferences.")
+
+        let lowPermissionName = "zzz-permission-sort.txt"
+        let highPermissionName = "aaa-permission-sort.txt"
+        for folder in [leftPath, targetPath] {
+            for (name, mode) in [(lowPermissionName, 0o400), (highPermissionName, 0o644)] {
+                let fixture = folder.appendingPathComponent(name)
+                try Data(name.utf8).write(to: fixture)
+                try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: fixture.path)
+            }
+        }
+        try navigate(left, to: leftLocation)
+        try choose(PaneColumn.permissions.title, in: leftTable)
+        left.sort = .permissionsAscending
+
+        func checkPermissionOrder() throws {
+            let expected = [lowPermissionName, highPermissionName]
+            let deadline = Date().addingTimeInterval(4)
+            while Date() < deadline {
+                window.displayIfNeeded()
+                if left.displayedEntries.map(\.name).filter(expected.contains) == expected { return }
+                _ = RunLoop.current.run(mode: .default, before: min(deadline, Date().addingTimeInterval(0.02)))
+            }
+            throw smokeFailure("The pane did not sort by Permissions with its current layout.")
+        }
+        try checkPermissionOrder()
+        try navigate(left, to: targetLocation)
+        try require(column(.permissions, in: leftTable)?.isHidden == true && left.sort == .permissionsAscending,
+                    "The target layout changed its column visibility or the pane's sort.")
+        try checkPermissionOrder()
+    }
+
     private func awaitListing(_ pane: PaneViewController, after generation: UInt64,
                               timeout: TimeInterval = 10,
                               matching isReady: @escaping (PaneListingSnapshot) -> Bool) -> PaneListingSnapshot? {
@@ -6063,9 +6904,6 @@ private final class AppKitSmoke {
         }
         let originalNavigation = leftPane.navigation
         let originalSort = leftPane.sort
-        let originalColumns = PaneColumn.allCases.filter { column in
-            table.headerView?.menu?.items.first(where: { $0.title == column.title })?.state == .on
-        }
         let originalSelection = leftPane.selectedEntries.map(\.name)
         let fixture = leftPath.appendingPathComponent("metadata-smoke", isDirectory: true)
         do {
@@ -6101,7 +6939,7 @@ private final class AppKitSmoke {
         func restore() {
             guard !restored else { return }
             restored = true
-            leftPane.onColumnsChanged?(originalColumns)
+            _ = try? appDelegate.settingsCoordinator.update(.setPaneColumnLayout(.local(fixture), nil))
             leftPane.sort = originalSort
             leftPane.navigation = originalNavigation
             leftPane.refresh()
@@ -6200,12 +7038,21 @@ private final class AppKitSmoke {
             return false
         }
 
-        guard let dimensionsIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "dimensions" }),
+        guard let header = table.headerView,
+              let dimensionsIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "dimensions" }),
               let kindIndex = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "kind" }) else {
             fputs("SMOKE FAIL: metadata columns could not be found for reordering.\n", stderr)
             return false
         }
-        table.moveColumn(dimensionsIndex, toColumn: kindIndex)
+        table.scrollColumnToVisible(dimensionsIndex)
+        do {
+            try dragHeader(in: table, from: header.headerRect(ofColumn: dimensionsIndex).midX,
+                           to: header.headerRect(ofColumn: kindIndex).minX + 5)
+        } catch {
+            fputs("SMOKE FAIL: \(error.localizedDescription)\n", stderr)
+            return false
+        }
+        table.scrollColumnToVisible(table.column(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.name.rawValue)))
         let reordered = table.tableColumns.compactMap { column -> PaneColumn? in
             guard !column.isHidden, column.identifier.rawValue != "path" else { return nil }
             return PaneColumn(rawValue: column.identifier.rawValue)
@@ -8089,11 +8936,18 @@ private actor UnvouchedRenameFileSystem: RemoteFileSystem {
     func makeDirectory(path: String) async throws {}
     func delete(path: String, isDirectory: Bool) async throws {}
     func rename(from sourcePath: String, to destinationPath: String) async throws {
+        if names.contains((destinationPath as NSString).lastPathComponent) {
+            throw RemoteFileSystemError.conflict(destinationPath)
+        }
         throw RemoteFileSystemError.absenceUnconfirmed(destinationPath)
     }
     func renameAcceptingUnconfirmedName(from sourcePath: String, to destinationPath: String) async throws {
-        names.remove((sourcePath as NSString).lastPathComponent)
-        names.insert((destinationPath as NSString).lastPathComponent)
+        let name = (destinationPath as NSString).lastPathComponent
+        guard !names.contains(name) else { throw RemoteFileSystemError.conflict(destinationPath) }
+        guard names.remove((sourcePath as NSString).lastPathComponent) != nil else {
+            throw RemoteFileSystemError.notFound(sourcePath)
+        }
+        names.insert(name)
     }
     func disconnect() async {}
 }
@@ -8138,8 +8992,10 @@ private final class SmokeSFTPTransport: SFTPByteTransport, @unchecked Sendable {
     private var inputWriterClosed = false
     private var outputReaderClosed = false
     private var outputWriterClosed = false
+    private let readGate: SmokeAsyncGate?
 
-    init(root: URL) {
+    init(root: URL, readGate: SmokeAsyncGate? = nil) {
+        self.readGate = readGate
         process.executableURL = URL(fileURLWithPath: "/usr/libexec/sftp-server")
         process.arguments = ["-d", root.path]
         process.standardInput = input
@@ -8164,6 +9020,8 @@ private final class SmokeSFTPTransport: SFTPByteTransport, @unchecked Sendable {
         }
     }
     func writePacket(_ packet: Data) async throws {
+        // The first four bytes are the packet length; type 5 is SSH_FXP_READ.
+        if packet.count > 4, packet[4] == 5 { await readGate?.wait() }
         let handle = input.fileHandleForWriting
         try await Task.detached { try handle.write(contentsOf: packet) }.value
     }
@@ -8405,7 +9263,7 @@ private func runSearchCriteriaSmoke(home: URL) throws {
         ])
     }
     let cancellation = SearchCancellationBox()
-    let startGate = SearchStartGate()
+    let startGate = SmokeAsyncGate()
     let finished = DispatchSemaphore(value: 0)
     let worker = Task.detached {
         defer { finished.signal() }
@@ -8829,10 +9687,11 @@ private final class SearchCancellationBox: @unchecked Sendable {
     }
 }
 
-private final class SearchStartGate: @unchecked Sendable {
+private final class SmokeAsyncGate: @unchecked Sendable {
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Never>?
     private var isOpen = false
+    var hasWaiter: Bool { lock.withLock { continuation != nil } }
 
     func wait() async {
         await withCheckedContinuation { continuation in

@@ -6,7 +6,18 @@ import os
 final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchFieldDelegate {
     private struct PendingSelection {
         let id = UUID()
-        let name: String
+        enum Target {
+            case name(String)
+            case entry(PaneEntryID)
+
+            func matches(_ entry: PaneEntry) -> Bool {
+                switch self {
+                case .name(let name): entry.name == name
+                case .entry(let id): entry.id == id
+                }
+            }
+        }
+        let target: Target
         let origin: PaneViewChangeOrigin
     }
 
@@ -85,6 +96,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var cutEntryIDs: Set<PaneEntryID> = []
     private var isUpdatingVisibleRows = false
     private var panelSettings = PanelSettings()
+    private var columnLayouts = PaneColumnLayouts()
     private var quickSearchMode = QuickSearchMode.typeToFilter
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
 
@@ -136,7 +148,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onOpenNetworkVolumes: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
-    var onColumnsChanged: (([PaneColumn]) -> Void)?
+    var onColumnLayoutEdit: ((SettingsMutation) -> Bool)?
     var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
     var onViewModeChanged: (() -> Void)?
@@ -220,8 +232,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             })
             self.refreshFullPresentation()
             self.updateStatus()
+            self.selectPendingEntryIfAvailable()
         }
-        branchViewAdapter.onStateChange = { [weak self] in self?.updateStatus() }
+        branchViewAdapter.onStateChange = { [weak self] in
+            guard let self else { return }
+            if !branchViewAdapter.isLoading, case .entry = pendingSelection?.target { pendingSelection = nil }
+            updateStatus()
+        }
         branchViewAdapter.onFailure = { [weak self] error in self?.setStatus(String(localized: "Branch view failed: \(error.localizedDescription)")) }
         locationMenuAdapter.onSelectLocation = { [weak self] in self?.navigate(.openLocation($0)) }
         locationMenuAdapter.onOpenNetworkVolumes = { [weak self] in self?.onOpenNetworkVolumes?() }
@@ -249,11 +266,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             setStatus: { [weak self] message in self?.setStatus(message) }
         ))
         volumeStatusAdapter.onChange = { [weak self] in self?.updateStatus() }
-        fullPresentation.onColumnsChanged = { [weak self] columns in
-            guard let self else { return }
-            if self.paneID == "left" { self.panelSettings.leftColumns = columns }
-            else { self.panelSettings.rightColumns = columns }
-            self.onColumnsChanged?(columns)
+        fullPresentation.onColumnLayoutEdit = { [weak self] edit in
+            self?.onColumnLayoutEdit?(edit) ?? false
         }
         fullPresentation.onSort = { [weak self] column in
             guard let self else { return }
@@ -287,6 +301,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    func applyColumnLayouts(_ layouts: PaneColumnLayouts) {
+        columnLayouts = layouts
+        if isViewLoaded { fullPresentation.updateColumnLayouts(layouts) }
+    }
 
     func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
         let previous = panelSettings
@@ -372,6 +391,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                  mode: tabs.activeViewMode,
                                  isBranchView: branchViewAdapter.isActive,
                                  rowHeight: rowHeight(for: panelSettings.rowDensity),
+                                 columnLayouts: columnLayouts,
                                  metadataValue: { [weak self] entry, column in
                                      self?.metadataValue(for: entry, column: column) ?? "?"
                                  })
@@ -657,7 +677,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         cancelPendingDirectoryListing()
         branchViewAdapter.start(selectedOnly: selectedOnly, roots: roots)
     }
-    private func restartBranchView() { branchViewAdapter.restart() }
+    private func restartBranchView() {
+        // Watcher reconciliation can follow the rename refresh. Keep its exact selection
+        // in the flat listing, where files in several folders can have the same name.
+        if pendingSelection == nil, selectedIDs.count == 1, let id = selectedIDs.first {
+            pendingSelection = PendingSelection(target: .entry(id), origin: .ambient)
+        }
+        branchViewAdapter.restart()
+    }
     @discardableResult
     func cancelBranchListing() -> Bool { branchViewAdapter.cancelListing() }
     
@@ -861,7 +888,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func metadataValue(for entry: PaneEntry, column: PaneColumn) -> String {
-        let columns = Set(panelSettings.columns(forPaneID: paneID)).subtracting([.name, .extension, .size, .modified])
+        var columns = fullPresentation.metadataColumns
+        if let sortColumn = PaneVisibleRows.metadataSortColumn(for: sort), !branchViewAdapter.isActive {
+            columns.insert(sortColumn)
+        }
         return metadataLoader.value(
             for: entry,
             column: column,
@@ -875,6 +905,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                    values[sortColumn] != nil {
                     self.updateVisibleRows(origin: .ambient, showsProgress: false)
                 } else {
+                    if let sortColumn = PaneVisibleRows.metadataSortColumn(for: self.sort),
+                       !columns.contains(sortColumn), !self.branchViewAdapter.isActive {
+                        // The sort may have changed while the other metadata was loading.
+                        _ = self.metadataValue(for: self.visibleEntries[row], column: sortColumn)
+                    }
                     self.table.reloadData(forRowIndexes: IndexSet(integer: row),
                                           columnIndexes: IndexSet(integersIn: 0..<self.table.numberOfColumns))
                 }
@@ -883,17 +918,29 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func visibleTableEntryIDs() -> Set<PaneEntryID>? {
+        visibleTableRowRange().map { Set(visibleEntries[$0].map(\.id)) }
+    }
+
+    private func visibleTableRowRange() -> Range<Int>? {
         guard !table.isHidden, table.numberOfRows > 0 else { return nil }
         let visibleRows = table.rows(in: table.visibleRect)
         guard visibleRows.location >= 0, visibleRows.length > 0 else { return nil }
         let lower = min(visibleRows.location, visibleEntries.count)
         let upper = min(visibleRows.location + visibleRows.length, visibleEntries.count)
-        return Set(visibleEntries[lower..<max(lower, upper)].map(\.id))
+        return lower..<max(lower, upper)
     }
 
     @objc private func visibleTableRowsDidChange(_ notification: Notification) {
-        guard let visibleEntryIDs = visibleTableEntryIDs() else { return }
-        metadataLoader.cancelOffscreenEntries(visibleEntryIDs)
+        guard let rows = visibleTableRowRange() else { return }
+        metadataLoader.cancelOffscreenEntries(Set(visibleEntries[rows].map(\.id)))
+        // A folder can hide the sort column. Load its metadata for visible entries independently of the header.
+        guard !branchViewAdapter.isActive,
+              let sortColumn = PaneVisibleRows.metadataSortColumn(for: sort),
+              !fullPresentation.metadataColumns.contains(sortColumn),
+              case .local = navigation.location else { return }
+        for entry in visibleEntries[rows] where entry.name != ".." {
+            _ = metadataValue(for: entry, column: sortColumn)
+        }
     }
 
     private func tableSelectionDidChange(_ indexes: IndexSet) {
@@ -915,12 +962,6 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func controlTextDidBeginEditing(_ notification: Notification) {
         onActivate?()
-        if notification.object as? NSTextField === pathField {
-            if case .local(let url) = navigation.location {
-                pathField.stringValue = url.path
-                pathField.setAccessibilityValue(pathField.stringValue)
-            }
-        }
     }
     func controlTextDidEndEditing(_ notification: Notification) {
         if notification.object as? NSTextField === pathField { updatePathDisplay() }
@@ -1114,19 +1155,42 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func refresh(selecting name: String? = nil, origin: PaneViewChangeOrigin? = nil) {
         let selectionOrigin = ViewChangeTurn.origin(ofPendingWork: pendingAutomationOrigin ?? origin)
         // A plain refresh while a listing is loading or awaiting its cursor placement keeps that listing's target.
-        if name != nil || !isListing { pendingSelection = name.map { PendingSelection(name: $0, origin: selectionOrigin) } }
+        if let name {
+            pendingSelection = PendingSelection(target: .name(name), origin: selectionOrigin)
+        } else if !isListing, !branchViewAdapter.isActive {
+            pendingSelection = nil
+        }
         refreshVolumeCapacity(force: true)
         loadDirectory(selecting: name, origin: origin)
     }
 
     private func selectPendingEntryIfAvailable() {
         guard let selection = pendingSelection,
-              let row = visibleEntries.firstIndex(where: { $0.name == selection.name }) else { return }
+              let row = visibleEntries.firstIndex(where: selection.target.matches) else { return }
         pendingSelection = nil
         setSelectedRows(IndexSet(integer: row), origin: selection.origin)
     }
     func selectEntry(named name: String) {
-        let selection = PendingSelection(name: name, origin: ViewChangeTurn.origin())
+        let selection = PendingSelection(target: .name(name), origin: ViewChangeTurn.origin())
+        requestSelection(selection)
+    }
+
+    func showsRenameOrigin(tab: UUID, location: PaneLocation) -> Bool {
+        tabs.activeID == tab && navigation.location == location
+            && (listingRequest?.destination ?? location) == location
+    }
+
+    func refreshAfterRename(selecting reference: PaneEntryReference) {
+        let id: PaneEntryID = switch reference {
+        case .local(let url): .local(url.standardizedFileURL.path)
+        case .archive(let url, let path): .archive(url.standardizedFileURL.path, path)
+        case .remote(let profile, let path): .remote(profile, path)
+        }
+        pendingSelection = PendingSelection(target: .entry(id), origin: .user)
+        loadDirectory(origin: .user)
+    }
+
+    private func requestSelection(_ selection: PendingSelection) {
         pendingSelection = selection
         selectPendingEntryIfAvailable()
         DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
@@ -1226,6 +1290,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func displayActiveTab() {
         navigationRequestID = UUID()
+        pendingSelection = nil
         cancelBranchView()
         cancelThumbnailRequests()
         metadataLoader.invalidateRequests()
@@ -1593,7 +1658,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func loadDirectory(using plan: NavigationPlan? = nil, selecting selectionName: String? = nil,
                                origin: PaneViewChangeOrigin? = nil, showsProgress: Bool = true) {
-        if plan != nil { navigationRequestID = UUID() }
+        if plan != nil {
+            navigationRequestID = UUID()
+            pendingSelection = nil
+        }
         // An ambient refresh that restarts a pending user navigation carries that navigation's origin.
         let carriesUserNavigation = hasPendingLocationChange && pendingChangeOrigin == .user && origin != .automation
         let inheritedOrigin = plan == nil ? (carriesUserNavigation ? .user : pendingAutomationOrigin) : nil
@@ -1687,7 +1755,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 sourceEntries = listing.entries
                 if currentCapabilities.contains(.watch), watchToken == nil { startWatching(navigation.location) }
                 else if !currentCapabilities.contains(.watch) { stopWatching() }
-                if let name = listingRequest.cursorTargetName { pendingSelection = PendingSelection(name: name, origin: origin) }
+                if let name = listingRequest.cursorTargetName { pendingSelection = PendingSelection(target: .name(name), origin: origin) }
                 updateVisibleRows(origin: origin, showsProgress: showsProgress)
             } catch is CancellationError {
                 guard generation == request else { return }
