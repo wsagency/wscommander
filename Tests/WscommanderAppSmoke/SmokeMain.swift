@@ -2659,9 +2659,13 @@ private final class AppKitSmoke {
         try FileManager.default.createDirectory(at: editedFolder, withIntermediateDirectories: false)
         try await select(source.lastPathComponent)
         sheet = try await openSheet(keyCode: 96)
-        try control(sheet, "transfer-destination-field", as: NSTextField.self).stringValue = editedFolder.path + "/"
+        let editedField = try control(sheet, "transfer-destination-field", as: NSTextField.self)
+        editedField.stringValue = editedFolder.path + "/"
+        guard let editedFieldEditor = editedField.currentEditor() else {
+            throw smokeFailure("The F5 destination field is not being edited.")
+        }
         generation = terminalGeneration
-        try press("\r", keyCode: 36, in: sheet)
+        editedFieldEditor.keyDown(with: functionMenuEvent("\r", keyCode: 36, modifiers: [], window: sheet))
         try await acknowledgeSummary(after: generation, expecting: editedFolder.path, headline: "Direct Copy complete")
         let workerPayload = Data("Direct Copy fixture".utf8)
         let editedOutput = editedFolder.appendingPathComponent(source.lastPathComponent)
