@@ -2346,26 +2346,34 @@ public struct LocalFileOperations: FileOperations {
         let descriptor = Darwin.openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
         defer { _ = Darwin.close(descriptor) }
-        var reservation = stat()
-        guard Self.interactiveRenameSystem.readReservation(descriptor, &reservation) == 0 else {
+        var opened = stat()
+        guard Self.interactiveRenameSystem.readReservation(descriptor, &opened) == 0 else {
             let error = CorePOSIXError(code: errno, path: destination.path)
             throw OperationFailure.stagedFileKept(error.localizedDescription, StagedEntry.kept(at: destination.path))
         }
+        func descriptorIsUnchanged() -> Bool {
+            var current = stat()
+            return Self.interactiveRenameSystem.readReservation(descriptor, &current) == 0
+                && sameSMBReservation(current, opened)
+        }
+        var namedReservation: stat?
         do {
-            // Establish the pathname version immediately after creation. A change time read
-            // from the newly opened SMB handle need not match the pathname's view of the same
-            // empty file. Keep the handle open as proof of identity and compare change times
-            // between pathname lookups for both publication and cleanup.
+            // SMB can give the handle and pathname different change times for the same file.
+            // Establish the pathname baseline between two matching reads on the held handle.
+            // Afterwards compare each view against its own baseline.
             guard let named = try? fileStat(destination, in: directory) else {
                 throw InteractiveRenameError.destinationChanged
             }
-            var initial = reservation
+            var initial = opened
             initial.st_ctimespec = named.st_ctimespec
-            guard sameSMBReservation(named, initial) else { throw InteractiveRenameError.destinationChanged }
-            reservation = named
+            guard sameSMBReservation(named, initial), descriptorIsUnchanged() else {
+                throw InteractiveRenameError.destinationChanged
+            }
+            namedReservation = named
 
             try validateSource()
-            guard let current = try? fileStat(destination, in: directory), sameSMBReservation(current, reservation) else {
+            guard descriptorIsUnchanged(), let current = try? fileStat(destination, in: directory),
+                  sameSMBReservation(current, named) else {
                 throw InteractiveRenameError.destinationChanged
             }
             let error = Self.interactiveRenameSystem.rename(directory, source.lastPathComponent, name, 0)
@@ -2373,13 +2381,14 @@ public struct LocalFileOperations: FileOperations {
         } catch let renameError {
             // smbfs may already have removed the empty reservation. Remove it only while it
             // still has the version we created, leaving any competing entry in place.
+            let handleUnchanged = namedReservation != nil && descriptorIsUnchanged()
             let current: stat
             do { current = try fileStat(destination, in: directory) }
             catch let lookup as CorePOSIXError where lookup.code == ENOENT { throw renameError }
             catch {
                 throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
             }
-            guard sameSMBReservation(current, reservation) else {
+            guard let namedReservation, handleUnchanged, sameSMBReservation(current, namedReservation) else {
                 throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
             }
             guard Darwin.unlinkat(directory, name, 0) == 0 || errno == ENOENT else {

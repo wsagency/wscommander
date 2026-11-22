@@ -98,6 +98,33 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": "", "moved-reservation.srt": ""])
     }
 
+    func testMountedSMBReservationKeepsFileModifiedBeforePathSnapshot() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-early-metadata")
+        let target = folder.appendingPathComponent("new.srt")
+        let attribute = "com.wsagency.rename-fixture"
+        let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { _, _, _, flags in
+            if flags == UInt32(RENAME_EXCL) { return ENOTSUP }
+            XCTFail("An edited reservation must prevent the native rename.")
+            return EACCES
+        }, readReservation: { descriptor, info in
+            let result = Darwin.fstat(descriptor, &info)
+            guard result == 0 else { return result }
+            if Darwin.getxattr(target.path, attribute, nil, 0, 0, XATTR_NOFOLLOW) < 0 {
+                let value: UInt8 = 1
+                XCTAssertEqual(withUnsafePointer(to: value) {
+                    Darwin.setxattr(target.path, attribute, $0, 1, 0, XATTR_NOFOLLOW)
+                }, 0)
+            }
+            info.st_ctimespec.tv_sec -= 1
+            return result
+        })
+        let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system)
+        guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertTrue(message.contains(target.path), message)
+        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": ""])
+        XCTAssertEqual(Darwin.getxattr(target.path, attribute, nil, 0, 0, XATTR_NOFOLLOW), 1)
+    }
+
     func testMountedSMBReservationKeepsFileModifiedAfterPathSnapshot() async throws {
         let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-metadata")
         let target = folder.appendingPathComponent("new.srt")
