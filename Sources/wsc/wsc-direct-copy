@@ -1,17 +1,19 @@
 #!/usr/bin/perl
 use strict;
 use warnings;
-use Encode qw(encode_utf8);
+use Digest::SHA;
+use Encode qw(decode_utf8 encode_utf8 FB_CROAK LEAVE_SRC);
 use Fcntl qw(:DEFAULT :mode);
 use IO::Handle;
 use IO::Select;
 use JSON::PP qw(decode_json);
 use POSIX qw(WNOHANG);
 use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC sleep);
+use Unicode::Normalize qw(NFC);
 
 # The app bundles this helper. It also sends this same program to the trusted Mac as
-# an argument to Perl. SSH stdin carries only a short-lived lease; the files stay on
-# the source Mac and its SMB mount.
+# an argument to Perl with a fingerprint of the selected tree's metadata. SSH stdin
+# carries only a short-lived lease. File contents stay on the source Mac and its SMB mount.
 my $lease_seconds = 8;
 
 sub fail { die "Direct Copy: $_[0]\n" }
@@ -113,24 +115,50 @@ sub enter_directory {
     chdir($directory) or fail("Cannot enter a verified directory: $!");
 }
 
-# Resolve each component against an open directory. A destination file is always
-# created relative to the verified directory, even if its mount path disappears.
+sub same_identity {
+    my ($first, $second) = @_;
+    return @$second && $first->[0] == $second->[0] && $first->[1] == $second->[1]
+        && S_IFMT($first->[2]) == S_IFMT($second->[2]);
+}
+
+# Perl's chdir(handle) uses fchdir. Resolve one component at a time from the
+# open parent, and keep those descriptors so we can detect a displaced ancestor.
+sub bind_directory {
+    my ($parent, $name, $expected) = @_;
+    enter_directory($parent->{handle}) if $parent;
+    my $path = !$parent ? '/' : ($parent->{path} eq '/' ? '' : $parent->{path}) . "/$name";
+    my $handle = directory_handle($name);
+    my @info = Time::HiRes::stat($handle);
+    fail('Directory changed: ' . display($path))
+        unless @info && (!$expected || same_identity($expected, \@info));
+    return {parent => $parent, name => $name, handle => $handle, info => \@info, path => $path};
+}
+
+sub enter_bound_directory {
+    my ($directory) = @_;
+    for (my $entry = $directory; $entry->{parent}; $entry = $entry->{parent}) {
+        enter_directory($entry->{parent}{handle});
+        fail('Directory changed: ' . display($entry->{path}))
+            unless same_identity($entry->{info}, [lstat($entry->{name})]);
+    }
+    enter_directory($directory->{handle});
+}
+
 sub open_directory {
     my ($root, $path) = @_;
     my $relative = relative_to($path, $root);
-    enter_directory(directory_handle('/'));
+    my $directory = bind_directory(undef, '/');
     for my $component (split('/', substr($root, 1))) {
-        enter_directory(directory_handle($component));
+        $directory = bind_directory($directory, $component);
     }
-    my $root_device = (stat('.'))[0];
-    fail('Cannot identify the route root.') unless defined $root_device;
+    my $root_device = $directory->{info}[0];
     for my $component (split('/', $relative)) {
-        enter_directory(directory_handle($component));
-        my $device = (stat('.'))[0];
+        $directory = bind_directory($directory, $component);
         fail('A nested directory crosses a mounted filesystem.')
-            unless defined($device) && $device == $root_device;
+            unless $directory->{info}[0] == $root_device;
     }
-    return directory_handle('.');
+    enter_bound_directory($directory);
+    return $directory;
 }
 
 sub filesystem {
@@ -163,45 +191,110 @@ sub verify_smb {
 
 sub selected_names {
     my ($source, @paths) = @_;
-    fail('Select one or more regular files in the source pane.') unless @paths;
+    fail('Select one or more files or folders in the source pane.') unless @paths;
     my %seen;
     return map {
         my $name = relative_to($_, $source);
-        fail('Select distinct files directly inside the source pane folder.')
-            if $name eq '' || $name =~ m{/} || $seen{$name}++;
+        fail('Select distinct items directly inside the source pane folder.')
+            if $name eq '' || $name =~ m{/} || $seen{canonical_name($name)}++;
         $name;
     } @paths;
 }
 
-sub regular_files {
-    my (@names) = @_;
-    return map {
-        fail('Invalid file name.') if !length || m{[/\0]} || /\A\.{1,2}\z/;
-        my @info = lstat($_);
-        fail('Only regular files can be copied: ' . display($_)) unless @info && S_ISREG($info[2]);
-        \@info;
-    } @names;
+sub canonical_name {
+    my ($name) = @_;
+    return $name unless $name =~ /[^\x00-\x7f]/;
+    # The SMB client and source Mac can present canonically equivalent spellings.
+    my $unicode = eval { decode_utf8($name, FB_CROAK | LEAVE_SRC) };
+    return defined($unicode) ? encode_utf8(NFC($unicode)) : $name;
 }
 
-sub selection_signature {
+sub version {
     my ($info) = @_;
-    return "$info->[7]:$info->[9]";
+    return join(':', @$info[0, 1, 2, 7], map { sprintf('%.9f', $_) } @$info[9, 10]);
 }
 
-sub verified_source_files {
-    my (@selection) = @_;
-    fail('Missing or invalid source selection.') unless @selection && @selection % 2 == 0;
-    my (@names, @expected);
-    while (@selection) {
-        push @names, shift @selection;
-        push @expected, shift @selection;
+sub same_version {
+    my ($first, $second) = @_;
+    return @$second && version($first) eq version($second);
+}
+
+sub child_names {
+    my ($label, $check) = @_;
+    opendir(my $listing, '.') or fail("Cannot list $label: $!");
+    my %names;
+    while (1) {
+        $! = 0;
+        my $name = readdir($listing);
+        fail("Cannot list $label: $!") if !defined($name) && $!;
+        last unless defined $name;
+        next if $name eq '.' || $name eq '..';
+        $check->();
+        my $key = canonical_name($name);
+        fail("Two entries have the same Unicode name in $label: " . display($name)) if exists $names{$key};
+        $names{$key} = $name;
     }
-    my @files = regular_files(@names);
-    for my $index (0 .. $#files) {
-        fail('Source does not match the selected SMB file (size or modification time): ' . display($names[$index]))
-            unless $expected[$index] eq selection_signature($files[$index]);
+    closedir($listing) or fail("Cannot close the listing for $label: $!");
+    return map { $names{$_} } sort keys %names;
+}
+
+sub scan_entry {
+    no warnings 'recursion';
+    my ($parent, $name, $prefix, $scan) = @_;
+    my $label = display("$prefix$name");
+    $scan->{check}->();
+    enter_directory($parent->{handle});
+    my @info = Time::HiRes::lstat($name);
+    fail("Cannot inspect source $label: $!") unless @info;
+    my $folder = S_ISDIR($info[2]);
+    fail("Only regular files and folders can be copied: $label") unless $folder || S_ISREG($info[2]);
+    fail("Source crosses a mounted filesystem: $label") unless $info[0] == $parent->{info}[0];
+
+    # Use the existing whole-second timestamp precision across SMB. Inode and
+    # change time are meaningful only on the host that inspected the entry.
+    my $key = canonical_name($name);
+    my $mtime = int($info[9]);
+    my $signature = $folder ? "D:$mtime" : "F:$info[7]:$mtime";
+    $scan->{shared}->add($signature, "\0", $key, "\0");
+    $scan->{local}->add(version(\@info), "\0", $name, "\0");
+    my $entry = {name => $name, info => \@info, label => $label, top_level => $prefix eq ''};
+    if ($folder) {
+        $scan->{folders}++;
+        my $directory = bind_directory($parent, $name, \@info);
+        enter_bound_directory($directory);
+        my @children;
+        for my $child (child_names($label, $scan->{check})) {
+            my $entry = scan_entry($directory, $child, "$prefix$name/", $scan);
+            push @children, $entry if $scan->{remember};
+        }
+        enter_bound_directory($directory);
+        fail("Source folder changed while scanning: $label")
+            unless same_version(\@info, [Time::HiRes::stat($directory->{handle})]);
+        $entry->{children} = \@children;
+        $_->add("E\0") for @$scan{qw(shared local)};
+    } else {
+        $scan->{files}++;
+        $scan->{bytes} += $info[7];
     }
-    return (\@names, \@files);
+    return $entry;
+}
+
+sub scan_selection {
+    my ($source, $names, $check, $remember) = @_;
+    my $scan = {check => $check, remember => $remember, files => 0, folders => 0, bytes => 0,
+        shared => Digest::SHA->new(256), local => Digest::SHA->new(256)};
+    my (%seen, @entries);
+    enter_bound_directory($source);
+    for my $name (@$names) {
+        fail('Missing or invalid source selection.')
+            if $name eq '' || $name =~ m{[/\0]} || $name =~ /\A\.{1,2}\z/ || $seen{canonical_name($name)}++;
+        my $entry = scan_entry($source, $name, '', $scan);
+        push @entries, $entry if $remember;
+    }
+    fail('Missing or invalid source selection.') unless @$names;
+    enter_bound_directory($source);
+    return {entries => \@entries, shared => $scan->{shared}->hexdigest, local => $scan->{local}->hexdigest,
+        files => $scan->{files}, folders => $scan->{folders}, bytes => $scan->{bytes}};
 }
 
 sub check_lease {
@@ -217,29 +310,30 @@ sub check_lease {
         if clock_gettime(CLOCK_MONOTONIC) - $$last >= $lease_seconds;
 }
 
-sub same_file {
-    my ($first, $second) = @_;
-    return @$second && S_ISREG($second->[2])
-        && join(':', @$first[0, 1, 7, 9, 10]) eq join(':', @$second[0, 1, 7, 9, 10]);
-}
-
 sub copy_file {
-    my ($name, $info, $number, $count, $check, $source, $destination) = @_;
-    my $label = display($name);
-    enter_directory($source);
+    my ($entry, $source, $destination, $progress) = @_;
+    my ($name, $info, $label) = @$entry{qw(name info label)};
+    my ($number, $count, $check) = (++$progress->{file}, @$progress{qw(files check)});
+    enter_bound_directory($source);
+    fail("Source changed: $label") unless same_version($info, [Time::HiRes::lstat($name)]);
     sysopen(my $input, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         or fail("Cannot open source $label: $!");
-    fail("Source changed: $label") unless same_file($info, [stat($input)]);
-    enter_directory($destination);
+    fail("Source changed: $label") unless same_version($info, [Time::HiRes::stat($input)]);
+    enter_bound_directory($destination);
     $check->();
     unless (sysopen(my $output, $name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0666)) {
         my $reason = $!{EEXIST} ? 'already exists' : "$!";
         fail("Cannot create $label: $reason.");
     } else {
+        $progress->{created}++;
         my $ok = eval {
-            print "Copying $number/$count: $label ($info->[7] bytes)\n" or fail('Cannot report progress over SSH.');
+            my @output_info = stat($output);
+            fail("Destination crosses a mounted filesystem: $label")
+                unless @output_info && $output_info[0] == $destination->{info}[0];
+            if ($entry->{top_level}) {
+                print "Copying $number/$count: $label ($info->[7] bytes)\n" or fail('Cannot report progress over SSH.');
+            }
             my $bytes = 0;
-            my $next_update = clock_gettime(CLOCK_MONOTONIC) + 1;
             while ($bytes < $info->[7]) {
                 $check->();
                 my $remaining = $info->[7] - $bytes;
@@ -250,23 +344,31 @@ sub copy_file {
                     my $written = syswrite($output, $buffer, $n - $offset, $offset);
                     fail("Cannot write $label: $!") unless $written;
                     $offset += $written;
+                    $progress->{written} += $written;
                 }
                 $bytes += $n;
-                my $now = clock_gettime(CLOCK_MONOTONIC);
-                if ($now >= $next_update) {
+                if (clock_gettime(CLOCK_MONOTONIC) >= $progress->{next_update}) {
                     print "File $number/$count: $bytes / $info->[7] bytes written\n" or fail('Cannot report progress over SSH.');
-                    $next_update = $now + 1;
+                    report_progress($progress);
                 }
             }
-            fail("Source changed during copy: $label") unless same_file($info, [stat($input)]);
+            fail("Source changed during copy: $label") unless same_version($info, [Time::HiRes::stat($input)]);
             $check->();
             $output->sync or fail("Cannot sync $label: $!");
             $check->();
-            my @written = stat($output);
+            my @written = Time::HiRes::stat($output);
+            enter_bound_directory($destination);
             fail("Destination changed during copy: $label")
-                unless @written && $written[7] == $info->[7] && same_file(\@written, [lstat($name)]);
+                unless @written && $written[7] == $info->[7] && same_version(\@written, [Time::HiRes::lstat($name)]);
             close($output) or fail("Cannot close $label: $!");
             $check->();
+            enter_bound_directory($destination);
+            my @closed = Time::HiRes::lstat($name);
+            fail("Destination changed during copy: $label")
+                unless same_identity(\@written, \@closed) && $closed[7] == $info->[7];
+            enter_bound_directory($source);
+            fail("Source changed during copy: $label") unless same_version($info, [Time::HiRes::lstat($name)]);
+            $entry->{output} = \@closed;
             1;
         };
         if (!$ok) {
@@ -274,28 +376,136 @@ sub copy_file {
             fail("An incomplete file may remain at the destination: $label");
         }
     }
-    print "Copied $number/$count: $label\n" or fail('Cannot report the result over SSH.');
+    if ($entry->{top_level}) {
+        print "Copied $number/$count: $label\n" or fail('Cannot report the result over SSH.');
+    }
+}
+
+sub report_progress {
+    my ($progress) = @_;
+    print "WSC-DIRECT-PROGRESS $progress->{written} $progress->{bytes}\n" or fail('Cannot report progress over SSH.');
+    $progress->{reported} = $progress->{written};
+    $progress->{next_update} = clock_gettime(CLOCK_MONOTONIC) + 1;
+}
+
+sub check_overlap {
+    my ($source, $destination) = @_;
+    for my $pair ([$source, $destination], [$destination, $source]) {
+        my ($descendant, $root) = @$pair;
+        for (my $ancestor = $descendant; $ancestor; $ancestor = $ancestor->{parent}) {
+            fail('The source and destination overlap.') if same_identity($root->{info}, $ancestor->{info});
+        }
+    }
+}
+
+sub check_destination {
+    my ($destination, $entries, $check) = @_;
+    enter_bound_directory($destination);
+    for my $entry (@$entries) {
+        $check->();
+        my @existing = lstat($entry->{name});
+        fail("Cannot create $entry->{label}: already exists.") if @existing;
+        fail("Cannot check destination $entry->{label}: $!") unless $!{ENOENT};
+    }
+}
+
+sub copy_entry {
+    no warnings 'recursion';
+    my ($entry, $source, $destination, $progress) = @_;
+    return copy_file($entry, $source, $destination, $progress) unless $entry->{children};
+
+    my ($name, $info, $label) = @$entry{qw(name info label)};
+    my $check = $progress->{check};
+    my $input = bind_directory($source, $name, $info);
+    enter_bound_directory($input);
+    fail("Source folder changed: $label") unless same_version($info, [Time::HiRes::stat($input->{handle})]);
+    enter_bound_directory($destination);
+    $check->();
+    unless (mkdir($name, 0777)) {
+        my $reason = $!{EEXIST} ? 'already exists' : "$!";
+        fail("Cannot create folder $label: $reason.");
+    }
+    $progress->{created}++;
+    my @created = lstat($name);
+    fail("Destination folder changed: $label") unless @created && S_ISDIR($created[2]);
+    fail("Destination crosses a mounted filesystem: $label") unless $created[0] == $destination->{info}[0];
+    my $output = bind_directory($destination, $name, \@created);
+    if ($entry->{top_level}) {
+        print "Copying folder: $label\n" or fail('Cannot report progress over SSH.');
+    }
+    copy_entry($_, $input, $output, $progress) for @{$entry->{children}};
+    enter_bound_directory($input);
+    fail("Source folder changed during copy: $label") unless same_version($info, [Time::HiRes::stat($input->{handle})]);
+    enter_bound_directory($output);
+    $entry->{output} = \@created;
+    if ($entry->{top_level}) {
+        print "Copied folder: $label\n" or fail('Cannot report progress over SSH.');
+    }
+}
+
+sub verify_output {
+    no warnings 'recursion';
+    my ($destination, $entries, $check) = @_;
+    enter_bound_directory($destination);
+    for my $entry (@$entries) {
+        $check->();
+        my ($name, $output, $label) = @$entry{qw(name output label)};
+        my @info = Time::HiRes::lstat($name);
+        if ($entry->{children}) {
+            my $folder = bind_directory($destination, $name, $output);
+            enter_bound_directory($folder);
+            my @contents = child_names($label, $check);
+            fail("Destination folder changed during copy: $label") unless @contents == @{$entry->{children}};
+            verify_output($folder, $entry->{children}, $check);
+            enter_bound_directory($destination);
+        } else {
+            fail("Destination changed during copy: $label") unless same_version($output, \@info);
+        }
+    }
+    enter_bound_directory($destination);
+}
+
+sub summary {
+    my ($count, $folders) = @_;
+    return "Direct Copy complete. Copied $count " . ($folders ? 'item(s).' : 'file(s).') . "\n";
 }
 
 sub worker {
-    my ($source_root, $source_path, $mount, $destination_path, $share, @selection) = @_;
+    my ($source_root, $source_path, $mount, $destination_path, $share, $expected, @names) = @_;
     local $SIG{PIPE} = 'IGNORE';
     local @SIG{qw(HUP INT TERM)} = (sub { fail('Copy stopped.') }) x 3;
     my $stdin = IO::Select->new(\*STDIN);
     my $last = clock_gettime(CLOCK_MONOTONIC) - $lease_seconds;
     check_lease($stdin, \$last, $lease_seconds);
+    my $check = sub { check_lease($stdin, \$last, 0) };
     my $source = open_directory($source_root, $source_path);
     fail('The source Mac folder must be on a local filesystem.') unless filesystem(['-l'])->{'mounted-on'};
-    my ($names, $files) = verified_source_files(@selection);
     my $destination = open_directory($mount, $destination_path);
     verify_smb($mount, $share);
+    check_overlap($source, $destination);
     STDOUT->autoflush(1);
-    for my $index (0 .. $#$files) {
-        copy_file($names->[$index], $files->[$index], $index + 1, scalar(@$files),
-            sub { check_lease($stdin, \$last, 0) }, $source, $destination);
+    my $tree = scan_selection($source, \@names, $check, 1);
+    fail('Source does not match the selected SMB items (tree, file size, or modification time).')
+        unless $tree->{shared} eq $expected;
+    check_destination($destination, $tree->{entries}, $check);
+    my $progress = {check => $check, files => $tree->{files}, bytes => $tree->{bytes}, file => 0, written => 0, created => 0};
+    report_progress($progress);
+    my $ok = eval {
+        copy_entry($_, $source, $destination, $progress) for @{$tree->{entries}};
+        my $current = scan_selection($source, \@names, $check, 0);
+        fail('The selected source changed during copy.') unless $current->{local} eq $tree->{local};
+        verify_output($destination, $tree->{entries}, $check);
+        $check->();
+        report_progress($progress) if $progress->{written} != $progress->{reported};
+        print summary(scalar(@names), $tree->{folders}) or fail('Cannot report the result over SSH.');
+        1;
+    };
+    unless ($ok) {
+        my $error = $@;
+        $error .= "Direct Copy: Check the destination. Created files or folders may remain, including partial output.\n"
+            if $progress->{created};
+        die $error;
     }
-    check_lease($stdin, \$last, 0);
-    print 'Direct Copy complete. Copied ' . scalar(@$files) . " file(s).\n";
 }
 
 sub ssh_options {
@@ -314,7 +524,7 @@ sub execute_ssh {
 }
 
 sub run_ssh {
-    my ($alias, $command, $count) = @_;
+    my ($alias, $command, $count, $folders) = @_;
     my $parent = getppid();
     fail('The local Direct Copy session has closed.') if $parent <= 1;
     pipe(my $read, my $write) or fail("Cannot open the SSH control pipe: $!");
@@ -376,33 +586,38 @@ sub run_ssh {
         $tail = substr($tail, -256) if length($tail) > 256;
     }
     close($write) if $lease_open;
-    fail('SSH disconnected before confirming the result. Check the destination for completed or incomplete files.')
+    my $confirmation = summary($count, $folders);
+    fail('SSH disconnected before confirming the result. Check the destination for completed or partial files or folders.')
         if $status == -1 || ($status & 127) || ($status >> 8) == 255
-        || ($status == 0 && $tail !~ /(?:\A|\n)Direct Copy complete\. Copied \Q$count\E file\(s\)\.\n\z/);
+        || ($status == 0 && $tail !~ /(?:\A|\n)\Q$confirmation\E\z/);
     return $status >> 8;
 }
 
 sub client {
     my ($route_path, $source, $destination, @selection) = @_;
-    fail('Usage: wsc-direct-copy ROUTE SOURCE-PANE DESTINATION-PANE FILE...') unless @selection;
+    fail('Usage: wsc-direct-copy ROUTE SOURCE-PANE DESTINATION-PANE ITEM...') unless @selection;
     my $program = read_file(__FILE__, 32 * 1024);
     my $route = route_from_file($route_path);
     my $source_suffix = relative_to($source, $route->{sourceMount});
     my $destination_suffix = relative_to($destination, $route->{destinationMount});
     my @names = selected_names($source, @selection);
-    enter_directory(open_directory($route->{sourceMount}, $source));
+    my $source_directory = open_directory($route->{sourceMount}, $source);
     verify_smb($route->{sourceMount}, $route->{sourceShare});
-    my @files = regular_files(@names);
-    my @items = map { ($names[$_], selection_signature($files[$_])) } 0 .. $#files;
-    enter_directory(open_directory($route->{destinationMount}, $destination));
+    my $destination_directory = open_directory($route->{destinationMount}, $destination);
     verify_smb($route->{destinationMount}, $route->{destinationShare});
+    check_overlap($source_directory, $destination_directory);
+    my $parent = getppid();
+    my $tree = scan_selection($source_directory, \@names, sub {
+        fail('The local Direct Copy session has closed.') if getppid() != $parent || $parent <= 1;
+    }, 0);
+    enter_bound_directory($destination_directory);
     my $remote_source = $route->{sourceMacFolder} . ($source_suffix eq '' ? '' : "/$source_suffix");
     my $remote_destination = $route->{sourceMacDestinationMount} . ($destination_suffix eq '' ? '' : "/$destination_suffix");
     my $command = 'exec ' . remote_perl() . ' -e ' . join(' ', map { shell_quote($_) }
         ($program, '--', '--worker', $route->{sourceMacFolder}, $remote_source,
-         $route->{sourceMacDestinationMount}, $remote_destination, $route->{sourceMacDestinationShare}, @items));
+         $route->{sourceMacDestinationMount}, $remote_destination, $route->{sourceMacDestinationShare}, $tree->{shared}, @names));
     fail('The selection is too large for one Direct Copy. Copy a smaller batch.') if length($command) > 48 * 1024;
-    return run_ssh($route->{sshAlias}, $command, scalar(@names));
+    return run_ssh($route->{sshAlias}, $command, scalar(@names), $tree->{folders});
 }
 
 unless (caller) {
