@@ -72,10 +72,16 @@ fails_like(sub { open_directory($destination, "$destination/link") }, qr/symlink
 my $name = '-' . encode_utf8("\x{017d} video") . " ' \n; \$(touch INJECTED).mkv";
 my $contents = ("\0\xffpayload\n" x 250_000) . 'end';
 write_bytes("$source/$name", $contents);
-my $command = '/usr/bin/perl -e ' . shell_quote('print $ARGV[0]') . ' -- ' . shell_quote($name);
-open(my $shell, '-|', '/bin/zsh', '-fc', $command) or die $!;
-is(do { local $/; <$shell> }, $name, 'remote shell quoting preserves arbitrary filename bytes');
-ok(close($shell), 'quoted command exits cleanly');
+{
+    local @ENV{qw(PERL5OPT PERL5LIB PERLLIB PERL_UNICODE PERLIO)} = ('-MFixtureDoesNotExist', $root, $root, 'I', ':utf8');
+    my $command = remote_perl() . ' -e ' . shell_quote(q{
+        die 'Perl environment leaked' if grep { exists $ENV{$_} } qw(PERL5OPT PERL5LIB PERLLIB PERL_UNICODE PERLIO);
+        print $ARGV[0];
+    }) . ' -- ' . shell_quote($name);
+    open(my $shell, '-|', '/bin/zsh', '-fc', $command) or die $!;
+    is(do { local $/; <$shell> }, $name, 'remote shell quoting preserves arbitrary filename bytes in a hostile Perl environment');
+    ok(close($shell), 'quoted command exits cleanly');
+}
 ok(!-e "$source/INJECTED", 'fixture did not execute filename syntax');
 
 chdir($destination) or die $!;
@@ -91,6 +97,10 @@ sub with_lease {
     $body->();
 }
 
+sub selection {
+    return map { ($_, selection_signature([lstat("$source/$_")])) } @_;
+}
+
 {
     no warnings qw(redefine once);
     local *main::filesystem = sub {
@@ -100,7 +110,7 @@ sub with_lease {
         return {};
     };
     with_lease(sub {
-        fails_like(sub { worker($source, $source, $destination, $nested, $share, $name) },
+        fails_like(sub { worker($source, $source, $destination, $nested, $share, selection($name)) },
             qr/Expected SMB share/, 'source Mac refuses a different host spelling');
         ok(!-e "$nested/$name", 'share mismatch leaves the destination empty');
     });
@@ -108,27 +118,35 @@ sub with_lease {
     mkdir("$source/folder") or die $!;
     for my $unsupported ('link', 'folder') {
         with_lease(sub {
-            fails_like(sub { worker($source, $source, $destination, $nested, $worker_share, $name, $unsupported) },
+            fails_like(sub { worker($source, $source, $destination, $nested, $worker_share, selection($name, $unsupported)) },
                 qr/Only regular files/, 'unsupported selection fails before any writes');
             ok(!-e "$nested/$name", 'otherwise valid file was not copied');
         });
     }
     write_bytes("$source/zero", '');
-    with_lease(sub { worker($source, $source, $destination, $nested, $worker_share, $name, 'zero') });
+    my @zero = lstat("$source/zero");
+    for my $changed ("1:$zero[9]", '0:' . ($zero[9] - 1)) {
+        with_lease(sub {
+            fails_like(sub { worker($source, $source, $destination, $nested, $worker_share, selection($name), 'zero', $changed) },
+                qr/Source does not match/, 'refuses a source with different size or modification time');
+            ok(!-e "$nested/$name", 'the source preflight checks every selection before writing');
+        });
+    }
+    with_lease(sub { worker($source, $source, $destination, $nested, $worker_share, selection($name, 'zero')) });
     enter_directory($original_directory);
     is(read_file("$nested/$name", length($contents)), $contents, 'worker copies binary contents to nested destination');
     is(read_file("$nested/zero", 1), '', 'worker copies an empty file');
     is(read_file("$source/$name", length($contents)), $contents, 'source is preserved');
     write_bytes("$nested/$name", 'existing');
     with_lease(sub {
-        fails_like(sub { worker($source, $source, $destination, $nested, $worker_share, $name) },
+        fails_like(sub { worker($source, $source, $destination, $nested, $worker_share, selection($name)) },
             qr/already exists/, 'worker reports existing file');
     });
     is(read_file("$nested/$name", 8), 'existing', 'existing file is never overwritten');
     unlink("$nested/$name") or die $!;
     symlink("$nested/zero", "$nested/$name") or die $!;
     with_lease(sub {
-        fails_like(sub { worker($source, $source, $destination, $nested, $worker_share, $name) },
+        fails_like(sub { worker($source, $source, $destination, $nested, $worker_share, selection($name)) },
             qr/Already exists|File exists|already exists/, 'worker refuses an existing symlink');
     });
     is(read_file("$nested/zero", 1), '', 'existing symlink target is untouched');

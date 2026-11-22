@@ -202,9 +202,14 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     }
     private func executeCurrent() {
         let command = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines); guard !command.isEmpty else { return }
+        let action = onCommand?(command) == true ? nil : CommandLineInterpreter.parse(command, currentDirectory: directory)
+        if directCopyRunning, terminalButton.state != .on, shellUnavailableMessage == nil, case .runShell? = action {
+            presentUnavailableShell(String(localized: "Direct Copy is running. Wait or click Stop before running this command."))
+            return
+        }
         history.add(command); historyIndex = nil; field.stringValue = ""
-        if onCommand?(command) == true { return }
-        switch CommandLineInterpreter.parse(command, currentDirectory: directory) {
+        guard let action else { return }
+        switch action {
         case .changeDirectory(let url): onChangeDirectory?(url)
         case .openItem(let url): onOpen?(url)
         case .runShell(let shell, let workingDirectory):
@@ -214,13 +219,15 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         }
     }
     private func runShell(_ command: String, at workingDirectory: URL) {
-        guard !directCopyRunning else { setOutputDrawerVisible(true); return }
         shellTask?.cancel()
         runCommand(workingDirectory: workingDirectory, executable: "/bin/zsh", arguments: ["-lc", command])
     }
 
     func runDirectCopy(routePath: String, selection: UserCommandParameters, onFinished: @escaping () -> Void) {
-        guard shellTask == nil else { setOutputDrawerVisible(true); return }
+        guard shellTask == nil else {
+            presentUnavailableShell(String(localized: "A command is running. Wait or click Stop before starting Direct Copy."))
+            return
+        }
         guard let source = selection.sourcePath, let target = selection.targetPath,
               !selection.selectedPaths.isEmpty else { return }
         let route = (routePath as NSString).expandingTildeInPath
@@ -229,8 +236,10 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
             setCommandStatus(String(localized: "Direct Copy needs an absolute route path and the bundled helper."))
             return
         }
+        let perlEnvironment = ["PERL5OPT", "PERL5LIB", "PERLLIB", "PERL_UNICODE", "PERLIO"].flatMap { ["-u", $0] }
         runCommand(workingDirectory: FileManager.default.homeDirectoryForCurrentUser,
-                   executable: "/usr/bin/perl", arguments: [helper.path, route, source, target] + selection.selectedPaths,
+                   executable: "/usr/bin/env",
+                   arguments: perlEnvironment + ["/usr/bin/perl", helper.path, route, source, target] + selection.selectedPaths,
                    directCopy: true, onFinished: onFinished)
     }
 

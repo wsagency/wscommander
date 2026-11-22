@@ -578,6 +578,8 @@
     "Direct Copy needs an absolute route path and the bundled helper." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Za izravno kopiranje potrebni su apsolutna putanja do konfiguracijske datoteke i pomoćni program iz aplikacije." } } } },
     "Direct Copy complete" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Izravno kopiranje dovršeno" } } } },
     "Direct Copy failed" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Izravno kopiranje nije uspjelo" } } } },
+    "Direct Copy is running. Wait or click Stop before running this command." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Izravno kopiranje je u tijeku. Pričekajte ili kliknite Zaustavi prije pokretanja ove naredbe." } } } },
+    "A command is running. Wait or click Stop before starting Direct Copy." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Naredba je u tijeku. Pričekajte ili kliknite Zaustavi prije izravnog kopiranja." } } } },
     "Direct Copy stop requested" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zatraženo zaustavljanje izravnog kopiranja" } } } },
     "Direct Copy cancellation requested. Check the destination for completed or incomplete files." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zatraženo je zaustavljanje izravnog kopiranja. Provjerite ima li na odredištu dovršenih ili nepotpunih datoteka." } } } },
     "Stopped" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zaustavljeno" } } } },
