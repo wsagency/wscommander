@@ -22,7 +22,8 @@ actor ListerImageDecoder {
         "public.jpeg", "public.png", "com.compuserve.gif", "public.heic", "public.heics", "public.heif",
         "public.tiff", "com.microsoft.bmp", "org.webmproject.webp", "com.microsoft.ico",
         "com.apple.icns", "public.avif", "public.avis", "public.jpeg-2000", "public.jpeg-xl",
-        "com.adobe.photoshop-image", "com.truevision.tga-image"
+        "com.adobe.photoshop-image", "com.truevision.tga-image", "com.ilm.openexr-image",
+        "public.pbm", "com.microsoft.dds"
     ]
 
     enum DecodeError: LocalizedError {
