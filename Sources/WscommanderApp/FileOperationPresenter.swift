@@ -154,7 +154,7 @@ private struct TrackedFileOperations: FileOperations {
 final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private struct OperationRow {
         let id: UUID
-        let title: String
+        var title: String
         var state: FileOperationQueueState = .queued
         var progress: FileOperationProgress
         var lastSpeedBytes: Int64 = 0
@@ -426,34 +426,73 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     func runUserTransfer(_ operation: PaneOperation, action: TransferDestinationSheet.Action, in window: NSWindow,
+                         prepare: ((PaneOperation) async throws -> PaneOperation)? = nil,
                          onStatus: @escaping (String) -> Void,
-                         completion: @escaping (PaneOperationReport, _ presentsSummary: Bool) -> Void) {
+                         completion: @escaping (PaneOperationReport, _ presentsSummary: Bool, _ directCopyDestination: PaneLocation?) -> Void) {
         guard !isTerminating, let paneQueue else { return }
-        if action == .queue {
-            onStatus(String(localized: "Transfer queued in Operations."))
-            enqueuePaneOperation(operation, in: window, reportsInOperations: true, completion: completion)
-            return
-        }
         ownerWindow = window
         let id = operation.id
-        addPaneRow(operation, phase: .foreground, completion: completion)
-        let progress = TransferProgressSheet(
-            directCopy: operation.directCopy != nil,
-            onCancel: { [weak self] in self?.cancelRow(id) },
-            onQueue: { [weak self] in self?.handoffForeground(id) }
-        )
-        progress.onDismissal = { [weak self] in self?.scheduleSheetPresentation() }
-        progress.update(FileOperationProgress(completedItems: 0, totalItems: operation.itemCount,
-                                              currentPath: nil, bytesCopied: 0), isActive: false)
-        let transfer = ForegroundTransfer(id: id, sheet: progress, onStatus: onStatus)
+        let isBackground = action == .queue
+        let didComplete: (PaneOperationReport, Bool) -> Void = { [weak self] report, presentsSummary in
+            let row = self?.rows.first { $0.id == id }
+            completion(report, presentsSummary, row?.isDirectCopy == true ? row?.destination : nil)
+        }
+        addPaneRow(operation, phase: isBackground ? .backgroundWaiting : .foreground,
+                   reportsInOperations: isBackground, completion: didComplete)
+        if isBackground { onStatus(String(localized: "Transfer queued in Operations.")) }
         enqueueSequencer.submit(id) { [weak self, weak window] in
             guard let self else { return }
             guard !isTerminating, let window else { forgetRemovedOperation(id); return }
+            // Reserve the slot before route lookup. Its result goes directly to this queue
+            // turn, ahead of later submissions and controls, under the original ID.
+            let prepared: PaneOperation
+            do {
+                prepared = try await prepare?(operation) ?? operation
+            } catch {
+                guard !isTerminating, let index = rows.firstIndex(where: { $0.id == id }) else {
+                    forgetRemovedOperation(id)
+                    return
+                }
+                rows[index].isDirectCopy = true
+                rows[index].title = Self.title(for: operation, directCopy: true)
+                let cancelled = rows[index].cancelRequested
+                let outcome: PaneOperationOutcome = cancelled ? .cancelled : .failed(error.localizedDescription)
+                completePaneRow(id, report: PaneOperationReport(items: operation.sources.map {
+                    .init(source: $0, destination: nil, outcome: outcome)
+                }, wasCancelled: cancelled))
+                return
+            }
+            guard !isTerminating, let index = rows.firstIndex(where: { $0.id == id }) else {
+                forgetRemovedOperation(id)
+                return
+            }
+            rows[index].isDirectCopy = prepared.directCopy != nil
+            rows[index].title = Self.title(for: prepared)
+            if rows[index].cancelRequested {
+                completePaneRow(id, report: PaneOperationReport(items: prepared.sources.map {
+                    .init(source: $0, destination: nil, outcome: .cancelled)
+                }, wasCancelled: true))
+                return
+            }
+            if isBackground {
+                _ = await paneQueue.enqueue(prepared, id: id)
+                startPaneMonitor()
+                return
+            }
+            let progress = TransferProgressSheet(
+                directCopy: prepared.directCopy != nil,
+                onCancel: { [weak self] in self?.cancelRow(id) },
+                onQueue: { [weak self] in self?.handoffForeground(id) }
+            )
+            progress.onDismissal = { [weak self] in self?.scheduleSheetPresentation() }
+            progress.update(FileOperationProgress(completedItems: 0, totalItems: prepared.itemCount,
+                                                  currentPath: nil, bytesCopied: 0), isActive: false)
+            let transfer = ForegroundTransfer(id: id, sheet: progress, onStatus: onStatus)
             if foreground == nil {
                 foreground = transfer
                 presentNextSheet()
             }
-            let result = await paneQueue.startForeground(operation)
+            let result = await paneQueue.startForeground(prepared)
             switch result {
             case .started:
                 startPaneMonitor()
@@ -485,11 +524,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                 queueOffers.append(QueueOffer(explanation: explanation) { [weak self, weak window] in
                     guard let self, let window else { return }
                     onStatus(String(localized: "Transfer queued in Operations."))
-                    self.enqueuePaneOperation(operation, in: window, reportsInOperations: true, completion: completion)
+                    self.enqueuePaneOperation(prepared, in: window, reportsInOperations: true, completion: didComplete)
                 })
                 scheduleSheetPresentation()
             case .ineligible:
-                completePaneRow(id, report: Self.unsupportedTransfer(operation))
+                completePaneRow(id, report: Self.unsupportedTransfer(prepared))
             case .stopped:
                 endForeground(id)
                 forgetRemovedOperation(id)
@@ -1472,7 +1511,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         return .completed
     }
 
-    private static func title(for operation: PaneOperation) -> String {
+    private static func title(for operation: PaneOperation, directCopy: Bool = false) -> String {
         let source = operation.sources.first.map {
             switch $0 {
             case .local(let url): url.lastPathComponent
@@ -1485,7 +1524,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
         switch operation.kind {
         case .copy:
-            let title = operation.directCopy == nil ? String(localized: "Copy") : String(localized: "Direct Copy (SMB)")
+            let title = directCopy || operation.directCopy != nil ? String(localized: "Direct Copy (SMB)") : String(localized: "Copy")
             return "\(title) \(source) → \(destination)"
         case .move: return "\(String(localized: "Move")) \(source) → \(destination)"
         case .rename: return "\(String(localized: "Rename")) \(source)"

@@ -591,6 +591,8 @@
     "Direct Copy (SMB) to %@\n" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Izravno kopiranje (SMB) u %@\n" } } } },
     "Check for completed or incomplete output at %@." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Provjerite ima li dovršenih ili nepotpunih stavki na putanji %@." } } } },
     "Could not read or prepare the Direct Copy route file." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nije moguće pročitati ili pripremiti datoteku s postavkama izravnog kopiranja." } } } },
+    "Could not use the configured Direct Copy route at %@." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nije moguće koristiti postavke izravnog kopiranja na putanji %@." } } } },
+    "Direct Copy stopped before this item was attempted." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Izravno kopiranje zaustavljeno je prije obrade ove stavke." } } } },
     "The bundled Direct Copy helper is missing." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nedostaje pomoćni program za izravno kopiranje." } } } },
     "Direct Copy keeps the original name. Choose a destination folder to use this route." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Izravno kopiranje zadržava izvorni naziv. Za izravno kopiranje odaberite odredišnu mapu." } } } },
     "Direct Copy requires selected items directly inside the source pane folder." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Za izravno kopiranje odaberite stavke koje su izravno u mapi izvornog okna." } } } },

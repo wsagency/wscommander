@@ -75,10 +75,12 @@ public final class UserCommandBarViewController: NSViewController {
         }
     }
 
-    var hasNoConfiguredDirectCopy: Bool { commandLoad == nil && Self.directCopyPaths(in: commands).isEmpty }
-
-    func configuredDirectCopyPaths() async -> [String] {
-        Self.directCopyPaths(in: await commandLoad?.value ?? commands)
+    func captureDirectCopyPaths() -> (() async -> [String])? {
+        if let commandLoad {
+            return { Self.directCopyPaths(in: await commandLoad.value) }
+        }
+        let paths = Self.directCopyPaths(in: commands)
+        return paths.isEmpty ? nil : { paths }
     }
 
     private static func directCopyPaths(in commands: UserCommands) -> [String] {

@@ -169,7 +169,7 @@ To create a named preset, use **Settings > Panels > New Theme…** and choose a 
 
 ## Direct Copy between mounted SMB shares
 
-Use **Direct Copy (SMB)** when the Mac hosting the source share already has the destination share mounted. It copies selected regular files from that Mac's local folder to its destination SMB mount. SSH carries the worker, control messages, and progress. File contents travel directly from the source Mac to the destination SMB server.
+Use **Direct Copy (SMB)** when the Mac hosting the source share already has the destination share mounted. F5 copies selected files and folders from that Mac's local folder to its destination SMB mount. SSH carries the worker, control messages, metadata fingerprints, and progress. File contents travel directly from the source Mac to the destination SMB server.
 
 1. Use a trusted, noninteractive SSH alias for the source Mac. Its host key must already be known, and both SMB shares must already be mounted in WS Commander. The source Mac needs a local directory that corresponds to the root of the source share and its own mount of the destination share.
 2. Save a route JSON file on the Mac running WS Commander, for example at `~/Library/Application Support/Wscommander/direct-copy.json`. Use the mount paths and the server and share names reported by `/sbin/mount -t smbfs` on each Mac. Omit any `account@` prefix. The two destination mounts can report different spellings of the same server.
@@ -188,14 +188,16 @@ Use **Direct Copy (SMB)** when the Mac hosting the source share already has the 
    }
    ```
 
-3. Show the button bar from **View > Show User Command Bar**, then choose **Edit buttons… > Add**. Use the title `Direct Copy`, choose the **Direct Copy (SMB)** action, and enter the JSON file path. Save the button. WS Commander sends its bundled worker over SSH for each run, so the source Mac uses its existing SSH account and stock macOS tools.
-4. Open the source and destination folders in opposite panes, select regular files directly inside the active source pane folder, and click the button. The output drawer shows the run and provides **Stop**. Either pane may show a subfolder of its configured mount. Direct Copy checks the configured share at each end and exits on a mismatch or an existing destination name.
+3. Show the button bar from **View > Show User Command Bar**, then choose **Edit buttons… > Add**. Choose the **Direct Copy (SMB)** action, enter the route JSON file path, and save the button. A previously configured Direct Copy button also enables F5 on its route.
+4. Open source and destination folders in opposite panes, select files or folders directly inside the source pane folder, and press **F5**. The transfer uses Direct Copy when the source and resolved destination match the configured route. The button starts the same operation using the opposite pane. Either pane may show a subfolder of its configured mount.
 
-The route's author must verify that `sourceMacFolder` exports the configured source share and that both destination share addresses refer to the same SMB share. Before copying, the source Mac checks that each selected file's size and modification time, at whole-second precision, match the mounted source. The check reads file metadata on the Mac running WS Commander.
+Direct Copy uses the transfer sheet and Operations window. **Queue (F2)** in the destination sheet submits it to the background queue. F2 from the progress sheet hands off an active copy, and a queued pause takes effect between top-level selected items. The progress display includes bytes written as the source Mac copies each item.
 
-Direct Copy copies file contents with the destination's default permissions. Use F5 for folders, symbolic links, or metadata preservation. Each file appears under its final name as it is written. If a copy fails, is stopped, or loses its SSH connection, an incomplete file can remain under that name. Completed files stay in place. Check the output and destination before retrying. Stop closes the local SSH session. The source worker stops when it detects the closed connection or missing control messages, after any pending filesystem call returns.
+Confirm that `sourceMacFolder` exports the configured source share and that the two destination share addresses refer to the same SMB share. Both Macs verify the configured mounts. The source Mac compares the selected names, types, file sizes, and whole-second modification times with the mounted selection, including entries inside folders. A matched route reports a failed connection or validation without relaying file contents. An unreadable or invalid route can block F5 between SMB locations until the configuration can be checked. F5 uses the regular copy when it can rule out a configured route for the selected paths. When **Verify copied files with SHA-256** is enabled, the source Mac checks the bytes written by reading the copy back from its NAS mount.
 
-Run `/usr/bin/perl Tests/wsc/test-direct-copy.pl` for the route, copy, and cancellation fixtures. The fixtures use temporary directories and open no SSH connections.
+Choose an existing destination folder. Direct Copy keeps names and includes nested and empty folders. It refuses symbolic links and special files. It copies file contents with the destination's default permissions. An existing destination name causes that copy to fail. A newly created folder must still be empty when the worker opens it. During the interval between SMB folder creation and that first observation, another client can substitute an empty folder that the worker cannot distinguish from the one it created. If a transfer stops or fails, completed items remain and the current file or folder can be incomplete. Check the destination before retrying.
+
+The bundled helper accepts `--verify-sha256` immediately before the route JSON path. Run `/usr/bin/perl Tests/wsc/test-direct-copy.pl` for the route, copy, and cancellation fixtures. The fixtures use temporary directories and open no SSH connections.
 
 ## Physical function keys
 

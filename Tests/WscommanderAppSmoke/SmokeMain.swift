@@ -292,14 +292,19 @@ enum WscommanderAppSmoke {
             // Most smoke flows use the direct transfer. FIFO scenarios open the destination sheet and press F2.
             smokeSettings.operations.confirmTransferDestination = requestedPhase == .transferDestination
                 || requestedPhase == .transferControls || requestedPhase == .transferHandoff
+            smokeSettings.operations.verifyCopiesWithChecksum = requestedPhase == .transferDestination
             try SettingsStore(url: appSupport.appendingPathComponent("settings.json")).save(smokeSettings)
 
 
             let appDelegate = AppDelegate()
             if requestedPhase == .transferDestination {
                 let route = home.appendingPathComponent("direct-copy.json")
-                let mounts = ["sourceMount": leftLocation.path, "destinationMount": rightLocation.path]
-                try JSONEncoder().encode(mounts).write(to: route)
+                try JSONSerialization.data(withJSONObject: [
+                    "schemaVersion": 1, "sshAlias": "source-mac", "sourceMount": leftLocation.path,
+                    "destinationMount": rightLocation.path, "sourceShare": "//source.local/Source",
+                    "destinationShare": "//nas.local/Destination", "sourceMacDestinationShare": "//nas.test/Destination",
+                    "sourceMacFolder": "/Users/test/Source", "sourceMacDestinationMount": "/Volumes/Destination"
+                ]).write(to: route)
                 let button = UserCommandEntry(id: directCopySmokeButtonID, title: "Direct Copy fixture", symbolName: "arrow.right",
                                               kind: .directSMBCopy(routePath: route.path))
                 try UserCommandsStore(url: appSupport.appendingPathComponent("usercommands.json"))
@@ -309,6 +314,7 @@ enum WscommanderAppSmoke {
                     use strict;
                     use warnings;
                     use File::Basename;
+                    die "Missing Direct Copy verification flag" unless shift @ARGV eq '--verify-sha256';
                     my ($route, $from, $to, $item) = @ARGV;
                     die "Missing Direct Copy fixture arguments" unless @ARGV == 4 && -f $route && -d $from && -f $item;
                     open(my $output, '>', "$to/" . basename($item)) or die $!;
@@ -2714,6 +2720,40 @@ private final class AppKitSmoke {
             throw smokeFailure("The configured button did not use the Direct Copy transfer operation.")
         }
         print("SMOKE ASSERT PASS: the configured Direct Copy button used the shared transfer operation")
+
+        let routeLookup = SmokeAsyncGate()
+        let earlierFolder = editedFolder.appendingPathComponent("ordered-first", isDirectory: true)
+        let laterFolder = editedFolder.appendingPathComponent("ordered-second", isDirectory: true)
+        for folder in [earlierFolder, laterFolder] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        let earlier = PaneOperation.copy([.local(source)], to: .local(earlierFolder))
+            .withSettings(.init(verifyCopiesWithChecksum: true))
+        let later = PaneOperation.copy([.local(source)], to: .local(laterFolder))
+        var preparing = false
+        var completionOrder: [UUID] = []
+        appDelegate.operationPresenter.runUserTransfer(earlier, action: .queue, in: mainWindow, prepare: { copy in
+            preparing = true
+            await routeLookup.wait()
+            guard copy.settings.verifyCopiesWithChecksum, copy.sources == earlier.sources, copy.destination == earlier.destination else {
+                throw self.smokeFailure("The reserved copy changed its submitted settings or endpoints.")
+            }
+            return copy
+        }, onStatus: { _ in }) { report, _, _ in
+            if report.succeeded { completionOrder.append(earlier.id) }
+        }
+        appDelegate.operationPresenter.run(later, in: mainWindow) { report in
+            if report.succeeded { completionOrder.append(later.id) }
+        }
+        defer { routeLookup.open() }
+        try await wait("the earlier copy to begin route lookup") { preparing }
+        guard completionOrder.isEmpty, !exists(laterFolder.appendingPathComponent(source.lastPathComponent)) else {
+            throw smokeFailure("A later transfer passed the reserved submission during route lookup.")
+        }
+        routeLookup.open()
+        try await wait("both sequenced transfers to complete") { completionOrder.count == 2 }
+        guard completionOrder == [earlier.id, later.id] else { throw smokeFailure("Transfers completed out of FIFO order.") }
+        print("SMOKE ASSERT PASS: asynchronous transfer preparation preserved settings, endpoints and shared queue order")
     }
     private func runTransferControlsSmoke() async throws {
         let fixtureNames = ["transfer-pane-cancel", "transfer-fifo-one", "transfer-fifo-two", "transfer-row-cancel",
