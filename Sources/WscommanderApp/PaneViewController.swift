@@ -935,12 +935,6 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func controlTextDidBeginEditing(_ notification: Notification) {
         onActivate?()
-        if notification.object as? NSTextField === pathField {
-            if case .local(let url) = navigation.location {
-                pathField.stringValue = url.path
-                pathField.setAccessibilityValue(pathField.stringValue)
-            }
-        }
     }
     func controlTextDidEndEditing(_ notification: Notification) {
         if notification.object as? NSTextField === pathField { updatePathDisplay() }

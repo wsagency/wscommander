@@ -16,6 +16,8 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
     private let availabilityProvider: AvailabilityProvider
     private var handlers: [CommandID: Handler] = [:]
     private var additionalValidators: [CommandID: AdditionalValidator] = [:]
+    // The inactive AppKit smoke supplies the window that would normally be key.
+    var menuKeyWindow: () -> NSWindow? = { NSApp.keyWindow }
 
     init(registry: CommandRegistry, settings: SettingsCoordinator,
          availabilityProvider: @escaping AvailabilityProvider) {
@@ -76,6 +78,16 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
 
     @objc func dispatchMenuItem(_ sender: NSMenuItem) { dispatchCommand(sender) }
 
+    @objc func dispatchEditMenuItem(_ sender: NSMenuItem) {
+        guard let editing = FocusedTextEditing(in: menuKeyWindow()) else {
+            dispatchMenuItem(sender)
+            return
+        }
+        if let id = sender.representedObject as? String, let action = TextEditAction(rawValue: id) {
+            editing.perform(action, sender: sender)
+        }
+    }
+
     @objc func dispatchCommand(_ sender: Any?) {
         if let item = sender as? NSMenuItem {
             if let invocation = item.representedObject as? CommandMenuInvocation {
@@ -99,10 +111,11 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
         } else {
             return false
         }
-        guard let definition = registry.command(id: id), handlers[id] != nil,
-              definition.availability.evaluate(availabilityProvider()).isAvailable,
-              additionalValidators[id]?() != false else { return false }
-        return true
+        if menuItem.action == #selector(dispatchEditMenuItem(_:)), let editing = FocusedTextEditing(in: menuKeyWindow()) {
+            guard let action = TextEditAction(rawValue: id.rawValue) else { return false }
+            return editing.canPerform(action)
+        }
+        return isAvailable(id)
     }
 
     func effectiveBindings(for id: CommandID) -> [KeyBinding] {
@@ -114,10 +127,101 @@ final class CommandDispatcher: NSObject, NSMenuItemValidation {
     @discardableResult
     func route(_ event: NSEvent, scope: BindingScope, sender: Any? = nil) -> Bool {
         guard let binding = AppKitKeyBindingAdapter.binding(for: event, scope: scope) else { return false }
+        let editing = FocusedTextEditing(in: event.window ?? menuKeyWindow())
+        if editing?.performKeyBinding(binding) == true { return true }
         for definition in registry.commands where effectiveBindings(for: definition.id).contains(binding) {
+            if editing != nil, TextEditAction.sharesEditMenuItem(with: definition.id) { continue }
             if invoke(definition.id, sender: sender ?? event) { return true }
         }
         return false
+    }
+}
+
+enum TextEditAction: String, CaseIterable {
+    case cut = "file.cutClipboard"
+    case copy = "file.copyClipboard"
+    case paste = "file.pasteClipboard"
+    case selectAll = "pane.selectAll"
+
+    var title: String {
+        switch self {
+        case .cut: String(localized: "Cut", comment: "Edit menu action for selected text.")
+        case .copy: String(localized: "Copy", comment: "Edit menu action for selected text.")
+        case .paste: String(localized: "Paste", comment: "Edit menu action for inserting text from the clipboard.")
+        case .selectAll: String(localized: "Select All", comment: "Edit menu action for selecting text.")
+        }
+    }
+
+    var key: KeyCode {
+        switch self {
+        case .cut: .character("x")
+        case .copy: .character("c")
+        case .paste: .character("v")
+        case .selectAll: .character("a")
+        }
+    }
+
+    var selector: Selector {
+        switch self {
+        case .cut: #selector(NSText.cut(_:))
+        case .copy: #selector(NSText.copy(_:))
+        case .paste: #selector(NSText.paste(_:))
+        case .selectAll: #selector(NSText.selectAll(_:))
+        }
+    }
+
+    static func sharesEditMenuItem(with id: CommandID) -> Bool {
+        Self(rawValue: id.rawValue) != nil || id == "file.pasteMove"
+    }
+}
+
+@MainActor
+struct FocusedTextEditing {
+    private let target: NSResponder?
+    private let isEditable: Bool
+
+    init?(in window: NSWindow?) {
+        let responder = window?.firstResponder
+        let editor = (responder as? NSText) ?? (responder as? NSTextField)?.currentEditor()
+        if let preview = (window as? ListerWindow)?.previewClipboardTarget?() {
+            target = preview
+            isEditable = false
+        } else if let editor, editor.isSelectable {
+            target = editor
+            isEditable = editor.isEditable
+        } else {
+            // The editor and Lister own these shortcuts even when focus is on a button.
+            guard window is TextEditorWindow || window is ListerWindow else { return nil }
+            target = nil
+            isEditable = false
+        }
+    }
+
+    func canPerform(_ action: TextEditAction) -> Bool {
+        guard let target, target.responds(to: action.selector),
+              isEditable || (action != .cut && action != .paste) else { return false }
+        if let hex = target as? ListerHexTableView, action == .copy { return hex.canCopyRows }
+        let item = NSMenuItem(title: "", action: action.selector, keyEquivalent: "")
+        return (target as? NSUserInterfaceValidations)?.validateUserInterfaceItem(item) ?? true
+    }
+
+    func perform(_ action: TextEditAction, sender: Any? = nil) {
+        guard canPerform(action) else { return }
+        _ = target?.tryToPerform(action.selector, with: sender)
+    }
+
+    func performKeyEquivalent(_ event: NSEvent) -> Bool {
+        guard event.type == .keyDown,
+              let binding = AppKitKeyBindingAdapter.binding(for: event, scope: .textEditing) else { return false }
+        return performKeyBinding(binding)
+    }
+
+    func performKeyBinding(_ binding: KeyBinding) -> Bool {
+        guard binding.modifiers == .command,
+              let action = TextEditAction.allCases.first(where: { $0.key == binding.key }) else { return false }
+        // A disabled action still belongs to the focused text. Never fall back to the pane.
+        perform(action)
+        return true
     }
 }
 

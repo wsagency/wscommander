@@ -35,7 +35,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var quickLookView: QLPreviewView?
     private var webView: WKWebView?
     private var webNavigation: WKNavigation?
-    private let hexTable = NSTableView()
+    private let hexTable = ListerHexTableView()
     private var inspection: ListerFile?
     private var pagedReader: PagedFileReader? { inspection?.reader }
     private var initialFormat: ListerFormat?
@@ -51,6 +51,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var renderGeneration = UUID()
     private var findGeneration = UUID()
     private var pageGeneration = UUID()
+    private var hexCopyGeneration = UUID()
     private var checksumGeneration = UUID()
     private var checksumResult: ChecksumResult?
     private var fileSummary = ""
@@ -107,6 +108,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             }
             return self?.commandDispatcher.route(event, scope: .lister) ?? false
         }
+        window.previewClipboardTarget = { [weak self] in self?.focusedClipboardPreview() }
         window.delegate = self
         buildInterface()
         configureRequest(initialFormat, selectionIsFromAutomation: selectionIsFromAutomation,
@@ -228,6 +230,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         hexTable.gridStyleMask = [.solidHorizontalGridLineMask]
         hexTable.dataSource = self
         hexTable.delegate = self
+        hexTable.copySelection = { [weak self] rows in self?.copyHexRows(rows) }
         hexTable.setAccessibilityIdentifier("inspector-hex-table")
         hexTable.setAccessibilityLabel(String(localized: "Hexadecimal file contents", comment: "Accessibility label for the Lister hexadecimal table."))
 
@@ -601,6 +604,41 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     func numberOfRows(in tableView: NSTableView) -> Int {
         guard tableView === hexTable, let size = pagedReader?.fileSize else { return 0 }
         return Int((size + 15) / 16)
+    }
+
+    private func focusedClipboardPreview() -> NSResponder? {
+        guard let responder = window?.firstResponder as? NSView else { return nil }
+        if responder === hexTable { return hexTable }
+        if let webView, responder === webView || responder.isDescendant(of: webView) { return webView }
+        return nil
+    }
+
+    private func copyHexRows(_ rows: IndexSet) {
+        guard let reader = pagedReader else { return }
+        let generation = renderGeneration
+        let request = UUID()
+        hexCopyGeneration = request
+        let changeCount = NSPasteboard.general.changeCount
+        Task.detached(priority: .userInitiated) { [weak self] in
+            var lines: [String] = []
+            for range in rows.rangeView {
+                let offset = UInt64(range.lowerBound) * 16
+                guard let data = try? reader.read(offset: offset, count: range.count * 16) else { return }
+                for index in stride(from: 0, to: data.count, by: 16) {
+                    let bytes = Data(data.dropFirst(index).prefix(16))
+                    lines.append(PagedFileReader.formatHexRow(bytes, offset: offset + UInt64(index)))
+                }
+            }
+            guard !lines.isEmpty else { return }
+            let text = lines.joined(separator: "\n")
+            await MainActor.run {
+                let pasteboard = NSPasteboard.general
+                guard let self, self.renderGeneration == generation, self.hexCopyGeneration == request,
+                      self.window?.isVisible == true, pasteboard.changeCount == changeCount else { return }
+                pasteboard.clearContents()
+                pasteboard.setString(text, forType: .string)
+            }
+        }
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
@@ -1084,8 +1122,9 @@ private struct ListerFile: Sendable {
 }
 
 @MainActor
-private final class ListerWindow: NSWindow {
+final class ListerWindow: NSWindow {
     var onKeyDown: ((NSEvent) -> Bool)?
+    var previewClipboardTarget: (() -> NSResponder?)?
 
     override func sendEvent(_ event: NSEvent) {
         if event.type == .keyDown, onKeyDown?(event) == true { return }
@@ -1094,6 +1133,19 @@ private final class ListerWindow: NSWindow {
 
     override func keyDown(with event: NSEvent) { super.keyDown(with: event) }
 }
+
+@MainActor
+final class ListerHexTableView: NSTableView {
+    // A selected row represents 16 bytes. Limit clipboard reads even after Select All on a large file.
+    var canCopyRows: Bool { (1...4_096).contains(numberOfSelectedRows) }
+    var copySelection: ((IndexSet) -> Void)?
+
+    @objc func copy(_ sender: Any?) {
+        guard canCopyRows else { return }
+        copySelection?(selectedRowIndexes)
+    }
+}
+
 private final class FileURLPreviewItem: NSObject, QLPreviewItem {
     let previewItemURL: URL?
     let previewItemTitle: String?

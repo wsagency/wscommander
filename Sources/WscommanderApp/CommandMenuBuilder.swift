@@ -2,12 +2,13 @@ import AppKit
 import WscommanderCore
 
 @MainActor
-final class CommandMenuBuilder {
+final class CommandMenuBuilder: NSObject, NSMenuDelegate {
 
     private let registry: CommandRegistry
     private let dispatcher: CommandDispatcher
     private let stateProvider: @MainActor (CommandID) -> NSControl.StateValue?
     private(set) var menuItems: [CommandID: [NSMenuItem]] = [:]
+    private var usesTextEditBindings = false
 
     init(registry: CommandRegistry, dispatcher: CommandDispatcher,
          stateProvider: @escaping @MainActor (CommandID) -> NSControl.StateValue? = { _ in nil }) {
@@ -18,10 +19,19 @@ final class CommandMenuBuilder {
 
     func buildMainMenu() -> NSMenu {
         menuItems.removeAll(keepingCapacity: true)
-        let mainMenu = NSMenu()
+        let mainMenu = CommandMainMenu()
+        mainMenu.routeKeyEquivalent = { [weak self] event in
+            guard let self else { return false }
+            let window = event.window ?? dispatcher.menuKeyWindow()
+            let editing = FocusedTextEditing(in: window)
+            refreshEditBindings(usesText: editing != nil)
+            // Resolve native keys before any registry menu item can match a custom binding.
+            return editing?.performKeyEquivalent(event) == true
+        }
         for title in BuiltInCommands.menuOrder {
             let rootItem = NSMenuItem()
             let submenu = NSMenu(title: Self.localizedMenuTitle(title))
+            if title == "Edit" { submenu.delegate = self }
             rootItem.submenu = submenu
             mainMenu.addItem(rootItem)
             addCommands(in: submenu, menuPath: [title])
@@ -30,6 +40,19 @@ final class CommandMenuBuilder {
         return mainMenu
     }
     func menuItem(for id: CommandID) -> NSMenuItem? { menuItems[id]?.first }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        refreshEditBindings(usesText: FocusedTextEditing(in: dispatcher.menuKeyWindow()) != nil)
+    }
+
+    private func refreshEditBindings(usesText: Bool) {
+        guard usesTextEditBindings != usesText else { return }
+        usesTextEditBindings = usesText
+        for (id, items) in menuItems where TextEditAction.sharesEditMenuItem(with: id) {
+            guard let definition = registry.command(id: id) else { continue }
+            for item in items { applyBindings(for: definition, to: item) }
+        }
+    }
 
     func refreshBindings() {
         for definition in registry.commands {
@@ -81,7 +104,10 @@ final class CommandMenuBuilder {
                 menuItems[definition.id, default: []].append(item)
                 addCommands(in: submenu, menuPath: definition.menuPath + [definition.titleKey])
             } else {
-                item = NSMenuItem(title: Self.localizedTitle(definition), action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
+                let action = TextEditAction.sharesEditMenuItem(with: definition.id)
+                    ? #selector(CommandDispatcher.dispatchEditMenuItem(_:))
+                    : #selector(CommandDispatcher.dispatchMenuItem(_:))
+                item = NSMenuItem(title: Self.localizedTitle(definition), action: action, keyEquivalent: "")
                 item.target = dispatcher
                 item.representedObject = definition.id.rawValue
                 item.toolTip = Self.localizedTitle(definition)
@@ -95,19 +121,28 @@ final class CommandMenuBuilder {
     private func applyBindings(for definition: CommandDefinition, to item: NSMenuItem) {
         if let state = stateProvider(definition.id) { item.state = state }
         item.isEnabled = definition.isMenuGroup || dispatcher.isAvailable(definition.id)
-        let effective = dispatcher.effectiveBindings(for: definition.id)
-        guard let binding = effective.first(where: { $0.scope == .application || $0.scope == .pane }),
-              let equivalent = AppKitKeyBindingAdapter.menuEquivalent(for: binding) else {
+        let isEditItem = item.action == #selector(CommandDispatcher.dispatchEditMenuItem(_:))
+        let useTextBinding = isEditItem && usesTextEditBindings
+        let textAction = useTextBinding ? TextEditAction(rawValue: definition.id.rawValue) : nil
+        let title = textAction?.title ?? Self.localizedTitle(definition)
+        if isEditItem { item.title = title }
+        let binding = useTextBinding ? textAction.map { KeyBinding(key: $0.key, modifiers: .command, scope: .textEditing) }
+            : dispatcher.effectiveBindings(for: definition.id).first { $0.scope == .application || $0.scope == .pane }
+        guard let binding, let equivalent = AppKitKeyBindingAdapter.menuEquivalent(for: binding) else {
             item.keyEquivalent = ""
             item.keyEquivalentModifierMask = []
-            item.toolTip = Self.localizedTitle(definition)
+            item.toolTip = title
             return
         }
-        item.keyEquivalent = equivalent.key
+        // AppKit matches a lowercase letter before Shift, even with Shift in the mask.
+        // Distinguish a customized ⇧⌘C from ⌘C when the latter is assigned to another command.
+        let shiftedKey = equivalent.key.uppercased()
+        item.keyEquivalent = isEditItem && equivalent.modifiers.contains(.shift) && shiftedKey.count == 1
+            ? shiftedKey : equivalent.key
         item.keyEquivalentModifierMask = equivalent.modifiers
         let shortcut = "\(Self.displayModifiers(equivalent.modifiers))\(Self.displayKey(binding.key))"
         item.toolTip = String.localizedStringWithFormat(
-            String(localized: "%1$@ (%2$@)"), Self.localizedTitle(definition), shortcut
+            String(localized: "%1$@ (%2$@)"), title, shortcut
         )
     }
 
@@ -164,5 +199,15 @@ final class CommandMenuBuilder {
         case .pageUp: String(localized: "Page Up", comment: "Key name in a keyboard shortcut.")
         case .pageDown: String(localized: "Page Down", comment: "Key name in a keyboard shortcut.")
         }
+    }
+}
+
+@MainActor
+private final class CommandMainMenu: NSMenu {
+    var routeKeyEquivalent: ((NSEvent) -> Bool)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if routeKeyEquivalent?(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
     }
 }
