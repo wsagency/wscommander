@@ -191,6 +191,7 @@ public struct DirectCopyPlan: Sendable {
             let verification = operation.settings.verifyCopiesWithChecksum ? ["--verify-sha256"] : []
             let arguments = cleanPerl + ["/usr/bin/perl", helper.path] + verification
                 + [routeFile.path, sourceFolder.path, destination.path]
+            let totalItems = sources.count
             var bytesCopied: Int64 = 0
             for (index, item) in sources.enumerated() {
                 failureIndex = index
@@ -211,11 +212,11 @@ public struct DirectCopyPlan: Sendable {
                 let target = destination.appendingPathComponent(source.lastPathComponent)
                 let previousBytes = bytesCopied
                 let counters = DirectCopyCounters { written, total in
-                    progress(FileOperationProgress(completedItems: index, totalItems: sources.count,
+                    progress(FileOperationProgress(completedItems: index, totalItems: totalItems,
                         currentPath: target.path, bytesCopied: FileOperationProgress.addingBytes(previousBytes, written),
-                        totalBytes: sources.count == 1 ? total : nil))
+                        totalBytes: totalItems == 1 ? total : nil))
                 }
-                progress(FileOperationProgress(completedItems: index, totalItems: sources.count,
+                progress(FileOperationProgress(completedItems: index, totalItems: totalItems,
                                                currentPath: target.path, bytesCopied: bytesCopied))
                 output = .local(target)
                 let result = try await CommandLineInterpreter.executeProgram(executable: "/usr/bin/env",
@@ -228,8 +229,8 @@ public struct DirectCopyPlan: Sendable {
                 let count = counters.latest
                 bytesCopied = FileOperationProgress.addingBytes(bytesCopied, count.written)
                 items.append(.init(source: operation.sources[index], destination: output, outcome: .completed))
-                progress(FileOperationProgress(completedItems: index + 1, totalItems: sources.count,
-                    currentPath: target.path, bytesCopied: bytesCopied, totalBytes: sources.count == 1 ? count.total : nil))
+                progress(FileOperationProgress(completedItems: index + 1, totalItems: totalItems,
+                    currentPath: target.path, bytesCopied: bytesCopied, totalBytes: totalItems == 1 ? count.total : nil))
             }
         } catch is CancellationError {
             for (offset, source) in operation.sources.dropFirst(items.count).enumerated() {
