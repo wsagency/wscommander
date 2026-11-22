@@ -1634,6 +1634,7 @@
     "Remote-to-remote copy is unsupported" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Kopiranje s udaljene na udaljenu lokaciju nije podržano" } } } },
     "Replacement was installed, but the previous destination could not be removed; it remains at %@." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zamjena je postavljena, ali prethodno odredište nije moguće ukloniti; ostaje na lokaciji %1$@." } } } },
     "Replacement was not committed; the existing destination was preserved: %@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zamjena nije primijenjena; postojeće odredište je sačuvano: %1$@" } } } },
+    "The previous destination could not be restored. Check the backup at %@." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prethodno odredište nije moguće vratiti. Provjerite sigurnosnu kopiju na lokaciji %1$@." } } } },
     "Restore Selection" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Vrati odabir" } } } },
     "Restoring Selection" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Vraćanje odabira" } } } },
     "Return marked files in the active or selected pane, or the cursor item when nothing is marked." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Vrati označene datoteke u aktivnom ili odabranom oknu ili stavku pod pokazivačem ako ništa nije označeno." } } } },

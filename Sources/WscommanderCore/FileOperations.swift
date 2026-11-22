@@ -924,7 +924,7 @@ public struct LocalFileOperations: FileOperations {
                     do {
                         try protectedLocations?.validate(source)
                         try withMoveParents(of: source, to: destination, rename: interactiveRename) { sourceParent, _ in
-                            try renameCaseOnly(source, to: destination, in: sourceParent)
+                            try renameCaseOnly(source, to: destination, in: sourceParent, interactive: interactiveRename)
                         }
                         transfer?.credit(EntryVersion(info: currentSource).transferPayloadSize)
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
@@ -1087,7 +1087,8 @@ public struct LocalFileOperations: FileOperations {
                         try confirmReplacement(of: destination)
                         let backup = try withMoveParents(of: source, to: destination, rename: interactiveRename) { from, to in
                             try moveReplacingDestination(source, sourceInfo: sourceInfo, to: destination,
-                                                         expected: replacedDestinationInfo, from: from, to: to)
+                                                         expected: replacedDestinationInfo, from: from, to: to,
+                                                         interactive: interactiveRename)
                         }
                         transfer?.credit(payloadSize)
                         if let backup {
@@ -1101,8 +1102,16 @@ public struct LocalFileOperations: FileOperations {
                     }
                     // Coordinating an iCloud source can take long: the permission is asked again after it.
                     try OperationAuthority.current?.requireFileChanges()
-                    let renameError = try withMoveParents(of: source, to: destination, rename: interactiveRename) { from, to in
-                        renameExclusive(source, to: destination, in: from, toDirectory: to) == 0 ? 0 : errno
+                    let renameError: Int32 = try withMoveParents(of: source, to: destination, rename: interactiveRename) { from, to in
+                        let code = exclusiveMoveError(source, to: destination, from: from, to: to, interactive: interactiveRename)
+                        if let from, let interactiveRename, interactiveRename.localVersion?.isRegularFile == true,
+                           canRetryRenameOnSMB(code, in: from) {
+                            try renameUsingSMBReservation(source, to: destination, in: from) {
+                                try requireSMBRenameSource(source, in: from, selection: interactiveRename)
+                            }
+                            return 0
+                        }
+                        return code
                     }
                     if renameError == 0 {
                         transfer?.credit(payloadSize)
@@ -1200,6 +1209,9 @@ public struct LocalFileOperations: FileOperations {
             return await askAgain()
         } catch OperationFailure.answerWithdrawn {
             return await askAgain(becauseItChanged: false)
+        } catch OperationFailure.stagedFileKept(let reason, let leftover) where interactiveRename != nil {
+            let error = OperationFailure.stagedFileKept(reason, leftover)
+            return FileOperationItemResult(source: item.source, destination: item.destination, outcome: .failed(error.localizedDescription))
         } catch {
             let error = afterRepeatedQuestions(error, askedAgain: askedAgain)
             let message: String
@@ -1521,11 +1533,16 @@ public struct LocalFileOperations: FileOperations {
     /// item the conflict decision was about (`sourceInfo`), whatever its path came to name while
     /// the decision was pending; otherwise it is moved back and nothing is replaced.
     private func moveReplacingDestination(_ source: URL, sourceInfo: stat?, to destination: URL,
-                                         expected: stat?, from sourceParent: Int32?, to destinationParent: Int32?) throws -> URL? {
+                                         expected: stat?, from sourceParent: Int32?, to destinationParent: Int32?,
+                                         interactive: InteractiveRenameSource?) throws -> URL? {
         let staged = stagingSibling(for: destination)
-        guard renameExclusive(source, to: staged, in: sourceParent, toDirectory: destinationParent) == 0 else {
-            throw CorePOSIXError(code: errno, path: source.path)
+        let code = exclusiveMoveError(source, to: staged, from: sourceParent, to: destinationParent, interactive: interactive)
+        if let sourceParent, let interactive, let expected, interactive.localVersion?.isRegularFile == true,
+           EntryVersion(info: expected).isRegularFile, canRetryRenameOnSMB(code, in: sourceParent) {
+            return try replaceUsingSMBReservation(source, to: destination, expected: expected,
+                                                  in: sourceParent, selection: interactive)
         }
+        guard code == 0 else { throw CorePOSIXError(code: code, path: source.path) }
         // What the rename moved; only that entry is put in place, or given its name back.
         let moved = (try? fileStat(staged, in: destinationParent)).map(StagedEntry.Identity.init)
         do {
@@ -2192,9 +2209,21 @@ public struct LocalFileOperations: FileOperations {
         return pathIsAtOrBelow(destinationPath, root: sourceRoot, caseSensitive: capabilities.isCaseSensitive(at: source))
     }
 
-    private func renameCaseOnly(_ source: URL, to destination: URL, in directory: Int32? = nil) throws {
+    private func renameCaseOnly(_ source: URL, to destination: URL, in directory: Int32? = nil,
+                                interactive: InteractiveRenameSource?) throws {
         let temporary = source.deletingLastPathComponent().appendingPathComponent(".wscommander-rename-\(UUID().uuidString)")
-        guard renameExclusive(source, to: temporary, in: directory) == 0 else { throw CorePOSIXError(code: errno, path: source.path) }
+        let code = exclusiveMoveError(source, to: temporary, from: directory, to: directory, interactive: interactive)
+        if let directory, let interactive, canRetryRenameOnSMB(code, in: directory) {
+            try requireSMBRenameSource(source, in: directory, selection: interactive)
+            guard let expected = interactive.localVersion,
+                  let alias = try? fileStat(destination, in: directory), expected.matches(EntryVersion(info: alias)) else {
+                throw InteractiveRenameError.destinationChanged
+            }
+            let error = Self.interactiveRenameSystem.rename(directory, source.lastPathComponent, destination.lastPathComponent, 0)
+            guard error == 0 else { throw CorePOSIXError(code: error, path: destination.path) }
+            return
+        }
+        guard code == 0 else { throw CorePOSIXError(code: code, path: source.path) }
         let moved = (try? fileStat(temporary, in: directory)).map(StagedEntry.Identity.init)
         guard renameExclusive(temporary, to: destination, in: directory) != 0 else { return }
         let destinationError = errno
@@ -2207,6 +2236,136 @@ public struct LocalFileOperations: FileOperations {
             )
         }
         throw CorePOSIXError(code: destinationError, path: destination.path)
+    }
+
+    struct InteractiveRenameSystem: Sendable {
+        let isSMB: @Sendable (Int32) -> Bool
+        /// Returns zero on success or an errno on failure.
+        let rename: @Sendable (Int32, String, String, UInt32) -> Int32
+
+        static let darwin = Self(isSMB: { directory in
+            var mount = statfs()
+            guard Darwin.fstatfs(directory, &mount) == 0 else { return false }
+            return withUnsafeBytes(of: mount.f_fstypename) {
+                String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) == "smbfs"
+            }
+        }, rename: { directory, source, target, flags in
+            let result = flags == 0
+                ? Darwin.renameat(directory, source, directory, target)
+                : Darwin.renameatx_np(directory, source, directory, target, flags)
+            return result == 0 ? 0 : errno
+        })
+    }
+
+    @TaskLocal static var interactiveRenameSystem = InteractiveRenameSystem.darwin
+
+    private func exclusiveMoveError(_ source: URL, to destination: URL, from: Int32?, to: Int32?,
+                                    interactive: InteractiveRenameSource?) -> Int32 {
+        if interactive != nil, let from, from == to {
+            return Self.interactiveRenameSystem.rename(from, source.lastPathComponent, destination.lastPathComponent, UInt32(RENAME_EXCL))
+        }
+        return renameExclusive(source, to: destination, in: from, toDirectory: to) == 0 ? 0 : errno
+    }
+
+    private func canRetryRenameOnSMB(_ error: Int32, in directory: Int32) -> Bool {
+        guard error == ENOTSUP || error == EOPNOTSUPP,
+              OperationAuthority.current == nil, protectedLocations == nil else { return false }
+        return Self.interactiveRenameSystem.isSMB(directory)
+    }
+
+    private func requireSMBRenameSource(_ source: URL, in directory: Int32, selection: InteractiveRenameSource) throws {
+        try Task.checkCancellation()
+        guard let expected = selection.localVersion, let current = try? fileStat(source, in: directory),
+              expected.matches(EntryVersion(info: current)) else { throw InteractiveRenameError.sourceChanged }
+    }
+
+    /// SMB's native replacement can remove its target before the server rename fails. Move the
+    /// approved occupant aside first, then publish to a reservation. If publication fails, the
+    /// old item can only go back to a name we can still reserve.
+    private func replaceUsingSMBReservation(_ source: URL, to destination: URL, expected: stat,
+                                            in directory: Int32, selection: InteractiveRenameSource) throws -> URL? {
+        // smbfs changes the server's Hidden attribute when a rename adds or drops a leading dot.
+        let prefix = destination.lastPathComponent.hasPrefix(".") ? "." : ""
+        let backup = destination.deletingLastPathComponent()
+            .appendingPathComponent("\(prefix)wscommander-rename-backup-\(UUID().uuidString)")
+        try renameUsingSMBReservation(destination, to: backup, in: directory) {
+            try requireSMBRenameSource(source, in: directory, selection: selection)
+            guard let occupant = try? fileStat(destination, in: directory), sameContentVersion(occupant, expected) else {
+                throw OperationFailure.destinationChanged(destination.path)
+            }
+        }
+        guard let saved = try? fileStat(backup, in: directory), sameIdentity(saved, expected) else {
+            throw OperationFailure.stagedFileKept(nil, StagedEntry.kept(at: backup.path))
+        }
+        do {
+            // Renaming can change ctime even without changing the file. Track its new version
+            // for cleanup, and keep any update that slipped in while it was being set aside.
+            var comparable = saved
+            comparable.st_ctimespec = expected.st_ctimespec
+            guard sameContentVersion(comparable, expected), saved.st_mode == expected.st_mode, saved.st_flags == expected.st_flags else {
+                throw OperationFailure.destinationChanged(destination.path)
+            }
+            try renameUsingSMBReservation(source, to: destination, in: directory) {
+                try requireSMBRenameSource(source, in: directory, selection: selection)
+            }
+        } catch {
+            do {
+                try renameUsingSMBReservation(backup, to: destination, in: directory) {
+                    guard let current = try? fileStat(backup, in: directory), sameContentVersion(current, saved) else {
+                        throw OperationFailure.stagedEntryChanged
+                    }
+                }
+            } catch let restoreError {
+                throw OperationFailure.stagedFileKept(
+                    "\(error.localizedDescription) \(restoreError.localizedDescription)",
+                    String(localized: "The previous destination could not be restored. Check the backup at \(backup.path).", bundle: .main, comment: "SMB rename rollback failure. The placeholder is the backup's full path.")
+                )
+            }
+            throw error
+        }
+        guard let current = try? fileStat(backup, in: directory), sameContentVersion(current, saved),
+              Darwin.unlinkat(directory, backup.lastPathComponent, 0) == 0 else { return backup }
+        return nil
+    }
+
+    /// Claim a free name with an exclusive create, then let SMB replace only that reservation.
+    /// Darwin has no public compare-and-rename call for smbfs. Like the source identity check,
+    /// the reservation check and rename are separate syscalls.
+    private func renameUsingSMBReservation(_ source: URL, to destination: URL, in directory: Int32,
+                                          validateSource: () throws -> Void) throws {
+        let name = destination.lastPathComponent
+        let descriptor = Darwin.openat(directory, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
+        defer { _ = Darwin.close(descriptor) }
+        var reservation = stat()
+        guard Darwin.fstat(descriptor, &reservation) == 0 else {
+            let error = CorePOSIXError(code: errno, path: destination.path)
+            throw OperationFailure.stagedFileKept(error.localizedDescription, StagedEntry.kept(at: destination.path))
+        }
+        do {
+            try validateSource()
+            guard let current = try? fileStat(destination, in: directory), sameContentVersion(current, reservation) else {
+                throw InteractiveRenameError.destinationChanged
+            }
+            let error = Self.interactiveRenameSystem.rename(directory, source.lastPathComponent, name, 0)
+            guard error == 0 else { throw CorePOSIXError(code: error, path: destination.path) }
+        } catch let renameError {
+            // smbfs may already have removed the empty reservation. Remove it only while it
+            // still has the version we created, leaving any competing entry in place.
+            let current: stat
+            do { current = try fileStat(destination, in: directory) }
+            catch let lookup as CorePOSIXError where lookup.code == ENOENT { throw renameError }
+            catch {
+                throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
+            }
+            guard sameContentVersion(current, reservation) else {
+                throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
+            }
+            guard Darwin.unlinkat(directory, name, 0) == 0 || errno == ENOENT else {
+                throw OperationFailure.stagedFileKept(renameError.localizedDescription, Self.stagedFileRemains(at: destination.path))
+            }
+            throw renameError
+        }
     }
 
     private func renameExclusive(_ source: URL, to destination: URL, in directory: Int32? = nil,
