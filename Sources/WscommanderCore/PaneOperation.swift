@@ -1113,40 +1113,48 @@ public struct PaneFileOperations: Sendable {
                           }, archiveRewrite: rewrite)
     }
 
-    /// The archive file whose entries an operation read: device, inode, size, and modification
-    /// and change times. A plan, and any conflict decision behind it, holds for that version
-    /// only. The change time is what shows an archive rewritten in place, through the same
-    /// inode, with a file of the same size and its modification time put back: writing to a
-    /// file and setting its times both advance it, and it cannot be set.
+    /// The archive whose entries an operation read, and the parent holding its directory entry.
+    /// A parent alias can lead to a different link to the same file. The change time also
+    /// catches an in-place rewrite that keeps the same size and restores the modification time.
     private struct ArchiveVersion: Sendable, Equatable {
-        let device: dev_t
-        let inode: ino_t
+        let parent: StagedEntry.Identity
+        let identity: StagedEntry.Identity
         let size: off_t
         let modified: [Int]
         let changed: [Int]
 
-        init(of url: URL, followingLinks: Bool = true) throws {
+        init(of url: URL) throws {
+            self = try Self.withParent(of: url) { try Self(of: url, in: $0) }
+        }
+
+        init(of url: URL, in directory: Int32, followingLinks: Bool = true) throws {
             var info = stat()
-            let status = url.withUnsafeFileSystemRepresentation { path in
-                path.map { followingLinks ? stat($0, &info) : lstat($0, &info) } ?? -1
-            }
-            guard status == 0 else {
+            guard let parent = StagedEntry.identity(of: directory),
+                  url.lastPathComponent.withCString({
+                      fstatat(directory, $0, &info, followingLinks ? 0 : AT_SYMLINK_NOFOLLOW)
+                  }) == 0 else {
                 throw CorePOSIXError(code: errno, path: url.path)
             }
-            device = info.st_dev
-            inode = info.st_ino
+            self.parent = parent
+            identity = StagedEntry.Identity(info)
             size = info.st_size
             modified = [info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec]
             changed = [info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec]
         }
 
-        func hasIdentity(_ identity: StagedEntry.Identity?) -> Bool {
-            device == identity?.device && inode == identity?.inode
+        static func withParent<T>(of archive: URL, _ body: (Int32) throws -> T) throws -> T {
+            let parent = archive.deletingLastPathComponent()
+            let directory = parent.withUnsafeFileSystemRepresentation { path in
+                path.map { open($0, O_EXEC | O_DIRECTORY | O_CLOEXEC) } ?? -1
+            }
+            guard directory >= 0 else { throw CorePOSIXError(code: errno, path: parent.path) }
+            defer { _ = close(directory) }
+            return try body(directory)
         }
 
         /// Rename can change ctime. The published data must still be the staged file's data.
         func matchesPublication(of staged: Self) -> Bool {
-            device == staged.device && inode == staged.inode && size == staged.size && modified == staged.modified
+            parent == staged.parent && identity == staged.identity && size == staged.size && modified == staged.modified
         }
     }
 
@@ -1171,9 +1179,11 @@ public struct PaneFileOperations: Sendable {
         isRequestedRemoval: Bool = false,
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void = { _, _, _ in }
     ) async throws -> ArchiveRewrite {
-        func requireUnchanged() throws {
+        func requireUnchanged(in directory: Int32? = nil) throws {
             if isRequestedRemoval { try OperationAuthority.current?.requireRemoval() } else { try OperationAuthority.current?.requireFileChanges() }
-            guard (try? ArchiveVersion(of: archiveURL)) == version else { throw Self.archiveChanged(archiveURL) }
+            let current = if let directory { try? ArchiveVersion(of: archiveURL, in: directory) }
+                          else { try? ArchiveVersion(of: archiveURL) }
+            guard current == version else { throw Self.archiveChanged(archiveURL) }
         }
         try requireUnchanged()
         guard let backend = try await ArchiveDirectoryCache().writableBackend(at: archiveURL), backend.isWritable else {
@@ -1190,8 +1200,9 @@ public struct PaneFileOperations: Sendable {
         let automated = PathWritingTool.isAutomated
         let rewriteTask = Task.detached(priority: .userInitiated) {
             try PathWritingTool.$startedByAutomation.withValue(automated) {
-                try backend.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
-                                    plan: plan, progress: progress)
+                guard (try? ArchiveVersion(of: archiveURL)) == version else { throw Self.archiveChanged(archiveURL) }
+                return try backend.rewrite(archiveURL: archiveURL, format: format, at: stagedURL,
+                                           plan: plan, progress: progress)
             }
         }
         /// The rewritten archive as it was created; only that file is published or removed.
@@ -1213,22 +1224,21 @@ public struct PaneFileOperations: Sendable {
                 do { try OperationAuthority.confirmReplacement(of: OperationAuthority.key(for: entry)) }
                 catch is OperationAuthority.AnswerWithdrawn { throw OperationAuthority.Revoked() }
             }
-            try requireUnchanged()
-            // What took the staged name meanwhile is not put in the archive's place.
-            guard let staged, let preparedVersion = try? ArchiveVersion(of: stagedURL, followingLinks: false),
-                  preparedVersion.hasIdentity(staged) else {
-                throw LocalFileOperations.stagedEntryChanged
-            }
-            let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
-                archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
-                    guard let sourcePath, let destinationPath else { return Int32(-1) }
-                    return renamex_np(sourcePath, destinationPath, 0)
+            return try ArchiveVersion.withParent(of: archiveURL) { directory in
+                try requireUnchanged(in: directory)
+                // Check, replace and read back through the same parent.
+                guard let staged, let prepared = try? ArchiveVersion(of: stagedURL, in: directory, followingLinks: false),
+                      prepared.identity == staged else { throw LocalFileOperations.stagedEntryChanged }
+                let status = stagedURL.lastPathComponent.withCString { sourceName in
+                    archiveURL.lastPathComponent.withCString { destinationName in
+                        renameatx_np(directory, sourceName, directory, destinationName, 0)
+                    }
                 }
+                guard status == 0 else { throw CorePOSIXError(code: errno, path: archiveURL.path) }
+                let published = try? ArchiveVersion(of: archiveURL, in: directory, followingLinks: false)
+                let committed = published.flatMap { $0.matchesPublication(of: prepared) ? $0 : nil }
+                return ArchiveRewrite(skippedSymlinks: result.skippedSymlinks, committedVersion: committed)
             }
-            guard status == 0 else { throw CorePOSIXError(code: errno, path: archiveURL.path) }
-            let published = try? ArchiveVersion(of: archiveURL, followingLinks: false)
-            let committed = published.flatMap { $0.matchesPublication(of: preparedVersion) ? $0 : nil }
-            return ArchiveRewrite(skippedSymlinks: result.skippedSymlinks, committedVersion: committed)
         } catch {
             throw LocalFileOperations.discarding(stagedURL, created: staged, after: error)
         }
