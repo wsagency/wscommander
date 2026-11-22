@@ -604,10 +604,14 @@ public struct PaneFileOperations: Sendable {
                 // Keep Both names avoid every name this batch writes, even though each item is a separate engine call.
                 let targetName = operation.kind == .extractFromArchive ? nil : operation.name
                 let batchNames = targetName.map { Set([$0]) } ?? Set(operation.sources.compactMap { source -> String? in
-                    if case .local(let url) = source { url.lastPathComponent } else { nil }
+                    switch source {
+                    case .local(let url): url.lastPathComponent
+                    case .archive(_, let path), .remote(_, let path):
+                        path.isEmpty ? nil : (path as NSString).lastPathComponent
+                    }
                 })
                 let checks = beforeTransferItem != nil
-                    ? TransferSourceChecks(sources: operation.sources, local: localEngine) : nil
+                    ? TransferPathChecks(sources: operation.sources, destination: destination, local: localEngine) : nil
                 var archiveVersions = checks?.archives ?? [:]
                 let remoteSources = checks != nil
                     ? try await remoteSourceListings(in: Self.remoteParents(of: operation.sources[...]), whenAvailable: true) : [:]
@@ -621,10 +625,19 @@ public struct PaneFileOperations: Sendable {
                     try Task.checkCancellation()
                     try authority?.requireFileChanges()
                     if let checks {
+                        if case .local(let folder) = destination {
+                            guard let expected = checks.localDestination,
+                                  let current = try? localEngine.directoryVersion(at: folder),
+                                  expected.matchesIdentity(current) else {
+                                throw PaneOperationFailure.failed(String(localized: "The destination folder changed during the transfer: \(folder.path)", bundle: .main, comment: "Transfer error when the selected destination path leads to a different folder."))
+                            }
+                        }
                         switch source {
                         case .local(let url):
-                            guard let expected = checks.local[url], let current = try localEngine.entryVersion(at: url),
-                                  expected.matchesIdentity(current) else { throw PaneOperationFailure.failed(Self.sourceChanged(url.path)) }
+                            guard let expected = checks.local[url], let current = try? localEngine.entryAndParent(at: url),
+                                  expected.parent == current.parent, expected.version.matchesIdentity(current.version) else {
+                                throw PaneOperationFailure.failed(Self.sourceChanged(url.path))
+                            }
                         case .archive(let url, _):
                             guard let expected = archiveVersions[url], try ArchiveVersion(of: url) == expected else {
                                 throw Self.archiveChanged(url)
@@ -632,9 +645,11 @@ public struct PaneFileOperations: Sendable {
                         case .remote(let id, let path):
                             let parent = Self.remoteParent(id, path)
                             let name = (path as NSString).lastPathComponent
-                            if let resumedRemoteSources, let expected = remoteSources[parent]?[name],
-                               resumedRemoteSources[parent]?[name] != expected {
-                                throw PaneOperationFailure.failed(Self.sourceChanged(path))
+                            if let before = remoteSources[parent] {
+                                guard let expected = before[name],
+                                      resumedRemoteSources == nil || resumedRemoteSources?[parent]?[name] == expected else {
+                                    throw PaneOperationFailure.failed(Self.sourceChanged(path))
+                                }
                             }
                         }
                     }
@@ -1339,7 +1354,8 @@ public struct PaneFileOperations: Sendable {
                 let op: FileOperation = move ? .move(sources: stagedSources, destinationDirectory: folder)
                     : .copy(sources: stagedSources, destinationDirectory: folder)
                 // Only what the extraction put in the folder goes to the destination.
-                let delivery: any FileOperations = (localOperations as? LocalFileOperations)?.delivering(from: extraction) ?? localOperations
+                let delivery: any FileOperations = (localOperations as? LocalFileOperations)?
+                    .reservingNames(batchNames).delivering(from: extraction) ?? localOperations
                 let report = await delivery.perform(op, resolveConflict: { fileConflict in
                     await conflict(PaneFileConflict(fileConflict))
                 }, progress: { progress(UInt64(max(0, $0.bytesCopied))) })
@@ -1348,7 +1364,8 @@ public struct PaneFileOperations: Sendable {
                 let fullyTransferred = !move || !stagedSources.contains {
                     (try? FileManager.default.attributesOfItem(atPath: $0.path)) != nil
                 }
-                return CopyResult(reference: .local(target), skipped: skipped, fullyTransferred: fullyTransferred,
+                let published = path.isEmpty ? folder : report.items.first?.destination ?? target
+                return CopyResult(reference: .local(published), skipped: skipped, fullyTransferred: fullyTransferred,
                                   removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) })
             }
         case (.archive(let archiveURL, let path), .remote(let id, let remotePath)):
@@ -1499,14 +1516,20 @@ public struct PaneFileOperations: Sendable {
         return try await fileSystem.list(path: (path as NSString).deletingLastPathComponent).first { $0.name == name }
     }
 
-    private struct TransferSourceChecks {
-        var local: [URL: LocalFileOperations.EntryVersion] = [:]
+    private struct TransferPathChecks {
+        var local: [URL: (version: LocalFileOperations.EntryVersion, parent: StagedEntry.Identity)] = [:]
         var archives: [URL: ArchiveVersion] = [:]
+        let localDestination: LocalFileOperations.EntryVersion?
 
-        init(sources: [PaneEntryReference], local: LocalFileOperations) {
+        init(sources: [PaneEntryReference], destination: PaneLocation, local: LocalFileOperations) {
+            if case .local(let folder) = destination {
+                localDestination = try? local.directoryVersion(at: folder)
+            } else {
+                localDestination = nil
+            }
             for source in sources {
                 switch source {
-                case .local(let url): self.local[url] = try? local.entryVersion(at: url)
+                case .local(let url): self.local[url] = try? local.entryAndParent(at: url)
                 case .archive(let url, _):
                     if archives[url] == nil { archives[url] = try? ArchiveVersion(of: url) }
                 case .remote: break

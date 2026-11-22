@@ -14,7 +14,7 @@ public struct InteractiveRenameSource: Sendable {
         self.entry = entry
         switch entry.reference {
         case .local(let url):
-            let (version, parent) = try LocalFileOperations().interactiveRenameSnapshot(at: url)
+            let (version, parent) = try LocalFileOperations().entryAndParent(at: url)
             localVersion = version
             localParent = parent
         case .archive(let url, _):
@@ -113,7 +113,9 @@ enum AdmittedOperation: Sendable {
                 StagingAccess(in: $0.deletingLastPathComponent(), prefix: ".wscommander-")
             })
             if locations.contains(where: { if case .archive = $0 { true } else { false } }) || !remoteProfiles.isEmpty {
-                staging.insert(StagingAccess(in: FileManager.default.temporaryDirectory, prefix: "wscommander-"))
+                let temporaryDirectory = FileManager.default.temporaryDirectory
+                staging.insert(StagingAccess(in: temporaryDirectory, prefix: "wscommander-"))
+                staging.insert(StagingAccess(in: temporaryDirectory, prefix: StagedEntry.Workshop.namePrefix))
             }
             self.staging = Array(staging)
         }
