@@ -485,10 +485,19 @@ sub verify_file_sha256 {
     my ($destination, $entry, $check) = @_;
     my ($name, $output, $label) = @$entry{qw(name output label)};
     $check->();
+    enter_bound_directory($destination);
+    my @path = Time::HiRes::lstat($name);
+    fail("Destination changed before SHA-256 verification: $label")
+        unless same_identity($output, \@path) && $path[7] == $output->[7];
     sysopen(my $file, $name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         or fail("Cannot open destination for SHA-256 verification: $label: $!");
+    # SMB can publish the writer's final timestamps on reopen. Bind the refreshed
+    # pathname and descriptor to the original file, then track each view separately.
+    my @opened = Time::HiRes::stat($file);
+    @path = Time::HiRes::lstat($name);
     fail("Destination changed before SHA-256 verification: $label")
-        unless same_version($output, [Time::HiRes::stat($file)]);
+        unless same_identity($output, \@opened) && $opened[7] == $output->[7]
+        && same_identity($output, \@path) && $path[7] == $output->[7];
     my $sha = Digest::SHA->new(256);
     my $bytes = 0;
     while (1) {
@@ -505,9 +514,10 @@ sub verify_file_sha256 {
         unless $bytes == $output->[7] && $sha->hexdigest eq $entry->{sha256};
     enter_bound_directory($destination);
     fail("Destination changed during SHA-256 verification: $label")
-        unless same_version($output, [Time::HiRes::stat($file)]) && same_version($output, [Time::HiRes::lstat($name)]);
+        unless same_version(\@opened, [Time::HiRes::stat($file)]) && same_version(\@path, [Time::HiRes::lstat($name)]);
     close($file) or fail("Cannot close destination after SHA-256 verification: $label: $!");
     $check->();
+    $entry->{output} = \@path;
 }
 
 sub verify_output {
@@ -517,7 +527,6 @@ sub verify_output {
     for my $entry (@$entries) {
         $check->();
         my ($name, $output, $label) = @$entry{qw(name output label)};
-        my @info = Time::HiRes::lstat($name);
         if ($entry->{children}) {
             my $folder = bind_directory($destination, $name, $output);
             enter_bound_directory($folder);
@@ -525,9 +534,10 @@ sub verify_output {
             fail("Destination folder changed during copy: $label") unless @contents == @{$entry->{children}};
             verify_output($folder, $entry->{children}, $check, $verify);
             enter_bound_directory($destination);
+        } elsif ($verify) {
+            verify_file_sha256($destination, $entry, $check);
         } else {
-            fail("Destination changed during copy: $label") unless same_version($output, \@info);
-            verify_file_sha256($destination, $entry, $check) if $verify;
+            fail("Destination changed during copy: $label") unless same_version($output, [Time::HiRes::lstat($name)]);
         }
     }
     enter_bound_directory($destination);

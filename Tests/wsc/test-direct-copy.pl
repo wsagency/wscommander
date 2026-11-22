@@ -352,11 +352,67 @@ sub capture_output {
         is(read_file("$nested/$name", length($corrupt)), $corrupt, 'readback failure reports output without modifying it');
     }
 
+    my $original_verify = \&verify_file_sha256;
+    {
+        my $name = 'sha-delayed-timestamps';
+        write_bytes("$source/$name", 'stable bytes');
+        my $expected = selection($name);
+        my $original_stat = \&Time::HiRes::stat;
+        my $original_lstat = \&Time::HiRes::lstat;
+        my $refreshed;
+        local *main::verify_file_sha256 = sub {
+            $refreshed = $_[1]{output};
+            return $original_verify->(@_);
+        };
+        # Simulate delayed publication of the writer's timestamps and the
+        # read handle reporting slightly different timestamps for the same inode.
+        local *Time::HiRes::lstat = sub {
+            my @info = $original_lstat->(@_);
+            if ($refreshed && same_identity($refreshed, \@info)) {
+                $_ += 0.5 for @info[9, 10];
+            }
+            return @info;
+        };
+        local *Time::HiRes::stat = sub {
+            my @info = $original_stat->(@_);
+            if ($refreshed && same_identity($refreshed, \@info)) {
+                $_ += 0.75 for @info[9, 10];
+            }
+            return @info;
+        };
+        my $output = capture_output(sub {
+            with_lease(sub { worker('--verify-sha256', $source, $source, $destination, $nested, $worker_share, $expected, $name) });
+        });
+        like($output, qr/^Direct Copy complete\. Copied 1 file\(s\)\.$/m, 'SHA-256 confirms unchanged bytes with delayed SMB timestamps and distinct metadata views');
+    }
+
+    {
+        my $name = 'sha-path-replacement';
+        write_bytes("$source/$name", 'same bytes');
+        my $expected = selection($name);
+        local *main::verify_file_sha256 = sub {
+            my ($directory, $entry, $check) = @_;
+            my $checks = 0;
+            return $original_verify->($directory, $entry, sub {
+                if (++$checks == 3) {
+                    rename("$nested/$name", "$nested/$name-first") or die $!;
+                    write_bytes("$nested/$name", 'same bytes');
+                }
+                $check->();
+            });
+        };
+        with_lease(sub {
+            fails_like(sub { worker('--verify-sha256', $source, $source, $destination, $nested, $worker_share, $expected, $name) },
+                qr/Destination changed during SHA-256 verification: sha-path-replacement.*partial output/s,
+                'readback rejects a replaced name even when both files have the same digest');
+        });
+        is(read_file("$nested/$name", 10), 'same bytes', 'the replacement is left untouched');
+    }
+
     {
         my $name = 'sha-cancellation';
         write_bytes("$source/$name", $contents);
         my $expected = selection($name);
-        my $original_verify = \&verify_file_sha256;
         my $error;
         my $output = capture_output(sub {
             with_lease(sub {
