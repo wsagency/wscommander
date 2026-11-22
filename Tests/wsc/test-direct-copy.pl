@@ -170,27 +170,29 @@ sub selection {
     is(-s "$destination/$name", 1024 * 1024, 'copy stops after the first chunk');
 }
 
-{
+for my $scenario ([3, 'read'], [9, 'sync'], [10, 'close']) {
+    my ($disconnect, $operation) = @$scenario;
+    local *STDIN;
+    pipe(STDIN, my $lease) or die $!;
+    my $stdin = IO::Select->new(\*STDIN);
+    my $last = clock_gettime(CLOCK_MONOTONIC);
     my $from = open_directory($source, $source);
     my ($info) = regular_files($name);
     my $to = open_directory($destination, $destination);
     unlink($name) or die $!;
     my $checks = 0;
     fails_like(sub {
-        copy_file($name, $info, 1, 1, sub { die "Fixture stopped\n" if ++$checks == 3 }, $from, $to);
-    }, qr/incomplete file may remain/, 'cancellation after a read refuses to write that chunk');
-    is(-s "$destination/$name", 0, 'cancelled read did not write buffered bytes');
-}
-
-{
-    my $from = open_directory($source, $source);
-    my ($info) = regular_files($name);
-    my $to = open_directory($destination, $destination);
-    unlink($name) or die $!;
-    my $checks = 0;
-    fails_like(sub {
-        copy_file($name, $info, 1, 1, sub { die "Fixture stopped after sync\n" if ++$checks == 9 }, $from, $to);
-    }, qr/incomplete file may remain/, 'cancellation during final sync refuses to report success');
+        copy_file($name, $info, 1, 1, sub {
+            if (++$checks == $disconnect) {
+                syswrite($lease, '+') == 1 or die $!;
+                close($lease) or die $!;
+            }
+            check_lease($stdin, \$last, 0);
+        }, $from, $to);
+    }, qr/incomplete file may remain/, "buffered heartbeat does not hide a disconnect after $operation");
+    if ($operation eq 'read') {
+        is(-s "$destination/$name", 0, 'cancelled read did not write buffered bytes');
+    }
 }
 
 {

@@ -206,10 +206,12 @@ sub verified_source_files {
 
 sub check_lease {
     my ($stdin, $last, $wait) = @_;
-    if ($stdin->can_read($wait)) {
+    # A final heartbeat may still be queued when SSH closes the pipe.
+    while ($stdin->can_read($wait)) {
         my $n = sysread(STDIN, my $data, 4096);
         fail('The SSH control connection closed. Copy stopped.') unless $n;
         $$last = clock_gettime(CLOCK_MONOTONIC);
+        $wait = 0;
     }
     fail('The SSH control connection stopped responding. Copy stopped.')
         if clock_gettime(CLOCK_MONOTONIC) - $$last >= $lease_seconds;
@@ -264,6 +266,7 @@ sub copy_file {
             fail("Destination changed during copy: $label")
                 unless @written && $written[7] == $info->[7] && same_file(\@written, [lstat($name)]);
             close($output) or fail("Cannot close $label: $!");
+            $check->();
             1;
         };
         if (!$ok) {
@@ -291,6 +294,7 @@ sub worker {
         copy_file($names->[$index], $files->[$index], $index + 1, scalar(@$files),
             sub { check_lease($stdin, \$last, 0) }, $source, $destination);
     }
+    check_lease($stdin, \$last, 0);
     print 'Direct Copy complete. Copied ' . scalar(@$files) . " file(s).\n";
 }
 
