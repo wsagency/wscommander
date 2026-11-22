@@ -44,7 +44,7 @@ final class RenameRulesTests: XCTestCase {
         XCTAssertEqual(try tree(folder), ["renamed.srt": "source", "dst.txt": "target"])
     }
 
-    func testMountedSMBReservationUsesPathChangeTimeForPublicationAndCleanup() async throws {
+    func testMountedSMBReservationUsesSeparateMetadataViewsForPublicationAndCleanup() async throws {
         let longName = "Synthetic.Episode.2026.1080p.WEBRip.x264.AAC5.1-[YTS.GG - YTS.BZ].srt"
         for (target, shouldFail) in [(longName, false), (longName, true), ("dst.txt", false), ("dst.txt", true)] {
             let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-times-\(target)-\(shouldFail)")
@@ -55,7 +55,12 @@ final class RenameRulesTests: XCTestCase {
                 return Self.simulatedSMBRename(directory, from, to, flags)
             }, readReservation: { descriptor, info in
                 let result = Darwin.fstat(descriptor, &info)
-                if result == 0 { info.st_ctimespec.tv_sec -= 1 }
+                if result == 0 {
+                    info.st_birthtimespec.tv_nsec ^= 1
+                    info.st_mtimespec.tv_nsec ^= 1
+                    info.st_ctimespec.tv_sec -= 1
+                    info.st_mode ^= mode_t(S_IRGRP)
+                }
                 return result
             })
             let questions = ConflictLog()
@@ -95,7 +100,33 @@ final class RenameRulesTests: XCTestCase {
         guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
         XCTAssertTrue(message.contains(target.path), message)
         XCTAssertNotEqual(StagedEntry.identity(at: target), StagedEntry.identity(at: moved))
-        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": "", "moved-reservation.srt": ""])
+        var contents = try tree(folder)
+        XCTAssertTrue(try XCTUnwrap(contents.removeValue(forKey: moved.lastPathComponent)).hasPrefix("WS Commander rename reservation "))
+        XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "target", "new.srt": ""])
+    }
+
+    func testMountedSMBReservationRefusesAChangedMarkerBeforeItsFirstSnapshot() async throws {
+        let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-marker-changed")
+        let target = folder.appendingPathComponent("new.srt")
+        let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { _, _, _, flags in
+            if flags == UInt32(RENAME_EXCL) { return ENOTSUP }
+            XCTFail("A changed reservation marker must prevent the native rename.")
+            return EIO
+        }, readReservation: { descriptor, info in
+            // Change the contents in place before either metadata baseline is recorded.
+            let writer = Darwin.open(target.path, O_WRONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard writer >= 0 else { XCTFail("Could not open reservation fixture"); return -1 }
+            defer { _ = Darwin.close(writer) }
+            var byte: UInt8 = 0x58
+            XCTAssertEqual(Darwin.pwrite(writer, &byte, 1, 0), 1)
+            return Darwin.fstat(descriptor, &info)
+        })
+        let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system)
+        guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
+        XCTAssertTrue(message.contains(target.path), message)
+        var contents = try tree(folder)
+        XCTAssertTrue(try XCTUnwrap(contents.removeValue(forKey: target.lastPathComponent)).hasPrefix("XS Commander rename reservation "))
+        XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "target"])
     }
 
     func testMountedSMBReservationKeepsFileModifiedBeforePathSnapshot() async throws {
@@ -121,7 +152,9 @@ final class RenameRulesTests: XCTestCase {
         let report = try await renameOnSimulatedSMB(folder, to: target.lastPathComponent, system: system)
         guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
         XCTAssertTrue(message.contains(target.path), message)
-        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": ""])
+        var contents = try tree(folder)
+        XCTAssertTrue(try XCTUnwrap(contents.removeValue(forKey: target.lastPathComponent)).hasPrefix("WS Commander rename reservation "))
+        XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "target"])
         XCTAssertEqual(Darwin.getxattr(target.path, attribute, nil, 0, 0, XATTR_NOFOLLOW), 1)
     }
 
@@ -140,7 +173,9 @@ final class RenameRulesTests: XCTestCase {
         })
         guard case .failed(let message)? = report.items.first?.outcome else { return XCTFail("\(report.items)") }
         XCTAssertTrue(message.contains(target.path), message)
-        XCTAssertEqual(try tree(folder), ["src.txt": "source", "dst.txt": "target", "new.srt": ""])
+        var contents = try tree(folder)
+        XCTAssertTrue(try XCTUnwrap(contents.removeValue(forKey: target.lastPathComponent)).hasPrefix("WS Commander rename reservation "))
+        XCTAssertEqual(contents, ["src.txt": "source", "dst.txt": "target"])
         XCTAssertEqual(Darwin.getxattr(target.path, "com.wsagency.rename-fixture", nil, 0, 0, XATTR_NOFOLLOW), 1)
     }
 
