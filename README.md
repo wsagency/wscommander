@@ -156,6 +156,12 @@ For access to protected folders without per-folder prompts, grant WS Commander F
 
 Choose a workspace theme in **View > Theme** or **Settings > Panels**. The default is WS Commander. macOS and Glass offer System, Light, and Dark appearances. Glass uses AppKit's glass material on macOS 26 and later, with interactive glass on macOS 27 and a system material on older versions. Commander Classic, Nord, Dracula, and Solarized Light color the file panes and workspace.
 
+## Physical function keys
+
+When the top row controls media, hold **Fn** or **Globe** to send F1–F12 to WS Commander. The physical keyboard mode is a system setting under **System Settings > Keyboard > Keyboard Shortcuts > Function Keys**. [Apple's function-key guide](https://support.apple.com/en-gb/102439)
+
+For bare F-keys only in WS Commander while the system is set to media keys, a keyboard remapper can target the frontmost bundle `io.wsagency.Wscommander`. In Karabiner-Elements, scope the rule to that bundle and send the corresponding `fn` + F-key. [Karabiner function keys](https://karabiner-elements.pqrs.org/docs/help/how-to/function-keys/) · [Application condition](https://karabiner-elements.pqrs.org/docs/json/complex-modifications-manipulator-definition/conditions/frontmost-application/)
+
 ## Languages
 
 WS Commander ships in English and Croatian. macOS follows the system language by default; to choose a language for WS Commander only, open **System Settings → General → Language & Region → Applications**, add WS Commander, and select English or Croatian. For a one-off Croatian launch from Terminal, use:
@@ -290,15 +296,26 @@ If a staged file must be copied into place while extracting through the API, WS 
 
 ### MCP clients
 
-The bundle contains an MCP server for the stdio transport, started by `wsc mcp` (the helper is `WS Commander.app/Contents/Helpers/wsc-mcp`). It supports MCP revision `2026-07-28` and the earlier `initialize`-based revisions back to `2024-11-05`. WS Commander must be running with the API enabled; otherwise each tool call returns an error that says so (the server does not launch the app). **Copy MCP Configuration** in Settings > Automation puts the JSON below, with this copy's path, on the clipboard.
+The MCP client starts `wsc mcp` over stdio. The bundled helper connects to WS Commander over its private Unix socket, so the client and the running app share the same Mac and macOS user account. Enable the local API in **Settings > Automation** before calling tools. The bridge supports MCP revision `2026-07-28` and the earlier `initialize`-based revisions back to `2024-11-05`.
 
-Claude Code:
+Use **View MCP Configuration…** in Settings > Automation to preview JSON or Codex TOML. **Copy** copies the displayed text, including the path to this copy of WS Commander. Add the `ws-commander` server to any existing entries in your client's settings. The commands below use the path for a copy in `/Applications`.
+
+Run this in Terminal to add the server to Claude Code for your macOS user. Use `/mcp` in Claude Code to check it. [Claude Code MCP guide](https://code.claude.com/docs/en/mcp)
 
 ```sh
-claude mcp add ws-commander -- "/Applications/WS Commander.app/Contents/Resources/bin/wsc" mcp
+claude mcp add --transport stdio --scope user ws-commander -- "/Applications/WS Commander.app/Contents/Resources/bin/wsc" mcp
 ```
 
-Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`) and other clients that read `mcpServers`:
+Use the JSON preview for these clients.
+
+| Client | Configuration |
+| --- | --- |
+| Claude Desktop | `~/Library/Application Support/Claude/claude_desktop_config.json`. Restart Claude Desktop. [Claude Desktop setup](https://modelcontextprotocol.io/docs/develop/connect-local-servers) |
+| OMP (Oh My Pi) | `~/.omp/agent/mcp.json`, `.omp/mcp.json` for a project, or `~/.omp/profiles/<name>/agent/mcp.json` for a named profile. Reload with `/mcp reload` and check with `/mcp list`. [OMP MCP guide](https://github.com/can1357/oh-my-pi/blob/main/docs/mcp-config.md) |
+| Pi | Install MCP support with `pi install npm:pi-mcp-adapter`, add the JSON to `~/.pi/agent/mcp.json` (or `.pi/mcp.json` for a project), and restart Pi. [Pi MCP Adapter](https://github.com/nicobailon/pi-mcp-adapter#quick-start) |
+| Antigravity App | In **Customizations > Installed > MCP Servers**, use **Copy Config File Path** to find the file to edit. [Antigravity MCP guide](https://antigravity.google/docs/mcp) |
+| Antigravity IDE | Open the agent menu, then **MCP Servers > Manage MCP Servers > View raw config**. [Antigravity MCP guide](https://antigravity.google/docs/mcp) |
+| Antigravity CLI | Add the JSON to `~/.gemini/config/mcp_config.json` or `.agents/mcp_config.json` for a workspace. Use `/mcp` to check and reload the server. [Antigravity MCP guide](https://antigravity.google/docs/mcp) |
 
 ```json
 {
@@ -311,13 +328,15 @@ Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json
 }
 ```
 
-Codex (`~/.codex/config.toml`):
+For Codex, add the **Codex (TOML)** preview to `~/.codex/config.toml`, or use `.codex/config.toml` in a trusted project. [Codex MCP guide](https://developers.openai.com/codex/mcp/)
 
 ```toml
 [mcp_servers.ws-commander]
 command = "/Applications/WS Commander.app/Contents/Resources/bin/wsc"
 args = ["mcp"]
 ```
+
+You can also register the server from Terminal with `codex mcp add ws-commander -- "/Applications/WS Commander.app/Contents/Resources/bin/wsc" mcp`. Use `/mcp` in Codex to check it.
 
 The tools are `get_state`, `list_directory`, `get_selection`, `get_file_info`, `read_text_file`, `search_start`, `search_results`, `search_stop`, `checksum`, `compare_directories`, `list_operations`, `get_operation`, `list_commands`, `list_remote_profiles` (read-only); `navigate_pane`, `activate_pane`, `select_entries`, `open_tab`, `close_tab`, `select_tab`, `run_command` (change the view only; `run_command` refuses the commands `list_commands` marks `denied`, which is every command that can change files); and `copy`, `move`, `rename`, `create_directory`, `pack`, `extract`, `trash`, `delete`, `control_operation` (need "Allow file changes"). File operations return an `operationId` immediately; poll `get_operation`.
 

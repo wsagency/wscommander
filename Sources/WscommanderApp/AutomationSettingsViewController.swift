@@ -14,7 +14,7 @@ final class AutomationSettingsViewController: NSViewController, NSTableViewDataS
     private let endpointStatus = NSTextField(wrappingLabelWithString: String(localized: "The automation API is off.", comment: "Automation endpoint status."))
     private let clientStatus = NSTextField(wrappingLabelWithString: String(localized: "No automation client is connected.", comment: "Automation client status."))
     private let table = NSTableView()
-    private let copyButton = NSButton(title: String(localized: "Copy MCP Configuration", comment: "Button that copies an MCP client configuration."), target: nil, action: nil)
+    private let configurationButton = NSButton(title: String(localized: "View MCP Configuration…", comment: "Button that opens the MCP configuration preview."), target: nil, action: nil)
     private let clearButton = NSButton(title: String(localized: "Clear Log", comment: "Button that clears the automation audit log."), target: nil, action: nil)
     private var entries: [AutomationAuditEntry] = []
     private static let timeFormatter: DateFormatter = {
@@ -76,13 +76,13 @@ final class AutomationSettingsViewController: NSViewController, NSTableViewDataS
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
 
-        copyButton.target = self
-        copyButton.action = #selector(copyConfiguration(_:))
-        copyButton.setAccessibilityIdentifier("settings-automation-copy-configuration")
+        configurationButton.target = self
+        configurationButton.action = #selector(showConfiguration(_:))
+        configurationButton.setAccessibilityIdentifier("settings-automation-view-configuration")
         clearButton.target = self
         clearButton.action = #selector(clearLog(_:))
         clearButton.setAccessibilityIdentifier("settings-automation-clear-log")
-        let buttons = NSStackView(views: [copyButton, clearButton])
+        let buttons = NSStackView(views: [configurationButton, clearButton])
         buttons.orientation = .horizontal
         buttons.spacing = 12
 
@@ -110,8 +110,8 @@ final class AutomationSettingsViewController: NSViewController, NSTableViewDataS
         enableBox.nextKeyView = mutationsBox
         mutationsBox.nextKeyView = unattendedBox
         unattendedBox.nextKeyView = table
-        table.nextKeyView = copyButton
-        copyButton.nextKeyView = clearButton
+        table.nextKeyView = configurationButton
+        configurationButton.nextKeyView = clearButton
         clearButton.nextKeyView = enableBox
     }
 
@@ -185,20 +185,9 @@ final class AutomationSettingsViewController: NSViewController, NSTableViewDataS
         return alert.runModal() == .alertSecondButtonReturn
     }
 
-    /// The MCP client configuration for this copy of the app.
-    static func mcpConfiguration(bundleURL: URL = Bundle.main.bundleURL) -> String {
-        let command = bundleURL.appendingPathComponent("Contents/Resources/bin/wsc").path
-        let configuration: JSONValue = ["mcpServers": ["ws-commander": ["command": .string(command), "args": ["mcp"]]]]
-        guard let object = try? JSONSerialization.jsonObject(with: configuration.serialized),
-              let data = try? JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else {
-            return configuration.serializedString
-        }
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    @objc private func copyConfiguration(_ sender: Any?) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(Self.mcpConfiguration(), forType: .string)
+    @objc private func showConfiguration(_ sender: NSButton) {
+        guard let window = view.window, window.attachedSheet == nil else { return }
+        MCPConfigurationPreview().present(in: window)
     }
 
     @objc private func clearLog(_ sender: Any?) {
@@ -223,5 +212,83 @@ final class AutomationSettingsViewController: NSViewController, NSTableViewDataS
         }
         text.toolTip = text.stringValue
         return text
+    }
+}
+
+@MainActor
+final class MCPConfigurationPreview: NSObject {
+    private let command: String
+    private let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 560, height: 168))
+
+    init(bundleURL: URL = Bundle.main.bundleURL) {
+        command = bundleURL.appendingPathComponent("Contents/Resources/bin/wsc").path
+    }
+
+    func present(in window: NSWindow, pasteboard: NSPasteboard = .general) {
+        let format = NSPopUpButton()
+        format.addItems(withTitles: ["JSON", "Codex (TOML)"])
+        format.target = self
+        format.action = #selector(updateFormat(_:))
+        format.setAccessibilityIdentifier("mcp-configuration-format")
+        format.setAccessibilityLabel(String(localized: "Configuration format"))
+
+        textView.isEditable = false
+        textView.isSelectable = true
+        textView.isRichText = false
+        textView.isVerticallyResizable = true
+        textView.autoresizingMask = .width
+        textView.textContainer?.widthTracksTextView = true
+        textView.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        textView.textContainerInset = NSSize(width: 8, height: 8)
+        textView.setAccessibilityIdentifier("mcp-configuration-text")
+        textView.setAccessibilityLabel(String(localized: "MCP Configuration"))
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+        scroll.documentView = textView
+
+        let stack = NSStackView(views: [format, scroll])
+        stack.frame = NSRect(x: 0, y: 0, width: 560, height: 202)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        NSLayoutConstraint.activate([
+            scroll.widthAnchor.constraint(equalToConstant: 560),
+            scroll.heightAnchor.constraint(equalToConstant: 168)
+        ])
+        updateFormat(format)
+
+        let alert = NSAlert()
+        alert.messageText = String(localized: "MCP Configuration")
+        alert.informativeText = String(localized: "Run WS Commander with the local API enabled on the same Mac and user account as your MCP client.")
+        alert.accessoryView = stack
+        alert.addButton(withTitle: String(localized: "Copy")).setAccessibilityIdentifier("mcp-configuration-copy")
+        let close = alert.addButton(withTitle: String(localized: "Close"))
+        close.keyEquivalent = "\u{1b}"
+        close.setAccessibilityIdentifier("mcp-configuration-close")
+        alert.beginSheetModal(for: window) { [self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            pasteboard.clearContents()
+            pasteboard.setString(textView.string, forType: .string)
+        }
+    }
+
+    @objc private func updateFormat(_ sender: NSPopUpButton) {
+        if sender.indexOfSelectedItem == 1 {
+            // JSON string escapes are also valid in TOML basic strings. TOML also requires DEL to be escaped.
+            let quotedPath = JSONValue.string(command).serializedString.replacingOccurrences(of: "\u{7f}", with: "\\u007F")
+            textView.string = """
+            [mcp_servers.ws-commander]
+            command = \(quotedPath)
+            args = ["mcp"]
+            """
+        } else {
+            let configuration: JSONValue = ["mcpServers": ["ws-commander": ["command": .string(command), "args": ["mcp"]]]]
+            let options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            let object = try? JSONSerialization.jsonObject(with: configuration.serialized)
+            textView.string = object.flatMap { try? JSONSerialization.data(withJSONObject: $0, options: options) }
+                .map { String(decoding: $0, as: UTF8.self) } ?? configuration.serializedString
+        }
+        textView.scrollRangeToVisible(NSRange(location: 0, length: 0))
     }
 }

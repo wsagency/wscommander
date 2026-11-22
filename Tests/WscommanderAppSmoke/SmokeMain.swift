@@ -9018,6 +9018,54 @@ private extension AppKitSmoke {
         return nil
     }
 
+    private func verifyMCPConfigurationPreview(window: NSWindow, content: NSView, tabs: NSTabView) throws {
+        tabs.selectTabViewItem(withIdentifier: "automation")
+        guard let open = findView(content, identifier: "settings-automation-view-configuration", as: NSButton.self) else {
+            throw smokeFailure("Settings did not offer a preview of the MCP configuration.")
+        }
+        open.performClick(nil)
+        try waitForSmokeCondition("The MCP configuration preview did not open.") { window.attachedSheet?.contentView != nil }
+        window.attachedSheet?.contentView?.layoutSubtreeIfNeeded()
+        guard let sheet = window.attachedSheet?.contentView,
+              let json = findView(sheet, identifier: "mcp-configuration-text", as: NSTextView.self),
+              let close = findView(sheet, identifier: "mcp-configuration-close", as: NSButton.self),
+              json.isSelectable, !json.isEditable, json.visibleRect.width > 400, json.visibleRect.height > 100,
+              let server = JSONValue.parse(Data(json.string.utf8))?["mcpServers"]?["ws-commander"],
+              server["command"] == .string(Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/bin/wsc").path),
+              server["args"] == ["mcp"] else {
+            throw smokeFailure("The MCP preview did not show selectable JSON for the app's own launcher.")
+        }
+        close.performClick(nil)
+        try waitForSmokeCondition("The MCP configuration preview did not close.") { window.attachedSheet == nil }
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        clipboard.setString("existing clipboard text", forType: .string)
+        let app = URL(fileURLWithPath: "/Applications/WS \"Test\" Commander.app", isDirectory: true)
+        MCPConfigurationPreview(bundleURL: app).present(in: window, pasteboard: clipboard)
+        try waitForSmokeCondition("The copy test could not open the MCP configuration preview.") { window.attachedSheet?.contentView != nil }
+        guard let copySheet = window.attachedSheet?.contentView,
+              let preview = findView(copySheet, identifier: "mcp-configuration-text", as: NSTextView.self),
+              let format = findView(copySheet, identifier: "mcp-configuration-format", as: NSPopUpButton.self),
+              let copy = findView(copySheet, identifier: "mcp-configuration-copy", as: NSButton.self),
+              let action = format.action else {
+            throw smokeFailure("The MCP preview did not expose the format and copy controls.")
+        }
+        format.selectItem(at: 1)
+        guard application.sendAction(action, to: format.target, from: format),
+              preview.string.hasPrefix("[mcp_servers.ws-commander]\n"),
+              preview.string.contains(#"command = "/Applications/WS \"Test\" Commander.app/Contents/Resources/bin/wsc""#),
+              preview.string.hasSuffix(#"args = ["mcp"]"#),
+              clipboard.string(forType: .string) == "existing clipboard text" else {
+            throw smokeFailure("Selecting Codex did not render TOML with the quoted launcher path.")
+        }
+        let displayed = preview.string
+        copy.performClick(nil)
+        try waitForSmokeCondition("Copy did not write the displayed MCP configuration.") {
+            window.attachedSheet == nil && clipboard.string(forType: .string) == displayed
+        }
+        print("SMOKE ASSERT PASS: MCP configuration previews JSON and copies the displayed Codex TOML")
+    }
+
     func verifySettingsWindowSmoke(window: NSWindow, panes: [PaneViewController]) -> String? {
         guard appDelegate.commandDispatcher.invoke("settings.open"),
               let settingsWindow = application.windows.first(where: { $0.title == "Settings" }),
@@ -9028,6 +9076,11 @@ private extension AppKitSmoke {
         let expectedPanes = ["General", "Panels", "Operations", "Viewer, Editor & Terminal", "Keyboard", "Remote", "Automation", "Advanced"]
         guard tabs.tabViewItems.map(\.label) == expectedPanes else {
             return "Settings window is missing one or more approved panes."
+        }
+        do { try verifyMCPConfigurationPreview(window: settingsWindow, content: content, tabs: tabs) }
+        catch {
+            settingsWindow.close()
+            return error.localizedDescription
         }
         tabs.selectTabViewItem(withIdentifier: "panels")
         guard let pane = panes.first,

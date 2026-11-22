@@ -3,6 +3,7 @@
 All notable changes are recorded here. This file has no release or version claims.
 
 ## Unreleased
+- Preview the local MCP configuration as JSON or Codex TOML before copying it.
 - Fix a crash when quitting after the main window closes. Add the creator credit above the About panel copyright and shorten the bottom-bar Quit button.
 - Switch workspace themes from View > Theme or Settings > Panels. Choose the original design, native macOS and Glass appearances, or Commander Classic, Nord, Dracula, and Solarized Light.
 - Browsing mounted network shares uses file-type icons and reads the volume menu from macOS's cached mount table to keep server metadata requests out of pane rendering.
