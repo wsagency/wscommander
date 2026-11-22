@@ -1234,11 +1234,23 @@ public struct LocalFileOperations: FileOperations {
         catch let error as CorePOSIXError where error.code == ENOENT { return nil }
     }
 
-    func interactiveRenameSnapshot(at source: URL) throws -> (EntryVersion, StagedEntry.Identity) {
-        let parent = try openDirectory(source.deletingLastPathComponent(), flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
+    /// Reads the entry through the same parent descriptor whose identity is recorded.
+    func entryAndParent(at source: URL) throws -> (version: EntryVersion, parent: StagedEntry.Identity) {
+        let parentURL = source.deletingLastPathComponent()
+        let parent = try openDirectory(parentURL, flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
         defer { _ = Darwin.close(parent) }
-        guard let identity = StagedEntry.identity(of: parent) else { throw InteractiveRenameError.sourceChanged }
+        guard let identity = StagedEntry.identity(of: parent) else { throw CorePOSIXError(code: errno, path: parentURL.path) }
         return (EntryVersion(info: try fileStat(source, in: parent)), identity)
+    }
+
+    /// Reads the directory the path leads to, following symbolic links as the transfer will.
+    func directoryVersion(at url: URL) throws -> EntryVersion {
+        var info = stat()
+        guard url.withUnsafeFileSystemRepresentation({ path in path.map { stat($0, &info) } ?? -1 }) == 0 else {
+            throw CorePOSIXError(code: errno, path: url.path)
+        }
+        guard isDirectoryInfo(info) else { throw CorePOSIXError(code: ENOTDIR, path: url.path) }
+        return EntryVersion(info: info)
     }
 
     /// Follow the selected path to the original parent, then keep that directory open while

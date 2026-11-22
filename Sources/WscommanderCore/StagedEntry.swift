@@ -462,6 +462,7 @@ enum StagedEntry {
     /// folder; the caller publishes or removes that file and no other. An output that was not
     /// recorded, which includes whatever took its name, is not delivered.
     struct Workshop {
+        static let namePrefix = ".wscommander-work-"
         let staged: URL
         let work: Folder
         var folder: URL { work.url }
@@ -470,7 +471,7 @@ enum StagedEntry {
         init(for staged: URL) throws {
             self.staged = staged
             work = try StagedEntry.createFolder(at: staged.deletingLastPathComponent()
-                .appendingPathComponent(".wscommander-work-\(UUID().uuidString)", isDirectory: true))
+                .appendingPathComponent("\(Self.namePrefix)\(UUID().uuidString)", isDirectory: true))
         }
 
         /// Records the file a tool left under the output's name, after it has exited.
