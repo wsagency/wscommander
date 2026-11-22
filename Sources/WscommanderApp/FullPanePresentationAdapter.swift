@@ -16,7 +16,14 @@ struct PanePresentationSnapshot {
     let mode: PaneViewMode
     let isBranchView: Bool
     let rowHeight: CGFloat
+    var columnLayouts = PaneColumnLayouts()
     let metadataValue: (PaneEntry, PaneColumn) -> String
+
+    var columnLayout: PaneColumnLayout {
+        columnLayouts.layout(for: location, migrationColumns: settings.columns(forPaneID: paneID))
+    }
+
+    var hasColumnOverride: Bool { columnLayouts.hasOverride(for: location) }
 }
 
 @MainActor
@@ -33,7 +40,7 @@ protocol PanePresentationAdapter: AnyObject {
 final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @preconcurrency NSTableViewDataSource, NSTableViewDelegate {
     let tableView = CommanderTableView()
     let scrollView = NSScrollView()
-    var onColumnsChanged: (([PaneColumn]) -> Void)?
+    var onColumnLayoutEdit: ((SettingsMutation) -> Bool)?
     var onSort: ((SortColumn) -> Void)?
     var onSelectionChanged: ((IndexSet) -> Void)?
     var onWriteRows: ((IndexSet, NSPasteboard) -> Bool)?
@@ -51,12 +58,15 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     private var defaultTableBackground: NSColor!
     private var defaultScrollBackground: NSColor!
     private var mountedVolumes: [MountedVolume] = []
-    private var configuredPaneID: String?
     private var configuredLocation: PaneLocation?
-    private var configuredColumns: [PaneColumn] = []
+    private var configuredLayout: PaneColumnLayout?
     private var configuredBranchView = false
     private var configuredDateFormat: PanelDateFormat?
+    private(set) var metadataColumns: Set<PaneColumn> = []
     private var usesDateOnlyFormat = false
+    private var isTrackingHeader = false
+    private var headerEditInvalidated = false
+    private var isRestoringSelection = false
     private let modifiedDateFormatter = DateFormatter()
     private var regularRowFont = NSFont.systemFont(ofSize: 12)
     private var monospacedRowFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
@@ -68,16 +78,24 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         defaultScrollBackground = scrollView.backgroundColor
         scrollView.documentView = tableView
         scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
         scrollView.contentView.postsBoundsChangedNotifications = true
         tableView.allowsMultipleSelection = true
-        tableView.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
+        tableView.columnAutoresizingStyle = .noColumnAutoresizing
         tableView.style = .fullWidth
         tableView.usesAlternatingRowBackgroundColors = true
         tableView.intercellSpacing = NSSize(width: 1, height: 0)
         tableView.selectionHighlightStyle = .regular
         tableView.allowsColumnReordering = true
-        NotificationCenter.default.addObserver(self, selector: #selector(tableColumnsDidMove(_:)),
-                                               name: NSTableView.columnDidMoveNotification, object: tableView)
+        let header = PaneColumnHeaderView(frame: tableView.headerView?.frame ?? .zero)
+        header.trackEdit = { [weak self] track in
+            if let self { self.trackHeaderEdit(track) } else { track() }
+        }
+        tableView.headerView = header
+        scrollView.contentView.postsFrameChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(viewportDidResize(_:)),
+                                               name: NSView.frameDidChangeNotification, object: scrollView.contentView)
         tableView.dataSource = self
         tableView.delegate = self
     }
@@ -102,6 +120,8 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
                 column.headerCell = makeHeader(title: column.title, theme: theme)
             }
         }
+        let overrideChanged = self.snapshot?.hasColumnOverride != snapshot.hasColumnOverride
+        if isTrackingHeader, self.snapshot?.mode != snapshot.mode { headerEditInvalidated = true }
         self.snapshot = snapshot
         if case .local = snapshot.location {
             mountedVolumes = NetworkVolumeMounter.mountedVolumes()
@@ -114,15 +134,39 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         monospacedDigitRowFont = typography.monospacedDigits
         tableView.setAccessibilityIdentifier("\(snapshot.paneID)-pane-table")
         tableView.rowHeight = snapshot.rowHeight
-        let columns = snapshot.settings.columns(forPaneID: snapshot.paneID)
-        if configuredPaneID != snapshot.paneID || configuredLocation != snapshot.location ||
-            configuredColumns != columns || configuredBranchView != snapshot.isBranchView {
-            configureColumns(snapshot)
-        } else if configuredDateFormat != snapshot.settings.dateFormat {
-            updateDateFormatter(dateOnly: usesDateOnlyFormat, settings: snapshot.settings)
-            configuredDateFormat = snapshot.settings.dateFormat
+        let layout = snapshot.columnLayout
+        if configuredLocation != snapshot.location || configuredLayout != layout || configuredBranchView != snapshot.isBranchView {
+            configureColumns(snapshot, layout: layout)
+        } else {
+            if configuredDateFormat != snapshot.settings.dateFormat {
+                updateDateFormatter(dateOnly: usesDateOnlyFormat, settings: snapshot.settings)
+                configuredDateFormat = snapshot.settings.dateFormat
+            }
+            if overrideChanged { tableView.headerView?.menu = buildColumnMenu(snapshot, layout: layout) }
         }
         tableView.reloadData()
+    }
+
+    func updateColumnLayouts(_ layouts: PaneColumnLayouts) {
+        guard var snapshot else { return }
+        let hadOverride = snapshot.hasColumnOverride
+        snapshot.columnLayouts = layouts
+        self.snapshot = snapshot
+        let layout = snapshot.columnLayout
+        if configuredLayout != layout {
+            preservingSelection { configureColumns(snapshot, layout: layout) }
+        } else if hadOverride != snapshot.hasColumnOverride {
+            tableView.headerView?.menu = buildColumnMenu(snapshot, layout: layout)
+        }
+    }
+
+    private func preservingSelection(_ update: () -> Void) {
+        let selection = tableView.selectedRowIndexes
+        let wasRestoringSelection = isRestoringSelection
+        isRestoringSelection = true
+        defer { isRestoringSelection = wasRestoringSelection }
+        update()
+        if tableView.selectedRowIndexes != selection { tableView.selectRowIndexes(selection, byExtendingSelection: false) }
     }
 
     func applySelection(_ selection: Set<PaneEntryID>) {
@@ -143,58 +187,88 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
 
 
     func updateResponsiveColumns(windowWidth: CGFloat) {
-        guard let snapshot else { return }
-        let width = scrollView.contentView.bounds.width
-        guard width > 0 else { return }
+        guard let snapshot, let layout = configuredLayout, !isTrackingHeader else { return }
         let dateOnly = windowWidth <= 760
         if dateOnly != usesDateOnlyFormat {
             updateDateFormatter(dateOnly: dateOnly, settings: snapshot.settings)
             usesDateOnlyFormat = dateOnly
-            tableView.reloadData()
+            preservingSelection { tableView.reloadData() }
         }
-        let visibility: [(String, Bool)] = [
-            ("attributes", width < 432),
-            ("extension", width < 364),
-            ("size", width < 322),
-            ("modified", width < 262)
-        ]
-        for (identifier, hidden) in visibility {
-            guard let column = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(identifier)),
-                  column.isHidden != hidden else { continue }
-            column.isHidden = hidden
-        }
+        fitColumns(layout, in: snapshot.location)
     }
 
-    private func configureColumns(_ snapshot: PanePresentationSnapshot) {
-        for column in tableView.tableColumns { tableView.removeTableColumn(column) }
-        let selected = Set(snapshot.settings.columns(forPaneID: snapshot.paneID))
+    @objc private func viewportDidResize(_ notification: Notification) {
+        updateResponsiveColumns(windowWidth: tableView.window?.frame.width ?? .greatestFiniteMagnitude)
+    }
+
+    private func fitColumns(_ layout: PaneColumnLayout, in location: PaneLocation) {
+        let width = scrollView.contentView.bounds.width
+        let available = PaneColumn.available(in: location)
+        let minimumPaneWidths: [PaneColumn: CGFloat] = [.attributes: 432, .extension: 364, .size: 322, .modified: 262]
+        for preference in layout.columns {
+            guard let column = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(preference.id.rawValue)) else { continue }
+            let hidden = !preference.isVisible || !available.contains(preference.id)
+                || (width > 0 && width < (minimumPaneWidths[preference.id] ?? 0))
+            if column.isHidden != hidden { column.isHidden = hidden }
+        }
+        // Name fills spare space until the user gives it a preferred width.
+        guard width > 0, layout.columns.first(where: { $0.id == .name })?.width == nil,
+              let name = tableView.tableColumn(withIdentifier: NSUserInterfaceItemIdentifier(PaneColumn.name.rawValue)) else { return }
+        let otherWidths = tableView.tableColumns.filter { !$0.isHidden && $0 !== name }.reduce(0) {
+            $0 + $1.width + tableView.intercellSpacing.width
+        }
+        let fittedWidth = min(name.maxWidth, max(name.minWidth, floor(width - otherWidths - tableView.intercellSpacing.width)))
+        if name.width != fittedWidth { name.width = fittedWidth }
+    }
+
+    private func configureColumns(_ snapshot: PanePresentationSnapshot, layout: PaneColumnLayout) {
+        guard !isTrackingHeader else {
+            // AppKit still owns the original columns during its nested mouse loop.
+            headerEditInvalidated = true
+            return
+        }
         let supported = PaneColumn.available(in: snapshot.location)
-        let orderedColumns = snapshot.settings.columns(forPaneID: snapshot.paneID) + PaneColumn.allCases.filter { !selected.contains($0) }
-        for paneColumn in orderedColumns {
-            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(paneColumn.rawValue))
-            column.headerCell = makeHeader(title: paneColumn.title, theme: snapshot.settings.theme)
-            column.width = switch paneColumn {
+        metadataColumns = Set(layout.visibleColumns).intersection(supported).subtracting([.name, .extension, .size, .modified])
+        for (index, preference) in layout.columns.enumerated() {
+            let paneColumn = preference.id
+            let identifier = NSUserInterfaceItemIdentifier(paneColumn.rawValue)
+            let column: NSTableColumn
+            if let existing = tableView.tableColumn(withIdentifier: identifier) {
+                column = existing
+                let previous = tableView.column(withIdentifier: identifier)
+                if previous != index { tableView.moveColumn(previous, toColumn: index) }
+            } else {
+                column = NSTableColumn(identifier: identifier)
+                column.headerCell = makeHeader(title: paneColumn.title, theme: snapshot.settings.theme)
+                column.minWidth = paneColumn == .name ? 110 : 45
+                column.isHidden = true
+                tableView.addTableColumn(column)
+            }
+            let standardWidth: CGFloat = switch paneColumn {
             case .name: 180
             case .modified, .created, .accessed, .dateAdded: 130
             case .attributes, .permissions, .finderTags, .dimensions, .duration: 95
             default: 70
             }
-            column.minWidth = paneColumn == .name ? 110 : 45
+            let width = min(column.maxWidth, max(column.minWidth, preference.width.map { CGFloat($0) } ?? standardWidth))
+            if column.width != width { column.width = width }
             column.headerToolTip = supported.contains(paneColumn) ? nil : String(localized: "\(paneColumn.title) is unavailable in this location.")
-            column.isHidden = !selected.contains(paneColumn) || !supported.contains(paneColumn)
-            tableView.addTableColumn(column)
         }
-        let pathColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("path"))
-        pathColumn.title = String(localized: "Path")
-        pathColumn.width = 180
-        pathColumn.minWidth = 100
+        let pathIdentifier = NSUserInterfaceItemIdentifier("path")
+        let pathColumn = tableView.tableColumn(withIdentifier: pathIdentifier) ?? {
+            let column = NSTableColumn(identifier: pathIdentifier)
+            column.title = String(localized: "Path")
+            column.width = 180
+            column.minWidth = 100
+            tableView.addTableColumn(column)
+            return column
+        }()
         pathColumn.isHidden = !snapshot.isBranchView
-        tableView.addTableColumn(pathColumn)
-        tableView.headerView?.menu = buildColumnMenu(snapshot)
-        configuredPaneID = snapshot.paneID
+        tableView.headerView?.menu = buildColumnMenu(snapshot, layout: layout)
         configuredLocation = snapshot.location
-        configuredColumns = snapshot.settings.columns(forPaneID: snapshot.paneID)
+        configuredLayout = layout
         configuredBranchView = snapshot.isBranchView
+        fitColumns(layout, in: snapshot.location)
         updateDateFormatter(dateOnly: usesDateOnlyFormat, settings: snapshot.settings)
         configuredDateFormat = snapshot.settings.dateFormat
     }
@@ -203,55 +277,85 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         theme.usesNativeStyle ? NSTableHeaderCell(textCell: title) : AppearanceAwareTableHeaderCell(textCell: title)
     }
 
-    private func buildColumnMenu(_ snapshot: PanePresentationSnapshot) -> NSMenu {
+    private func buildColumnMenu(_ snapshot: PanePresentationSnapshot, layout: PaneColumnLayout) -> NSMenu {
         let menu = NSMenu(title: String(localized: "Columns"))
+        menu.autoenablesItems = false
         let available = PaneColumn.available(in: snapshot.location)
+        let selected = Set(layout.visibleColumns).intersection(available)
         for paneColumn in PaneColumn.allCases {
             let item = NSMenuItem(title: paneColumn.title, action: #selector(toggleColumn(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = paneColumn.rawValue
-            item.state = snapshot.settings.columns(forPaneID: snapshot.paneID).contains(paneColumn) ? .on : .off
-            item.isEnabled = available.contains(paneColumn)
+            item.state = selected.contains(paneColumn) ? .on : .off
+            item.isEnabled = paneColumn != .name && available.contains(paneColumn)
             if !available.contains(paneColumn) {
                 item.toolTip = String(localized: "\(paneColumn.title) is unavailable in this location.")
             }
             menu.addItem(item)
         }
+        menu.addItem(.separator())
+        let setDefault = menu.addItem(withTitle: String(localized: "Set as Default"), action: #selector(setDefaultColumnLayout(_:)), keyEquivalent: "")
+        setDefault.target = self
+        let reset = menu.addItem(withTitle: String(localized: "Reset to Default"), action: #selector(resetColumnLayout(_:)), keyEquivalent: "")
+        reset.target = self
+        reset.isEnabled = snapshot.hasColumnOverride
         return menu
     }
 
     @objc private func toggleColumn(_ sender: NSMenuItem) {
-        guard let snapshot, let raw = sender.representedObject as? String,
-              let paneColumn = PaneColumn(rawValue: raw), paneColumn != .name else { return }
-        var columns = snapshot.settings.columns(forPaneID: snapshot.paneID)
-        if columns.contains(paneColumn) { columns.removeAll { $0 == paneColumn } }
-        else { columns.append(paneColumn) }
-        columns = PanelSettings.normalized(columns)
-        onColumnsChanged?(columns)
-        var settings = snapshot.settings
-        if snapshot.paneID == "left" { settings.leftColumns = columns } else { settings.rightColumns = columns }
-        self.snapshot = PanePresentationSnapshot(paneID: snapshot.paneID, location: snapshot.location,
-                                                 entries: snapshot.entries, selectedIDs: snapshot.selectedIDs,
-                                                 cursorID: snapshot.cursorID, recursiveSizes: snapshot.recursiveSizes,
-                                                 branchPaths: snapshot.branchPaths, cutEntryIDs: snapshot.cutEntryIDs,
-                                                 settings: settings, mode: snapshot.mode,
-                                                 isBranchView: snapshot.isBranchView,
-                                                 rowHeight: snapshot.rowHeight, metadataValue: snapshot.metadataValue)
-        configureColumns(self.snapshot!)
-        tableView.reloadData()
+        guard let snapshot = snapshot(for: sender), var layout = configuredLayout, let raw = sender.representedObject as? String,
+              let paneColumn = PaneColumn(rawValue: raw), paneColumn != .name,
+              PaneColumn.available(in: snapshot.location).contains(paneColumn) else { return }
+        var visible = Set(layout.visibleColumns)
+        if visible.remove(paneColumn) == nil { visible.insert(paneColumn) }
+        layout.setVisibleColumns(visible)
+        _ = onColumnLayoutEdit?(.setPaneColumnLayout(snapshot.location, layout))
     }
 
-    @objc private func tableColumnsDidMove(_ notification: Notification) {
-        guard let snapshot else { return }
-        let ordered = tableView.tableColumns.compactMap { column -> PaneColumn? in
-            guard column.identifier.rawValue != "path", !column.isHidden else { return nil }
-            return PaneColumn(rawValue: column.identifier.rawValue)
+    @objc private func setDefaultColumnLayout(_ sender: NSMenuItem) {
+        guard snapshot(for: sender) != nil, let layout = configuredLayout else { return }
+        _ = onColumnLayoutEdit?(.setDefaultPaneColumnLayout(layout))
+    }
+
+    @objc private func resetColumnLayout(_ sender: NSMenuItem) {
+        guard let snapshot = snapshot(for: sender) else { return }
+        _ = onColumnLayoutEdit?(.setPaneColumnLayout(snapshot.location, nil))
+    }
+
+    private func snapshot(for item: NSMenuItem) -> PanePresentationSnapshot? {
+        guard !isTrackingHeader, let menu = item.menu, menu === tableView.headerView?.menu else { return nil }
+        return snapshot
+    }
+
+    private func trackHeaderEdit(_ track: () -> Void) {
+        guard let snapshot, let original = configuredLayout else { track(); return }
+        let widths = Dictionary(uniqueKeysWithValues: tableView.tableColumns.map { ($0.identifier, $0.width) })
+        let initialOrder = tableView.tableColumns.filter { !$0.isHidden }.map(\.identifier)
+        headerEditInvalidated = false
+        isTrackingHeader = true
+        track()
+        isTrackingHeader = false
+
+        guard let current = self.snapshot else { return }
+        if headerEditInvalidated || current.location != snapshot.location || current.isBranchView != snapshot.isBranchView {
+            preservingSelection { configureColumns(current, layout: current.columnLayout) }
+            updateResponsiveColumns(windowWidth: tableView.window?.frame.width ?? .greatestFiniteMagnitude)
+            return
         }
-        let oldColumns = snapshot.settings.columns(forPaneID: snapshot.paneID)
-        let hidden = oldColumns.filter { !ordered.contains($0) }
-        let columns = PanelSettings.normalized(ordered + hidden)
-        guard columns != oldColumns else { return }
-        onColumnsChanged?(columns)
+        var layout = original
+        var displayedOrder: [PaneColumn] = []
+        for column in tableView.tableColumns where !column.isHidden {
+            guard let id = PaneColumn(rawValue: column.identifier.rawValue) else { continue }
+            displayedOrder.append(id)
+            if widths[column.identifier] != column.width { layout.setWidth(Double(column.width), for: id) }
+        }
+        if tableView.tableColumns.filter({ !$0.isHidden }).map(\.identifier) != initialOrder {
+            layout.reorderDisplayedColumns(displayedOrder)
+        }
+        if layout != original, onColumnLayoutEdit?(.setPaneColumnLayout(current.location, layout)) != true {
+            preservingSelection { configureColumns(current, layout: original) }
+        }
+        updateResponsiveColumns(windowWidth: tableView.window?.frame.width ?? .greatestFiniteMagnitude)
     }
 
     private func updateDateFormatter(dateOnly: Bool, settings: PanelSettings) {
@@ -285,6 +389,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
+        guard !isRestoringSelection else { return }
         onSelectionChanged?(tableView.selectedRowIndexes)
     }
 
@@ -482,6 +587,19 @@ final class PaletteTableRowView: NSTableRowView {
         guard selectionHighlightStyle != .none else { return }
         accent.withAlphaComponent(isEmphasized ? 0.34 : 0.20).setFill()
         NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 4, yRadius: 4).fill()
+    }
+}
+
+@MainActor
+private final class PaneColumnHeaderView: NSTableHeaderView {
+    var trackEdit: ((() -> Void) -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        if let trackEdit {
+            trackEdit { super.mouseDown(with: event) }
+        } else {
+            super.mouseDown(with: event)
+        }
     }
 }
 

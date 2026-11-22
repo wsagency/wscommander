@@ -41,6 +41,8 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
 
     deinit { NotificationCenter.default.removeObserver(self) }
 
+    var columnLocation: (String) -> PaneLocation? = { _ in nil }
+
     private func buildInterface() {
         tabs.setAccessibilityIdentifier("settings-tabs")
         tabs.setAccessibilityLabel(String(localized: "Settings panes", comment: "Accessibility label for the settings tabs."))
@@ -355,29 +357,36 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     @objc private func chooseRightColumns(_ sender: NSButton) { chooseColumns(forPaneID: "right") }
 
     private func chooseColumns(forPaneID paneID: String) {
-        let current = settings.settings.panels.columns(forPaneID: paneID)
+        guard let location = columnLocation(paneID) else { return }
+        let current = settings.settings
+        let layout = current.paneColumnLayouts.layout(for: location, migrationColumns: current.panels.columns(forPaneID: paneID))
+        let available = PaneColumn.available(in: location)
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 4
         var choices: [(PaneColumn, NSButton)] = []
-        for column in PaneColumn.allCases {
+        for column in PaneColumn.allCases where available.contains(column) {
             let button = NSButton(checkboxWithTitle: column.title, target: nil, action: nil)
-            button.state = current.contains(column) ? .on : .off
+            button.state = layout.visibleColumns.contains(column) ? .on : .off
+            button.isEnabled = column != .name
             stack.addArrangedSubview(button)
             choices.append((column, button))
         }
         let alert = NSAlert()
-        alert.messageText = String(localized: "Choose \(paneID)-pane columns", comment: "Alert title for selecting columns in a pane.")
+        alert.messageText = String(localized: "Columns for \(location.displayString)", comment: "Settings dialog title with the folder or archive location.")
         alert.informativeText = String(localized: "Name is always shown. Column order can be changed by dragging headers.", comment: "Instructions for configuring pane columns.")
         alert.accessoryView = stack
         alert.addButton(withTitle: String(localized: "Save", comment: "Save selected pane columns."))
+        alert.addButton(withTitle: String(localized: "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let columns = PanelSettings.normalized(choices.filter { $0.1.state == .on }.map(\.0))
-        var updated = settings.settings
-        if paneID == "left" { updated.panels.leftColumns = columns } else { updated.panels.rightColumns = columns }
+        let visible = Set(choices.filter { $0.1.state == .on }.map(\.0))
+        guard visible != Set(layout.visibleColumns) else { return }
+        let latest = settings.settings
+        var updated = latest.paneColumnLayouts.layout(for: location, migrationColumns: latest.panels.columns(forPaneID: paneID))
+        updated.setVisibleColumns(visible)
         do {
-            _ = try settings.replace(with: updated, changedKeys: [.panels])
+            try settings.update(.setPaneColumnLayout(location, updated))
             status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
         } catch { showError(error.localizedDescription) }
     }

@@ -85,6 +85,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var cutEntryIDs: Set<PaneEntryID> = []
     private var isUpdatingVisibleRows = false
     private var panelSettings = PanelSettings()
+    private var columnLayouts = PaneColumnLayouts()
     private var quickSearchMode = QuickSearchMode.typeToFilter
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
 
@@ -133,7 +134,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onActivate: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
-    var onColumnsChanged: (([PaneColumn]) -> Void)?
+    var onColumnLayoutEdit: ((SettingsMutation) -> Bool)?
     var onDropEntries: (([PaneEntryReference], PaneLocation, Bool) -> Void)?
     var onOpenInNewTab: ((PaneLocation, Bool) -> Void)?
     var onViewModeChanged: (() -> Void)?
@@ -245,11 +246,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             setStatus: { [weak self] message in self?.setStatus(message) }
         ))
         volumeStatusAdapter.onChange = { [weak self] in self?.updateStatus() }
-        fullPresentation.onColumnsChanged = { [weak self] columns in
-            guard let self else { return }
-            if self.paneID == "left" { self.panelSettings.leftColumns = columns }
-            else { self.panelSettings.rightColumns = columns }
-            self.onColumnsChanged?(columns)
+        fullPresentation.onColumnLayoutEdit = { [weak self] edit in
+            self?.onColumnLayoutEdit?(edit) ?? false
         }
         fullPresentation.onSort = { [weak self] column in
             guard let self else { return }
@@ -283,6 +281,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    func applyColumnLayouts(_ layouts: PaneColumnLayouts) {
+        columnLayouts = layouts
+        if isViewLoaded { fullPresentation.updateColumnLayouts(layouts) }
+    }
 
     func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
         let previous = panelSettings
@@ -368,6 +371,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                  mode: tabs.activeViewMode,
                                  isBranchView: branchViewAdapter.isActive,
                                  rowHeight: rowHeight(for: panelSettings.rowDensity),
+                                 columnLayouts: columnLayouts,
                                  metadataValue: { [weak self] entry, column in
                                      self?.metadataValue(for: entry, column: column) ?? "?"
                                  })
@@ -857,7 +861,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func metadataValue(for entry: PaneEntry, column: PaneColumn) -> String {
-        let columns = Set(panelSettings.columns(forPaneID: paneID)).subtracting([.name, .extension, .size, .modified])
+        var columns = fullPresentation.metadataColumns
+        if let sortColumn = PaneVisibleRows.metadataSortColumn(for: sort), !branchViewAdapter.isActive {
+            columns.insert(sortColumn)
+        }
         return metadataLoader.value(
             for: entry,
             column: column,
@@ -871,6 +878,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                    values[sortColumn] != nil {
                     self.updateVisibleRows(origin: .ambient, showsProgress: false)
                 } else {
+                    if let sortColumn = PaneVisibleRows.metadataSortColumn(for: self.sort),
+                       !columns.contains(sortColumn), !self.branchViewAdapter.isActive {
+                        // The sort may have changed while the other metadata was loading.
+                        _ = self.metadataValue(for: self.visibleEntries[row], column: sortColumn)
+                    }
                     self.table.reloadData(forRowIndexes: IndexSet(integer: row),
                                           columnIndexes: IndexSet(integersIn: 0..<self.table.numberOfColumns))
                 }
@@ -879,17 +891,29 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     private func visibleTableEntryIDs() -> Set<PaneEntryID>? {
+        visibleTableRowRange().map { Set(visibleEntries[$0].map(\.id)) }
+    }
+
+    private func visibleTableRowRange() -> Range<Int>? {
         guard !table.isHidden, table.numberOfRows > 0 else { return nil }
         let visibleRows = table.rows(in: table.visibleRect)
         guard visibleRows.location >= 0, visibleRows.length > 0 else { return nil }
         let lower = min(visibleRows.location, visibleEntries.count)
         let upper = min(visibleRows.location + visibleRows.length, visibleEntries.count)
-        return Set(visibleEntries[lower..<max(lower, upper)].map(\.id))
+        return lower..<max(lower, upper)
     }
 
     @objc private func visibleTableRowsDidChange(_ notification: Notification) {
-        guard let visibleEntryIDs = visibleTableEntryIDs() else { return }
-        metadataLoader.cancelOffscreenEntries(visibleEntryIDs)
+        guard let rows = visibleTableRowRange() else { return }
+        metadataLoader.cancelOffscreenEntries(Set(visibleEntries[rows].map(\.id)))
+        // A folder can hide the sort column. Load its metadata for visible entries independently of the header.
+        guard !branchViewAdapter.isActive,
+              let sortColumn = PaneVisibleRows.metadataSortColumn(for: sort),
+              !fullPresentation.metadataColumns.contains(sortColumn),
+              case .local = navigation.location else { return }
+        for entry in visibleEntries[rows] where entry.name != ".." {
+            _ = metadataValue(for: entry, column: sortColumn)
+        }
     }
 
     private func tableSelectionDidChange(_ indexes: IndexSet) {

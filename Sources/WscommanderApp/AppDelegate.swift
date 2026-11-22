@@ -136,6 +136,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                                        tabViewModes: rightViewModes, router: locationRouter(),
                                        applicationLauncher: applicationLauncher)
         let currentSettings = settingsCoordinator.settings
+        leftPane.applyColumnLayouts(currentSettings.paneColumnLayouts)
+        rightPane.applyColumnLayouts(currentSettings.paneColumnLayouts)
         leftPane.applySettings(panels: currentSettings.panels, quickSearchMode: currentSettings.general.quickSearchMode)
         rightPane.applySettings(panels: currentSettings.panels, quickSearchMode: currentSettings.general.quickSearchMode)
         wire(leftPane, index: 0)
@@ -380,6 +382,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
         }
         if changed.contains(.automation) { automationController?.applySettings() }
+        if changed.contains(.paneColumnLayouts) {
+            let layouts = settingsCoordinator.settings.paneColumnLayouts
+            leftPane.applyColumnLayouts(layouts)
+            rightPane.applyColumnLayouts(layouts)
+        }
     }
 
     /// Whether the app can take automation requests that need the main window.
@@ -630,6 +637,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             settingsWindowController = SettingsWindowController(settings: settingsCoordinator,
                                                                 registry: commandRegistry,
                                                                 automation: automationController)
+            settingsWindowController?.columnLocation = { [weak self] paneID in
+                (paneID == "left" ? self?.leftPane : self?.rightPane)?.navigation.location
+            }
         }
         settingsWindowController?.showWindow(self)
         WindowCentering.center(settingsWindowController?.window, on: window)
@@ -658,17 +668,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func wire(_ pane: PaneViewController, index: Int) {
-        pane.onColumnsChanged = { [weak self, weak pane] columns in
-            guard let self, let pane else { return }
-            var updated = self.settingsCoordinator.settings
-            if index == 0 { updated.panels.leftColumns = columns }
-            else { updated.panels.rightColumns = columns }
+        pane.onColumnLayoutEdit = { [weak self, weak pane] edit in
+            guard let self, let pane else { return false }
             do {
-                _ = try self.settingsCoordinator.replace(with: updated, changedKeys: [.panels])
+                try self.settingsCoordinator.update(edit)
+                return true
             } catch {
                 pane.setStatus(String.localizedStringWithFormat(
                     String(localized: "Could not save columns: %1$@"), error.localizedDescription
                 ))
+                return false
             }
         }
         pane.onActivate = { [weak self] in
