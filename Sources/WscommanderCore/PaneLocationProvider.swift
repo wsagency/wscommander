@@ -344,7 +344,7 @@ public struct RemotePaneLocationProvider: PaneLocationProvider {
             throw RemoteFileSystemError.connectionLost(String(localized: "Remote profile is unavailable", bundle: .main, comment: "Pane location error or entry attribute note."))
         }
         let fs = try await sessions.establishedSession(profileID: profileID, profile: profile, factory: factory)
-        let entries = try await fs.list(path: path).map { item in
+        let entries = try await fs.listForPane(path: path).map { item in
             let child = Self.join(path, item.name)
             var entry = PaneEntry(id: .remote(profileID, child), reference: .remote(profileID: profileID, path: child), name: item.name,
                                   kind: item.isSymlink ? .symbolicLink : (item.isDirectory ? .directory : .file), size: item.size,
@@ -579,6 +579,12 @@ public actor RemotePaneSessionRegistry {
     }
     public func state(profileID: String) -> PaneConnectionState { states[profileID] ?? .disconnected }
 
+    /// A read of the existing pane's metadata never looks up or creates a transport.
+    func listedTransferSizes(profileID: String, path: String, requiring generation: Int) -> [String: Int64] {
+        guard self.generation(for: profileID) == generation else { return [:] }
+        return sessions[profileID]?.listedTransferSizes(path: path) ?? [:]
+    }
+
     /// An interactive change operates on the user's current session and never waits for a
     /// connection attempt or causes a disconnected profile to be reopened.
     func connectedSession(profileID: String, expectedGeneration: UUID) throws -> any RemoteFileSystem {
@@ -600,11 +606,27 @@ final class RemotePaneSession: RemoteFileSystem, @unchecked Sendable {
     private var invalidated = false
     private var runningCalls = 0
     private var idleWaiters: [CheckedContinuation<Void, Never>] = []
+    private var lastPaneSizes: (path: String, sizes: [String: Int64])?
 
     init(_ fileSystem: any RemoteFileSystem) { self.fileSystem = fileSystem }
 
     func list(path: String) async throws -> [RemoteEntry] {
         try await admitted { try await self.fileSystem.list(path: path) }
+    }
+    func listForPane(path: String) async throws -> [RemoteEntry] {
+        let entries = try await list(path: path)
+        // Bound the metadata kept in addition to the pane's own listing.
+        let sizes = entries.prefix(4096).reduce(into: [String: Int64]()) { $0[$1.name] = $1.transferPayloadSize }
+        lock.withLock {
+            if !invalidated { lastPaneSizes = (RemotePaneLocationProvider.normalize(path), sizes) }
+        }
+        return entries
+    }
+    func listedTransferSizes(path: String) -> [String: Int64] {
+        lock.withLock {
+            guard !invalidated, let lastPaneSizes, lastPaneSizes.path == path else { return [:] }
+            return lastPaneSizes.sizes
+        }
     }
     func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
                   progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {

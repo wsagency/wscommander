@@ -192,6 +192,7 @@ public actor SFTPClient: RemoteFileSystem {
         let handle = try await openFile(path, flags: SFTPOpenFlags.read)
         do {
             let descriptor = outputDescriptor
+            progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: totalSize))
             try await readFile(handle: handle, path: remotePath, size: totalSize, progress: progress) { data, offset in
                 try Self.pwriteAll(descriptor, data: data, offset: offset)
             }
@@ -276,6 +277,7 @@ public actor SFTPClient: RemoteFileSystem {
         /// True once the server took the last byte: the staged file then holds the whole file.
         var arrived = false
         do {
+            progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: size))
             try await writeFile(
                 handle: handle,
                 path: remotePath,

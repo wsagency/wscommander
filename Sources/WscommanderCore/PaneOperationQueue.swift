@@ -31,6 +31,8 @@ public struct QueuedPaneOperationSnapshot: Sendable, Identifiable {
 public struct PaneOperationQueueSnapshot: Sendable {
     public let operations: [QueuedPaneOperationSnapshot]
     public let progress: FileOperationProgress
+    /// Work that has started and has yet to finish, including a parked handoff.
+    public let activeProgress: FileOperationProgress
 }
 
 /// Runs the pane part of the shared FIFO and at most one foreground transfer.
@@ -152,13 +154,13 @@ public actor PaneOperationQueue {
                 phase: phase, hasStarted: entry.startedInForeground || entry.phase == .backgroundRunning,
                 progress: progress, report: entry.report, speedBytesPerSecond: speed)
         }
-        let complete = rows.reduce(0) { $0 + $1.progress.completedItems }
-        let total = rows.reduce(0) { $0 + $1.progress.totalItems }
-        let bytes = rows.reduce(Int64(0)) { $0 + $1.progress.bytesCopied }
         let current = rows.first { $0.id == activeID }
             ?? rows.first { $0.phase == .foreground || $0.phase == .finishingCurrentItem }
-        return PaneOperationQueueSnapshot(operations: rows, progress: .init(completedItems: complete, totalItems: total,
-            currentPath: current?.progress.currentPath, bytesCopied: bytes))
+        let active = rows.filter { $0.hasStarted && $0.phase != nil }
+        let path = current?.progress.currentPath ?? active.first?.progress.currentPath
+        return PaneOperationQueueSnapshot(operations: rows,
+            progress: .aggregate(rows.map(\.progress), currentPath: current?.progress.currentPath),
+            activeProgress: .aggregate(active.map(\.progress), currentPath: path))
     }
 
     public func waitUntilFinished(_ id: UUID) async {
@@ -354,6 +356,7 @@ public actor PaneOperationQueue {
 
     private func finish(_ report: PaneOperationReport, id: UUID) {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return }
+        entries[index].gate.settle()
         entries[index].report = report
         entries[index].task = nil
         if report.wasCancelled || report.items.contains(where: { $0.outcome == .cancelled }) {

@@ -73,6 +73,7 @@ public actor FTPClient: RemoteFileSystem {
         let safePath = try Self.safeArgument(resolvedPath)
         let expectedSize: UInt64?
         do {
+            try await setBinaryType()
             expectedSize = try await remoteSize(of: safePath)
         } catch {
             throw Self.normalized(error, path: remotePath)
@@ -115,8 +116,9 @@ public actor FTPClient: RemoteFileSystem {
         var received: UInt64 = 0
         do {
             try Task.checkCancellation()
-            let transferTask = try await beginDataTransfer(command: "RETR \(safePath)")
+            let transferTask = try await beginDataTransfer(command: "RETR \(safePath)", binaryTypeSet: true)
             dataTask = transferTask
+            progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: expectedSize))
             while true {
                 try Task.checkCancellation()
                 let chunk = try await readStream(transferTask)
@@ -229,6 +231,7 @@ public actor FTPClient: RemoteFileSystem {
                 staged = true
             }
             dataTask = transferTask
+            progress(RemoteTransferProgress(path: remotePath, bytesTransferred: 0, totalBytes: size))
             while true {
                 try Task.checkCancellation()
                 let count = try Self.readChunk(sourceDescriptor, into: buffer, count: bufferSize)
@@ -723,12 +726,12 @@ public actor FTPClient: RemoteFileSystem {
     /// `beforeCommand` runs when the data connection is set up, directly before `command` is
     /// sent: passive setup is two commands and a connection, and a command that changes the
     /// server is checked after them, not before.
-    private func beginDataTransfer(command: String, beforeCommand: () throws -> Void = {}) async throws -> URLSessionStreamTask {
+    private func beginDataTransfer(command: String, binaryTypeSet: Bool = false,
+                                   beforeCommand: () throws -> Void = {}) async throws -> URLSessionStreamTask {
         guard profile.passive else {
             throw RemoteFileSystemError.unsupported(String(localized: "Active FTP mode is not implemented.", bundle: .main, comment: "FTP error."))
         }
-        let typeReply = try await sendCommand("TYPE I")
-        try Self.require(typeReply, accepted: [200], path: profile.host)
+        if !binaryTypeSet { try await setBinaryType() }
         let dataTask = try await openPassiveDataConnection()
         let preliminary: FTPReply
         do {
@@ -741,6 +744,11 @@ public actor FTPClient: RemoteFileSystem {
         }
         activeDataTask = dataTask
         return dataTask
+    }
+
+    private func setBinaryType() async throws {
+        let typeReply = try await sendCommand("TYPE I")
+        try Self.require(typeReply, accepted: [200], path: profile.host)
     }
 
     private func finishDataTransfer(_ dataTask: URLSessionStreamTask) async throws {
