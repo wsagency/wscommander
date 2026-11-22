@@ -8273,6 +8273,10 @@ private extension AppKitSmoke {
             guard abs(editor.frame.minX - expected.minX) <= 1, abs(editor.frame.minY - expected.minY) <= 1 else {
                 return "The Directory Hotlist editor opened at \(editor.frame.origin), expected \(expected.origin) for commander frame \(window.frame)."
             }
+            guard application.sendAction(action, to: configure.target, from: configure),
+                  application.windows.filter({ $0.isVisible && $0.title == editor.title }) == [editor] else {
+                return "Configure opened a second editor while the first was still visible."
+            }
         }
         return nil
     }
