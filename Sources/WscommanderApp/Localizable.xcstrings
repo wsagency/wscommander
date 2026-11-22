@@ -12,6 +12,8 @@
     "WS Commander Light" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "WS Commander svijetla" } } } },
     "WS Commander Dark" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "WS Commander tamna" } } } },
     "New Theme…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nova tema…" } } } },
+    "%@ (Custom)" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%@ (Prilagođena)" } } } },
+    "Some custom themes could not be loaded." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Neke prilagođene teme nije bilo moguće učitati." } } } },
     "Edit Theme…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Uredi temu…" } } } },
     "Remove Theme…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ukloni temu…" } } } },
     "New Theme" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nova tema" } } } },

@@ -349,6 +349,47 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertNil(loaded.selectedCustomTheme)
     }
 
+    func testMalformedCustomPresetsPreserveTheRestOfTheSettings() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SettingsStore(url: directory.appendingPathComponent("settings.json"))
+        var settings = ApplicationSettings(panels: .init(fontName: "Menlo", fontSize: 15, theme: .macLight))
+        settings.general.showHiddenFiles = true
+        try store.save(settings)
+
+        let id = UUID()
+        let valid: [String: Any] = ["id": id.uuidString, "name": "  Studio  ", "base": "macLight",
+                                     "fontName": " ", "fontSize": -1, "colors": ["chrome": 0x01000000]]
+        var unknownBase = valid
+        unknownBase["id"] = UUID().uuidString
+        unknownBase["base"] = "futureTheme"
+        var duplicate = valid
+        duplicate["name"] = "Duplicated ID"
+        var blank = valid
+        blank["id"] = UUID().uuidString
+        blank["name"] = " "
+
+        let data = try Data(contentsOf: store.url)
+        var document = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var settingsObject = try XCTUnwrap(document["settings"] as? [String: Any])
+        var panelObject = try XCTUnwrap(settingsObject["panels"] as? [String: Any])
+        panelObject["customThemes"] = [unknownBase, valid, duplicate, blank]
+        panelObject["selectedCustomThemeID"] = id.uuidString
+        settingsObject["panels"] = panelObject
+        document["settings"] = settingsObject
+        try JSONSerialization.data(withJSONObject: document).write(to: store.url)
+
+        let loaded = try store.loadOrBackup()
+        let expected = CustomWorkspaceTheme(id: id, name: "Studio", base: .macLight, fontName: "system", fontSize: 8)
+        XCTAssertNotNil(loaded.diagnostic)
+        XCTAssertNil(loaded.backupURL)
+        XCTAssertEqual(loaded.settings.general, settings.general)
+        XCTAssertEqual(loaded.settings.panels.fontName, "Menlo")
+        XCTAssertEqual(loaded.settings.panels.fontSize, 15)
+        XCTAssertEqual(loaded.settings.panels.customThemes, [expected])
+        XCTAssertEqual(loaded.settings.panels.selectedCustomTheme, expected)
+    }
+
     func testColumnAvailabilityDependsOnLocationKind() {
         let local = PaneColumn.available(in: .local(URL(fileURLWithPath: "/tmp")))
         let archive = PaneColumn.available(in: .archive(archiveURL: URL(fileURLWithPath: "/tmp/a.zip"), innerPath: ""))

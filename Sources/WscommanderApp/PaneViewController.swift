@@ -301,6 +301,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private func refreshAppearancePreservingSelection() {
         let selection = currentSelectedIndexes
         let cursor = currentCursorIndex
+        let wasVisible = cursor >= 0 && (usesCollectionPresentation
+            ? collectionPresentation.isItemVisible(at: cursor) : table.visibleRect.intersects(table.rect(ofRow: cursor)))
         isUpdatingCollectionSelection = true
         defer { isUpdatingCollectionSelection = false }
         let snapshot = presentationSnapshot()
@@ -318,6 +320,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 table.selectRowIndexes(selection, byExtendingSelection: false)
             }
         }
+        guard wasVisible else { return }
+        view.layoutSubtreeIfNeeded()
+        if usesCollectionPresentation {
+            if !collectionPresentation.isItemVisible(at: cursor) { collectionPresentation.scrollToItem(at: cursor) }
+        } else {
+            table.scrollRowToVisible(cursor)
+        }
     }
 
     private func updateThemeChrome() {
@@ -327,7 +336,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         pathField.font = .systemFont(ofSize: CGFloat(min(max(panelSettings.fontSize, 8), 32)))
         headerHeightConstraint?.constant = max(native ? 36 : 28, pathField.intrinsicContentSize.height + 4)
         filterWidthConstraint?.constant = native ? 130 : 180
-        status.textColor = appearance.palette.text ?? .secondaryLabelColor
+        status.textColor = appearance.palette.statusText
         tabStripAdapter.applyTheme(appearance.theme)
     }
 

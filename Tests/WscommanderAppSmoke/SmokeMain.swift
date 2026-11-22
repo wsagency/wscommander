@@ -9080,13 +9080,16 @@ private extension AppKitSmoke {
         let save = try control("theme-editor-save", in: create, as: NSButton.self)
         save.performClick(nil)
         guard settingsWindow.attachedSheet != nil, appDelegate.settingsCoordinator.settings.panels == settings,
-              let error = findView(create, identifier: "theme-editor-error", as: NSTextField.self), !error.isHidden else {
-            throw smokeFailure("An empty theme name was accepted.")
+              let error = findView(create, identifier: "theme-editor-error", as: NSTextField.self), !error.isHidden,
+              name.currentEditor() != nil else {
+            throw smokeFailure("An empty theme name was accepted or lost focus.")
         }
         name.stringValue = "Studio"
+        name.currentEditor()?.string = name.stringValue
         base.selectItem(withTitle: WorkspaceTheme.macDark.title)
         font.stringValue = "Menlo-Regular"
-        size.stringValue = "32"
+        let pointSize = 31.756
+        size.stringValue = pointSize.formatted(.number.precision(.fractionLength(0...3)))
         let colors: [(String, UInt32)] = [
             ("chrome", 0x212631), ("list", 0x192231), ("alternate", 0x202834), ("text", 0xFFEEDD), ("accent", 0x77AAFF)
         ]
@@ -9101,7 +9104,7 @@ private extension AppKitSmoke {
         try waitForSmokeCondition("Saving a custom theme did not close the editor.") { settingsWindow.attachedSheet == nil }
         mainWindow.contentView?.layoutSubtreeIfNeeded()
         guard let preset = appDelegate.settingsCoordinator.settings.panels.selectedCustomTheme,
-              preset.name == "Studio", preset.base == .macDark, preset.fontName == "Menlo-Regular", preset.fontSize == 32,
+              preset.name == "Studio", preset.base == .macDark, preset.fontName == "Menlo-Regular", preset.fontSize == pointSize,
               preset.colors == WorkspaceThemeColors(chrome: 0x212631, list: 0x192231, alternate: 0x202834, text: 0xFFEEDD, accent: 0x77AAFF),
               try store.loadOrBackup().settings.panels.selectedCustomTheme == preset,
               editTheme.isEnabled, removeTheme.isEnabled else {
@@ -9122,7 +9125,8 @@ private extension AppKitSmoke {
         }
         guard briefLayout.itemSize.height == table.rowHeight,
               let cell = table.view(atColumn: 0, row: marker, makeIfNecessary: true) as? NSTableCellView,
-              let label = cell.textField, label.font?.fontName == "Menlo-Regular", label.font?.pointSize == 32,
+              let label = cell.textField, label.font?.fontName == "Menlo-Regular",
+              abs((label.font?.pointSize ?? 0) - pointSize) < 0.01,
               label.textColor == WorkspacePalette.color(0xFFEEDD), table.rowHeight >= label.fittingSize.height else {
             throw smokeFailure("The custom theme did not render its large font or size both file lists to fit it.")
         }
@@ -9144,13 +9148,19 @@ private extension AppKitSmoke {
         editSave.performClick(nil)
         try waitForSmokeCondition("Saving an edited theme did not close the editor.") { settingsWindow.attachedSheet == nil }
         let edited = try store.loadOrBackup().settings.panels.selectedCustomTheme
-        guard edited?.id == preset.id, edited?.name == "Studio Glass", edited?.base == .glassSystem, edited?.colors.accent == nil,
+        guard edited?.id == preset.id, edited?.name == "Studio Glass", edited?.base == .glassSystem,
+              edited?.colors.accent == nil, edited?.fontSize == pointSize,
               application.appearance == nil, mainWindow.titlebarSeparatorStyle == .none,
               let mainContent = mainWindow.contentView,
               findView(mainContent, identifier: "workspace-glass-controls", as: NSView.self) != nil,
-              menu.items.first(where: { $0.representedObject as? WorkspaceThemeSelection == custom })?.title == "Studio Glass",
-              choice.selectedItem?.title == "Studio Glass" else {
+              menu.items.first(where: { $0.representedObject as? WorkspaceThemeSelection == custom })?.title == "Studio Glass (Custom)",
+              choice.selectedItem?.title == "Studio Glass (Custom)" else {
             throw smokeFailure("Editing the selected preset did not update both switchers or preserve the Glass base.")
+        }
+        let lightPalette = WorkspaceAppearance(theme: .macLight, overrides: .init(list: 0x191E25, text: 0xFFFFFF)).palette
+        let darkPalette = WorkspaceAppearance(theme: .macLight, overrides: .init(chrome: 0x191E25)).palette
+        guard lightPalette.statusText == .secondaryLabelColor, darkPalette.statusText == .white else {
+            throw smokeFailure("Pane status contrast used the file-list text color.")
         }
         removeTheme.performClick(nil)
         try waitForSmokeCondition("Removing a theme did not ask for confirmation.") { settingsWindow.attachedSheet?.contentView != nil }
@@ -9173,6 +9183,62 @@ private extension AppKitSmoke {
             throw smokeFailure("The theme settings workflow changed unrelated panel preferences, listings, cursors, or selections.")
         }
         print("SMOKE ASSERT PASS: Settings creates, edits and removes persisted themes and both switchers apply them live")
+    }
+
+    private func verifyThemeKeepsCursorVisible() throws {
+        let folder = targetPath.appendingPathComponent("theme-scroll", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        for index in 0..<80 {
+            try Data().write(to: folder.appendingPathComponent(String(format: "entry-%03d.txt", index)))
+        }
+        let paneID = "theme-scroll-smoke"
+        let pane = PaneViewController(paneID: paneID, tabLocations: [.local(folder)], activeTabIndex: 0,
+                                      sort: .nameAscending, showHidden: false, recents: [],
+                                      router: PaneLocationRouter(remote: RemotePaneLocationProvider(profiles: [])))
+        let viewport = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 420),
+                                styleMask: [.titled], backing: .buffered, defer: false)
+        viewport.isReleasedWhenClosed = false
+        viewport.contentViewController = pane
+        viewport.setContentSize(NSSize(width: 440, height: 420))
+        viewport.orderFront(nil)
+        defer { viewport.close() }
+        try waitForSmokeCondition("The theme scroll fixture did not list the deep cursor.") {
+            !pane.isListingInProgress && pane.displayedEntries.contains { $0.name == "entry-064.txt" }
+        }
+        let settings = PanelSettings(fontSize: 12, theme: .macLight)
+        var magnified = settings
+        let large = CustomWorkspaceTheme(name: "Large", base: .macLight, fontName: "system", fontSize: 32)
+        magnified.saveCustomTheme(large)
+        magnified.selectTheme(.custom(large.id))
+        for mode in [PaneViewMode.full, .brief] {
+            pane.setViewMode(mode)
+            pane.applySettings(panels: settings, quickSearchMode: .typeToFilter)
+            viewport.contentView?.layoutSubtreeIfNeeded()
+            pane.selectEntry(named: "entry-064.txt")
+            guard let cursor = pane.cursorEntry, let row = pane.displayedEntries.firstIndex(where: { $0.id == cursor.id }) else {
+                throw smokeFailure("The theme scroll fixture has no cursor.")
+            }
+            if let table = pane.focusView as? NSTableView {
+                table.scrollRowToVisible(row)
+            } else if let collection = pane.focusView as? NSCollectionView {
+                collection.scrollToItems(at: [IndexPath(item: row, section: 0)], scrollPosition: .centeredHorizontally)
+            }
+            func cursorIsVisible() -> Bool {
+                if let table = pane.focusView as? NSTableView {
+                    return table.visibleRect.intersects(table.rect(ofRow: row))
+                }
+                guard let collection = pane.focusView as? NSCollectionView,
+                      let item = collection.layoutAttributesForItem(at: IndexPath(item: row, section: 0)) else { return false }
+                return collection.visibleRect.intersects(item.frame)
+            }
+            try waitForSmokeCondition("The \(mode) cursor at row \(row) was offscreen before applying a larger font.") { cursorIsVisible() }
+            pane.applySettings(panels: magnified, quickSearchMode: .typeToFilter)
+            try waitForSmokeCondition("The larger font hid the cursor in \(mode).") {
+                pane.cursorEntry?.id == cursor.id && cursorIsVisible()
+            }
+        }
+        print("SMOKE ASSERT PASS: Full and Brief keep a visible deep cursor after changing the theme font")
     }
 
     private func verifyMCPConfigurationPreview(window: NSWindow, content: NSView, tabs: NSTabView) throws {
@@ -9251,8 +9317,11 @@ private extension AppKitSmoke {
             settingsWindow.close()
             return failure
         }
-        do { try verifyCustomWorkspaceThemes(settingsWindow: settingsWindow, mainWindow: window, content: content,
-                                            panes: panes, table: table, choice: themeChoice) }
+        do {
+            try verifyCustomWorkspaceThemes(settingsWindow: settingsWindow, mainWindow: window, content: content,
+                                            panes: panes, table: table, choice: themeChoice)
+            try verifyThemeKeepsCursorVisible()
+        }
         catch {
             settingsWindow.close()
             return error.localizedDescription

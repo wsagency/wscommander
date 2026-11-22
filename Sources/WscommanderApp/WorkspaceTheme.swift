@@ -78,6 +78,16 @@ struct WorkspacePalette: Equatable {
     let text: NSColor?
     let accent: NSColor?
 
+    var statusText: NSColor {
+        guard let background = chrome?.usingColorSpace(.sRGB) else { return .secondaryLabelColor }
+        func linear(_ value: CGFloat) -> CGFloat {
+            value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4)
+        }
+        let luminance = 0.2126 * linear(background.redComponent)
+            + 0.7152 * linear(background.greenComponent) + 0.0722 * linear(background.blueComponent)
+        return luminance >= 0.179 ? .black : .white
+    }
+
     static func color(_ rgb: UInt32) -> NSColor {
         NSColor(srgbRed: CGFloat((rgb >> 16) & 255) / 255,
                 green: CGFloat((rgb >> 8) & 255) / 255,
@@ -137,7 +147,10 @@ extension PanelSettings {
         }
         if !customThemes.isEmpty {
             items.append(.separator())
-            items += customThemes.map { item(title: $0.name, selection: .custom($0.id)) }
+            items += customThemes.map { preset in
+                item(title: String(localized: "\(preset.name) (Custom)", comment: "Custom workspace theme name in a theme picker."),
+                     selection: .custom(preset.id))
+            }
         }
         return items
     }
@@ -161,6 +174,8 @@ final class WorkspaceThemeEditor: NSObject {
     private let errorLabel = NSTextField(wrappingLabelWithString: "")
     private let id: UUID
     private let savedFont: String
+    private let savedSize: Double
+    private let displayedSize: String
     private let systemFontTitle = String(localized: "System Font")
     private let submit: (CustomWorkspaceTheme) -> String?
     private var colors: [ColorControl] = []
@@ -168,6 +183,8 @@ final class WorkspaceThemeEditor: NSObject {
     init(preset: CustomWorkspaceTheme, title: String, submit: @escaping (CustomWorkspaceTheme) -> String?) {
         id = preset.id
         savedFont = preset.fontName
+        savedSize = preset.fontSize
+        displayedSize = preset.fontSize.formatted(.number.precision(.fractionLength(0...6)))
         self.submit = submit
         super.init()
         name.stringValue = preset.name
@@ -177,7 +194,7 @@ final class WorkspaceThemeEditor: NSObject {
         })
         font.completes = true
         font.stringValue = preset.fontName == "system" ? systemFontTitle : preset.fontName
-        size.stringValue = preset.fontSize.formatted(.number.precision(.fractionLength(0...2)))
+        size.stringValue = displayedSize
         for theme in WorkspaceTheme.allCases {
             base.addItem(withTitle: theme.title)
             base.lastItem?.representedObject = theme
@@ -303,38 +320,42 @@ final class WorkspaceThemeEditor: NSObject {
         guard sheet.makeFirstResponder(nil) else { return }
         let name = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
-            showError(String(localized: "Enter a name for the theme."))
+            showError(String(localized: "Enter a name for the theme."), focus: self.name)
             return
         }
-        let size = try? Double(size.stringValue.trimmingCharacters(in: .whitespacesAndNewlines), format: .number, lenient: false)
+        let inputSize = size.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let size = inputSize == displayedSize ? savedSize : try? Double(inputSize, format: .number, lenient: false)
         guard let size, (8...32).contains(size) else {
-            showError(String(localized: "Font size must be between 8 and 32 points."))
+            showError(String(localized: "Font size must be between 8 and 32 points."), focus: self.size)
             return
         }
         let choice = font.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let font = choice.isEmpty || choice == systemFontTitle ? "system" : choice
         guard font == "system" || font == savedFont || NSFont(name: font, size: size) != nil else {
-            showError(String(localized: "Enter an installed font's PostScript name or “system”."))
+            showError(String(localized: "Enter an installed font's PostScript name or “system”."), focus: self.font)
             return
         }
         var overrides = WorkspaceThemeColors()
         for control in colors where control.inherit.state == .off {
             guard let rgb = WorkspacePalette.rgb(control.well.color) else {
-                showError(String(localized: "Choose a solid color."))
+                showError(String(localized: "Choose a solid color."), focus: control.well)
                 return
             }
             overrides[keyPath: control.key] = rgb
         }
         let preset = CustomWorkspaceTheme(id: id, name: name, base: selectedBase, colors: overrides,
                                           fontName: font, fontSize: size)
-        if let error = submit(preset) { showError(error) }
+        if let error = submit(preset) { showError(error, focus: self.name) }
         else { sheet.sheetParent?.endSheet(sheet, returnCode: .OK) }
     }
 
     @objc private func cancel(_ sender: NSButton) { sheet.sheetParent?.endSheet(sheet, returnCode: .cancel) }
 
-    private func showError(_ message: String) {
+    private func showError(_ message: String, focus: NSView) {
         errorLabel.stringValue = message
         errorLabel.isHidden = false
+        sheet.makeFirstResponder(focus)
+        NSAccessibility.post(element: sheet, notification: .announcementRequested,
+                             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
     }
 }

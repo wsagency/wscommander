@@ -214,6 +214,14 @@ public struct WorkspaceThemeColors: Codable, Equatable, Sendable {
         self.text = text
         self.accent = accent
     }
+
+    fileprivate var validated: Self {
+        func rgb(_ value: UInt32?) -> UInt32? {
+            value.flatMap { $0 <= 0xFF_FF_FF ? $0 : nil }
+        }
+        return Self(chrome: rgb(chrome), list: rgb(list), alternate: rgb(alternate),
+                    text: rgb(text), accent: rgb(accent))
+    }
 }
 
 public struct CustomWorkspaceTheme: Codable, Equatable, Identifiable, Sendable {
@@ -232,6 +240,17 @@ public struct CustomWorkspaceTheme: Codable, Equatable, Identifiable, Sendable {
         self.colors = colors
         self.fontName = fontName
         self.fontSize = fontSize
+    }
+
+    fileprivate var validated: Self? {
+        var theme = self
+        theme.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !theme.name.isEmpty else { return nil }
+        theme.fontName = fontName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if theme.fontName.isEmpty { theme.fontName = "system" }
+        theme.fontSize = fontSize.isFinite ? min(max(fontSize, 8), 32) : 12
+        theme.colors = colors.validated
+        return theme
     }
 }
 
@@ -291,6 +310,8 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     }
 
     public mutating func saveCustomTheme(_ preset: CustomWorkspaceTheme) {
+        guard let preset = preset.validated,
+              !customThemes.contains(where: { $0.id != preset.id && $0.name.caseInsensitiveCompare(preset.name) == .orderedSame }) else { return }
         if let index = customThemes.firstIndex(where: { $0.id == preset.id }) {
             customThemes[index] = preset
         } else {
@@ -333,8 +354,20 @@ public struct PanelSettings: Codable, Equatable, Sendable {
                   leftColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .leftColumns) ?? [.name, .extension, .size, .modified, .attributes],
                   rightColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .rightColumns) ?? [.name, .extension, .size, .modified, .attributes],
                   theme: theme ?? .original)
-        customThemes = try values.decodeIfPresent([CustomWorkspaceTheme].self, forKey: .customThemes) ?? []
-        if let id = try values.decodeIfPresent(UUID.self, forKey: .selectedCustomThemeID) {
+        if var presets = try? values.nestedUnkeyedContainer(forKey: .customThemes) {
+            var ids = Set<UUID>()
+            var names = Set<String>()
+            while !presets.isAtEnd {
+                // A malformed or future preset should never discard other application preferences.
+                guard let element = try? presets.superDecoder() else { break }
+                guard let preset = (try? CustomWorkspaceTheme(from: element))?.validated,
+                      !ids.contains(preset.id),
+                      names.insert(preset.name.lowercased()).inserted else { continue }
+                ids.insert(preset.id)
+                customThemes.append(preset)
+            }
+        }
+        if let id = try? values.decode(UUID.self, forKey: .selectedCustomThemeID) {
             selectTheme(.custom(id))
         }
     }
@@ -648,7 +681,15 @@ public struct SettingsStore: Sendable {
             }
             do {
                 let document = try JSONDecoder().decode(Document.self, from: data)
-                return SettingsLoadResult(settings: document.settings)
+                let panels = (root["settings"] as? [String: Any])?["panels"] as? [String: Any]
+                let rawPresets = panels?["customThemes"]
+                let savedCount = (rawPresets as? [Any])?.count
+                let skippedPresets = rawPresets != nil && !(rawPresets is NSNull)
+                    && savedCount != document.settings.panels.customThemes.count
+                let diagnostic = skippedPresets
+                    ? String(localized: "Some custom themes could not be loaded.", bundle: .main, comment: "Settings load diagnostic when invalid presets are skipped.")
+                    : nil
+                return SettingsLoadResult(settings: document.settings, diagnostic: diagnostic)
             } catch {
                 return try backupInvalidDocument(diagnostic: String(localized: "The settings document is malformed: \(error.localizedDescription)", bundle: .main, comment: "Settings load diagnostic."))
             }

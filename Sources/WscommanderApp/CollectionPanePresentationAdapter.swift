@@ -130,6 +130,11 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         collectionView.scrollToItems(at: [IndexPath(item: row, section: 0)], scrollPosition: position)
     }
 
+    func isItemVisible(at row: Int) -> Bool {
+        guard let attributes = collectionView.layoutAttributesForItem(at: IndexPath(item: row, section: 0)) else { return false }
+        return collectionView.visibleRect.intersects(attributes.frame)
+    }
+
     func setNextFocusView(_ view: NSView?) {
         collectionView.nextKeyView = view
     }
