@@ -48,6 +48,15 @@ public struct NetworkServerAddress: Codable, Equatable, Sendable {
     }
 
     public init(url: URL) throws { try self.init(url.absoluteString) }
+
+    /// Pass a server-only SMB/AFP URL to NetFS so it can present its native share chooser.
+    var netFSMountURL: URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme == "smb" || components.scheme == "afp",
+              components.percentEncodedPath == "/" else { return url }
+        components.percentEncodedPath = ""
+        return components.url ?? url
+    }
 }
 
 public enum NetworkVolumeError: Error, LocalizedError {
@@ -58,6 +67,8 @@ public enum NetworkVolumeError: Error, LocalizedError {
     case cancelled(code: Int32)
     case mountFailed(code: Int32)
     case unmountFailed(Error)
+    case noLongerMounted
+    case disconnectInProgress
     case corruptRecentServers
     case unsupportedRecentServersVersion(Int)
 
@@ -77,6 +88,10 @@ public enum NetworkVolumeError: Error, LocalizedError {
             return String(localized: "The network volume could not be mounted (error \(code)).", comment: "Network error with the NetFS mount failure code.")
         case .unmountFailed(let error):
             return String(localized: "The network volume could not be disconnected: \(error.localizedDescription)", comment: "Network error when a volume cannot be unmounted.")
+        case .noLongerMounted:
+            return String(localized: "This network volume is no longer mounted.")
+        case .disconnectInProgress:
+            return String(localized: "A network volume is already being disconnected.")
         case .corruptRecentServers:
             return String(localized: "The recent network servers file is malformed.", comment: "Network error when recent-server data is malformed.")
         case .unsupportedRecentServersVersion(let version):
@@ -90,7 +105,16 @@ public struct NetworkVolumeInfo: Equatable, Sendable {
     public let name: String
     public let url: URL
     public let serverURL: URL?
+    public let protocolName: String?
     public let capacity: Int64?
+
+    public init(name: String, url: URL, serverURL: URL?, protocolName: String?, capacity: Int64? = nil) {
+        self.name = name
+        self.url = url
+        self.serverURL = serverURL
+        self.protocolName = protocolName
+        self.capacity = capacity
+    }
 }
 
 public struct MountedVolume: Sendable {
@@ -122,13 +146,13 @@ public actor NetworkVolumeMounter {
     public func mount(_ address: NetworkServerAddress, mountPoint: URL? = nil, allowUserInteraction: Bool) async throws -> [URL] {
         let context = MountContext()
         let openOptions = NSMutableDictionary()
-        if !allowUserInteraction { openOptions[kNAUIOptionKey] = kNAUIOptionNoUI }
+        openOptions[kNAUIOptionKey] = allowUserInteraction ? kNAUIOptionAllowUI : kNAUIOptionNoUI
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 context.install(continuation)
                 var requestID: AsyncRequestID?
                 let status = NetFSMountURLAsync(
-                    address.url as CFURL,
+                    address.netFSMountURL as CFURL,
                     mountPoint as CFURL?,
                     nil,
                     nil,
@@ -189,6 +213,7 @@ public actor NetworkVolumeMounter {
                     let total = mount.f_blocks == 0 ? nil : capacity(blocks: mount.f_blocks, blockSize: blockSize)
                     networkVolume = NetworkVolumeInfo(name: url.lastPathComponent, url: url,
                                                       serverURL: networkServerURL(filesystemType: type, source: source),
+                                                      protocolName: protocolNames[type],
                                                       capacity: total)
                 }
             }
@@ -305,7 +330,7 @@ private final class MountContext {
         if code == ECANCELED || code == -128 { return .cancelled(code: code) }
         if code == EAUTH || code == EACCES || code == EPERM || code == -6000 { return .authenticationFailed(code: code) }
         if code == EHOSTUNREACH || code == ENETUNREACH || code == ECONNREFUSED || code == ETIMEDOUT { return .hostUnreachable(code: code) }
-        if code == ENOENT { return .notFound(code: code) }
+        if code == ENOENT || code == ENETFSNOSHARESAVAIL || code == -6003 { return .notFound(code: code) }
         return .mountFailed(code: code)
     }
 }
@@ -357,7 +382,8 @@ public enum BonjourServerProtocol: String, CaseIterable, Sendable {
         case .afp: "AFP"
         case .webdav: "WebDAV"
         case .webdavs: "WebDAV (HTTPS)"
-        case .sftp, .ssh: "SFTP"
+        case .sftp: "SFTP"
+        case .ssh: "SSH"
         case .ftp: "FTP"
         }
     }
@@ -374,11 +400,10 @@ public enum BonjourServerProtocol: String, CaseIterable, Sendable {
     }
 
     public static func preferredServices(in services: Set<Self>) -> [Self] {
-        var seen: Set<String> = []
-        return services.sorted {
+        services.sorted {
             if $0.preferenceRank != $1.preferenceRank { return $0.preferenceRank < $1.preferenceRank }
             return $0.rawValue < $1.rawValue
-        }.filter { seen.insert($0.displayName).inserted }
+        }
     }
 
     public var displayScheme: String {

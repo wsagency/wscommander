@@ -109,6 +109,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
     }
     var listingSnapshot: PaneListingSnapshot { listingModel.snapshot }
+    /// Changes when a location or tab is requested, including a request that eventually fails.
+    private(set) var navigationRequestID = UUID()
     var isListingInProgress: Bool { isListing }
     var hasPendingLocationChange: Bool {
         guard let listingRequest else { return false }
@@ -143,6 +145,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var showHiddenFiles: Bool
     var onSwitchPane: (() -> Void)?
     var onActivate: (() -> Void)?
+    var onOpenNetworkVolumes: (() -> Void)?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
     var onColumnLayoutEdit: ((SettingsMutation) -> Bool)?
@@ -238,6 +241,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
         branchViewAdapter.onFailure = { [weak self] error in self?.setStatus(String(localized: "Branch view failed: \(error.localizedDescription)")) }
         locationMenuAdapter.onSelectLocation = { [weak self] in self?.navigate(.openLocation($0)) }
+        locationMenuAdapter.onOpenNetworkVolumes = { [weak self] in self?.onOpenNetworkVolumes?() }
         tabStripAdapter.onCreateTab = { [weak self] in self?.createTab() }
         tabStripAdapter.onCloseActiveTab = { [weak self] in self?.closeTab() }
         tabStripAdapter.onSelectTab = { [weak self] in self?.selectTab(at: $0) }
@@ -631,7 +635,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         collectionPresentation.cancelAll()
     }
     private func cancelBranchView() { branchViewAdapter.cancelView() }
-    private func cancelPendingDirectoryListingForBranchView() {
+    func cancelPendingDirectoryListing() {
         visibleRowsTask?.cancel()
         visibleRowsTask = nil
         visibleRowsRequestID = UUID()
@@ -670,7 +674,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         } else {
             roots = [PaneBranchRoot(url: rootURL.standardizedFileURL, relativePrefix: "")]
         }
-        cancelPendingDirectoryListingForBranchView()
+        cancelPendingDirectoryListing()
         branchViewAdapter.start(selectedOnly: selectedOnly, roots: roots)
     }
     private func restartBranchView() {
@@ -1149,10 +1153,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func goBack() { navigate(.back) }
     func goForward() { navigate(.forward) }
     func refresh(selecting name: String? = nil, origin: PaneViewChangeOrigin? = nil) {
-        let origin = ViewChangeTurn.origin(ofPendingWork: pendingAutomationOrigin ?? origin)
+        let selectionOrigin = ViewChangeTurn.origin(ofPendingWork: pendingAutomationOrigin ?? origin)
         // A plain refresh while a listing is loading or awaiting its cursor placement keeps that listing's target.
         if let name {
-            pendingSelection = PendingSelection(target: .name(name), origin: origin)
+            pendingSelection = PendingSelection(target: .name(name), origin: selectionOrigin)
         } else if !isListing, !branchViewAdapter.isActive {
             pendingSelection = nil
         }
@@ -1285,6 +1289,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
 
     private func displayActiveTab() {
+        navigationRequestID = UUID()
         pendingSelection = nil
         cancelBranchView()
         cancelThumbnailRequests()
@@ -1653,8 +1658,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func loadDirectory(using plan: NavigationPlan? = nil, selecting selectionName: String? = nil,
                                origin: PaneViewChangeOrigin? = nil, showsProgress: Bool = true) {
-        if plan != nil { pendingSelection = nil }
-        let inheritedOrigin = plan == nil ? pendingAutomationOrigin : nil
+        if plan != nil {
+            navigationRequestID = UUID()
+            pendingSelection = nil
+        }
+        // An ambient refresh that restarts a pending user navigation carries that navigation's origin.
+        let carriesUserNavigation = hasPendingLocationChange && pendingChangeOrigin == .user && origin != .automation
+        let inheritedOrigin = plan == nil ? (carriesUserNavigation ? .user : pendingAutomationOrigin) : nil
         let origin = ViewChangeTurn.origin(ofPendingWork: inheritedOrigin ?? origin)
         pendingChangeOrigin = origin
         if branchViewAdapter.isActive {
