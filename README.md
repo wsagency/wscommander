@@ -134,7 +134,11 @@ xcodebuild build \
 
 ## Building a release
 
-`./Scripts/build-release.sh` builds the universal Release `WS Commander.app` into `build/DerivedData/Build/Products/Release/` and signs it with an installed Apple Development or Developer ID Application identity (see below). The version comes from `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in the app target; the About panel copyright is `NSHumanReadableCopyright` in `Sources/WscommanderApp/Info.plist`, translated in `InfoPlist.xcstrings`.
+`./Scripts/build-release.sh` builds the universal Release `WS Commander.app` into `build/DerivedData/Build/Products/Release/` and signs it with an installed Apple Development or Developer ID Application identity (see below). The first numbered release displays `1.0.1` in the app and `wsc --version`. Each successful run increments the last number by one. The internal `CFBundleVersion` starts at `2` because `1.0.0` used build `1`. The About panel copyright is `NSHumanReadableCopyright` in `Sources/WscommanderApp/Info.plist`, translated in `InfoPlist.xcstrings`.
+
+Use the central Mac release checkout for distribution. The script keeps the last successful `CFBundleVersion` in `wscommander-release-build-number` in the Git common directory (`git rev-parse --git-common-dir`), shared by that checkout and its linked worktrees. Calls sharing the counter wait for each other, and the script updates it atomically after a successful build and version check. A failed build or version check leaves the number available for the next run. Each worktree reuses its own app output path. Keep the counter when moving the release checkout so that numbering continues. Direct Xcode builds and tests use the project defaults and leave the counter alone.
+
+To test release numbering in a QA worktree, point `WSCOMMANDER_RELEASE_COUNTER_FILE` at a fresh file path in an existing directory and use the same path for each build. This keeps the production counter available for distribution.
 
 Release signing enables Hardened Runtime. Developer ID builds also receive an Apple secure timestamp for notarization.
 
