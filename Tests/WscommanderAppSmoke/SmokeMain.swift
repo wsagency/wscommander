@@ -657,8 +657,9 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     let handoffSize = [first, second, third].reduce(0) { $0 + payload($1).count }
     let firstFraction = Double(payload(first).count) / Double(handoffSize)
     try check(sheetProgress(progress).map { !$0.isIndeterminate && abs($0.doubleValue - firstFraction) < 0.0001 } == true
+              && !aggregate.isIndeterminate && abs(aggregate.doubleValue - firstFraction) < 0.0001
               && progressText(handoffID)?.hasPrefix("1%") == true,
-              "Completing the smallest file advanced the sheet or row by a file count.")
+              "Completing the smallest file did not advance every progress surface by its byte fraction.")
     try check(state(handoffID) == "Foreground" && !cancelActive.isEnabled && control(handoffID, "pause")?.isEnabled == false,
               "The paused FIFO owned the foreground transfer.")
     sendTransferSmokeKey(120, "\u{f705}", to: progress)
