@@ -280,18 +280,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !isTerminating else {
+            persistWorkspace()
+            return .terminateLater
+        }
         if textEditors.hasUnsavedChanges {
             textEditors.reviewUnsavedChanges { proceed in if proceed { NSApplication.shared.terminate(nil) } }
             return .terminateCancel
         }
-        persistWorkspace()
-        guard !isTerminating else { return .terminateLater }
         isTerminating = true
         operationPresenter.cancelOperationsForTermination(in: window) {
             NestedArchiveCache.cleanupSession()
             sender.reply(toApplicationShouldTerminate: true)
         }
         automationController?.stop()
+        persistWorkspace()
         return .terminateLater
     }
 

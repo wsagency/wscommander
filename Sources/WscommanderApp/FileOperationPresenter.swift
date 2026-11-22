@@ -207,7 +207,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private struct ForegroundTransfer {
         let id: UUID
         let sheet: TransferProgressSheet
-        var isHandingOff = false
+        let onStatus: (String) -> Void
+        var handoffSubmission: UUID?
     }
     private struct QueueOffer {
         let explanation: String
@@ -333,6 +334,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         }
     }
     func configurePaneOperations(_ executor: PaneFileOperations) {
+        // Connect calls updatePaneExecutor so existing rows keep their running tasks.
         precondition(paneQueue == nil)
         paneExecutor = executor
         paneQueue = FileOperationQueue(
@@ -436,7 +438,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         )
         progress.update(FileOperationProgress(completedItems: 0, totalItems: operation.itemCount,
                                               currentPath: nil, bytesCopied: 0))
-        let transfer = ForegroundTransfer(id: id, sheet: progress)
+        let transfer = ForegroundTransfer(id: id, sheet: progress, onStatus: onStatus)
         enqueueSequencer.submit(id) { [weak self, weak window] in
             guard let self else { return }
             guard !isTerminating, let window else { forgetRemovedOperation(id); return }
@@ -489,12 +491,13 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
 
     private func handoffForeground(_ id: UUID) {
-        guard !isTerminating, let paneQueue, foreground?.id == id, foreground?.isHandingOff == false,
+        guard !isTerminating, let paneQueue, foreground?.id == id, foreground?.handoffSubmission == nil,
               rows.first(where: { $0.id == id })?.cancelRequested == false else { return }
-        foreground?.isHandingOff = true
+        let submission = UUID()
+        foreground?.handoffSubmission = submission
         let precedingRows = Set(rows.map(\.id))
         // A separate submission orders F2 between the earlier and later background admissions.
-        enqueueSequencer.submit(UUID()) { [weak self] in
+        enqueueSequencer.submit(submission) { [weak self] in
             guard let self else { return }
             let result = await paneQueue.handoffForeground(id)
             if result == .backgroundRunning || result == .finishingCurrentItem {
@@ -505,11 +508,13 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
                     let position = rows.lastIndex { precedingRows.contains($0.id) }.map { $0 + 1 } ?? 0
                     rows.insert(row, at: position)
                 }
+                let status = String(localized: "Transfer queued in Operations.")
+                if foreground?.id == id, !isTerminating { foreground?.onStatus(status) }
                 endForeground(id)
-                announce(String(localized: "Transfer queued in Operations."))
+                announce(status)
             } else if foreground?.id == id {
                 // The worker may already have finished. Leave its report on the foreground path.
-                foreground?.isHandingOff = false
+                foreground?.handoffSubmission = nil
             }
             await refreshQueueSnapshot()
         }
@@ -603,7 +608,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         else { showOperationsPanel() }
     }
 
-    func cancelOperationsForTermination(in window: NSWindow, completion: @escaping () -> Void) {
+    func cancelOperationsForTermination(in window: NSWindow?, completion: @escaping () -> Void) {
         admissionOrder.freeze()
         isTerminating = true
         terminationCompletion = completion
@@ -613,9 +618,11 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         queueOffers.removeAll()
         conflictPrompts.cancelAll()
         endForeground()
-        for sheet in window.sheets where sheet.sheetParent === window {
-            window.endSheet(sheet, returnCode: .cancel)
-            sheet.orderOut(nil)
+        if let window {
+            for sheet in window.sheets where sheet.sheetParent === window {
+                window.endSheet(sheet, returnCode: .cancel)
+                sheet.orderOut(nil)
+            }
         }
         updateQueueUI()
         Task { [weak self] in
@@ -788,7 +795,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         rows[index].cancelRequested = true
         updateQueueUI()
         let usesPaneQueue = rows[index].usesPaneQueue
-        return enqueueSequencer.control(id) { [self] in
+        let pendingHandoff = foreground?.id == id ? foreground?.handoffSubmission : nil
+        return enqueueSequencer.control(pendingHandoff ?? id) { [self] in
             if let permitted, !permitted() {
                 if let index = rows.firstIndex(where: { $0.id == id }) { rows[index].cancelRequested = false }
                 await refreshQueueSnapshot()
@@ -995,7 +1003,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             if foreground?.id == operation.id { foreground?.sheet.update(operation.progress) }
             if let report = operation.report {
                 // An accepted F2 owns reporting even if the worker finished during the actor hop.
-                guard foreground?.id != operation.id || foreground?.isHandingOff == false else { continue }
+                guard foreground?.id != operation.id || foreground?.handoffSubmission == nil else { continue }
                 completePaneRow(operation.id, report: report)
                 terminalPaneIDs.append(operation.id)
                 continue
@@ -1107,7 +1115,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         table.nextKeyView = pause
         pause.nextKeyView = resume
         resume.nextKeyView = cancel
-        cancel.nextKeyView = table
+        cancel.nextKeyView = result ?? table
+        result?.nextKeyView = table
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor),
             stack.trailingAnchor.constraint(equalTo: panel.contentView!.trailingAnchor),

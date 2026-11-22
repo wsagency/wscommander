@@ -516,10 +516,12 @@ private struct GatedTransferSmokeOperations: FileOperations {
 @MainActor
 private func sendTransferSmokeKey(_ code: UInt16, _ characters: String, to window: NSWindow,
                                   modifiers: NSEvent.ModifierFlags = []) {
-    let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers, timestamp: 0,
-                                 windowNumber: window.windowNumber, context: nil, characters: characters,
-                                 charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
-    NSApp.sendEvent(event)
+    for type: NSEvent.EventType in [.keyDown, .keyUp] {
+        let event = NSEvent.keyEvent(with: type, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                     windowNumber: window.windowNumber, context: nil, characters: characters,
+                                     charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code)!
+        NSApp.sendEvent(event)
+    }
 }
 
 @MainActor
@@ -535,10 +537,11 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     let pane = app.rightPane!
     let first = "a-handoff.txt", second = "b-handoff.txt", third = "c-handoff.txt"
     let moving = "queued-move.txt", concurrent = "concurrent.txt", conflict = "conflict.txt", later = "later.txt"
+    let parkedFirst = "parked-a.txt", parkedNext = "parked-b.txt"
     let rename = "rename-before.txt"
-    let gates = Dictionary(uniqueKeysWithValues: [second, moving, concurrent, conflict, later].map { ($0, SmokeAsyncGate()) })
+    let gates = Dictionary(uniqueKeysWithValues: [second, moving, concurrent, conflict, later, parkedFirst].map { ($0, SmokeAsyncGate()) })
     defer { gates.values.forEach { $0.open() } }
-    let names = [first, second, third, moving, concurrent, conflict, later, rename]
+    let names = [first, second, third, moving, concurrent, conflict, later, parkedFirst, parkedNext, rename]
     for name in names { try Data(name.utf8).write(to: right.appendingPathComponent(name)) }
     let existing = left.appendingPathComponent(conflict)
     try Data("existing".utf8).write(to: existing)
@@ -562,6 +565,11 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
         return root.subviews.lazy.compactMap { view(id, in: $0, as: type) }.first
     }
     func sheetButton(_ id: String) -> NSButton? { view(id, in: window.attachedSheet?.contentView, as: NSButton.self) }
+    func containsText(_ text: String, in root: NSView?) -> Bool {
+        guard let root else { return false }
+        if let field = root as? NSTextField, field.stringValue.contains(text) { return true }
+        return root.subviews.contains { containsText(text, in: $0) }
+    }
     func waitForSheet(_ id: String) async throws -> NSWindow {
         try await wait(id) { sheetButton(id) != nil }
         return window.attachedSheet!
@@ -594,7 +602,7 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
         }
         pane.onActivate?()
         pane.focusTable()
-        try check(pane.selectEntries(named: names).isEmpty, "Could not select \(names).")
+        try check(pane.selectEntries(named: Set(names)).isEmpty, "Could not select \(names).")
     }
     func invoke(_ names: [String], key: UInt16, characters: String) async throws {
         try await select(names)
@@ -647,9 +655,9 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     try setTransferSmokeConfirmation(false, app: app)
 
     try await invoke([moving], key: 96, characters: "\u{f708}")
-    _ = try await waitForSheet("transfer-blocked-queue")
-    try check(pane.currentStatusText.contains("Another file operation") && row(moving) == nil,
-              "Overlap did not explain which resource was busy or admitted the transfer without consent.")
+    let blocked = try await waitForSheet("transfer-blocked-queue")
+    try check(containsText("Another file operation", in: blocked.contentView) && row(moving) == nil,
+              "Overlap did not explain which resource was busy or admitted the transfer without consent (\(pane.currentStatusText)).")
     sheetButton("transfer-blocked-queue")?.performClick(nil)
     try await wait("the explicitly queued overlapping copy") { window.attachedSheet == nil && row(moving)?.state == .queued }
     let retryID = row(moving)!.id
@@ -679,10 +687,29 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     try check(row(first)?.id == handoffID && row(first)?.progress.bytesCopied == Int64((first + second + third).utf8.count)
               && bytes(left, first) == Data(first.utf8) && bytes(left, third) == Data(third.utf8) && window.attachedSheet == nil,
               "The handed-off copy restarted, lost bytes, or opened a completion sheet.")
-    let failedIndex = presenter.automationOperations.firstIndex { $0.id == retryID }!
-    table.selectRowIndexes(IndexSet(integer: failedIndex), byExtendingSelection: false)
-    try check(view("operation-queue-result", in: operations, as: NSTextView.self)?.string
-        .contains("The smoke fixture refused this copy.") == true, "The queued result did not show the item's failure.")
+    func resultText(for id: UUID) -> String {
+        guard let index = presenter.automationOperations.firstIndex(where: { $0.id == id }) else { return "" }
+        table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        return view("operation-queue-result", in: operations, as: NSTextView.self)?.string ?? ""
+    }
+    try check(resultText(for: retryID).contains("The smoke fixture refused this copy."),
+              "The queued result did not show the item's failure.")
+    print("SMOKE ASSERT PASS: Enter started foreground work, F2 preserved the ID and bytes, and Operations handled the queued failure")
+
+    pause.performClick(nil)
+    try await invoke([parkedFirst, parkedNext], key: 96, characters: "\u{f708}")
+    let parkedProgress = try await waitForSheet("transfer-progress-queue")
+    try await wait("the first item of the second handoff") { gates[parkedFirst]!.hasWaiter }
+    let parkedID = row(parkedFirst)!.id
+    sendTransferSmokeKey(120, "\u{f705}", to: parkedProgress)
+    try await wait("the second progress sheet to detach") { window.attachedSheet == nil }
+    gates[parkedFirst]!.open()
+    try await wait("the second handoff to park") { state(parkedID) == "Queued" }
+    control(parkedID, "cancel")?.performClick(nil)
+    try await wait("the parked row to cancel by ID") { state(parkedID) == "Cancelled" }
+    resume.performClick(nil)
+    try check(bytes(left, parkedFirst) == Data(parkedFirst.utf8) && bytes(left, parkedNext) == nil
+              && window.attachedSheet == nil, "Cancel did not preserve the parked transfer's completed item.")
 
     try await invoke([conflict, later], key: 96, characters: "\u{f708}")
     let originalProgress = try await waitForSheet("transfer-progress-cancel")
@@ -717,6 +744,20 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     try await dismissSummary()
     try check(bytes(right, "rename-after.txt") == Data(rename.utf8) && bytes(right, rename) == nil
               && row(rename, verb: "Rename") == nil, "Interactive F2 Rename changed bytes or acquired a queue row.")
+
+    let remoteFS = NoReplaceUploadFileSystem(names: [])
+    let profile = RemoteConnectionProfile(id: "handoff-sftp", host: "example.invalid", username: "smoke", protocolKind: .sftp)
+    let remote = RemotePaneLocationProvider(profiles: [profile], factory: { _ in remoteFS })
+    try await remote.connect(profileID: profile.id)
+    await presenter.updatePaneExecutor(PaneFileOperations(remote: remote))
+    let upload = PaneOperation.move([.local(right.appendingPathComponent(moving))], to: .remote(profileID: profile.id, path: "/"))
+    presenter.runUserTransfer(upload, action: .queue, in: window, onStatus: { _ in }) { _, _ in }
+    try await wait("the queued remote move to finish as copied") { state(upload.id) == "Completed" }
+    let remoteNames = await remoteFS.names
+    try check(remoteNames == [moving] && bytes(right, moving) == Data(moving.utf8)
+              && resultText(for: upload.id).contains("its source was kept") && window.attachedSheet == nil,
+              "The queued remote move did not report its copied result and kept source in Operations.")
+    print("SMOKE ASSERT PASS: parked and foreground cancellation, serialized conflict and summary sheets, interactive rename, and copied results")
 }
 
 @MainActor
