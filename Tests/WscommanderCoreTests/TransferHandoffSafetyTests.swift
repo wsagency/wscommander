@@ -52,6 +52,126 @@ final class TransferHandoffSafetyTests: XCTestCase {
         XCTAssertNotEqual(row.report?.items.last?.outcome, .completed)
     }
 
+    func testHandedOffMoveRejectsSourceParentRetargetedDuringItsConflict() async throws {
+        let fixture = try makeFixture()
+        let selected = try write("selected", to: fixture.input, as: "item")
+        let oldTarget = try write("old", to: fixture.output, as: "item")
+        let alternate = try directory(fixture.root, "alternate")
+        let otherLink = alternate.appendingPathComponent("item")
+        try FileManager.default.linkItem(at: selected, to: otherLink)
+        let alias = fixture.root.appendingPathComponent("source-parent")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: fixture.input)
+        let steps = HandoffTestSteps()
+        let queue = localQueue(steps, answer: .replace)
+        let operation = PaneOperation.move([.local(alias.appendingPathComponent("item"))], to: .local(fixture.output))
+
+        check(await queue.startForeground(operation), .started)
+        try await waitFor { await steps.isWaiting }
+        check(await queue.handoffForeground(operation.id), .backgroundRunning)
+        try retarget(alias, to: alternate)
+        await steps.release()
+        let row = try await finished(operation.id, in: queue)
+
+        XCTAssertEqual(try contents(otherLink), "selected")
+        XCTAssertEqual(try contents(selected), "selected")
+        XCTAssertEqual(try contents(oldTarget), "old")
+        guard case .failed = row.report?.items.first?.outcome else { return XCTFail("The redirected source was moved") }
+        XCTAssertNil(row.report?.items.first?.destination)
+    }
+
+    func testHandedOffKeepBothRejectsDestinationParentRetargetedDuringItsConflict() async throws {
+        let fixture = try makeFixture()
+        let concurrent = try makeFixture()
+        let selected = try write("selected", to: fixture.input, as: "item")
+        let nextSource = try write("next", to: concurrent.input, as: "item")
+        let oldTarget = try write("old", to: fixture.output, as: "item")
+        let occupied = try write("occupied", to: concurrent.output, as: "item")
+        let alias = fixture.root.appendingPathComponent("dest-parent")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: fixture.output)
+        let currentSteps = HandoffTestSteps()
+        let otherSteps = HandoffTestSteps()
+        let queue = PaneOperationQueue(executor: localExecutor, resolveConflict: { conflict in
+            await (conflict.source == .local(selected) ? currentSteps : otherSteps).hold()
+            return .keepBoth
+        })
+        addTeardownBlock { await queue.shutdown() }
+        let move = PaneOperation.move([.local(selected)], to: .local(alias))
+        let other = PaneOperation.copy([.local(nextSource)], to: .local(concurrent.output))
+
+        check(await queue.startForeground(move), .started)
+        try await waitFor { await currentSteps.isWaiting }
+        check(await queue.handoffForeground(move.id), .backgroundRunning)
+        check(await queue.startForeground(other), .started)
+        try await waitFor { await otherSteps.isWaiting }
+        try retarget(alias, to: concurrent.output)
+        await currentSteps.release()
+        let row = try await finished(move.id, in: queue)
+
+        let sibling = concurrent.output.appendingPathComponent("item (2)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: sibling.path))
+        XCTAssertEqual(try contents(selected), "selected")
+        XCTAssertEqual(try contents(oldTarget), "old")
+        XCTAssertEqual(try contents(occupied), "occupied")
+        if case .failed = row.report?.items.first?.outcome {} else { XCTFail("The redirected destination was used") }
+        await otherSteps.release()
+        let otherRow = try await finished(other.id, in: queue)
+        XCTAssertEqual(otherRow.report?.items.first?.destination, .local(sibling))
+        XCTAssertEqual(try contents(sibling), "next")
+    }
+
+    func testParkedMoveRejectsRetargetedArchiveDestination() async throws {
+        try await checkParkedMoveIntoArchive(retargetDestination: true)
+    }
+
+    func testParkedMoveResumesIntoItsOwnRewrittenArchive() async throws {
+        try await checkParkedMoveIntoArchive(retargetDestination: false)
+    }
+
+    private func checkParkedMoveIntoArchive(retargetDestination: Bool) async throws {
+        let fixture = try makeFixture()
+        let first = try write("new first", to: fixture.input, as: "first")
+        let second = try write("new second", to: fixture.input, as: "second")
+        let seed = try directory(fixture.root, "seed")
+        let oldFirst = try write("old first", to: seed, as: "first")
+        let unrelated = try write("unrelated", to: seed, as: "second")
+        let alternate = try directory(fixture.root, "alternate")
+        let chosen = fixture.output.appendingPathComponent("items.zip")
+        let replacement = alternate.appendingPathComponent("items.zip")
+        _ = try ZipArchiveWriter.create(from: [oldFirst], at: chosen)
+        _ = try ZipArchiveWriter.create(from: [unrelated], at: replacement)
+        let original = try Data(contentsOf: chosen)
+        let before = try Data(contentsOf: replacement)
+        let alias = fixture.root.appendingPathComponent("archive-parent")
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: fixture.output)
+        let destination = alias.appendingPathComponent("items.zip")
+        let steps = HandoffTestSteps()
+        let queue = localQueue(steps, answer: .replaceAll)
+        let operation = PaneOperation.move([.local(first), .local(second)],
+                                           to: .archive(archiveURL: destination, innerPath: ""))
+
+        try await park(queue, operation, on: steps)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        let committed = try Data(contentsOf: chosen)
+        XCTAssertNotEqual(committed, original)
+        if retargetDestination { try retarget(alias, to: alternate) }
+        await queue.resume()
+        let row = try await finished(operation.id, in: queue)
+
+        XCTAssertEqual(row.report?.items.first?.outcome, .completed)
+        XCTAssertEqual(row.report?.items.first?.destination, .archive(archiveURL: destination, path: "first"))
+        XCTAssertEqual(try Data(contentsOf: replacement), before)
+        if retargetDestination {
+            XCTAssertEqual(try Data(contentsOf: chosen), committed)
+            XCTAssertEqual(try contents(second), "new second")
+            guard case .failed = row.report?.items.last?.outcome else { return XCTFail("The redirected archive was rewritten") }
+            XCTAssertNil(row.report?.items.last?.destination)
+        } else {
+            XCTAssertEqual(row.report?.items.last?.outcome, .completed)
+            XCTAssertEqual(Set(try ZipArchive(url: chosen).entries.map(\.path)), Set(["first", "second"]))
+            XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+        }
+    }
+
     func testVerifiedUploadExcludesDeletionOfItsActualWorkshop() async throws {
         let fixture = try makeFixture()
         let source = try write("payload", to: fixture.input, as: "item")
@@ -87,6 +207,34 @@ final class TransferHandoffSafetyTests: XCTestCase {
 
     func testOrdinaryQueuedArchiveKeepBothReservesAndReportsTheSameNames() async throws {
         try await checkArchiveKeepBoth(handoff: false)
+    }
+
+    func testArchiveUploadKeepBothReservesSelectedNamesAndReportsAndVerifiesPublishedPaths() async throws {
+        let fixture = try makeFixture()
+        let first = try write("first", to: fixture.input, as: "item.txt")
+        let second = try write("second", to: fixture.input, as: "item (2).txt")
+        let archive = fixture.root.appendingPathComponent("items.zip")
+        _ = try ZipArchiveWriter.create(from: [first, second], at: archive)
+        let sources = [first, second].map { PaneEntryReference.archive(archiveURL: archive, path: $0.lastPathComponent) }
+        let remote = HandoffTestRemote(files: ["/out/item.txt": "old"], holdingDownloadOf: "/unused", replacingUploads: false)
+        let steps = HandoffTestSteps()
+        let queue = PaneOperationQueue(executor: PaneFileOperations(remote: provider(for: remote)), resolveConflict: { _ in
+            await steps.hold()
+            return .keepBothAll
+        })
+        addTeardownBlock { await queue.shutdown() }
+        let operation = PaneOperation.copy(sources, to: .remote(profileID: "fixture", path: "/out"))
+            .withSettings(OperationSettings(verifyCopiesWithChecksum: true))
+
+        try await park(queue, operation, on: steps)
+        await queue.resume()
+        let row = try await finished(operation.id, in: queue)
+
+        let paths = ["/out/item (3).txt", "/out/item (2).txt"]
+        XCTAssertEqual(row.report?.items.map(\.outcome), [.completed, .completed])
+        XCTAssertEqual(row.report?.items.compactMap(\.destination), paths.map { .remote(profileID: "fixture", path: $0) })
+        check(await remote.downloads, paths)
+        check(await remote.textContents, ["/out/item.txt": "old", paths[0]: "first", paths[1]: "second"])
     }
 
     func testParkedRemoteMovePreservesNameAbsentFromSuccessfulSourceListing() async throws {
@@ -263,18 +411,23 @@ private actor HandoffTestSteps {
 private actor HandoffTestRemote: RemoteFileSystem {
     private var files: [String: Data]
     private var holdingDownloadOf: String
+    private let replacingUploads: Bool
     private let step = HandoffTestSteps()
     private(set) var heldOutput: URL?
+    private(set) var downloads: [String] = []
     private(set) var deletions = 0
     var isHoldingDownload: Bool { get async { await step.isWaiting } }
 
-    init(files: [String: String] = [:], holdingDownloadOf: String) {
+    init(files: [String: String] = [:], holdingDownloadOf: String, replacingUploads: Bool = true) {
         self.files = files.mapValues { Data($0.utf8) }
         self.holdingDownloadOf = holdingDownloadOf
+        self.replacingUploads = replacingUploads
     }
 
     func set(_ value: String, at path: String) { files[path] = Data(value.utf8) }
     func exists(_ path: String) -> Bool { files[path] != nil }
+    var textContents: [String: String] { files.mapValues { String(decoding: $0, as: UTF8.self) } }
+    func canReplaceUploadedFile() async -> Bool { replacingUploads }
 
     func list(path: String) async throws -> [RemoteEntry] {
         return files.compactMap { key, contents -> RemoteEntry? in
@@ -287,6 +440,7 @@ private actor HandoffTestRemote: RemoteFileSystem {
 
     func download(from remotePath: String, to localURL: URL, conflict: RemoteConflictPolicy,
                   progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        downloads.append(remotePath)
         guard let data = files[remotePath] else { throw RemoteFileSystemError.notFound(remotePath) }
         try data.write(to: localURL)
         if remotePath == holdingDownloadOf {
@@ -301,6 +455,13 @@ private actor HandoffTestRemote: RemoteFileSystem {
 
     func upload(from localURL: URL, to remotePath: String, conflict: RemoteConflictPolicy,
                 progress: @escaping @Sendable (RemoteTransferProgress) -> Void) async throws -> RemoteTransferOutcome {
+        if files[remotePath] != nil {
+            switch conflict {
+            case .fail: throw RemoteFileSystemError.conflict(remotePath)
+            case .skip: return .skipped
+            case .replace: break
+            }
+        }
         files[remotePath] = try Data(contentsOf: localURL)
         return .completed
     }

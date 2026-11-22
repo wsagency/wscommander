@@ -833,8 +833,8 @@ public struct LocalFileOperations: FileOperations {
                 if isCaseOnlyRename {
                     do {
                         try protectedLocations?.validate(source)
-                        try withInteractiveRenameParent(of: source, matching: interactiveRename) {
-                            try renameCaseOnly(source, to: destination, in: $0)
+                        try withMoveParents(of: source, to: destination, rename: interactiveRename) { sourceParent, _ in
+                            try renameCaseOnly(source, to: destination, in: sourceParent)
                         }
                         return FileOperationItemResult(source: source, destination: destination, outcome: .completed)
                     } catch let failure as PartialCaseRenameFailure {
@@ -893,6 +893,10 @@ public struct LocalFileOperations: FileOperations {
             try Task.checkCancellation()
             // A conflict sheet can stay open for long: the permission is asked again after it.
             if item.kind != .trash { try OperationAuthority.current?.requireFileChanges() }
+            if item.kind == .copy || item.kind == .move, let source = item.source, let destination = item.destination {
+                try requireTransferSource(source)
+                try requireTransferDestination(destination.deletingLastPathComponent())
+            }
             switch item.kind {
             case .copy:
                 guard let source = item.source, let destination = item.destination else { throw OperationFailure.invalidRequest }
@@ -989,9 +993,9 @@ public struct LocalFileOperations: FileOperations {
                     }
                     if replacementDestination != nil {
                         try confirmReplacement(of: destination)
-                        let backup = try withInteractiveRenameParent(of: source, matching: interactiveRename) {
+                        let backup = try withMoveParents(of: source, to: destination, rename: interactiveRename) { from, to in
                             try moveReplacingDestination(source, sourceInfo: sourceInfo, to: destination,
-                                                         expected: replacedDestinationInfo, in: $0)
+                                                         expected: replacedDestinationInfo, from: from, to: to)
                         }
                         if let backup {
                             return FileOperationItemResult(
@@ -1004,8 +1008,8 @@ public struct LocalFileOperations: FileOperations {
                     }
                     // Coordinating an iCloud source can take long: the permission is asked again after it.
                     try OperationAuthority.current?.requireFileChanges()
-                    let renameError = try withInteractiveRenameParent(of: source, matching: interactiveRename) {
-                        renameExclusive(source, to: destination, in: $0) == 0 ? 0 : errno
+                    let renameError = try withMoveParents(of: source, to: destination, rename: interactiveRename) { from, to in
+                        renameExclusive(source, to: destination, in: from, toDirectory: to) == 0 ? 0 : errno
                     }
                     if renameError == 0 { return FileOperationItemResult(source: source, destination: destination, outcome: .completed) }
                     if renameError != EXDEV || interactiveRename != nil { throw CorePOSIXError(code: renameError, path: destination.path) }
@@ -1066,6 +1070,7 @@ public struct LocalFileOperations: FileOperations {
                     try protectedLocations?.validate(source)
                     let sourceParent = try openDirectory(source.deletingLastPathComponent())
                     defer { _ = Darwin.close(sourceParent) }
+                    try requireTransferSource(source, in: sourceParent)
                     try removeCopiedEntry(copied, named: source.lastPathComponent, in: sourceParent, url: source,
                                           retained: &retained, hardLinks: &hardLinks,
                                           protecting: protectedLocations.map(HeldFolderProtection.init))
@@ -1152,6 +1157,7 @@ public struct LocalFileOperations: FileOperations {
     private func commitReplacement(_ staged: URL, created: StagedEntry.Identity?, to destination: URL, expected: stat?) throws -> URL? {
         let directory = try openDirectory(destination.deletingLastPathComponent())
         defer { _ = Darwin.close(directory) }
+        try requireTransferDestination(destination.deletingLastPathComponent(), in: directory)
         return try commitReplacement(in: directory, staged: staged.lastPathComponent, created: created,
                                      destination: destination.lastPathComponent,
                                      destinationURL: destination, expected: expected)
@@ -1234,23 +1240,64 @@ public struct LocalFileOperations: FileOperations {
         catch let error as CorePOSIXError where error.code == ENOENT { return nil }
     }
 
+    typealias EntryAndParent = (version: EntryVersion, parent: StagedEntry.Identity)
+
+    /// The foreground selection's identities are retained across the item's conflict waits.
+    struct TransferPaths: Sendable {
+        let source: EntryAndParent?
+        let destination: EntryVersion?
+    }
+    @TaskLocal static var transferPaths: TransferPaths?
+
     /// Reads the entry through the same parent descriptor whose identity is recorded.
-    func entryAndParent(at source: URL) throws -> (version: EntryVersion, parent: StagedEntry.Identity) {
+    func entryAndParent(at source: URL, in directory: Int32? = nil) throws -> EntryAndParent {
         let parentURL = source.deletingLastPathComponent()
-        let parent = try openDirectory(parentURL, flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
-        defer { _ = Darwin.close(parent) }
+        let parent = try directory ?? openDirectory(parentURL, flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
+        defer { if directory == nil { _ = Darwin.close(parent) } }
         guard let identity = StagedEntry.identity(of: parent) else { throw CorePOSIXError(code: errno, path: parentURL.path) }
         return (EntryVersion(info: try fileStat(source, in: parent)), identity)
     }
 
     /// Reads the directory the path leads to, following symbolic links as the transfer will.
-    func directoryVersion(at url: URL) throws -> EntryVersion {
+    func directoryVersion(at url: URL, in directory: Int32? = nil) throws -> EntryVersion {
         var info = stat()
-        guard url.withUnsafeFileSystemRepresentation({ path in path.map { stat($0, &info) } ?? -1 }) == 0 else {
+        let status = if let directory { fstat(directory, &info) }
+            else { url.withUnsafeFileSystemRepresentation { path in path.map { stat($0, &info) } ?? -1 } }
+        guard status == 0 else {
             throw CorePOSIXError(code: errno, path: url.path)
         }
         guard isDirectoryInfo(info) else { throw CorePOSIXError(code: ENOTDIR, path: url.path) }
         return EntryVersion(info: info)
+    }
+
+    func requireTransferSource(_ source: URL, in parent: Int32? = nil) throws {
+        guard let expected = Self.transferPaths?.source else { return }
+        guard let current = try? entryAndParent(at: source, in: parent), current.parent == expected.parent,
+              expected.version.matchesIdentity(current.version) else { throw OperationFailure.sourceChanged(source.path) }
+    }
+
+    func requireTransferDestination(_ folder: URL, in directory: Int32? = nil) throws {
+        guard let expected = Self.transferPaths?.destination else { return }
+        guard let current = try? directoryVersion(at: folder, in: directory), expected.matchesIdentity(current) else {
+            throw OperationFailure.destinationFolderChanged(folder.path)
+        }
+    }
+
+    /// For a selected transfer, validate the parents that the rename will actually use.
+    private func withMoveParents<T>(of source: URL, to destination: URL, rename: InteractiveRenameSource?,
+                                    _ perform: (Int32?, Int32?) throws -> T) throws -> T {
+        if let rename {
+            return try withInteractiveRenameParent(of: source, matching: rename) { try perform($0, $0) }
+        }
+        guard Self.transferPaths != nil else { return try perform(nil, nil) }
+        let sourceParent = try openDirectory(source.deletingLastPathComponent(), flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
+        defer { _ = Darwin.close(sourceParent) }
+        let folder = destination.deletingLastPathComponent()
+        let destinationParent = try openDirectory(folder, flags: O_EXEC | O_DIRECTORY | O_CLOEXEC)
+        defer { _ = Darwin.close(destinationParent) }
+        try requireTransferSource(source, in: sourceParent)
+        try requireTransferDestination(folder, in: destinationParent)
+        return try perform(sourceParent, destinationParent)
     }
 
     /// Follow the selected path to the original parent, then keep that directory open while
@@ -1366,28 +1413,28 @@ public struct LocalFileOperations: FileOperations {
     /// item the conflict decision was about (`sourceInfo`), whatever its path came to name while
     /// the decision was pending; otherwise it is moved back and nothing is replaced.
     private func moveReplacingDestination(_ source: URL, sourceInfo: stat?, to destination: URL,
-                                         expected: stat?, in directory: Int32? = nil) throws -> URL? {
+                                         expected: stat?, from sourceParent: Int32?, to destinationParent: Int32?) throws -> URL? {
         let staged = stagingSibling(for: destination)
-        guard renameExclusive(source, to: staged, in: directory) == 0 else {
+        guard renameExclusive(source, to: staged, in: sourceParent, toDirectory: destinationParent) == 0 else {
             throw CorePOSIXError(code: errno, path: source.path)
         }
         // What the rename moved; only that entry is put in place, or given its name back.
-        let moved = (try? fileStat(staged, in: directory)).map(StagedEntry.Identity.init)
+        let moved = (try? fileStat(staged, in: destinationParent)).map(StagedEntry.Identity.init)
         do {
-            if let sourceInfo, !sameIdentity(try fileStat(staged, in: directory), sourceInfo) {
+            if let sourceInfo, !sameIdentity(try fileStat(staged, in: destinationParent), sourceInfo) {
                 throw OperationFailure.sourceChanged(source.path)
             }
-            if let directory {
+            if let directory = destinationParent {
                 return try commitReplacement(in: directory, staged: staged.lastPathComponent, created: moved,
                                              destination: destination.lastPathComponent, destinationURL: destination, expected: expected)
             }
             return try commitReplacement(staged, created: moved, to: destination, expected: expected)
         } catch {
-            guard let current = try? fileStat(staged, in: directory) else { throw error }
+            guard let current = try? fileStat(staged, in: destinationParent) else { throw error }
             guard let moved, StagedEntry.Identity(current) == moved else {
                 throw OperationFailure.stagedFileKept(error.localizedDescription, StagedEntry.kept(at: staged.path))
             }
-            if renameExclusive(staged, to: source, in: directory) != 0 {
+            if renameExclusive(staged, to: source, in: destinationParent, toDirectory: sourceParent) != 0 {
                 throw CorePOSIXError(code: errno, path: staged.path)
             }
             throw error
@@ -1479,6 +1526,7 @@ public struct LocalFileOperations: FileOperations {
     func sourceSnapshot(of source: URL) throws -> SourceSnapshot {
         let parent = try openDirectory(source.deletingLastPathComponent())
         defer { _ = Darwin.close(parent) }
+        try requireTransferSource(source, in: parent)
         return SourceSnapshot(entry: try snapshotEntry(named: source.lastPathComponent, in: parent, url: source))
     }
 
@@ -1530,6 +1578,7 @@ public struct LocalFileOperations: FileOperations {
         try protectedLocations?.validate(source)
         let parent = try openDirectory(source.deletingLastPathComponent())
         defer { _ = Darwin.close(parent) }
+        try requireTransferSource(source, in: parent)
         try removeCopiedEntry(snapshot.entry, named: source.lastPathComponent, in: parent, url: source,
                               retained: &retained, hardLinks: &ownUnlinks.hardLinks,
                               protecting: protectedLocations.map(HeldFolderProtection.init))
@@ -1782,6 +1831,8 @@ public struct LocalFileOperations: FileOperations {
         defer { _ = Darwin.close(sourceParent) }
         let destinationParent = try openDirectory(destinationParentURL)
         defer { _ = Darwin.close(destinationParent) }
+        try requireTransferSource(source, in: sourceParent)
+        try requireTransferDestination(destinationParentURL, in: destinationParent)
         return try copyNodeAt(sourceParent: sourceParent, sourceName: source.lastPathComponent,
                               destinationParent: destinationParent, destinationName: destination.lastPathComponent,
                               sourceParentURL: sourceParentURL, destinationParentURL: destinationParentURL,
@@ -1794,6 +1845,7 @@ public struct LocalFileOperations: FileOperations {
     /// never cloned in its place.
     private func cloneDirectoryRoot(_ source: URL, expected: stat, to output: URL, created: CreatedOutput,
                                     contents: StagedEntry.Manifest) throws -> Bool {
+        try requireTransferSource(source)
         let sourceDirectory = try openDirectoryNoFollow(source)
         defer { _ = Darwin.close(sourceDirectory) }
         var opened = stat()
@@ -1804,6 +1856,7 @@ public struct LocalFileOperations: FileOperations {
         try requireStagedTree(opened, at: source)
         let destinationParent = try openDirectory(output.deletingLastPathComponent())
         defer { _ = Darwin.close(destinationParent) }
+        try requireTransferDestination(output.deletingLastPathComponent(), in: destinationParent)
         guard try capabilities.cloneFile(sourceDescriptor: sourceDirectory, source: source,
                                          destinationDirectory: destinationParent,
                                          destinationName: output.lastPathComponent, destination: output) else { return false }
@@ -2041,11 +2094,12 @@ public struct LocalFileOperations: FileOperations {
         throw CorePOSIXError(code: destinationError, path: destination.path)
     }
 
-    private func renameExclusive(_ source: URL, to destination: URL, in directory: Int32? = nil) -> Int32 {
+    private func renameExclusive(_ source: URL, to destination: URL, in directory: Int32? = nil,
+                                 toDirectory: Int32? = nil) -> Int32 {
         if let directory {
             return source.lastPathComponent.withCString { sourceName in
                 destination.lastPathComponent.withCString { destinationName in
-                    Darwin.renameatx_np(directory, sourceName, directory, destinationName, UInt32(RENAME_EXCL))
+                    Darwin.renameatx_np(directory, sourceName, toDirectory ?? directory, destinationName, UInt32(RENAME_EXCL))
                 }
             }
         }
@@ -2886,6 +2940,7 @@ private enum OperationFailure: Error, LocalizedError {
     case typeMismatch
     case renameOntoFolder
     case destinationChanged(String)
+    case destinationFolderChanged(String)
     case destinationKeptChanging(String)
     /// The operation's policy answered Overwrite and may no longer; never shown, the conflict is asked again.
     case answerWithdrawn
@@ -2900,6 +2955,7 @@ private enum OperationFailure: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .destinationChanged(let path): return String(localized: "The destination changed while the conflict decision was pending, so it was not replaced: \(path)", bundle: .main, comment: "File operation error when an overwrite target was replaced by another item before the overwrite.")
+        case .destinationFolderChanged(let path): return String(localized: "The destination folder changed during the transfer: \(path)", bundle: .main, comment: "Transfer error when the selected destination path leads to a different folder.")
         case .stagedFileKept(let reason, let leftover): return reason.map { "\($0) \(leftover)" } ?? leftover
         case .answerWithdrawn: return OperationAuthority.Revoked().localizedDescription
         case .stagedEntryChanged: return String(localized: "The temporary item this operation prepared was replaced by something else before it could be put in place.", bundle: .main, comment: "File operation error when the hidden temporary file or folder an operation wrote is no longer under its name, so nothing was published.")

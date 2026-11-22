@@ -665,12 +665,29 @@ public struct PaneFileOperations: Sendable {
                     }
                     let unpackOptions = operation.kind == .extractFromArchive
                         ? operation.unpackOptions : ArchiveUnpackOptions()
-                    let target = try await copy(
-                        source, destination: targetDestination, settings: operation.settings,
-                        conflict: resolveConflict, unpackOptions: unpackOptions, move: operation.kind == .move,
-                        batchNames: batchNames, targetName: targetName, protecting: operation.protectedLocations
-                    ) { transferred in
-                        progress(reporter.transferred(transferred, index: index, path: label(source)))
+                    let selectedPaths = checks.map { checks in
+                        let localSource: LocalFileOperations.EntryAndParent? = if case .local(let url) = source { checks.local[url] } else { nil }
+                        return LocalFileOperations.TransferPaths(source: localSource, destination: checks.localDestination)
+                    }
+                    let destinationVersion: ArchiveVersion?
+                    if checks != nil, case .archive(let url, _) = destination {
+                        guard let version = archiveVersions[url] else { throw Self.archiveChanged(url) }
+                        destinationVersion = version
+                    } else {
+                        destinationVersion = nil
+                    }
+                    let target = try await LocalFileOperations.$transferPaths.withValue(selectedPaths) {
+                        try await copy(
+                            source, destination: targetDestination, settings: operation.settings,
+                            conflict: resolveConflict, unpackOptions: unpackOptions, move: operation.kind == .move,
+                            batchNames: batchNames, targetName: targetName, protecting: operation.protectedLocations,
+                            destinationVersion: destinationVersion
+                        ) { transferred in
+                            progress(reporter.transferred(transferred, index: index, path: label(source)))
+                        }
+                    }
+                    if checks != nil, case .archive(let url, _) = destination, let rewrite = target.archiveRewrite {
+                        archiveVersions[url] = rewrite.committedVersion
                     }
                     if target.skipped {
                         results.append(.init(source: source, destination: nil, outcome: .skipped))
@@ -682,7 +699,9 @@ public struct PaneFileOperations: Sendable {
                             // Cross-provider moves are copy-then-delete; the source is removed only after a
                             // completed copy, and only as the copy read it.
                             do {
-                                let version = try await target.removeSource?()
+                                let version = try await LocalFileOperations.$transferPaths.withValue(selectedPaths) {
+                                    try await target.removeSource?()
+                                }
                                 if checks != nil, case .archive(let url, _) = source { archiveVersions[url] = version }
                             } catch let stopped as OperationAuthority.Revoked {
                                 // The copy is there; say so, and that the source is too.
@@ -1025,14 +1044,20 @@ public struct PaneFileOperations: Sendable {
         conflict: @escaping ConflictResolver,
         move: Bool,
         protecting protectedLocations: ProtectedLocations?,
+        expecting expectedVersion: ArchiveVersion?,
         progress: @escaping @Sendable (UInt64) -> Void
     ) async throws -> CopyResult {
+        if let expectedVersion, (try? ArchiveVersion(of: archiveURL)) != expectedVersion {
+            throw Self.archiveChanged(archiveURL)
+        }
         let format = try await writableArchiveFormat(at: archiveURL)
+        let version = try ArchiveVersion(of: archiveURL)
+        if let expectedVersion, version != expectedVersion { throw Self.archiveChanged(archiveURL) }
+        try localEngine.requireTransferSource(sourceURL)
         let destinationPath = try archiveChildPath(innerPath, sourceURL.lastPathComponent)
         let candidates = try archiveAdditionPaths(from: sourceURL, destinationPath: destinationPath)
         guard !candidates.isEmpty else { return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath), skipped: true) }
 
-        let version = try ArchiveVersion(of: archiveURL)
         var existing: [String: ArchiveMutationEntry] = [:]
         for entry in try archiveMutationEntries(at: archiveURL, format: format) {
             let path = entry.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -1071,20 +1096,21 @@ public struct PaneFileOperations: Sendable {
                             includeSubdirectories: true, excludedPaths: exclusions)
         ], removals: removals)
         // A move removes its source afterwards: record it now, before the archive reads it.
+        try localEngine.requireTransferSource(sourceURL)
         let snapshot = move ? try localEngine.sourceSnapshot(of: sourceURL) : nil
         let replaced = removals.map { PaneEntryReference.archive(archiveURL: archiveURL, path: $0.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) }
-        let result = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version, replacing: replaced) { _, bytes, _ in
+        let rewrite = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version, replacing: replaced) { _, bytes, _ in
             progress(bytes)
         }
         // Entries left out after a skipped conflict are not in the archive, so the source stays.
         return CopyResult(reference: .archive(archiveURL: archiveURL, path: destinationPath),
-                          skipped: !result.skippedSymlinks.isEmpty, fullyTransferred: exclusions.isEmpty,
+                          skipped: !rewrite.skippedSymlinks.isEmpty, fullyTransferred: exclusions.isEmpty,
                           removeSource: snapshot.map { snapshot in
                               { @Sendable in
                                   try removeLocalSource(sourceURL, unchangedSince: snapshot, protecting: protectedLocations)
                                   return nil
                               }
-                          })
+                          }, archiveRewrite: rewrite)
     }
 
     /// The archive file whose entries an operation read: device, inode, size, and modification
@@ -1099,9 +1125,12 @@ public struct PaneFileOperations: Sendable {
         let modified: [Int]
         let changed: [Int]
 
-        init(of url: URL) throws {
+        init(of url: URL, followingLinks: Bool = true) throws {
             var info = stat()
-            guard url.withUnsafeFileSystemRepresentation({ path in path.map { stat($0, &info) } ?? -1 }) == 0 else {
+            let status = url.withUnsafeFileSystemRepresentation { path in
+                path.map { followingLinks ? stat($0, &info) : lstat($0, &info) } ?? -1
+            }
+            guard status == 0 else {
                 throw CorePOSIXError(code: errno, path: url.path)
             }
             device = info.st_dev
@@ -1114,6 +1143,16 @@ public struct PaneFileOperations: Sendable {
         func hasIdentity(_ identity: StagedEntry.Identity?) -> Bool {
             device == identity?.device && inode == identity?.inode
         }
+
+        /// Rename can change ctime. The published data must still be the staged file's data.
+        func matchesPublication(of staged: Self) -> Bool {
+            device == staged.device && inode == staged.inode && size == staged.size && modified == staged.modified
+        }
+    }
+
+    private struct ArchiveRewrite: Sendable {
+        let skippedSymlinks: [String]
+        let committedVersion: ArchiveVersion?
     }
 
     /// Rewrites the archive to a staged copy and puts it in place. `version` is the archive file
@@ -1131,7 +1170,7 @@ public struct PaneFileOperations: Sendable {
         replacing replaced: [PaneEntryReference] = [],
         isRequestedRemoval: Bool = false,
         progress: @escaping @Sendable (String, UInt64, UInt64) -> Void = { _, _, _ in }
-    ) async throws -> ArchiveCreationResult {
+    ) async throws -> ArchiveRewrite {
         func requireUnchanged() throws {
             if isRequestedRemoval { try OperationAuthority.current?.requireRemoval() } else { try OperationAuthority.current?.requireFileChanges() }
             guard (try? ArchiveVersion(of: archiveURL)) == version else { throw Self.archiveChanged(archiveURL) }
@@ -1176,7 +1215,10 @@ public struct PaneFileOperations: Sendable {
             }
             try requireUnchanged()
             // What took the staged name meanwhile is not put in the archive's place.
-            guard let staged, StagedEntry.identity(at: stagedURL) == staged else { throw LocalFileOperations.stagedEntryChanged }
+            guard let staged, let preparedVersion = try? ArchiveVersion(of: stagedURL, followingLinks: false),
+                  preparedVersion.hasIdentity(staged) else {
+                throw LocalFileOperations.stagedEntryChanged
+            }
             let status = stagedURL.withUnsafeFileSystemRepresentation { sourcePath in
                 archiveURL.withUnsafeFileSystemRepresentation { destinationPath in
                     guard let sourcePath, let destinationPath else { return Int32(-1) }
@@ -1184,7 +1226,9 @@ public struct PaneFileOperations: Sendable {
                 }
             }
             guard status == 0 else { throw CorePOSIXError(code: errno, path: archiveURL.path) }
-            return result
+            let published = try? ArchiveVersion(of: archiveURL, followingLinks: false)
+            let committed = published.flatMap { $0.matchesPublication(of: preparedVersion) ? $0 : nil }
+            return ArchiveRewrite(skippedSymlinks: result.skippedSymlinks, committedVersion: committed)
         } catch {
             throw LocalFileOperations.discarding(stagedURL, created: staged, after: error)
         }
@@ -1205,6 +1249,8 @@ public struct PaneFileOperations: Sendable {
         /// Set for a move that only copied, with the sentence that says why the source is
         /// kept (`uploadedCopyKeepsSource`). Nothing is removed then.
         var sourceKept: String?
+        /// Present only after a rewrite, even if its committed version could not be read back.
+        var archiveRewrite: ArchiveRewrite?
     }
     private func configuredLocalOperations(_ settings: OperationSettings, reserving names: Set<String> = [],
                                            protecting protectedLocations: ProtectedLocations? = nil) -> any FileOperations {
@@ -1233,6 +1279,7 @@ public struct PaneFileOperations: Sendable {
         batchNames: Set<String> = [],
         targetName: String? = nil,
         protecting protectedLocations: ProtectedLocations? = nil,
+        destinationVersion: ArchiveVersion? = nil,
         progress: @escaping @Sendable (UInt64) -> Void
     ) async throws -> CopyResult {
         let localOperations = configuredLocalOperations(settings)
@@ -1273,8 +1320,9 @@ public struct PaneFileOperations: Sendable {
             // A move removes its source afterwards: record it now, before the upload reads it.
             let snapshot = move ? try localEngine.sourceSnapshot(of: sourceURL) : nil
             let out = try await performRemoteTransfer(source: source, profileID: id, target: target, decision: existing,
-                                                      fileSystem: fs, callback: conflict) { path, policy in
-                try await fs.upload(from: sourceURL, to: path, conflict: policy) { progress($0.bytesTransferred) }
+                                                      fileSystem: fs, reserving: batchNames, callback: conflict) { path, policy in
+                try localEngine.requireTransferSource(sourceURL)
+                return try await fs.upload(from: sourceURL, to: path, conflict: policy) { progress($0.bytesTransferred) }
             }
             if out.outcome == .completed && settings.verifyCopiesWithChecksum,
                !(try await localFileMatchesRemote(sourceURL, path: out.path, fileSystem: fs)) {
@@ -1304,6 +1352,7 @@ public struct PaneFileOperations: Sendable {
             // The conflict sheet can stay open for long: the permission is asked again after it.
             try OperationAuthority.current?.requireFileChanges()
             let fs = try await remoteFileSystem(id)
+            try localEngine.requireTransferDestination(folder)
             // A move sets its source aside first and downloads it from there.
             let claim = move ? try await claimRemoteSource(path, fileSystem: fs) : nil
             let remotePath = claim?.stagedPath ?? path
@@ -1328,6 +1377,7 @@ public struct PaneFileOperations: Sendable {
             // them from the archive only while it is still this version.
             let version = try ArchiveVersion(of: archiveURL)
             try await requireRemovableEntry(in: archiveURL, for: move)
+            try localEngine.requireTransferDestination(folder)
             let staging = folder.appendingPathComponent(".wscommander-extract-\(UUID().uuidString)",
                                                         isDirectory: true)
             return try await usingStaging(staging, extracting: archiveURL, protecting: protectedLocations) { extraction in
@@ -1384,12 +1434,13 @@ public struct PaneFileOperations: Sendable {
                 // Only what the extraction put in the folder is uploaded.
                 let uploaded = try await StagedEntry.$delivering.withValue(extraction) {
                     try await uploadTree(root, to: targetPath, profileID: id, source: source, settings: settings,
-                                         createRoot: !path.isEmpty, forMove: move, conflict: conflict, progress: progress)
+                                         createRoot: !path.isEmpty, forMove: move, reserving: batchNames,
+                                         conflict: conflict, progress: progress)
                 }
                 // A file left out after a skipped conflict was not uploaded, so a move keeps the entry.
                 // So does a move whose uploads the server gives no digest of: it only copied.
                 let name = path.isEmpty ? archiveURL.lastPathComponent : (path as NSString).lastPathComponent
-                return CopyResult(reference: .remote(profileID: id, path: targetPath),
+                return CopyResult(reference: .remote(profileID: id, path: uploaded.path),
                                   skipped: uploaded.completed == 0 && uploaded.skipped > 0, fullyTransferred: uploaded.skipped == 0,
                                   removeSource: { try await removeArchiveEntry(path, from: archiveURL, expecting: version) },
                                   sourceKept: uploaded.unverified ? Self.copiedOnly(name) : nil)
@@ -1397,7 +1448,7 @@ public struct PaneFileOperations: Sendable {
         case (.local(let sourceURL), .archive(let archiveURL, let innerPath)):
             return try await addToArchive(
                 sourceURL, archiveURL: archiveURL, innerPath: innerPath,
-                conflict: conflict, move: move, protecting: protectedLocations, progress: progress
+                conflict: conflict, move: move, protecting: protectedLocations, expecting: destinationVersion, progress: progress
             )
         case (.remote, .remote): throw PaneOperationFailure.unsupported(String(localized: "Remote-to-remote copy is unsupported", bundle: .main, comment: "Pane operation error."))
         case (_, .archive): throw PaneOperationFailure.unsupported(String(localized: "Copying this source into an archive location is unsupported", bundle: .main, comment: "Pane operation error."))
@@ -1437,11 +1488,12 @@ public struct PaneFileOperations: Sendable {
         target: String,
         decision: UploadDecision? = nil,
         fileSystem: any RemoteFileSystem,
+        reserving names: Set<String>,
         callback: ConflictResolver,
         transfer: @escaping @Sendable (String, RemoteConflictPolicy) async throws -> RemoteTransferOutcome
     ) async throws -> (outcome: RemoteTransferOutcome, path: String) {
         var decision = decision
-        var taken: Set<String> = []
+        var taken = names
         // Asked again when the client refuses to replace on an answer the operation's policy
         // gave and may no longer give (the upload ran in between): the user then decides.
         for _ in 0...LocalFileOperations.repeatedQuestions {
@@ -1517,7 +1569,7 @@ public struct PaneFileOperations: Sendable {
     }
 
     private struct TransferPathChecks {
-        var local: [URL: (version: LocalFileOperations.EntryVersion, parent: StagedEntry.Identity)] = [:]
+        var local: [URL: LocalFileOperations.EntryAndParent] = [:]
         var archives: [URL: ArchiveVersion] = [:]
         let localDestination: LocalFileOperations.EntryVersion?
 
@@ -1527,6 +1579,7 @@ public struct PaneFileOperations: Sendable {
             } else {
                 localDestination = nil
             }
+            if case .archive(let url, _) = destination { archives[url] = try? ArchiveVersion(of: url) }
             for source in sources {
                 switch source {
                 case .local(let url): self.local[url] = try? local.entryAndParent(at: url)
@@ -1605,7 +1658,9 @@ public struct PaneFileOperations: Sendable {
         if case .replacing(let approved) = destination, !approved.isRegularFile {
             throw RemoteFileSystemError.conflict(target.path)
         }
-        let staged = target.deletingLastPathComponent().appendingPathComponent(".wscommander-download-\(UUID().uuidString)")
+        let folder = target.deletingLastPathComponent()
+        try localEngine.requireTransferDestination(folder)
+        let staged = folder.appendingPathComponent(".wscommander-download-\(UUID().uuidString)")
         var ownsStaged = true
         /// The downloaded file as it was put under the staged name: only that file is published
         /// or removed. The provider creates its file by a path, so it works in a folder this
@@ -1627,6 +1682,7 @@ public struct PaneFileOperations: Sendable {
             }
             var askedAgain = 0
             while true {
+                try localEngine.requireTransferDestination(folder)
                 let approved: LocalFileOperations.EntryVersion? = if case .replacing(let version) = destination { version } else { nil }
                 var installation = LocalFileOperations.Installation.nameTaken
                 if try mayReplace(approved, at: target) {
@@ -1874,9 +1930,7 @@ public struct PaneFileOperations: Sendable {
         }
         var plan = ArchiveMutationPlan()
         plan.removals.insert(path)
-        let rewrite = try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version)
-        guard let current = try? ArchiveVersion(of: archiveURL), current.hasIdentity(rewrite.created) else { return nil }
-        return current
+        return try await modifyArchive(archiveURL, format: format, plan: plan, expecting: version).committedVersion
     }
     /// Accepts only fully completed or skipped items; partial output, failure, or
     /// cancellation of any item ends the pane item before a move could remove its source.
@@ -2031,11 +2085,13 @@ private extension PaneFileOperations {
     /// tells that the server gave none for at least one, so that the move only copied.
     func uploadTree(_ root: URL, to destination: String, profileID: String, source: PaneEntryReference,
                     settings: OperationSettings, createRoot: Bool = true, forMove: Bool = false,
+                    reserving batchNames: Set<String>,
                     conflict: @escaping ConflictResolver,
-                    progress: @escaping @Sendable (UInt64) -> Void) async throws -> (completed: Int, skipped: Int, unverified: Bool) {
+                    progress: @escaping @Sendable (UInt64) -> Void) async throws -> (completed: Int, skipped: Int, unverified: Bool, path: String) {
         let fs = try await remoteFileSystem(profileID)
         var completed = 0, skipped = 0, unverified = false
-        func upload(_ item: URL, to remotePath: String, isRoot: Bool) async throws {
+        var publishedRoot = destination
+        func upload(_ item: URL, to remotePath: String, isRoot: Bool, reserving names: Set<String>) async throws {
             try Task.checkCancellation()
             try OperationAuthority.current?.requireFileChanges()
             var info = stat()
@@ -2049,16 +2105,20 @@ private extension PaneFileOperations {
             }
             if info.st_mode & S_IFMT == S_IFDIR {
                 if createRoot || !isRoot { try await fs.makeDirectory(path: remotePath) }
-                for name in try FileManager.default.contentsOfDirectory(atPath: item.path).sorted() {
-                    try await upload(item.appendingPathComponent(name), to: Self.join(remotePath, name), isRoot: false)
+                let children = try FileManager.default.contentsOfDirectory(atPath: item.path).sorted()
+                let siblings = isRoot && !createRoot ? names.union(children) : Set(children)
+                for name in children {
+                    try await upload(item.appendingPathComponent(name), to: Self.join(remotePath, name),
+                                     isRoot: false, reserving: siblings)
                 }
                 return
             }
             let uploaded = try await performRemoteTransfer(source: source, profileID: profileID, target: remotePath,
-                                                           fileSystem: fs, callback: conflict) { path, policy in
+                                                           fileSystem: fs, reserving: names, callback: conflict) { path, policy in
                 try await fs.upload(from: item, to: path, conflict: policy) { progress($0.bytesTransferred) }
             }
             guard uploaded.outcome == .completed else { skipped += 1; return }
+            if isRoot { publishedRoot = uploaded.path }
             if settings.verifyCopiesWithChecksum, !(try await localFileMatchesRemote(item, path: uploaded.path, fileSystem: fs)) {
                 throw PaneOperationFailure.failed(String(localized: "SHA-256 verification failed for the remote extraction.", bundle: .main, comment: "Pane operation error."))
             }
@@ -2069,8 +2129,8 @@ private extension PaneFileOperations {
             }
             completed += 1
         }
-        try await upload(root, to: destination, isRoot: true)
-        return (completed, skipped, unverified)
+        try await upload(root, to: destination, isRoot: true, reserving: batchNames)
+        return (completed, skipped, unverified, publishedRoot)
     }
 }
 /// Answers the conflicts of one operation: with its policy, with what the user answered for
