@@ -18,8 +18,6 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     private let applicationLauncher: any ExternalApplicationLaunching
     private var shellTask: Task<Void, Never>?
     private var executionGeneration = 0
-    private var directCopyRunning = false
-    private var pendingCommandOutput = Data()
     public var onChangeDirectory: ((URL) -> Void)?
     public var onOpen: ((URL) -> Void)?
     public var currentFileNameProvider: (() -> String?)?
@@ -203,10 +201,6 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     private func executeCurrent() {
         let command = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines); guard !command.isEmpty else { return }
         let action = onCommand?(command) == true ? nil : CommandLineInterpreter.parse(command, currentDirectory: directory)
-        if directCopyRunning, terminalButton.state != .on, shellUnavailableMessage == nil, case .runShell? = action {
-            presentUnavailableShell(String(localized: "Direct Copy is running. Wait or click Stop before running this command."))
-            return
-        }
         history.add(command); historyIndex = nil; field.stringValue = ""
         guard let action else { return }
         switch action {
@@ -220,39 +214,8 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     }
     private func runShell(_ command: String, at workingDirectory: URL) {
         shellTask?.cancel()
-        runCommand(workingDirectory: workingDirectory, executable: "/bin/zsh", arguments: ["-lc", command])
-    }
-
-    func runDirectCopy(routePath: String, selection: UserCommandParameters, onFinished: @escaping () -> Void) {
-        guard shellTask == nil else {
-            presentUnavailableShell(String(localized: "A command is running. Wait or click Stop before starting Direct Copy."))
-            return
-        }
-        guard let source = selection.sourcePath, let target = selection.targetPath,
-              !selection.selectedPaths.isEmpty else { return }
-        let route = (routePath as NSString).expandingTildeInPath
-        guard route.hasPrefix("/"),
-              let helper = Bundle.main.url(forResource: "wsc-direct-copy", withExtension: nil, subdirectory: "bin") else {
-            setCommandStatus(String(localized: "Direct Copy needs an absolute route path and the bundled helper."))
-            return
-        }
-        let perlEnvironment = ["PERL5OPT", "PERL5LIB", "PERLLIB", "PERL_UNICODE", "PERLIO"].flatMap { ["-u", $0] }
-        runCommand(workingDirectory: FileManager.default.homeDirectoryForCurrentUser,
-                   executable: "/usr/bin/env",
-                   arguments: perlEnvironment + ["/usr/bin/perl", helper.path, route, source, target] + selection.selectedPaths,
-                   directCopy: true, onFinished: onFinished)
-    }
-
-    func cancelDirectCopy() {
-        if directCopyRunning { shellTask?.cancel() }
-    }
-
-    private func runCommand(workingDirectory: URL, executable: String, arguments: [String],
-                            directCopy: Bool = false, onFinished: (() -> Void)? = nil) {
         executionGeneration += 1
         let generation = executionGeneration
-        directCopyRunning = directCopy
-        pendingCommandOutput = Data()
         stopButton.isHidden = false
         outputStatus.stringValue = ""
         outputStatus.isHidden = true
@@ -260,56 +223,27 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         terminalButton.nextKeyView = stopButton
         stopButton.nextKeyView = closeOutputButton
         closeOutputButton.nextKeyView = field
-        let running = directCopy ? String(localized: "Checking the Direct Copy route and connecting to the source Mac…\n")
-            : String(localized: "Running…\n", comment: "Status shown while a command is running.")
+        let running = String(localized: "Running…\n", comment: "Status shown while a command is running.")
         outputView.textStorage?.setAttributedString(NSAttributedString(string: running, attributes: [.foregroundColor: NSColor.secondaryLabelColor]))
         setOutputDrawerVisible(true)
-        let stream: (@Sendable (Data) -> Void)?
-        if directCopy {
-            stream = { [weak self] data in
-                DispatchQueue.main.async { [weak self] in
-                    guard let self, self.executionGeneration == generation, self.directCopyRunning else { return }
-                    self.pendingCommandOutput.append(data)
-                    guard let end = self.pendingCommandOutput.lastIndex(of: 0x0A) else { return }
-                    self.appendOutput(String(decoding: self.pendingCommandOutput[...end], as: UTF8.self), color: .labelColor)
-                    self.pendingCommandOutput.removeSubrange(...end)
-                }
-            }
-        } else {
-            stream = nil
-        }
         shellTask = Task { [weak self] in
             @MainActor func finish(_ controller: CommandLineBarViewController) {
                 controller.outputStatus.isHidden = false
                 controller.stopButton.isHidden = true
                 controller.shellTask = nil
-                controller.directCopyRunning = false
-                controller.pendingCommandOutput = Data()
                 controller.announceOutputStatus()
-                onFinished?()
             }
             do {
-                let result = try await CommandLineInterpreter.executeProgram(executable: executable, arguments: arguments,
-                    workingDirectory: workingDirectory, onStandardOutput: stream)
+                let result = try await CommandLineInterpreter.execute(command: command, workingDirectory: workingDirectory)
                 guard let self, self.executionGeneration == generation else { return }
-                if directCopy { self.outputView.textStorage?.setAttributedString(NSAttributedString(string: "")) }
                 self.appendOutput(result.standardOutput, color: .labelColor)
                 self.appendOutput(result.standardError, color: .systemRed)
                 let suffix = result.outputTruncated ? String(localized: " — output truncated", comment: "Suffix after a command exit status when output was truncated.") : ""
-                if directCopy {
-                    let outcome = result.exitStatus == 0 ? String(localized: "Direct Copy complete") : String(localized: "Direct Copy failed")
-                    self.outputStatus.stringValue = outcome + suffix
-                } else {
-                    self.outputStatus.stringValue = String(localized: "Exit status: \(result.exitStatus)\(result.timedOut ? String(localized: " (timed out)", comment: "Suffix after a command exit status when the command timed out.") : "")\(suffix)", comment: "Command result status, including the exit code and optional timeout or output truncation.")
-                }
+                self.outputStatus.stringValue = String(localized: "Exit status: \(result.exitStatus)\(result.timedOut ? String(localized: " (timed out)", comment: "Suffix after a command exit status when the command timed out.") : "")\(suffix)", comment: "Command result status, including the exit code and optional timeout or output truncation.")
                 finish(self)
             } catch is CancellationError {
                 guard let self, self.executionGeneration == generation else { return }
-                self.outputStatus.stringValue = directCopy ? String(localized: "Direct Copy stop requested")
-                    : String(localized: "Stopped", comment: "Status shown after a command is stopped.")
-                if directCopy {
-                    self.appendOutput(String(localized: "Direct Copy cancellation requested. Check the destination for completed or incomplete files."), color: .systemRed)
-                }
+                self.outputStatus.stringValue = String(localized: "Stopped", comment: "Status shown after a command is stopped.")
                 finish(self)
             } catch {
                 guard let self, self.executionGeneration == generation else { return }

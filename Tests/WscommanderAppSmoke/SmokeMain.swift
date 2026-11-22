@@ -7,6 +7,8 @@ import Foundation
 import WscommanderCore
 import PDFKit
 
+private let directCopySmokeButtonID = UUID(uuidString: "0A84EA4D-B802-46CE-A2B3-909F05EC3C63")!
+
 private enum SmokePhase: String {
     case paneSources = "pane-sources"
     case utilityDialogs = "utility-dialogs"
@@ -290,10 +292,38 @@ enum WscommanderAppSmoke {
             // Most smoke flows use the direct transfer. FIFO scenarios open the destination sheet and press F2.
             smokeSettings.operations.confirmTransferDestination = requestedPhase == .transferDestination
                 || requestedPhase == .transferControls || requestedPhase == .transferHandoff
+            smokeSettings.operations.verifyCopiesWithChecksum = requestedPhase == .transferDestination
             try SettingsStore(url: appSupport.appendingPathComponent("settings.json")).save(smokeSettings)
 
 
             let appDelegate = AppDelegate()
+            if requestedPhase == .transferDestination {
+                let route = home.appendingPathComponent("direct-copy.json")
+                try JSONSerialization.data(withJSONObject: [
+                    "schemaVersion": 1, "sshAlias": "source-mac", "sourceMount": leftLocation.path,
+                    "destinationMount": rightLocation.path, "sourceShare": "//source.local/Source",
+                    "destinationShare": "//nas.local/Destination", "sourceMacDestinationShare": "//nas.test/Destination",
+                    "sourceMacFolder": "/Users/test/Source", "sourceMacDestinationMount": "/Volumes/Destination"
+                ]).write(to: route)
+                let button = UserCommandEntry(id: directCopySmokeButtonID, title: "Direct Copy fixture", symbolName: "arrow.right",
+                                              kind: .directSMBCopy(routePath: route.path))
+                try UserCommandsStore(url: appSupport.appendingPathComponent("usercommands.json"))
+                    .save(UserCommands(entries: [button]))
+                let helper = home.appendingPathComponent("direct-copy-fixture.pl")
+                try Data(#"""
+                    use strict;
+                    use warnings;
+                    use File::Basename;
+                    die "Missing Direct Copy verification flag" unless shift @ARGV eq '--verify-sha256';
+                    my ($route, $from, $to, $item) = @ARGV;
+                    die "Missing Direct Copy fixture arguments" unless @ARGV == 4 && -f $route && -d $from && -f $item;
+                    open(my $output, '>', "$to/" . basename($item)) or die $!;
+                    print $output 'Direct Copy fixture';
+                    close($output) or die $!;
+                    print "WSC-DIRECT-PROGRESS 19 19\n";
+                    """#.utf8).write(to: helper)
+                appDelegate.directCopyHelper = helper
+            }
             appDelegate.trashCapabilityProvider = SmokeTrashCapabilityProvider(
                 noTrashRoot: targetLocation.appendingPathComponent("delete-no-trash", isDirectory: true)
             )
@@ -2460,7 +2490,8 @@ private final class AppKitSmoke {
                 } == nil
             }
         }
-        func acknowledgeSummary(after generation: UInt64?, expecting line: String) async throws {
+        func acknowledgeSummary(after generation: UInt64?, expecting line: String,
+                                headline: String = "Operation complete") async throws {
             func acknowledge() -> NSButton? {
                 mainWindow.attachedSheet?.contentView.flatMap {
                     findView($0, identifier: "operation-summary-acknowledge", as: NSButton.self)
@@ -2470,8 +2501,8 @@ private final class AppKitSmoke {
                 (generation.map { self.appDelegate.operationTerminalSnapshot.generation > $0 } ?? true) && acknowledge() != nil
             }
             let text = sheetText(mainWindow.attachedSheet?.contentView)
-            guard text.contains("Operation complete"), text.contains(line) else {
-                throw smokeFailure("Expected an “Operation complete” summary with \(line); got \(text).")
+            guard text.contains(headline), text.joined(separator: "\n").contains(line) else {
+                throw smokeFailure("Expected a “\(headline)” summary with \(line); got \(text).")
             }
             acknowledge()?.performClick(nil)
             try await wait("the operation summary to close") { mainWindow.attachedSheet == nil }
@@ -2629,6 +2660,134 @@ private final class AppKitSmoke {
             throw smokeFailure("F6 did not move \(renamed.lastPathComponent) to \(moved.path).")
         }
         print("SMOKE ASSERT PASS: F6 moved a file into the other pane under a new name")
+
+        let editedFolder = rightPath.appendingPathComponent("direct-edited", isDirectory: true)
+        try FileManager.default.createDirectory(at: editedFolder, withIntermediateDirectories: false)
+        try await select(source.lastPathComponent)
+        sheet = try await openSheet(keyCode: 96)
+        let editedField = try control(sheet, "transfer-destination-field", as: NSTextField.self)
+        editedField.stringValue = editedFolder.path + "/"
+        guard let editedFieldEditor = editedField.currentEditor() else {
+            throw smokeFailure("The F5 destination field is not being edited.")
+        }
+        generation = terminalGeneration
+        editedFieldEditor.keyDown(with: functionMenuEvent("\r", keyCode: 36, modifiers: [], window: sheet))
+        try await acknowledgeSummary(after: generation, expecting: editedFolder.path, headline: "Direct Copy complete")
+        let workerPayload = Data("Direct Copy fixture".utf8)
+        let editedOutput = editedFolder.appendingPathComponent(source.lastPathComponent)
+        let oppositeOutput = rightPath.appendingPathComponent(source.lastPathComponent)
+        guard try Data(contentsOf: editedOutput) == workerPayload, !exists(oppositeOutput) else {
+            throw smokeFailure("F5 did not use Direct Copy at the edited folder.")
+        }
+
+        try await select(source.lastPathComponent)
+        sheet = try await openSheet(keyCode: 96)
+        let namedOutput = editedFolder.appendingPathComponent("unsupported-new-name.txt")
+        try control(sheet, "transfer-destination-field", as: NSTextField.self).stringValue = namedOutput.path
+        generation = terminalGeneration
+        try control(sheet, "transfer-destination-confirm", as: NSButton.self).performClick(nil)
+        try await acknowledgeSummary(after: generation, expecting: "Direct Copy keeps the original name", headline: "Direct Copy failed")
+        guard !exists(namedOutput) else { throw smokeFailure("A named copy on a matched route fell back to a local copy.") }
+
+        try setTransferSmokeConfirmation(false, app: appDelegate)
+        try await select(source.lastPathComponent)
+        let helper = appDelegate.directCopyHelper
+        appDelegate.directCopyHelper = nil
+        generation = terminalGeneration
+        table.keyDown(with: functionEvent(96, modifiers: [], window: mainWindow))
+        try await acknowledgeSummary(after: generation, expecting: "The bundled Direct Copy helper is missing", headline: "Direct Copy failed")
+        guard !exists(oppositeOutput) else { throw smokeFailure("A missing Direct Copy helper fell back to a local copy.") }
+
+        appDelegate.directCopyHelper = helper
+        try await select(source.lastPathComponent)
+        generation = terminalGeneration
+        table.keyDown(with: functionEvent(96, modifiers: [], window: mainWindow))
+        try await acknowledgeSummary(after: generation, expecting: rightPath.path, headline: "Direct Copy complete")
+        guard try Data(contentsOf: oppositeOutput) == workerPayload else {
+            throw smokeFailure("F5 with confirmation disabled did not use Direct Copy.")
+        }
+        print("SMOKE ASSERT PASS: F5 chose the edited Direct Copy destination, refused a new name and missing helper, and routed with confirmation disabled")
+
+        try FileManager.default.removeItem(at: oppositeOutput)
+        try await select(source.lastPathComponent)
+        guard let button = findView(content, identifier: "user-command-\(directCopySmokeButtonID.uuidString)", as: NSButton.self) else {
+            throw smokeFailure("The configured Direct Copy button was unavailable.")
+        }
+        generation = terminalGeneration
+        button.performClick(nil)
+        try await acknowledgeSummary(after: generation, expecting: rightPath.path, headline: "Direct Copy complete")
+        guard try Data(contentsOf: oppositeOutput) == workerPayload else {
+            throw smokeFailure("The configured button did not use the Direct Copy transfer operation.")
+        }
+        print("SMOKE ASSERT PASS: the configured Direct Copy button used the shared transfer operation")
+
+        let routeLookup = SmokeAsyncGate()
+        let earlierFolder = editedFolder.appendingPathComponent("ordered-first", isDirectory: true)
+        let laterFolder = editedFolder.appendingPathComponent("ordered-second", isDirectory: true)
+        for folder in [earlierFolder, laterFolder] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        }
+        let earlier = PaneOperation.copy([.local(source)], to: .local(earlierFolder))
+            .withSettings(.init(verifyCopiesWithChecksum: true))
+        let later = PaneOperation.copy([.local(source)], to: .local(laterFolder))
+        var preparing = false
+        var completionOrder: [UUID] = []
+        appDelegate.operationPresenter.runUserTransfer(earlier, action: .queue, in: mainWindow, prepare: { copy in
+            preparing = true
+            await routeLookup.wait()
+            guard copy.settings.verifyCopiesWithChecksum, copy.sources == earlier.sources, copy.destination == earlier.destination else {
+                throw self.smokeFailure("The reserved copy changed its submitted settings or endpoints.")
+            }
+            return copy
+        }, onStatus: { _ in }) { report, _, _ in
+            if report.succeeded { completionOrder.append(earlier.id) }
+        }
+        appDelegate.operationPresenter.run(later, in: mainWindow) { report in
+            if report.succeeded { completionOrder.append(later.id) }
+        }
+        defer { routeLookup.open() }
+        try await wait("the earlier copy to begin route lookup") { preparing }
+        guard completionOrder.isEmpty, !exists(laterFolder.appendingPathComponent(source.lastPathComponent)) else {
+            throw smokeFailure("A later transfer passed the reserved submission during route lookup.")
+        }
+        routeLookup.open()
+        try await wait("both sequenced transfers to complete") { completionOrder.count == 2 }
+        guard completionOrder == [earlier.id, later.id] else { throw smokeFailure("Transfers completed out of FIFO order.") }
+        print("SMOKE ASSERT PASS: asynchronous transfer preparation preserved settings, endpoints and shared queue order")
+
+        let removalLookup = SmokeAsyncGate()
+        defer { removalLookup.open() }
+        let removedFolder = editedFolder.appendingPathComponent("removed-during-lookup", isDirectory: true)
+        try FileManager.default.createDirectory(at: removedFolder, withIntermediateDirectories: false)
+        let removed = PaneOperation.copy([.local(source)], to: .local(removedFolder))
+        var preparingRemoval = false
+        var removedCompleted = false
+        appDelegate.operationPresenter.runUserTransfer(removed, action: .queue, in: mainWindow, prepare: { copy in
+            preparingRemoval = true
+            await removalLookup.wait()
+            return copy
+        }, onStatus: { _ in }) { _, _, _ in removedCompleted = true }
+        try await wait("the removable copy to enter route lookup") { preparingRemoval }
+        let removeButton = NSButton()
+        removeButton.identifier = NSUserInterfaceItemIdentifier(removed.id.uuidString)
+        guard NSApp.sendAction(NSSelectorFromString("removeQueuedOperation:"), to: appDelegate.operationPresenter, from: removeButton) else {
+            throw smokeFailure("The queued copy Remove action was unavailable.")
+        }
+        try await wait("the copy to be removed before route lookup resolves") {
+            !appDelegate.operationPresenter.automationOperations.contains { $0.id == removed.id }
+        }
+        let sentinelFolder = editedFolder.appendingPathComponent("after-removal", isDirectory: true)
+        try FileManager.default.createDirectory(at: sentinelFolder, withIntermediateDirectories: false)
+        var sentinelCompleted = false
+        appDelegate.operationPresenter.run(.copy([.local(source)], to: .local(sentinelFolder)), in: mainWindow) { report in
+            sentinelCompleted = report.succeeded
+        }
+        removalLookup.open()
+        try await wait("a later transfer to finish after removal") { sentinelCompleted }
+        guard !removedCompleted, !exists(removedFolder.appendingPathComponent(source.lastPathComponent)) else {
+            throw smokeFailure("A transfer removed during route lookup still started.")
+        }
+        print("SMOKE ASSERT PASS: Remove prevented enqueue while Direct Copy route lookup was pending")
     }
     private func runTransferControlsSmoke() async throws {
         let fixtureNames = ["transfer-pane-cancel", "transfer-fifo-one", "transfer-fifo-two", "transfer-row-cancel",

@@ -273,6 +273,9 @@ enum AdmittedOperation: Sendable {
                     let outputs = operation.localOutputNames.map { directory.appendingPathComponent($0) }
                     if !outputs.isEmpty, operation.isLocalCopyOrMove {
                         localTransferOutputs = outputs
+                        // Direct Copy uses a directory on the source Mac's mount. Hold the
+                        // local spelling of that directory too while a worker can write into it.
+                        if operation.directCopy != nil { locations.append(destination) }
                     } else {
                         if operation.kind != .createDirectory || outputs.isEmpty { locations.append(destination) }
                         locations += outputs.map(PaneLocation.local)

@@ -201,12 +201,13 @@ final class TransferProgressSheet: NSObject {
     private(set) var isPresented = false
     var onDismissal: (() -> Void)?
 
-    init(onCancel: @escaping () -> Void, onQueue: @escaping () -> Void) {
+    init(directCopy: Bool = false, onCancel: @escaping () -> Void, onQueue: @escaping () -> Void) {
         self.onCancel = onCancel
         self.onQueue = onQueue
         super.init()
 
-        let title = NSTextField(labelWithString: String(localized: "Copy or move in progress"))
+        let title = NSTextField(labelWithString: directCopy ? String(localized: "Direct Copy (SMB)")
+                                                           : String(localized: "Copy or move in progress"))
         title.font = .boldSystemFont(ofSize: NSFont.systemFontSize)
         title.setAccessibilityIdentifier("transfer-progress-title")
         item.cell?.usesSingleLineMode = true
@@ -224,7 +225,8 @@ final class TransferProgressSheet: NSObject {
 
         let queue = NSButton(title: transferQueueTitle, target: self, action: #selector(queue(_:)))
         queue.setAccessibilityIdentifier("transfer-progress-queue")
-        let cancel = NSButton(title: String(localized: "Cancel"), target: self, action: #selector(cancel(_:)))
+        let cancel = NSButton(title: directCopy ? String(localized: "Stop") : String(localized: "Cancel"),
+                              target: self, action: #selector(cancel(_:)))
         cancel.setAccessibilityIdentifier("transfer-progress-cancel")
         cancel.keyEquivalent = "\u{1b}"
         let buttons = NSStackView(views: [NSView(), queue, cancel])

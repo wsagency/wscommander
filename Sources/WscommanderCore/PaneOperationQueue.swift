@@ -196,7 +196,7 @@ public actor PaneOperationQueue {
     private func updateActivePause() {
         guard let index = entries.firstIndex(where: { $0.id == activeID }) else { return }
         let isPaused = paused || entries[index].individuallyPaused
-        if entries[index].startedInForeground {
+        if entries[index].startedInForeground || entries[index].operation.directCopy != nil {
             if !isPaused { wakeCheckpoint(at: index) }
         } else if isPaused {
             entries[index].gate.pause()
@@ -287,7 +287,7 @@ public actor PaneOperationQueue {
         let generations = executor.transferGenerations(for: entry.operation)
         let id = entry.id
         let beforeItem: PaneFileOperations.TransferCheckpoint?
-        if entry.startedInForeground {
+        if entry.startedInForeground || entry.operation.directCopy != nil {
             beforeItem = { [self] in try await transferCheckpoint(id) }
         } else {
             beforeItem = nil
@@ -385,7 +385,10 @@ public actor PaneOperationQueue {
         if let terminal = entry.terminalState { return terminal }
         switch entry.phase {
         case .backgroundWaiting: return .queued
-        case .backgroundRunning: return paused || entry.individuallyPaused ? .paused : .running
+        case .backgroundRunning:
+            let wantsPause = paused || entry.individuallyPaused
+            // The helper can finish its current item before acknowledging a pause.
+            return wantsPause && (entry.operation.directCopy == nil || entry.checkpoint != nil) ? .paused : .running
         case .foreground, .finishingCurrentItem: return .running
         }
     }
