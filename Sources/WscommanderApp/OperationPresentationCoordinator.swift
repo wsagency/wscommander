@@ -12,38 +12,22 @@ struct OperationProgressDisplay {
 
     init(_ snapshots: [FileOperationProgress], isTransfer: Bool, isActive: Bool) {
         self.isTransfer = isTransfer
-        var completedItems = 0
-        var totalItems = 0
-        var bytesCopied: Int64 = 0
-        var completedBytes = 0.0
-        var totalBytes: Double? = 0
-        for progress in snapshots {
-            completedItems += progress.completedItems
-            totalItems += progress.totalItems
-            let (bytes, overflow) = bytesCopied.addingReportingOverflow(max(0, progress.bytesCopied))
-            bytesCopied = overflow ? .max : bytes
-            if isTransfer {
-                if let sum = totalBytes, let total = progress.totalBytes, total >= 0 {
-                    completedBytes += Double(min(total, max(0, progress.completedBytes)))
-                    totalBytes = sum + Double(total)
-                } else {
-                    totalBytes = nil
-                }
-            }
-        }
-
+        let progress = snapshots.count == 1 ? snapshots[0] : FileOperationProgress.aggregate(snapshots)
         if isTransfer {
-            fraction = totalBytes.flatMap { $0 > 0 ? Self.clampedFraction(completedBytes, $0) : nil }
-            isIndeterminate = totalBytes == nil
+            fraction = progress.totalBytes.flatMap {
+                $0 > 0 ? Self.clampedFraction(Double(progress.completedBytes), Double($0)) : nil
+            }
+            isIndeterminate = progress.totalBytes == nil
         } else {
-            fraction = totalItems > 0 ? Self.clampedFraction(Double(completedItems), Double(totalItems)) : 0
+            fraction = progress.totalItems > 0
+                ? Self.clampedFraction(Double(progress.completedItems), Double(progress.totalItems)) : 0
             isIndeterminate = false
         }
         animates = isActive && isIndeterminate
-        byteText = ByteCountFormatter.string(fromByteCount: bytesCopied, countStyle: .file)
+        byteText = ByteCountFormatter.string(fromByteCount: progress.bytesCopied, countStyle: .file)
         detailText = String.localizedStringWithFormat(
             String(localized: "%1$lld of %2$lld items completed · %3$@"),
-            Int64(completedItems), Int64(totalItems), byteText
+            Int64(progress.completedItems), Int64(progress.totalItems), byteText
         )
         percentageText = fraction.map { fraction in
             let percent = (fraction * 100).rounded(isTransfer ? .down : .toNearestOrAwayFromZero)
