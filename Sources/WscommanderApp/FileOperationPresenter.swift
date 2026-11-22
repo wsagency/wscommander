@@ -436,6 +436,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             onCancel: { [weak self] in self?.cancelRow(id) },
             onQueue: { [weak self] in self?.handoffForeground(id) }
         )
+        progress.onDismissal = { [weak self] in self?.scheduleSheetPresentation() }
         progress.update(FileOperationProgress(completedItems: 0, totalItems: operation.itemCount,
                                               currentPath: nil, bytesCopied: 0))
         let transfer = ForegroundTransfer(id: id, sheet: progress, onStatus: onStatus)
@@ -1206,7 +1207,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         } else if summaries.hasPendingReports {
             summaries.presentNext(in: ownerWindow, advance: { [weak self] in self?.scheduleSheetPresentation() })
         } else {
-            foreground?.sheet.present(on: ownerWindow, afterDismissal: { [weak self] in self?.scheduleSheetPresentation() })
+            foreground?.sheet.present(on: ownerWindow)
         }
     }
 

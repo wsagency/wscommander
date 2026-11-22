@@ -198,6 +198,7 @@ final class TransferProgressSheet: NSObject {
     private let onCancel: () -> Void
     private let onQueue: () -> Void
     private(set) var isPresented = false
+    var onDismissal: (() -> Void)?
 
     init(onCancel: @escaping () -> Void, onQueue: @escaping () -> Void) {
         self.onCancel = onCancel
@@ -266,13 +267,13 @@ final class TransferProgressSheet: NSObject {
 
     /// Presents the latest snapshot if both the sheet and its host are free. Call again after a conflict ends.
     @discardableResult
-    func present(on window: NSWindow, afterDismissal: (() -> Void)? = nil) -> Bool {
+    func present(on window: NSWindow) -> Bool {
         guard !isPresented, window.attachedSheet == nil else { return false }
         isPresented = true
         window.beginTransferSheet(panel, onF2: { [weak self] in self?.queue(nil) }) { [self] in
             indicator.stopAnimation(nil)
             isPresented = false
-            afterDismissal?()
+            onDismissal?()
         }
         if indicator.isIndeterminate { indicator.startAnimation(nil) }
         return true
