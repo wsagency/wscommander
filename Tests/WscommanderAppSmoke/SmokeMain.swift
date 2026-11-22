@@ -1961,10 +1961,11 @@ private final class AppKitSmoke {
                     .write(to: source.appendingPathComponent(String(format: "part-%04d.bin", index)))
             }
         }
-        appDelegate.operationPresenter.configurePaneOperations(PaneFileOperations(
+        let slowExecutor = PaneFileOperations(
             local: SlowProgressFileOperations(base: LocalFileOperations(), delay: 0.01, startupDelay: 1.0),
             remote: RemotePaneLocationProvider(profiles: [])
-        ))
+        )
+        await appDelegate.operationPresenter.updatePaneExecutor(slowExecutor)
         let rightPane = appDelegate.rightPane!
         if rightPane.navigation.location != .local(rightPath) {
             rightPane.goToLocation(.local(rightPath))
@@ -2083,6 +2084,8 @@ private final class AppKitSmoke {
             guard let index = row(named: fixtureNames[0]), let button = rowControl(index, "pause") else { return false }
             return button.title == String(localized: "Resume")
         }
+        // Connect updates the provider even if another operation is paused. Its row still owns the task.
+        await appDelegate.operationPresenter.updatePaneExecutor(slowExecutor)
         rowControl(row(named: fixtureNames[0])!, "pause")?.performClick(nil)
         try await wait("per-row Pause control after Resume") {
             guard let index = row(named: fixtureNames[0]), let button = rowControl(index, "pause") else { return false }
@@ -2101,6 +2104,7 @@ private final class AppKitSmoke {
             guard let index = row(named: fixtureNames[0]) else { return false }
             return cell(1, row: index) == String(localized: "Cancelled")
                 && panePause.isHidden && paneCancel.isHidden && firstProgress.isHidden
+                && !appDelegate.operationPresenter.hasPendingOperations
         }
         dismissSummaryIfPresent()
         print("SMOKE ASSERT PASS: destination pane Pause/Resume and Cancel stopped its targeted transfer")

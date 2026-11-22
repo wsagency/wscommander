@@ -57,8 +57,12 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
     private var active: (id: UUID, scope: AdmittedOperation.Scope)?
     private var interactiveRename: (id: UUID, access: AdmittedOperation.RenameAccess)?
     private var observers: [@Sendable () -> Void] = []
+    private var frozen = false
 
     public init() {}
+
+    /// Stops both queues from admitting new work while the app drains and cancels pending entries.
+    public func freeze() { lock.withLock { frozen = true } }
 
     func register(_ id: UUID) {
         lock.lock()
@@ -69,7 +73,7 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
     func mayStart(_ id: UUID) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return order.first == id
+        return !frozen && order.first == id
     }
 
     func start(_ id: UUID, operation: AdmittedOperation) -> Bool {
@@ -77,7 +81,7 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
         // the lock, then check and record admission together before beginning any writes.
         let scope = operation.scope
         return lock.withLock {
-            guard order.first == id, active == nil else { return false }
+            guard !frozen, order.first == id, active == nil else { return false }
             if let interactiveRename, scope.conflict(with: interactiveRename.access) != nil { return false }
             active = (id, scope)
             return true
@@ -87,6 +91,7 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
     func beginInteractiveRename(_ id: UUID, source: PaneEntryReference, name: String) throws {
         let access = AdmittedOperation.RenameAccess(source: source, newName: name)
         try lock.withLock {
+            guard !frozen else { throw CancellationError() }
             guard interactiveRename == nil else { throw InteractiveRenameError.renameInProgress }
             if let conflict = active?.scope.conflict(with: access) { throw conflict }
             interactiveRename = (id, access)
@@ -366,6 +371,7 @@ public actor FileOperationQueue {
         return await typedQueue.enqueue(operation, id: id, mayStart: mayStart, authority: authority)
     }
     public func paneSnapshot() async -> PaneOperationQueueSnapshot? { await typedQueue?.snapshot() }
+    public func updatePaneExecutor(_ executor: PaneFileOperations) async { await typedQueue?.updateExecutor(executor) }
     public func discardPaneCompletedEntries() async { await typedQueue?.discardCompletedEntries() }
     public func discardPaneCompletedEntry(_ id: UUID) async { await typedQueue?.discardCompletedEntry(id) }
 

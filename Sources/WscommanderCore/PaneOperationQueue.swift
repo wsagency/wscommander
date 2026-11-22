@@ -29,7 +29,7 @@ public actor PaneOperationQueue {
         var authority: OperationAuthority?
     }
     private var entries: [Entry] = []
-    private let executor: PaneFileOperations
+    private var executor: PaneFileOperations
     private let resolveConflict: PaneFileOperations.ConflictResolver
     private let confirmUnconfirmedName: PaneFileOperations.UnconfirmedNameConfirmation
     private var activeID: UUID?
@@ -55,6 +55,10 @@ public actor PaneOperationQueue {
         self.onOperationStarted = onOperationStarted
         self.admission = admission
     }
+
+    /// Operations already running hold their executor. Pending and future entries use this one.
+    public func updateExecutor(_ executor: PaneFileOperations) { self.executor = executor }
+
     @discardableResult public func enqueue(_ operation: PaneOperation) -> UUID { enqueue(operation, id: operation.id) }
     /// `mayStart` is asked immediately before the operation starts, however long it waited: an
     /// operation it refuses ends as cancelled without running. Automation API operations pass

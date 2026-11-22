@@ -6,17 +6,24 @@ public struct InteractiveRenameSource: Sendable {
 
     private let entry: PaneEntry
     let localVersion: LocalFileOperations.EntryVersion?
+    let localParent: StagedEntry.Identity?
+    var remoteSessionGeneration: UUID? { entry.remoteSessionGeneration }
     public var reference: PaneEntryReference { entry.reference }
 
     public init(capturing entry: PaneEntry) async throws {
         self.entry = entry
         switch entry.reference {
         case .local(let url):
-            localVersion = try Self.captureVersion(at: url)
+            let (version, parent) = try LocalFileOperations().interactiveRenameSnapshot(at: url)
+            localVersion = version
+            localParent = parent
         case .archive(let url, _):
             localVersion = try Self.captureVersion(at: url.resolvingSymlinksInPath())
+            localParent = nil
         case .remote:
+            guard entry.remoteSessionGeneration != nil else { throw InteractiveRenameError.sourceChanged }
             localVersion = nil
+            localParent = nil
         }
     }
 
