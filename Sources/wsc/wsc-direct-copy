@@ -243,6 +243,7 @@ sub copy_file {
                 my $remaining = $info->[7] - $bytes;
                 my $n = sysread($input, my $buffer, $remaining < 1024 * 1024 ? $remaining : 1024 * 1024);
                 fail("Cannot read the expected source bytes: $label") unless $n;
+                $check->();
                 for (my $offset = 0; $offset < $n;) {
                     my $written = syswrite($output, $buffer, $n - $offset, $offset);
                     fail("Cannot write $label: $!") unless $written;
@@ -258,6 +259,7 @@ sub copy_file {
             fail("Source changed during copy: $label") unless same_file($info, [stat($input)]);
             $check->();
             $output->sync or fail("Cannot sync $label: $!");
+            $check->();
             my @written = stat($output);
             fail("Destination changed during copy: $label")
                 unless @written && $written[7] == $info->[7] && same_file(\@written, [lstat($name)]);
