@@ -235,6 +235,59 @@ final class PaneSelectionModelTests: XCTestCase {
     }
 }
 
+final class PathAutocompleteTests: XCTestCase {
+    func testParsesRootAbsoluteAndTildePaths() {
+        let root = PathAutocomplete.parse(input: "/", homeDirectory: "/Users/alice", showHiddenFiles: false)
+        XCTAssertEqual(root?.directoryURL.path, "/")
+        XCTAssertEqual(root?.displayPrefix, "/")
+        XCTAssertEqual(root?.fragment, "")
+        XCTAssertEqual(root?.includeHidden, false)
+
+        let partial = PathAutocomplete.parse(input: "/Volumes/App", homeDirectory: "/Users/alice", showHiddenFiles: false)
+        XCTAssertEqual(partial?.directoryURL.path, "/Volumes")
+        XCTAssertEqual(partial?.displayPrefix, "/Volumes/")
+        XCTAssertEqual(partial?.fragment, "App")
+
+        let tilde = PathAutocomplete.parse(input: "~", homeDirectory: "/Users/alice", showHiddenFiles: false)
+        XCTAssertEqual(tilde?.directoryURL.path, "/Users/alice")
+        XCTAssertEqual(tilde?.displayPrefix, "~/")
+        XCTAssertEqual(tilde?.fragment, "")
+
+        let tildeHidden = PathAutocomplete.parse(input: "~/.con", homeDirectory: "/Users/alice", showHiddenFiles: false)
+        XCTAssertEqual(tildeHidden?.directoryURL.path, "/Users/alice")
+        XCTAssertEqual(tildeHidden?.displayPrefix, "~/")
+        XCTAssertEqual(tildeHidden?.fragment, ".con")
+        XCTAssertEqual(tildeHidden?.includeHidden, true)
+
+        XCTAssertNil(PathAutocomplete.parse(input: "archive:/tmp/a.zip!/", homeDirectory: "/Users/alice", showHiddenFiles: false))
+        XCTAssertNil(PathAutocomplete.parse(input: "remote:nas:/", homeDirectory: "/Users/alice", showHiddenFiles: false))
+    }
+
+    func testMatchesPrioritizeExactCaseThenCaseInsensitiveAndRespectHiddenFlag() throws {
+        let query = try XCTUnwrap(PathAutocomplete.parse(input: "/Volumes/a", homeDirectory: "/Users/alice", showHiddenFiles: false))
+        let matches = PathAutocomplete.match(directoryNames: ["AppleTV", "alpha", "Beta", ".app", "archive"], for: query)
+        XCTAssertEqual(matches.map(\.displayPath), ["/Volumes/alpha/", "/Volumes/archive/", "/Volumes/AppleTV/"])
+
+        let hiddenQuery = try XCTUnwrap(PathAutocomplete.parse(input: "/Volumes/.a", homeDirectory: "/Users/alice", showHiddenFiles: false))
+        let hiddenMatches = PathAutocomplete.match(directoryNames: ["AppleTV", ".alpha", ".beta"], for: hiddenQuery)
+        XCTAssertEqual(hiddenMatches.map(\.displayPath), ["/Volumes/.alpha/"])
+    }
+
+    func testListsOnlySubdirectoriesIncludingDirectorySymlinks() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("path-autocomplete-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("FolderB", isDirectory: true), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: root.appendingPathComponent("FolderA", isDirectory: true), withIntermediateDirectories: true)
+        try Data("hello".utf8).write(to: root.appendingPathComponent("plain.txt"))
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("LinkToA"),
+            withDestinationURL: root.appendingPathComponent("FolderA", isDirectory: true)
+        )
+        let names = Set(PathAutocomplete.listSubdirectories(in: root))
+        XCTAssertEqual(names, ["FolderA", "FolderB", "LinkToA"])
+    }
+}
+
 final class PaneVisibleRowsTests: XCTestCase {
     private func entry(_ name: String, kind: PaneEntryKind = .file, size: UInt64? = 1) -> PaneEntry {
         let path = "/tmp/\(name)"

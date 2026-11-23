@@ -84,6 +84,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         self?.applicationLauncher ?? WorkspaceApplicationLauncher()
     }
     private var locationMenuAdapter: PaneLocationMenuAdapter!
+    private let pathAutocomplete = PathAutocompletePopupController()
     private var tabStripAdapter: PaneTabStripAdapter!
     private var tabStripWidthConstraint: NSLayoutConstraint?
     private var thumbnailControlsWidthConstraint: NSLayoutConstraint?
@@ -244,6 +245,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         branchViewAdapter.onFailure = { [weak self] error in self?.setStatus(String(localized: "Branch view failed: \(error.localizedDescription)")) }
         locationMenuAdapter.onSelectLocation = { [weak self] in self?.navigate(.openLocation($0)) }
         locationMenuAdapter.onOpenNetworkVolumes = { [weak self] in self?.onOpenNetworkVolumes?() }
+        pathAutocomplete.onCommit = { [weak self] item in
+            guard let self else { return }
+            self.pathField.stringValue = item.displayPath
+            self.navigate(.openLocation(.local(item.url)))
+            self.focusTable()
+        }
         tabStripAdapter.onCreateTab = { [weak self] in self?.createTab() }
         tabStripAdapter.onCloseActiveTab = { [weak self] in self?.closeTab() }
         tabStripAdapter.onSelectTab = { [weak self] in self?.selectTab(at: $0) }
@@ -994,14 +1001,68 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         onActivate?()
     }
     func controlTextDidEndEditing(_ notification: Notification) {
-        if notification.object as? NSTextField === pathField { updatePathDisplay() }
+        if notification.object as? NSTextField === pathField {
+            pathAutocomplete.dismiss()
+            updatePathDisplay()
+        }
     }
     func controlTextDidChange(_ notification: Notification) {
-        if notification.object as? NSSearchField === filterField { updateVisibleRows() }
+        if notification.object as? NSSearchField === filterField {
+            updateVisibleRows()
+        } else if notification.object as? NSTextField === pathField {
+            pathAutocomplete.update(for: pathField.stringValue, showHiddenFiles: showHiddenFiles,
+                                    anchoredTo: pathField, paneID: paneID)
+        }
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
-        if control === pathField && commandSelector == #selector(NSResponder.cancelOperation(_:)) { focusTable(); return true }
+        if control === pathField {
+            switch commandSelector {
+            case #selector(NSResponder.moveDown(_:)):
+                if pathAutocomplete.isVisible {
+                    return pathAutocomplete.moveSelection(delta: 1)
+                }
+                pathAutocomplete.update(for: pathField.stringValue, showHiddenFiles: showHiddenFiles,
+                                        anchoredTo: pathField, paneID: paneID)
+                return true
+            case #selector(NSResponder.moveUp(_:)):
+                if pathAutocomplete.isVisible {
+                    return pathAutocomplete.moveSelection(delta: -1)
+                }
+                return false
+            case #selector(NSResponder.insertTab(_:)):
+                if let completion = pathAutocomplete.preferredCompletionItem {
+                    pathField.stringValue = completion.displayPath
+                    textView.string = completion.displayPath
+                    textView.setSelectedRange(NSRange(location: (completion.displayPath as NSString).length, length: 0))
+                    pathAutocomplete.update(for: completion.displayPath, showHiddenFiles: showHiddenFiles,
+                                            anchoredTo: pathField, paneID: paneID)
+                    return true
+                }
+                return false
+            case #selector(NSResponder.insertNewline(_:)):
+                if let selected = pathAutocomplete.selectedItem {
+                    pathAutocomplete.dismiss()
+                    pathField.stringValue = selected.displayPath
+                    navigate(.openLocation(.local(selected.url)))
+                    focusTable()
+                    return true
+                }
+                pathAutocomplete.dismiss()
+                commitPath(nil)
+                return true
+            case #selector(NSResponder.cancelOperation(_:)):
+                if pathAutocomplete.isVisible {
+                    pathAutocomplete.dismiss()
+                    return true
+                }
+                updatePathDisplay()
+                focusTable()
+                return true
+            default:
+                return false
+            }
+        }
         guard control === filterField else { return false }
         switch commandSelector {
         case #selector(NSResponder.moveUp(_:)), #selector(NSResponder.moveDown(_:)):
@@ -1062,6 +1123,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     @objc private func filterChanged(_ sender: Any?) { updateVisibleRows() }
     private func handleQuickSearch(_ event: NSEvent) -> Bool {
+        if filterField.stringValue.isEmpty,
+           event.characters == "/",
+           event.modifierFlags.intersection([.command, .control, .option]).isEmpty {
+            beginPathEntry(prefilledWith: "/")
+            return true
+        }
         guard quickSearchMode == .typeToFilter else { return false }
         switch QuickFilterKeyClassifier.classify(
             characters: event.characters ?? "",
@@ -1087,10 +1154,39 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
     }
 
+    func beginPathEntry(prefilledWith text: String) {
+        onActivate?()
+        pathField.stringValue = text
+        view.window?.makeFirstResponder(pathField)
+        if let editor = pathField.currentEditor() {
+            editor.string = text
+            editor.selectedRange = NSRange(location: (text as NSString).length, length: 0)
+        }
+        pathAutocomplete.update(for: text, showHiddenFiles: showHiddenFiles, anchoredTo: pathField, paneID: paneID)
+    }
+
     @objc private func commitPath(_ sender: Any?) {
+        pathAutocomplete.dismiss()
         let path = pathField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !path.isEmpty else { updatePathDisplay(); return }
-        navigate(.openLocation(.local(URL(fileURLWithPath: NSString(string: path).expandingTildeInPath, isDirectory: true))))
+        guard !path.isEmpty else {
+            updatePathDisplay()
+            focusTable()
+            return
+        }
+        let expanded = NSString(string: path).expandingTildeInPath
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDirectory), !isDirectory.boolValue {
+            let fileURL = URL(fileURLWithPath: expanded)
+            if ArchiveFormat.isArchiveFilename(fileURL) {
+                navigate(.openLocation(.archive(archiveURL: fileURL, innerPath: "")))
+            } else {
+                reveal(fileURL)
+            }
+            focusTable()
+            return
+        }
+        navigate(.openLocation(.local(URL(fileURLWithPath: expanded, isDirectory: true))))
+        focusTable()
     }
 
 
@@ -1319,6 +1415,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
 
     private func displayActiveTab() {
+        pathAutocomplete.dismiss()
         navigationRequestID = UUID()
         pendingSelection = nil
         cancelBranchView()

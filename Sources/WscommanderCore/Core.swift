@@ -907,3 +907,143 @@ public struct PaneSelectionModel: Sendable {
         return remainingEntries.first(where: { $0.name != ".." })?.id
     }
 }
+
+public struct PathCompletionItem: Equatable, Sendable {
+    public let displayPath: String
+    public let url: URL
+    public let name: String
+
+    public init(displayPath: String, url: URL, name: String) {
+        self.displayPath = displayPath
+        self.url = url
+        self.name = name
+    }
+}
+
+public struct PathCompletionQuery: Equatable, Sendable {
+    public let directoryURL: URL
+    public let displayPrefix: String
+    public let fragment: String
+    public let includeHidden: Bool
+
+    public init(directoryURL: URL, displayPrefix: String, fragment: String, includeHidden: Bool) {
+        self.directoryURL = directoryURL
+        self.displayPrefix = displayPrefix
+        self.fragment = fragment
+        self.includeHidden = includeHidden
+    }
+}
+
+public enum PathAutocomplete {
+    /// Parses a user-typed local path (starting with `/` or `~`) into the parent directory to list
+    /// and the partial child directory name to match.
+    public static func parse(input: String, homeDirectory: String, showHiddenFiles: Bool) -> PathCompletionQuery? {
+        let trimmed = input.trimmingCharacters(in: .newlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalizedHome = homeDirectory.hasSuffix("/") && homeDirectory.count > 1
+            ? String(homeDirectory.dropLast()) : homeDirectory
+
+        if trimmed == "~" {
+            return PathCompletionQuery(
+                directoryURL: URL(fileURLWithPath: normalizedHome, isDirectory: true),
+                displayPrefix: "~/",
+                fragment: "",
+                includeHidden: showHiddenFiles
+            )
+        }
+
+        let usesTilde: Bool
+        let expanded: String
+        if trimmed.hasPrefix("~/") {
+            usesTilde = true
+            expanded = normalizedHome + String(trimmed.dropFirst(1))
+        } else if trimmed.hasPrefix("/") {
+            usesTilde = false
+            expanded = trimmed
+        } else {
+            return nil
+        }
+
+        let parentPath: String
+        let fragment: String
+        let displayParent: String
+        if expanded.hasSuffix("/") {
+            parentPath = expanded
+            fragment = ""
+            displayParent = trimmed
+        } else if let slashIndex = expanded.lastIndex(of: "/") {
+            parentPath = slashIndex == expanded.startIndex ? "/" : String(expanded[...slashIndex])
+            fragment = String(expanded[expanded.index(after: slashIndex)...])
+            if usesTilde, let trimmedSlash = trimmed.lastIndex(of: "/") {
+                displayParent = String(trimmed[...trimmedSlash])
+            } else {
+                displayParent = parentPath
+            }
+        } else {
+            return nil
+        }
+
+        let includeHidden = showHiddenFiles || fragment.hasPrefix(".")
+        return PathCompletionQuery(
+            directoryURL: URL(fileURLWithPath: parentPath, isDirectory: true),
+            displayPrefix: displayParent,
+            fragment: fragment,
+            includeHidden: includeHidden
+        )
+    }
+
+    /// Filters and sorts matching subdirectory names for `query`.
+    public static func match(
+        directoryNames: [String],
+        for query: PathCompletionQuery,
+        limit: Int = 50
+    ) -> [PathCompletionItem] {
+        let fragment = query.fragment
+        let lowerFragment = fragment.lowercased()
+        var exactCase: [String] = []
+        var caseInsensitive: [String] = []
+
+        for name in directoryNames {
+            guard !name.isEmpty, name != ".", name != ".." else { continue }
+            if !query.includeHidden, name.hasPrefix(".") { continue }
+            if fragment.isEmpty || name.hasPrefix(fragment) {
+                exactCase.append(name)
+            } else if name.lowercased().hasPrefix(lowerFragment) {
+                caseInsensitive.append(name)
+            }
+        }
+
+        exactCase.sort { $0.localizedStandardCompare($1) == .orderedAscending }
+        caseInsensitive.sort { $0.localizedStandardCompare($1) == .orderedAscending }
+        let ordered = (exactCase + caseInsensitive).prefix(limit)
+
+        return ordered.map { name in
+            let childURL = query.directoryURL.appendingPathComponent(name, isDirectory: true)
+            let display = query.displayPrefix + name + "/"
+            return PathCompletionItem(displayPath: display, url: childURL, name: name)
+        }
+    }
+
+    /// Lists subdirectory names (including symlinks pointing to directories) inside `directoryURL`.
+    public static func listSubdirectories(in directoryURL: URL) -> [String] {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else { return [] }
+        var names: [String] = []
+        names.reserveCapacity(urls.count)
+        for url in urls {
+            let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            if values?.isDirectory == true {
+                names.append(url.lastPathComponent)
+            } else if values?.isSymbolicLink == true {
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                    names.append(url.lastPathComponent)
+                }
+            }
+        }
+        return names
+    }
+}

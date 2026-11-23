@@ -10,6 +10,11 @@ struct FileOperationTerminalSnapshot {
     let isPaneOperation: Bool
 }
 
+struct ToolbarTransferSummary {
+    let display: OperationProgressDisplay
+    let text: String
+}
+
 private final class ProgressUpdateCoalescer: @unchecked Sendable {
     private let lock = NSLock()
     private var pending: FileOperationProgress?
@@ -183,6 +188,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     }
     var onActivityChange: (() -> Void)?
     var onSummaryDismissed: (() -> Void)?
+    var onOpenDestination: ((PaneLocation, Bool) -> Void)?
 
     private struct ConflictPrompt {
         let name: String
@@ -227,6 +233,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private var ownerWindow: NSWindow?
     private var operationsPanel: NSPanel?
     private var operationsTable: NSTableView?
+    private var completedTable: NSTableView?
+    private var clearCompletedButton: NSButton?
     private var operationResult: NSTextView?
     private var selectedOperationID: UUID?
     private var isReloadingOperations = false
@@ -296,11 +304,39 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         Task { @MainActor [weak self] in self?.operationFinished(id, report: FileOperationReport(items: [], wasCancelled: true)) }
     })
 
+    private var inProgressRows: [OperationRow] { rows.filter(\.hasUnfinishedWork) }
+    private var completedRows: [OperationRow] { Array(rows.filter { !$0.hasUnfinishedWork }.reversed()) }
+
     var hasPendingOperations: Bool { interactiveRenameTask != nil || rows.contains(where: \.hasUnfinishedWork) }
     var activeTransferProgress: OperationProgressDisplay? {
         let transfers = rows.filter { $0.transferKind != nil && $0.isActive }
         guard !transfers.isEmpty, !isTerminating else { return nil }
         return OperationProgressDisplay(transfers.map(\.progress), isTransfer: true, isActive: true)
+    }
+
+    var activeTransferToolbarSummary: ToolbarTransferSummary? {
+        let transfers = rows.filter { $0.transferKind != nil && $0.isActive }
+        guard !transfers.isEmpty, !isTerminating else { return nil }
+        let display = OperationProgressDisplay(transfers.map(\.progress), isTransfer: true, isActive: true)
+        let speed = transfers.compactMap(\.smoothedBytesPerSecond).filter(\.isFinite).reduce(0, +)
+        return ToolbarTransferSummary(display: display, text: Self.toolbarProgressText(display: display, bytesPerSecond: speed))
+    }
+
+    static func toolbarProgressText(display: OperationProgressDisplay, bytesPerSecond: Double?) -> String {
+        var parts: [String] = []
+        if let percentage = display.percentageText {
+            parts.append(percentage)
+        } else {
+            parts.append(display.byteText)
+        }
+        if let bytesPerSecond, bytesPerSecond.isFinite {
+            let speed = bytesPerSecond < Double(Int64.max) ? Int64(max(0, bytesPerSecond)) : Int64.max
+            parts.append(String.localizedStringWithFormat(
+                String(localized: "%@/s"),
+                ByteCountFormatter.string(fromByteCount: speed, countStyle: .file)
+            ))
+        }
+        return parts.joined(separator: " · ")
     }
 
     /// `mayStart` and `authority` are given for automation API operations: see `withdrawUnpermittedOperations`.
@@ -323,7 +359,8 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             id: id,
             title: Self.title(for: operation),
             progress: FileOperationProgress(completedItems: 0, totalItems: totalItems, currentPath: nil, bytesCopied: 0),
-            transferKind: transferKind, startPermission: permission, authority: authority
+            transferKind: transferKind, destination: Self.destination(for: operation),
+            startPermission: permission, authority: authority
         ))
         completions[id] = completion
         progressRegistry.register(id)
@@ -702,17 +739,44 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         return false
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+    func numberOfRows(in tableView: NSTableView) -> Int {
+        if tableView === completedTable { return completedRows.count }
+        return inProgressRows.count
+    }
 
     func tableViewSelectionDidChange(_ notification: Notification) {
-        guard !isReloadingOperations, let table = operationsTable else { return }
-        selectedOperationID = rows.indices.contains(table.selectedRow) ? rows[table.selectedRow].id : nil
+        guard !isReloadingOperations, let table = notification.object as? NSTableView else { return }
+        if table === completedTable {
+            let items = completedRows
+            if items.indices.contains(table.selectedRow) {
+                selectedOperationID = items[table.selectedRow].id
+                isReloadingOperations = true
+                operationsTable?.deselectAll(nil)
+                isReloadingOperations = false
+            } else if operationsTable?.selectedRow == -1 {
+                selectedOperationID = nil
+            }
+        } else if table === operationsTable {
+            let items = inProgressRows
+            if items.indices.contains(table.selectedRow) {
+                selectedOperationID = items[table.selectedRow].id
+                isReloadingOperations = true
+                completedTable?.deselectAll(nil)
+                isReloadingOperations = false
+            } else if completedTable?.selectedRow == -1 {
+                selectedOperationID = nil
+            }
+        }
         updateOperationResult()
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard rows.indices.contains(row) else { return nil }
-        let item = rows[row]
+        if tableView === completedTable {
+            return completedRowView(for: tableColumn, row: row)
+        }
+        let items = inProgressRows
+        guard items.indices.contains(row) else { return nil }
+        let item = items[row]
         let identifier = tableColumn?.identifier ?? NSUserInterfaceItemIdentifier("operation-name")
         let text = NSTextField(labelWithString: "")
         text.lineBreakMode = .byTruncatingMiddle
@@ -759,6 +823,105 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         default: text.stringValue = item.title
         }
         return text
+    }
+
+    private func completedRowView(for tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let items = completedRows
+        guard items.indices.contains(row) else { return nil }
+        let item = items[row]
+        let identifier = tableColumn?.identifier ?? NSUserInterfaceItemIdentifier("operation-name")
+        switch identifier.rawValue {
+        case "operation-state":
+            let text = NSTextField(labelWithString: Self.stateTitle(item, isQueuePaused: isQueuePaused))
+            text.lineBreakMode = .byTruncatingMiddle
+            text.font = .systemFont(ofSize: 12)
+            text.toolTip = text.stringValue
+            text.setAccessibilityIdentifier("operation-completed-cell-operation-state-\(row)")
+            return text
+        case "operation-destination":
+            guard let destination = item.destination else {
+                let empty = NSTextField(labelWithString: "—")
+                empty.font = .systemFont(ofSize: 12)
+                empty.textColor = .tertiaryLabelColor
+                empty.setAccessibilityIdentifier("operation-completed-cell-operation-destination-\(row)")
+                return empty
+            }
+            let display = destination.displayString
+            let link = NSButton(frame: .zero)
+            link.bezelStyle = .inline
+            link.isBordered = false
+            link.alignment = .left
+            link.image = NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+            link.imagePosition = .imageLeading
+            link.contentTintColor = .linkColor
+            let paragraph = NSMutableParagraphStyle()
+            paragraph.lineBreakMode = .byTruncatingHead
+            link.attributedTitle = NSAttributedString(string: display, attributes: [
+                .font: NSFont.systemFont(ofSize: 12),
+                .foregroundColor: NSColor.linkColor,
+                .underlineStyle: NSUnderlineStyle.single.rawValue,
+                .paragraphStyle: paragraph
+            ])
+            link.target = self
+            link.action = #selector(openCompletedDestination(_:))
+            link.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):open")
+            link.setAccessibilityIdentifier("operation-\(item.id.uuidString)-destination")
+            link.setAccessibilityLabel(display)
+            link.toolTip = String(localized: "Open in active pane")
+            return link
+        case "operation-actions":
+            guard item.destination != nil else { return NSView() }
+            let open = NSButton(title: String(localized: "Open"), target: self, action: #selector(openCompletedDestination(_:)))
+            open.bezelStyle = .smallSquare
+            open.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):open")
+            open.setAccessibilityIdentifier("operation-\(item.id.uuidString)-open")
+            open.setAccessibilityLabel(String(localized: "Open destination in active pane"))
+            open.toolTip = String(localized: "Open destination in active pane")
+            let openTab = NSButton(title: String(localized: "New Tab"), target: self, action: #selector(openCompletedDestinationInNewTab(_:)))
+            openTab.bezelStyle = .smallSquare
+            openTab.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):open-tab")
+            openTab.setAccessibilityIdentifier("operation-\(item.id.uuidString)-open-tab")
+            openTab.setAccessibilityLabel(String(localized: "Open destination in new tab"))
+            openTab.toolTip = String(localized: "Open destination in new tab")
+            let stack = NSStackView(views: [open, openTab])
+            stack.orientation = .horizontal
+            stack.spacing = 4
+            return stack
+        default:
+            let text = NSTextField(labelWithString: item.title)
+            text.lineBreakMode = .byTruncatingMiddle
+            text.font = .systemFont(ofSize: 12)
+            text.toolTip = item.title
+            text.setAccessibilityIdentifier("operation-completed-cell-operation-name-\(row)")
+            return text
+        }
+    }
+
+    @objc private func openCompletedDestination(_ sender: Any?) {
+        guard let id = operationID(from: sender),
+              let destination = rows.first(where: { $0.id == id })?.destination else { return }
+        onOpenDestination?(destination, false)
+    }
+
+    @objc private func openCompletedDestinationInNewTab(_ sender: Any?) {
+        guard let id = operationID(from: sender),
+              let destination = rows.first(where: { $0.id == id })?.destination else { return }
+        onOpenDestination?(destination, true)
+    }
+
+    @objc private func clearCompletedOperations(_ sender: Any?) {
+        let removedIDs = Set(rows.filter { !$0.hasUnfinishedWork }.map(\.id))
+        guard !removedIDs.isEmpty else { return }
+        rows.removeAll { !$0.hasUnfinishedWork }
+        for id in removedIDs {
+            progressRegistry.remove(id)
+            completions.removeValue(forKey: id)
+            paneCompletions.removeValue(forKey: id)
+        }
+        if let selectedOperationID, removedIDs.contains(selectedOperationID) {
+            self.selectedOperationID = nil
+        }
+        updateQueueUI()
     }
 
     @objc private func pauseQueue(_ sender: Any?) {
@@ -1089,8 +1252,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     private func ensureOperationsPanel() {
         guard operationsPanel == nil else { return }
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 806, height: 350), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 860, height: 470), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = String(localized: "Operations")
+        panel.minSize = NSSize(width: 680, height: 340)
         panel.isReleasedWhenClosed = false
         panel.delegate = self
 
@@ -1126,18 +1290,23 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         indicator.setAccessibilityLabel(String(localized: "Aggregate operation progress"))
         indicator.setAccessibilityIdentifier("operation-queue-progress")
 
+        let inProgressHeading = NSTextField(labelWithString: String(localized: "In Progress", comment: "Operations window section heading for active and queued operations."))
+        inProgressHeading.font = .boldSystemFont(ofSize: NSFont.smallSystemFontSize)
+        inProgressHeading.textColor = .secondaryLabelColor
+        inProgressHeading.setAccessibilityIdentifier("operation-in-progress-heading")
+
         let table = NSTableView()
         table.setAccessibilityIdentifier("operation-queue-table")
-        table.setAccessibilityLabel(String(localized: "Operation queue"))
+        table.setAccessibilityLabel(String(localized: "In progress operations"))
         table.usesAlternatingRowBackgroundColors = true
         table.rowHeight = 28
         table.dataSource = self
         table.delegate = self
         for (identifier, title, width) in [
-            ("operation-name", String(localized: "Operation"), 240.0),
-            ("operation-state", String(localized: "State"), 145.0),
-            ("operation-progress", String(localized: "Progress"), 182.0),
-            ("operation-options", String(localized: "Options"), 185.0)
+            ("operation-name", String(localized: "Operation"), 260.0),
+            ("operation-state", String(localized: "State"), 135.0),
+            ("operation-progress", String(localized: "Progress"), 215.0),
+            ("operation-options", String(localized: "Options"), 195.0)
         ] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
             column.title = title
@@ -1149,6 +1318,42 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
 
+        let completedHeading = NSTextField(labelWithString: String(localized: "Completed"))
+        completedHeading.font = .boldSystemFont(ofSize: NSFont.smallSystemFontSize)
+        completedHeading.textColor = .secondaryLabelColor
+        completedHeading.setAccessibilityIdentifier("operation-completed-heading")
+        let clearCompleted = NSButton(title: String(localized: "Clear Completed"), target: self, action: #selector(clearCompletedOperations(_:)))
+        clearCompleted.bezelStyle = .rounded
+        clearCompleted.controlSize = .small
+        clearCompleted.setAccessibilityIdentifier("operation-completed-clear")
+        clearCompleted.setAccessibilityLabel(String(localized: "Clear completed operations"))
+        let completedHeaderRow = NSStackView(views: [completedHeading, NSView(), clearCompleted])
+        completedHeaderRow.orientation = .horizontal
+        completedHeaderRow.alignment = .centerY
+
+        let finishedTable = NSTableView()
+        finishedTable.setAccessibilityIdentifier("operation-completed-table")
+        finishedTable.setAccessibilityLabel(String(localized: "Completed operations"))
+        finishedTable.usesAlternatingRowBackgroundColors = true
+        finishedTable.rowHeight = 28
+        finishedTable.dataSource = self
+        finishedTable.delegate = self
+        for (identifier, title, width) in [
+            ("operation-name", String(localized: "Operation"), 220.0),
+            ("operation-state", String(localized: "State"), 105.0),
+            ("operation-destination", String(localized: "Destination"), 310.0),
+            ("operation-actions", String(localized: "Actions"), 170.0)
+        ] {
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
+            column.title = title
+            column.width = width
+            finishedTable.addTableColumn(column)
+        }
+        let completedScroll = NSScrollView()
+        completedScroll.documentView = finishedTable
+        completedScroll.hasVerticalScroller = true
+        completedScroll.borderType = .bezelBorder
+
         let resultScroll = NSTextView.scrollableTextView()
         let result = resultScroll.documentView as? NSTextView
         result?.isEditable = false
@@ -1159,17 +1364,20 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         resultScroll.borderType = .bezelBorder
         resultScroll.isHidden = true
 
-        let stack = NSStackView(views: [controls, aggregate, indicator, scroll, resultScroll])
+        let stack = NSStackView(views: [controls, aggregate, indicator, inProgressHeading, scroll, completedHeaderRow, completedScroll, resultScroll])
         stack.orientation = .vertical
-        stack.spacing = 10
+        stack.alignment = .leading
+        stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         stack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
         panel.contentView?.addSubview(stack)
         panel.initialFirstResponder = table
-        table.nextKeyView = pause
+        table.nextKeyView = finishedTable
+        finishedTable.nextKeyView = pause
         pause.nextKeyView = resume
         resume.nextKeyView = cancel
-        cancel.nextKeyView = result ?? table
+        cancel.nextKeyView = clearCompleted
+        clearCompleted.nextKeyView = result ?? table
         result?.nextKeyView = table
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: panel.contentView!.leadingAnchor),
@@ -1178,11 +1386,20 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             stack.bottomAnchor.constraint(equalTo: panel.contentView!.bottomAnchor),
             controls.heightAnchor.constraint(equalToConstant: 28),
             indicator.heightAnchor.constraint(equalToConstant: 12),
-            resultScroll.heightAnchor.constraint(equalToConstant: 90),
+            indicator.widthAnchor.constraint(equalTo: scroll.widthAnchor),
+            scroll.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -32),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 105),
+            completedHeaderRow.widthAnchor.constraint(equalTo: scroll.widthAnchor),
+            completedScroll.widthAnchor.constraint(equalTo: scroll.widthAnchor),
+            completedScroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 125),
+            scroll.heightAnchor.constraint(equalTo: completedScroll.heightAnchor, multiplier: 0.85),
+            resultScroll.heightAnchor.constraint(equalToConstant: 84),
             resultScroll.widthAnchor.constraint(equalTo: scroll.widthAnchor)
         ])
         operationsPanel = panel
         operationsTable = table
+        completedTable = finishedTable
+        clearCompletedButton = clearCompleted
         operationResult = result
         aggregateLabel = aggregate
         aggregateIndicator = indicator
@@ -1199,13 +1416,23 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private func updateQueueUI() {
         isReloadingOperations = true
         operationsTable?.reloadData()
-        if let selectedOperationID, let index = rows.firstIndex(where: { $0.id == selectedOperationID }) {
+        completedTable?.reloadData()
+        let activeItems = inProgressRows
+        let finishedItems = completedRows
+        if let selectedOperationID, let index = activeItems.firstIndex(where: { $0.id == selectedOperationID }) {
             if let operationsTable, operationsTable.selectedRow != index {
                 operationsTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
             }
+            completedTable?.deselectAll(nil)
+        } else if let selectedOperationID, let index = finishedItems.firstIndex(where: { $0.id == selectedOperationID }) {
+            if let completedTable, completedTable.selectedRow != index {
+                completedTable.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            }
+            operationsTable?.deselectAll(nil)
         } else {
             selectedOperationID = nil
             operationsTable?.deselectAll(nil)
+            completedTable?.deselectAll(nil)
         }
         isReloadingOperations = false
         updateOperationResult()
@@ -1214,7 +1441,49 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         resumeButton?.isEnabled = !isTerminating && isQueuePaused
         let activeBackground = admissionOrder.activeBackgroundID.flatMap { id in rows.first { $0.id == id } }
         cancelActiveButton?.isEnabled = !isTerminating && activeBackground.map { $0.hasUnfinishedWork && !$0.cancelRequested } == true
+        clearCompletedButton?.isEnabled = !isTerminating && !finishedItems.isEmpty
+        rebuildOperationsKeyViewLoop()
+        DispatchQueue.main.async { [weak self] in self?.rebuildOperationsKeyViewLoop() }
         onActivityChange?()
+    }
+
+    private func rebuildOperationsKeyViewLoop() {
+        guard let panel = operationsPanel,
+              let table = operationsTable,
+              let finishedTable = completedTable,
+              let pause = pauseButton,
+              let resume = resumeButton,
+              let cancel = cancelActiveButton,
+              let clearCompleted = clearCompletedButton else { return }
+        panel.contentView?.layoutSubtreeIfNeeded()
+        func rowButtons(in tableView: NSTableView) -> [NSView] {
+            var buttons: [NSView] = []
+            func collect(_ view: NSView) {
+                if let button = view as? NSButton, button.isEnabled, !button.isHidden {
+                    buttons.append(button)
+                }
+                for child in view.subviews { collect(child) }
+            }
+            for row in 0..<tableView.numberOfRows {
+                for column in 0..<tableView.numberOfColumns {
+                    if let cell = tableView.view(atColumn: column, row: row, makeIfNecessary: false) {
+                        collect(cell)
+                    }
+                }
+            }
+            return buttons
+        }
+        var chain: [NSView] = [table] + rowButtons(in: table)
+            + [finishedTable] + rowButtons(in: finishedTable)
+            + [pause, resume, cancel, clearCompleted]
+        if let result = operationResult, result.enclosingScrollView?.isHidden == false {
+            chain.append(result)
+        }
+        for (current, next) in zip(chain, chain.dropFirst()) {
+            current.nextKeyView = next
+        }
+        chain.last?.nextKeyView = chain.first
+        panel.initialFirstResponder = chain.first
     }
 
     private func updateAggregateProgress() {
@@ -1499,6 +1768,19 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         switch operation {
         case .copy(let sources, _), .move(let sources, _), .trash(let sources, _): return sources.count
         case .rename, .copyItem, .moveItem, .createDirectory: return 1
+        }
+    }
+
+    private static func destination(for operation: FileOperation) -> PaneLocation? {
+        switch operation {
+        case .copy(_, let destination), .move(_, let destination):
+            return .local(destination)
+        case .copyItem(_, let destination), .moveItem(_, let destination), .rename(_, let destination):
+            return .local(destination.deletingLastPathComponent())
+        case .createDirectory(let directory):
+            return .local(directory)
+        case .trash:
+            return nil
         }
     }
 

@@ -81,7 +81,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var quickViewActivePaneIndex: Int?
     private var quickViewUpdateWork: DispatchWorkItem?
     private weak var packCompressionChoice: NSPopUpButton?
-    private var toolbarTransferIndicators: [String: OperationProgressIndicator] = [:]
+    private weak var operationsToolbarButton: NSButton?
+    private weak var operationsToolbarIndicator: OperationProgressIndicator?
+    private weak var operationsToolbarContainer: NSStackView?
+    private var operationsToolbarDefaultToolTip: String = ""
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -235,6 +238,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 guard let self, self.window?.attachedSheet == nil, !self.isTerminating else { return }
                 self.activePane.focusTable()
             }
+        }
+        operationPresenter.onOpenDestination = { [weak self] location, inNewTab in
+            guard let self, !self.isTerminating else { return }
+            if inNewTab {
+                self.activePane.createTab(at: location)
+            } else {
+                self.activePane.goToLocation(location)
+            }
+            self.window.makeKeyAndOrderFront(nil)
+            self.activePane.focusTable()
         }
         refreshPaneTransferControls()
         window.makeKeyAndOrderFront(nil)
@@ -2701,9 +2714,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             case .paneViewModes: NSToolbarItem.Identifier(rawValue: BuiltInCommands.toolbarViewModesIdentifier)
             }
         }
-        return Array(items.prefix(3))
-            + [NSToolbarItem.Identifier(rawValue: "file.copy"), NSToolbarItem.Identifier(rawValue: "file.move"), .flexibleSpace]
-            + Array(items.dropFirst(3))
+        return Array(items.prefix(3)) + [.flexibleSpace] + Array(items.dropFirst(3))
     }
 
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] {
@@ -2752,13 +2763,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         item.target = commandDispatcher
         item.action = #selector(CommandDispatcher.dispatchCommand(_:))
         item.isEnabled = commandDispatcher.isAvailable(id)
-        if id == CommandID("file.copy") || id == CommandID("file.move") {
-            let button = NSButton(title: title, target: commandDispatcher,
+        if id == CommandID("window.showOperations") {
+            let button = NSButton(title: "", target: commandDispatcher,
                                   action: #selector(CommandDispatcher.dispatchCommand(_:)))
             button.bezelStyle = .toolbar
             button.image = item.image
-            button.imagePosition = .imageLeading
+            button.imagePosition = .imageOnly
+            button.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
             button.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
+            button.setAccessibilityIdentifier("toolbar-operations-button")
             button.setAccessibilityLabel(title)
             button.toolTip = item.toolTip
             button.isEnabled = item.isEnabled
@@ -2770,15 +2783,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             indicator.maxValue = 1
             indicator.isDisplayedWhenStopped = true
             indicator.isHidden = true
-            indicator.setAccessibilityIdentifier("toolbar-transfer-indicator-\(id.rawValue)")
+            indicator.setAccessibilityIdentifier("toolbar-operations-indicator")
             indicator.setAccessibilityLabel(String(localized: "Copy or move in progress"))
-            let content = NSStackView(views: [button, indicator])
+            let content = NSStackView(views: [indicator, button])
             content.orientation = .horizontal
             content.alignment = .centerY
             content.spacing = 4
-            content.setFrameSize(NSSize(width: max(72, button.intrinsicContentSize.width + 18), height: 28))
+            content.detachesHiddenViews = true
+            content.setFrameSize(NSSize(width: 32, height: 28))
             item.view = content
-            toolbarTransferIndicators[id.rawValue] = indicator
+            operationsToolbarButton = button
+            operationsToolbarIndicator = indicator
+            operationsToolbarContainer = content
+            operationsToolbarDefaultToolTip = item.toolTip ?? title
             updateToolbarTransferIndicators()
             return item
         }
@@ -2794,10 +2811,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         _ = commandDispatcher.invoke(BuiltInCommands.toolbarViewModeCommandIDs[index], sender: sender)
     }
     private func updateToolbarTransferIndicators() {
-        let progress = operationPresenter.activeTransferProgress
-        for indicator in toolbarTransferIndicators.values {
-            indicator.isHidden = progress == nil
-            indicator.show(progress)
+        let summary = operationPresenter.activeTransferToolbarSummary
+        operationsToolbarIndicator?.isHidden = summary == nil
+        operationsToolbarIndicator?.show(summary?.display)
+        if let button = operationsToolbarButton {
+            if let summary {
+                button.title = summary.text
+                button.imagePosition = .imageLeading
+                button.toolTip = "\(operationsToolbarDefaultToolTip) — \(summary.display.valueDescription)"
+            } else {
+                button.title = ""
+                button.imagePosition = .imageOnly
+                button.toolTip = operationsToolbarDefaultToolTip
+            }
+            button.sizeToFit()
+            if let container = operationsToolbarContainer {
+                let targetWidth = summary == nil ? 32 : max(96, ceil(button.frame.width) + 20)
+                if abs(container.frame.width - targetWidth) > 0.5 {
+                    container.setFrameSize(NSSize(width: targetWidth, height: 28))
+                }
+            }
         }
     }
     private func commandID(for mode: PaneViewMode) -> CommandID {
@@ -2833,8 +2866,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard let definition = commandRegistry.command(id: id) else { continue }
             let title = String(localized: String.LocalizationValue(definition.titleKey))
             item.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
+            if id == CommandID("window.showOperations") {
+                operationsToolbarDefaultToolTip = item.toolTip ?? title
+            }
             item.isEnabled = commandDispatcher.isAvailable(id)
-            if let content = item.view as? NSStackView, let button = content.views.first as? NSButton {
+            if let content = item.view as? NSStackView,
+               let button = content.views.first(where: { $0 is NSButton }) as? NSButton {
                 button.isEnabled = item.isEnabled
             }
         }

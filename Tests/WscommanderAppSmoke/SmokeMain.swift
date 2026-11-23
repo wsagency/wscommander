@@ -620,13 +620,18 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     }
     let operations = NSApp.windows.first { $0.title == String(localized: "Operations") }!.contentView!
     let table = view("operation-queue-table", in: operations, as: NSTableView.self)!
+    let completedTable = view("operation-completed-table", in: operations, as: NSTableView.self)!
     let pause = view("operation-queue-pause", in: operations, as: NSButton.self)!
     let resume = view("operation-queue-resume", in: operations, as: NSButton.self)!
     let cancelActive = view("operation-queue-cancel-active", in: operations, as: NSButton.self)!
     let aggregate = view("operation-queue-progress", in: operations, as: OperationProgressIndicator.self)!
-    func toolbarProgress(_ command: String) -> OperationProgressIndicator? {
-        let item = window.toolbar?.items.first { $0.itemIdentifier.rawValue == command }
-        return view("toolbar-transfer-indicator-\(command)", in: item?.view, as: OperationProgressIndicator.self)
+    func toolbarOperationsProgress() -> OperationProgressIndicator? {
+        let item = window.toolbar?.items.first { $0.itemIdentifier.rawValue == "window.showOperations" }
+        return view("toolbar-operations-indicator", in: item?.view, as: OperationProgressIndicator.self)
+    }
+    func toolbarOperationsButton() -> NSButton? {
+        let item = window.toolbar?.items.first { $0.itemIdentifier.rawValue == "window.showOperations" }
+        return view("toolbar-operations-button", in: item?.view, as: NSButton.self)
     }
     func sheetProgress(_ sheet: NSWindow) -> OperationProgressIndicator? {
         view("transfer-progress-indicator", in: sheet.contentView, as: OperationProgressIndicator.self)
@@ -634,17 +639,37 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     func row(_ name: String, verb: String = "Copy") -> AutomationLiveOperation? {
         presenter.automationOperations.first { $0.title.hasPrefix(verb + " " + name) }
     }
+    func locateRow(_ id: UUID) -> (table: NSTableView, index: Int)? {
+        guard let title = presenter.automationOperations.first(where: { $0.id == id })?.title else { return nil }
+        for target in [table, completedTable] {
+            for idx in 0..<target.numberOfRows {
+                if let cell = target.view(atColumn: 3, row: idx, makeIfNecessary: true),
+                   view("operation-\(id.uuidString)-cancel", in: cell, as: NSButton.self) != nil
+                    || view("operation-\(id.uuidString)-open", in: cell, as: NSButton.self) != nil {
+                    return (target, idx)
+                }
+            }
+        }
+        for target in [table, completedTable] {
+            for idx in 0..<target.numberOfRows {
+                if (target.view(atColumn: 0, row: idx, makeIfNecessary: true) as? NSTextField)?.stringValue == title {
+                    return (target, idx)
+                }
+            }
+        }
+        return nil
+    }
     func state(_ id: UUID) -> String? {
-        guard let index = presenter.automationOperations.firstIndex(where: { $0.id == id }) else { return nil }
-        return (table.view(atColumn: 1, row: index, makeIfNecessary: true) as? NSTextField)?.stringValue
+        guard let located = locateRow(id) else { return nil }
+        return (located.table.view(atColumn: 1, row: located.index, makeIfNecessary: true) as? NSTextField)?.stringValue
     }
     func progressText(_ id: UUID) -> String? {
-        guard let index = presenter.automationOperations.firstIndex(where: { $0.id == id }) else { return nil }
-        return (table.view(atColumn: 2, row: index, makeIfNecessary: true) as? NSTextField)?.stringValue
+        guard let located = locateRow(id), located.table === table else { return nil }
+        return (table.view(atColumn: 2, row: located.index, makeIfNecessary: true) as? NSTextField)?.stringValue
     }
     func control(_ id: UUID, _ action: String) -> NSButton? {
-        guard let index = presenter.automationOperations.firstIndex(where: { $0.id == id }),
-              let cell = table.view(atColumn: 3, row: index, makeIfNecessary: true) else { return nil }
+        guard let located = locateRow(id), located.table === table,
+              let cell = table.view(atColumn: 3, row: located.index, makeIfNecessary: true) else { return nil }
         return view("operation-\(id.uuidString)-\(action)", in: cell, as: NSButton.self)
     }
     func select(_ names: [String], in sourcePane: PaneViewController) async throws {
@@ -749,8 +774,8 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
               && bytes(left, first) == payload(first) && bytes(left, third) == payload(third) && window.attachedSheet == nil,
               "The handed-off copy restarted, lost bytes, or opened a completion sheet.")
     func resultText(for id: UUID) -> String {
-        guard let index = presenter.automationOperations.firstIndex(where: { $0.id == id }) else { return "" }
-        table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+        guard let located = locateRow(id) else { return "" }
+        located.table.selectRowIndexes(IndexSet(integer: located.index), byExtendingSelection: false)
         return view("operation-queue-result", in: operations, as: NSTextView.self)?.string ?? ""
     }
     try check(resultText(for: retryID).contains("The smoke fixture refused this copy."),
@@ -836,11 +861,12 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     try check(uploadRow.progress.completedItems == 0 && sheetProgress(remoteProgress)?.doubleValue == 0.25
               && !aggregate.isIndeterminate && aggregate.doubleValue == 0.25 && progressText(uploadID)?.hasPrefix("25%") == true,
               "The sheet, Operations row, or queue bar stalled during a one-file move.")
-    for command in ["file.copy", "file.move"] {
-        guard let toolbar = toolbarProgress(command) else { throw smokeError("Missing transfer progress in the toolbar.") }
-        try check(!toolbar.isHidden && !toolbar.isIndeterminate && toolbar.doubleValue == 0.25,
-                  "The toolbar did not display determinate bytes at the same fraction.")
+    guard let toolbar = toolbarOperationsProgress(), let toolbarButton = toolbarOperationsButton() else {
+        throw smokeError("Missing transfer progress in the Operations toolbar item.")
     }
+    try check(!toolbar.isHidden && !toolbar.isIndeterminate && toolbar.doubleValue == 0.25
+              && toolbarButton.title.contains("25%"),
+              "The Operations toolbar button did not display determinate bytes at the same fraction (title=\(toolbarButton.title)).")
     sendTransferSmokeKey(120, "\u{f705}", to: remoteProgress)
     try await wait("the remote move to take the empty background slot") {
         window.attachedSheet == nil && state(uploadID) == "Running" && aggregate.doubleValue == 0.25
@@ -872,16 +898,17 @@ private func runTransferHandoffSmoke(app: AppDelegate, window: NSWindow, left: U
     pause.performClick(nil)
     try await wait("Pause to stop indeterminate animation") {
         state(unknownID) == "Paused" && aggregate.isIndeterminate && !aggregate.isAnimatingProgress
-            && toolbarProgress("file.copy")?.isHidden == true
+            && toolbarOperationsProgress()?.isHidden == true && toolbarOperationsButton()?.title.isEmpty == true
     }
     resume.performClick(nil)
     try await wait("Resume to restore active indeterminate progress according to Reduce Motion") {
         state(unknownID) == "Running" && aggregate.isAnimatingProgress == allowsMotion
-            && toolbarProgress("file.copy")?.isAnimatingProgress == allowsMotion
+            && toolbarOperationsProgress()?.isAnimatingProgress == allowsMotion
     }
     cancelActive.performClick(nil)
     try await wait("the download to cancel and clear progress") {
-        state(unknownID) == "Cancelled" && !aggregate.isAnimatingProgress && toolbarProgress("file.copy")?.isHidden == true
+        state(unknownID) == "Cancelled" && !aggregate.isAnimatingProgress
+            && toolbarOperationsProgress()?.isHidden == true && toolbarOperationsButton()?.title.isEmpty == true
     }
     try check(bytes(right, unknownName) == nil && window.attachedSheet == nil,
               "Cancelling the unknown download left output or a completion sheet.")
@@ -2277,6 +2304,42 @@ private final class AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: Ctrl-D Directory Hotlist anchors below the active pane's volume dropdown (left and right).")
 
+        // 8. Path field autocomplete: typing "/" from table focuses path field and shows suggestions;
+        // typing a partial prefix + Tab completes; Enter navigates and restores focus to table.
+        let pathRoot = targetPath.appendingPathComponent("path-autocomplete-smoke", isDirectory: true)
+        let alphaDir = pathRoot.appendingPathComponent("AlphaFolder", isDirectory: true)
+        let betaDir = pathRoot.appendingPathComponent("BetaFolder", isDirectory: true)
+        try FileManager.default.createDirectory(at: alphaDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: betaDir, withIntermediateDirectories: true)
+        guard let leftPathField = findView(window.contentView!, identifier: "pane-left-path", as: NSTextField.self) else {
+            throw smokeFailure("pane-left-path was unavailable for path autocomplete smoke.")
+        }
+        appDelegate.leftPane.onActivate?()
+        appDelegate.leftPane.beginPathEntry(prefilledWith: pathRoot.path + "/alp")
+        try waitFor("path autocomplete popup to list AlphaFolder") {
+            application.windows.contains { win in
+                guard win.isVisible,
+                      let suggestions = win.contentView.flatMap({
+                          self.findView($0, identifier: "pane-left-path-suggestions", as: NSTableView.self)
+                      }) else { return false }
+                return suggestions.numberOfRows == 1
+            }
+        }
+        if let editor = leftPathField.currentEditor() as? NSTextView {
+            _ = appDelegate.leftPane.control(leftPathField, textView: editor, doCommandBy: #selector(NSResponder.insertTab(_:)))
+        }
+        try waitFor("Tab completion to fill AlphaFolder/") {
+            leftPathField.stringValue == pathRoot.path + "/AlphaFolder/"
+        }
+        if let editor = leftPathField.currentEditor() as? NSTextView {
+            _ = appDelegate.leftPane.control(leftPathField, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        }
+        try waitFor("Enter in path field to navigate to AlphaFolder and return focus to table") {
+            appDelegate.leftPane.navigation.location == .local(alphaDir.standardizedFileURL)
+                && window.firstResponder === table
+        }
+        print("SMOKE ASSERT PASS: Path field autocomplete completed with Tab, navigated on Enter, and returned focus to the pane.")
+
         _ = timer
     }
 
@@ -2450,7 +2513,8 @@ private final class AppKitSmoke {
         defer { panel?.orderOut(nil) }
         guard let pause = button("operation-queue-pause", in: panel),
               let resume = button("operation-queue-resume", in: panel),
-              let queue = panel?.contentView.flatMap({ findView($0, identifier: "operation-queue-table", as: NSTableView.self) }) else {
+              let queue = panel?.contentView.flatMap({ findView($0, identifier: "operation-queue-table", as: NSTableView.self) }),
+              let completedQueue = panel?.contentView.flatMap({ findView($0, identifier: "operation-completed-table", as: NSTableView.self) }) else {
             throw smokeFailure("The transfer queue controls were unavailable.")
         }
         pause.performClick(nil)
@@ -2588,7 +2652,8 @@ private final class AppKitSmoke {
         }
         guard pane.navigation.location == ftp, other.selectedEntries.map(\.id) == otherSelection,
               !pane.displayedEntries.contains(where: { $0.name == "ftp-old.txt" }),
-              pane.displayedEntries.contains(where: { $0.name == "ftp-taken.txt" }), queue.numberOfRows == 2,
+              pane.displayedEntries.contains(where: { $0.name == "ftp-taken.txt" }),
+              (queue.numberOfRows + completedQueue.numberOfRows) == 2,
               readGate.hasWaiter else { throw smokeFailure("FTP rename damaged another item, used the queue, or followed the active pane.") }
         print("SMOKE ASSERT PASS: FTP conflict and warning were preserved, and a different active pane did not take the selection")
         readGate.open()
@@ -3044,8 +3109,14 @@ private final class AppKitSmoke {
         }
         guard let operationsWindow = application.windows.first(where: { $0.title == "Operations" && $0.isVisible }),
               let content = operationsWindow.contentView,
-              let table = findView(content, identifier: "operation-queue-table", as: NSTableView.self) else {
-            throw smokeFailure("The Operations table was unavailable.")
+              let table = findView(content, identifier: "operation-queue-table", as: NSTableView.self),
+              let completedTable = findView(content, identifier: "operation-completed-table", as: NSTableView.self) else {
+            throw smokeFailure("The Operations In Progress or Completed table was unavailable.")
+        }
+        let toolbarIDs = Set((mainWindow.toolbar?.items ?? []).map(\.itemIdentifier.rawValue))
+        guard !toolbarIDs.contains("file.copy"), !toolbarIDs.contains("file.move"),
+              toolbarIDs.contains("window.showOperations") else {
+            throw smokeFailure("Toolbar still contained redundant file.copy/file.move items or lacked window.showOperations: \(toolbarIDs)")
         }
         guard let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }),
               let progressColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-progress" }),
@@ -3058,6 +3129,12 @@ private final class AppKitSmoke {
                     .stringValue.contains(name) == true
             }
         }
+        func completedRow(named name: String) -> Int? {
+            (0..<completedTable.numberOfRows).first { index in
+                (completedTable.view(atColumn: 0, row: index, makeIfNecessary: true) as? NSTextField)?
+                    .stringValue.contains(name) == true
+            }
+        }
         func rowControl(_ index: Int, _ suffix: String) -> NSButton? {
             guard (0..<table.numberOfRows).contains(index),
                   let stack = table.view(atColumn: optionsColumn, row: index, makeIfNecessary: true) as? NSStackView else { return nil }
@@ -3066,6 +3143,9 @@ private final class AppKitSmoke {
         }
         func cell(_ column: Int, row index: Int) -> String {
             (table.view(atColumn: column, row: index, makeIfNecessary: true) as? NSTextField)?.stringValue ?? ""
+        }
+        func completedCell(_ column: Int, row index: Int) -> String {
+            (completedTable.view(atColumn: column, row: index, makeIfNecessary: true) as? NSTextField)?.stringValue ?? ""
         }
         func copy(_ name: String) async throws {
             rightPane.onActivate?()
@@ -3086,19 +3166,24 @@ private final class AppKitSmoke {
                   let acknowledge = findView(sheetContent, identifier: "operation-summary-acknowledge", as: NSButton.self) else { return }
             acknowledge.performClick(nil)
         }
-        func toolbarIndicator(_ command: String) -> NSProgressIndicator? {
-            guard let item = mainWindow.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == command }),
+        func operationsToolbarIndicator() -> NSProgressIndicator? {
+            guard let item = mainWindow.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "window.showOperations" }),
                   let itemView = item.view else { return nil }
-            return findView(itemView, identifier: "toolbar-transfer-indicator-\(command)", as: NSProgressIndicator.self)
+            return findView(itemView, identifier: "toolbar-operations-indicator", as: NSProgressIndicator.self)
+        }
+        func operationsToolbarButton() -> NSButton? {
+            guard let item = mainWindow.toolbar?.items.first(where: { $0.itemIdentifier.rawValue == "window.showOperations" }),
+                  let itemView = item.view else { return nil }
+            return findView(itemView, identifier: "toolbar-operations-button", as: NSButton.self)
         }
 
-        // A pane-targeted transfer exercises the row controls, live speed, toolbar activity and pane cluster.
+        // A pane-targeted transfer exercises the row controls, live speed, expanding Operations toolbar pill and pane cluster.
         try await copy(fixtureNames[0])
         do {
             try await wait("pane-targeted operation row and live speed", timeout: 60) {
                 guard let index = row(named: fixtureNames[0]),
-                      let copyIndicator = toolbarIndicator("file.copy"),
-                      let moveIndicator = toolbarIndicator("file.move") else { return false }
+                      let indicator = operationsToolbarIndicator(),
+                      let toolbarButton = operationsToolbarButton() else { return false }
                 let status = cell(1, row: index)
                 let progress = cell(progressColumn, row: index)
                 let pause = rowControl(index, "pause")
@@ -3106,28 +3191,30 @@ private final class AppKitSmoke {
                 return pause?.isEnabled == true && cancel?.isEnabled == true
                     && status == String(localized: "Running")
                     && progress.contains("/s")
-                    && !copyIndicator.isHidden && !moveIndicator.isHidden
+                    && !indicator.isHidden
+                    && !toolbarButton.title.isEmpty
+                    && toolbarButton.title.contains("/s")
             }
         } catch {
             let rows = (0..<table.numberOfRows).map { cell(nameColumn, row: $0) }
             let rowIndex = row(named: fixtureNames[0])
-            let details = "rows=\(rows), matchingState=\(rowIndex.map { cell(1, row: $0) } ?? "missing"), progress=\(rowIndex.map { cell(progressColumn, row: $0) } ?? "missing"), selected=\(rightPane.selectedEntries.map(\.name)), copyIndicatorHidden=\(toolbarIndicator("file.copy")?.isHidden.description ?? "missing"), moveIndicatorHidden=\(toolbarIndicator("file.move")?.isHidden.description ?? "missing")"
+            let details = "rows=\(rows), matchingState=\(rowIndex.map { cell(1, row: $0) } ?? "missing"), progress=\(rowIndex.map { cell(progressColumn, row: $0) } ?? "missing"), selected=\(rightPane.selectedEntries.map(\.name)), indicatorHidden=\(operationsToolbarIndicator()?.isHidden.description ?? "missing"), toolbarTitle=\(operationsToolbarButton()?.title ?? "missing")"
             throw smokeFailure("Pane transfer controls never reached running state: \(details); \(error.localizedDescription)")
         }
         guard let firstIndex = row(named: fixtureNames[0]),
               let firstPause = rowControl(firstIndex, "pause"),
               let firstCancel = rowControl(firstIndex, "cancel"),
-              let firstProgress = toolbarIndicator("file.copy"),
-              let moveProgress = toolbarIndicator("file.move") else {
-            throw smokeFailure("The transfer row or toolbar indicators were unavailable.")
+              let firstProgress = operationsToolbarIndicator(),
+              let firstToolbarButton = operationsToolbarButton() else {
+            throw smokeFailure("The transfer row or Operations toolbar indicators were unavailable.")
         }
         guard firstPause.isEnabled, firstCancel.isEnabled,
               firstPause.accessibilityIdentifier().contains("-pause"),
               firstCancel.accessibilityIdentifier().contains("-cancel"),
-              !firstProgress.isHidden, !moveProgress.isHidden else {
-            throw smokeFailure("The transfer row buttons or Copy/Move indicators were not enabled while transferring.")
+              !firstProgress.isHidden, !firstToolbarButton.title.isEmpty, firstToolbarButton.title.contains("/s") else {
+            throw smokeFailure("The transfer row buttons or Operations toolbar progress pill were not active while transferring.")
         }
-        print("SMOKE ASSERT PASS: transfer row exposes Pause and Cancel with a live /s rate; Copy and Move indicators are visible")
+        print("SMOKE ASSERT PASS: transfer row exposes Pause and Cancel with a live /s rate; Operations toolbar pill shows live % and /s")
         guard let panePause = findView(mainWindow.contentView!, identifier: "pane-left-transfer-pause", as: NSButton.self),
               let paneCancel = findView(mainWindow.contentView!, identifier: "pane-left-transfer-cancel", as: NSButton.self),
               !panePause.isHidden, !paneCancel.isHidden else {
@@ -3155,13 +3242,15 @@ private final class AppKitSmoke {
         }
         paneCancel.performClick(nil)
         try await wait("destination-pane cancel to stop the transfer") {
-            guard let index = row(named: fixtureNames[0]) else { return false }
-            return cell(1, row: index) == String(localized: "Cancelled")
+            guard row(named: fixtureNames[0]) == nil,
+                  let completedIndex = completedRow(named: fixtureNames[0]) else { return false }
+            return completedCell(1, row: completedIndex) == String(localized: "Cancelled")
                 && panePause.isHidden && paneCancel.isHidden && firstProgress.isHidden
+                && firstToolbarButton.title.isEmpty
                 && !appDelegate.operationPresenter.hasPendingOperations
         }
         dismissSummaryIfPresent()
-        print("SMOKE ASSERT PASS: destination pane Pause/Resume and Cancel stopped its targeted transfer")
+        print("SMOKE ASSERT PASS: destination pane Pause/Resume and Cancel stopped its targeted transfer and moved it to Completed")
 
         // Removing the queued B must leave C's own progress and completion on its row.
         let legacyNames = ["transfer-legacy-a", "transfer-legacy-b", "transfer-legacy-c"]
@@ -3202,21 +3291,54 @@ private final class AppKitSmoke {
         }
         globalResume.performClick(nil)
         try await wait("legacy transfer A to complete") {
-            guard let index = row(named: legacyNames[0]) else { return false }
-            return cell(1, row: index) == String(localized: "Completed")
+            guard let index = completedRow(named: legacyNames[0]) else { return false }
+            return completedCell(1, row: index) == String(localized: "Completed")
                 && FileManager.default.fileExists(atPath: leftPath.appendingPathComponent(legacyNames[0]).path)
         }
         dismissSummaryIfPresent()
         try await wait("legacy transfer C to complete on its own row") {
-            guard let index = row(named: legacyNames[2]) else { return false }
-            return cell(1, row: index) == String(localized: "Completed")
+            guard let index = completedRow(named: legacyNames[2]) else { return false }
+            return completedCell(1, row: index) == String(localized: "Completed")
                 && FileManager.default.fileExists(atPath: leftPath.appendingPathComponent(legacyNames[2]).path)
         }
         let legacyBOutput = leftPath.appendingPathComponent(legacyNames[1], isDirectory: true)
         guard !FileManager.default.fileExists(atPath: legacyBOutput.path) else {
             throw smokeFailure("Removed legacy transfer B unexpectedly ran.")
         }
-        dismissSummaryIfPresent()
+        try await wait("legacy transfer summaries to clear") {
+            dismissSummaryIfPresent()
+            return mainWindow.attachedSheet == nil
+        }
+
+        // Clicking a completed operation's destination link opens it in the active pane; New Tab opens a new tab there.
+        if let completedA = completedRow(named: legacyNames[0]),
+           let destButton = completedTable.view(atColumn: 2, row: completedA, makeIfNecessary: true) as? NSButton,
+           let actionStack = completedTable.view(atColumn: 3, row: completedA, makeIfNecessary: true) as? NSStackView,
+           let newTabButton = actionStack.views.compactMap({ $0 as? NSButton }).first(where: { $0.identifier?.rawValue.hasSuffix(":open-tab") == true }) {
+            rightPane.onActivate?()
+            let initialRightTabs = rightPane.tabs.navigations.count
+            destButton.performClick(nil)
+            try await wait("Completed destination link to open leftPath in active rightPane") {
+                rightPane.navigation.location == .local(leftPath.standardizedFileURL)
+            }
+            newTabButton.performClick(nil)
+            try await wait("Completed New Tab button to open leftPath in a new tab of active rightPane") {
+                rightPane.tabs.navigations.count == initialRightTabs + 1
+                    && rightPane.navigation.location == .local(leftPath.standardizedFileURL)
+            }
+            rightPane.closeTab()
+            rightPane.goToLocation(.local(rightPath))
+            try await wait("rightPane restored to rightPath") {
+                dismissSummaryIfPresent()
+                return rightPane.navigation.location == .local(rightPath.standardizedFileURL)
+                    && !rightPane.isListingInProgress
+                    && rightPane.listingSnapshot.entries.contains { $0.name == fixtureNames[3] }
+                    && mainWindow.attachedSheet == nil
+            }
+            print("SMOKE ASSERT PASS: Completed destination link opened in active pane and New Tab opened in a new tab")
+        } else {
+            throw smokeFailure("Completed operation row did not expose clickable destination link and New Tab button.")
+        }
         print("SMOKE ASSERT PASS: Remove clicked before B was enqueued skipped B; A and C completed with correct per-row progress tracking")
 
         // Per-row Cancel is distinct from pane Cancel and must stop this specific operation.
@@ -3232,16 +3354,20 @@ private final class AppKitSmoke {
         }
         cancelButton.performClick(nil)
         try await wait("specific row Cancel to stop the transfer") {
-            guard let index = row(named: fixtureNames[3]) else { return false }
-            let state = cell(1, row: index)
-            return state == String(localized: "Cancelled") && toolbarIndicator("file.copy")?.isHidden == true
+            guard row(named: fixtureNames[3]) == nil,
+                  let completedIndex = completedRow(named: fixtureNames[3]) else { return false }
+            let state = completedCell(1, row: completedIndex)
+            return state == String(localized: "Cancelled")
+                && operationsToolbarIndicator()?.isHidden == true
+                && operationsToolbarButton()?.title.isEmpty == true
         }
         dismissSummaryIfPresent()
-        print("SMOKE ASSERT PASS: per-row Cancel stopped only its selected operation; toolbar indicator cleared at idle")
+        print("SMOKE ASSERT PASS: per-row Cancel stopped only its selected operation; Operations toolbar pill cleared at idle")
 
         let fileManager = FileManager.default
         func rows(containing text: String) -> [Int] {
             (0..<table.numberOfRows).filter { cell(nameColumn, row: $0).contains(text) }
+                + (0..<completedTable.numberOfRows).filter { completedCell(0, row: $0).contains(text) }
         }
 
         // Move to Trash uses its own queue but still starts after the earlier copy of its source.
@@ -5761,7 +5887,7 @@ private final class AppKitSmoke {
             return
         }
         if !didCheckPausedDestinations {
-            guard operationTable.numberOfRows >= 3,
+            guard operationTable.numberOfRows >= 2,
                   tableContainsRow(containing: "queue-one.txt", in: operationTable),
                   tableContainsRow(containing: "queue-two.txt", in: operationTable),
                   !FileManager.default.fileExists(atPath: firstDestination.path),
@@ -6370,16 +6496,7 @@ private final class AppKitSmoke {
             let stagingFilesRemain = !cancelledPackStagingFiles.isEmpty
             let operationsContent = application.windows.first(where: { $0.title == "Operations" })?.contentView
             let operationsTable = operationsContent.flatMap { findView($0, identifier: "operation-queue-table", as: NSTableView.self) }
-            let cancelledPackRow = operationsTable.flatMap { table -> Int? in
-                guard let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }) else { return nil }
-                return (0..<table.numberOfRows).first { row in
-                    let name = table.view(atColumn: nameColumn, row: row, makeIfNecessary: true) as? NSTextField
-                    return name?.stringValue.contains("cancelled-pack.zip") == true
-                }
-            }
-            let packState = cancelledPackRow.flatMap { row in
-                operationsContent.flatMap { findView($0, identifier: "operation-queue-cell-operation-state-\(row)", as: NSTextField.self)?.stringValue }
-            } ?? "missing"
+            let packState = operationState(named: "cancelled-pack.zip", in: operationsTable)
             guard !fileExists, !stagingFilesRemain, packState == "Cancelled" else { return }
             if window.attachedSheet != nil {
                 _ = acknowledgeOperationSummary(in: window)
@@ -6792,15 +6909,25 @@ private final class AppKitSmoke {
         didRequestTermination = true
     }
     private func operationState(named name: String, in table: NSTableView?) -> String {
-        guard let table,
-              let nameColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }),
-              let stateColumn = table.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-state" }) else { return "unavailable" }
-        for row in 0..<table.numberOfRows {
-            let nameView = table.view(atColumn: nameColumn, row: row, makeIfNecessary: true)
-            let nameText = (nameView as? NSTableCellView)?.textField?.stringValue ?? (nameView as? NSTextField)?.stringValue
-            guard nameText?.contains(name) == true else { continue }
-            let stateView = table.view(atColumn: stateColumn, row: row, makeIfNecessary: true)
-            return (stateView as? NSTableCellView)?.textField?.stringValue ?? (stateView as? NSTextField)?.stringValue ?? "unknown"
+        func lookup(in target: NSTableView) -> String? {
+            guard let nameColumn = target.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-name" }),
+                  let stateColumn = target.tableColumns.firstIndex(where: { $0.identifier.rawValue == "operation-state" }) else { return nil }
+            for row in 0..<target.numberOfRows {
+                let nameView = target.view(atColumn: nameColumn, row: row, makeIfNecessary: true)
+                let nameText = (nameView as? NSTableCellView)?.textField?.stringValue ?? (nameView as? NSTextField)?.stringValue
+                guard nameText?.contains(name) == true else { continue }
+                let stateView = target.view(atColumn: stateColumn, row: row, makeIfNecessary: true)
+                return (stateView as? NSTableCellView)?.textField?.stringValue ?? (stateView as? NSTextField)?.stringValue ?? "unknown"
+            }
+            return nil
+        }
+        guard let table else { return "unavailable" }
+        if let found = lookup(in: table) { return found }
+        if let content = table.window?.contentView,
+           let completed = findView(content, identifier: "operation-completed-table", as: NSTableView.self),
+           completed !== table,
+           let found = lookup(in: completed) {
+            return found
         }
         return "not listed"
     }
