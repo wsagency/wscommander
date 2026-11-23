@@ -230,6 +230,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             self.refreshPaneTransferControls()
             self.updateToolbarTransferIndicators()
         }
+        operationPresenter.onSummaryDismissed = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.window?.attachedSheet == nil, !self.isTerminating else { return }
+                self.activePane.focusTable()
+            }
+        }
         refreshPaneTransferControls()
         window.makeKeyAndOrderFront(nil)
         window.contentView?.layoutSubtreeIfNeeded()
@@ -1018,9 +1024,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
     }
 
+    func hotlistPopupAnchor() -> (view: NSView, point: NSPoint)? {
+        if let anchor = activePane.hotlistMenuAnchor() {
+            return anchor
+        }
+        guard let content = window?.contentView else { return nil }
+        return (content, NSPoint(x: content.bounds.midX, y: content.bounds.midY))
+    }
+
     @objc func openHotlist(_ sender: Any?) {
-        guard let content = window.contentView else { return }
-        hotlistMenuController.makeMenu(dispatcher: commandDispatcher).popUp(positioning: nil, at: NSPoint(x: content.bounds.midX, y: content.bounds.midY), in: content)
+        guard let anchor = hotlistPopupAnchor() else { return }
+        hotlistMenuController.makeMenu(dispatcher: commandDispatcher)
+            .popUp(positioning: nil, at: anchor.point, in: anchor.view)
     }
     @objc func toggleTreePanel(_ sender: Any?) {
         guard case .local(let location) = activePane.navigation.location else {
@@ -1640,23 +1655,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         promptForName(title: String(localized: "New Text File"),
                       message: String(localized: "Enter a file name."),
                       initialValue: String(localized: "New Text File.txt")) { [weak self] value in
-            guard let self, self.isCurrentFileOpen(request), let value,
-                  let name = self.validName(value, in: pane) else { return }
+            guard let self else { return }
+            guard self.isCurrentFileOpen(request), let value,
+                  let name = self.validName(value, in: pane) else {
+                self.activePane.focusTable()
+                return
+            }
             let url = directory.appendingPathComponent(name)
             let descriptor = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH))
             guard descriptor >= 0 else {
                 pane.setStatus(String.localizedStringWithFormat(
                     String(localized: "Could not create %1$@; an item with that name may already exist."), name
                 ))
+                self.activePane.focusTable()
                 return
             }
             guard Darwin.close(descriptor) == 0 else {
                 pane.setStatus(String.localizedStringWithFormat(
                     String(localized: "Could not finish creating %1$@."), name
                 ))
+                self.activePane.focusTable()
                 return
             }
-            pane.refresh()
+            pane.refresh(selecting: name, origin: .user)
             self.routeEditor(for: url, request: request)
         }
     }
@@ -2273,22 +2294,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         promptForName(title: String(localized: selecting ? "Select Group" : "Unselect Group"),
                       message: String(localized: "Enter wildcard patterns (separate multiple patterns with semicolons)."),
                       initialValue: String(localized: "*.txt")) { [weak self] pattern in
-            guard let self, let pattern, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            guard let self else { return }
+            defer { self.activePane.focusTable() }
+            guard let pattern, !pattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
             self.activePane.selectGroup(pattern: pattern, selecting: selecting)
         }
     }
     func createFolder() {
-        guard activePane.currentCapabilities.contains(.create) else {
-            activePane.setStatus(String(localized: "This location does not support creating directories."))
+        let pane = activePane
+        guard pane.currentCapabilities.contains(.create) else {
+            pane.setStatus(String(localized: "This location does not support creating directories."))
             return
         }
+        let tab = pane.tabs.activeID
+        let location = pane.navigation.location
         promptForName(title: String(localized: "New Folder"),
                       message: String(localized: "Enter a name for the new folder."),
-                      initialValue: "") { [weak self] name in
-            guard let self, let name = self.validName(name, in: self.activePane) else { return }
-            let pane = self.activePane
-            pane.selectEntry(named: name)
-            self.run(PaneOperation.createDirectory(named: name, in: pane.navigation.location)) { _ in pane.refresh(selecting: name) }
+                      initialValue: "") { [weak self, weak pane] name in
+            guard let self, let pane else { return }
+            guard let name, let valid = self.validName(name, in: pane) else {
+                self.activePane.focusTable()
+                return
+            }
+            self.run(PaneOperation.createDirectory(named: valid, in: location),
+                     refreshingOrigin: (pane: pane, tab: tab, location: location, selecting: valid))
         }
     }
     private func validName(_ input: String?, in pane: PaneViewController) -> String? {
@@ -2312,7 +2341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alert.beginSheetModal(for: window) { response in
             completion(response == .alertFirstButtonReturn ? field.stringValue : nil)
         }
-        window.makeFirstResponder(field)
+        alert.window.makeFirstResponder(field)
         field.selectText(nil)
     }
 
@@ -2420,6 +2449,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         confirmTrash(references, onTrash: deleteImmediately)
     }
 
+    private func deleteConfirmationDefaultIsConfirm(requester: String?) -> Bool {
+        // Automation-initiated confirmations always default safely to Cancel.
+        guard requester == nil else { return false }
+        return settingsCoordinator.settings.operations.deleteConfirmationDefault == .delete
+    }
+
     /// Asks before moving items to the Trash. `requester` names an automation client that asked for it.
     @discardableResult
     func confirmTrash(_ sources: [PaneEntryReference], requester: String? = nil,
@@ -2431,11 +2466,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             : String.localizedStringWithFormat(String(localized: "Move %1$lld items to Trash?"), Int64(sources.count))
         alert.informativeText = String(localized: "Items can be restored from Trash.")
         if let requester { alert.informativeText += "\n\n" + automationRequesterNote(requester) }
-        alert.addButton(withTitle: String(localized: "Move to Trash"))
-        alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
-        alert.beginSheetModal(for: window) { response in
-            if response == .alertFirstButtonReturn { onTrash() } else { onCancel?() }
+        let trashButton = alert.addButton(withTitle: String(localized: "Move to Trash"))
+        let cancelButton = alert.addButton(withTitle: String(localized: "Cancel"))
+        cancelButton.keyEquivalent = "\u{1b}"
+        var detachKeys: (() -> Void)?
+        alert.beginSheetModal(for: window) { [weak self] response in
+            detachKeys?()
+            detachKeys = nil
+            if response == .alertFirstButtonReturn {
+                onTrash()
+            } else {
+                onCancel?()
+                self?.activePane.focusTable()
+            }
         }
+        detachKeys = AlertConfirmationKeys.shared.attach(
+            to: alert,
+            confirmButton: trashButton,
+            cancelButton: cancelButton,
+            defaultIsConfirm: deleteConfirmationDefaultIsConfirm(requester: requester)
+        )
         return alert
     }
 
@@ -2474,10 +2524,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if let requester { alert.informativeText += "\n\n" + automationRequesterNote(requester) }
         let deleteButton = alert.addButton(withTitle: String(localized: "Delete"))
         deleteButton.hasDestructiveAction = true
-        alert.addButton(withTitle: String(localized: "Cancel")).keyEquivalent = "\u{1b}"
-        alert.beginSheetModal(for: window) { response in
-            if response == .alertFirstButtonReturn { onDelete() } else { onCancel?() }
+        let cancelButton = alert.addButton(withTitle: String(localized: "Cancel"))
+        cancelButton.keyEquivalent = "\u{1b}"
+        var detachKeys: (() -> Void)?
+        alert.beginSheetModal(for: window) { [weak self] response in
+            detachKeys?()
+            detachKeys = nil
+            if response == .alertFirstButtonReturn {
+                onDelete()
+            } else {
+                onCancel?()
+                self?.activePane.focusTable()
+            }
         }
+        detachKeys = AlertConfirmationKeys.shared.attach(
+            to: alert,
+            confirmButton: deleteButton,
+            cancelButton: cancelButton,
+            defaultIsConfirm: deleteConfirmationDefaultIsConfirm(requester: requester)
+        )
         return alert
     }
 
@@ -2492,19 +2557,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     /// and `authority` before each later change the running operation makes.
     func run(_ operation: PaneOperation, presentsSummary: Bool = true, mayStart: (@Sendable () -> Bool)? = nil,
              authority: OperationAuthority? = nil,
+             refreshingOrigin: (pane: PaneViewController, tab: UUID, location: PaneLocation, selecting: String)? = nil,
              afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
         let operation = operation.withSettings(settingsCoordinator.settings.operations)
         operationPresenter.run(operation, in: window, mayStart: mayStart, authority: authority) { [weak self] report in
             self?.finishPaneOperation(report, presentsSummary: presentsSummary, afterAutomationOperation: authority != nil,
-                                      afterRefresh: afterRefresh)
+                                      refreshingOrigin: refreshingOrigin, afterRefresh: afterRefresh)
         }
     }
 
     private func finishPaneOperation(_ report: PaneOperationReport, presentsSummary: Bool,
                                      afterAutomationOperation: Bool = false, statusPane: PaneViewController? = nil,
                                      directCopyDestination: PaneLocation? = nil,
+                                     refreshingOrigin: (pane: PaneViewController, tab: UUID, location: PaneLocation, selecting: String)? = nil,
                                      afterRefresh: ((PaneOperationReport) -> Void)? = nil) {
-        if !isTerminating { refreshPanes(afterAutomationOperation: afterAutomationOperation) }
+        if !isTerminating {
+            let completed = !report.wasCancelled && report.items.contains { $0.outcome == .completed }
+            if completed, let origin = refreshingOrigin,
+               origin.pane.showsRenameOrigin(tab: origin.tab, location: origin.location) {
+                origin.pane.refresh(selecting: origin.selecting, origin: .user)
+                let otherOrigin: PaneViewChangeOrigin = afterAutomationOperation ? .automation : .ambient
+                for pane in [leftPane, rightPane].compactMap({ $0 }) where pane !== origin.pane {
+                    pane.refresh(origin: otherOrigin)
+                }
+            } else {
+                refreshPanes(afterAutomationOperation: afterAutomationOperation)
+            }
+        }
         afterRefresh?(report)
         guard !isTerminating else { return }
         if report.items.contains(where: {

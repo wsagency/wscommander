@@ -376,10 +376,13 @@ final class TransferDestinationTests: XCTestCase {
 
     func testOperationSettingsDecodeMissingTransferConfirmationAsEnabled() throws {
         let legacy = Data(#"{"verifyCopiesWithChecksum":false,"cloneEnabled":true,"deleteBehavior":"trash","confirmPermanentDelete":true}"#.utf8)
-        XCTAssertTrue(try JSONDecoder().decode(OperationSettings.self, from: legacy).confirmTransferDestination)
-        let disabled = OperationSettings(confirmTransferDestination: false)
+        let decodedLegacy = try JSONDecoder().decode(OperationSettings.self, from: legacy)
+        XCTAssertTrue(decodedLegacy.confirmTransferDestination)
+        XCTAssertEqual(decodedLegacy.deleteConfirmationDefault, .delete)
+        let disabled = OperationSettings(confirmTransferDestination: false, deleteConfirmationDefault: .cancel)
         let roundTrip = try JSONDecoder().decode(OperationSettings.self, from: JSONEncoder().encode(disabled))
         XCTAssertFalse(roundTrip.confirmTransferDestination)
+        XCTAssertEqual(roundTrip.deleteConfirmationDefault, .cancel)
     }
 
     private func paneOperations() -> PaneFileOperations {

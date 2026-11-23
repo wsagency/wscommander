@@ -878,4 +878,32 @@ public struct PaneSelectionModel: Sendable {
     public func selectedEntries(in entries: [PaneEntry]) -> [PaneEntry] {
         entries.filter { selectedIDs.contains($0.id) && $0.name != ".." }
     }
+
+    /// Chooses the next surviving entry at or after `previousCursorIndex` when selected item(s)
+    /// disappear from the same folder (for example after deletion or moving out), falling back
+    /// to the nearest surviving entry before `previousCursorIndex`, or `nil` when no real entry remains.
+    public static func neighborEntryID(
+        afterRemovalFrom previousEntries: [PaneEntry],
+        previousCursorIndex: Int,
+        remainingEntries: [PaneEntry]
+    ) -> PaneEntryID? {
+        guard !previousEntries.isEmpty, !remainingEntries.isEmpty else { return nil }
+        let remainingIDs = Set(remainingEntries.lazy.filter { $0.name != ".." }.map(\.id))
+        guard !remainingIDs.isEmpty else { return nil }
+        let clampedCursor = min(max(previousCursorIndex, 0), previousEntries.count - 1)
+        if clampedCursor + 1 < previousEntries.count {
+            for entry in previousEntries[(clampedCursor + 1)...] where remainingIDs.contains(entry.id) {
+                return entry.id
+            }
+        }
+        if clampedCursor > 0 {
+            for entry in previousEntries[..<clampedCursor].reversed() where remainingIDs.contains(entry.id) {
+                return entry.id
+            }
+        }
+        if remainingIDs.contains(previousEntries[clampedCursor].id) {
+            return previousEntries[clampedCursor].id
+        }
+        return remainingEntries.first(where: { $0.name != ".." })?.id
+    }
 }

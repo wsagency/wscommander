@@ -233,6 +233,7 @@ final class SettingsStoreTests: XCTestCase {
         settings.operations.cloneEnabled = false
         settings.operations.deleteBehavior = .permanent
         settings.operations.confirmPermanentDelete = true
+        settings.operations.deleteConfirmationDefault = .cancel
         settings.viewerEditorTerminal.inspectorBehavior = .externalApplication
         settings.viewerEditorTerminal.externalViewerBundleIdentifier = "org.example.viewer"
         settings.viewerEditorTerminal.editorBundleIdentifier = "org.example.editor"

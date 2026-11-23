@@ -190,6 +190,49 @@ final class PaneSelectionModelTests: XCTestCase {
         XCTAssertEqual(selection.selectedIDs, [second.id])
         XCTAssertEqual(selection.cursorID, first.id == second.id ? first.id : second.id)
     }
+
+    func testNeighborAfterRemovalSelectsNextThenPreviousThenNil() {
+        let parent = entry("..")
+        let a = entry("a.txt")
+        let b = entry("b.txt")
+        let c = entry("c.txt")
+        let d = entry("d.txt")
+        let all = [parent, a, b, c, d]
+
+        // Removing middle item lands on the next surviving item.
+        XCTAssertEqual(
+            PaneSelectionModel.neighborEntryID(afterRemovalFrom: all, previousCursorIndex: 2, remainingEntries: [parent, a, c, d]),
+            c.id
+        )
+        // Removing contiguous block lands on first surviving item after the block.
+        XCTAssertEqual(
+            PaneSelectionModel.neighborEntryID(afterRemovalFrom: all, previousCursorIndex: 2, remainingEntries: [parent, a, d]),
+            d.id
+        )
+        // Removing last item(s) falls back to the nearest surviving item before the cursor.
+        XCTAssertEqual(
+            PaneSelectionModel.neighborEntryID(afterRemovalFrom: all, previousCursorIndex: 4, remainingEntries: [parent, a, b, c]),
+            c.id
+        )
+        XCTAssertEqual(
+            PaneSelectionModel.neighborEntryID(afterRemovalFrom: all, previousCursorIndex: 3, remainingEntries: [parent, a, b]),
+            b.id
+        )
+        // Removing non-contiguous items with cursor at the end lands on the nearest surviving item before it.
+        XCTAssertEqual(
+            PaneSelectionModel.neighborEntryID(afterRemovalFrom: [parent, a, b, c], previousCursorIndex: 3, remainingEntries: [parent, b]),
+            b.id
+        )
+        // Removing every real entry returns nil so the caller lands on "..".
+        XCTAssertNil(
+            PaneSelectionModel.neighborEntryID(afterRemovalFrom: [parent, a], previousCursorIndex: 1, remainingEntries: [parent])
+        )
+        // Directories without ".." work at index 0 too.
+        XCTAssertEqual(
+            PaneSelectionModel.neighborEntryID(afterRemovalFrom: [a, b, c], previousCursorIndex: 0, remainingEntries: [b, c]),
+            b.id
+        )
+    }
 }
 
 final class PaneVisibleRowsTests: XCTestCase {

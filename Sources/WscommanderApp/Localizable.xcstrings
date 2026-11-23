@@ -108,6 +108,7 @@
     "Move to Trash" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Premjesti u Smeće" } } } },
     "Permanently delete" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Trajno izbriši" } } } },
     "Confirm permanent deletion" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Potvrdi trajno brisanje" } } } },
+    "Delete confirmation default" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Zadani gumb kod potvrde brisanja" } } } },
     "Delete Permanently…" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Trajno izbriši…" } } } },
     "Delete “%1$@” immediately?" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Odmah izbrisati „%1$@”?" } } } },
     "The volume “%1$@” doesn't have a Trash, so these items will be deleted immediately. You can't undo this action." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Svezak „%1$@” nema Smeće pa će se ove stavke odmah izbrisati. Ovu radnju nije moguće poništiti." } } } },

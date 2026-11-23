@@ -25,6 +25,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var applicationLauncher: any ExternalApplicationLaunching
     private var sourceEntries: [PaneEntry] = []
     private var visibleEntries: [PaneEntry] = []
+    private var displayedLocation: PaneLocation?
     private var visibleStatistics = PaneEntryStatistics()
     private var selectedStatistics = PaneEntryStatistics()
     private var trackedSelectedRows = IndexSet()
@@ -213,6 +214,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         branchViewAdapter.onStart = { [weak self] in
             guard let self else { return }
             listingError = nil
+            displayedLocation = nil
             sourceEntries = []
             visibleEntries = []
             visibleStatistics = PaneEntryStatistics()
@@ -688,14 +690,36 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     @discardableResult
     func cancelBranchListing() -> Bool { branchViewAdapter.cancelListing() }
     
-    private func applySelectionFromIDs() {
+    private func applySelectionFromIDs(neighborFallback: (previousEntries: [PaneEntry], previousCursorIndex: Int)? = nil) {
         let matching = IndexSet(visibleEntries.indices.filter { selectedIDs.contains(visibleEntries[$0].id) })
-        let indexes = matching.isEmpty && !visibleEntries.isEmpty ? IndexSet(integer: 0) : matching
+        let indexes: IndexSet
+        var shouldScroll = false
+        if !matching.isEmpty {
+            indexes = matching
+        } else if let fallback = neighborFallback {
+            if let targetID = PaneSelectionModel.neighborEntryID(
+                afterRemovalFrom: fallback.previousEntries,
+                previousCursorIndex: fallback.previousCursorIndex,
+                remainingEntries: visibleEntries
+            ), let row = visibleEntries.firstIndex(where: { $0.id == targetID }) {
+                indexes = IndexSet(integer: row)
+                selectedIDs = [targetID]
+                shouldScroll = true
+            } else {
+                selectedIDs = []
+                indexes = visibleEntries.isEmpty ? IndexSet() : IndexSet(integer: 0)
+                shouldScroll = !indexes.isEmpty
+            }
+        } else {
+            indexes = visibleEntries.isEmpty ? IndexSet() : IndexSet(integer: 0)
+        }
         isUpdatingCollectionSelection = true
         if usesCollectionPresentation {
             collectionPresentation.applySelection(indexes)
+            if shouldScroll, let last = indexes.last { collectionPresentation.scrollToItem(at: last) }
         } else {
             table.selectRowIndexes(indexes, byExtendingSelection: false)
+            if shouldScroll, let last = indexes.last { table.scrollRowToVisible(last) }
         }
         isUpdatingCollectionSelection = false
         recomputeSelectedStatistics(for: indexes)
@@ -765,6 +789,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     var isVolumeMenuVisible: Bool { locationMenuAdapter.isMenuOpen }
     func dismissVolumeMenu() { locationMenuAdapter.control.menu?.cancelTracking() }
+    func hotlistMenuAnchor() -> (view: NSView, point: NSPoint)? {
+        let control = locationMenuAdapter.control
+        guard control.window != nil else { return nil }
+        let y = control.isFlipped ? control.bounds.maxY + 2 : control.bounds.minY - 2
+        return (control, NSPoint(x: control.bounds.minX, y: y))
+    }
     var terminalLocation: PaneLocation {
         guard let selected = selectedEntries.first, selected.isDirectory,
               let child = router.childLocation(for: selected, in: navigation.location) else { return navigation.location }
@@ -1306,6 +1336,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         restoreNotice = nil
         promptRemoteOnListing = true
         selectedIDs = []
+        displayedLocation = nil
         connectionState = .disconnected
         currentCapabilities = []
         sourceEntries = []
@@ -1372,16 +1403,30 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         guard visibleRowsRequestID == requestID, !isUpdatingVisibleRows else { return }
         isUpdatingVisibleRows = true
         defer { isUpdatingVisibleRows = false }
+        let previousEntries = visibleEntries
         let cursorBefore = cursorEntry?.id
+        let previousCursorIndex = selectionModel.cursorID.flatMap { id in
+            previousEntries.firstIndex { $0.id == id }
+        } ?? currentCursorIndex
+        let sameLocationReload = displayedLocation == navigation.location && !branchViewAdapter.isActive
+        let sourceIDs = Set(sourceEntries.map(\.id))
+        let shouldSelectNeighborAfterRemoval = sameLocationReload
+            && pendingSelection == nil
+            && !previousEntries.isEmpty
+            && !selectedIDs.isEmpty
+            && selectedIDs.allSatisfy { !sourceIDs.contains($0) }
         visibleEntries = prepared.entries
         visibleStatistics = prepared.statistics
         if !branchViewAdapter.isActive, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
         if branchViewAdapter.isActive { visibleStatistics = PaneEntryStatistics(entries: visibleEntries) }
+        displayedLocation = branchViewAdapter.isActive ? nil : navigation.location
         if usesCollectionPresentation { cancelThumbnailRequests() }
         refreshFullPresentation()
         visibleTableRowsDidChange(Notification(name: NSView.boundsDidChangeNotification))
         refreshCollectionPresentation()
-        applySelectionFromIDs()
+        applySelectionFromIDs(
+            neighborFallback: shouldSelectNeighborAfterRemoval ? (previousEntries, previousCursorIndex) : nil
+        )
         if cursorEntry?.id != cursorBefore { cursorChanged(origin: origin) }
         updateStatus()
         table.tableColumns.forEach { column in

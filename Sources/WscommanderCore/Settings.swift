@@ -28,6 +28,11 @@ public enum DeleteBehavior: String, Codable, Sendable {
     case permanent
 }
 
+public enum DeleteConfirmationDefault: String, Codable, Sendable {
+    case delete
+    case cancel
+}
+
 public enum InspectorBehavior: String, Codable, Sendable {
     case internalLister
     case externalApplication
@@ -398,15 +403,19 @@ public struct OperationSettings: Codable, Equatable, Sendable {
     public var confirmPermanentDelete: Bool
     /// Whether F5/F6 first show an editable destination instead of transferring to the other pane immediately.
     public var confirmTransferDestination: Bool
+    /// Which button is selected by default in interactive delete/trash confirmation dialogs.
+    public var deleteConfirmationDefault: DeleteConfirmationDefault
 
     public init(verifyCopiesWithChecksum: Bool = false, cloneEnabled: Bool = true,
                 deleteBehavior: DeleteBehavior = .trash, confirmPermanentDelete: Bool = true,
-                confirmTransferDestination: Bool = true) {
+                confirmTransferDestination: Bool = true,
+                deleteConfirmationDefault: DeleteConfirmationDefault = .delete) {
         self.verifyCopiesWithChecksum = verifyCopiesWithChecksum
         self.cloneEnabled = cloneEnabled
         self.deleteBehavior = deleteBehavior
         self.confirmPermanentDelete = confirmPermanentDelete
         self.confirmTransferDestination = confirmTransferDestination
+        self.deleteConfirmationDefault = deleteConfirmationDefault
     }
 
     public init(from decoder: Decoder) throws {
@@ -415,7 +424,8 @@ public struct OperationSettings: Codable, Equatable, Sendable {
                   cloneEnabled: try values.decode(Bool.self, forKey: .cloneEnabled),
                   deleteBehavior: try values.decode(DeleteBehavior.self, forKey: .deleteBehavior),
                   confirmPermanentDelete: try values.decode(Bool.self, forKey: .confirmPermanentDelete),
-                  confirmTransferDestination: try values.decodeIfPresent(Bool.self, forKey: .confirmTransferDestination) ?? true)
+                  confirmTransferDestination: try values.decodeIfPresent(Bool.self, forKey: .confirmTransferDestination) ?? true,
+                  deleteConfirmationDefault: try values.decodeIfPresent(DeleteConfirmationDefault.self, forKey: .deleteConfirmationDefault) ?? .delete)
     }
 }
 

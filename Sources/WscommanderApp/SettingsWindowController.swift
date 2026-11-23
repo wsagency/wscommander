@@ -75,6 +75,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             checkbox(String(localized: "Use APFS clone optimization", comment: "Settings option to use APFS file cloning when copying."), id: "operations.cloneEnabled", value: settings.settings.operations.cloneEnabled),
             choiceRow(String(localized: "Delete behavior", comment: "Settings label for deletion behavior."), id: "operations.deleteBehavior", titles: [String(localized: "Move to Trash", comment: "Deletion behavior option."), String(localized: "Permanently delete", comment: "Deletion behavior option.")], selected: settings.settings.operations.deleteBehavior == .trash ? 0 : 1),
             checkbox(String(localized: "Confirm permanent deletion", comment: "Settings option to confirm permanent deletion."), id: "operations.confirmPermanentDelete", value: settings.settings.operations.confirmPermanentDelete),
+            choiceRow(String(localized: "Delete confirmation default", comment: "Settings label for the default button in delete confirmation dialogs."), id: "operations.deleteConfirmationDefault", titles: [String(localized: "Delete", comment: "Delete confirmation default button option."), String(localized: "Cancel", comment: "Delete confirmation default button option.")], selected: settings.settings.operations.deleteConfirmationDefault == .delete ? 0 : 1),
             checkbox(String(localized: "Confirm copy/move destination", comment: "Settings option to show the editable F5/F6 destination before transferring."), id: "operations.confirmTransferDestination", value: settings.settings.operations.confirmTransferDestination)
         ])
         addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: fileOpenSettings.makeRows() + [
@@ -485,6 +486,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "operations.confirmPermanentDelete":
             updated.operations.confirmPermanentDelete = isOn
             changed = [.operations]
+        case "operations.deleteConfirmationDefault":
+            updated.operations.deleteConfirmationDefault = selectedIndex == 0 ? .delete : .cancel
+            changed = [.operations]
         case "operations.confirmTransferDestination":
             updated.operations.confirmTransferDestination = isOn
             changed = [.operations]
@@ -554,6 +558,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             case "operations.cloneEnabled": (control as? NSButton)?.state = value.operations.cloneEnabled ? .on : .off
             case "operations.deleteBehavior": (control as? NSPopUpButton)?.selectItem(at: value.operations.deleteBehavior == .trash ? 0 : 1)
             case "operations.confirmPermanentDelete": (control as? NSButton)?.state = value.operations.confirmPermanentDelete ? .on : .off
+            case "operations.deleteConfirmationDefault": (control as? NSPopUpButton)?.selectItem(at: value.operations.deleteConfirmationDefault == .delete ? 0 : 1)
             case "operations.confirmTransferDestination": (control as? NSButton)?.state = value.operations.confirmTransferDestination ? .on : .off
             case "viewer.terminalBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.terminalBundleIdentifier
             case "remote.tlsDefault": (control as? NSPopUpButton)?.selectItem(at: value.remote.tlsDefault == .tls ? 0 : 1)

@@ -353,3 +353,144 @@ private final class TransferSheetKeys {
         return true
     }
 }
+
+/// Provides full keyboard navigation (Left/Right/Up/Down arrows, Tab, Enter/Space, Escape)
+/// and visual default-button highlighting on two-button confirmation alert sheets, regardless
+/// of macOS Full Keyboard Access settings or destructive-button key-equivalent stripping.
+@MainActor
+final class AlertConfirmationKeys {
+    static let shared = AlertConfirmationKeys()
+
+    private struct Registration {
+        let id: UUID
+        let confirmButton: NSButton
+        let cancelButton: NSButton
+        var selectedIsConfirm: Bool
+    }
+
+    private var registrations: [ObjectIdentifier: Registration] = [:]
+    private var swallowedKeyCode: UInt16?
+
+    private init() {
+        NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { [weak self] event in
+            let handled = MainActor.assumeIsolated { self?.handle(event) == true }
+            return handled ? nil : event
+        }
+    }
+
+    func attach(to alert: NSAlert, confirmButton: NSButton, cancelButton: NSButton,
+                defaultIsConfirm: Bool) -> () -> Void {
+        let sheet = alert.window
+        let sheetID = ObjectIdentifier(sheet)
+        let registrationID = UUID()
+        registrations[sheetID] = Registration(
+            id: registrationID,
+            confirmButton: confirmButton,
+            cancelButton: cancelButton,
+            selectedIsConfirm: defaultIsConfirm
+        )
+        applyVisualSelection(sheet: sheet, confirmButton: confirmButton, cancelButton: cancelButton,
+                             selectedIsConfirm: defaultIsConfirm)
+        return { [weak self] in
+            guard let self, self.registrations[sheetID]?.id == registrationID else { return }
+            self.registrations.removeValue(forKey: sheetID)
+        }
+    }
+
+    private func applyVisualSelection(sheet: NSWindow, confirmButton: NSButton, cancelButton: NSButton,
+                                      selectedIsConfirm: Bool) {
+        let selected = selectedIsConfirm ? confirmButton : cancelButton
+        confirmButton.keyEquivalent = selectedIsConfirm ? "\r" : ""
+        cancelButton.keyEquivalent = selectedIsConfirm ? "\u{1b}" : "\r"
+        sheet.defaultButtonCell = selected.cell as? NSButtonCell
+        sheet.makeFirstResponder(selected)
+        confirmButton.needsDisplay = true
+        cancelButton.needsDisplay = true
+    }
+
+    private func targetSelection(forArrowKeyCode keyCode: UInt16, registration: Registration) -> Bool {
+        let confirmFrame = registration.confirmButton.convert(registration.confirmButton.bounds, to: nil)
+        let cancelFrame = registration.cancelButton.convert(registration.cancelButton.bounds, to: nil)
+        let isHorizontal = abs(confirmFrame.midX - cancelFrame.midX) > 4
+        if isHorizontal {
+            let confirmIsRight = confirmFrame.midX > cancelFrame.midX
+            switch keyCode {
+            case 123, 126: return !confirmIsRight // Left/Up -> leftmost button
+            case 124, 125: return confirmIsRight  // Right/Down -> rightmost button
+            default: return registration.selectedIsConfirm
+            }
+        } else {
+            // Vertically stacked alert buttons (e.g. long localized titles): higher midY is top.
+            let confirmIsTop = confirmFrame.midY > cancelFrame.midY
+            switch keyCode {
+            case 126: return confirmIsTop    // Up -> top button
+            case 125: return !confirmIsTop   // Down -> bottom button
+            case 123: return false           // Left -> Cancel
+            case 124: return true            // Right -> Confirm
+            default: return registration.selectedIsConfirm
+            }
+        }
+    }
+
+    private func handle(_ event: NSEvent) -> Bool {
+        if event.type == .keyUp {
+            guard swallowedKeyCode == event.keyCode else { return false }
+            swallowedKeyCode = nil
+            return true
+        }
+        if event.isARepeat, swallowedKeyCode == event.keyCode { return true }
+        if !event.isARepeat { swallowedKeyCode = nil }
+        guard let target = event.window ?? NSApp.keyWindow else { return false }
+        let sheet = target.attachedSheet ?? target
+        guard sheet.sheetParent?.attachedSheet === sheet, sheet.attachedSheet == nil else { return false }
+        let sheetID = ObjectIdentifier(sheet)
+        guard var registration = registrations[sheetID] else { return false }
+
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let nonShiftModifiers = event.modifierFlags.intersection([.command, .option, .control])
+
+        if modifiers == [.command], event.charactersIgnoringModifiers == "." {
+            guard !event.isARepeat else { return true }
+            swallowedKeyCode = event.keyCode
+            registration.cancelButton.performClick(nil)
+            return true
+        }
+
+        switch event.keyCode {
+        case 123, 124, 125, 126:
+            guard modifiers.isEmpty else { return false }
+            let nextIsConfirm = targetSelection(forArrowKeyCode: event.keyCode, registration: registration)
+            if nextIsConfirm != registration.selectedIsConfirm {
+                registration.selectedIsConfirm = nextIsConfirm
+                registrations[sheetID] = registration
+                applyVisualSelection(sheet: sheet, confirmButton: registration.confirmButton,
+                                     cancelButton: registration.cancelButton,
+                                     selectedIsConfirm: nextIsConfirm)
+            }
+            return true
+        case 48:
+            guard nonShiftModifiers.isEmpty else { return false }
+            registration.selectedIsConfirm.toggle()
+            registrations[sheetID] = registration
+            applyVisualSelection(sheet: sheet, confirmButton: registration.confirmButton,
+                                 cancelButton: registration.cancelButton,
+                                 selectedIsConfirm: registration.selectedIsConfirm)
+            return true
+        case 36, 76, 49:
+            guard modifiers.isEmpty else { return false }
+            guard !event.isARepeat else { return true }
+            swallowedKeyCode = event.keyCode
+            let button = registration.selectedIsConfirm ? registration.confirmButton : registration.cancelButton
+            button.performClick(nil)
+            return true
+        case 53:
+            guard modifiers.isEmpty else { return false }
+            guard !event.isARepeat else { return true }
+            swallowedKeyCode = event.keyCode
+            registration.cancelButton.performClick(nil)
+            return true
+        default:
+            return false
+        }
+    }
+}

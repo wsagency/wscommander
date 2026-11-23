@@ -182,6 +182,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var isActive: Bool { hasUnfinishedWork && state == .running && !cancelRequested }
     }
     var onActivityChange: (() -> Void)?
+    var onSummaryDismissed: (() -> Void)?
 
     private struct ConflictPrompt {
         let name: String
@@ -1241,7 +1242,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     func presentSummary(_ report: OperationReport, in window: NSWindow, summary: OperationSummary? = nil) {
         ownerWindow = window
-        summaries.accept(report, context: OperationContext(), summary: summary)
+        let context = OperationContext(afterDismissal: { [weak self] in
+            self?.onSummaryDismissed?()
+        })
+        summaries.accept(report, context: context, summary: summary)
         scheduleSheetPresentation()
     }
 

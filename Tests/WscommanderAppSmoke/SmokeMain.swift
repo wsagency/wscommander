@@ -2068,6 +2068,215 @@ private final class AppKitSmoke {
         print("SMOKE RESULT LINE: \(normalSummary.1.replacingOccurrences(of: "\n", with: " | "))")
         try dismissSummary(normalSummary.0)
 
+        func sendKey(_ keyCode: UInt16, characters: String, modifiers: NSEvent.ModifierFlags = [], to target: NSWindow) {
+            let down = functionMenuEvent(characters, keyCode: keyCode, modifiers: modifiers, window: target)
+            application.sendEvent(down)
+            if let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: modifiers, timestamp: 0,
+                                         windowNumber: target.windowNumber, context: nil, characters: characters,
+                                         charactersIgnoringModifiers: characters, isARepeat: false, keyCode: keyCode) {
+                application.sendEvent(up)
+            }
+        }
+
+        // Verify keyboard navigation (Left/Right/Tab/Return/Escape), default-button setting,
+        // automation-requester safety, post-delete next/previous cursor, and post-mkdir cursor + focus.
+        let cursorDir = targetPath.appendingPathComponent("keyboard-delete-cursor", isDirectory: true)
+        try FileManager.default.createDirectory(at: cursorDir, withIntermediateDirectories: true)
+        let fileA = cursorDir.appendingPathComponent("a.txt")
+        let fileB = cursorDir.appendingPathComponent("b.txt")
+        let fileC = cursorDir.appendingPathComponent("c.txt")
+        try Data("a".utf8).write(to: fileA)
+        try Data("b".utf8).write(to: fileB)
+        try Data("c".utf8).write(to: fileC)
+
+        // 1. Default Delete: Left arrow -> Cancel, Return cancels and keeps b.txt.
+        try select("b.txt", in: cursorDir)
+        sendF8([.shift])
+        let sheet1 = try confirmationSheet(for: "b.txt")
+        guard findButton(sheet1.contentView!, title: "Delete")?.keyEquivalent == "\r" else {
+            throw smokeFailure("Default Delete button did not carry Return keyEquivalent.")
+        }
+        sendKey(123, characters: "\u{F702}", modifiers: [.numericPad, .function], to: sheet1)
+        guard findButton(sheet1.contentView!, title: "Cancel")?.keyEquivalent == "\r",
+              findButton(sheet1.contentView!, title: "Delete")?.keyEquivalent == "" else {
+            throw smokeFailure("Left arrow did not move selection to Cancel on delete sheet.")
+        }
+        sendKey(36, characters: "\r", to: sheet1)
+        try waitFor("Left+Return to cancel delete") { window.attachedSheet == nil }
+        guard FileManager.default.fileExists(atPath: fileB.path) else {
+            throw smokeFailure("Left+Return deleted b.txt instead of cancelling.")
+        }
+        try waitFor("focus restored to pane table after cancel") { window.firstResponder === table }
+
+        // 2. Left -> Right -> Return deletes b.txt, and cursor lands on next item c.txt.
+        sendF8([.shift])
+        let sheet2 = try confirmationSheet(for: "b.txt")
+        sendKey(123, characters: "\u{F702}", modifiers: [.numericPad, .function], to: sheet2)
+        sendKey(124, characters: "\u{F703}", modifiers: [.numericPad, .function], to: sheet2)
+        guard findButton(sheet2.contentView!, title: "Delete")?.keyEquivalent == "\r" else {
+            throw smokeFailure("Right arrow did not move selection back to Delete.")
+        }
+        sendKey(36, characters: "\r", to: sheet2)
+        try waitFor("Right+Return deletion of b.txt") { !FileManager.default.fileExists(atPath: fileB.path) }
+        let summaryB = try resultSummary(for: "b.txt")
+        try dismissSummary(summaryB.0)
+        try waitFor("post-delete cursor on next item c.txt") {
+            !pane.isListingInProgress
+                && pane.cursorEntry?.name == "c.txt"
+                && pane.selectedEntries.map(\.name) == ["c.txt"]
+                && window.firstResponder === table
+        }
+        print("SMOKE ASSERT PASS: Delete confirmation arrows + Return work and cursor advanced to next item c.txt.")
+
+        // 3. Setting default button to Cancel: Return cancels, Escape cancels, Tab+Return deletes last item c.txt -> cursor moves to previous item a.txt.
+        var cancelDefaultSettings = appDelegate.settingsCoordinator.settings
+        cancelDefaultSettings.operations.deleteConfirmationDefault = .cancel
+        _ = try appDelegate.settingsCoordinator.replace(with: cancelDefaultSettings, changedKeys: [.operations])
+        defer {
+            var restored = appDelegate.settingsCoordinator.settings
+            restored.operations.deleteConfirmationDefault = .delete
+            _ = try? appDelegate.settingsCoordinator.replace(with: restored, changedKeys: [.operations])
+        }
+
+        sendF8([.shift])
+        try waitFor("Cancel-default delete confirmation for c.txt") {
+            guard let sheet = window.attachedSheet, let view = sheet.contentView else { return false }
+            return containsLabel("Delete “c.txt” immediately?", in: view)
+        }
+        let sheet3 = window.attachedSheet!
+        guard findButton(sheet3.contentView!, title: "Cancel")?.keyEquivalent == "\r",
+              findButton(sheet3.contentView!, title: "Delete")?.keyEquivalent == "" else {
+            throw smokeFailure("Cancel-default setting did not select Cancel initially.")
+        }
+        sendKey(36, characters: "\r", to: sheet3)
+        try waitFor("Return on Cancel-default sheet to cancel") { window.attachedSheet == nil }
+        guard FileManager.default.fileExists(atPath: fileC.path) else {
+            throw smokeFailure("Return on Cancel-default sheet deleted c.txt.")
+        }
+
+        sendF8([.shift])
+        try waitFor("Escape test delete confirmation for c.txt") { window.attachedSheet != nil }
+        let sheet4 = window.attachedSheet!
+        sendKey(53, characters: "\u{1b}", to: sheet4)
+        try waitFor("Escape on Cancel-default sheet to cancel") { window.attachedSheet == nil }
+        guard FileManager.default.fileExists(atPath: fileC.path) else {
+            throw smokeFailure("Escape deleted c.txt.")
+        }
+
+        sendF8([.shift])
+        try waitFor("Tab+Return delete confirmation for c.txt") { window.attachedSheet != nil }
+        let sheet5 = window.attachedSheet!
+        sendKey(48, characters: "\t", to: sheet5)
+        guard findButton(sheet5.contentView!, title: "Delete")?.keyEquivalent == "\r" else {
+            throw smokeFailure("Tab did not toggle selection to Delete.")
+        }
+        sendKey(36, characters: "\r", to: sheet5)
+        try waitFor("Tab+Return deletion of last item c.txt") { !FileManager.default.fileExists(atPath: fileC.path) }
+        let summaryC = try resultSummary(for: "c.txt")
+        try dismissSummary(summaryC.0)
+        try waitFor("post-delete cursor on previous item a.txt") {
+            !pane.isListingInProgress
+                && pane.cursorEntry?.name == "a.txt"
+                && pane.selectedEntries.map(\.name) == ["a.txt"]
+                && window.firstResponder === table
+        }
+        print("SMOKE ASSERT PASS: Cancel-default setting, Escape, Tab+Return work and cursor moved to previous item a.txt.")
+
+        // 4. Restore default Delete, delete last remaining item a.txt directly with Return -> cursor lands on "..".
+        var deleteDefaultSettings = appDelegate.settingsCoordinator.settings
+        deleteDefaultSettings.operations.deleteConfirmationDefault = .delete
+        _ = try appDelegate.settingsCoordinator.replace(with: deleteDefaultSettings, changedKeys: [.operations])
+
+        sendF8([.shift])
+        let sheet6 = try confirmationSheet(for: "a.txt")
+        sendKey(36, characters: "\r", to: sheet6)
+        try waitFor("Return deletion of a.txt") { !FileManager.default.fileExists(atPath: fileA.path) }
+        let summaryA = try resultSummary(for: "a.txt")
+        try dismissSummary(summaryA.0)
+        try waitFor("post-delete cursor on .. when folder becomes empty") {
+            !pane.isListingInProgress
+                && pane.cursorEntry?.name == ".."
+                && pane.selectedEntries.isEmpty
+                && window.firstResponder === table
+        }
+
+        // 5. Automation requester confirmations always default safely to Cancel even when user default is Delete.
+        var automationCancelled = false
+        var automationDeleted = false
+        _ = appDelegate.confirmImmediateDeletion(
+            [.local(cursorDir.appendingPathComponent("ghost.txt"))],
+            volumeNames: [],
+            requester: "smoke-automation",
+            onCancel: { automationCancelled = true },
+            onDelete: { automationDeleted = true }
+        )
+        try waitFor("automation delete confirmation sheet") { window.attachedSheet != nil }
+        let autoSheet = window.attachedSheet!
+        guard findButton(autoSheet.contentView!, title: "Cancel")?.keyEquivalent == "\r" else {
+            throw smokeFailure("Automation-initiated delete confirmation did not default safely to Cancel.")
+        }
+        sendKey(36, characters: "\r", to: autoSheet)
+        try waitFor("automation confirmation cancel via Return") { window.attachedSheet == nil && automationCancelled }
+        guard !automationDeleted else { throw smokeFailure("Automation-initiated delete confirmation triggered delete on Return.") }
+        print("SMOKE ASSERT PASS: Automation delete confirmation safely defaulted to Cancel.")
+
+        // 6. New Folder (F7) positions cursor on newly created folder with table focus so Return enters it.
+        appDelegate.createFolder()
+        try waitFor("New Folder prompt sheet") {
+            guard let sheet = window.attachedSheet, let view = sheet.contentView else { return false }
+            return containsLabel("New Folder", in: view)
+        }
+        let mkdirSheet = window.attachedSheet!
+        guard let mkdirField = findEditableTextField(mkdirSheet.contentView!),
+              let mkdirContinue = findButton(mkdirSheet.contentView!, title: "Continue") else {
+            throw smokeFailure("New Folder prompt did not expose its text field and Continue button.")
+        }
+        mkdirField.stringValue = "created-focus-dir"
+        mkdirContinue.performClick(nil)
+        let createdDir = cursorDir.appendingPathComponent("created-focus-dir", isDirectory: true)
+        try waitFor("New Folder creation on disk") { FileManager.default.fileExists(atPath: createdDir.path) }
+        let mkdirSummary = try resultSummary(for: "created-focus-dir")
+        try dismissSummary(mkdirSummary.0)
+        try waitFor("cursor and focus on created-focus-dir") {
+            !pane.isListingInProgress
+                && pane.cursorEntry?.name == "created-focus-dir"
+                && pane.selectedEntries.map(\.name) == ["created-focus-dir"]
+                && window.firstResponder === table
+        }
+        table.keyDown(with: returnEvent(for: window))
+        try waitFor("Return enters newly created folder") {
+            pane.navigation.location == .local(createdDir.standardizedFileURL)
+        }
+        print("SMOKE ASSERT PASS: New Folder positioned cursor with focus and Return entered created-focus-dir.")
+
+        // 7. Ctrl-D Directory Hotlist anchors below the active pane's top-left volume dropdown (left or right).
+        guard let leftVolume = findView(window.contentView!, identifier: "pane-left-volume-menu", as: NSPopUpButton.self),
+              let rightVolume = findView(window.contentView!, identifier: "pane-right-volume-menu", as: NSPopUpButton.self) else {
+            throw smokeFailure("Pane volume dropdown controls were not found for hotlist anchor check.")
+        }
+        appDelegate.leftPane.onActivate?()
+        guard let leftAnchor = appDelegate.hotlistPopupAnchor(), leftAnchor.view === leftVolume else {
+            throw smokeFailure("Ctrl-D did not anchor to the left pane's volume dropdown when left pane was active.")
+        }
+        let leftAnchorInWindow = leftAnchor.view.convert(leftAnchor.point, to: nil)
+        let leftVolumeFrame = leftVolume.convert(leftVolume.bounds, to: nil)
+        guard abs(leftAnchorInWindow.x - leftVolumeFrame.minX) <= 1,
+              abs(leftAnchorInWindow.y - (leftVolumeFrame.minY - 2)) <= 1 else {
+            throw smokeFailure("Left hotlist anchor \(leftAnchorInWindow) did not sit below left volume dropdown \(leftVolumeFrame).")
+        }
+        appDelegate.rightPane.onActivate?()
+        guard let rightAnchor = appDelegate.hotlistPopupAnchor(), rightAnchor.view === rightVolume else {
+            throw smokeFailure("Ctrl-D did not anchor to the right pane's volume dropdown when right pane was active.")
+        }
+        let rightAnchorInWindow = rightAnchor.view.convert(rightAnchor.point, to: nil)
+        let rightVolumeFrame = rightVolume.convert(rightVolume.bounds, to: nil)
+        guard abs(rightAnchorInWindow.x - rightVolumeFrame.minX) <= 1,
+              abs(rightAnchorInWindow.y - (rightVolumeFrame.minY - 2)) <= 1,
+              rightAnchorInWindow.x > leftAnchorInWindow.x else {
+            throw smokeFailure("Right hotlist anchor \(rightAnchorInWindow) did not sit below right volume dropdown \(rightVolumeFrame).")
+        }
+        print("SMOKE ASSERT PASS: Ctrl-D Directory Hotlist anchors below the active pane's volume dropdown (left and right).")
+
         _ = timer
     }
 
@@ -11048,10 +11257,28 @@ private extension AppKitSmoke {
             return "Operation settings controls are missing."
         }
         guard let deleteChoice = findView(content, identifier: "settings-operations-deleteBehavior", as: NSPopUpButton.self),
+              let deleteDefaultChoice = findView(content, identifier: "settings-operations-deleteConfirmationDefault", as: NSPopUpButton.self),
               let markerRow = rowIndex(named: "left-marker.txt", in: table),
               let originalMarker = try? Data(contentsOf: leftPath.appendingPathComponent("left-marker.txt")) else {
             settingsWindow.close()
             return "Permanent-delete settings smoke could not find its fixture."
+        }
+        guard deleteDefaultChoice.indexOfSelectedItem == 0 else {
+            settingsWindow.close()
+            return "Delete confirmation default did not start on Delete."
+        }
+        deleteDefaultChoice.selectItem(at: 1)
+        guard let deleteDefaultAction = deleteDefaultChoice.action,
+              application.sendAction(deleteDefaultAction, to: deleteDefaultChoice.target, from: deleteDefaultChoice),
+              appDelegate.settingsCoordinator.settings.operations.deleteConfirmationDefault == .cancel else {
+            settingsWindow.close()
+            return "Delete confirmation default could not be changed to Cancel."
+        }
+        deleteDefaultChoice.selectItem(at: 0)
+        _ = application.sendAction(deleteDefaultAction, to: deleteDefaultChoice.target, from: deleteDefaultChoice)
+        guard appDelegate.settingsCoordinator.settings.operations.deleteConfirmationDefault == .delete else {
+            settingsWindow.close()
+            return "Delete confirmation default could not be restored to Delete."
         }
         deleteChoice.selectItem(at: 1)
         guard let deleteAction = deleteChoice.action,
