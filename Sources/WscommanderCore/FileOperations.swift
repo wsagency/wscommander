@@ -2271,6 +2271,9 @@ public struct LocalFileOperations: FileOperations {
 
     @TaskLocal static var interactiveRenameSystem = InteractiveRenameSystem.darwin
     private static let smbReservationMode: mode_t = 0o600
+    // Non-POSIX SMB mounts (Synology, Samba, Windows) synthesize owner-only 0700
+    // permissions regardless of the requested 0600 create mode.
+    private static let smbAllowedReservationMode: mode_t = mode_t(S_IRWXU)
 
     private func exclusiveMoveError(_ source: URL, to destination: URL, from: Int32?, to: Int32?,
                                     interactive: InteractiveRenameSource?) -> Int32 {
@@ -2347,55 +2350,90 @@ public struct LocalFileOperations: FileOperations {
     private func renameUsingSMBReservation(_ source: URL, to destination: URL, in directory: Int32,
                                           validateSource: () throws -> Void) throws {
         let name = destination.lastPathComponent
-        let descriptor = Darwin.openat(directory, name, O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-                                       Self.smbReservationMode)
-        guard descriptor >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
-        defer { _ = Darwin.close(descriptor) }
+        let writer = Darwin.openat(directory, name, O_WRONLY | O_APPEND | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                                   Self.smbReservationMode)
+        guard writer >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
+        var writerOpen = true
+        defer { if writerOpen { _ = Darwin.close(writer) } }
 
-        func readCreatingHandle() throws -> stat {
+        func readHandle(_ handle: Int32) throws -> stat {
             var info = stat()
-            guard Self.interactiveRenameSystem.readReservation(descriptor, &info) == 0 else {
+            guard Self.interactiveRenameSystem.readReservation(handle, &info) == 0 else {
                 throw CorePOSIXError(code: errno, path: destination.path)
             }
             return info
         }
 
+        // Open a fresh read descriptor before taking the creating handle's baseline so
+        // smbfs refreshes its vnode attribute cache from the server (macOS's post-create
+        // com.apple.macl attachment can advance ctime after the SMB2 CREATE reply).
+        func refreshReservationCache() throws {
+            let reader = Darwin.openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+            guard reader >= 0 else { throw CorePOSIXError(code: errno, path: destination.path) }
+            _ = Darwin.close(reader)
+        }
+
         let marker = Array("WS Commander rename reservation \(UUID().uuidString)\n".utf8)
-        let opened: stat
+        let empty: stat
         let emptyPath: stat
         do {
-            let empty = try readCreatingHandle()
+            try refreshReservationCache()
+            empty = try readHandle(writer)
             guard isSMBReservation(empty, size: 0),
-                  !hasCopyableExtendedAttributes(descriptor, unsupportedIsEmpty: true),
-                  try smbReservationHasNoACL(descriptor, at: destination) else {
+                  !hasCopyableExtendedAttributes(writer, unsupportedIsEmpty: true),
+                  try smbReservationHasNoACL(writer, at: destination) else {
                 throw InteractiveRenameError.destinationChanged
             }
             emptyPath = try fileStat(destination, in: directory)
-            guard sameIdentity(emptyPath, empty), isSMBReservation(emptyPath, size: 0),
-                  sameSMBReservation(try readCreatingHandle(), empty) else {
+            guard sameIdentity(emptyPath, empty), isSMBReservation(emptyPath, size: 0) else {
+                throw InteractiveRenameError.destinationChanged
+            }
+            let afterEmptyPath = try readHandle(writer)
+            // macOS can advance ctime slightly after openat while attaching com.apple.macl
+            // before our marker write, so recheck identity, metadata, mtime, xattrs, and ACLs.
+            guard isSMBReservation(afterEmptyPath, size: 0),
+                  sameSMBReservationMetadata(afterEmptyPath, empty),
+                  afterEmptyPath.st_mtimespec.tv_sec == empty.st_mtimespec.tv_sec,
+                  afterEmptyPath.st_mtimespec.tv_nsec == empty.st_mtimespec.tv_nsec,
+                  !hasCopyableExtendedAttributes(writer, unsupportedIsEmpty: true),
+                  try smbReservationHasNoACL(writer, at: destination) else {
                 throw InteractiveRenameError.destinationChanged
             }
             // This app's write uses the creating handle in append mode. Other SMB clients
             // can still write independently, so verification requires exactly our marker.
-            let written = marker.withUnsafeBytes { Darwin.write(descriptor, $0.baseAddress, $0.count) }
-            guard written == marker.count, Darwin.fsync(descriptor) == 0 else {
+            let written = marker.withUnsafeBytes { Darwin.write(writer, $0.baseAddress, $0.count) }
+            guard written == marker.count, Darwin.fsync(writer) == 0 else {
                 throw CorePOSIXError(code: written >= 0 && written != marker.count ? EIO : errno, path: destination.path)
             }
-            opened = try readCreatingHandle()
+            let writtenHandle = try readHandle(writer)
             // Our write can change size, mtime and ctime. Require the other metadata to
             // match the freshly created file before accepting a new version.
-            guard isSMBReservation(opened, size: marker.count), sameSMBReservationMetadata(opened, empty),
-                  !hasCopyableExtendedAttributes(descriptor, unsupportedIsEmpty: true),
-                  try smbReservationHasNoACL(descriptor, at: destination) else {
+            guard isSMBReservation(writtenHandle, size: marker.count), sameSMBReservationMetadata(writtenHandle, empty),
+                  !hasCopyableExtendedAttributes(writer, unsupportedIsEmpty: true),
+                  try smbReservationHasNoACL(writer, at: destination) else {
                 throw InteractiveRenameError.destinationChanged
+            }
+            // Close the write handle before verifying the marker so SMB2 CLOSE commits the
+            // server's final write/change times immediately instead of letting a delayed
+            // write-time update fire mid-verification.
+            writerOpen = false
+            guard Darwin.close(writer) == 0 else {
+                throw CorePOSIXError(code: errno, path: destination.path)
             }
         } catch {
             throw OperationFailure.stagedFileKept(error.localizedDescription, StagedEntry.kept(at: destination.path))
         }
 
-        func descriptorIsUnchanged() -> Bool {
-            guard let current = try? readCreatingHandle() else { return false }
-            return sameSMBReservation(current, opened)
+        let heldDescriptor = Darwin.openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard heldDescriptor >= 0 else {
+            throw OperationFailure.stagedFileKept(CorePOSIXError(code: errno, path: destination.path).localizedDescription,
+                                                  StagedEntry.kept(at: destination.path))
+        }
+        defer { _ = Darwin.close(heldDescriptor) }
+
+        func descriptorIsUnchanged(_ expected: stat) -> Bool {
+            guard let current = try? readHandle(heldDescriptor) else { return false }
+            return sameSMBReservation(current, expected)
         }
 
         func namedVersion() throws -> stat {
@@ -2405,7 +2443,7 @@ public struct LocalFileOperations: FileOperations {
 
             var info = stat()
             guard Darwin.fstat(namedDescriptor, &info) == 0,
-                  sameIdentity(info, opened), isSMBReservation(info, size: marker.count) else {
+                  sameIdentity(info, empty), isSMBReservation(info, size: marker.count) else {
                 throw InteractiveRenameError.destinationChanged
             }
             var contents = [UInt8](repeating: 0, count: marker.count)
@@ -2424,17 +2462,23 @@ public struct LocalFileOperations: FileOperations {
             return sameSMBReservation(path, expected)
         }
 
-        var reservation: (reader: stat, path: stat)?
+        var reservation: (handle: stat, reader: stat, path: stat)?
         do {
             let named = try namedVersion()
-            let path = try fileStat(destination, in: directory)
-            guard sameSMBReservationMetadata(path, emptyPath), isSMBReservation(path, size: marker.count),
-                  descriptorIsUnchanged() else {
+            let opened = try readHandle(heldDescriptor)
+            guard isSMBReservation(opened, size: marker.count), sameSMBReservationMetadata(opened, empty),
+                  !hasCopyableExtendedAttributes(heldDescriptor, unsupportedIsEmpty: true),
+                  try smbReservationHasNoACL(heldDescriptor, at: destination) else {
                 throw InteractiveRenameError.destinationChanged
             }
-            reservation = (named, path)
+            let path = try fileStat(destination, in: directory)
+            guard sameSMBReservationMetadata(path, emptyPath), isSMBReservation(path, size: marker.count),
+                  descriptorIsUnchanged(opened) else {
+                throw InteractiveRenameError.destinationChanged
+            }
+            reservation = (opened, named, path)
 
-            guard descriptorIsUnchanged(), let current = try? namedVersion(),
+            guard descriptorIsUnchanged(opened), let current = try? namedVersion(),
                   sameSMBReservation(current, named) else {
                 throw InteractiveRenameError.destinationChanged
             }
@@ -2451,7 +2495,7 @@ public struct LocalFileOperations: FileOperations {
             catch {
                 throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
             }
-            guard let reservation, descriptorIsUnchanged(), sameSMBReservation(current, reservation.reader),
+            guard let reservation, descriptorIsUnchanged(reservation.handle), sameSMBReservation(current, reservation.reader),
                   pathIsUnchanged(reservation.path) else {
                 throw OperationFailure.stagedFileKept(renameError.localizedDescription, StagedEntry.kept(at: destination.path))
             }
@@ -2463,9 +2507,9 @@ public struct LocalFileOperations: FileOperations {
     }
 
     private func isSMBReservation(_ info: stat, size: Int) -> Bool {
-        // A umask or SMB mode mapping can narrow the requested permissions. Additional
-        // bits cannot be vouched for as part of the private reservation we created.
-        let unexpectedMode = info.st_mode & 0o7777 & ~Self.smbReservationMode
+        // A umask can narrow 0600, and non-POSIX SMB mounts synthesize owner-only 0700.
+        // Group, other, or special mode bits cannot be vouched for as a private reservation.
+        let unexpectedMode = info.st_mode & 0o7777 & ~Self.smbAllowedReservationMode
         return unexpectedMode == 0 && EntryVersion(info: info).isRegularFile
             && info.st_ino != 0 && info.st_size == size && info.st_nlink == 1
     }
@@ -2634,14 +2678,19 @@ public struct LocalFileOperations: FileOperations {
             guard nameSize >= 0 else { return !(unsupportedIsEmpty && (errno == ENOTSUP || errno == EOPNOTSUPP)) }
             if nameSize == 0 { return false }
 
-            // macOS 26 automatically attaches this system-managed provenance
-            // attribute; the destination gets fresh provenance from the OS.
-            let provenance = "com.apple.provenance".utf8
-            guard nameSize == provenance.count + 1 else { return true }
-            for (index, expected) in provenance.enumerated() {
-                if UInt8(bitPattern: names[index]) != expected { return true }
+            // macOS automatically attaches these system-managed attributes (provenance
+            // and TCC/MACL access tokens on protected or network volumes); the OS manages
+            // them per file rather than as copyable user metadata.
+            let bytes = UnsafeRawBufferPointer(start: names.baseAddress, count: nameSize)
+            guard bytes.last == 0 else { return true }
+            var start = 0
+            while start < nameSize {
+                guard let end = bytes[start..<nameSize].firstIndex(of: 0), end > start else { return true }
+                let name = String(decoding: bytes[start..<end], as: UTF8.self)
+                if name != "com.apple.provenance" && name != "com.apple.macl" { return true }
+                start = end + 1
             }
-            return names[provenance.count] != 0
+            return false
         }
     }
 

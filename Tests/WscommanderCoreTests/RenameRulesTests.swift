@@ -181,7 +181,8 @@ final class RenameRulesTests: XCTestCase {
     }
 
     func testMountedSMBReservationRequiresACompatiblePrivateModeBeforeFirstSnapshot() async throws {
-        for (mode, shouldSucceed) in [(mode_t(0o640), false), (mode_t(0o400), true)] {
+        for (mode, shouldSucceed) in [(mode_t(0o640), false), (mode_t(0o604), false), (mode_t(0o1600), false),
+                                      (mode_t(0o400), true), (mode_t(0o700), true)] {
             let folder = try makeLocalCase(.fileOntoFile, "smb-reservation-initial-mode-\(mode)")
             let target = folder.appendingPathComponent("new.srt")
             let needsChange = OSAllocatedUnfairLock(initialState: true)
@@ -207,6 +208,116 @@ final class RenameRulesTests: XCTestCase {
                 XCTAssertEqual(Darwin.lstat(target.path, &info), 0)
                 XCTAssertEqual(info.st_mode & 0o7777, mode)
             }
+        }
+    }
+
+    func testMountedSMBReservationAllowsSystemManagedXattrsAndOverwritesEmptyMACLFile() async throws {
+        let maclValue = Data(repeating: 0xAB, count: 72)
+        let provenanceValue = Data(repeating: 0xCD, count: 11)
+        let userAttr = "com.wsagency.rename-fixture"
+
+        for (label, attrs, shouldSucceed) in [
+            ("macl-only", [("com.apple.macl", maclValue)], true),
+            ("provenance-and-macl", [("com.apple.provenance", provenanceValue), ("com.apple.macl", maclValue)], true),
+            ("macl-plus-user", [("com.apple.macl", maclValue), (userAttr, Data([1]))], false)
+        ] {
+            for overwriteEmpty in [false, true] {
+                let folder = try makeLocalCase(.fileOntoFile, "smb-xattr-\(label)-\(overwriteEmpty)")
+                let targetName = overwriteEmpty ? "dst.txt" : "new.srt"
+                let target = folder.appendingPathComponent(targetName)
+                if overwriteEmpty {
+                    // Reproduce a 0-byte 0600 file carrying com.apple.macl in the same folder.
+                    try FileManager.default.removeItem(at: target)
+                    let fd = Darwin.open(target.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                    XCTAssertGreaterThanOrEqual(fd, 0)
+                    maclValue.withUnsafeBytes {
+                        XCTAssertEqual(Darwin.fsetxattr(fd, "com.apple.macl", $0.baseAddress, $0.count, 0, 0), 0)
+                    }
+                    _ = Darwin.close(fd)
+                }
+                let attached = OSAllocatedUnfairLock(initialState: Set<StagedEntry.Identity>())
+                let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: { directory, from, to, flags in
+                    if flags == 0 && !shouldSucceed { XCTFail("A user extended attribute must prevent native rename.") }
+                    return Self.simulatedSMBRename(directory, from, to, flags)
+                }, readReservation: { descriptor, info in
+                    if let identity = StagedEntry.identity(of: descriptor) {
+                        let firstVisit = attached.withLock { seen in seen.insert(identity).inserted }
+                        if firstVisit {
+                            for (name, value) in attrs {
+                                value.withUnsafeBytes {
+                                    XCTAssertEqual(Darwin.fsetxattr(descriptor, name, $0.baseAddress, $0.count, 0, 0), 0)
+                                }
+                            }
+                        }
+                    }
+                    return Darwin.fstat(descriptor, &info)
+                })
+                let questions = ConflictLog()
+                let report = try await renameOnSimulatedSMB(folder, to: targetName, system: system,
+                                                            resolve: resolver(questions, .replace))
+                XCTAssertEqual(questions.conflicts.count, overwriteEmpty ? 1 : 0, "\(label) overwrite=\(overwriteEmpty)")
+                if shouldSucceed {
+                    XCTAssertTrue(report.succeeded, "\(label) overwrite=\(overwriteEmpty): \(report.items)")
+                    XCTAssertEqual(try tree(folder), overwriteEmpty ? ["dst.txt": "source"] : ["dst.txt": "target", "new.srt": "source"])
+                } else {
+                    guard case .failed? = report.items.first?.outcome else {
+                        XCTFail("\(label) overwrite=\(overwriteEmpty): \(report.items)")
+                        continue
+                    }
+                    let contents = try tree(folder)
+                    XCTAssertEqual(contents["src.txt"], "source")
+                    if overwriteEmpty {
+                        XCTAssertEqual(contents["dst.txt"], "")
+                        let backup = try XCTUnwrap(contents.keys.first { $0.hasPrefix(InteractiveRenameSource.smbBackupNamePrefix) })
+                        XCTAssertEqual(Darwin.getxattr(folder.appendingPathComponent(backup).path, userAttr, nil, 0, 0, XATTR_NOFOLLOW), 1)
+                    } else {
+                        XCTAssertEqual(contents["dst.txt"], "target")
+                        XCTAssertEqual(Darwin.getxattr(target.path, userAttr, nil, 0, 0, XATTR_NOFOLLOW), 1)
+                    }
+                }
+            }
+        }
+    }
+
+    func testMountedSMBReservationToleratesStalePreWriteTimestampsBeforeFreshReaderOpen() async throws {
+        for overwrite in [false, true] {
+            let folder = try makeLocalCase(.fileOntoFile, "smb-stale-write-times-\(overwrite)")
+            let targetName = overwrite ? "dst.txt" : "new.srt"
+            let emptyReads = OSAllocatedUnfairLock(initialState: [StagedEntry.Identity: Int]())
+            let refreshed = OSAllocatedUnfairLock(initialState: Set<StagedEntry.Identity>())
+            let system = LocalFileOperations.InteractiveRenameSystem(isSMB: { _ in true }, rename: Self.simulatedSMBRename,
+                                                                     readReservation: { descriptor, info in
+                let result = Darwin.fstat(descriptor, &info)
+                guard result == 0, let identity = StagedEntry.identity(of: descriptor) else { return result }
+                if info.st_size == 0 {
+                    // Model smbfs advancing ctime slightly between the first empty handle stat
+                    // and the post-fstatat stat when macOS attaches com.apple.macl on create.
+                    let visit = emptyReads.withLock { counts in
+                        let next = (counts[identity] ?? 0) + 1
+                        counts[identity] = next
+                        return next
+                    }
+                    if visit == 1 {
+                        info.st_ctimespec.tv_sec -= 1
+                    }
+                    return result
+                }
+                // Model smbfs returning stale pre-write mtime/ctime on the creating handle
+                // after fsync until the write handle closes and a fresh reader opens.
+                if !refreshed.withLock({ $0.contains(identity) }) {
+                    info.st_mtimespec.tv_sec -= 2
+                    info.st_ctimespec.tv_sec -= 2
+                }
+                return result
+            }, closeReservationReader: { descriptor in
+                if let identity = StagedEntry.identity(of: descriptor) {
+                    refreshed.withLock { _ = $0.insert(identity) }
+                }
+                return Darwin.close(descriptor)
+            })
+            let report = try await renameOnSimulatedSMB(folder, to: targetName, system: system, resolve: { _ in .replace })
+            XCTAssertTrue(report.succeeded, "overwrite=\(overwrite): \(report.items)")
+            XCTAssertEqual(try tree(folder), overwrite ? ["dst.txt": "source"] : ["dst.txt": "target", "new.srt": "source"])
         }
     }
 
