@@ -187,7 +187,7 @@ printf '%s\n' "$assessment"
 verify_mcp
 if [[ -n "$backup" ]]; then
     [[ "$(sha256 "$backup/Contents/MacOS/Wscommander")" == "$previous_sha" ]]
-    /bin/codesign --verify --deep --strict "$backup"
+    /usr/bin/codesign --verify --deep --strict "$backup"
     printf 'Previous installation: %s\n' "$backup"
 fi
 
