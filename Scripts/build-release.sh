@@ -124,6 +124,12 @@ else
     exit "$build_status"
 fi
 
+# Bump the outer .app bundle mtime so incremental DerivedData builds invalidate LaunchServices/IconServices caches.
+/usr/bin/touch "$app_path"
+if [[ -n "$identity" ]]; then
+    /usr/bin/codesign --verify --deep --strict "$app_path"
+fi
+
 info_plist="$app_path/Contents/Info.plist"
 if [[ "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$info_plist")" != "$version" ||
       "$(/usr/bin/plutil -extract CFBundleVersion raw "$info_plist")" != "$build_number" ||

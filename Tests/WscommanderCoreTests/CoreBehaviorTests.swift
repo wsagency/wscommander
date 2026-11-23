@@ -836,3 +836,53 @@ final class BonjourDiscoveryModelTests: XCTestCase {
         XCTAssertEqual(state.servers.count, 2)
     }
 }
+
+final class LocationPickerFilterTests: XCTestCase {
+    private let sampleEntries: [LocationPickerFilterEntry] = [
+        .init(id: "current", kind: .item, title: "Macintosh HD", searchableText: "/Users/klukacin/projects/wscommander"),
+        .init(id: "sep-recent", kind: .separator, title: ""),
+        .init(id: "header-recent", kind: .header, title: "Recent"),
+        .init(id: "recent-0", kind: .item, title: "/Users/klukacin/projects/devops/projects/chat.wsagency.io"),
+        .init(id: "recent-1", kind: .item, title: "/Volumes/Downloads/photos"),
+        .init(id: "sep-local", kind: .separator, title: ""),
+        .init(id: "home", kind: .item, title: "Home", searchableText: "/Users/klukacin"),
+        .init(id: "vol-0", kind: .item, title: "RAID1 · 10,38 TB free", searchableText: "RAID1 /Volumes/RAID1"),
+        .init(id: "sep-network", kind: .separator, title: ""),
+        .init(id: "network-volumes", kind: .item, title: "Network Volumes…"),
+        .init(id: "net-0", kind: .item, title: "Šareno NAS", searchableText: "smb://sareno.local/share")
+    ]
+
+    func testEmptyOrWhitespaceQueryReturnsAllEntriesUnchanged() {
+        XCTAssertEqual(LocationPickerFilter.filter(sampleEntries, query: ""), sampleEntries)
+        XCTAssertEqual(LocationPickerFilter.filter(sampleEntries, query: "   \t\n "), sampleEntries)
+    }
+
+    func testSingleTokenMatchesCaseAndDiacriticInsensitivelyAndPrunesEmptySections() {
+        let filtered = LocationPickerFilter.filter(sampleEntries, query: "chat")
+        XCTAssertEqual(filtered.map(\.id), ["header-recent", "recent-0"])
+
+        let accented = LocationPickerFilter.filter(sampleEntries, query: "SARENO")
+        XCTAssertEqual(accented.map(\.id), ["net-0"])
+    }
+
+    func testMultiTokenMatchesAcrossTitleAndSearchableTextWithoutLeadingTrailingOrDuplicateSeparators() {
+        let filtered = LocationPickerFilter.filter(sampleEntries, query: "klukacin devops")
+        XCTAssertEqual(filtered.map(\.id), ["header-recent", "recent-0"])
+
+        let multiSection = LocationPickerFilter.filter(sampleEntries, query: "klukacin")
+        XCTAssertEqual(multiSection.map(\.id), [
+            "current",
+            "sep-recent",
+            "header-recent",
+            "recent-0",
+            "sep-local",
+            "home"
+        ])
+        XCTAssertNotEqual(multiSection.first?.kind, .separator)
+        XCTAssertNotEqual(multiSection.last?.kind, .separator)
+    }
+
+    func testZeroMatchesReturnsEmptyArray() {
+        XCTAssertTrue(LocationPickerFilter.filter(sampleEntries, query: "nonexistent-volume-xyz").isEmpty)
+    }
+}

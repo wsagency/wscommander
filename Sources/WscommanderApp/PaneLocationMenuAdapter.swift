@@ -3,18 +3,69 @@ import Foundation
 import WscommanderCore
 
 @MainActor
+final class LocationPopUpButton: NSPopUpButton {
+    var onPresentPicker: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) {
+        guard let onPresentPicker else {
+            super.mouseDown(with: event)
+            return
+        }
+        onPresentPicker()
+    }
+
+    override func performClick(_ sender: Any?) {
+        guard let onPresentPicker else {
+            super.performClick(sender)
+            return
+        }
+        onPresentPicker()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if let onPresentPicker, Self.activationKeyCodes.contains(event.keyCode) {
+            onPresentPicker()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    private static let activationKeyCodes: Set<UInt16> = [36, 49, 76, 125, 126]
+}
+
+@MainActor
 final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
-    let control = NSPopUpButton()
+    private enum PickerAction {
+        case selectLocation(PaneLocation)
+        case openNetworkVolumes
+    }
+
+    private struct PickerRow {
+        let filterEntry: LocationPickerFilterEntry
+        let image: NSImage?
+        let toolTip: String?
+        let isChecked: Bool
+        let action: PickerAction?
+    }
+
+    let control = LocationPopUpButton()
     var onSelectLocation: ((PaneLocation) -> Void)?
     var onOpenNetworkVolumes: (() -> Void)?
-    private(set) var isMenuOpen = false
+    var onBeforeOpen: (() -> Void)?
+    var onDismissToPane: (() -> Void)?
+    var isMenuOpen: Bool { isNativeMenuOpen || picker.isVisible }
 
+    private let paneID: String
+    private let picker: LocationPickerPopupController
+    private var isNativeMenuOpen = false
     private var location: PaneLocation?
     private var recentLocations: [PaneLocation] = []
     private var sizeFormat: FileSizeFormat = .dynamic
     private var displayString: ((PaneLocation) -> String)?
 
     init(paneID: String) {
+        self.paneID = paneID
+        self.picker = LocationPickerPopupController(paneID: paneID)
         super.init()
         control.setAccessibilityLabel(String(localized: "Current volume and recent locations"))
         control.setAccessibilityHelp(String(localized: "Choose a volume or recent location"))
@@ -24,6 +75,12 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         control.target = self
         control.action = #selector(selectCurrentLocation(_:))
         control.menu?.delegate = self
+        control.onPresentPicker = { [weak self] in self?.togglePicker() }
+        picker.onDismiss = { [weak self] restoreToPane in
+            if restoreToPane {
+                self?.onDismissToPane?()
+            }
+        }
     }
 
     func render(location: PaneLocation, recentLocations: [PaneLocation],
@@ -35,19 +92,51 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         rebuildMenu()
     }
 
+    func togglePicker() {
+        if picker.isVisible {
+            dismissPicker(restoreFocus: true)
+            onDismissToPane?()
+        } else {
+            openPicker()
+        }
+    }
+
+    func openPicker() {
+        onBeforeOpen?()
+        let rows = buildPickerRows()
+        guard !rows.isEmpty else { return }
+        picker.present(rows: rows, anchoredTo: control) { [weak self] action in
+            guard let self else { return }
+            switch action {
+            case .selectLocation(let chosen):
+                self.onSelectLocation?(chosen)
+                self.onDismissToPane?()
+            case .openNetworkVolumes:
+                self.onOpenNetworkVolumes?()
+            }
+        }
+    }
+
+    func dismissPicker(restoreFocus: Bool = false) {
+        picker.dismiss(restoreParentKey: restoreFocus)
+        if isNativeMenuOpen {
+            control.menu?.cancelTracking()
+        }
+    }
+
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === control.menu else { return }
-        isMenuOpen = true
+        isNativeMenuOpen = true
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === control.menu, !isMenuOpen else { return }
+        guard menu === control.menu, !isNativeMenuOpen else { return }
         rebuildMenu()
     }
 
     func menuDidClose(_ menu: NSMenu) {
         guard menu === control.menu else { return }
-        isMenuOpen = false
+        isNativeMenuOpen = false
     }
 
     @objc private func selectCurrentLocation(_ sender: NSPopUpButton) {
@@ -65,6 +154,163 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     @objc private func openNetworkVolumes(_ sender: NSMenuItem) {
         control.selectItem(at: 0)
         onOpenNetworkVolumes?()
+    }
+
+    private func buildPickerRows() -> [PickerRow] {
+        guard let location, let displayString else { return [] }
+        var rows: [PickerRow] = []
+        let display = displayString(location)
+        let volumes: [MountedVolume]
+        let currentTitle: String
+        let currentImage: NSImage?
+        let currentNetworkVolume: NetworkVolumeInfo?
+        if case .local(let url) = location {
+            volumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
+            let volume = MountedVolume.containing(url, among: volumes)
+            currentTitle = volume.map(volumeName) ?? url.lastPathComponent
+            currentImage = volume.flatMap(volumeIcon)
+                ?? NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
+            currentNetworkVolume = volume?.networkVolume
+        } else {
+            volumes = []
+            currentTitle = display
+            currentNetworkVolume = nil
+            let imageName: String
+            if case .archive = location { imageName = "archivebox" } else { imageName = "network" }
+            currentImage = NSImage(systemSymbolName: imageName, accessibilityDescription: nil)
+        }
+        let resolvedCurrentTitle = currentTitle.isEmpty ? display : currentTitle
+        let currentTip = currentNetworkVolume?.serverURL?.absoluteString ?? display
+        rows.append(PickerRow(
+            filterEntry: LocationPickerFilterEntry(
+                id: "current",
+                kind: .item,
+                title: resolvedCurrentTitle,
+                searchableText: "\(display) \(currentTip)"
+            ),
+            image: currentImage,
+            toolTip: currentTip,
+            isChecked: true,
+            action: .selectLocation(location)
+        ))
+
+        if !recentLocations.isEmpty {
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(id: "sep-recent", kind: .separator, title: ""),
+                image: nil,
+                toolTip: nil,
+                isChecked: false,
+                action: nil
+            ))
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(
+                    id: "header-recent",
+                    kind: .header,
+                    title: String(localized: "Recent")
+                ),
+                image: nil,
+                toolTip: nil,
+                isChecked: false,
+                action: nil
+            ))
+            for (index, recent) in recentLocations.reversed().enumerated() {
+                let recentDisplay = displayString(recent)
+                rows.append(PickerRow(
+                    filterEntry: LocationPickerFilterEntry(
+                        id: "recent-\(index)",
+                        kind: .item,
+                        title: recentDisplay,
+                        searchableText: recentDisplay
+                    ),
+                    image: nil,
+                    toolTip: recentDisplay,
+                    isChecked: false,
+                    action: .selectLocation(recent)
+                ))
+            }
+        }
+
+        if case .local = location {
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(id: "sep-local", kind: .separator, title: ""),
+                image: nil,
+                toolTip: nil,
+                isChecked: false,
+                action: nil
+            ))
+            let homeURL = FileManager.default.homeDirectoryForCurrentUser
+            let homeTitle = String(localized: "Home")
+            let homeImage = MountedVolume.containing(homeURL, among: volumes)?.isLocal == true
+                ? NSWorkspace.shared.icon(forFile: homeURL.path)
+                : NSImage(systemSymbolName: "house", accessibilityDescription: nil)
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(
+                    id: "home",
+                    kind: .item,
+                    title: homeTitle,
+                    searchableText: "\(homeTitle) Home \(homeURL.path)"
+                ),
+                image: homeImage,
+                toolTip: homeURL.path,
+                isChecked: false,
+                action: .selectLocation(.local(homeURL))
+            ))
+            for (index, volume) in volumes.enumerated() where volume.networkVolume == nil {
+                let available = volume.availableCapacity.map { PaneStatusModel.formatSize($0, format: sizeFormat) } ?? "?"
+                let name = volumeName(volume)
+                let title = String.localizedStringWithFormat(String(localized: "%@ · %@ free"), name, available)
+                rows.append(PickerRow(
+                    filterEntry: LocationPickerFilterEntry(
+                        id: "volume-\(index)",
+                        kind: .item,
+                        title: title,
+                        searchableText: "\(name) \(volume.url.path)"
+                    ),
+                    image: volumeIcon(volume),
+                    toolTip: volume.url.path,
+                    isChecked: false,
+                    action: .selectLocation(.local(volume.url))
+                ))
+            }
+        }
+
+        rows.append(PickerRow(
+            filterEntry: LocationPickerFilterEntry(id: "sep-network", kind: .separator, title: ""),
+            image: nil,
+            toolTip: nil,
+            isChecked: false,
+            action: nil
+        ))
+        let networkVolumesTitle = String(localized: "Network Volumes…")
+        rows.append(PickerRow(
+            filterEntry: LocationPickerFilterEntry(
+                id: "network-volumes",
+                kind: .item,
+                title: networkVolumesTitle,
+                searchableText: networkVolumesTitle
+            ),
+            image: networkIcon,
+            toolTip: nil,
+            isChecked: false,
+            action: .openNetworkVolumes
+        ))
+        for (index, volume) in volumes.compactMap(\.networkVolume).enumerated() {
+            let serverURL = volume.serverURL?.absoluteString ?? ""
+            let tip = serverURL.isEmpty ? volume.url.path : serverURL
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(
+                    id: "net-volume-\(index)",
+                    kind: .item,
+                    title: volume.name,
+                    searchableText: "\(volume.name) \(serverURL) \(volume.url.path)"
+                ),
+                image: networkIcon,
+                toolTip: tip,
+                isChecked: false,
+                action: .selectLocation(.local(volume.url))
+            ))
+        }
+        return rows
     }
 
     private func rebuildMenu() {
@@ -157,6 +403,592 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         control.menu?.addItem(item)
         return item
     }
+
+    // MARK: - Searchable Location Picker
+
+    private final class LocationPickerPanel: NSPanel {
+        override var canBecomeKey: Bool { true }
+        override var canBecomeMain: Bool { false }
+    }
+
+    @MainActor
+    private final class LocationPickerTableView: NSTableView {
+        var isRowSelectable: ((Int) -> Bool)?
+        var onHoverRow: ((Int) -> Void)?
+        private var hoverTrackingArea: NSTrackingArea?
+
+        override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let hoverTrackingArea {
+                removeTrackingArea(hoverTrackingArea)
+            }
+            let area = NSTrackingArea(
+                rect: .zero,
+                options: [.mouseMoved, .activeAlways, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            hoverTrackingArea = area
+        }
+
+        override func mouseMoved(with event: NSEvent) {
+            let point = convert(event.locationInWindow, from: nil)
+            let row = self.row(at: point)
+            if row >= 0, isRowSelectable?(row) == true {
+                onHoverRow?(row)
+            }
+        }
+    }
+
+    @MainActor
+    private final class LocationPickerPopupController: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate, NSWindowDelegate {
+        var onDismiss: ((Bool) -> Void)?
+
+        private let paneID: String
+        private var panel: LocationPickerPanel?
+        private let searchField = NSSearchField()
+        private let table = LocationPickerTableView()
+        private let scrollView = NSScrollView()
+        private weak var parentWindow: NSWindow?
+        private weak var anchorControl: NSView?
+        private var allRows: [PickerRow] = []
+        private var displayedRows: [PickerRow] = []
+        private var rowsByID: [String: PickerRow] = [:]
+        private var onSelectAction: ((PickerAction) -> Void)?
+        private var openedAboveAnchor = false
+        private var isDismissing = false
+        nonisolated(unsafe) private var mouseMonitor: Any?
+        nonisolated(unsafe) private var resignActiveObserver: NSObjectProtocol?
+
+        var isVisible: Bool { panel?.isVisible == true }
+
+        init(paneID: String) {
+            self.paneID = paneID
+            super.init()
+        }
+
+        deinit {
+            if let mouseMonitor {
+                NSEvent.removeMonitor(mouseMonitor)
+            }
+            if let resignActiveObserver {
+                NotificationCenter.default.removeObserver(resignActiveObserver)
+            }
+        }
+
+        func present(
+            rows: [PickerRow],
+            anchoredTo control: NSView,
+            onSelect: @escaping (PickerAction) -> Void
+        ) {
+            guard let window = control.window else { return }
+            dismiss(restoreParentKey: false)
+
+            allRows = rows
+            rowsByID = Dictionary(uniqueKeysWithValues: rows.map { ($0.filterEntry.id, $0) })
+            onSelectAction = onSelect
+            anchorControl = control
+            openedAboveAnchor = false
+
+            let panel = ensurePanel()
+            searchField.stringValue = ""
+            applyFilter(query: "", initialAnchor: control, parent: window)
+
+            if parentWindow !== window {
+                if let previous = parentWindow { previous.removeChildWindow(panel) }
+                window.addChildWindow(panel, ordered: .above)
+                parentWindow = window
+            }
+            installMonitors()
+            panel.makeKeyAndOrderFront(nil)
+            panel.makeFirstResponder(searchField)
+        }
+
+        func dismiss(restoreParentKey: Bool) {
+            guard !isDismissing else { return }
+            isDismissing = true
+            defer { isDismissing = false }
+
+            removeMonitors()
+            let previousParent = parentWindow
+            if let panel, let previousParent {
+                previousParent.removeChildWindow(panel)
+            }
+            panel?.orderOut(nil)
+            parentWindow = nil
+            anchorControl = nil
+            onSelectAction = nil
+            allRows = []
+            displayedRows = []
+            rowsByID = [:]
+            table.reloadData()
+            scrollView.contentView.scroll(to: .zero)
+
+            if restoreParentKey, let previousParent, previousParent.isVisible {
+                previousParent.makeKeyAndOrderFront(nil)
+            }
+        }
+
+        private func ensurePanel() -> LocationPickerPanel {
+            if let panel { return panel }
+            let panel = LocationPickerPanel(
+                contentRect: NSRect(x: 0, y: 0, width: 380, height: 320),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            panel.isOpaque = false
+            panel.backgroundColor = .clear
+            panel.hasShadow = true
+            panel.level = .popUpMenu
+            panel.hidesOnDeactivate = true
+            panel.collectionBehavior = [.transient, .ignoresCycle]
+            panel.isFloatingPanel = false
+            panel.becomesKeyOnlyIfNeeded = false
+            panel.delegate = self
+
+            let visual = NSVisualEffectView()
+            visual.material = .menu
+            visual.blendingMode = .behindWindow
+            visual.state = .active
+            visual.wantsLayer = true
+            visual.layer?.cornerRadius = 10
+            visual.layer?.masksToBounds = true
+            visual.layer?.borderWidth = 1
+            visual.layer?.borderColor = NSColor.separatorColor.cgColor
+
+            searchField.placeholderString = String(localized: "Filter locations…")
+            searchField.sendsSearchStringImmediately = true
+            searchField.controlSize = .regular
+            searchField.delegate = self
+            searchField.target = self
+            searchField.action = #selector(searchFieldChanged(_:))
+            searchField.translatesAutoresizingMaskIntoConstraints = false
+            searchField.setAccessibilityIdentifier("pane-\(paneID)-volume-search")
+            searchField.setAccessibilityLabel(String(localized: "Filter locations"))
+
+            let headerDivider = NSBox()
+            headerDivider.boxType = .separator
+            headerDivider.translatesAutoresizingMaskIntoConstraints = false
+
+            let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("location"))
+            column.resizingMask = .autoresizingMask
+            table.addTableColumn(column)
+            table.style = .plain
+            table.usesAutomaticRowHeights = false
+            table.headerView = nil
+            table.intercellSpacing = .zero
+            table.gridStyleMask = []
+            table.backgroundColor = .clear
+            table.selectionHighlightStyle = .regular
+            table.allowsMultipleSelection = false
+            table.allowsEmptySelection = true
+            table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+            table.dataSource = self
+            table.delegate = self
+            table.target = self
+            table.action = #selector(rowClicked(_:))
+            table.isRowSelectable = { [weak self] row in
+                guard let self, self.displayedRows.indices.contains(row) else { return false }
+                return self.displayedRows[row].filterEntry.kind == .item
+            }
+            table.onHoverRow = { [weak self] row in
+                guard let self, self.table.selectedRow != row else { return }
+                self.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            }
+            table.setAccessibilityIdentifier("pane-\(paneID)-volume-list")
+            table.setAccessibilityLabel(String(localized: "Locations"))
+
+            scrollView.documentView = table
+            scrollView.drawsBackground = false
+            scrollView.hasVerticalScroller = true
+            scrollView.autohidesScrollers = true
+            scrollView.borderType = .noBorder
+            scrollView.automaticallyAdjustsContentInsets = false
+            scrollView.contentInsets = NSEdgeInsetsZero
+            scrollView.scrollerInsets = NSEdgeInsetsZero
+            scrollView.translatesAutoresizingMaskIntoConstraints = false
+
+            visual.addSubview(searchField)
+            visual.addSubview(headerDivider)
+            visual.addSubview(scrollView)
+            NSLayoutConstraint.activate([
+                searchField.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 8),
+                searchField.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -8),
+                searchField.topAnchor.constraint(equalTo: visual.topAnchor, constant: 8),
+                searchField.heightAnchor.constraint(equalToConstant: 24),
+                headerDivider.leadingAnchor.constraint(equalTo: visual.leadingAnchor),
+                headerDivider.trailingAnchor.constraint(equalTo: visual.trailingAnchor),
+                headerDivider.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 8),
+                headerDivider.heightAnchor.constraint(equalToConstant: 1),
+                scrollView.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 4),
+                scrollView.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -4),
+                scrollView.topAnchor.constraint(equalTo: headerDivider.bottomAnchor, constant: 4),
+                scrollView.bottomAnchor.constraint(equalTo: visual.bottomAnchor, constant: -4)
+            ])
+            panel.contentView = visual
+            panel.initialFirstResponder = searchField
+            searchField.nextKeyView = table
+            table.nextKeyView = searchField
+            self.panel = panel
+            return panel
+        }
+
+        private func installMonitors() {
+            removeMonitors()
+            mouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] event in
+                guard let self, let panel = self.panel, panel.isVisible else { return event }
+                if event.window === panel {
+                    return event
+                }
+                if let anchor = self.anchorControl, let anchorWindow = anchor.window, event.window === anchorWindow {
+                    let pointInAnchor = anchor.convert(event.locationInWindow, from: nil)
+                    if anchor.bounds.contains(pointInAnchor) {
+                        self.dismiss(restoreParentKey: true)
+                        self.onDismiss?(true)
+                        return nil
+                    }
+                }
+                self.dismiss(restoreParentKey: false)
+                self.onDismiss?(false)
+                return event
+            }
+            resignActiveObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didResignActiveNotification,
+                object: NSApp,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.dismiss(restoreParentKey: false)
+                }
+            }
+        }
+
+        private func removeMonitors() {
+            if let mouseMonitor {
+                NSEvent.removeMonitor(mouseMonitor)
+                self.mouseMonitor = nil
+            }
+            if let resignActiveObserver {
+                NotificationCenter.default.removeObserver(resignActiveObserver)
+                self.resignActiveObserver = nil
+            }
+        }
+
+        private func applyFilter(query: String, initialAnchor: NSView? = nil, parent: NSWindow? = nil) {
+            let entries = allRows.map(\.filterEntry)
+            let filtered = LocationPickerFilter.filter(entries, query: query)
+            displayedRows = filtered.compactMap { rowsByID[$0.id] }
+
+            layoutPanel(initialAnchor: initialAnchor ?? anchorControl, parent: parent ?? parentWindow)
+
+            table.reloadData()
+            table.tile()
+
+            let isEmptyQuery = query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let targetRow: Int? = if isEmptyQuery {
+                displayedRows.firstIndex(where: { $0.filterEntry.kind == .item && $0.isChecked })
+                    ?? displayedRows.firstIndex(where: { $0.filterEntry.kind == .item })
+            } else {
+                displayedRows.firstIndex(where: { $0.filterEntry.kind == .item })
+            }
+            if let targetRow {
+                table.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+                scrollView.contentView.scroll(to: .zero)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+                table.scrollRowToVisible(targetRow)
+            } else {
+                table.deselectAll(nil)
+                scrollView.contentView.scroll(to: .zero)
+                scrollView.reflectScrolledClipView(scrollView.contentView)
+            }
+        }
+
+        private func layoutPanel(initialAnchor: NSView?, parent: NSWindow?) {
+            guard let panel, let control = initialAnchor, let window = parent else { return }
+            let controlInWindow = control.convert(control.bounds, to: nil)
+            let controlInScreen = window.convertToScreen(controlInWindow)
+            let screenFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+
+            let width = min(520, max(340, controlInScreen.width))
+            let chromeHeight: CGFloat = 49
+            let rawListHeight: CGFloat = displayedRows.isEmpty
+                ? 28
+                : displayedRows.reduce(0) { $0 + height(for: $1.filterEntry.kind) }
+            let desiredListHeight = min(420, max(28, rawListHeight))
+            let desiredHeight = chromeHeight + desiredListHeight
+
+            var x = controlInScreen.minX
+            if let screenFrame {
+                x = min(max(screenFrame.minX + 4, x), screenFrame.maxX - width - 4)
+            }
+
+            let belowTopY = controlInScreen.minY - 2
+            let aboveBottomY = controlInScreen.maxY + 2
+            if initialAnchor != nil && parent != nil && allRows.count == displayedRows.count && searchField.stringValue.isEmpty {
+                if let screenFrame,
+                   belowTopY - desiredHeight < screenFrame.minY + 4,
+                   aboveBottomY + desiredHeight <= screenFrame.maxY - 4 {
+                    openedAboveAnchor = true
+                }
+            }
+
+            let frameHeight: CGFloat
+            let originY: CGFloat
+            if openedAboveAnchor {
+                let availableAbove = screenFrame.map { max(120, $0.maxY - aboveBottomY - 4) } ?? desiredHeight
+                frameHeight = min(desiredHeight, availableAbove)
+                originY = aboveBottomY
+            } else {
+                let availableBelow = screenFrame.map { max(120, belowTopY - $0.minY - 4) } ?? desiredHeight
+                frameHeight = min(desiredHeight, availableBelow)
+                originY = belowTopY - frameHeight
+            }
+
+            let frame = NSRect(x: x, y: originY, width: width, height: frameHeight)
+            panel.setFrame(frame, display: true)
+            table.tableColumns.first?.width = max(100, width - 8)
+            panel.contentView?.layoutSubtreeIfNeeded()
+        }
+
+        private func height(for kind: LocationPickerFilterEntry.Kind) -> CGFloat {
+            switch kind {
+            case .item: return 24
+            case .header: return 20
+            case .separator: return 9
+            }
+        }
+
+        private func moveSelection(delta: Int) -> Bool {
+            let selectableIndices = displayedRows.indices.filter { displayedRows[$0].filterEntry.kind == .item }
+            guard !selectableIndices.isEmpty else { return true }
+            let current = table.selectedRow
+            let next: Int
+            if let pos = selectableIndices.firstIndex(of: current) {
+                let targetPos = min(max(0, pos + delta), selectableIndices.count - 1)
+                next = selectableIndices[targetPos]
+            } else {
+                next = delta >= 0 ? selectableIndices[0] : selectableIndices[selectableIndices.count - 1]
+            }
+            table.selectRowIndexes(IndexSet(integer: next), byExtendingSelection: false)
+            table.scrollRowToVisible(next)
+            return true
+        }
+
+        private func activateSelectedOrFirst() {
+            let row: Int? = if displayedRows.indices.contains(table.selectedRow),
+                               displayedRows[table.selectedRow].filterEntry.kind == .item {
+                table.selectedRow
+            } else {
+                displayedRows.firstIndex(where: { $0.filterEntry.kind == .item })
+            }
+            guard let row, let action = displayedRows[row].action else {
+                dismiss(restoreParentKey: true)
+                onDismiss?(true)
+                return
+            }
+            let callback = onSelectAction
+            let restoreKey = switch action {
+            case .selectLocation: true
+            case .openNetworkVolumes: false
+            }
+            dismiss(restoreParentKey: restoreKey)
+            callback?(action)
+        }
+
+        @objc private func searchFieldChanged(_ sender: Any?) {
+            applyFilter(query: searchField.stringValue)
+        }
+
+        @objc private func rowClicked(_ sender: NSTableView) {
+            let row = sender.clickedRow >= 0 ? sender.clickedRow : sender.selectedRow
+            guard displayedRows.indices.contains(row),
+                  displayedRows[row].filterEntry.kind == .item,
+                  let action = displayedRows[row].action else { return }
+            let callback = onSelectAction
+            let restoreKey = switch action {
+            case .selectLocation: true
+            case .openNetworkVolumes: false
+            }
+            dismiss(restoreParentKey: restoreKey)
+            callback?(action)
+        }
+
+        func windowDidResignKey(_ notification: Notification) {
+            guard notification.object as? NSWindow === panel else { return }
+            dismiss(restoreParentKey: false)
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            guard notification.object as? NSSearchField === searchField else { return }
+            applyFilter(query: searchField.stringValue)
+        }
+
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard control === searchField else { return false }
+            switch commandSelector {
+            case #selector(NSResponder.moveDown(_:)):
+                return moveSelection(delta: 1)
+            case #selector(NSResponder.moveUp(_:)):
+                return moveSelection(delta: -1)
+            case #selector(NSResponder.insertNewline(_:)):
+                activateSelectedOrFirst()
+                return true
+            case #selector(NSResponder.cancelOperation(_:)), #selector(NSResponder.insertTab(_:)):
+                dismiss(restoreParentKey: true)
+                onDismiss?(true)
+                return true
+            default:
+                return false
+            }
+        }
+
+        func numberOfRows(in tableView: NSTableView) -> Int {
+            displayedRows.isEmpty ? 1 : displayedRows.count
+        }
+
+        func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
+            displayedRows.indices.contains(row) && displayedRows[row].filterEntry.kind == .item
+        }
+
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+            guard displayedRows.indices.contains(row) else { return 28 }
+            return height(for: displayedRows[row].filterEntry.kind)
+        }
+
+        func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+            guard displayedRows.indices.contains(row) else {
+                let emptyID = NSUserInterfaceItemIdentifier("LocationEmptyCell")
+                let cell = (tableView.makeView(withIdentifier: emptyID, owner: self) as? NSTableCellView) ?? {
+                    let c = NSTableCellView()
+                    c.identifier = emptyID
+                    let label = NSTextField(labelWithString: "")
+                    label.font = .systemFont(ofSize: 12)
+                    label.textColor = .secondaryLabelColor
+                    label.translatesAutoresizingMaskIntoConstraints = false
+                    c.textField = label
+                    c.addSubview(label)
+                    NSLayoutConstraint.activate([
+                        label.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 26),
+                        label.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -8),
+                        label.centerYAnchor.constraint(equalTo: c.centerYAnchor)
+                    ])
+                    return c
+                }()
+                cell.textField?.stringValue = String(localized: "No matching locations")
+                return cell
+            }
+
+            let entry = displayedRows[row]
+            switch entry.filterEntry.kind {
+            case .separator:
+                let sepID = NSUserInterfaceItemIdentifier("LocationSeparatorCell")
+                if let reused = tableView.makeView(withIdentifier: sepID, owner: self) {
+                    return reused
+                }
+                let container = NSView()
+                container.identifier = sepID
+                let line = NSBox()
+                line.boxType = .separator
+                line.translatesAutoresizingMaskIntoConstraints = false
+                container.addSubview(line)
+                NSLayoutConstraint.activate([
+                    line.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 10),
+                    line.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -10),
+                    line.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                    line.heightAnchor.constraint(equalToConstant: 1)
+                ])
+                return container
+
+            case .header:
+                let headerID = NSUserInterfaceItemIdentifier("LocationHeaderCell")
+                let cell = (tableView.makeView(withIdentifier: headerID, owner: self) as? NSTableCellView) ?? {
+                    let c = NSTableCellView()
+                    c.identifier = headerID
+                    let label = NSTextField(labelWithString: "")
+                    label.font = .systemFont(ofSize: 11, weight: .semibold)
+                    label.textColor = .secondaryLabelColor
+                    label.translatesAutoresizingMaskIntoConstraints = false
+                    c.textField = label
+                    c.addSubview(label)
+                    NSLayoutConstraint.activate([
+                        label.leadingAnchor.constraint(equalTo: c.leadingAnchor, constant: 26),
+                        label.trailingAnchor.constraint(equalTo: c.trailingAnchor, constant: -8),
+                        label.centerYAnchor.constraint(equalTo: c.centerYAnchor)
+                    ])
+                    return c
+                }()
+                cell.textField?.stringValue = entry.filterEntry.title
+                return cell
+
+            case .item:
+                let itemID = NSUserInterfaceItemIdentifier("LocationItemCell")
+                let cell: NSTableCellView
+                let checkView: NSImageView
+                let iconView: NSImageView
+                if let reused = tableView.makeView(withIdentifier: itemID, owner: self) as? NSTableCellView,
+                   let stack = reused.subviews.first as? NSStackView,
+                   let reusedCheck = stack.arrangedSubviews[0] as? NSImageView,
+                   let reusedIcon = stack.arrangedSubviews[1] as? NSImageView {
+                    cell = reused
+                    checkView = reusedCheck
+                    iconView = reusedIcon
+                } else {
+                    cell = NSTableCellView()
+                    cell.identifier = itemID
+                    checkView = NSImageView()
+                    checkView.imageScaling = .scaleProportionallyDown
+                    checkView.contentTintColor = .labelColor
+                    checkView.translatesAutoresizingMaskIntoConstraints = false
+                    iconView = NSImageView()
+                    iconView.imageScaling = .scaleProportionallyDown
+                    iconView.translatesAutoresizingMaskIntoConstraints = false
+                    let label = NSTextField(labelWithString: "")
+                    label.font = .systemFont(ofSize: 13)
+                    label.textColor = .labelColor
+                    label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+                    let stack = NSStackView(views: [checkView, iconView, label])
+                    stack.orientation = .horizontal
+                    stack.alignment = .centerY
+                    stack.spacing = 6
+                    stack.translatesAutoresizingMaskIntoConstraints = false
+                    cell.imageView = iconView
+                    cell.textField = label
+                    cell.addSubview(stack)
+                    NSLayoutConstraint.activate([
+                        checkView.widthAnchor.constraint(equalToConstant: 12),
+                        checkView.heightAnchor.constraint(equalToConstant: 12),
+                        iconView.widthAnchor.constraint(equalToConstant: 16),
+                        iconView.heightAnchor.constraint(equalToConstant: 16),
+                        stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
+                        stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
+                        stack.topAnchor.constraint(equalTo: cell.topAnchor),
+                        stack.bottomAnchor.constraint(equalTo: cell.bottomAnchor)
+                    ])
+                }
+                checkView.image = entry.isChecked
+                    ? NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil)
+                    : nil
+                checkView.isHidden = false
+                if let image = entry.image {
+                    iconView.image = image
+                    iconView.isHidden = false
+                } else {
+                    iconView.image = nil
+                    iconView.isHidden = true
+                }
+                let title = entry.filterEntry.title
+                cell.textField?.lineBreakMode = (title.hasPrefix("/") || title.hasPrefix("~/"))
+                    ? .byTruncatingMiddle : .byTruncatingTail
+                cell.textField?.stringValue = title
+                cell.toolTip = entry.toolTip
+                return cell
+            }
+        }
+    }
 }
 
 /// Non-activating dropdown popup for asynchronous directory path completion anchored below a pane's path field.
@@ -174,6 +1006,7 @@ final class PathAutocompletePopupController: NSObject, NSTableViewDataSource, NS
     private weak var parentWindow: NSWindow?
     private weak var anchorField: NSTextField?
     private let table = NSTableView()
+    private let scrollView = NSScrollView()
     private var lookupTask: Task<Void, Never>?
     private var requestID = UUID()
     private var cache: CacheEntry?
@@ -250,6 +1083,7 @@ final class PathAutocompletePopupController: NSObject, NSTableViewDataSource, NS
         requestID = UUID()
         items = []
         table.reloadData()
+        scrollView.contentView.scroll(to: .zero)
         if let panel, let parentWindow {
             parentWindow.removeChildWindow(panel)
         }
@@ -264,8 +1098,6 @@ final class PathAutocompletePopupController: NSObject, NSTableViewDataSource, NS
         }
         items = matches
         let panel = ensurePanel(paneID: paneID)
-        table.reloadData()
-        table.deselectAll(nil)
 
         let fieldInWindow = field.convert(field.bounds, to: nil)
         let fieldInScreen = window.convertToScreen(fieldInWindow)
@@ -273,9 +1105,23 @@ final class PathAutocompletePopupController: NSObject, NSTableViewDataSource, NS
         let rowHeight: CGFloat = 24
         let contentHeight = CGFloat(visibleCount) * rowHeight + 8
         let width = max(260, fieldInScreen.width)
-        let originY = fieldInScreen.minY - contentHeight - 2
+        let screenFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
+        var originY = fieldInScreen.minY - contentHeight - 2
+        if let screenFrame, originY < screenFrame.minY {
+            originY = min(fieldInScreen.maxY + 2, screenFrame.maxY - contentHeight)
+        }
         let frame = NSRect(x: fieldInScreen.minX, y: originY, width: width, height: contentHeight)
         panel.setFrame(frame, display: true)
+        table.tableColumns.first?.width = max(100, width - 8)
+        panel.contentView?.layoutSubtreeIfNeeded()
+
+        table.reloadData()
+        table.deselectAll(nil)
+        table.tile()
+        scrollView.contentView.scroll(to: .zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        table.scrollRowToVisible(0)
+
         if parentWindow !== window {
             if let previous = parentWindow { previous.removeChildWindow(panel) }
             window.addChildWindow(panel, ordered: .above)
@@ -312,9 +1158,12 @@ final class PathAutocompletePopupController: NSObject, NSTableViewDataSource, NS
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("path-suggestion"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
+        table.style = .plain
+        table.usesAutomaticRowHeights = false
         table.headerView = nil
         table.rowHeight = 24
-        table.intercellSpacing = NSSize(width: 0, height: 0)
+        table.intercellSpacing = .zero
+        table.gridStyleMask = []
         table.backgroundColor = .clear
         table.selectionHighlightStyle = .regular
         table.allowsMultipleSelection = false
@@ -327,20 +1176,22 @@ final class PathAutocompletePopupController: NSObject, NSTableViewDataSource, NS
         table.setAccessibilityIdentifier("pane-\(paneID)-path-suggestions")
         table.setAccessibilityLabel(String(localized: "Path suggestions"))
 
-        let scroll = NSScrollView()
-        scroll.documentView = table
-        scroll.drawsBackground = false
-        scroll.hasVerticalScroller = true
-        scroll.autohidesScrollers = true
-        scroll.borderType = .noBorder
-        scroll.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.documentView = table
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsetsZero
+        scrollView.scrollerInsets = NSEdgeInsetsZero
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
 
-        visual.addSubview(scroll)
+        visual.addSubview(scrollView)
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 4),
-            scroll.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -4),
-            scroll.topAnchor.constraint(equalTo: visual.topAnchor, constant: 4),
-            scroll.bottomAnchor.constraint(equalTo: visual.bottomAnchor, constant: -4)
+            scrollView.leadingAnchor.constraint(equalTo: visual.leadingAnchor, constant: 4),
+            scrollView.trailingAnchor.constraint(equalTo: visual.trailingAnchor, constant: -4),
+            scrollView.topAnchor.constraint(equalTo: visual.topAnchor, constant: 4),
+            scrollView.bottomAnchor.constraint(equalTo: visual.bottomAnchor, constant: -4)
         ])
         panel.contentView = visual
         self.panel = panel

@@ -2818,7 +2818,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             if let summary {
                 button.title = summary.text
                 button.imagePosition = .imageLeading
-                button.toolTip = "\(operationsToolbarDefaultToolTip) — \(summary.display.valueDescription)"
+                button.toolTip = String.localizedStringWithFormat(
+                    String(localized: "%1$@ — %2$@"),
+                    operationsToolbarDefaultToolTip,
+                    summary.display.valueDescription
+                )
             } else {
                 button.title = ""
                 button.imagePosition = .imageOnly

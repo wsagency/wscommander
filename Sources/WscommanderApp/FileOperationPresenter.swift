@@ -840,7 +840,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             return text
         case "operation-destination":
             guard let destination = item.destination else {
-                let empty = NSTextField(labelWithString: "—")
+                let empty = NSTextField(labelWithString: String(localized: "—"))
                 empty.font = .systemFont(ofSize: 12)
                 empty.textColor = .tertiaryLabelColor
                 empty.setAccessibilityIdentifier("operation-completed-cell-operation-destination-\(row)")

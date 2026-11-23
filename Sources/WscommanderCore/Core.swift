@@ -1047,3 +1047,71 @@ public enum PathAutocomplete {
         return names
     }
 }
+
+public struct LocationPickerFilterEntry: Equatable, Sendable {
+    public enum Kind: Equatable, Sendable {
+        case item
+        case header
+        case separator
+    }
+
+    public let id: String
+    public let kind: Kind
+    public let title: String
+    public let searchableText: String
+
+    public init(id: String, kind: Kind, title: String, searchableText: String = "") {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.searchableText = searchableText
+    }
+}
+
+public enum LocationPickerFilter {
+    /// Filters location-picker rows using whitespace-separated tokens matched case- and diacritic-insensitively,
+    /// pruning empty section headers and deduplicating or trimming section separators.
+    public static func filter(
+        _ entries: [LocationPickerFilterEntry],
+        query: String
+    ) -> [LocationPickerFilterEntry] {
+        let tokens = query
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(whereSeparator: \.isWhitespace)
+            .map(String.init)
+        guard !tokens.isEmpty else { return entries }
+
+        var result: [LocationPickerFilterEntry] = []
+        var pendingSeparator: LocationPickerFilterEntry?
+        var pendingHeader: LocationPickerFilterEntry?
+
+        for entry in entries {
+            switch entry.kind {
+            case .separator:
+                pendingSeparator = entry
+                pendingHeader = nil
+            case .header:
+                pendingHeader = entry
+            case .item:
+                let haystack = "\(entry.title) \(entry.searchableText)"
+                let matches = tokens.allSatisfy { token in
+                    haystack.range(
+                        of: token,
+                        options: [.caseInsensitive, .diacriticInsensitive]
+                    ) != nil
+                }
+                guard matches else { continue }
+                if !result.isEmpty, let separator = pendingSeparator {
+                    result.append(separator)
+                }
+                pendingSeparator = nil
+                if let header = pendingHeader {
+                    result.append(header)
+                    pendingHeader = nil
+                }
+                result.append(entry)
+            }
+        }
+        return result
+    }
+}

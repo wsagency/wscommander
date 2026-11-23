@@ -77,7 +77,7 @@ final class PaneTabStripAdapter: NSObject {
             button.cell?.lineBreakMode = .byTruncatingTail
             button.state = index == activeIndex ? .on : .off
             button.onClose = { [weak self] in self?.onCloseTab?(index) }
-            button.onReorder = { [weak self] source, point in self?.tabStrip.moveTab(from: source, toward: point) }
+            button.onReorder = { [weak self] source, point in self?.tabStrip.moveTab(from: source, toward: point) ?? false }
             button.setAccessibilityIdentifier("pane-\(paneID)-tab-\(index)")
             button.setAccessibilityLabel(String.localizedStringWithFormat(
                 String(localized: "Tab %1$lld: %2$@"), Int64(index + 1), path
@@ -104,7 +104,9 @@ final class PaneTabStripAdapter: NSObject {
     @objc private func createTab(_ sender: Any?) { onCreateTab?() }
     @objc private func closeActiveTab(_ sender: Any?) { onCloseActiveTab?() }
     @objc private func selectTab(_ sender: NSButton) {
-        guard sender.tag != activeIndex else { sender.state = .on; return }
+        if sender.tag == activeIndex {
+            sender.state = .on
+        }
         onSelectTab?(sender.tag)
     }
     func focusActiveTab() {
@@ -129,35 +131,65 @@ private final class PaneTabStripView: NSStackView {
         super.mouseDown(with: event)
     }
 
-    func moveTab(from source: Int, toward pointInWindow: NSPoint) {
+    @discardableResult
+    func moveTab(from source: Int, toward pointInWindow: NSPoint) -> Bool {
         let point = convert(pointInWindow, from: nil)
         let target = arrangedSubviews.compactMap { $0 as? PaneTabButton }.first { $0.frame.contains(point) }
-        guard let target else { return }
+        guard let target, target.tag != source else { return false }
         onReorder?(source, target.tag)
+        return true
     }
 }
 
 @MainActor
 private final class PaneTabButton: NSButton {
+    private static let dragThreshold: CGFloat = 6
+
     var onClose: (() -> Void)?
-    var onReorder: ((Int, NSPoint) -> Void)?
+    var onReorder: ((Int, NSPoint) -> Bool)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func otherMouseDown(with event: NSEvent) {
+        if event.buttonNumber == 2 {
+            onClose?()
+            return
+        }
+        super.otherMouseDown(with: event)
+    }
 
     override func mouseDown(with event: NSEvent) {
         if event.buttonNumber == 2 || event.modifierFlags.contains(.option) {
             onClose?()
             return
         }
+        let start = event.locationInWindow
         var dragged = false
+        isHighlighted = true
         while let next = window?.nextEvent(matching: [.leftMouseDragged, .leftMouseUp], until: .distantFuture,
                                           inMode: .eventTracking, dequeue: true) {
+            let current = next.locationInWindow
+            let local = convert(current, from: nil)
+            let releasedInside = bounds.insetBy(dx: -4, dy: -4).contains(local)
             if next.type == .leftMouseDragged {
-                dragged = true
+                if !dragged, hypot(current.x - start.x, current.y - start.y) >= Self.dragThreshold {
+                    dragged = true
+                }
+                isHighlighted = !dragged && releasedInside
             } else {
-                if dragged { onReorder?(tag, next.locationInWindow) }
-                else { performClick(nil) }
+                isHighlighted = false
+                if dragged {
+                    let didReorder = onReorder?(tag, current) ?? false
+                    if !didReorder && releasedInside {
+                        _ = sendAction(action, to: target)
+                    }
+                } else if releasedInside {
+                    _ = sendAction(action, to: target)
+                }
                 return
             }
         }
+        isHighlighted = false
     }
 }
 extension PaneLocation {

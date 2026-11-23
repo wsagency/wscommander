@@ -2305,7 +2305,7 @@ private final class AppKitSmoke {
         print("SMOKE ASSERT PASS: Ctrl-D Directory Hotlist anchors below the active pane's volume dropdown (left and right).")
 
         // 8. Path field autocomplete: typing "/" from table focuses path field and shows suggestions;
-        // typing a partial prefix + Tab completes; Enter navigates and restores focus to table.
+        // deleting trailing "/" shrinks cleanly without clipping; Tab completes; Enter navigates and restores focus to table.
         let pathRoot = targetPath.appendingPathComponent("path-autocomplete-smoke", isDirectory: true)
         let alphaDir = pathRoot.appendingPathComponent("AlphaFolder", isDirectory: true)
         let betaDir = pathRoot.appendingPathComponent("BetaFolder", isDirectory: true)
@@ -2315,6 +2315,35 @@ private final class AppKitSmoke {
             throw smokeFailure("pane-left-path was unavailable for path autocomplete smoke.")
         }
         appDelegate.leftPane.onActivate?()
+        appDelegate.leftPane.beginPathEntry(prefilledWith: pathRoot.path + "/")
+        try waitFor("path autocomplete popup to list AlphaFolder and BetaFolder") {
+            application.windows.contains { win in
+                guard win.isVisible,
+                      let suggestions = win.contentView.flatMap({
+                          self.findView($0, identifier: "pane-left-path-suggestions", as: NSTableView.self)
+                      }) else { return false }
+                return suggestions.numberOfRows == 2
+            }
+        }
+        leftPathField.stringValue = pathRoot.path
+        if let editor = leftPathField.currentEditor() as? NSTextView {
+            editor.string = pathRoot.path
+            editor.selectedRange = NSRange(location: (pathRoot.path as NSString).length, length: 0)
+        }
+        appDelegate.leftPane.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: leftPathField))
+        try waitFor("path autocomplete after deleting slash to shrink cleanly to 1 unclipped row") {
+            application.windows.contains { win in
+                guard win.isVisible,
+                      let suggestions = win.contentView.flatMap({
+                          self.findView($0, identifier: "pane-left-path-suggestions", as: NSTableView.self)
+                      }) else { return false }
+                let row0 = suggestions.rect(ofRow: 0)
+                return suggestions.numberOfRows == 1
+                    && suggestions.style == .plain
+                    && abs(row0.minY) <= 0.5
+                    && suggestions.visibleRect.contains(row0)
+            }
+        }
         appDelegate.leftPane.beginPathEntry(prefilledWith: pathRoot.path + "/alp")
         try waitFor("path autocomplete popup to list AlphaFolder") {
             application.windows.contains { win in
@@ -2325,20 +2354,103 @@ private final class AppKitSmoke {
                 return suggestions.numberOfRows == 1
             }
         }
-        if let editor = leftPathField.currentEditor() as? NSTextView {
+        let pathEditor = (leftPathField.currentEditor() as? NSTextView)
+            ?? (window.fieldEditor(true, for: leftPathField) as? NSTextView)
+        if let editor = pathEditor {
             _ = appDelegate.leftPane.control(leftPathField, textView: editor, doCommandBy: #selector(NSResponder.insertTab(_:)))
         }
         try waitFor("Tab completion to fill AlphaFolder/") {
             leftPathField.stringValue == pathRoot.path + "/AlphaFolder/"
         }
-        if let editor = leftPathField.currentEditor() as? NSTextView {
+        if let editor = (leftPathField.currentEditor() as? NSTextView) ?? pathEditor {
             _ = appDelegate.leftPane.control(leftPathField, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
         }
         try waitFor("Enter in path field to navigate to AlphaFolder and return focus to table") {
             appDelegate.leftPane.navigation.location == .local(alphaDir.standardizedFileURL)
                 && window.firstResponder === table
         }
-        print("SMOKE ASSERT PASS: Path field autocomplete completed with Tab, navigated on Enter, and returned focus to the pane.")
+        print("SMOKE ASSERT PASS: Path field autocomplete unclipped after slash deletion, completed with Tab, navigated on Enter, and returned focus.")
+
+        // 9. Searchable volume/recent location dropdown: typing filters rows and Enter navigates.
+        _ = appDelegate.commandDispatcher.invoke("pane.leftVolumeMenu")
+        var pickerWindow: NSWindow?
+        var pickerSearch: NSSearchField?
+        var pickerList: NSTableView?
+        try waitFor("searchable volume dropdown to appear") {
+            for win in application.windows where win.isVisible {
+                if let content = win.contentView,
+                   let search = self.findView(content, identifier: "pane-left-volume-search", as: NSSearchField.self),
+                   let list = self.findView(content, identifier: "pane-left-volume-list", as: NSTableView.self) {
+                    pickerWindow = win
+                    pickerSearch = search
+                    pickerList = list
+                    return list.numberOfRows > 2
+                }
+            }
+            return false
+        }
+        let volumeSearch = pickerSearch!
+        let volumeList = pickerList!
+        let unfilteredRows = volumeList.numberOfRows
+        volumeSearch.stringValue = "Home"
+        (volumeSearch.delegate as? NSControlTextEditingDelegate)?.controlTextDidChange?(
+            Notification(name: NSControl.textDidChangeNotification, object: volumeSearch)
+        )
+        try waitFor("volume search to filter locations to Home") {
+            volumeList.numberOfRows >= 1
+                && volumeList.numberOfRows < unfilteredRows
+                && volumeList.selectedRow >= 0
+        }
+        if let pickerDelegate = volumeSearch.delegate,
+           let editor = (volumeSearch.currentEditor() as? NSTextView)
+            ?? (pickerWindow?.fieldEditor(true, for: volumeSearch) as? NSTextView) {
+            _ = pickerDelegate.control?(volumeSearch, textView: editor, doCommandBy: #selector(NSResponder.insertNewline(_:)))
+        }
+        let expectedHome = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL
+        try waitFor("volume search Return to dismiss picker, navigate to Home, and restore focus") {
+            !pane.isVolumeMenuVisible
+                && pane.navigation.location.localStandardizedURL == expectedHome
+                && window.firstResponder === table
+        }
+        print("SMOKE ASSERT PASS: Searchable location dropdown filtered on typing and navigated on Return.")
+
+        // 10. Single-click tab switching succeeds on first click even with slight pointer movement (sub-threshold jitter).
+        pane.createTab(at: .local(pathRoot))
+        try waitFor("left pane to have 2 tabs with tab 1 active") {
+            pane.tabs.navigations.count == 2 && pane.tabs.activeIndex == 1
+        }
+        guard let tab0 = findView(window.contentView!, identifier: "pane-left-tab-0", as: NSButton.self) else {
+            throw smokeFailure("pane-left-tab-0 was unavailable for single-click jitter smoke.")
+        }
+        let tab0Center = tab0.convert(NSPoint(x: tab0.bounds.midX, y: tab0.bounds.midY), to: nil)
+        let jitterPoint = NSPoint(x: tab0Center.x + 3, y: tab0Center.y + 1)
+        let downEvent = NSEvent.mouseEvent(
+            with: .leftMouseDown, location: tab0Center, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        )!
+        let dragEvent = NSEvent.mouseEvent(
+            with: .leftMouseDragged, location: jitterPoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.01, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 2, clickCount: 1, pressure: 1
+        )!
+        let upEvent = NSEvent.mouseEvent(
+            with: .leftMouseUp, location: jitterPoint, modifierFlags: [],
+            timestamp: ProcessInfo.processInfo.systemUptime + 0.02, windowNumber: window.windowNumber,
+            context: nil, eventNumber: 3, clickCount: 1, pressure: 0
+        )!
+        application.postEvent(dragEvent, atStart: false)
+        application.postEvent(upEvent, atStart: false)
+        tab0.mouseDown(with: downEvent)
+        try waitFor("single click with sub-threshold jitter to switch to tab 0 on click 1") {
+            pane.tabs.activeIndex == 0 && pane.navigation.location.localStandardizedURL == expectedHome
+        }
+        pane.selectTab(at: 1)
+        pane.closeTab()
+        try waitFor("restored single tab after tab jitter check") {
+            pane.tabs.navigations.count == 1
+        }
+        print("SMOKE ASSERT PASS: Tab switched on first click even with sub-threshold pointer jitter.")
 
         _ = timer
     }
@@ -8236,6 +8348,10 @@ private final class AppKitSmoke {
         RunLoop.main.add(watcher, forMode: .common)
         RunLoop.main.add(watcher, forMode: .eventTracking)
         let handled = appDelegate.commandDispatcher.invoke(commandID)
+        if !observation.observedOpen && pane.isVolumeMenuVisible {
+            observation.observedOpen = true
+            pane.dismissVolumeMenu()
+        }
         watcher.invalidate()
         return (handled, observation.observedOpen)
     }

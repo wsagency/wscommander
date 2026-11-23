@@ -243,7 +243,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             updateStatus()
         }
         branchViewAdapter.onFailure = { [weak self] error in self?.setStatus(String(localized: "Branch view failed: \(error.localizedDescription)")) }
-        locationMenuAdapter.onSelectLocation = { [weak self] in self?.navigate(.openLocation($0)) }
+        locationMenuAdapter.onBeforeOpen = { [weak self] in self?.onActivate?() }
+        locationMenuAdapter.onDismissToPane = { [weak self] in self?.focusTable() }
+        locationMenuAdapter.onSelectLocation = { [weak self] in
+            self?.navigate(.openLocation($0))
+            self?.focusTable()
+        }
         locationMenuAdapter.onOpenNetworkVolumes = { [weak self] in self?.onOpenNetworkVolumes?() }
         pathAutocomplete.onCommit = { [weak self] item in
             guard let self else { return }
@@ -792,10 +797,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     func focusTabStrip() { tabStripAdapter.focusActiveTab() }
     func openVolumeMenu() {
         onActivate?()
-        locationMenuAdapter.control.performClick(nil)
+        locationMenuAdapter.openPicker()
     }
     var isVolumeMenuVisible: Bool { locationMenuAdapter.isMenuOpen }
-    func dismissVolumeMenu() { locationMenuAdapter.control.menu?.cancelTracking() }
+    func dismissVolumeMenu() { locationMenuAdapter.dismissPicker(restoreFocus: false) }
     func hotlistMenuAnchor() -> (view: NSView, point: NSPoint)? {
         let control = locationMenuAdapter.control
         guard control.window != nil else { return nil }
@@ -1416,6 +1421,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func displayActiveTab() {
         pathAutocomplete.dismiss()
+        locationMenuAdapter.dismissPicker(restoreFocus: false)
         navigationRequestID = UUID()
         pendingSelection = nil
         cancelBranchView()
