@@ -1885,8 +1885,23 @@ private final class AppKitSmoke {
         overlappingEditor.controller(for: replacementURL)?.close()
         print("SMOKE ASSERT PASS: a repeated editor open reads the replacement file")
 
+        var markdownSettings = appDelegate.settingsCoordinator.settings
+        markdownSettings.viewerEditorTerminal.markdownLoadLocalImages = false
+        markdownSettings.viewerEditorTerminal.markdownLoadRemoteImages = false
+        markdownSettings.viewerEditorTerminal.syntaxHighlightingEnabled = true
+        _ = try appDelegate.settingsCoordinator.replace(with: markdownSettings, changedKeys: [.viewerEditorTerminal])
+        defer {
+            var restored = appDelegate.settingsCoordinator.settings
+            restored.viewerEditorTerminal.markdownLoadLocalImages = true
+            restored.viewerEditorTerminal.markdownLoadRemoteImages = true
+            restored.viewerEditorTerminal.syntaxHighlightingEnabled = true
+            _ = try? appDelegate.settingsCoordinator.replace(with: restored, changedKeys: [.viewerEditorTerminal])
+        }
+
+        try smokePNGData(width: 48, height: 24).write(to: directory.appendingPathComponent("local.png"))
         let markdownURL = directory.appendingPathComponent("notes.MD")
-        let markdownFixture = try makeSmokeMarkdownFixture()
+        let markdownFixture = try SmokeMarkdownHTTPFixture(remotePNG: try smokePNGData(width: 64, height: 32))
+        defer { markdownFixture.stop() }
         let markdownSource = markdownFixture.source
         let markdownFormat = TextDocumentFormat(encoding: .utf8, includesByteOrderMark: true, lineEnding: .crlf)
         let originalMarkdown = try TextDocumentCodec.encode(markdownSource, format: markdownFormat)
@@ -1901,6 +1916,22 @@ private final class AppKitSmoke {
         toggle.performClick(nil)
         func markdownPreview() -> NSTextView? { findView(markdownContent, identifier: "text-editor-markdown-view", as: NSTextView.self) }
         try waitFor("inert Markdown editor preview") { isInertSmokeMarkdown(markdownPreview()) }
+        guard markdownFixture.recordedPaths().isEmpty else {
+            throw smokeFailure("The Markdown editor preview requested a network resource while image loading was disabled.")
+        }
+        markdownSettings.viewerEditorTerminal.markdownLoadLocalImages = true
+        markdownSettings.viewerEditorTerminal.markdownLoadRemoteImages = true
+        _ = try appDelegate.settingsCoordinator.replace(with: markdownSettings, changedKeys: [.viewerEditorTerminal])
+        try waitFor("Markdown editor images loaded") {
+            let preview = markdownPreview()
+            return smokeMarkdownAttachmentImages(in: preview).count == 2
+                && !smokeMarkdownHasLinks(in: preview)
+                && (preview.map(smokeStorageHasMultipleColors) ?? false)
+        }
+        let editorPaths = markdownFixture.recordedPaths()
+        guard !editorPaths.isEmpty, editorPaths.allSatisfy({ $0 == "/remote.png" }) else {
+            throw smokeFailure("Markdown editor preview made unexpected HTTP requests: \(editorPaths)")
+        }
         guard let preview = markdownPreview(), preview.frame.width > 0, markdownEditor.textView.frame.width > 0,
               !markdownEditor.hasUnsavedChanges, markdownEditor.format == markdownFormat,
               try Data(contentsOf: markdownURL) == originalMarkdown else {
@@ -1924,11 +1955,32 @@ private final class AppKitSmoke {
             throw smokeFailure("Saving with Markdown preview open changed its BOM, CRLF or mode.")
         }
         toggle.performClick(nil)
-        guard markdownPreview() == nil, !markdownFixture.receivedConnection() else {
-            throw smokeFailure("The editor left a hidden Markdown preview mounted or requested a loopback asset.")
+        let pathsBeforeClose = markdownFixture.recordedPaths()
+        guard markdownPreview() == nil, pathsBeforeClose.allSatisfy({ $0 == "/remote.png" }) else {
+            throw smokeFailure("The editor left a hidden Markdown preview mounted or requested unsafe HTML/link assets.")
         }
         markdownEditor.close()
-        print("SMOKE ASSERT PASS: Markdown editor preview follows unsaved edits and preserves source, BOM, CRLF, file mode, and close confirmation")
+        print("SMOKE ASSERT PASS: Markdown editor preview loads local/remote images safely, follows edits, and preserves BOM, CRLF, mode, and inert mode when disabled")
+
+        // Syntax highlighting in the built-in editor keeps plain-text semantics, undo, and exact text.
+        let swiftURL = directory.appendingPathComponent("sample.swift")
+        let swiftSource = "// comment\nstruct Box {\n    let count = 42\n}\n"
+        try Data(swiftSource.utf8).write(to: swiftURL)
+        let swiftEditor = try openEditor("sample.swift", url: swiftURL)
+        guard !swiftEditor.textView.isRichText,
+              swiftEditor.textView.string == swiftSource,
+              !swiftEditor.hasUnsavedChanges,
+              smokeEditorHasSyntaxHighlighting(in: swiftEditor.textView) else {
+            throw smokeFailure("The built-in editor did not apply non-destructive syntax highlighting.")
+        }
+        swiftEditor.textView.insertText("let extra = \"hi\"\n", replacementRange: NSRange(location: (swiftSource as NSString).length, length: 0))
+        swiftEditor.textView.undoManager?.undo()
+        guard swiftEditor.textView.string == swiftSource, !swiftEditor.textView.isRichText else {
+            throw smokeFailure("Editor syntax highlighting interfered with plain-text undo.")
+        }
+        swiftEditor.textView.undoManager?.removeAllActions()
+        swiftEditor.close()
+        print("SMOKE ASSERT PASS: Built-in editor applies syntax highlighting without breaking plain text or undo")
 
         // Shift+F4 creates a file in the active pane and opens it in the editor.
         try select("Makefile")
@@ -13591,7 +13643,10 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     let pdfCanvas = NSView(frame: NSRect(x: 0, y: 0, width: 100, height: 50))
     try pdfCanvas.dataWithPDF(inside: pdfCanvas.bounds).write(to: pdfURL)
     try Data(htmlSource.utf8).write(to: htmlURL)
-    let markdownFixture = try makeSmokeMarkdownFixture()
+    let localMarkdownImageURL = fixtureDirectory.appendingPathComponent("local.png")
+    try smokePNGData(width: 48, height: 24).write(to: localMarkdownImageURL)
+    let markdownFixture = try SmokeMarkdownHTTPFixture(remotePNG: try smokePNGData(width: 64, height: 32))
+    defer { markdownFixture.stop() }
     try Data(markdownFixture.source.utf8).write(to: markdownURL)
     try binary.write(to: brokenMarkdownURL)
     try binary.write(to: binaryURL)
@@ -13635,8 +13690,12 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     }
     func quickLook() -> QLPreviewView? { scroll.documentView as? QLPreviewView }
     func image() -> NSImageView? { scroll.documentView as? NSImageView }
-    try waitFor("JSON Text mode and loaded text") { mode.selectedSegment == 0 && textView.string.contains("Lister format fixture") }
-    print("SMOKE ASSERT PASS: .json opens in Text mode")
+    try waitFor("JSON Text mode and loaded text") {
+        mode.selectedSegment == 0
+            && textView.string.contains("Lister format fixture")
+            && smokeStorageHasMultipleColors(textView)
+    }
+    print("SMOKE ASSERT PASS: .json opens in Text mode with syntax highlighting")
 
     controller.inspect(pngURL)
     try waitFor("PNG Image mode and native pixels") { mode.selectedSegment == 2 && image()?.image != nil }
@@ -13718,10 +13777,25 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     print("SMOKE ASSERT PASS: switching from Web to Text shows HTML source")
 
     controller.inspect(markdownURL)
-    try waitFor("native Markdown preview") {
+    try waitFor("native Markdown preview with local and remote raster images") {
+        let preview = findView("inspector-markdown-view", in: content) as? NSTextView
+        return mode.selectedSegment == 5
+            && smokeMarkdownAttachmentImages(in: preview).count == 2
+            && !smokeMarkdownHasLinks(in: preview)
+            && (preview.map(smokeStorageHasMultipleColors) ?? false)
+    }
+    let interactivePaths = markdownFixture.recordedPaths()
+    guard !interactivePaths.isEmpty, interactivePaths.allSatisfy({ $0 == "/remote.png" }) else {
+        throw smokeError("Markdown preview requested unsafe HTTP paths: \(interactivePaths)")
+    }
+    controller.changeInspectorFontSize(by: 2)
+    controller.resetInspectorFontSize()
+    controller.applyViewerSettings(markdownImagePolicy: .none, syntaxHighlightingEnabled: false)
+    try waitFor("inert Markdown when image policy is disabled") {
         let preview = findView("inspector-markdown-view", in: content) as? NSTextView
         return mode.selectedSegment == 5 && isInertSmokeMarkdown(preview)
     }
+    controller.applyViewerSettings(markdownImagePolicy: .all, syntaxHighlightingEnabled: true)
     guard !mode.isEnabled(forSegment: 3), !mode.isEnabled(forSegment: 4), quickLook() == nil,
           findView("inspector-web-view", in: content) == nil else {
         throw smokeError("A Markdown file could be handed to WebKit or Quick Look.")
@@ -13730,7 +13804,7 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
     guard mode.selectedSegment == 5 else { throw smokeError("A stale WebKit delegate event changed the Markdown mode.") }
     try clickMode(0)
     guard textView.string == markdownFixture.source else { throw smokeError("Markdown source was changed by rendering.") }
-    print("SMOKE ASSERT PASS: Markdown is styled natively with inert HTML, links and image references")
+    print("SMOKE ASSERT PASS: Markdown renders local/remote images and code colors with inert HTML and links")
 
     for bom in [Data(), Data([0xEF, 0xBB, 0xBF])] {
         let sample = fixtureDirectory.appendingPathComponent("utf8-\(bom.count).txt")
@@ -13809,54 +13883,213 @@ private func runListerFormatsSmoke(dispatcher: CommandDispatcher, root: URL) thr
         mode.selectedSegment == 0 && quickLook() == nil && textView.string.contains("<svg")
     }
     guard fallbackURLs.count == callsBeforeAutomation else { throw smokeError("An automation-selected SVG triggered a fallback app.") }
+    markdownFixture.resetRecordedPaths()
     ViewChangeTurn.automation { controller.inspect(markdownURL, onAutomaticRenderFailure: recordFallback) }
     try waitFor("automation's inert Markdown preview") {
         mode.selectedSegment == 5 && isInertSmokeMarkdown(scroll.documentView as? NSTextView)
     }
-    guard !markdownFixture.receivedConnection() else { throw smokeError("The native viewer requested a loopback asset.") }
+    guard markdownFixture.recordedPaths().isEmpty else { throw smokeError("The native viewer requested a loopback asset under automation.") }
     print("SMOKE ASSERT PASS: request-scoped fallback honors forced modes, replacement requests and automation provenance")
 }
 
-private func makeSmokeMarkdownFixture() throws -> (source: String, receivedConnection: () -> Bool) {
-    let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
-    guard descriptor >= 0 else { throw smokeError("Could not create a loopback preview probe.") }
-    let listener = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-    var address = sockaddr_in()
-    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-    address.sin_family = sa_family_t(AF_INET)
-    address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
-    var addressLength = socklen_t(MemoryLayout<sockaddr_in>.size)
-    let bound = withUnsafePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(descriptor, $0, addressLength) }
+private func smokePNGData(width: Int = 64, height: Int = 32) throws -> Data {
+    guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+                                        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+                                        isPlanar: false, colorSpaceName: .deviceRGB,
+                                        bytesPerRow: 0, bitsPerPixel: 0),
+          let bytes = bitmap.bitmapData else { throw smokeError("Could not allocate fixture PNG.") }
+    bytes.initialize(repeating: 0, count: bitmap.bytesPerPlane)
+    bitmap.setColor(NSColor(deviceRed: 1, green: 0, blue: 0, alpha: 1), atX: width / 2, y: height / 2)
+    guard let png = bitmap.representation(using: .png, properties: [:]) else { throw smokeError("Could not encode fixture PNG.") }
+    return png
+}
+
+private final class SmokeMarkdownHTTPFixture: @unchecked Sendable {
+    let source: String
+    private let descriptor: Int32
+    private let pngData: Data
+    private let lock = NSLock()
+    private var stopRequested = false
+    private var paths: [String] = []
+    private let acceptQueue = DispatchQueue(label: "wscommander.smoke.markdown-http")
+
+    init(localImageName: String? = "local.png", remotePNG: Data) throws {
+        let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw smokeError("Could not create a loopback preview probe.") }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        var addressLength = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let bound = withUnsafePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(descriptor, $0, addressLength) }
+        }
+        let resolved = withUnsafeMutablePointer(to: &address) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(descriptor, $0, &addressLength) }
+        }
+        guard bound == 0, resolved == 0, Darwin.listen(descriptor, 8) == 0,
+              fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0, address.sin_port != 0 else {
+            Darwin.close(descriptor)
+            throw smokeError("Could not listen on a loopback port for preview requests.")
+        }
+        self.descriptor = descriptor
+        self.pngData = remotePNG
+        let base = "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))"
+        let localMarkdown = localImageName.map { " and ![local alt](\($0))" } ?? ""
+        self.source = """
+            # Native heading
+
+            A **bold** word, [loopback link](\(base)/link), ![alt text](\(base)/remote.png)\(localMarkdown).
+
+            - List item
+
+            ```swift
+            let code = 1
+            ```
+
+            <script>new Image().src = "\(base)/script";</script>
+            <img src="\(base)/html-image">
+            """
+        startAcceptLoop()
     }
-    let resolved = withUnsafeMutablePointer(to: &address) {
-        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(descriptor, $0, &addressLength) }
+
+    private func startAcceptLoop() {
+        acceptQueue.async { [weak self] in
+            while let self, !self.isStopped() {
+                var pfd = pollfd(fd: self.descriptor, events: Int16(POLLIN), revents: 0)
+                let ready = Darwin.poll(&pfd, 1, 50)
+                if ready <= 0 { continue }
+                let client = Darwin.accept(self.descriptor, nil, nil)
+                if client >= 0 { self.handle(client: client) }
+            }
+        }
     }
-    guard bound == 0, resolved == 0, Darwin.listen(descriptor, 4) == 0,
-          fcntl(descriptor, F_SETFL, O_NONBLOCK) == 0, address.sin_port != 0 else {
-        throw smokeError("Could not listen on a loopback port for preview requests.")
+
+    private func handle(client: Int32) {
+        defer { Darwin.close(client) }
+        _ = fcntl(client, F_SETFL, 0)
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let readCount = Darwin.read(client, &buffer, buffer.count)
+        guard readCount > 0 else { return }
+        let request = String(decoding: buffer.prefix(readCount), as: UTF8.self)
+        let firstLine = request.split(separator: "\r\n", maxSplits: 1).first ?? Substring(request)
+        let parts = firstLine.split(separator: " ")
+        let path = parts.count >= 2 ? String(parts[1]) : "/"
+        lock.lock()
+        let active = !stopRequested
+        if active { paths.append(path) }
+        lock.unlock()
+        guard active else { return }
+
+        let header: String
+        let body: Data
+        if path == "/remote.png" {
+            body = pngData
+            header = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        } else {
+            body = Data()
+            header = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        }
+        _ = Data(header.utf8).withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.write(client, base, raw.count)
+        }
+        if !body.isEmpty {
+            _ = body.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.write(client, base, raw.count)
+            }
+        }
     }
-    let base = "http://127.0.0.1:\(UInt16(bigEndian: address.sin_port))"
-    let markdown = """
-        # Native heading
 
-        A **bold** word, [loopback link](\(base)/link) and ![alt text](\(base)/image).
+    private func isStopped() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopRequested
+    }
 
-        - List item
+    func recordedPaths() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths
+    }
 
-        ```swift
-        let code = 1
-        ```
+    func resetRecordedPaths() {
+        lock.lock()
+        defer { lock.unlock() }
+        paths.removeAll()
+    }
 
-        <script>new Image().src = "\(base)/script";</script>
-        <img src="\(base)/html-image">
-        """
-    return (markdown, {
-        let connection = Darwin.accept(listener.fileDescriptor, nil, nil)
-        guard connection >= 0 else { return errno != EAGAIN && errno != EWOULDBLOCK }
-        Darwin.close(connection)
-        return true
-    })
+    func stop() {
+        lock.lock()
+        let already = stopRequested
+        stopRequested = true
+        lock.unlock()
+        guard !already else { return }
+        Darwin.close(descriptor)
+    }
+
+    deinit { stop() }
+}
+
+@MainActor
+private func smokeMarkdownAttachmentImages(in view: NSTextView?) -> [NSImage] {
+    guard let storage = view?.textStorage else { return [] }
+    var images: [NSImage] = []
+    storage.enumerateAttribute(.attachment, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
+        if let attachment = value as? NSTextAttachment, let image = attachment.image {
+            images.append(image)
+        }
+    }
+    return images
+}
+
+@MainActor
+private func smokeMarkdownHasLinks(in view: NSTextView?) -> Bool {
+    guard let storage = view?.textStorage else { return false }
+    var found = false
+    storage.enumerateAttribute(.link, in: NSRange(location: 0, length: storage.length)) { value, _, stop in
+        if value != nil { found = true; stop.pointee = true }
+    }
+    return found
+}
+
+@MainActor
+private func smokeStorageHasMultipleColors(_ view: NSTextView) -> Bool {
+    guard let storage = view.textStorage else { return false }
+    var colors: Set<String> = []
+    storage.enumerateAttribute(.foregroundColor, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
+        guard let color = (value as? NSColor)?.usingColorSpace(.sRGB) else { return }
+        colors.insert("\(Int(round(color.redComponent * 255)))-\(Int(round(color.greenComponent * 255)))-\(Int(round(color.blueComponent * 255)))")
+    }
+    return colors.count >= 2
+}
+
+@MainActor
+private func smokeEditorHasSyntaxHighlighting(in view: NSTextView) -> Bool {
+    var colors: Set<String> = []
+    if let textLayoutManager = view.textLayoutManager,
+       let contentStorage = textLayoutManager.textContentManager as? NSTextContentStorage {
+        textLayoutManager.enumerateRenderingAttributes(from: contentStorage.documentRange.location, reverse: false) { _, attributes, _ in
+            if let color = (attributes[.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB) {
+                colors.insert("\(Int(round(color.redComponent * 255)))-\(Int(round(color.greenComponent * 255)))-\(Int(round(color.blueComponent * 255)))")
+            }
+            return true
+        }
+    }
+    if colors.isEmpty, let layoutManager = view.layoutManager {
+        let len = (view.string as NSString).length
+        var index = 0
+        while index < len {
+            var effective = NSRange()
+            let attrs = layoutManager.temporaryAttributes(atCharacterIndex: index, longestEffectiveRange: &effective, in: NSRange(location: 0, length: len))
+            if let color = (attrs[.foregroundColor] as? NSColor)?.usingColorSpace(.sRGB) {
+                colors.insert("\(Int(round(color.redComponent * 255)))-\(Int(round(color.greenComponent * 255)))-\(Int(round(color.blueComponent * 255)))")
+            }
+            index = max(index + 1, NSMaxRange(effective))
+        }
+    }
+    return colors.count >= 2
 }
 
 @MainActor

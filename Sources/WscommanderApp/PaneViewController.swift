@@ -99,6 +99,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var isUpdatingVisibleRows = false
     private var panelSettings = PanelSettings()
     private var columnLayouts = PaneColumnLayouts()
+    private var cachedMountedVolumes: [MountedVolume] = []
+    private var cachedLocalVolumeNames: [URL: String] = [:]
     private var quickSearchMode = QuickSearchMode.typeToFilter
     private let signposter = OSSignposter(subsystem: "com.wscommander.app", category: "Directory Listing")
 
@@ -318,7 +320,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     func applyColumnLayouts(_ layouts: PaneColumnLayouts) {
         columnLayouts = layouts
-        if isViewLoaded { fullPresentation.updateColumnLayouts(layouts) }
+        if isViewLoaded {
+            refreshLocationContext()
+            fullPresentation.updateColumnLayouts(layouts)
+        }
     }
 
     func applySettings(panels: PanelSettings, quickSearchMode: QuickSearchMode) {
@@ -396,19 +401,53 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let nativePadding: CGFloat = panelSettings.theme.usesNativeStyle ? 3 : 0
         return base + extraFontHeight + nativePadding
     }
+    private func refreshLocationContext() {
+        let volumes = NetworkVolumeMounter.mountedVolumes()
+        cachedMountedVolumes = volumes
+        var names: [URL: String] = [:]
+        for volume in volumes where volume.isLocal {
+            let root = volume.url.standardizedFileURL
+            if let value = try? root.resourceValues(forKeys: [.volumeNameKey]).volumeName, !value.isEmpty {
+                names[root] = value
+            }
+        }
+        cachedLocalVolumeNames = names
+    }
+
+    private func locationDisplay(for entry: PaneEntry) -> PaneEntryLocationDisplay {
+        let remoteProfile: RemoteConnectionProfile?
+        if case .remote(let profileID, _) = entry.reference {
+            remoteProfile = router.remote.profile(profileID: profileID)
+        } else {
+            remoteProfile = nil
+        }
+        return PaneEntryLocationFormatter.format(
+            entry: entry,
+            paneLocation: navigation.location,
+            mountedVolumes: cachedMountedVolumes,
+            localVolumeNames: cachedLocalVolumeNames,
+            remoteProfile: remoteProfile,
+            homeDirectory: NSHomeDirectory()
+        )
+    }
+
     private func presentationSnapshot() -> PanePresentationSnapshot {
-        PanePresentationSnapshot(paneID: paneID, location: navigation.location,
-                                 entries: visibleEntries, selectedIDs: selectedIDs,
-                                 cursorID: selectionModel.cursorID,
-                                 recursiveSizes: recursiveSizes, branchPaths: branchViewAdapter.paths,
-                                 cutEntryIDs: cutEntryIDs, settings: panelSettings,
-                                 mode: tabs.activeViewMode,
-                                 isBranchView: branchViewAdapter.isActive,
-                                 rowHeight: rowHeight(for: panelSettings.rowDensity),
-                                 columnLayouts: columnLayouts,
-                                 metadataValue: { [weak self] entry, column in
-                                     self?.metadataValue(for: entry, column: column) ?? "?"
-                                 })
+        refreshLocationContext()
+        return PanePresentationSnapshot(paneID: paneID, location: navigation.location,
+                                        entries: visibleEntries, selectedIDs: selectedIDs,
+                                        cursorID: selectionModel.cursorID,
+                                        recursiveSizes: recursiveSizes, branchPaths: branchViewAdapter.paths,
+                                        cutEntryIDs: cutEntryIDs, settings: panelSettings,
+                                        mode: tabs.activeViewMode,
+                                        isBranchView: branchViewAdapter.isActive,
+                                        rowHeight: rowHeight(for: panelSettings.rowDensity),
+                                        columnLayouts: columnLayouts,
+                                        metadataValue: { [weak self] entry, column in
+                                            self?.metadataValue(for: entry, column: column) ?? "?"
+                                        },
+                                        locationValue: { [weak self] entry in
+                                            self?.locationDisplay(for: entry) ?? PaneEntryLocationDisplay(text: "", toolTip: nil)
+                                        })
     }
     private func refreshFullPresentation() {
         fullPresentation.render(presentationSnapshot())
@@ -931,7 +970,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func metadataValue(for entry: PaneEntry, column: PaneColumn) -> String {
         var columns = fullPresentation.metadataColumns
-        if let sortColumn = PaneVisibleRows.metadataSortColumn(for: sort), !branchViewAdapter.isActive {
+        if let sortColumn = PaneVisibleRows.metadataSortColumn(for: sort), sortColumn != .location, !branchViewAdapter.isActive {
             columns.insert(sortColumn)
         }
         return metadataLoader.value(
@@ -1469,7 +1508,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let query = filterField.stringValue
         let sortValues: [PaneEntryID: String]
         if let column = PaneVisibleRows.metadataSortColumn(for: sort) {
-            sortValues = metadataLoader.sortValues(for: column)
+            if column == .location {
+                refreshLocationContext()
+                sortValues = Dictionary(uniqueKeysWithValues: sourceEntries.map { ($0.id, locationDisplay(for: $0).text) })
+            } else {
+                sortValues = metadataLoader.sortValues(for: column)
+            }
         } else {
             sortValues = [:]
         }

@@ -8,6 +8,8 @@ final class TextEditorCoordinator {
     struct Actions {
         var fontSize: () -> CGFloat
         var wordWrap: () -> Bool
+        var markdownImagePolicy: () -> MarkdownImagePolicy = { .all }
+        var syntaxHighlightingEnabled: () -> Bool = { true }
         var externalEditorConfigured: () -> Bool
         var viewInLister: (URL, _ hex: Bool) -> Void
         var openExternally: (URL) -> Void
@@ -82,7 +84,13 @@ final class TextEditorCoordinator {
         }
         switch result {
         case .success(let loaded):
-            let controller = TextEditorWindowController(loaded: loaded, fontSize: actions.fontSize(), wordWrap: actions.wordWrap())
+            let controller = TextEditorWindowController(
+                loaded: loaded,
+                fontSize: actions.fontSize(),
+                wordWrap: actions.wordWrap(),
+                markdownImagePolicy: actions.markdownImagePolicy(),
+                syntaxHighlightingEnabled: actions.syntaxHighlightingEnabled()
+            )
             controller.onClose = { [weak self, weak controller] in
                 guard let self, let controller else { return }
                 self.controllers.removeAll { $0 === controller }
@@ -155,6 +163,13 @@ final class TextEditorCoordinator {
         }
     }
 
+    func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
+        for controller in controllers {
+            controller.applyViewerSettings(markdownImagePolicy: markdownImagePolicy,
+                                           syntaxHighlightingEnabled: syntaxHighlightingEnabled)
+        }
+    }
+
     static func key(for url: URL) -> URL { url.resolvingSymlinksInPath().standardizedFileURL }
 
     /// Shows the editor's Find bar when its window is key.
@@ -201,6 +216,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private var isClosingConfirmed = false
     private var isCheckingDisk = false
     private var wordWrap: Bool
+    private var markdownImagePolicy: MarkdownImagePolicy
+    private var syntaxHighlightingEnabled: Bool
     private var cachedPosition: TextLinePosition.Position?
 
     let textView: NSTextView
@@ -210,6 +227,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     private let markdownView = NativeMarkdownPreview.makeTextView()
     private let markdownPreviewButton = NSButton(checkboxWithTitle: String(localized: "Preview", comment: "Editor checkbox for the rendered Markdown preview."), target: nil, action: nil)
     private var markdownPreviewTask: Task<Void, Never>?
+    private var markdownImageTask: Task<Void, Never>?
+    private var syntaxHighlightTask: Task<Void, Never>?
     private let positionLabel = NSTextField(labelWithString: "")
     private let encodingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let lineEndingPopup = NSPopUpButton(frame: .zero, pullsDown: false)
@@ -220,13 +239,17 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     /// Returns another open editor already editing `url`, if any; Save As refuses such targets.
     var otherEditor: ((URL) -> TextEditorWindowController?)?
 
-    init(loaded: LoadedTextDocument, fontSize: CGFloat, wordWrap: Bool) {
+    init(loaded: LoadedTextDocument, fontSize: CGFloat, wordWrap: Bool,
+         markdownImagePolicy: MarkdownImagePolicy = .all,
+         syntaxHighlightingEnabled: Bool = true) {
         fileURL = loaded.url
         format = loaded.document.format
         savedEncoding = loaded.document.format.encoding
         changeTracker = TextFileChangeTracker(loaded: loaded.snapshot)
         hasMixedLineEndings = loaded.document.hasMixedLineEndings
         self.wordWrap = wordWrap
+        self.markdownImagePolicy = markdownImagePolicy
+        self.syntaxHighlightingEnabled = syntaxHighlightingEnabled
         scrollView = NSTextView.scrollableTextView()
         textView = scrollView.documentView as! NSTextView
         let window = TextEditorWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 640),
@@ -425,7 +448,48 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         cachedPosition = nil
         hasUnsavedChanges = false
         updatePosition()
-        updateMarkdownPreview()
+        updateSyntaxHighlighting(immediate: true)
+        updateMarkdownPreview(immediate: true)
+    }
+
+    func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
+        let imagePolicyChanged = self.markdownImagePolicy != markdownImagePolicy
+        let syntaxChanged = self.syntaxHighlightingEnabled != syntaxHighlightingEnabled
+        self.markdownImagePolicy = markdownImagePolicy
+        self.syntaxHighlightingEnabled = syntaxHighlightingEnabled
+        if syntaxChanged { updateSyntaxHighlighting(immediate: true) }
+        if imagePolicyChanged || syntaxChanged { updateMarkdownPreview(immediate: true) }
+    }
+
+    private func updateSyntaxHighlighting(immediate: Bool) {
+        syntaxHighlightTask?.cancel()
+        syntaxHighlightTask = nil
+        guard syntaxHighlightingEnabled else {
+            SyntaxHighlightStyler.clearTemporaryHighlighting(in: textView)
+            return
+        }
+        guard !textView.hasMarkedText() else { return }
+        let source = textView.string
+        let utf16Length = (source as NSString).length
+        guard utf16Length <= SyntaxHighlighter.maximumHighlightUTF16Length,
+              let language = SyntaxHighlighter.detect(for: fileURL, textPrefix: String(source.prefix(512))) else {
+            SyntaxHighlightStyler.clearTemporaryHighlighting(in: textView)
+            return
+        }
+        if immediate || utf16Length <= 32_768 {
+            let tokens = SyntaxHighlighter.tokenize(source, language: language)
+            SyntaxHighlightStyler.applyTokens(tokens, expectedUTF16Length: utf16Length, to: textView)
+            return
+        }
+        syntaxHighlightTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: 80_000_000) } catch { return }
+            guard !Task.isCancelled else { return }
+            let tokens = await Task.detached(priority: .userInitiated) {
+                SyntaxHighlighter.tokenize(source, language: language)
+            }.value
+            guard let self, !Task.isCancelled, !self.textView.hasMarkedText() else { return }
+            SyntaxHighlightStyler.applyTokens(tokens, expectedUTF16Length: utf16Length, to: self.textView)
+        }
     }
 
     private func applyWrap() {
@@ -456,12 +520,15 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
             markdownView.frame.size = markdownScrollView.contentSize
             markdownScrollView.documentView = markdownView
         }
-        updateMarkdownPreview()
+        updateMarkdownPreview(immediate: true)
     }
 
     private func hideMarkdownPreview() {
         markdownPreviewTask?.cancel()
         markdownPreviewTask = nil
+        markdownImageTask?.cancel()
+        markdownImageTask = nil
+        NativeMarkdownPreview.cancelRender(in: markdownView)
         markdownPreviewButton.state = .off
         guard markdownScrollView.superview != nil else { return }
         if window?.firstResponder === markdownView { window?.makeFirstResponder(textView) }
@@ -471,19 +538,32 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         splitView.adjustSubviews()
     }
 
-    private func updateMarkdownPreview() {
+    private func updateMarkdownPreview(immediate: Bool = false) {
         guard markdownScrollView.superview != nil else { return }
         markdownPreviewTask?.cancel()
+        markdownImageTask?.cancel()
+        markdownImageTask = nil
         let fontSize = textView.font?.pointSize ?? 12
+        let documentURL = self.fileURL
+        let imagePolicy = self.markdownImagePolicy
+        let syntaxHighlighting = self.syntaxHighlightingEnabled
         markdownPreviewTask = Task { [weak self] in
             do {
-                try await Task.sleep(nanoseconds: 150_000_000)
+                if !immediate { try await Task.sleep(nanoseconds: 150_000_000) }
                 guard let source = self?.textView.string else { return }
                 let parsed = try await NativeMarkdownPreview.shared.parse(source)
                 guard let self, !Task.isCancelled else { return }
-                NativeMarkdownPreview.display(parsed, in: self.markdownView, fontSize: fontSize)
+                self.markdownImageTask = NativeMarkdownPreview.render(
+                    parsed,
+                    in: self.markdownView,
+                    fontSize: fontSize,
+                    documentURL: documentURL,
+                    imagePolicy: imagePolicy,
+                    syntaxHighlighting: syntaxHighlighting
+                )
             } catch {
                 guard let self, !Task.isCancelled else { return }
+                NativeMarkdownPreview.cancelRender(in: self.markdownView)
                 self.markdownView.string = (error as? NativeMarkdownPreview.PreviewError)?.localizedDescription
                     ?? NativeMarkdownPreview.PreviewError.cannotRender.localizedDescription
             }
@@ -542,6 +622,7 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
         cachedPosition = nil
         hasUnsavedChanges = true
         updatePosition()
+        updateSyntaxHighlighting(immediate: false)
         updateMarkdownPreview()
     }
 
@@ -659,6 +740,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
             if saved, let self, destination != self.fileURL {
                 self.fileURL = destination
                 self.updateWindowTitle()
+                self.updateSyntaxHighlighting(immediate: true)
+                self.updateMarkdownPreview(immediate: true)
             }
             completion?(saved)
         }
@@ -821,6 +904,8 @@ final class TextEditorWindowController: NSWindowController, NSWindowDelegate, NS
     }
 
     func windowWillClose(_ notification: Notification) {
+        syntaxHighlightTask?.cancel()
+        syntaxHighlightTask = nil
         hideMarkdownPreview()
         onClose?()
         onClose = nil

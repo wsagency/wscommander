@@ -85,6 +85,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private weak var operationsToolbarIndicator: OperationProgressIndicator?
     private weak var operationsToolbarContainer: NSStackView?
     private var operationsToolbarDefaultToolTip: String = ""
+    var functionKeyModeBackend: any SystemFunctionKeyModeBackend = ProcessInfo.processInfo.environment["WSCOMMANDER_SMOKE_HOME"] == nil ? IOKitFunctionKeyModeBackend() : NoopFunctionKeyModeBackend()
+    private(set) var functionKeyModeController: FunctionKeyModeController?
+    private var appearanceObservation: NSKeyValueObservation?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -98,6 +101,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             settingsLoad = SettingsLoadResult(settings: .default, diagnostic: error.localizedDescription)
         }
         ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
+        functionKeyModeController = FunctionKeyModeController(
+            backend: functionKeyModeBackend,
+            isEnabled: settingsCoordinator.settings.keyboard.automaticStandardFunctionKeys
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceDidWake(_:)),
+                                                          name: NSWorkspace.didWakeNotification, object: nil)
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.applyApplicationIcon() }
+        }
+        applyApplicationIcon()
+        if NSApp.isActive {
+            functionKeyModeController?.applicationDidBecomeActive()
+        }
         let staleBackups = TextDocumentFile.removeStaleBackups()
         if staleBackups > 0 {
             ApplicationLog.record("Removed \(staleBackups) stale editor backup(s).", level: .information)
@@ -275,7 +291,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         presentPendingSettingsDiagnostic()
         presentPendingRemoteProfileStoreError()
     }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        functionKeyModeController?.applicationDidBecomeActive()
+    }
+    func applicationWillResignActive(_ notification: Notification) {
+        functionKeyModeController?.applicationWillResignActive()
+    }
+    func applicationDidHide(_ notification: Notification) {
+        functionKeyModeController?.applicationWillResignActive()
+    }
+    @objc private func workspaceDidWake(_ notification: Notification) {
+        functionKeyModeController?.systemDidWake()
+    }
     func applicationWillTerminate(_ notification: Notification) {
+        functionKeyModeController?.applicationWillTerminate()
+        appearanceObservation = nil
+        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
         closeNetworkWindows()
         automationController?.stop()
         removeInspectorStaging()
@@ -319,6 +350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return .terminateCancel
         }
         isTerminating = true
+        functionKeyModeController?.applicationWillTerminate()
         operationPresenter.cancelOperationsForTermination(in: window) {
             NestedArchiveCache.cleanupSession()
             sender.reply(toApplicationShouldTerminate: true)
@@ -414,9 +446,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let current = settingsCoordinator.settings
             leftPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
             rightPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
+            applyApplicationIcon()
         }
         if changed.contains(.showHiddenFiles) || changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
             refreshCommandSurfaces()
+        }
+        if changed.contains(.automaticFunctionKeys) {
+            functionKeyModeController?.setEnabled(settingsCoordinator.settings.keyboard.automaticStandardFunctionKeys)
         }
         if changed.contains(.logging) {
             ApplicationLog.setLevel(settingsCoordinator.settings.advanced.logLevel)
@@ -426,6 +462,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let layouts = settingsCoordinator.settings.paneColumnLayouts
             leftPane.applyColumnLayouts(layouts)
             rightPane.applyColumnLayouts(layouts)
+        }
+        if changed.contains(.viewerEditorTerminal) {
+            let viewerSettings = settingsCoordinator.settings.viewerEditorTerminal
+            fileInspectorWindowController?.applyViewerSettings(
+                markdownImagePolicy: viewerSettings.markdownImagePolicy,
+                syntaxHighlightingEnabled: viewerSettings.syntaxHighlightingEnabled
+            )
+            textEditors.applyViewerSettings(
+                markdownImagePolicy: viewerSettings.markdownImagePolicy,
+                syntaxHighlightingEnabled: viewerSettings.syntaxHighlightingEnabled
+            )
         }
     }
 
@@ -725,6 +772,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             if !controller.isPerformingAction && controller.window?.attachedSheet == nil { networkVolumesPane = pane }
             controller.window?.makeKeyAndOrderFront(self)
             controller.refreshConnections()
+            controller.startBrowsingIfNeeded()
             return
         }
         networkVolumesPane = pane
@@ -802,6 +850,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         WindowCentering.center(controller.window, on: window)
         controller.showWindow(self)
         controller.refreshConnections()
+        controller.startBrowsingIfNeeded()
     }
 
     func mountedNetworkVolume(containing location: PaneLocation) -> NetworkVolumeInfo? {
@@ -1486,17 +1535,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         automaticViewerHandoffID = nil
         let format: ListerFormat? = initialView.map { $0 == .text ? .text : .hex }
         let controller: FileInspectorWindowController
+        let viewSettings = settingsCoordinator.settings.viewerEditorTerminal
         if let existing = fileInspectorWindowController {
             controller = existing
+            controller.applyViewerSettings(
+                markdownImagePolicy: viewSettings.markdownImagePolicy,
+                syntaxHighlightingEnabled: viewSettings.syntaxHighlightingEnabled
+            )
             controller.inspect(url, orderedFileURLs: orderedFileURLs, initialFormat: format,
                                selectionIsFromAutomation: !request.allowsExternal,
                                onAutomaticRenderFailure: onAutomaticRenderFailure)
         } else {
-            let viewSettings = settingsCoordinator.settings.viewerEditorTerminal
             controller = FileInspectorWindowController(url: url, orderedFileURLs: orderedFileURLs,
                                                        commandDispatcher: commandDispatcher,
                                                        wordWrap: viewSettings.inspectorWordWrap,
                                                        fontSize: CGFloat(viewSettings.inspectorFontSize),
+                                                       markdownImagePolicy: viewSettings.markdownImagePolicy,
+                                                       syntaxHighlightingEnabled: viewSettings.syntaxHighlightingEnabled,
                                                        initialFormat: format,
                                                        selectionIsFromAutomation: !request.allowsExternal,
                                                        onAutomaticRenderFailure: onAutomaticRenderFailure)
@@ -1537,6 +1592,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private(set) lazy var textEditors = TextEditorCoordinator(actions: .init(
         fontSize: { [unowned self] in CGFloat(self.settingsCoordinator.settings.viewerEditorTerminal.inspectorFontSize) },
         wordWrap: { [unowned self] in self.settingsCoordinator.settings.viewerEditorTerminal.inspectorWordWrap },
+        markdownImagePolicy: { [unowned self] in self.settingsCoordinator.settings.viewerEditorTerminal.markdownImagePolicy },
+        syntaxHighlightingEnabled: { [unowned self] in self.settingsCoordinator.settings.viewerEditorTerminal.syntaxHighlightingEnabled },
         externalEditorConfigured: { [unowned self] in
             self.fileOpenRequest?.allowsExternal == true && self.builtInEdit?.externalApplication != nil
         },
@@ -2907,7 +2964,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         window.toolbarStyle = theme.usesNativeStyle ? .unified : .automatic
         window.titlebarSeparatorStyle = theme.usesGlass ? .none : .automatic
         workspaceController.applyTheme(appearance)
+        applyApplicationIcon()
         refreshWorkspaceThemeMenu()
+    }
+
+    private func applyApplicationIcon() {
+        let style = settingsCoordinator.settings.panels.appIcon
+        if style == .metal {
+            NSApplication.shared.applicationIconImage = nil
+            NSApplication.shared.dockTile.display()
+            return
+        }
+        let app = NSApplication.shared
+        let effective = app.appearance ?? app.effectiveAppearance
+        let isDark = effective.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        if let image = NSImage(named: style.assetName(isDarkAppearance: isDark)) {
+            app.applicationIconImage = image
+            app.dockTile.display()
+        }
     }
 
     private func refreshWorkspaceThemeMenu() {

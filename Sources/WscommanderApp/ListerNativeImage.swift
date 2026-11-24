@@ -44,10 +44,17 @@ actor ListerImageDecoder {
         try Task.checkCancellation()
         guard reader.fileSize <= Self.maximumFileSize else { throw DecodeError.tooLarge }
         let data = try reader.read(offset: 0, count: Int(reader.fileSize))
+        guard data.count == reader.fileSize else { throw DecodeError.unreadable }
+        return try decode(data: data)
+    }
+
+    func decode(data: Data, maxBytes: Int = ListerImageDecoder.maximumFileSize,
+                maxPreviewSide: Int = ListerImageDecoder.maximumPreviewSide) throws -> ListerDecodedImage {
         try Task.checkCancellation()
+        guard data.count <= maxBytes else { throw DecodeError.tooLarge }
+        let boundedSide = min(Self.maximumPreviewSide, max(1, maxPreviewSide))
         let sourceOptions = [kCGImageSourceShouldCache: false] as CFDictionary
-        guard data.count == reader.fileSize,
-              let source = CGImageSourceCreateWithData(data as CFData, sourceOptions),
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions),
               let type = CGImageSourceGetType(source), Self.rasterTypes.contains(type as String) else {
             throw DecodeError.unreadable
         }
@@ -62,13 +69,13 @@ actor ListerImageDecoder {
         let thumbnailOptions: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: min(Self.maximumPreviewSide, max(width, height)),
+            kCGImageSourceThumbnailMaxPixelSize: min(boundedSide, max(width, height)),
             kCGImageSourceShouldCacheImmediately: true
         ]
         guard let pixels = CGImageSourceCreateThumbnailAtIndex(source, index, thumbnailOptions as CFDictionary),
               CGImageSourceGetStatusAtIndex(source, index) == .statusComplete,
-              (1...Self.maximumPreviewSide).contains(pixels.width),
-              (1...Self.maximumPreviewSide).contains(pixels.height),
+              (1...boundedSide).contains(pixels.width),
+              (1...boundedSide).contains(pixels.height),
               pixels.bytesPerRow <= (128 * 1024 * 1024) / pixels.height else { throw DecodeError.unreadable }
         try Task.checkCancellation()
         let orientation = properties[kCGImagePropertyOrientation] as? UInt32 ?? 1

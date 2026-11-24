@@ -18,6 +18,7 @@ struct PanePresentationSnapshot {
     let rowHeight: CGFloat
     var columnLayouts = PaneColumnLayouts()
     let metadataValue: (PaneEntry, PaneColumn) -> String
+    var locationValue: (PaneEntry) -> PaneEntryLocationDisplay = { _ in PaneEntryLocationDisplay(text: "", toolTip: nil) }
 
     var columnLayout: PaneColumnLayout {
         columnLayouts.layout(for: location, migrationColumns: settings.columns(forPaneID: paneID))
@@ -228,7 +229,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             return
         }
         let supported = PaneColumn.available(in: snapshot.location)
-        metadataColumns = Set(layout.visibleColumns).intersection(supported).subtracting([.name, .extension, .size, .modified])
+        metadataColumns = Set(layout.visibleColumns).intersection(supported).subtracting([.name, .extension, .size, .modified, .location])
         for (index, preference) in layout.columns.enumerated() {
             let paneColumn = preference.id
             let identifier = NSUserInterfaceItemIdentifier(paneColumn.rawValue)
@@ -240,12 +241,13 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             } else {
                 column = NSTableColumn(identifier: identifier)
                 column.headerCell = makeHeader(title: paneColumn.title, theme: snapshot.settings.theme)
-                column.minWidth = paneColumn == .name ? 110 : 45
+                column.minWidth = paneColumn == .name ? 110 : (paneColumn == .location ? 80 : 45)
                 column.isHidden = true
                 tableView.addTableColumn(column)
             }
             let standardWidth: CGFloat = switch paneColumn {
             case .name: 180
+            case .location: 160
             case .modified, .created, .accessed, .dateAdded: 130
             case .attributes, .permissions, .finderTags, .dimensions, .duration: 95
             default: 70
@@ -465,6 +467,11 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         case "attributes":
             cell.textField?.stringValue = entry.attributes ?? ""
             cell.textField?.font = monospacedRowFont
+        case "location":
+            let info = snapshot.locationValue(entry)
+            cell.textField?.stringValue = info.text
+            cell.toolTip = info.toolTip
+            cell.textField?.font = regularRowFont
         default:
             if let column = PaneColumn(rawValue: columnID.rawValue) {
                 let value = snapshot.metadataValue(entry, column)

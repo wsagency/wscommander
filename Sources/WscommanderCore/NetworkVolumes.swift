@@ -123,7 +123,17 @@ public struct MountedVolume: Sendable {
     public let isBrowsable: Bool
     public let availableCapacity: Int64?
     public let networkVolume: NetworkVolumeInfo?
-    let networkLabel: String?
+    public let networkLabel: String?
+
+    public init(url: URL, isLocal: Bool, isBrowsable: Bool, availableCapacity: Int64?,
+                networkVolume: NetworkVolumeInfo?, networkLabel: String?) {
+        self.url = url
+        self.isLocal = isLocal
+        self.isBrowsable = isBrowsable
+        self.availableCapacity = availableCapacity
+        self.networkVolume = networkVolume
+        self.networkLabel = networkLabel
+    }
 
     public static func containing(_ url: URL, among volumes: [Self]) -> Self? {
         let path = url.standardizedFileURL.path

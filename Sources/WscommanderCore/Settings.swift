@@ -156,7 +156,7 @@ public enum UbiquitousContainerPath {
 }
 public enum PaneColumn: String, Codable, Sendable, CaseIterable, Hashable {
 
-    case name, `extension`, size, modified, created, accessed, dateAdded, kind, attributes, permissions
+    case name, `extension`, size, modified, attributes, location, created, accessed, dateAdded, kind, permissions
     case owner, group, finderTags, dimensions, duration, version, itemCount, iCloudStatus
 
     public var title: String {
@@ -170,6 +170,7 @@ public enum PaneColumn: String, Codable, Sendable, CaseIterable, Hashable {
         case .dateAdded: String(localized: "Date added")
         case .kind: String(localized: "Kind")
         case .attributes: String(localized: "Attributes")
+        case .location: String(localized: "Location")
         case .permissions: String(localized: "Permissions")
         case .owner: String(localized: "Owner")
         case .group: String(localized: "Group")
@@ -186,7 +187,27 @@ public enum PaneColumn: String, Codable, Sendable, CaseIterable, Hashable {
     public static func available(in location: PaneLocation) -> Set<Self> {
         switch location {
         case .local: Set(allCases)
-        case .archive, .remote: [.name, .extension, .size, .modified, .attributes]
+        case .archive, .remote: [.name, .extension, .size, .modified, .attributes, .location]
+        }
+    }
+}
+
+public enum AppIconStyle: String, Codable, CaseIterable, Sendable {
+    case metal
+    case glassAuto
+    case glassWhite
+    case glassDark
+    case glassRed
+    case glassBlue
+
+    public func assetName(isDarkAppearance: Bool) -> String {
+        switch self {
+        case .metal: "AppIconMetal"
+        case .glassAuto: isDarkAppearance ? "AppIconGlassDark" : "AppIconGlassWhite"
+        case .glassWhite: "AppIconGlassWhite"
+        case .glassDark: "AppIconGlassDark"
+        case .glassRed: "AppIconGlassRed"
+        case .glassBlue: "AppIconGlassBlue"
         }
     }
 }
@@ -270,6 +291,7 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     public var sortCaseSensitive: Bool
     public var leftColumns: [PaneColumn]
     public var rightColumns: [PaneColumn]
+    public var appIcon: AppIconStyle
     public private(set) var themeSelection: WorkspaceThemeSelection
     public private(set) var customThemes: [CustomWorkspaceTheme] = []
 
@@ -295,7 +317,8 @@ public struct PanelSettings: Codable, Equatable, Sendable {
                 directoriesFirst: Bool = true, sortCaseSensitive: Bool = false,
                 leftColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes],
                 rightColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes],
-                theme: WorkspaceTheme = .original) {
+                theme: WorkspaceTheme = .original,
+                appIcon: AppIconStyle = .metal) {
         self.fontName = fontName
         self.fontSize = fontSize
         self.rowDensity = rowDensity
@@ -306,6 +329,7 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         self.sortCaseSensitive = sortCaseSensitive
         self.leftColumns = Self.normalized(leftColumns)
         self.rightColumns = Self.normalized(rightColumns)
+        self.appIcon = appIcon
         themeSelection = .builtIn(theme)
     }
 
@@ -342,12 +366,13 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case fontName, fontSize, rowDensity, dateFormat, sizeFormat, iconsEnabled
         case directoriesFirst, sortCaseSensitive, leftColumns, rightColumns, theme
-        case customThemes, selectedCustomThemeID
+        case appIcon, customThemes, selectedCustomThemeID
     }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         let theme = try values.decodeIfPresent(String.self, forKey: .theme).flatMap(WorkspaceTheme.init(rawValue:))
+        let appIcon = try values.decodeIfPresent(AppIconStyle.self, forKey: .appIcon) ?? .metal
         self.init(fontName: try values.decodeIfPresent(String.self, forKey: .fontName) ?? "system",
                   fontSize: try values.decodeIfPresent(Double.self, forKey: .fontSize) ?? 12,
                   rowDensity: try values.decodeIfPresent(RowDensity.self, forKey: .rowDensity) ?? .regular,
@@ -358,7 +383,8 @@ public struct PanelSettings: Codable, Equatable, Sendable {
                   sortCaseSensitive: try values.decodeIfPresent(Bool.self, forKey: .sortCaseSensitive) ?? false,
                   leftColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .leftColumns) ?? [.name, .extension, .size, .modified, .attributes],
                   rightColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .rightColumns) ?? [.name, .extension, .size, .modified, .attributes],
-                  theme: theme ?? .original)
+                  theme: theme ?? .original,
+                  appIcon: appIcon)
         if var presets = try? values.nestedUnkeyedContainer(forKey: .customThemes) {
             var ids = Set<UUID>()
             var names = Set<String>()
@@ -391,6 +417,7 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         try values.encode(rightColumns, forKey: .rightColumns)
         // Keep the built-in ID readable by releases that predate custom themes.
         try values.encode(theme, forKey: .theme)
+        try values.encode(appIcon, forKey: .appIcon)
         if !customThemes.isEmpty { try values.encode(customThemes, forKey: .customThemes) }
         if case .custom(let id) = themeSelection { try values.encode(id, forKey: .selectedCustomThemeID) }
     }
@@ -478,6 +505,9 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
     public var viewerReadOnlyFallback: ReadOnlyFileView?
     /// A nil editor fallback uses the built-in editor and its existing failure dialogs.
     public var editorReadOnlyFallback: ReadOnlyFileView?
+    public var markdownLoadLocalImages: Bool
+    public var markdownLoadRemoteImages: Bool
+    public var syntaxHighlightingEnabled: Bool
 
     public init(inspectorBehavior: InspectorBehavior = .internalLister,
                 externalViewerBundleIdentifier: String? = nil,
@@ -488,7 +518,9 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
                 externalViewerApplicationPath: String? = nil, editorApplicationPath: String? = nil,
                 extensionOverrides: [String: FileExtensionOverride] = [:],
                 externalViewerFallback: FileOpenApplication? = nil,
-                viewerReadOnlyFallback: ReadOnlyFileView? = nil, editorReadOnlyFallback: ReadOnlyFileView? = nil) {
+                viewerReadOnlyFallback: ReadOnlyFileView? = nil, editorReadOnlyFallback: ReadOnlyFileView? = nil,
+                markdownLoadLocalImages: Bool = true, markdownLoadRemoteImages: Bool = true,
+                syntaxHighlightingEnabled: Bool = true) {
         self.inspectorBehavior = inspectorBehavior
         self.externalViewerBundleIdentifier = externalViewerBundleIdentifier
         self.externalViewerApplicationPath = externalViewerApplicationPath
@@ -501,12 +533,19 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
         self.externalViewerFallback = externalViewerFallback
         self.viewerReadOnlyFallback = viewerReadOnlyFallback
         self.editorReadOnlyFallback = editorReadOnlyFallback
+        self.markdownLoadLocalImages = markdownLoadLocalImages
+        self.markdownLoadRemoteImages = markdownLoadRemoteImages
+        self.syntaxHighlightingEnabled = syntaxHighlightingEnabled
         self.extensionOverrides = [:]
         for key in extensionOverrides.keys.sorted() {
             guard let ext = Self.normalizedExtension(key), let rule = extensionOverrides[key],
                   rule.viewer != nil || rule.editor != nil else { continue }
             if ext == key || self.extensionOverrides[ext] == nil { self.extensionOverrides[ext] = rule }
         }
+    }
+
+    public var markdownImagePolicy: MarkdownImagePolicy {
+        MarkdownImagePolicy(loadLocalImages: markdownLoadLocalImages, loadRemoteImages: markdownLoadRemoteImages)
     }
 
     public var configuredViewerApplication: FileOpenApplication? {
@@ -581,6 +620,7 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
         case terminalBundleIdentifier, inspectorWordWrap, inspectorFontSize
         case externalViewerApplicationPath, editorApplicationPath, extensionOverrides
         case externalViewerFallback, viewerReadOnlyFallback, editorReadOnlyFallback
+        case markdownLoadLocalImages, markdownLoadRemoteImages, syntaxHighlightingEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -599,7 +639,10 @@ public struct ViewerEditorTerminalSettings: Codable, Equatable, Sendable {
                   extensionOverrides: try values.decodeIfPresent([String: FileExtensionOverride].self, forKey: .extensionOverrides) ?? [:],
                   externalViewerFallback: try values.decodeIfPresent(FileOpenApplication.self, forKey: .externalViewerFallback),
                   viewerReadOnlyFallback: try values.decodeIfPresent(ReadOnlyFileView.self, forKey: .viewerReadOnlyFallback),
-                  editorReadOnlyFallback: try values.decodeIfPresent(ReadOnlyFileView.self, forKey: .editorReadOnlyFallback))
+                  editorReadOnlyFallback: try values.decodeIfPresent(ReadOnlyFileView.self, forKey: .editorReadOnlyFallback),
+                  markdownLoadLocalImages: try values.decodeIfPresent(Bool.self, forKey: .markdownLoadLocalImages) ?? true,
+                  markdownLoadRemoteImages: try values.decodeIfPresent(Bool.self, forKey: .markdownLoadRemoteImages) ?? true,
+                  syntaxHighlightingEnabled: try values.decodeIfPresent(Bool.self, forKey: .syntaxHighlightingEnabled) ?? true)
     }
 }
 
@@ -644,12 +687,27 @@ public struct KeyboardSettings: Codable, Equatable, Sendable {
     public var preset: KeyBindingPreset
     public var bindings: [CommandID: [KeyBinding]]
     public var recentCommands: [CommandID]
+    public var automaticStandardFunctionKeys: Bool
 
     public init(preset: KeyBindingPreset = .totalCommander,
-                bindings: [CommandID: [KeyBinding]] = [:], recentCommands: [CommandID] = []) {
+                bindings: [CommandID: [KeyBinding]] = [:], recentCommands: [CommandID] = [],
+                automaticStandardFunctionKeys: Bool = true) {
         self.preset = preset
         self.bindings = bindings
         self.recentCommands = recentCommands
+        self.automaticStandardFunctionKeys = automaticStandardFunctionKeys
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case preset, bindings, recentCommands, automaticStandardFunctionKeys
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(preset: try values.decode(KeyBindingPreset.self, forKey: .preset),
+                  bindings: try values.decode([CommandID: [KeyBinding]].self, forKey: .bindings),
+                  recentCommands: try values.decode([CommandID].self, forKey: .recentCommands),
+                  automaticStandardFunctionKeys: try values.decodeIfPresent(Bool.self, forKey: .automaticStandardFunctionKeys) ?? true)
     }
 }
 
@@ -736,6 +794,12 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
             }
             result.panels.theme = value
             changedKey = .workspaceTheme
+        case .setAutomaticStandardFunctionKeys(let value):
+            guard result.keyboard.automaticStandardFunctionKeys != value else {
+                return SettingsChange(settings: self, revision: revision, changedKeys: [])
+            }
+            result.keyboard.automaticStandardFunctionKeys = value
+            changedKey = .automaticFunctionKeys
         }
         guard result != self else { return SettingsChange(settings: self, revision: revision, changedKeys: []) }
         return SettingsChange(settings: result, revision: SettingsRevision(revision.rawValue + 1), changedKeys: [changedKey])
@@ -749,6 +813,7 @@ public enum SettingsMutation: Sendable {
     case setKeyboardPreset(KeyBindingPreset)
     case setBindings([CommandID: [KeyBinding]])
     case setWorkspaceTheme(WorkspaceTheme)
+    case setAutomaticStandardFunctionKeys(Bool)
 }
 
 public enum SettingsChangedKey: String, Hashable, Sendable {
@@ -756,6 +821,7 @@ public enum SettingsChangedKey: String, Hashable, Sendable {
     case keyboardPreset
     case keyBindings
     case recentCommands
+    case automaticFunctionKeys
     case startupLocations
     case confirmations
     case quickSearchMode

@@ -52,20 +52,31 @@ enum Finish: String, CaseIterable {
 
 let repoRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
 let arguments = Array(CommandLine.arguments.dropFirst())
-guard arguments.count <= 2, let finish = Finish(rawValue: arguments.dropFirst().first ?? Finish.metal.rawValue) else {
-    let finishes = Finish.allCases.map(\.rawValue).joined(separator: " | ")
-    fputs("swift Scripts/generate-app-icon.swift [output directory [\(finishes)]]\n", stderr)
-    exit(64)
+let embedVariants = arguments == ["--embed-variants"]
+let selectedFinish: Finish
+let outputDirectory: URL?
+if embedVariants {
+    selectedFinish = .metal
+    outputDirectory = nil
+} else {
+    guard arguments.count <= 2, let parsed = Finish(rawValue: arguments.dropFirst().first ?? Finish.metal.rawValue) else {
+        let finishes = Finish.allCases.map(\.rawValue).joined(separator: " | ")
+        fputs("swift Scripts/generate-app-icon.swift [--embed-variants | [output directory [\(finishes)]]]\n", stderr)
+        exit(64)
+    }
+    selectedFinish = parsed
+    outputDirectory = arguments.first.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        ?? repoRoot.appendingPathComponent("Sources/WscommanderApp/Assets.xcassets/AppIcon.appiconset")
 }
-let outputDirectory = arguments.first.map { URL(fileURLWithPath: $0, isDirectory: true) }
-    ?? repoRoot.appendingPathComponent("Sources/WscommanderApp/Assets.xcassets/AppIcon.appiconset")
 
-let palette = finish.palette
-let signFilename = palette.lightSurface ? "ws-agency-sign.png" : "ws-agency-sign-white.png"
-let signURL = repoRoot.appendingPathComponent("Scripts").appendingPathComponent(signFilename)
-guard let source = CGImageSourceCreateWithURL(signURL as CFURL, nil),
-      let sign = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
-    throw CocoaError(.fileReadCorruptFile, userInfo: [NSURLErrorKey: signURL])
+func signImage(for finish: Finish) throws -> CGImage {
+    let signFilename = finish.palette.lightSurface ? "ws-agency-sign.png" : "ws-agency-sign-white.png"
+    let signURL = repoRoot.appendingPathComponent("Scripts").appendingPathComponent(signFilename)
+    guard let source = CGImageSourceCreateWithURL(signURL as CFURL, nil),
+          let sign = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
+        throw CocoaError(.fileReadCorruptFile, userInfo: [NSURLErrorKey: signURL])
+    }
+    return sign
 }
 
 func color(_ hex: UInt32, alpha: CGFloat = 1) -> CGColor {
@@ -126,7 +137,8 @@ func drawGlassReflections(_ context: CGContext, on face: CGRect, tint: UInt32) {
 }
 
 /// Draws the icon on a 1024-unit canvas scaled to the asset's pixel size.
-func render(pixels: Int) -> CGImage {
+func render(pixels: Int, finish: Finish, sign: CGImage) -> CGImage {
+    let palette = finish.palette
     let context = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
                             space: CGColorSpace(name: CGColorSpace.sRGB)!,
                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -217,21 +229,56 @@ func writePNG(_ image: CGImage, to url: URL) throws {
     guard CGImageDestinationFinalize(destination) else { throw CocoaError(.fileWriteUnknown) }
 }
 
-try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
-var images: [[String: String]] = []
-for points in [16, 32, 128, 256, 512] {
-    for scale in [1, 2] {
-        let pixels = points * scale
-        let filename = "icon_\(points)x\(points)\(scale == 2 ? "@2x" : "").png"
-        try writePNG(render(pixels: pixels), to: outputDirectory.appendingPathComponent(filename))
-        images.append(["filename": filename, "idiom": "mac", "scale": "\(scale)x", "size": "\(points)x\(points)"])
+func writeCatalogJSON(_ object: [String: Any], to url: URL) throws {
+    let json = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+    try json.write(to: url)
+}
+
+func imageSetName(for finish: Finish) -> String {
+    switch finish {
+    case .metal: "AppIconMetal.imageset"
+    case .glassWhite: "AppIconGlassWhite.imageset"
+    case .glassDark: "AppIconGlassDark.imageset"
+    case .glassRed: "AppIconGlassRed.imageset"
+    case .glassBlue: "AppIconGlassBlue.imageset"
     }
 }
-let contents: [String: Any] = ["images": images, "info": ["author": "xcode", "version": 1]]
-let json = try JSONSerialization.data(withJSONObject: contents, options: [.prettyPrinted, .sortedKeys])
-try json.write(to: outputDirectory.appendingPathComponent("Contents.json"))
-let catalogContents = outputDirectory.deletingLastPathComponent().appendingPathComponent("Contents.json")
-if !FileManager.default.fileExists(atPath: catalogContents.path) {
-    try #"{"info":{"author":"xcode","version":1}}"#.write(to: catalogContents, atomically: true, encoding: .utf8)
+
+if embedVariants {
+    let catalogDir = repoRoot.appendingPathComponent("Sources/WscommanderApp/Assets.xcassets", isDirectory: true)
+    try FileManager.default.createDirectory(at: catalogDir, withIntermediateDirectories: true)
+    for finish in Finish.allCases {
+        let sign = try signImage(for: finish)
+        let setDir = catalogDir.appendingPathComponent(imageSetName(for: finish), isDirectory: true)
+        try FileManager.default.createDirectory(at: setDir, withIntermediateDirectories: true)
+        try writePNG(render(pixels: 512, finish: finish, sign: sign), to: setDir.appendingPathComponent("icon_512.png"))
+        try writePNG(render(pixels: 1024, finish: finish, sign: sign), to: setDir.appendingPathComponent("icon_1024.png"))
+        let images: [[String: String]] = [
+            ["filename": "icon_512.png", "idiom": "mac", "scale": "1x"],
+            ["filename": "icon_1024.png", "idiom": "mac", "scale": "2x"]
+        ]
+        try writeCatalogJSON(["images": images, "info": ["author": "xcode", "version": 1]],
+                             to: setDir.appendingPathComponent("Contents.json"))
+        print("Wrote \(imageSetName(for: finish)) to \(setDir.path)")
+    }
+} else if let outputDirectory {
+    let sign = try signImage(for: selectedFinish)
+    try FileManager.default.createDirectory(at: outputDirectory, withIntermediateDirectories: true)
+    var images: [[String: String]] = []
+    for points in [16, 32, 128, 256, 512] {
+        for scale in [1, 2] {
+            let pixels = points * scale
+            let filename = "icon_\(points)x\(points)\(scale == 2 ? "@2x" : "").png"
+            try writePNG(render(pixels: pixels, finish: selectedFinish, sign: sign),
+                         to: outputDirectory.appendingPathComponent(filename))
+            images.append(["filename": filename, "idiom": "mac", "scale": "\(scale)x", "size": "\(points)x\(points)"])
+        }
+    }
+    try writeCatalogJSON(["images": images, "info": ["author": "xcode", "version": 1]],
+                         to: outputDirectory.appendingPathComponent("Contents.json"))
+    let catalogContents = outputDirectory.deletingLastPathComponent().appendingPathComponent("Contents.json")
+    if !FileManager.default.fileExists(atPath: catalogContents.path) {
+        try #"{"info":{"author":"xcode","version":1}}"#.write(to: catalogContents, atomically: true, encoding: .utf8)
+    }
+    print("Wrote \(images.count) \(selectedFinish.rawValue) icon images to \(outputDirectory.path)")
 }
-print("Wrote \(images.count) \(finish.rawValue) icon images to \(outputDirectory.path)")

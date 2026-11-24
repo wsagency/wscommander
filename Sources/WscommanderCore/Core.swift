@@ -2,13 +2,13 @@ import Foundation
 import Darwin
 
 public enum SortColumn: String, Codable, Equatable, Sendable, CaseIterable {
-    case name, `extension`, size, date, attributes, created, accessed, dateAdded, kind, permissions
+    case name, `extension`, size, date, attributes, location, created, accessed, dateAdded, kind, permissions
     case owner, group, finderTags, dimensions, duration, version, itemCount, iCloudStatus
 }
 
 public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
     case nameAscending, nameDescending, extensionAscending, extensionDescending, sizeAscending, sizeDescending
-    case dateAscending, dateDescending, attributesAscending, attributesDescending
+    case dateAscending, dateDescending, attributesAscending, attributesDescending, locationAscending, locationDescending
     case createdAscending, createdDescending, accessedAscending, accessedDescending, dateAddedAscending, dateAddedDescending
     case kindAscending, kindDescending, permissionsAscending, permissionsDescending, ownerAscending, ownerDescending
     case groupAscending, groupDescending, finderTagsAscending, finderTagsDescending, dimensionsAscending, dimensionsDescending
@@ -18,9 +18,9 @@ public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
     public var ascending: Bool {
         switch self {
         case .nameAscending, .extensionAscending, .sizeAscending, .dateAscending, .attributesAscending,
-             .createdAscending, .accessedAscending, .dateAddedAscending, .kindAscending, .permissionsAscending,
-             .ownerAscending, .groupAscending, .finderTagsAscending, .dimensionsAscending, .durationAscending,
-             .versionAscending, .itemCountAscending, .iCloudStatusAscending: true
+             .locationAscending, .createdAscending, .accessedAscending, .dateAddedAscending, .kindAscending,
+             .permissionsAscending, .ownerAscending, .groupAscending, .finderTagsAscending, .dimensionsAscending,
+             .durationAscending, .versionAscending, .itemCountAscending, .iCloudStatusAscending: true
         default: false
         }
     }
@@ -32,6 +32,7 @@ public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
         case .sizeAscending, .sizeDescending: .size
         case .dateAscending, .dateDescending: .date
         case .attributesAscending, .attributesDescending: .attributes
+        case .locationAscending, .locationDescending: .location
         case .createdAscending, .createdDescending: .created
         case .accessedAscending, .accessedDescending: .accessed
         case .dateAddedAscending, .dateAddedDescending: .dateAdded
@@ -59,6 +60,8 @@ public enum DirectorySort: String, Codable, Equatable, Sendable, CaseIterable {
         case (.date, false): .dateDescending
         case (.attributes, true): .attributesAscending
         case (.attributes, false): .attributesDescending
+        case (.location, true): .locationAscending
+        case (.location, false): .locationDescending
         case (.created, true): .createdAscending
         case (.created, false): .createdDescending
         case (.accessed, true): .accessedAscending

@@ -251,6 +251,11 @@ final class NetworkVolumesWindowController: NSWindowController, NSWindowDelegate
         if browsing { browseNearby(sender) }
     }
 
+    func startBrowsingIfNeeded() {
+        guard !browsing else { return }
+        browseNearby(nil)
+    }
+
     @objc private func browseNearby(_ sender: Any?) {
         browsing = true
         discoveryGeneration += 1

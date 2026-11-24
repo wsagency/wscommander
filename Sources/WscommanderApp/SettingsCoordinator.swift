@@ -115,7 +115,7 @@ final class SettingsCoordinator {
     @discardableResult
     func resetToDefaults() throws -> SettingsChange {
         try replace(with: .default,
-                    changedKeys: [.showHiddenFiles, .keyboardPreset, .keyBindings, .recentCommands, .startupLocations,
+                    changedKeys: [.showHiddenFiles, .keyboardPreset, .keyBindings, .recentCommands, .automaticFunctionKeys, .startupLocations,
                                   .confirmations, .quickSearchMode, .paneColumnLayouts, .panels, .workspaceTheme, .operations, .viewerEditorTerminal,
                                   .remote, .logging, .automation])
     }

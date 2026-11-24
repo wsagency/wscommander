@@ -58,6 +58,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         addTab(String(localized: "Panels", comment: "Settings tab title."), id: "panels", controls: [
             workspaceThemeRow(),
             workspaceThemeButtons(),
+            choiceRow(String(localized: "App icon", comment: "Settings label for choosing the application icon finish."), id: "panels.appIcon", titles: [String(localized: "Brushed Metal (Default)", comment: "App icon finish option."), String(localized: "Glass (Auto Light/Dark)", comment: "App icon finish option matching light or dark appearance."), String(localized: "Glass White", comment: "App icon finish option."), String(localized: "Glass Dark", comment: "App icon finish option."), String(localized: "Glass Red", comment: "App icon finish option."), String(localized: "Glass Blue", comment: "App icon finish option.")], selected: appIconIndex(panels.appIcon)),
             textRow(String(localized: "Font family (system or installed PostScript name)", comment: "Settings label for pane font family."), id: "panels.fontName", value: panels.selectedCustomTheme?.fontName ?? panels.fontName, placeholder: "system"),
             numberRow(String(localized: "Font size", comment: "Settings label for pane font size."), id: "panels.fontSize", value: panels.selectedCustomTheme?.fontSize ?? panels.fontSize, min: 8, max: 32),
             choiceRow(String(localized: "Row density", comment: "Settings label for pane row density."), id: "panels.rowDensity", titles: [String(localized: "Compact", comment: "Pane row density."), String(localized: "Regular", comment: "Pane row density."), String(localized: "Comfortable", comment: "Pane row density.")], selected: densityIndex(settings.settings.panels.rowDensity)),
@@ -79,7 +80,10 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             checkbox(String(localized: "Confirm copy/move destination", comment: "Settings option to show the editable F5/F6 destination before transferring."), id: "operations.confirmTransferDestination", value: settings.settings.operations.confirmTransferDestination)
         ])
         addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: fileOpenSettings.makeRows() + [
-            textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal")
+            textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal"),
+            checkbox(String(localized: "Syntax highlighting in viewer and editor", comment: "Settings option to enable syntax highlighting in the Lister and built-in editor."), id: "viewer.syntaxHighlightingEnabled", value: settings.settings.viewerEditorTerminal.syntaxHighlightingEnabled),
+            checkbox(String(localized: "Load local images in Markdown preview", comment: "Settings option to load local raster images referenced by Markdown files."), id: "viewer.markdownLoadLocalImages", value: settings.settings.viewerEditorTerminal.markdownLoadLocalImages),
+            checkbox(String(localized: "Load external images in Markdown preview", comment: "Settings option to load remote HTTP/HTTPS raster images referenced by Markdown files."), id: "viewer.markdownLoadRemoteImages", value: settings.settings.viewerEditorTerminal.markdownLoadRemoteImages)
         ])
         addTab(String(localized: "Keyboard", comment: "Settings tab title."), id: "keyboard", controller: keyboardController)
         addTab(String(localized: "Remote", comment: "Settings tab title for remote connection preferences."), id: "remote", controls: [
@@ -183,7 +187,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             "general": String(localized: "startup locations hidden files confirmations destructive quick search filter select", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "panels": String(localized: "theme appearance colors font size density date icons directories sorting case sensitivity custom columns metadata Finder tags iCloud permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "operations": String(localized: "verify checksum clone trash permanent delete confirmation", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4 extension override fallback Preview text hex", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
+            "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4 extension override fallback Preview text hex markdown images syntax highlighting", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "keyboard": String(localized: "shortcut key binding preset command conflict", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "remote": String(localized: "TLS FTP SFTP connect read write timeout", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
             "automation": String(localized: "automation API MCP agent script socket audit log permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
@@ -459,6 +463,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "panels.rowDensity":
             updated.panels.rowDensity = [.compact, .regular, .comfortable][safeIndex(selectedIndex, count: 3)]
             changed = [.panels]
+        case "panels.appIcon":
+            updated.panels.appIcon = AppIconStyle.allCases[safeIndex(selectedIndex, count: AppIconStyle.allCases.count)]
+            changed = [.panels]
         case "panels.dateFormat":
             updated.panels.dateFormat = selectedIndex == 0 ? .locale : .iso8601
             changed = [.panels]
@@ -496,6 +503,15 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             let value = (sender as? NSTextField)?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !value.isEmpty else { showError(String(localized: "Terminal bundle ID cannot be empty.", comment: "Validation error for an empty terminal bundle identifier.")); return }
             updated.viewerEditorTerminal.terminalBundleIdentifier = value
+            changed = [.viewerEditorTerminal]
+        case "viewer.syntaxHighlightingEnabled":
+            updated.viewerEditorTerminal.syntaxHighlightingEnabled = isOn
+            changed = [.viewerEditorTerminal]
+        case "viewer.markdownLoadLocalImages":
+            updated.viewerEditorTerminal.markdownLoadLocalImages = isOn
+            changed = [.viewerEditorTerminal]
+        case "viewer.markdownLoadRemoteImages":
+            updated.viewerEditorTerminal.markdownLoadRemoteImages = isOn
             changed = [.viewerEditorTerminal]
         case "remote.tlsDefault":
             updated.remote.tlsDefault = selectedIndex == 0 ? .tls : .plainFTP
@@ -549,6 +565,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             case "panels.fontName": (control as? NSTextField)?.stringValue = value.panels.selectedCustomTheme?.fontName ?? value.panels.fontName
             case "panels.fontSize": (control as? NSTextField)?.doubleValue = value.panels.selectedCustomTheme?.fontSize ?? value.panels.fontSize
             case "panels.rowDensity": (control as? NSPopUpButton)?.selectItem(at: densityIndex(value.panels.rowDensity))
+            case "panels.appIcon": (control as? NSPopUpButton)?.selectItem(at: appIconIndex(value.panels.appIcon))
             case "panels.dateFormat": (control as? NSPopUpButton)?.selectItem(at: value.panels.dateFormat == .locale ? 0 : 1)
             case "panels.sizeFormat": (control as? NSPopUpButton)?.selectItem(at: sizeIndex(value.panels.sizeFormat))
             case "panels.iconsEnabled": (control as? NSButton)?.state = value.panels.iconsEnabled ? .on : .off
@@ -561,6 +578,9 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             case "operations.deleteConfirmationDefault": (control as? NSPopUpButton)?.selectItem(at: value.operations.deleteConfirmationDefault == .delete ? 0 : 1)
             case "operations.confirmTransferDestination": (control as? NSButton)?.state = value.operations.confirmTransferDestination ? .on : .off
             case "viewer.terminalBundleIdentifier": (control as? NSTextField)?.stringValue = value.viewerEditorTerminal.terminalBundleIdentifier
+            case "viewer.syntaxHighlightingEnabled": (control as? NSButton)?.state = value.viewerEditorTerminal.syntaxHighlightingEnabled ? .on : .off
+            case "viewer.markdownLoadLocalImages": (control as? NSButton)?.state = value.viewerEditorTerminal.markdownLoadLocalImages ? .on : .off
+            case "viewer.markdownLoadRemoteImages": (control as? NSButton)?.state = value.viewerEditorTerminal.markdownLoadRemoteImages ? .on : .off
             case "remote.tlsDefault": (control as? NSPopUpButton)?.selectItem(at: value.remote.tlsDefault == .tls ? 0 : 1)
             case "remote.connectTimeout": (control as? NSTextField)?.doubleValue = value.remote.connectTimeout
             case "remote.readTimeout": (control as? NSTextField)?.doubleValue = value.remote.readTimeout
@@ -634,6 +654,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     }
 
     private func safeIndex(_ index: Int, count: Int) -> Int { min(max(index, 0), count - 1) }
+    private func appIconIndex(_ value: AppIconStyle) -> Int { AppIconStyle.allCases.firstIndex(of: value) ?? 0 }
     private func densityIndex(_ value: RowDensity) -> Int { [.compact, .regular, .comfortable].firstIndex(of: value) ?? 1 }
     private func sizeIndex(_ value: FileSizeFormat) -> Int { [.bytes, .kilobytes, .megabytes, .dynamic].firstIndex(of: value) ?? 3 }
     private func logIndex(_ value: ApplicationLogLevel) -> Int { [.errors, .warnings, .information, .debug].firstIndex(of: value) ?? 1 }

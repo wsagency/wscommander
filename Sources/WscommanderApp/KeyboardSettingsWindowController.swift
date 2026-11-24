@@ -7,6 +7,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
     private let registry: CommandRegistry
     private let presetChoice = NSPopUpButton()
     private let filterField = NSSearchField()
+    private let automaticFunctionKeysCheckbox = NSButton(checkboxWithTitle: String(localized: "Use F1–F12 as standard function keys while active", comment: "Keyboard setting to temporarily enable standard F1-F12 function keys while WS Commander is focused."), target: nil, action: nil)
     private let table = NSTableView()
     private let status = NSTextField(wrappingLabelWithString: String(localized: "Changes are saved immediately.", comment: "Keyboard settings saved status."))
     private var commands: [CommandDefinition] = []
@@ -71,10 +72,17 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         controls.orientation = .horizontal
         controls.spacing = 12
         controls.translatesAutoresizingMaskIntoConstraints = false
+        automaticFunctionKeysCheckbox.target = self
+        automaticFunctionKeysCheckbox.action = #selector(automaticFunctionKeysChanged(_:))
+        automaticFunctionKeysCheckbox.setAccessibilityIdentifier("keyboard-automatic-function-keys")
+        automaticFunctionKeysCheckbox.setAccessibilityLabel(String(localized: "Use F1–F12 as standard function keys while active", comment: "Keyboard setting to temporarily enable standard F1-F12 function keys while WS Commander is focused."))
+        automaticFunctionKeysCheckbox.setAccessibilityHelp(String(localized: "Temporarily switches the top row to standard F1–F12 keys when WS Commander is active, and restores your macOS setting when switching away. Has no effect if standard function keys are already enabled in macOS.", comment: "Help text explaining automatic per-app standard function keys."))
+        automaticFunctionKeysCheckbox.translatesAutoresizingMaskIntoConstraints = false
         scroll.translatesAutoresizingMaskIntoConstraints = false
         status.translatesAutoresizingMaskIntoConstraints = false
         let root = NSView()
         root.addSubview(controls)
+        root.addSubview(automaticFunctionKeysCheckbox)
         root.addSubview(scroll)
         root.addSubview(status)
         NSLayoutConstraint.activate([
@@ -82,9 +90,12 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
             controls.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             controls.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
             presetChoice.widthAnchor.constraint(equalToConstant: 180),
+            automaticFunctionKeysCheckbox.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            automaticFunctionKeysCheckbox.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -14),
+            automaticFunctionKeysCheckbox.topAnchor.constraint(equalTo: controls.bottomAnchor, constant: 10),
             scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            scroll.topAnchor.constraint(equalTo: controls.bottomAnchor, constant: 12),
+            scroll.topAnchor.constraint(equalTo: automaticFunctionKeysCheckbox.bottomAnchor, constant: 10),
             status.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             status.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             status.topAnchor.constraint(equalTo: scroll.bottomAnchor, constant: 8),
@@ -92,7 +103,8 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         ])
         view = root
         presetChoice.nextKeyView = filterField
-        filterField.nextKeyView = table
+        filterField.nextKeyView = automaticFunctionKeysCheckbox
+        automaticFunctionKeysCheckbox.nextKeyView = table
         table.nextKeyView = presetChoice
     }
 
@@ -108,6 +120,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
 
     func refresh() {
         presetChoice.selectItem(at: settings.settings.keyboard.preset == .totalCommander ? 0 : 1)
+        automaticFunctionKeysCheckbox.state = settings.settings.keyboard.automaticStandardFunctionKeys ? .on : .off
         commands = registry.commands.filter { !$0.surfaces.isEmpty && !$0.isMenuGroup && !$0.isDynamicMenuEntry }
         table.reloadData()
         updateStatus()
@@ -261,6 +274,16 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
             _ = try settings.update(.setKeyboardPreset(preset))
             refresh()
         } catch { present(error); refresh() }
+    }
+
+    @objc private func automaticFunctionKeysChanged(_ sender: Any?) {
+        do {
+            _ = try settings.update(.setAutomaticStandardFunctionKeys(automaticFunctionKeysCheckbox.state == .on))
+            updateStatus()
+        } catch {
+            present(error)
+            refresh()
+        }
     }
 
     @objc private func filterChanged(_ sender: Any?) { table.reloadData() }

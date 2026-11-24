@@ -86,8 +86,11 @@ func runNetworkVolumesSmoke(home: URL) throws {
     try waitForSmokeCondition("The browser did not report its empty connected list.") {
         connectedStatus.stringValue == String(localized: "No connected network volumes or remote sessions.")
     }
-    try expect(connected.numberOfRows == 0 && nearby.numberOfRows == 0 && discovery.starts == 0,
-               "Mounts, saved profiles, or Bonjour results appeared before a connection or Browse Nearby.")
+    try waitForSmokeCondition("Opening Network Volumes did not auto-browse nearby servers.") {
+        discovery.starts == 1 && nearby.numberOfRows == 7
+    }
+    try expect(connected.numberOfRows == 0 && mountRequests.isEmpty,
+               "Mounts appeared or connections started automatically during Browse Nearby.")
     for command in ["pane.leftVolumeMenu", "pane.rightVolumeMenu", "net.connectServer", "net.disconnect", "remote.connect"] {
         try expect(AutomationCommandPolicy.policy(for: CommandID(command)) == .denied,
                    "Automation could invoke the network action \(command).")
@@ -99,7 +102,7 @@ func runNetworkVolumesSmoke(home: URL) throws {
                "A discovery failure did not offer a manual connection path.")
     discovery.isUnavailable = false
     try click("network-volumes-browse", in: browser)
-    try expect(discovery.starts == 2 && nearby.numberOfRows == 7 && mountRequests.isEmpty,
+    try expect(discovery.starts == 3 && nearby.numberOfRows == 7 && mountRequests.isEmpty,
                "Browsing did not list injected advertisements without starting a connection.")
     try select("Offline", column: "server", in: nearby)
     try click("network-volumes-connect", in: browser)

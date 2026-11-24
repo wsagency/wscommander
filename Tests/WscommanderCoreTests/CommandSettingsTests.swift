@@ -396,7 +396,7 @@ final class SettingsStoreTests: XCTestCase {
         let archive = PaneColumn.available(in: .archive(archiveURL: URL(fileURLWithPath: "/tmp/a.zip"), innerPath: ""))
         let remote = PaneColumn.available(in: .remote(profileID: "remote", path: "/"))
         XCTAssertEqual(local, Set(PaneColumn.allCases))
-        XCTAssertEqual(archive, [.name, .extension, .size, .modified, .attributes])
+        XCTAssertEqual(archive, [.name, .extension, .size, .modified, .attributes, .location])
         XCTAssertEqual(remote, archive)
     }
     func testUbiquitousStatusMappingUsesResourceValuesWithoutICloudAccess() {

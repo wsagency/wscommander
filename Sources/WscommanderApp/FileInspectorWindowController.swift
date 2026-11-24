@@ -45,6 +45,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var reportingAutomaticFailure = false
     private var inspectionTask: Task<Void, Never>?
     private var renderTask: Task<Void, Never>?
+    private var markdownImageTask: Task<Void, Never>?
     private var checksumTask: Task<ChecksumResult, Error>?
     private var verificationTask: Task<Bool, Error>?
     private var inspectionGeneration = UUID()
@@ -54,10 +55,13 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     private var hexCopyGeneration = UUID()
     private var checksumGeneration = UUID()
     private var checksumResult: ChecksumResult?
+    private var lastRenderedMarkdown: AttributedString?
     private var fileSummary = ""
     private var currentOffset: UInt64 = 0
     private var wordWrap = true
     private var fontSize: CGFloat = 12
+    private var markdownImagePolicy: MarkdownImagePolicy
+    private var syntaxHighlightingEnabled: Bool
     private var searchText = ""
     private var caseSensitive = false
     private var wholeWords = false
@@ -84,6 +88,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     /// from the failure callback hands fallback to the caller and dismisses this inspection.
     init(url: URL, orderedFileURLs: [URL] = [], commandDispatcher: CommandDispatcher,
          wordWrap: Bool = true, fontSize: CGFloat = 12,
+         markdownImagePolicy: MarkdownImagePolicy = .all,
+         syntaxHighlightingEnabled: Bool = true,
          initialFormat: ListerFormat? = nil, selectionIsFromAutomation: Bool = false,
          onAutomaticRenderFailure: ((URL) -> Bool)? = nil,
          onViewSettingsChanged: ((Bool, CGFloat) -> Void)? = nil) {
@@ -91,6 +97,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         self.commandDispatcher = commandDispatcher
         self.wordWrap = wordWrap
         self.fontSize = max(6, min(48, fontSize))
+        self.markdownImagePolicy = markdownImagePolicy
+        self.syntaxHighlightingEnabled = syntaxHighlightingEnabled
         self.onViewSettingsChanged = onViewSettingsChanged
         self.orderedFileURLs = orderedFileURLs.map(\.standardizedFileURL)
         if let index = self.orderedFileURLs.firstIndex(of: self.url) { siblingIndex = index }
@@ -379,6 +387,10 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         renderGeneration = UUID()
         renderTask?.cancel()
         renderTask = nil
+        markdownImageTask?.cancel()
+        markdownImageTask = nil
+        lastRenderedMarkdown = nil
+        NativeMarkdownPreview.cancelRender(in: markdownView)
         pageGeneration = UUID()
         cancelFind()
         webNavigation = nil
@@ -433,7 +445,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             } else {
                 onAutomaticRenderFailure = nil
                 showDocument(textView, horizontal: !wordWrap)
-                textView.string = file.text
+                applyTextContent(file.text)
                 fileInfo.stringValue += " · \(file.encoding.displayName)"
             }
         case .hex:
@@ -505,7 +517,16 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             switch result {
             case .success(let parsed):
                 self.onAutomaticRenderFailure = nil
-                NativeMarkdownPreview.display(parsed, in: self.markdownView, fontSize: self.fontSize)
+                self.lastRenderedMarkdown = parsed
+                let effectivePolicy: MarkdownImagePolicy = self.showsAutomationChosenFile ? .none : self.markdownImagePolicy
+                self.markdownImageTask = NativeMarkdownPreview.render(
+                    parsed,
+                    in: self.markdownView,
+                    fontSize: self.fontSize,
+                    documentURL: self.url,
+                    imagePolicy: effectivePolicy,
+                    syntaxHighlighting: self.syntaxHighlightingEnabled
+                )
                 let size = ByteCountFormatter.string(fromByteCount: Int64(reader.fileSize), countStyle: .file)
                 self.fileInfo.stringValue = String(localized: "Complete preview — \(size) (\(size) read)", comment: "Lister status with the full file size and number of bytes read.")
             case .failure(let error):
@@ -744,15 +765,67 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
     }
     func changeInspectorFontSize(by delta: CGFloat) {
         fontSize = max(6, min(48, fontSize + delta))
-        textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
-        hexTable.reloadData()
-        onViewSettingsChanged?(wordWrap, fontSize)
+        applyInspectorFontSize()
     }
     func resetInspectorFontSize() {
         fontSize = 12
-        textView.font = .monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        applyInspectorFontSize()
+    }
+    func applyViewerSettings(markdownImagePolicy: MarkdownImagePolicy, syntaxHighlightingEnabled: Bool) {
+        let imagePolicyChanged = self.markdownImagePolicy != markdownImagePolicy
+        let syntaxChanged = self.syntaxHighlightingEnabled != syntaxHighlightingEnabled
+        self.markdownImagePolicy = markdownImagePolicy
+        self.syntaxHighlightingEnabled = syntaxHighlightingEnabled
+        if displayedFormat == .text, syntaxChanged {
+            let selection = textView.selectedRange()
+            applyTextContent(textView.string, preservingSelection: selection)
+        } else if displayedFormat == .markdown, (imagePolicyChanged || syntaxChanged), let parsed = lastRenderedMarkdown {
+            markdownImageTask?.cancel()
+            let effectivePolicy: MarkdownImagePolicy = showsAutomationChosenFile ? .none : markdownImagePolicy
+            markdownImageTask = NativeMarkdownPreview.render(
+                parsed,
+                in: markdownView,
+                fontSize: fontSize,
+                documentURL: url,
+                imagePolicy: effectivePolicy,
+                syntaxHighlighting: syntaxHighlightingEnabled
+            )
+        }
+    }
+    private func applyInspectorFontSize() {
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        textView.font = font
+        if let storage = textView.textStorage, storage.length > 0 {
+            storage.addAttribute(.font, value: font, range: NSRange(location: 0, length: storage.length))
+        }
         hexTable.reloadData()
+        if displayedFormat == .markdown, let parsed = lastRenderedMarkdown {
+            markdownImageTask?.cancel()
+            let effectivePolicy: MarkdownImagePolicy = showsAutomationChosenFile ? .none : markdownImagePolicy
+            markdownImageTask = NativeMarkdownPreview.render(
+                parsed,
+                in: markdownView,
+                fontSize: fontSize,
+                documentURL: url,
+                imagePolicy: effectivePolicy,
+                syntaxHighlighting: syntaxHighlightingEnabled
+            )
+        }
         onViewSettingsChanged?(wordWrap, fontSize)
+    }
+    private func applyTextContent(_ text: String, preservingSelection: NSRange? = nil) {
+        let font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        let language: SyntaxLanguage? = (syntaxHighlightingEnabled && inspection?.decodesAsText == true)
+            ? SyntaxHighlighter.detect(for: url, textPrefix: String(text.prefix(512)))
+            : nil
+        let attributed = SyntaxHighlightStyler.attributedString(for: text, language: language, font: font)
+        textView.textStorage?.setAttributedString(attributed)
+        if let preservingSelection {
+            let maxLength = (textView.string as NSString).length
+            let loc = min(preservingSelection.location, maxLength)
+            let len = min(preservingSelection.length, max(0, maxLength - loc))
+            textView.setSelectedRange(NSRange(location: loc, length: len))
+        }
     }
     func reloadInspectorFile() {
         // A client's reload reads the file as it is now, which may no longer be what the user opened.
@@ -968,7 +1041,8 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
                         guard let self, self.pageGeneration == generation else { return }
                         self.currentOffset = offset
                         self.selectedSearchRange = matchRange
-                        self.textView.string = decoded.text.replacingOccurrences(of: "\0", with: "�")
+                        let pageText = decoded.text.replacingOccurrences(of: "\0", with: "\u{FFFD}")
+                        self.applyTextContent(pageText)
                         if let selectionText {
                             let selection = NSRange(location: 0, length: selectionText.utf16.count)
                             self.textView.setSelectedRange(selection)
