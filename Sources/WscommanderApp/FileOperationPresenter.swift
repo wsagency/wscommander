@@ -141,8 +141,8 @@ private struct TrackedFileOperations: FileOperations {
     ) async -> FileOperationReport {
         let interval = Self.signposter.beginInterval("File Operation")
         defer { Self.signposter.endInterval("File Operation", interval) }
-        // The queue holds this job's background claim for the entire call.
-        guard let id = admission.activeBackgroundID else {
+        // The queue holds this job's execution context (or FIFO claim) for the entire call.
+        guard let id = OperationExecutionContext.currentOperationID ?? admission.activeBackgroundID else {
             return await base.perform(operation, resolveConflict: resolveConflict, progress: progress)
         }
         onStart(id)
@@ -183,6 +183,10 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         var authority: OperationAuthority?
 
         var canPause: Bool { hasUnfinishedWork && !cancelRequested && phase != .foreground }
+        var canRunNow: Bool {
+            hasUnfinishedWork && !cancelRequested && !preparingSubmission
+                && state == .queued && phase != .foreground && phase != .finishingCurrentItem
+        }
         var canRemove: Bool { canPause && state == .queued && !hasStarted }
         var isActive: Bool { hasUnfinishedWork && state == .running && !cancelRequested }
     }
@@ -793,6 +797,14 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             text.setAccessibilityValueDescription(display.valueDescription)
         case "operation-name": text.stringValue = item.title
         case "operation-options":
+            let runNow = NSButton(title: String(localized: "Run Now"),
+                                  target: self, action: #selector(runQueuedOperationNow(_:)))
+            runNow.bezelStyle = .smallSquare
+            runNow.identifier = NSUserInterfaceItemIdentifier("\(item.id.uuidString):run-now")
+            runNow.setAccessibilityIdentifier("operation-\(item.id.uuidString)-run-now")
+            runNow.setAccessibilityLabel(runNow.title)
+            runNow.toolTip = String(localized: "Start this queued operation now in parallel")
+            runNow.isEnabled = !isTerminating && item.canRunNow
             let pause = NSButton(title: item.individuallyPaused ? String(localized: "Resume") : String(localized: "Pause"),
                                  target: self, action: #selector(toggleOperationPause(_:)))
             pause.bezelStyle = .smallSquare
@@ -816,7 +828,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             remove.setAccessibilityLabel(removeLabel)
             remove.toolTip = removeLabel
             remove.isEnabled = !isTerminating && item.canRemove
-            let stack = NSStackView(views: [pause, cancel, remove])
+            let stack = NSStackView(views: [runNow, pause, cancel, remove])
             stack.orientation = .horizontal
             stack.spacing = 3
             return stack
@@ -958,6 +970,41 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
         guard let button = sender as? NSButton,
               let raw = button.identifier?.rawValue.split(separator: ":").first else { return nil }
         return UUID(uuidString: String(raw))
+    }
+
+    @objc private func runQueuedOperationNow(_ sender: Any?) {
+        guard let id = operationID(from: sender) else { return }
+        runQueuedRowNow(id)
+    }
+
+    @discardableResult
+    private func runQueuedRowNow(_ id: UUID) -> Task<Bool, Never>? {
+        guard !isTerminating, let index = rows.firstIndex(where: { $0.id == id && $0.canRunNow }) else { return nil }
+        rows[index].individuallyPaused = false
+        updateQueueUI()
+        let usesPaneQueue = rows[index].usesPaneQueue
+        return enqueueSequencer.control(id) { [self] in
+            let outcome: OperationRunNowResult
+            if usesPaneQueue {
+                outcome = await paneQueue?.runNow(id) ?? .ineligible
+            } else {
+                outcome = await queue.runNow(id)
+            }
+            if outcome == .started {
+                if let rowIndex = rows.firstIndex(where: { $0.id == id }) {
+                    rows[rowIndex].result = nil
+                }
+            } else if outcome == .overlap {
+                let message = String(localized: "Cannot run in parallel while an active operation uses the same location or server.")
+                if let rowIndex = rows.firstIndex(where: { $0.id == id }) {
+                    rows[rowIndex].result = message
+                    selectedOperationID = id
+                }
+                announce(message, priority: .high)
+            }
+            await refreshQueueSnapshot()
+            return outcome == .started
+        }
     }
 
     @objc private func toggleOperationPause(_ sender: Any?) {
@@ -1130,7 +1177,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
     private func operationStarted(_ id: UUID) {
         if let index = rows.firstIndex(where: { $0.id == id && $0.hasUnfinishedWork }) {
             rows[index].hasStarted = true
-            rows[index].state = isQueuePaused ? .paused : .running
+            rows[index].state = .running
             announce(String(localized: "Operation started: \(rows[index].title)"))
         }
         updateQueueUI()
@@ -1252,9 +1299,9 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
 
     private func ensureOperationsPanel() {
         guard operationsPanel == nil else { return }
-        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 860, height: 470), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 950, height: 470), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = String(localized: "Operations")
-        panel.minSize = NSSize(width: 680, height: 340)
+        panel.minSize = NSSize(width: 770, height: 340)
         panel.isReleasedWhenClosed = false
         panel.delegate = self
 
@@ -1306,7 +1353,7 @@ final class FileOperationPresenter: NSObject, NSWindowDelegate, NSTableViewDataS
             ("operation-name", String(localized: "Operation"), 260.0),
             ("operation-state", String(localized: "State"), 135.0),
             ("operation-progress", String(localized: "Progress"), 215.0),
-            ("operation-options", String(localized: "Options"), 195.0)
+            ("operation-options", String(localized: "Options"), 280.0)
         ] {
             let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier(identifier))
             column.title = title

@@ -853,6 +853,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         let alert = NSAlert()
         alert.messageText = String(localized: "Find", comment: "Find alert title in the Lister.")
         let field = NSTextField(string: searchText)
+        field.widthAnchor.constraint(equalToConstant: 280).isActive = true
         let caseButton = NSButton(checkboxWithTitle: String(localized: "Case sensitive", comment: "Find option to match letter case."), target: nil, action: nil)
         caseButton.state = caseSensitive ? .on : .off
         let wordsButton = NSButton(checkboxWithTitle: String(localized: "Whole words", comment: "Find option to match whole words only."), target: nil, action: nil)
@@ -863,6 +864,11 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
         hexButton.state = hexSearch ? .on : .off
         let options = NSStackView(views: [field, caseButton, wordsButton, regexButton, hexButton])
         options.orientation = .vertical
+        options.alignment = .leading
+        options.spacing = 6
+        options.layoutSubtreeIfNeeded()
+        let fit = options.fittingSize
+        options.frame = NSRect(x: 0, y: 0, width: max(280, ceil(fit.width)), height: ceil(fit.height))
         alert.accessoryView = options
         alert.addButton(withTitle: String(localized: "Find Next", comment: "Find the next match in the Lister."))
         alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel finding text in the Lister."))
@@ -882,6 +888,7 @@ final class FileInspectorWindowController: NSWindowController, NSWindowDelegate,
             ? String(localized: "Go to Offset", comment: "Go to byte offset alert title in the Lister.")
             : String(localized: "Go to Line", comment: "Go to line alert title in the Lister.")
         let field = NSTextField(string: "")
+        field.frame = NSRect(x: 0, y: 0, width: 280, height: 24)
         field.placeholderString = isHexMode
             ? String(localized: "Byte offset (decimal or 0x hexadecimal)", comment: "Example input for a Lister byte offset.")
             : String(localized: "Line number", comment: "Example input for a Lister line number.")

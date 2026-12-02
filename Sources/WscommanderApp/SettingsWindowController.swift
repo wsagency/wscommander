@@ -365,25 +365,14 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         guard let location = columnLocation(paneID) else { return }
         let current = settings.settings
         let layout = current.paneColumnLayouts.layout(for: location, migrationColumns: current.panels.columns(forPaneID: paneID))
-        let available = PaneColumn.available(in: location)
-        let stack = NSStackView()
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 4
-        var choices: [(PaneColumn, NSButton)] = []
-        for column in PaneColumn.allCases where available.contains(column) {
-            let button = NSButton(checkboxWithTitle: column.title, target: nil, action: nil)
-            button.state = layout.visibleColumns.contains(column) ? .on : .off
-            button.isEnabled = column != .name
-            stack.addArrangedSubview(button)
-            choices.append((column, button))
-        }
+        let (accessory, choices) = makeColumnsAccessory(for: location, layout: layout)
         let alert = NSAlert()
         alert.messageText = String(localized: "Columns for \(location.displayString)", comment: "Settings dialog title with the folder or archive location.")
         alert.informativeText = String(localized: "Name is always shown. Column order can be changed by dragging headers.", comment: "Instructions for configuring pane columns.")
-        alert.accessoryView = stack
+        alert.accessoryView = accessory
         alert.addButton(withTitle: String(localized: "Save", comment: "Save selected pane columns."))
         alert.addButton(withTitle: String(localized: "Cancel"))
+        alert.layout()
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let visible = Set(choices.filter { $0.1.state == .on }.map(\.0))
         guard visible != Set(layout.visibleColumns) else { return }
@@ -394,6 +383,60 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             try settings.update(.setPaneColumnLayout(location, updated))
             status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
         } catch { showError(error.localizedDescription) }
+    }
+
+    private func makeColumnsAccessory(for location: PaneLocation,
+                                      layout: PaneColumnLayout) -> (NSView, [(PaneColumn, NSButton)]) {
+        let available = PaneColumn.available(in: location)
+        let availableColumns = PaneColumn.allCases.filter { available.contains($0) }
+        var choices: [(PaneColumn, NSButton)] = []
+        let checkboxes = availableColumns.map { column -> NSButton in
+            let button = NSButton(checkboxWithTitle: column.title, target: nil, action: nil)
+            button.state = layout.visibleColumns.contains(column) ? .on : .off
+            button.isEnabled = column != .name
+            choices.append((column, button))
+            return button
+        }
+
+        let contentStack: NSStackView
+        if checkboxes.count > 6 {
+            let split = (checkboxes.count + 1) / 2
+            let leftColumn = NSStackView(views: Array(checkboxes[..<split]))
+            leftColumn.orientation = .vertical
+            leftColumn.alignment = .leading
+            leftColumn.spacing = 6
+            let rightColumn = NSStackView(views: Array(checkboxes[split...]))
+            rightColumn.orientation = .vertical
+            rightColumn.alignment = .leading
+            rightColumn.spacing = 6
+            let row = NSStackView(views: [leftColumn, rightColumn])
+            row.orientation = .horizontal
+            row.alignment = .top
+            row.spacing = 24
+            contentStack = row
+        } else {
+            let stack = NSStackView(views: checkboxes)
+            stack.orientation = .vertical
+            stack.alignment = .leading
+            stack.spacing = 6
+            contentStack = stack
+        }
+
+        contentStack.translatesAutoresizingMaskIntoConstraints = false
+        let container = NSView()
+        container.addSubview(contentStack)
+        NSLayoutConstraint.activate([
+            contentStack.topAnchor.constraint(equalTo: container.topAnchor, constant: 4),
+            contentStack.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -4),
+            contentStack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            contentStack.trailingAnchor.constraint(equalTo: container.trailingAnchor)
+        ])
+        container.layoutSubtreeIfNeeded()
+        let fit = contentStack.fittingSize
+        container.frame = NSRect(x: 0, y: 0, width: max(300, ceil(fit.width)), height: ceil(fit.height) + 8)
+        container.layoutSubtreeIfNeeded()
+        container.setAccessibilityIdentifier("settings-columns-accessory")
+        return (container, choices)
     }
 
     private func row(_ title: String, control: NSControl) -> NSView {

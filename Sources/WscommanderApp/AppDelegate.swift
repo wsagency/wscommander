@@ -81,9 +81,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var quickViewActivePaneIndex: Int?
     private var quickViewUpdateWork: DispatchWorkItem?
     private weak var packCompressionChoice: NSPopUpButton?
+    private static let operationsToolbarIdleWidth: CGFloat = 32
+    private static let operationsToolbarActiveMinButtonWidth: CGFloat = 176
+    private static let operationsToolbarIndicatorSlotWidth: CGFloat = 16
     private weak var operationsToolbarButton: NSButton?
     private weak var operationsToolbarIndicator: OperationProgressIndicator?
     private weak var operationsToolbarContainer: NSStackView?
+    private var operationsToolbarButtonWidthConstraint: NSLayoutConstraint?
+    private var operationsToolbarActiveReservedWidth: CGFloat = 0
     private var operationsToolbarDefaultToolTip: String = ""
     var functionKeyModeBackend: any SystemFunctionKeyModeBackend = ProcessInfo.processInfo.environment["WSCOMMANDER_SMOKE_HOME"] == nil ? IOKitFunctionKeyModeBackend() : NoopFunctionKeyModeBackend()
     private(set) var functionKeyModeController: FunctionKeyModeController?
@@ -2119,6 +2124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let options = NSStackView(views: [sizes, contents])
         options.orientation = .vertical
         options.alignment = .leading
+        options.spacing = 6
+        options.layoutSubtreeIfNeeded()
+        let optionsFit = options.fittingSize
+        options.frame = NSRect(x: 0, y: 0, width: max(300, ceil(optionsFit.width)), height: ceil(optionsFit.height))
         let alert = NSAlert()
         alert.messageText = String(localized: "Compare Directories")
         alert.informativeText = String(localized: "Mark unique and newer files in both panes. Directory contents are not traversed.")
@@ -2208,6 +2217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         alert.addButton(withTitle: String(localized: "Cancel"))
         let name = NSTextField(string: String(localized: "Archive.zip", comment: "Suggested archive filename."))
         name.setAccessibilityIdentifier("pack-archive-name")
+        name.widthAnchor.constraint(equalToConstant: 340).isActive = true
         let formatChoice = NSPopUpButton()
         formatChoice.setAccessibilityIdentifier("pack-format")
         let formats: [ArchiveFormat] = [.zip, .tar, .tarGzip, .tarXZ, .tarBzip2, .sevenZip]
@@ -2238,7 +2248,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         formatRow.spacing = 8
         let accessory = NSStackView(views: [name, formatRow, move, separate, includeSubdirectories])
         accessory.orientation = .vertical
+        accessory.alignment = .leading
         accessory.spacing = 8
+        accessory.layoutSubtreeIfNeeded()
+        let accessoryFit = accessory.fittingSize
+        accessory.frame = NSRect(x: 0, y: 0, width: max(340, ceil(accessoryFit.width)), height: ceil(accessoryFit.height))
         alert.accessoryView = accessory
         alert.beginSheetModal(for: window) { [weak self] response in
             guard response == .alertFirstButtonReturn else {
@@ -2286,9 +2300,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let fileMask = NSTextField(string: "*")
         fileMask.setAccessibilityIdentifier("unpack-file-mask")
         fileMask.placeholderString = String(localized: "File mask (for example *.txt;*.md)")
+        fileMask.widthAnchor.constraint(equalToConstant: 340).isActive = true
         let accessory = NSStackView(views: [separate, fileMask])
         accessory.orientation = .vertical
+        accessory.alignment = .leading
         accessory.spacing = 8
+        accessory.layoutSubtreeIfNeeded()
+        let accessoryFit = accessory.fittingSize
+        accessory.frame = NSRect(x: 0, y: 0, width: max(340, ceil(accessoryFit.width)), height: ceil(accessoryFit.height))
         alert.accessoryView = accessory
         alert.beginSheetModal(for: window) { response in
             guard response == .alertFirstButtonReturn else { return }
@@ -2826,12 +2845,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             button.bezelStyle = .toolbar
             button.image = item.image
             button.imagePosition = .imageOnly
+            button.alignment = .center
+            button.lineBreakMode = .byTruncatingTail
             button.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
             button.identifier = NSUserInterfaceItemIdentifier(id.rawValue)
             button.setAccessibilityIdentifier("toolbar-operations-button")
             button.setAccessibilityLabel(title)
             button.toolTip = item.toolTip
             button.isEnabled = item.isEnabled
+            button.translatesAutoresizingMaskIntoConstraints = false
+            let buttonWidth = button.widthAnchor.constraint(equalToConstant: Self.operationsToolbarIdleWidth)
             let indicator = OperationProgressIndicator(frame: NSRect(x: 0, y: 0, width: 12, height: 12))
             indicator.style = .spinning
             indicator.controlSize = .small
@@ -2840,18 +2863,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             indicator.maxValue = 1
             indicator.isDisplayedWhenStopped = true
             indicator.isHidden = true
+            indicator.translatesAutoresizingMaskIntoConstraints = false
             indicator.setAccessibilityIdentifier("toolbar-operations-indicator")
             indicator.setAccessibilityLabel(String(localized: "Copy or move in progress"))
+            NSLayoutConstraint.activate([
+                buttonWidth,
+                indicator.widthAnchor.constraint(equalToConstant: 12),
+                indicator.heightAnchor.constraint(equalToConstant: 12)
+            ])
             let content = NSStackView(views: [indicator, button])
             content.orientation = .horizontal
             content.alignment = .centerY
             content.spacing = 4
             content.detachesHiddenViews = true
-            content.setFrameSize(NSSize(width: 32, height: 28))
+            content.setFrameSize(NSSize(width: Self.operationsToolbarIdleWidth, height: 28))
             item.view = content
             operationsToolbarButton = button
             operationsToolbarIndicator = indicator
             operationsToolbarContainer = content
+            operationsToolbarButtonWidthConstraint = buttonWidth
             operationsToolbarDefaultToolTip = item.toolTip ?? title
             updateToolbarTransferIndicators()
             return item
@@ -2872,24 +2902,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         operationsToolbarIndicator?.isHidden = summary == nil
         operationsToolbarIndicator?.show(summary?.display)
         if let button = operationsToolbarButton {
+            let targetButtonWidth: CGFloat
+            let targetContainerWidth: CGFloat
             if let summary {
                 button.title = summary.text
                 button.imagePosition = .imageLeading
+                button.alignment = .left
                 button.toolTip = String.localizedStringWithFormat(
                     String(localized: "%1$@ — %2$@"),
                     operationsToolbarDefaultToolTip,
                     summary.display.valueDescription
                 )
+                let measured = button.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: 1000, height: 28)).width
+                    ?? button.intrinsicContentSize.width
+                operationsToolbarActiveReservedWidth = max(
+                    Self.operationsToolbarActiveMinButtonWidth,
+                    operationsToolbarActiveReservedWidth,
+                    ceil(measured) + 8
+                )
+                targetButtonWidth = operationsToolbarActiveReservedWidth
+                targetContainerWidth = targetButtonWidth + Self.operationsToolbarIndicatorSlotWidth
             } else {
+                operationsToolbarActiveReservedWidth = 0
                 button.title = ""
                 button.imagePosition = .imageOnly
+                button.alignment = .center
                 button.toolTip = operationsToolbarDefaultToolTip
+                targetButtonWidth = Self.operationsToolbarIdleWidth
+                targetContainerWidth = Self.operationsToolbarIdleWidth
             }
-            button.sizeToFit()
+            operationsToolbarButtonWidthConstraint?.constant = targetButtonWidth
             if let container = operationsToolbarContainer {
-                let targetWidth = summary == nil ? 32 : max(96, ceil(button.frame.width) + 20)
-                if abs(container.frame.width - targetWidth) > 0.5 {
-                    container.setFrameSize(NSSize(width: targetWidth, height: 28))
+                if abs(container.frame.width - targetContainerWidth) > 0.5 {
+                    container.setFrameSize(NSSize(width: targetContainerWidth, height: 28))
                 }
             }
         }

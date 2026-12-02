@@ -4,6 +4,14 @@ public enum FileOperationQueueState: Sendable, Equatable {
     case queued, running, paused, completed, failed(String), cancelled
 }
 
+public enum OperationRunNowResult: Sendable, Equatable {
+    case started, overlap, ineligible, stopped
+}
+
+public enum OperationExecutionContext {
+    @TaskLocal public static var currentOperationID: UUID?
+}
+
 /// Estimates an operation's byte rate from progress samples in a recent time window.
 public struct TransferSpeedEstimator: Sendable {
     private struct Sample: Sendable {
@@ -60,6 +68,7 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
         let scope: AdmittedOperation.Scope
     }
     private var active: Claim?
+    private var parallelActive: [Claim] = []
     private var foreground: Claim?
     private var interactiveRename: (id: UUID, access: AdmittedOperation.RenameAccess)?
     private var observers: [@Sendable () -> Void] = []
@@ -72,7 +81,7 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
     public func freeze() { lock.withLock { frozen = true } }
 
     /// The one job addressed by Cancel Active, across pane operations and Trash.
-    public var activeBackgroundID: UUID? { lock.withLock { active?.id } }
+    public var activeBackgroundID: UUID? { lock.withLock { active?.id ?? parallelActive.first?.id } }
 
     var isFrozen: Bool { lock.withLock { frozen } }
     var nextBackgroundID: UUID? { lock.withLock { order.first } }
@@ -95,6 +104,7 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
         let scope = operation.scope
         return lock.withLock {
             guard !frozen, order.first == id, active == nil else { return false }
+            if parallelActive.contains(where: { scope.overlaps($0.scope) }) { return false }
             if let foreground, scope.overlaps(foreground.scope) { return false }
             if let interactiveRename, scope.conflict(with: interactiveRename.access) != nil { return false }
             active = Claim(id: id, scope: scope)
@@ -102,11 +112,34 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
         }
     }
 
+    /// Starts a still-queued operation out of order alongside active work when their scopes do not overlap.
+    func startParallel(_ id: UUID, operation: AdmittedOperation) -> OperationRunNowResult {
+        let scope = operation.scope
+        let (result, notify): (OperationRunNowResult, [@Sendable () -> Void]) = lock.withLock {
+            guard !frozen else { return (.stopped, []) }
+            guard order.contains(id), active?.id != id,
+                  !parallelActive.contains(where: { $0.id == id }),
+                  foreground?.id != id else { return (.ineligible, []) }
+            if let active, scope.overlaps(active.scope) { return (.overlap, []) }
+            if parallelActive.contains(where: { scope.overlaps($0.scope) }) { return (.overlap, []) }
+            if let foreground, scope.overlaps(foreground.scope) { return (.overlap, []) }
+            if let interactiveRename, scope.conflict(with: interactiveRename.access) != nil { return (.overlap, []) }
+            let wasHead = order.first == id
+            order.removeAll { $0 == id }
+            parallelActive.append(Claim(id: id, scope: scope))
+            let notify = wasHead && active == nil && !frozen ? self.observers : []
+            return (.started, notify)
+        }
+        notify.forEach { $0() }
+        return result
+    }
+
     func startForeground(_ id: UUID, scope: AdmittedOperation.Scope) -> ForegroundTransferStartResult {
         lock.withLock {
             guard !frozen else { return .stopped }
             guard foreground == nil else { return .busy }
             if let active, scope.overlaps(active.scope) { return .overlap }
+            if parallelActive.contains(where: { scope.overlaps($0.scope) }) { return .overlap }
             if let interactiveRename, scope.conflict(with: interactiveRename.access) != nil { return .overlap }
             foreground = Claim(id: id, scope: scope)
             return .started
@@ -141,6 +174,9 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
             guard !frozen else { throw CancellationError() }
             guard interactiveRename == nil else { throw InteractiveRenameError.renameInProgress }
             if let conflict = active?.scope.conflict(with: access) { throw conflict }
+            for claim in parallelActive {
+                if let conflict = claim.scope.conflict(with: access) { throw conflict }
+            }
             if let conflict = foreground?.scope.conflict(with: access) { throw conflict }
             interactiveRename = (id, access)
         }
@@ -149,8 +185,11 @@ public final class OperationAdmissionOrder: @unchecked Sendable {
     /// Releases an operation's place; the participating queues re-check their head.
     func release(_ id: UUID) {
         lock.lock()
-        let wasRegistered = order.contains(id) || interactiveRename?.id == id || foreground?.id == id
+        let wasRegistered = order.contains(id) || active?.id == id
+            || parallelActive.contains { $0.id == id }
+            || interactiveRename?.id == id || foreground?.id == id
         if active?.id == id { active = nil }
+        parallelActive.removeAll { $0.id == id }
         if foreground?.id == id { foreground = nil }
         if interactiveRename?.id == id { interactiveRename = nil }
         order.removeAll { $0 == id }
@@ -308,6 +347,7 @@ public actor FileOperationQueue {
         let operation: FileOperation
         var state: FileOperationQueueState = .queued
         var individuallyPaused = false
+        var bypassesQueuePause = false
         var report: FileOperationReport?
         var task: Task<Void, Never>?
         let gate: ProgressGate
@@ -448,10 +488,11 @@ public actor FileOperationQueue {
             QueuedFileOperationSnapshot(id: entry.id, operation: entry.operation, state: entry.state,
                                         progress: progress, report: entry.report, speedBytesPerSecond: speed)
         }
-        let active = observed.first { $0.0.id == activeID }?.1
+        let activeEntries = observed.filter { $0.0.state == .running || $0.0.state == .paused }
+        let primaryPath = observed.first { $0.0.id == activeID }?.1.currentPath ?? activeEntries.first?.1.currentPath
         return FileOperationQueueSnapshot(operations: snapshots,
-            progress: .aggregate(observed.map { $0.1 }, currentPath: active?.currentPath),
-            activeProgress: active ?? .aggregate([]))
+            progress: .aggregate(observed.map { $0.1 }, currentPath: primaryPath),
+            activeProgress: .aggregate(activeEntries.map(\.1), currentPath: primaryPath))
     }
     /// Drops terminal history after the UI has delivered operation completions.
     public func discardCompletedEntries() {
@@ -472,9 +513,13 @@ public actor FileOperationQueue {
         if let typedQueue { await typedQueue.pause(); return }
         guard !isPaused else { return }
         isPaused = true
-        guard let id = activeID, let i = entries.firstIndex(where: { $0.id == id }), entries[i].state == .running else { return }
-        entries[i].state = .paused
-        entries[i].gate.pause()
+        for i in entries.indices {
+            entries[i].bypassesQueuePause = false
+            if entries[i].state == .running {
+                entries[i].state = .paused
+                entries[i].gate.pause()
+            }
+        }
     }
 
     /// Resumes the whole FIFO queue without clearing per-operation pauses.
@@ -482,10 +527,13 @@ public actor FileOperationQueue {
         if let typedQueue { await typedQueue.resume(); return }
         guard isPaused else { return }
         isPaused = false
-        for i in entries.indices where !entries[i].individuallyPaused { entries[i].gate.resume() }
-        if let id = activeID, let i = entries.firstIndex(where: { $0.id == id }),
-           entries[i].state == .paused, !entries[i].individuallyPaused {
-            entries[i].state = .running
+        for i in entries.indices {
+            entries[i].bypassesQueuePause = false
+            guard !entries[i].individuallyPaused else { continue }
+            entries[i].gate.resume()
+            if entries[i].state == .paused {
+                entries[i].state = .running
+            }
         }
         startNextIfPossible()
     }
@@ -509,12 +557,33 @@ public actor FileOperationQueue {
         guard let i = entries.firstIndex(where: { $0.id == id }),
               entries[i].state == .queued || entries[i].state == .running || entries[i].state == .paused else { return false }
         entries[i].individuallyPaused = false
-        if !isPaused {
+        if !isPaused || entries[i].bypassesQueuePause {
             entries[i].gate.resume()
             if entries[i].state == .paused { entries[i].state = .running }
-            startNextIfPossible()
+            if !isPaused { startNextIfPossible() }
         }
         return true
+    }
+
+    /// Starts one still-queued operation right away in parallel with active work when disjoint.
+    @discardableResult
+    public func runNow(_ id: UUID) async -> OperationRunNowResult {
+        if let typedQueue { return await typedQueue.runNow(id) }
+        guard !admission.isFrozen else { return .stopped }
+        guard let i = entries.firstIndex(where: { $0.id == id }),
+              entries[i].state == .queued, entries[i].task == nil else { return .ineligible }
+        if let mayStart = entries[i].mayStart, !mayStart() {
+            withdraw(at: i)
+            startNextIfPossible()
+            return .stopped
+        }
+        let result = admission.startParallel(id, operation: .file(entries[i].operation))
+        guard result == .started else { return result }
+        entries[i].individuallyPaused = false
+        entries[i].bypassesQueuePause = true
+        entries[i].gate.resume()
+        launchEntry(at: i)
+        return .started
     }
 
     /// Removes only an operation that is still queued; it is not cancelled or executed.
@@ -552,8 +621,10 @@ public actor FileOperationQueue {
     @discardableResult
     public func cancelActiveBackground() async -> Bool {
         if let typedQueue { return await typedQueue.cancelActiveBackground() }
-        guard let activeID else { return false }
-        return await cancel(activeID)
+        guard let id = activeID ?? entries.first(where: { $0.state == .running || $0.state == .paused })?.id else {
+            return false
+        }
+        return await cancel(id)
     }
 
     /// Freezes the shared admission, cancels this queue's jobs and waits for their cleanup.
@@ -606,15 +677,23 @@ public actor FileOperationQueue {
             return startNextIfPossible()
         }
         activeID = id
+        launchEntry(at: i)
+    }
+
+    private func launchEntry(at i: Int) {
+        let id = entries[i].id
+        let operation = entries[i].operation
         entries[i].state = .running
         let gate = entries[i].gate
         let operations = self.operations
         let resolveConflict = self.resolveConflict
         let authority = entries[i].authority
         entries[i].task = Task { [self] in
-            let report = await OperationAuthority.$current.withValue(authority) {
-                await operations.perform(operation, resolveConflict: resolveConflict) { progress in
-                    _ = gate.recordIfPermitted(progress)
+            let report = await OperationExecutionContext.$currentOperationID.withValue(id) {
+                await OperationAuthority.$current.withValue(authority) {
+                    await operations.perform(operation, resolveConflict: resolveConflict) { progress in
+                        _ = gate.recordIfPermitted(progress)
+                    }
                 }
             }
             finish(report, for: id)

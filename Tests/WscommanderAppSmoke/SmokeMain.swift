@@ -3358,6 +3358,7 @@ private final class AppKitSmoke {
                     && !indicator.isHidden
                     && !toolbarButton.title.isEmpty
                     && toolbarButton.title.contains("/s")
+                    && toolbarButton.frame.width >= 176
             }
         } catch {
             let rows = (0..<table.numberOfRows).map { cell(nameColumn, row: $0) }
@@ -3375,7 +3376,8 @@ private final class AppKitSmoke {
         guard firstPause.isEnabled, firstCancel.isEnabled,
               firstPause.accessibilityIdentifier().contains("-pause"),
               firstCancel.accessibilityIdentifier().contains("-cancel"),
-              !firstProgress.isHidden, !firstToolbarButton.title.isEmpty, firstToolbarButton.title.contains("/s") else {
+              !firstProgress.isHidden, !firstToolbarButton.title.isEmpty, firstToolbarButton.title.contains("/s"),
+              firstToolbarButton.frame.width >= 176 else {
             throw smokeFailure("The transfer row buttons or Operations toolbar progress pill were not active while transferring.")
         }
         print("SMOKE ASSERT PASS: transfer row exposes Pause and Cancel with a live /s rate; Operations toolbar pill shows live % and /s")
@@ -3411,6 +3413,7 @@ private final class AppKitSmoke {
             return completedCell(1, row: completedIndex) == String(localized: "Cancelled")
                 && panePause.isHidden && paneCancel.isHidden && firstProgress.isHidden
                 && firstToolbarButton.title.isEmpty
+                && firstToolbarButton.frame.width <= 40
                 && !appDelegate.operationPresenter.hasPendingOperations
         }
         dismissSummaryIfPresent()
@@ -3631,6 +3634,49 @@ private final class AppKitSmoke {
             throw smokeFailure("Two queued conflicts did not each get their own answer: rename=\(String(describing: renameReport)), copy=\(String(describing: conflictCopyReport)).")
         }
         print("SMOKE ASSERT PASS: two queued conflicts were shown one at a time in order; Skip and Overwrite each applied and both operations finished")
+
+        // Queued Run Now starts a disjoint Create folder immediately in parallel while a slow transfer holds the FIFO slot.
+        let runNowFolder = leftPath.appendingPathComponent("run-now-folder", isDirectory: true)
+        let parallelTransferCopy = leftPath.appendingPathComponent(fixtureNames[1], isDirectory: true)
+        defer {
+            try? fileManager.removeItem(at: runNowFolder)
+            try? fileManager.removeItem(at: parallelTransferCopy)
+        }
+        try await copy(fixtureNames[1])
+        try await wait("slow transfer row to become active before queuing Run Now folder", timeout: 30) {
+            guard let index = row(named: fixtureNames[1]) else { return false }
+            return cell(1, row: index) == String(localized: "Running")
+                && rowControl(index, "run-now")?.isEnabled == false
+        }
+        appDelegate.run(PaneOperation.createDirectory(named: "run-now-folder", in: .local(leftPath)), presentsSummary: false)
+        try await wait("Create folder row to queue with an enabled Run Now button") {
+            guard let index = row(named: "run-now-folder") else { return false }
+            guard let runNow = rowControl(index, "run-now") else { return false }
+            return cell(1, row: index) == String(localized: "Queued")
+                && runNow.isEnabled
+                && runNow.accessibilityIdentifier().contains("-run-now")
+        }
+        guard let folderRowIndex = row(named: "run-now-folder"),
+              let runNowButton = rowControl(folderRowIndex, "run-now") else {
+            throw smokeFailure("The queued Create folder row did not expose an enabled Run Now button.")
+        }
+        runNowButton.performClick(nil)
+        try await wait("Create folder Run Now to finish in parallel while slow transfer is still active") {
+            var isDirectory: ObjCBool = false
+            let created = fileManager.fileExists(atPath: runNowFolder.path, isDirectory: &isDirectory) && isDirectory.boolValue
+            guard created, row(named: "run-now-folder") == nil,
+                  let completedIndex = completedRow(named: "run-now-folder") else { return false }
+            return completedCell(1, row: completedIndex) == String(localized: "Completed")
+                && row(named: fixtureNames[1]) != nil
+        }
+        if let activeCopyIndex = row(named: fixtureNames[1]) {
+            rowControl(activeCopyIndex, "cancel")?.performClick(nil)
+        }
+        try await wait("parallel slow transfer to stop after Run Now check") {
+            dismissSummaryIfPresent()
+            return !appDelegate.operationPresenter.hasPendingOperations && mainWindow.attachedSheet == nil
+        }
+        print("SMOKE ASSERT PASS: Run Now started queued Create folder in parallel while slow transfer stayed active")
     }
     /// Copies a folder onto an existing folder through the queued presenter and answers
     /// the conflict sheet, asserting the merge keeps destination-only files.
@@ -7868,6 +7914,66 @@ private final class AppKitSmoke {
             return false
         }
         leftPane.onActivate?()
+        // Mixed folder + file selection with Space calculates recursive sizes for every selected folder.
+        let sizeDirA = leftDirectory.appendingPathComponent("size-dir-a", isDirectory: true)
+        let sizeDirB = leftDirectory.appendingPathComponent("size-dir-b", isDirectory: true)
+        let sizeFile = leftDirectory.appendingPathComponent("size-file.txt")
+        defer {
+            for url in [sizeDirA, sizeDirB, sizeFile] { try? FileManager.default.removeItem(at: url) }
+        }
+        do {
+            try FileManager.default.createDirectory(at: sizeDirA, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: sizeDirB, withIntermediateDirectories: true)
+            try Data(repeating: 0x41, count: 120).write(to: sizeDirA.appendingPathComponent("a.bin"))
+            try Data(repeating: 0x42, count: 330).write(to: sizeDirB.appendingPathComponent("b.bin"))
+            try Data(repeating: 0x43, count: 50).write(to: sizeFile)
+        } catch {
+            fputs("SMOKE FAIL: could not create multi-folder size fixtures.\n", stderr)
+            return false
+        }
+        let sizeListGen = leftPane.listingSnapshot.generation
+        leftPane.refresh()
+        guard awaitListing(leftPane, after: sizeListGen, matching: {
+            $0.location == .local(leftDirectory)
+                && $0.entries.contains { $0.name == "size-dir-a" }
+                && $0.entries.contains { $0.name == "size-dir-b" }
+                && $0.entries.contains { $0.name == "size-file.txt" }
+        }) != nil else {
+            fputs("SMOKE FAIL: multi-folder size fixtures did not appear.\n", stderr)
+            return false
+        }
+        let missingMixed = leftPane.selectEntries(named: ["size-dir-a", "size-dir-b", "size-file.txt"])
+        guard missingMixed.isEmpty else {
+            fputs("SMOKE FAIL: could not select mixed folder and file entries: \(missingMixed).\n", stderr)
+            return false
+        }
+        leftPane.toggleQuickLook()
+        let sizeFormat = appDelegate.settingsCoordinator.settings.panels.sizeFormat
+        let expectedSizeA = PaneStatusModel.formatSize(120, format: sizeFormat)
+        let expectedSizeB = PaneStatusModel.formatSize(330, format: sizeFormat)
+        let expectedTotal = PaneStatusModel.formatSize(500, format: sizeFormat)
+        let sizeColIndex = leftTable.tableColumns.firstIndex { $0.identifier.rawValue == "size" } ?? 2
+        let multiSizeDeadline = Date().addingTimeInterval(8)
+        var multiSizesVerified = false
+        while Date() < multiSizeDeadline {
+            if let rA = rowIndex(named: "size-dir-a", in: leftTable),
+               let rB = rowIndex(named: "size-dir-b", in: leftTable),
+               let cellA = (leftTable.view(atColumn: sizeColIndex, row: rA, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue,
+               let cellB = (leftTable.view(atColumn: sizeColIndex, row: rB, makeIfNecessary: true) as? NSTableCellView)?.textField?.stringValue,
+               let statusText = findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue,
+               cellA == expectedSizeA, cellB == expectedSizeB, statusText.contains(expectedTotal) {
+                multiSizesVerified = true
+                break
+            }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard multiSizesVerified,
+              Set(leftPane.selectedEntries.map(\.name)) == ["size-dir-a", "size-dir-b", "size-file.txt"] else {
+            fputs("SMOKE FAIL: mixed folder+file Space did not compute all selected folder sizes.\n", stderr)
+            return false
+        }
+        for url in [sizeDirA, sizeDirB, sizeFile] { try? FileManager.default.removeItem(at: url) }
+        leftPane.refresh()
         return true
     }
     private func verifyUtilityMenusAndCopyNames(leftPane: PaneViewController, table: CommanderTableView) -> Bool {
@@ -11603,6 +11709,59 @@ private extension AppKitSmoke {
         }
         deleteChoice.selectItem(at: 0)
         _ = application.sendAction(deleteAction, to: deleteChoice.target, from: deleteChoice)
+
+        // Verify "Columns for ..." dialog lays out its accessory checkboxes cleanly without collapsing.
+        tabs.selectTabViewItem(withIdentifier: "panels")
+        guard let columnsButton = findView(content, identifier: "settings-left-columns", as: NSButton.self) else {
+            settingsWindow.close()
+            return "Left columns chooser button was missing in Settings."
+        }
+        var columnsCheckError: String?
+        let columnsModalDeadline = Date().addingTimeInterval(8)
+        let columnsModalTimer = Timer(timeInterval: 0.03, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                guard let modal = self.application.modalWindow, let modalContent = modal.contentView else {
+                    if Date() >= columnsModalDeadline {
+                        columnsCheckError = "Timed out waiting for Columns chooser modal."
+                        timer.invalidate()
+                        self.application.abortModal()
+                    }
+                    return
+                }
+                guard let accessory = self.findView(modalContent, identifier: "settings-columns-accessory", as: NSView.self) else {
+                    columnsCheckError = "Columns chooser modal was missing settings-columns-accessory."
+                    timer.invalidate()
+                    self.application.stopModal(withCode: .alertSecondButtonReturn)
+                    return
+                }
+                func collectButtons(in root: NSView) -> [NSButton] {
+                    var result: [NSButton] = []
+                    if let btn = root as? NSButton { result.append(btn) }
+                    for child in root.subviews { result.append(contentsOf: collectButtons(in: child)) }
+                    return result
+                }
+                let checkboxes = collectButtons(in: accessory).filter { !$0.title.isEmpty }
+                let expectedCount = PaneColumn.available(in: panes[0].navigation.location).count
+                if accessory.frame.width < 280 || accessory.frame.height < 80 {
+                    columnsCheckError = "Columns accessory view collapsed: frame=\(accessory.frame)."
+                } else if checkboxes.count != expectedCount {
+                    columnsCheckError = "Expected \(expectedCount) column checkboxes, found \(checkboxes.count)."
+                } else if checkboxes.contains(where: { $0.frame.height < 14 || $0.frame.width < 40 }) {
+                    columnsCheckError = "One or more column checkboxes collapsed inside accessory view."
+                }
+                timer.invalidate()
+                self.application.stopModal(withCode: .alertSecondButtonReturn)
+            }
+        }
+        RunLoop.main.add(columnsModalTimer, forMode: .modalPanel)
+        defer { columnsModalTimer.invalidate() }
+        columnsButton.performClick(nil)
+        if let columnsCheckError {
+            settingsWindow.close()
+            return columnsCheckError
+        }
+        print("SMOKE ASSERT PASS: Columns chooser NSAlert lays out its accessory checkboxes cleanly")
+
         settingsWindow.close()
         window.makeKeyAndOrderFront(nil)
         return nil

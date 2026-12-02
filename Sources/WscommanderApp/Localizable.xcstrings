@@ -1005,6 +1005,9 @@
     "Operation" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Operacija" } } } },
     "Options" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Mogućnosti" } } } },
     "Remove queued operation" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Ukloni operaciju iz reda čekanja" } } } },
+    "Run Now" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pokreni odmah" } } } },
+    "Start this queued operation now in parallel" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Pokreni ovu operaciju iz reda čekanja odmah paralelno" } } } },
+    "Cannot run in parallel while an active operation uses the same location or server." : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Nije moguće pokrenuti paralelno dok aktivna operacija koristi istu lokaciju ili poslužitelj." } } } },
     "%1$lld%% · %2$@" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%1$lld%% · %2$@" } } } },
     "%lld%%" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%lld%%" } } } },
     "%@/s" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "%@/s" } } } },
@@ -1924,7 +1927,8 @@
     "Glass Blue" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Staklo plava" } } } },
     "Syntax highlighting in viewer and editor" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Isticanje sintakse u pregledniku i uređivaču" } } } },
     "Load local images in Markdown preview" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Učitaj lokalne slike u prikazu Markdowna" } } } },
-    "Load external images in Markdown preview" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Učitaj vanjske slike u prikazu Markdowna" } } } }
+    "Load external images in Markdown preview" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Učitaj vanjske slike u prikazu Markdowna" } } } },
+    "Calculating size of %lld folders…" : { "localizations" : { "en" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "Calculating size of %lld folder…" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "Calculating size of %lld folders…" } } } } }, "hr" : { "variations" : { "plural" : { "one" : { "stringUnit" : { "state" : "translated", "value" : "Izračun veličine %lld mape…" } }, "few" : { "stringUnit" : { "state" : "translated", "value" : "Izračun veličine %lld mape…" } }, "other" : { "stringUnit" : { "state" : "translated", "value" : "Izračun veličine %lld mapa…" } } } } } } }
   },
   "version" : "1.0"
 }

@@ -47,6 +47,7 @@ public actor PaneOperationQueue {
         var speedEstimator: TransferSpeedEstimator
         var phase: PaneOperationPhase
         var individuallyPaused = false
+        var bypassesQueuePause = false
         var task: Task<Void, Never>?
         var checkpoint: CheckedContinuation<Void, Never>?
         var terminalState: FileOperationQueueState?
@@ -155,6 +156,7 @@ public actor PaneOperationQueue {
                 progress: progress, report: entry.report, speedBytesPerSecond: speed)
         }
         let current = rows.first { $0.id == activeID }
+            ?? rows.first { $0.phase == .backgroundRunning }
             ?? rows.first { $0.phase == .foreground || $0.phase == .finishingCurrentItem }
         let active = rows.filter { $0.hasStarted && $0.phase != nil }
         let path = current?.progress.currentPath ?? active.first?.progress.currentPath
@@ -171,18 +173,43 @@ public actor PaneOperationQueue {
     /// Pauses background work. A handed-off task observes this at selected-item boundaries.
     public func pause() {
         paused = true
+        for index in entries.indices { entries[index].bypassesQueuePause = false }
         updateActivePause()
     }
 
     /// Clears the global pause. Per-operation pauses remain in force.
     public func resume() {
         paused = false
+        for index in entries.indices { entries[index].bypassesQueuePause = false }
         updateActivePause()
         startNext()
     }
 
     public func pause(_ id: UUID) -> Bool { setPaused(true, id: id) }
     public func resume(_ id: UUID) -> Bool { setPaused(false, id: id) }
+
+    /// Starts one waiting operation right away in parallel with active work when disjoint.
+    @discardableResult
+    public func runNow(_ id: UUID) -> OperationRunNowResult {
+        guard !admission.isFrozen else { return .stopped }
+        guard let index = entries.firstIndex(where: {
+            $0.id == id && $0.terminalState == nil && $0.phase == .backgroundWaiting && $0.task?.isCancelled != true
+        }) else { return .ineligible }
+        if let mayStart = entries[index].mayStart, !mayStart() {
+            endUnstarted(at: index)
+            startNext()
+            return .stopped
+        }
+        let result = admission.startParallel(id, operation: .pane(entries[index].operation))
+        guard result == .started else { return result }
+        entries[index].individuallyPaused = false
+        entries[index].bypassesQueuePause = true
+        entries[index].gate.resume()
+        entries[index].phase = .backgroundRunning
+        if entries[index].task == nil { launch(at: index) }
+        else { wakeCheckpoint(at: index) }
+        return .started
+    }
 
     private func setPaused(_ value: Bool, id: UUID) -> Bool {
         guard let index = entries.firstIndex(where: { $0.id == id && $0.terminalState == nil }),
@@ -193,15 +220,20 @@ public actor PaneOperationQueue {
         return true
     }
 
+    private func isEntryPaused(_ entry: Entry) -> Bool {
+        (paused && !entry.bypassesQueuePause) || entry.individuallyPaused
+    }
+
     private func updateActivePause() {
-        guard let index = entries.firstIndex(where: { $0.id == activeID }) else { return }
-        let isPaused = paused || entries[index].individuallyPaused
-        if entries[index].startedInForeground || entries[index].operation.directCopy != nil {
-            if !isPaused { wakeCheckpoint(at: index) }
-        } else if isPaused {
-            entries[index].gate.pause()
-        } else {
-            entries[index].gate.resume()
+        for index in entries.indices where entries[index].phase == .backgroundRunning && entries[index].terminalState == nil {
+            let isPaused = isEntryPaused(entries[index])
+            if entries[index].startedInForeground || entries[index].operation.directCopy != nil {
+                if !isPaused { wakeCheckpoint(at: index) }
+            } else if isPaused {
+                entries[index].gate.pause()
+            } else {
+                entries[index].gate.resume()
+            }
         }
     }
 
@@ -222,8 +254,10 @@ public actor PaneOperationQueue {
     }
 
     @discardableResult public func cancelActiveBackground() -> Bool {
-        guard let activeID else { return false }
-        return cancel(activeID)
+        guard let id = activeID ?? entries.first(where: { $0.phase == .backgroundRunning && $0.terminalState == nil })?.id else {
+            return false
+        }
+        return cancel(id)
     }
 
     /// Ends a never-started operation as cancelled when its authorization was withdrawn.
@@ -312,7 +346,7 @@ public actor PaneOperationQueue {
             try Task.checkCancellation()
             guard let index = entries.firstIndex(where: { $0.id == id }) else { throw CancellationError() }
             let parking = entries[index].phase == .finishingCurrentItem
-            let pausing = entries[index].phase == .backgroundRunning && (paused || entries[index].individuallyPaused)
+            let pausing = entries[index].phase == .backgroundRunning && isEntryPaused(entries[index])
             guard parking || pausing else { return waited }
             waited = true
             await withCheckedContinuation { continuation in
@@ -386,7 +420,7 @@ public actor PaneOperationQueue {
         switch entry.phase {
         case .backgroundWaiting: return .queued
         case .backgroundRunning:
-            let wantsPause = paused || entry.individuallyPaused
+            let wantsPause = isEntryPaused(entry)
             // The helper can finish its current item before acknowledging a pause.
             return wantsPause && (entry.operation.directCopy == nil || entry.checkpoint != nil) ? .paused : .running
         case .foreground, .finishingCurrentItem: return .running

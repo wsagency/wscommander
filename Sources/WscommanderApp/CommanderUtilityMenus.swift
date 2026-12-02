@@ -140,6 +140,7 @@ final class CommanderUtilityMenus: NSObject {
             return
         }
         let progress = NSProgressIndicator(); progress.style = .bar; progress.isIndeterminate = true; progress.startAnimation(nil)
+        progress.frame = NSRect(x: 0, y: 0, width: 300, height: 18)
         progress.setAccessibilityLabel(String(localized: "Utility operation progress", comment: "Accessibility label for progress while a utility operation is running."))
         let alert = NSAlert(); alert.messageText = title; alert.informativeText = String(localized: "Working…", comment: "Progress alert status while a utility operation is running."); alert.accessoryView = progress
         let cancelButton = alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel a running utility operation.")); cancelButton.setAccessibilityIdentifier("utility-work-cancel")
@@ -322,11 +323,11 @@ final class CommanderUtilityMenus: NSObject {
     @objc private func changeAttributes(_ sender: Any?) {
         let selected = files; guard !selected.isEmpty else { alert(String(localized: "Change Attributes", comment: "Utility title for changing file attributes."), String(localized: "Select one or more files.", comment: "Validation message when no files are selected for attribute changes.")); return }
         let alert = NSAlert(); alert.messageText = String(localized: "Change Attributes", comment: "Utility title for changing file attributes."); alert.informativeText = String(localized: "Choose Set, Clear, or Unchanged for each value.", comment: "Instructions for setting, clearing, or leaving file attributes unchanged.")
-        let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 5
-        func triState(_ title: String) -> NSButton {
+        let stack = NSStackView(); stack.orientation = .vertical; stack.alignment = .leading; stack.spacing = 8
+        func triStateButton(_ title: String) -> NSButton {
             let checkbox = NSButton(checkboxWithTitle: title, target: nil, action: nil)
             checkbox.allowsMixedState = true; checkbox.state = .mixed
-            stack.addArrangedSubview(checkbox); return checkbox
+            return checkbox
         }
         let bits: [(UInt16, String)] = [
             (0o400, String(localized: "Owner read", comment: "Unix permission for owner to read.")),
@@ -339,18 +340,43 @@ final class CommanderUtilityMenus: NSObject {
             (0o002, String(localized: "Other write", comment: "Unix permission for others to write.")),
             (0o001, String(localized: "Other execute", comment: "Unix permission for others to execute."))
         ]
-        let permissionControls = bits.map { ($0.0, triState($0.1)) }
-        let hidden = triState(String(localized: "Hidden", comment: "Finder hidden attribute.")); hidden.setAccessibilityIdentifier("utility-attribute-hidden")
-        let locked = triState(String(localized: "Locked", comment: "Finder locked attribute."))
-        let recursive = NSButton(checkboxWithTitle: String(localized: "Apply recursively", comment: "Apply attribute changes to items inside folders."), target: nil, action: nil); stack.addArrangedSubview(recursive)
+        let permissionControls = bits.map { ($0.0, triStateButton($0.1)) }
+        let permColumns = stride(from: 0, to: permissionControls.count, by: 3).map { start -> NSStackView in
+            let col = NSStackView(views: Array(permissionControls[start..<min(start + 3, permissionControls.count)].map(\.1)))
+            col.orientation = .vertical
+            col.alignment = .leading
+            col.spacing = 4
+            return col
+        }
+        let permRow = NSStackView(views: permColumns)
+        permRow.orientation = .horizontal
+        permRow.alignment = .top
+        permRow.spacing = 18
+        stack.addArrangedSubview(permRow)
+
+        let hidden = triStateButton(String(localized: "Hidden", comment: "Finder hidden attribute.")); hidden.setAccessibilityIdentifier("utility-attribute-hidden")
+        let locked = triStateButton(String(localized: "Locked", comment: "Finder locked attribute."))
+        let recursive = NSButton(checkboxWithTitle: String(localized: "Apply recursively", comment: "Apply attribute changes to items inside folders."), target: nil, action: nil)
+        let flagsRow = NSStackView(views: [hidden, locked, recursive])
+        flagsRow.orientation = .horizontal
+        flagsRow.alignment = .centerY
+        flagsRow.spacing = 16
+        stack.addArrangedSubview(flagsRow)
+
         let modified = NSTextField(string: ""); modified.placeholderString = String(localized: "Modification date (ISO 8601; blank = unchanged)", comment: "Placeholder for modification date in attribute changes.")
         let created = NSTextField(string: ""); created.placeholderString = String(localized: "Creation date (ISO 8601; blank = unchanged)", comment: "Placeholder for creation date in attribute changes.")
         modified.identifier = NSUserInterfaceItemIdentifier("attribute-modified-date"); created.identifier = NSUserInterfaceItemIdentifier("attribute-created-date")
         let now = NSButton(title: String(localized: "Set both dates to now", comment: "Set creation and modification dates to the current time."), target: self, action: #selector(setAttributeDatesNow(_:)))
-        stack.addArrangedSubview(modified); stack.addArrangedSubview(created); stack.addArrangedSubview(now)
         let tags = NSTextField(string: ""); tags.placeholderString = String(localized: "Finder tags, comma separated", comment: "Placeholder for comma-separated Finder tags.")
         let tagMode = NSPopUpButton(); tagMode.addItems(withTitles: [String(localized: "Leave tags", comment: "Finder tag update mode."), String(localized: "Add tags", comment: "Finder tag update mode."), String(localized: "Remove tags", comment: "Finder tag update mode.")])
+        for field in [modified, created, tags] {
+            field.widthAnchor.constraint(equalToConstant: 360).isActive = true
+        }
+        stack.addArrangedSubview(modified); stack.addArrangedSubview(created); stack.addArrangedSubview(now)
         stack.addArrangedSubview(tagMode); stack.addArrangedSubview(tags)
+        stack.layoutSubtreeIfNeeded()
+        let fit = stack.fittingSize
+        stack.frame = NSRect(x: 0, y: 0, width: max(360, ceil(fit.width)), height: ceil(fit.height))
         alert.accessoryView = stack
         let apply = alert.addButton(withTitle: String(localized: "Apply", comment: "Apply file attribute changes.")); apply.setAccessibilityIdentifier("utility-attribute-apply")
         alert.addButton(withTitle: String(localized: "Cancel", comment: "Cancel file attribute changes."))

@@ -872,37 +872,41 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             focusTable()
             return
         }
-        if let directory = selectedEntries.first(where: \.isDirectory) { calculateRecursiveSize(of: directory) }
+        let directories = DirectorySizeCalculator.selectedDirectories(in: selectedEntries)
+        if !directories.isEmpty { calculateRecursiveSizes(of: directories) }
         else { showQuickLook() }
     }
 
-    private func calculateRecursiveSize(of entry: PaneEntry) {
-        guard case .local(let url) = entry.reference else {
+    private func calculateRecursiveSizes(of entries: [PaneEntry]) {
+        let targets = DirectorySizeCalculator.localDirectoryTargets(in: entries)
+        guard !targets.isEmpty else {
             setStatus(String(localized: "Recursive size is available only for local directories."))
             return
         }
         recursiveSizeTask?.cancel()
         let request = UUID()
         recursiveSizeRequest = request
-        setStatus(String(localized: "Calculating size of \(entry.name)…"))
-        let worker = Task.detached(priority: .utility) { () -> Int64 in
-            let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey]
-            guard let enumerator = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys), options: []) else { return 0 }
-            var total: Int64 = 0
-            while let item = enumerator.nextObject() as? URL {
-                if Task.isCancelled { return -1 }
-                guard let values = try? item.resourceValues(forKeys: keys) else { continue }
-                if values.isSymbolicLink == true { enumerator.skipDescendants(); continue }
-                guard values.isDirectory != true else { continue }
-                total += Int64(values.fileSize ?? 0)
-            }
-            return total
+        if targets.count == 1 {
+            setStatus(String(localized: "Calculating size of \(targets[0].entry.name)…"))
+        } else {
+            setStatus(String(localized: "Calculating size of \(targets.count) folders…"))
         }
         recursiveSizeTask = Task { [weak self] in
-            let size = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
-            guard let self, !Task.isCancelled, size >= 0, request == self.recursiveSizeRequest else { return }
-            self.recursiveSizes[entry.id] = size
-            self.updateVisibleRows(origin: .ambient, showsProgress: false)
+            var lastRefresh = Date()
+            for (index, target) in targets.enumerated() {
+                if Task.isCancelled { return }
+                let worker = Task.detached(priority: .utility) {
+                    DirectorySizeCalculator.recursiveSize(of: target.url, isCancelled: { Task.isCancelled })
+                }
+                let size = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+                guard let self, !Task.isCancelled, request == self.recursiveSizeRequest, let size else { return }
+                self.recursiveSizes[target.entry.id] = size
+                let isLast = index == targets.count - 1
+                if targets.count <= 10 || isLast || Date().timeIntervalSince(lastRefresh) >= 0.15 {
+                    lastRefresh = Date()
+                    self.updateVisibleRows(origin: .ambient, showsProgress: false)
+                }
+            }
         }
     }
 
@@ -1565,7 +1569,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         visibleEntries = prepared.entries
         visibleStatistics = prepared.statistics
         if !branchViewAdapter.isActive, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
-        if branchViewAdapter.isActive { visibleStatistics = PaneEntryStatistics(entries: visibleEntries) }
+        if branchViewAdapter.isActive { visibleStatistics = PaneEntryStatistics(entries: visibleEntries, recursiveSizes: recursiveSizes) }
         displayedLocation = branchViewAdapter.isActive ? nil : navigation.location
         if usesCollectionPresentation { cancelThumbnailRequests() }
         refreshFullPresentation()
