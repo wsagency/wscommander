@@ -18,7 +18,7 @@ const links = [
     <a class="brand" href="/">
       <img src="/icons/icon-metal.png" alt="" width="36" height="36" />
       <span class="brand-name">{site.name}</span>
-      <span class="brand-ver num" aria-hidden="true">v{site.version}</span>
+      <span class="brand-ver num" aria-hidden="true">v{site.version} {site.stage}</span>
     </a>
 
     <nav class="nav-links" aria-label="Primary">
@@ -44,9 +44,9 @@ const links = [
       <a class="btn btn-ghost icon-btn gh-btn" href={site.repo} rel="noopener" aria-label="WS Commander on GitHub">
         <Icon name="github" />
       </a>
-      <a class="btn btn-primary btn-sm nav-cta" href={site.download} aria-label={`Download v${site.version}`}>
+      <a class="btn btn-primary btn-sm nav-cta" href={site.download} aria-label={`Download v${site.version} ${site.stage}`}>
         <Icon name="download" />
-        <span>Download <span class="num">v{site.version}</span></span>
+        <span>Download <span class="num">v{site.version}</span><span class="sr-only"> {site.stage}</span></span>
       </a>
       <button
         type="button"
@@ -110,10 +110,11 @@ const links = [
   .brand-ver {
     font-family: var(--font-mono);
     font-size: 0.72rem;
-    font-weight: 500;
-    color: var(--text-muted);
-    padding: 2px 7px;
-    border: 1px solid var(--hairline);
+    font-weight: 600;
+    color: var(--amber-text);
+    background: var(--amber-soft);
+    padding: 3px 8px;
+    border: 1px solid color-mix(in srgb, var(--amber) 45%, transparent);
     border-radius: var(--radius-pill);
   }
 

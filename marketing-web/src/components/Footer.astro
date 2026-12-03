@@ -10,13 +10,13 @@ const year = 2026;
     <div class="col about">
       <a class="brand" href="/">
         <img src="/icons/icon-metal.png" alt="" width="40" height="40" loading="lazy" />
-        <span>{site.name} <span class="num ver">v{site.version}</span></span>
+        <span>{site.name} <span class="num ver">v{site.version} {site.stage}</span></span>
       </a>
       <p>
         Developed by <a href={site.creator.url} rel="noopener">{site.creator.name} ({site.creator.handle})</a>
       </p>
       <p>
-        MIT open source · <a href={site.repo} rel="noopener">github.com/wsagency/wscommander</a>
+        Public beta · MIT open source · <a href={site.repo} rel="noopener">github.com/wsagency/wscommander</a>
       </p>
       <p class="legal num">© {year} {site.creator.name} ({site.agency.legal} / {site.agency.name}). Free software under the MIT License.</p>
     </div>

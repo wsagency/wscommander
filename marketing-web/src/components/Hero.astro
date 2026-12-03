@@ -9,7 +9,7 @@ import { site } from '../data/site';
   <div class="container">
     <p class="hero-pill num">
       <span class="dot" aria-hidden="true"></span>
-      v{site.version} NOTARIZED · PURE SWIFT &amp; APPKIT · ZERO DEPENDENCIES · MIT LICENSE
+      v{site.version} BETA · APPLE NOTARIZED · PURE SWIFT &amp; APPKIT · ZERO DEPENDENCIES · MIT LICENSE
     </p>
     <h1 id="hero-title">
       The macOS dual-pane commander built for <span class="hl">raw speed</span> and <span class="hl2">AI agents</span>.
@@ -24,7 +24,7 @@ import { site } from '../data/site';
     <div class="actions">
       <a class="btn btn-primary" href={site.download}>
         <Icon name="download" />
-        Download <span class="num">v{site.version}</span>
+        Download <span class="num">v{site.version}</span> {site.stage}
         <span class="sub">Universal · notarized .zip</span>
       </a>
       <a class="btn" href={site.repo} rel="noopener">
@@ -46,6 +46,11 @@ import { site } from '../data/site';
       <li>Apple Notarized</li>
       <li>WCAG <span class="num">2.2</span> AA</li>
     </ul>
+
+    <p class="beta-note">
+      <strong>Public beta software</strong> — back up important data before bulk operations and use at your own risk.
+      Read the <a href="#download">installation notes &amp; warning</a>.
+    </p>
 
     <MotionHero />
   </div>
@@ -182,5 +187,16 @@ import { site } from '../data/site';
     content: '·';
     padding-inline: 10px;
     color: var(--text-muted);
+  }
+
+  .beta-note {
+    margin-top: var(--space-3);
+    max-width: 68ch;
+    font-size: 0.9rem;
+    color: var(--text-secondary);
+  }
+
+  .beta-note strong {
+    color: var(--amber-text);
   }
 </style>

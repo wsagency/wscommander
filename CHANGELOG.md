@@ -1,11 +1,11 @@
 # Changelog
 
 All notable releases and engineering changes for **WS Commander** are documented here.
-See [GitHub Releases](https://github.com/wsagency/wscommander/releases) for notarized universal macOS downloads.
+Current `1.0.x` builds are **Public Beta** releases — see [GitHub Releases](https://github.com/wsagency/wscommander/releases) for Apple-notarized universal macOS downloads.
 
 ## [Unreleased]
 
-## [1.0.8] - 2026-12-02
+## [1.0.8] (Beta) - 2026-12-02
 - **Parallel Run Now in Operations:** Added a **Run Now** control next to Pause and Cancel on queued Operations rows (`OperationAdmissionOrder.startParallel`, `FileOperationQueue.runNow`, `PaneOperationQueue.runNow`) so operations like **Create folder**, Trash, or disjoint copies can start immediately in parallel with active or globally paused transfers, while safely rejecting overlapping paths or shared remote sessions.
 - **Multi-Folder Recursive Sizing on `Space`:** Pressing `Space` with a mixed selection of folders and files now computes recursive sizes for **all** selected local folders concurrently without dropping selected files (`DirectorySizeCalculator`).
 - **Fixed `NSAlert` Accessory Layouts:** Resolved zero-frame layout collapsing in **Columns for …** (`Settings > Panels`) via explicit fitting-size calculation and a two-column layout when > 6 columns exist, along with sizing fixes in Inspector Find/Go To, Compare Directories, Archive Pack/Unpack options, and Change Attributes.

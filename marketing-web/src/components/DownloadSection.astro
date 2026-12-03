@@ -8,16 +8,28 @@ import { site } from '../data/site';
     <div class="grid">
       <div class="card main" data-reveal>
         <img class="app-icon" src="/icons/icon-metal.png" alt="" width="96" height="96" loading="lazy" decoding="async" />
-        <p class="eyebrow">Download · open source</p>
-        <h2 class="section-title" id="download-title">Get WS Commander <span class="num">v{site.version}</span></h2>
+        <p class="eyebrow">Download &amp; installation · public beta</p>
+        <h2 class="section-title" id="download-title">
+          Get WS Commander <span class="num">v{site.version}</span> <span class="beta-badge">{site.stage}</span>
+        </h2>
         <p class="lead">
           Universal binary for Apple Silicon and Intel. Signed and notarized by Apple. macOS {site.minMacOS} or later,
           verified through macOS 27.2. Build <span class="num">{site.build}</span>.
         </p>
 
+        <aside class="callout callout-warn" aria-labelledby="beta-warning-title">
+          <h3 id="beta-warning-title"><Icon name="alert" /> WARNING · Public Beta — Use at Your Own Risk</h3>
+          <p>
+            WS Commander is currently in <strong>beta</strong> and performs real filesystem operations (copy, move,
+            rename, directory sync, archive edits, and deletion). Keep verified backups of important data before
+            running bulk or remote operations. Provided &ldquo;as is&rdquo; without warranty of any kind under the MIT
+            License — you use it strictly at your own risk.
+          </p>
+        </aside>
+
         <a class="btn btn-primary big" href={site.download}>
           <Icon name="download" />
-          Download WS Commander <span class="num">v{site.version}</span>
+          Download WS Commander <span class="num">v{site.version}</span> {site.stage}
           <span class="sub">Universal notarized ZIP</span>
         </a>
 
@@ -31,6 +43,17 @@ import { site } from '../data/site';
           </div>
           <p class="verify">Verify in Terminal: <code>shasum -a 256 ~/Downloads/{site.downloadFile}</code></p>
         </div>
+
+        <aside class="callout callout-note" aria-labelledby="install-notes-title">
+          <h3 id="install-notes-title"><Icon name="info" /> NOTES · Installation &amp; Setup</h3>
+          <ul>
+            <li><strong>Install:</strong> Unzip the downloaded archive (after checking SHA-256) and drag <code>WS Commander.app</code> into <code>/Applications</code>.</li>
+            <li><strong>Gatekeeper:</strong> Signed and Apple-notarized (<code>spctl -a -vv "/Applications/WS Commander.app"</code> reports <code>Notarized Developer ID</code>).</li>
+            <li><strong>Permissions:</strong> On first use macOS may prompt for folder access or Full Disk Access for protected volumes in <em>System Settings &rarr; Privacy &amp; Security</em>.</li>
+            <li><strong>CLI &amp; MCP:</strong> Optionally link <code>wsc</code> into your <code>PATH</code>; the local Automation API and MCP server remain <strong>off by default</strong> until enabled in <em>Settings &rarr; Automation</em>.</li>
+            <li><strong>Beta feedback:</strong> Report bugs, edge cases, or suggestions on <a href={site.issues} rel="noopener">GitHub Issues</a>.</li>
+          </ul>
+        </aside>
 
         <ul class="links">
           <li><a class="btn btn-sm" href={site.releases} rel="noopener">GitHub Releases</a></li>
@@ -92,6 +115,93 @@ import { site } from '../data/site';
     color: var(--text-secondary);
     font-size: 1.05rem;
     max-width: 60ch;
+  }
+
+  .beta-badge {
+    display: inline-flex;
+    align-items: center;
+    vertical-align: middle;
+    margin-left: 6px;
+    padding: 4px 12px;
+    border-radius: var(--radius-pill);
+    border: 1px solid color-mix(in srgb, var(--amber) 50%, transparent);
+    background: var(--amber-soft);
+    color: var(--amber-text);
+    font-family: var(--font-mono);
+    font-size: 0.42em;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+  }
+
+  .callout {
+    margin-top: 20px;
+    padding: 16px 18px;
+    border: 1px solid var(--hairline);
+    border-left-width: 3px;
+    border-radius: var(--radius-md);
+  }
+
+  .callout h3 {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 0.84rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+  }
+
+  .callout h3 :global(svg) {
+    width: 17px;
+    height: 17px;
+    flex: none;
+  }
+
+  .callout p,
+  .callout ul {
+    margin-top: 10px;
+    font-size: 0.92rem;
+    line-height: 1.6;
+    color: var(--text-secondary);
+  }
+
+  .callout strong {
+    color: var(--text-primary);
+  }
+
+  .callout ul {
+    list-style: disc;
+    padding-left: 20px;
+    display: grid;
+    gap: 6px;
+  }
+
+  .callout-warn {
+    border-left-color: var(--amber);
+    background: color-mix(in srgb, var(--amber) 10%, var(--canvas));
+  }
+
+  .callout-warn h3 {
+    color: var(--amber-text);
+  }
+
+  .callout-note {
+    border-left-color: var(--cobalt);
+    background: color-mix(in srgb, var(--cobalt) 9%, var(--canvas));
+  }
+
+  .callout-note h3 {
+    color: var(--cobalt);
+  }
+
+  :global(html[data-theme='light']) .callout-warn {
+    background: color-mix(in srgb, var(--amber) 8%, var(--canvas));
+  }
+
+  :global(html[data-theme='light']) .callout-note {
+    background: color-mix(in srgb, var(--cobalt) 7%, var(--canvas));
   }
 
   .big {

@@ -5,6 +5,8 @@ export const site = {
   name: 'WS Commander',
   url: 'https://wscommander.com',
   version: '1.0.8',
+  stage: 'Beta',
+  versionLabel: '1.0.8 Beta',
   build: '9',
   minMacOS: '13.0',
   repo: 'https://github.com/wsagency/wscommander',
