@@ -16,6 +16,7 @@ extension AppDelegate {
                 .foregroundColor: NSColor.labelColor,
             ])])
         }
+        dispatcher.register("application.onboarding") { [weak self] _ in self?.showOnboarding(force: true) }
         dispatcher.register("application.quit") { _ in NSApplication.shared.terminate(nil) }
         dispatcher.register("settings.open") { [weak self] _ in self?.showSettings() }
         dispatcher.register("commandPalette.show") { [weak self] _ in self?.showCommandPalette() }

@@ -49,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
     private var settingsWindowController: SettingsWindowController?
+    private var onboardingSheetController: OnboardingWindowController?
     var commandPaletteWindowController: CommandPaletteWindowController?
     private var batchRenameWindowController: BatchRenameWindowController?
     private var remoteConnectionWindowController: RemoteConnectionWindowController?
@@ -295,9 +296,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         automationController?.applySettings()
         presentPendingSettingsDiagnostic()
         presentPendingRemoteProfileStoreError()
+        DispatchQueue.main.async { [weak self] in
+            self?.showOnboarding(force: false)
+        }
     }
     func applicationDidBecomeActive(_ notification: Notification) {
         functionKeyModeController?.applicationDidBecomeActive()
+        onboardingSheetController?.refreshFullDiskAccessStatus()
+        leftPane?.refreshPermissionPrompt()
+        rightPane?.refreshPermissionPrompt()
     }
     func applicationWillResignActive(_ notification: Notification) {
         functionKeyModeController?.applicationWillResignActive()
@@ -959,6 +966,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         WindowCentering.center(settingsWindowController?.window, on: window)
         settingsWindowController?.window?.makeKeyAndOrderFront(self)
     }
+    func showOnboarding(force: Bool = false) {
+        if !force {
+            let completedVersion = UserDefaults.standard.integer(forKey: FullDiskAccessInspector.onboardingCompletionDefaultsKey)
+            guard FullDiskAccessInspector.shouldPresentOnboardingOnLaunch(
+                completedVersion: completedVersion,
+                environment: ProcessInfo.processInfo.environment,
+                arguments: ProcessInfo.processInfo.arguments
+            ) else { return }
+        }
+        guard !isTerminating,
+              let window,
+              window.attachedSheet == nil,
+              onboardingSheetController == nil else { return }
+        let controller = OnboardingWindowController()
+        guard let sheetWindow = controller.window else { return }
+        onboardingSheetController = controller
+        controller.onComplete = { [weak self, weak window, weak sheetWindow] in
+            if let window, let sheetWindow {
+                window.endSheet(sheetWindow)
+            }
+            UserDefaults.standard.set(
+                FullDiskAccessInspector.currentOnboardingVersion,
+                forKey: FullDiskAccessInspector.onboardingCompletionDefaultsKey
+            )
+            self?.onboardingSheetController = nil
+            self?.activePane.focusTable()
+        }
+        window.beginSheet(sheetWindow) { [weak self] _ in
+            UserDefaults.standard.set(
+                FullDiskAccessInspector.currentOnboardingVersion,
+                forKey: FullDiskAccessInspector.onboardingCompletionDefaultsKey
+            )
+            self?.onboardingSheetController = nil
+            self?.activePane.focusTable()
+        }
+    }
     func showCommandPalette() {
         if commandPaletteWindowController == nil {
             commandPaletteWindowController = CommandPaletteWindowController(registry: commandRegistry,
@@ -1042,6 +1085,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         pane.onOpenInNewTab = { [weak self, weak pane] location, other in
             guard let self, let pane else { return }
             (other ? self.otherPane : pane).createTab(at: location)
+        }
+        pane.onOpenFullDiskAccessSettings = {
+            NSWorkspace.shared.open(FullDiskAccessInspector.systemSettingsURL)
         }
         pane.onCreateFilePromise = { [weak self, weak pane] reference, name, isDirectory in
             guard let self, let pane else { return nil }

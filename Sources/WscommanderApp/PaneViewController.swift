@@ -90,8 +90,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var thumbnailControlsWidthConstraint: NSLayoutConstraint?
     private var isUpdatingCollectionSelection = false
     private let status = NSTextField(labelWithString: "")
+    private let fullDiskAccessButton = NSButton(frame: .zero)
+    private var showsFullDiskAccessPrompt = false
     private let transferPauseButton = NSButton(frame: .zero)
     private let transferCancelButton = NSButton(frame: .zero)
+    var onOpenFullDiskAccessSettings: (() -> Void)?
+    var fullDiskAccessStatusProvider: () -> FullDiskAccessStatus = { FullDiskAccessInspector.checkStatus() }
     private var scrollView: NSScrollView { fullPresentation.scrollView }
     private var isActive = false
     private var showOnlySelected = false
@@ -504,6 +508,18 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         table.onSwitchPane = { [weak self] in self?.onSwitchPane?() }
         status.setAccessibilityIdentifier("pane-\(paneID)-status")
         status.setAccessibilityLabel(String(localized: "Pane status"))
+        fullDiskAccessButton.bezelStyle = .inline
+        fullDiskAccessButton.controlSize = .small
+        fullDiskAccessButton.title = String(localized: "Grant Full Disk Access…", comment: "Button shown in pane status bar when a local folder listing is denied by macOS permissions.")
+        fullDiskAccessButton.image = NSImage(systemSymbolName: "lock.shield", accessibilityDescription: nil)
+        fullDiskAccessButton.imagePosition = .imageLeading
+        fullDiskAccessButton.isHidden = true
+        fullDiskAccessButton.setAccessibilityIdentifier("pane-\(paneID)-grant-fda")
+        fullDiskAccessButton.toolTip = String(localized: "Open macOS Privacy & Security settings to grant Full Disk Access", comment: "Tooltip for pane Full Disk Access button.")
+        fullDiskAccessButton.target = self
+        fullDiskAccessButton.action = #selector(openFullDiskAccessSettings(_:))
+        fullDiskAccessButton.setContentHuggingPriority(.required, for: .horizontal)
+        fullDiskAccessButton.setContentCompressionResistancePriority(.required, for: .horizontal)
         transferPauseButton.bezelStyle = .inline
         transferPauseButton.isBordered = false
         transferPauseButton.controlSize = .small
@@ -516,7 +532,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         transferCancelButton.setAccessibilityIdentifier("pane-\(paneID)-transfer-cancel")
         transferCancelButton.target = self
         transferCancelButton.action = #selector(cancelPaneTransfers(_:))
-        let statusRow = NSStackView(views: [status, transferPauseButton, transferCancelButton])
+        let statusRow = NSStackView(views: [status, fullDiskAccessButton, transferPauseButton, transferCancelButton])
         statusRow.orientation = .horizontal
         statusRow.alignment = .centerY
         statusRow.spacing = 4
@@ -945,8 +961,18 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         transferCancelButton.isHidden = !visible
     }
 
+    @objc private func openFullDiskAccessSettings(_ sender: Any?) { onOpenFullDiskAccessSettings?() }
     @objc private func togglePaneTransfers(_ sender: Any?) { onTogglePaneTransfers?() }
     @objc private func cancelPaneTransfers(_ sender: Any?) { onCancelPaneTransfers?() }
+
+    func refreshPermissionPrompt() {
+        guard showsFullDiskAccessPrompt, fullDiskAccessStatusProvider() == .granted else { return }
+        showsFullDiskAccessPrompt = false
+        fullDiskAccessButton.isHidden = true
+        if listingError != nil {
+            loadDirectory()
+        }
+    }
     func toggleCurrentMarkAndAdvance() {
         let row = currentCursorIndex >= 0 ? currentCursorIndex : 0
         guard visibleEntries.indices.contains(row) else { return }
@@ -1672,6 +1698,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
 
     func updateStatus() {
+        fullDiskAccessButton.isHidden = !showsFullDiskAccessPrompt
         if let listingError { displayStatus(listingError); return }
         let summary = PaneStatusModel.summary(visible: visibleStatistics, selected: selectedStatistics,
                                               sizeFormat: panelSettings.sizeFormat, branch: branchViewAdapter.status)
@@ -1891,7 +1918,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         generation = request
         metadataLoader.invalidateRequests()
         let destination = listingRequest.destination
-        if showsProgress { listingError = nil }
+        if showsProgress {
+            listingError = nil
+            showsFullDiskAccessPrompt = false
+            fullDiskAccessButton.isHidden = true
+        }
         refreshVolumeCapacity(for: destination)
         if showsProgress {
             let loading = isNavigation
@@ -1933,6 +1964,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                     return
                 }
                 listingError = nil
+                showsFullDiskAccessPrompt = false
                 let didChangeLocation = listingModel.navigation.location != tabs.activeNavigation.location
                 tabs.activeNavigation = listingModel.navigation
                 if didChangeLocation { filterField.stringValue = "" }
@@ -1972,6 +2004,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 listingError = String.localizedStringWithFormat(
                     String(localized: "%1$@: %2$@"), router.displayString(for: destination), error.localizedDescription
                 )
+                showsFullDiskAccessPrompt = {
+                    if case .local = destination,
+                       FullDiskAccessInspector.isPermissionDeniedError(error),
+                       fullDiskAccessStatusProvider() == .notGranted {
+                        return true
+                    }
+                    return false
+                }()
                 updateStatus()
                 if watchToken == nil { startWatching(navigation.location) }
             }

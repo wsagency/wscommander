@@ -4,6 +4,7 @@ All notable releases and engineering changes for **WS Commander** are documented
 Current `1.0.x` builds are **Public Beta** releases — see [GitHub Releases](https://github.com/wsagency/wscommander/releases) for Apple-notarized universal macOS downloads.
 
 ## [Unreleased]
+- **First-Launch Onboarding & Contextual Full Disk Access Prompt:** Added a non-blocking **Welcome & Setup…** sheet (`App > Welcome & Setup…`, shown once on first launch) presenting the Public Beta disclaimer and a live Full Disk Access check with direct shortcut to *System Settings > Privacy & Security > Full Disk Access*, plus a contextual **`Grant Full Disk Access…`** status-bar button whenever a local folder listing encounters a macOS permission-denied error (`FullDiskAccessInspector`, `OnboardingWindowController`).
 
 ## [1.0.8] (Beta) - 2026-12-02
 - **Parallel Run Now in Operations:** Added a **Run Now** control next to Pause and Cancel on queued Operations rows (`OperationAdmissionOrder.startParallel`, `FileOperationQueue.runNow`, `PaneOperationQueue.runNow`) so operations like **Create folder**, Trash, or disjoint copies can start immediately in parallel with active or globally paused transfers, while safely rejecting overlapping paths or shared remote sessions.

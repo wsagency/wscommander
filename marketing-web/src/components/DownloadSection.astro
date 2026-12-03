@@ -49,7 +49,7 @@ import { site } from '../data/site';
           <ul>
             <li><strong>Install:</strong> Unzip the downloaded archive (after checking SHA-256) and drag <code>WS Commander.app</code> into <code>/Applications</code>.</li>
             <li><strong>Gatekeeper:</strong> Signed and Apple-notarized (<code>spctl -a -vv "/Applications/WS Commander.app"</code> reports <code>Notarized Developer ID</code>).</li>
-            <li><strong>Permissions:</strong> On first use macOS may prompt for folder access or Full Disk Access for protected volumes in <em>System Settings &rarr; Privacy &amp; Security</em>.</li>
+            <li><strong>Permissions (Full Disk Access — Recommended, optional):</strong> Basic folders work via standard macOS prompts, while enabling <em>System Settings &rarr; Privacy &amp; Security &rarr; Full Disk Access</em> avoids repeated folder prompts and lets Find Files (<code>⌘F</code>), <code>Space</code> sizing, Branch View, and Sync read protected <code>~/Library</code> and backup folders. Note: if you enable the optional local Automation API / MCP server, connected AI clients inherit WS Commander&rsquo;s file access.</li>
             <li><strong>CLI &amp; MCP:</strong> Optionally link <code>wsc</code> into your <code>PATH</code>; the local Automation API and MCP server remain <strong>off by default</strong> until enabled in <em>Settings &rarr; Automation</em>.</li>
             <li><strong>Beta feedback:</strong> Report bugs, edge cases, or suggestions on <a href={site.issues} rel="noopener">GitHub Issues</a>.</li>
           </ul>

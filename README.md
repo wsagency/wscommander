@@ -30,7 +30,7 @@ WS Commander is a native macOS dual-pane file manager for local APFS/HFS+ volume
 > [!NOTE]
 > **Installation Notes**
 > - **Compatibility:** Universal Binary (`arm64` + `x86_64`) for macOS 13.0 or later, verified through macOS 27.2.
-> - **macOS Permissions:** Grant folder access prompts or **Full Disk Access** in *System Settings > Privacy & Security* when working with protected volumes or Time Machine / system paths.
+> - **Full Disk Access (Recommended, optional):** Basic folders work via standard macOS prompts. Granting **Full Disk Access** in *System Settings > Privacy & Security > Full Disk Access* avoids repeated folder prompts and lets Find Files (`⌘F`), `Space` sizing, Branch View, and Sync read protected `~/Library` and backup folders. On future beta builds, WS Commander also includes a first-launch **WS Commander > Welcome & Setup…** onboarding sheet and a contextual **`Grant Full Disk Access…`** status-bar button whenever a local listing hits permission denial. Note: if you enable the optional local Automation API / MCP server, connected AI clients inherit WS Commander's file access.
 > - **Automation API & MCP (`wsc mcp`):** Disabled (**off**) by default. Enable read/mutate permissions explicitly in *Settings > Automation*.
 > - **Direct Copy (SMB):** Optional and opt-in; verifies SSH/SMB targets before copying directly between Macs and NAS shares.
 > - **Feedback & Bug Reports:** Report any beta regressions or feature requests on [GitHub Issues](https://github.com/wsagency/wscommander/issues).
