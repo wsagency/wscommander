@@ -1,0 +1,65 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import { site } from '../data/site';
+---
+
+<Base
+  title="404 — Page Not Found | WS Commander"
+  description="The requested page could not be found on wscommander.com."
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section nf" aria-labelledby="nf-title">
+      <div class="container nf-inner">
+        <p class="eyebrow">404 · Not found</p>
+        <h1 id="nf-title">Page not found</h1>
+        <p class="nf-lead">
+          The page you asked for does not exist or may have moved. Head back to the WS Commander overview, check
+          notarized releases on GitHub, or inspect the design system tokens.
+        </p>
+        <div class="nf-actions">
+          <a class="btn btn-primary" href="/">Back to wscommander.com</a>
+          <a class="btn btn-secondary" href={site.releases} rel="noopener">GitHub Releases</a>
+          <a class="btn btn-ghost" href={site.designSystem} rel="noopener">Design System</a>
+        </div>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .nf {
+    padding-block: clamp(72px, 12vw, 136px);
+  }
+
+  .nf-inner {
+    display: grid;
+    justify-items: center;
+    text-align: center;
+    max-width: 680px;
+  }
+
+  .nf-inner h1 {
+    font-size: clamp(2.4rem, 1.5rem + 3.2vw, 3.8rem);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+  }
+
+  .nf-lead {
+    margin-top: var(--space-4);
+    font-size: 1.08rem;
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+
+  .nf-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 10px;
+    margin-top: var(--space-6);
+  }
+</style>

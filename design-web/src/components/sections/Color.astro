@@ -1,0 +1,133 @@
+---
+import SectionHead from '../SectionHead.astro';
+import { themes, brandHarmony, contrastRows, contrast, rate, tokenValue, type ThemeKey } from '../../data/tokens';
+
+const themeKeys: ThemeKey[] = ['dark', 'light'];
+const columns = [
+  { theme: 'dark' as ThemeKey, bg: '--bg-canvas', label: 'Obsidian · canvas' },
+  { theme: 'dark' as ThemeKey, bg: '--bg-surface-1', label: 'Obsidian · surface-1' },
+  { theme: 'light' as ThemeKey, bg: '--bg-canvas', label: 'Alabaster · canvas' },
+  { theme: 'light' as ThemeKey, bg: '--bg-surface-1', label: 'Alabaster · surface-1' },
+];
+const matrix = contrastRows.map((row) => ({
+  ...row,
+  cells: columns.map((c) => {
+    const fg = tokenValue(c.theme, row.token);
+    const bg = tokenValue(c.theme, c.bg);
+    return { fg, bg, ...rate(contrast(fg, bg), row.kind) };
+  }),
+}));
+const ctaDark = rate(contrast('#07090d', '#ffffff'), 'text');
+const ctaLight = rate(contrast('#ffffff', '#141920'), 'text');
+---
+
+<section class="section" id="color" aria-labelledby="color-title">
+  <div class="wrap">
+    <SectionHead num="02" label="COLOR SYSTEM & WCAG 2.2 AA CONTRAST" titleId="color-title">
+      <Fragment slot="title">Two themes.<br />One measured palette.</Fragment>
+      <Fragment slot="lede">Obsidian Instrument is the default; Brushed Alabaster echoes the WS Agency paper tone. Select any swatch to copy its hex value or its custom property.</Fragment>
+    </SectionHead>
+
+    <div class="grid grid--2 theme-panels">
+      {
+        themeKeys.map((key) => (
+          <article class="theme-panel wsc-brand" data-theme={key} aria-labelledby={`theme-${key}-title`}>
+            <div class="theme-panel__head">
+              <h3 id={`theme-${key}-title`}>{themes[key].title}</h3>
+              <p class="mono small muted">{themes[key].subtitle}</p>
+            </div>
+            <ul class="swatches">
+              {themes[key].tokens.map((t) => (
+                <li class="swatch">
+                  <span class="swatch__chip" style={`--chip:${t.value}`} aria-hidden="true" />
+                  <span class="swatch__meta">
+                    <span class="swatch__role">{t.role}</span>
+                  </span>
+                  <span class="swatch__actions">
+                    <button
+                      type="button"
+                      class="copy-btn copy-btn--hex"
+                      data-copy={t.value}
+                      data-copy-label={`${t.value} (${t.name}, ${themes[key].title})`}
+                    >
+                      {t.value}
+                    </button>
+                    <button type="button" class="copy-btn copy-btn--var" data-copy={`var(${t.name})`} data-copy-label={`var(${t.name})`}>
+                      {t.name}
+                    </button>
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </article>
+        ))
+      }
+    </div>
+
+    <h3 class="subhead">WS Agency brand harmony</h3>
+    <ul class="harmony">
+      {
+        brandHarmony.map((b) => (
+          <li class="harmony__item">
+            <span class="harmony__field" style={`--chip:${b.value}`} aria-hidden="true" />
+            <div class="harmony__body">
+              <h4>{b.name}</h4>
+              <p class="small muted">{b.note}</p>
+              <span class="swatch__actions">
+                <button type="button" class="copy-btn copy-btn--hex" data-copy={b.value} data-copy-label={`${b.value} (${b.name})`}>
+                  {b.value}
+                </button>
+                <button type="button" class="copy-btn copy-btn--var" data-copy={`var(${b.token})`} data-copy-label={`var(${b.token})`}>
+                  {b.token}
+                </button>
+              </span>
+            </div>
+          </li>
+        ))
+      }
+    </ul>
+
+    <h3 class="subhead" id="matrix-title">Contrast ratio matrix</h3>
+    <p class="muted matrix-note">
+      Ratios are computed at build time from the token hex values with the WCAG 2.x relative-luminance formula and truncated (never rounded up).
+      Text pairs need 4.5:1 for AA (SC&nbsp;1.4.3) and 7:1 for AAA; non-text UI needs 3:1 (SC&nbsp;1.4.11). Primary CTA:
+      <strong class="mono">{ctaDark.ratio}:1 {ctaDark.label}</strong> dark, <strong class="mono">{ctaLight.ratio}:1 {ctaLight.label}</strong> light.
+    </p>
+    <div class="table-scroll" role="region" aria-labelledby="matrix-title" tabindex="0">
+      <table class="matrix">
+        <caption class="sr-only">Contrast ratios of each foreground token against canvas and surface-1, in both themes</caption>
+        <thead>
+          <tr>
+            <th scope="col">Token</th>
+            <th scope="col">Role</th>
+            {columns.map((c) => <th scope="col">{c.label}</th>)}
+          </tr>
+        </thead>
+        <tbody>
+          {
+            matrix.map((row) => (
+              <tr>
+                <th scope="row"><code>{row.token}</code></th>
+                <td class="muted">{row.role}</td>
+                {row.cells.map((c) => (
+                  <td>
+                    <span class="ratio-cell">
+                      <span class="ratio-sample" style={`color:${c.fg};background:${c.bg}`} aria-hidden="true">
+                        {row.kind === 'ui' ? '■' : 'Aa'}
+                      </span>
+                      <span class="mono num">{c.ratio.toFixed(1)}:1</span>
+                      <span class={`lvl lvl--${c.level}`}>{c.label}</span>
+                    </span>
+                  </td>
+                ))}
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+    <p class="small muted">
+      Every text token clears 4.5:1 AA and every UI boundary token clears 3.0:1 across <code>--bg-canvas</code>, <code>--bg-surface-1</code>, and <code>--bg-surface-2</code> in both Obsidian and Alabaster.
+    </p>
+  </div>
+</section>

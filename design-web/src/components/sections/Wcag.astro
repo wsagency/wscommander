@@ -1,0 +1,117 @@
+---
+import SectionHead from '../SectionHead.astro';
+import { linkSnippet, htmlSnippet, cssSnippet } from '../../data/snippets';
+
+const principles = [
+  {
+    name: 'Perceivable',
+    items: [
+      { sc: '1.1.1', title: 'Non-text Content', level: 'A', how: 'Meaningful images carry alt text; decorative images inside labelled links use alt="".' },
+      { sc: '1.3.1', title: 'Info and Relationships', level: 'A', how: 'Tables use caption and scoped headers; specimens use listbox, tablist and progressbar roles.' },
+      { sc: '1.4.3', title: 'Contrast (Minimum)', level: 'AA', how: 'All text tokens clear 4.5:1 on canvas and surface-1 in both themes; most reach 7:1 AAA.' },
+      { sc: '1.4.10', title: 'Reflow', level: 'AA', how: 'Single-column at 320 px; wide tables scroll inside focusable regions, never the page.' },
+      { sc: '1.4.11', title: 'Non-text Contrast', level: 'AA', how: '--border-ui, --focus-ring and --accent-amber clear 3:1 against their surfaces.' },
+      { sc: '1.4.12', title: 'Text Spacing', level: 'AA', how: 'No fixed-height text containers; spacing overrides reflow without clipping.' },
+    ],
+  },
+  {
+    name: 'Operable',
+    items: [
+      { sc: '2.1.1', title: 'Keyboard', level: 'A', how: 'Every control is a native button, link or input, or implements the APG keyboard pattern.' },
+      { sc: '2.2.2', title: 'Pause, Stop, Hide', level: 'A', how: 'The Motion toggle freezes every looping animation and ticking counter.' },
+      { sc: '2.3.3', title: 'Animation from Interactions', level: 'AAA', how: 'prefers-reduced-motion: reduce starts the site paused and zeroes duration tokens.' },
+      { sc: '2.4.1', title: 'Bypass Blocks', level: 'A', how: 'Skip link to main content is the first focusable element.' },
+      { sc: '2.4.7', title: 'Focus Visible', level: 'AA', how: '3 px --focus-ring outline at 3 px offset on :focus-visible.' },
+      { sc: '2.4.11', title: 'Focus Not Obscured (Minimum)', level: 'AA', how: 'scroll-padding-top reserves room for the sticky glass topbar.' },
+      { sc: '2.5.8', title: 'Target Size (Minimum)', level: 'AA', how: 'Nav, toggles and controls are at least 44 × 44 px — well above the 24 px minimum.' },
+    ],
+  },
+  {
+    name: 'Understandable',
+    items: [
+      { sc: '3.1.1', title: 'Language of Page', level: 'A', how: 'html lang="en".' },
+      { sc: '3.2.1', title: 'On Focus', level: 'A', how: 'Focus never triggers navigation, theme or layout changes.' },
+      { sc: '3.3.2', title: 'Labels or Instructions', level: 'A', how: 'Inputs have visible or programmatic labels; keyboard hints sit beside each widget.' },
+    ],
+  },
+  {
+    name: 'Robust',
+    items: [
+      { sc: '4.1.2', title: 'Name, Role, Value', level: 'A', how: 'Landmarks (header, nav, main, footer), aria-pressed toggles, aria-selected tabs and options.' },
+      { sc: '4.1.3', title: 'Status Messages', level: 'AA', how: 'A polite live region announces copy confirmations and queue actions.' },
+    ],
+  },
+];
+---
+
+<section class="section" id="wcag" aria-labelledby="wcag-title">
+  <div class="wrap">
+    <SectionHead num="08" label="WCAG 2.2 AA CONFORMANCE & QUICK INTEGRATION" titleId="wcag-title">
+      <Fragment slot="title">Accessible by default.<br />Linkable in one line.</Fragment>
+      <Fragment slot="lede">The checklist this site is built and reviewed against, followed by everything you need to use the tokens in your own project.</Fragment>
+    </SectionHead>
+
+    <div class="grid grid--2 checklist">
+      {
+        principles.map((p) => (
+          <article class="card">
+            <p class="card__label">Principle</p>
+            <h3>{p.name}</h3>
+            <ul class="checks">
+              {p.items.map((i) => (
+                <li>
+                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5 12.5l4.5 4.5L19 7.5" />
+                  </svg>
+                  <div>
+                    <p class="checks__title">
+                      <span class="mono">SC {i.sc}</span> {i.title} <span class="lvl lvl--sc">{i.level}</span>
+                    </p>
+                    <p class="small muted">{i.how}</p>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </article>
+        ))
+      }
+    </div>
+
+    <h3 class="subhead">Quick integration</h3>
+    <div class="grid grid--3 snippet-grid">
+      <div class="snippet">
+        <div class="snippet__head">
+          <h4 id="int-link-title">1 · Link fonts &amp; tokens</h4>
+          <button type="button" class="btn btn--sm btn--secondary" data-copy-target="#int-link" data-copy-label="link tags">Copy</button>
+        </div>
+        <pre class="code code--scroll" role="region" tabindex="0" aria-labelledby="int-link-title"><code id="int-link">{linkSnippet}</code></pre>
+      </div>
+      <div class="snippet">
+        <div class="snippet__head">
+          <h4 id="int-html-title">2 · Set theme &amp; motion</h4>
+          <button type="button" class="btn btn--sm btn--secondary" data-copy-target="#int-html" data-copy-label="HTML root snippet">Copy</button>
+        </div>
+        <pre class="code code--scroll" role="region" tabindex="0" aria-labelledby="int-html-title"><code id="int-html">{htmlSnippet}</code></pre>
+      </div>
+      <div class="snippet">
+        <div class="snippet__head">
+          <h4 id="int-css-title">3 · Build with tokens</h4>
+          <button type="button" class="btn btn--sm btn--secondary" data-copy-target="#int-css" data-copy-label="CSS example">Copy</button>
+        </div>
+        <pre class="code code--scroll" role="region" tabindex="0" aria-labelledby="int-css-title"><code id="int-css">{cssSnippet}</code></pre>
+      </div>
+    </div>
+    <div class="callout glass">
+      <div>
+        <h4>Prefer the whole file?</h4>
+        <p class="muted">One stylesheet, no build step, MIT licensed.</p>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn--primary" data-copy='<link rel="stylesheet" href="https://design.wscommander.com/tokens.css">' data-copy-label="tokens.css link tag">
+          Copy &lt;link&gt; tag
+        </button>
+        <a class="btn btn--secondary" href="/tokens.css" download>Download tokens.css</a>
+      </div>
+    </div>
+  </div>
+</section>

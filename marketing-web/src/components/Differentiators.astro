@@ -1,0 +1,333 @@
+---
+const finishes = ['icon-metal', 'icon-glass-white', 'icon-glass-dark', 'icon-glass-red', 'icon-glass-blue'];
+---
+
+<section class="section" id="why" aria-labelledby="why-title">
+  <div class="container">
+    <div class="section-head" data-reveal>
+      <p class="eyebrow">Why power users switch</p>
+      <h2 class="section-title" id="why-title">Six things no other Mac file manager does together.</h2>
+      <p class="section-lead">
+        WS Commander keeps the keyboard-first dual-pane workflow you already know and adds the pieces modern work needs:
+        an AI-safe automation surface, a parallel queue, and network copies that skip your workstation.
+      </p>
+    </div>
+
+    <ul class="bento">
+      <li class="card tile t-mcp" data-reveal>
+        <span class="tag">AI automation</span>
+        <h3>Built-in 30-tool MCP server &amp; private socket API</h3>
+        <p>
+          Native <code>wsc mcp</code> for Claude Code, Claude Desktop and Codex. Three independent permission switches,
+          protected home and system paths, and every call recorded in <code>automation-audit.jsonl</code>. Unlike
+          proprietary managers or third-party glue scripts, the security guarantees are part of the app — and the API is
+          off until you turn it on.
+        </p>
+        <ul class="toggles" aria-label="Permission switches in Settings › Automation">
+          <li><span class="sw on" aria-hidden="true"></span> Enable local automation API (read &amp; navigate)</li>
+          <li><span class="sw" aria-hidden="true"></span> Allow file changes</li>
+          <li><span class="sw" aria-hidden="true"></span> Allow destructive operations without confirmation</li>
+        </ul>
+      </li>
+
+      <li class="card tile t-queue" data-reveal>
+        <span class="tag">Operations</span>
+        <h3>Parallel <em>Run Now</em> queue + <kbd>F2</kbd> handoff</h3>
+        <p>
+          Start a <kbd>F5</kbd>/<kbd>F6</kbd> transfer in the foreground, press <kbd>F2</kbd> to hand it to the
+          background queue mid-flight, or click <strong>Run Now</strong> to run Create folder, Trash or disjoint copies
+          in parallel with a slow transfer. Overlapping paths stay safely serialized.
+        </p>
+      </li>
+
+      <li class="card tile t-direct" data-reveal>
+        <span class="tag">Network</span>
+        <h3>Direct Copy (SMB) offload</h3>
+        <p>
+          When two SMB shares are mounted and the source Mac also mounts the NAS, WS Commander runs the copy
+          <strong>Source Mac → NAS</strong> over SSH and verifies a metadata fingerprint. No slow double hop through your
+          workstation.
+        </p>
+        <svg class="mini-net" viewBox="0 0 240 54" aria-hidden="true">
+          <rect x="1" y="12" width="64" height="30" rx="8" />
+          <rect x="175" y="12" width="64" height="30" rx="8" class="nas" />
+          <text x="33" y="31" text-anchor="middle">Source</text>
+          <text x="207" y="31" text-anchor="middle">NAS</text>
+          <path d="M70 27h96" class="flow" />
+        </svg>
+      </li>
+
+      <li class="card tile t-keys" data-reveal>
+        <span class="tag">Keyboard</span>
+        <h3>Automatic per-app <kbd>F1</kbd>–<kbd>F12</kbd> + real Total Commander muscle memory</h3>
+        <p>
+          A built-in IOKit switcher turns on standard function keys while WS Commander is focused and restores media
+          keys when you switch away.
+        </p>
+        <dl class="keymap">
+          <div><dt><kbd>F3</kbd></dt><dd>Lister</dd></div>
+          <div><dt><kbd>F4</kbd></dt><dd>Editor</dd></div>
+          <div><dt><kbd>F5</kbd></dt><dd>Copy</dd></div>
+          <div><dt><kbd>F6</kbd></dt><dd>Move</dd></div>
+          <div><dt><kbd>F7</kbd></dt><dd>Folder</dd></div>
+          <div><dt><kbd>F8</kbd></dt><dd>Delete</dd></div>
+          <div><dt><kbd>Insert</kbd></dt><dd>Mark</dd></div>
+          <div><dt><kbd>+</kbd> <kbd>-</kbd> <kbd>*</kbd></dt><dd>Select</dd></div>
+        </dl>
+      </li>
+
+      <li class="card tile t-swift" data-reveal>
+        <span class="tag">Engineering</span>
+        <h3>100% Swift 5, AppKit &amp; Darwin syscalls</h3>
+        <p>
+          Zero Electron. Zero CocoaPods or SPM dependencies. Direct <code>getattrlistbulk</code>,
+          <code>clonefile</code>, <code>fcopyfile</code>, descriptor-relative <code>openat</code>, and
+          Boyer–Moore–Horspool scanning.
+        </p>
+        <p class="zero num"><span>0</span> third-party dependencies</p>
+      </li>
+
+      <li class="card tile t-themes" data-reveal>
+        <span class="tag">Look &amp; feel</span>
+        <h3>5 dock icon finishes, Liquid Glass &amp; 8 themes</h3>
+        <p>
+          Live-switchable Brushed Metal plus four Glass finishes, macOS 26/27 Liquid Glass, and System, Light, Dark,
+          Commander Classic, Nord, Dracula and Solarized Light themes — or build your own.
+        </p>
+        <div class="finishes" aria-hidden="true">
+          {finishes.map((f) => <img src={`/icons/${f}.png`} alt="" width="56" height="56" loading="lazy" decoding="async" />)}
+        </div>
+      </li>
+    </ul>
+  </div>
+</section>
+
+<style>
+  .bento {
+    list-style: none;
+    display: grid;
+    gap: 16px;
+    grid-template-columns: 1fr;
+  }
+
+  @media (min-width: 760px) {
+    .bento {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (min-width: 1060px) {
+    .bento {
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+    }
+    .t-mcp {
+      grid-column: span 4;
+    }
+    .t-queue {
+      grid-column: span 2;
+    }
+    .t-direct {
+      grid-column: span 2;
+    }
+    .t-keys {
+      grid-column: span 4;
+    }
+    .t-swift {
+      grid-column: span 3;
+    }
+    .t-themes {
+      grid-column: span 3;
+    }
+  }
+
+  .tile {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 26px;
+    overflow: hidden;
+  }
+
+  .tile::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    pointer-events: none;
+    background: radial-gradient(70% 60% at 100% 0%, var(--cobalt-soft), transparent 70%);
+    opacity: 0.6;
+  }
+
+  .t-mcp::after,
+  .t-direct::after {
+    background: radial-gradient(70% 60% at 100% 0%, var(--amber-soft), transparent 70%);
+  }
+
+  .tile > * {
+    position: relative;
+    z-index: 1;
+  }
+
+  .tag {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--amber-text);
+  }
+
+  .tile h3 {
+    font-size: 1.3rem;
+    font-weight: 700;
+  }
+
+  .tile h3 em {
+    font-style: normal;
+    color: var(--amber-text);
+  }
+
+  .tile p {
+    color: var(--text-secondary);
+  }
+
+  .tile strong {
+    color: var(--text-primary);
+  }
+
+  .toggles {
+    list-style: none;
+    display: grid;
+    gap: 8px;
+    margin-top: 4px;
+    font-size: 0.9rem;
+    color: var(--text-primary);
+  }
+
+  .toggles li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .sw {
+    position: relative;
+    flex: none;
+    width: 32px;
+    height: 18px;
+    border-radius: 99px;
+    border: 1px solid var(--border-ui);
+    background: var(--surface-2);
+  }
+
+  .sw::after {
+    content: '';
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: var(--text-muted);
+  }
+
+  .sw.on {
+    background: var(--cobalt);
+    border-color: var(--cobalt);
+  }
+
+  .sw.on::after {
+    left: 16px;
+    background: #fff;
+  }
+
+  .mini-net {
+    width: 100%;
+    max-width: 320px;
+    margin-top: auto;
+  }
+
+  .mini-net rect {
+    fill: var(--surface-2);
+    stroke: var(--border-ui);
+  }
+
+  .mini-net rect.nas {
+    stroke: var(--amber);
+  }
+
+  .mini-net text {
+    fill: var(--text-primary);
+    font: 600 12px var(--font-body);
+  }
+
+  .mini-net .flow {
+    stroke: var(--amber);
+    stroke-width: 3;
+    stroke-linecap: round;
+    stroke-dasharray: 6 8;
+    animation: flow 1s linear infinite;
+  }
+
+  @keyframes flow {
+    to {
+      stroke-dashoffset: -14;
+    }
+  }
+
+  .keymap {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(120px, 1fr));
+    gap: 8px;
+    margin: 4px 0 0;
+  }
+
+  .keymap div {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+  }
+
+  .keymap dt {
+    display: flex;
+    gap: 3px;
+  }
+
+  .keymap dd {
+    margin: 0;
+    font-size: 0.85rem;
+    color: var(--text-secondary);
+  }
+
+  .zero {
+    margin-top: auto;
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    font-size: 0.9rem;
+  }
+
+  .zero span {
+    font-family: var(--font-display);
+    font-size: 3.2rem;
+    font-weight: 800;
+    line-height: 1;
+    color: var(--amber-text);
+  }
+
+  .finishes {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: auto;
+  }
+
+  .finishes img {
+    width: 56px;
+    height: 56px;
+    filter: drop-shadow(0 6px 12px rgba(0, 0, 0, 0.3));
+  }
+</style>

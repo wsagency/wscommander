@@ -1,0 +1,98 @@
+---
+import SectionHead from '../SectionHead.astro';
+import { typeScale } from '../../data/tokens';
+---
+
+<section class="section" id="typography" aria-labelledby="typography-title">
+  <div class="wrap">
+    <SectionHead num="03" label="TYPOGRAPHY" titleId="typography-title">
+      <Fragment slot="title">Three families.<br />Zero jitter.</Fragment>
+      <Fragment slot="lede">Manrope sets the voice, Inter carries the interface, and JetBrains Mono keeps every counter, path and shortcut on a fixed grid.</Fragment>
+    </SectionHead>
+
+    <div class="type-specimens">
+      <article class="card specimen">
+        <p class="card__label">--font-display · Manrope 800 · -0.045em</p>
+        <h3 class="specimen__name">Manrope Display</h3>
+        <p class="specimen__display">Two panes.<br />One cursor.</p>
+        <p class="mono small muted">Aa Bb Cc · 0123456789 · ČĆŽŠĐ čćžšđ</p>
+      </article>
+
+      <article class="card specimen">
+        <p class="card__label">--font-sans · Inter 400–700</p>
+        <h3 class="specimen__name">Inter UI</h3>
+        <p class="specimen__body">
+          Copy, move and compare across local disks, archives and SMB shares. Operations run in a background queue, so the panes stay
+          responsive while gigabytes move.
+        </p>
+        <table class="mini-table">
+          <caption class="sr-only">Inter table text sample</caption>
+          <thead><tr><th scope="col">Name</th><th scope="col">Size</th><th scope="col">Kind</th></tr></thead>
+          <tbody>
+            <tr><td>Masters</td><td class="num">—</td><td>Folder</td></tr>
+            <tr><td>render-final.mov</td><td class="num">4.2 GB</td><td>Movie</td></tr>
+            <tr><td>notes.md</td><td class="num">12 KB</td><td>Markdown</td></tr>
+          </tbody>
+        </table>
+      </article>
+
+      <article class="card specimen specimen--mono">
+        <p class="card__label">--font-mono · JetBrains Mono · tabular-nums</p>
+        <h3 class="specimen__name">JetBrains Mono</h3>
+        <div class="tabular-demo" data-ticker>
+          <div class="tabular-demo__col">
+            <p class="tabular-demo__label">font-variant-numeric: tabular-nums</p>
+            <p class="tabular-demo__row tnum"><span data-tick="pct">75%</span> · <span data-tick="rate">2,401</span> MB/s</p>
+            <p class="tabular-demo__row tnum"><span data-tick="ms">317</span> ms</p>
+            <p class="tabular-demo__row tnum">⌘⇧O</p>
+          </div>
+          <div class="tabular-demo__col tabular-demo__col--bad">
+            <p class="tabular-demo__label">Proportional Inter (jitters)</p>
+            <p class="tabular-demo__row pnum"><span data-tick="pct">75%</span> · <span data-tick="rate">2,401</span> MB/s</p>
+            <p class="tabular-demo__row pnum"><span data-tick="ms">317</span> ms</p>
+            <p class="tabular-demo__row pnum">⌘⇧O</p>
+          </div>
+        </div>
+        <p class="small muted">Values tick while motion is running. Pause motion and they hold still.</p>
+      </article>
+    </div>
+
+    <h3 class="subhead" id="scale-title">Typographic scale</h3>
+    <div class="table-scroll" role="region" aria-labelledby="scale-title" tabindex="0">
+      <table class="scale-table">
+        <caption class="sr-only">Type scale tokens with size, line height, weight, tracking and family</caption>
+        <thead>
+          <tr>
+            <th scope="col">Token</th>
+            <th scope="col">Size / line</th>
+            <th scope="col">Weight</th>
+            <th scope="col">Tracking</th>
+            <th scope="col">Family</th>
+            <th scope="col">Sample</th>
+          </tr>
+        </thead>
+        <tbody>
+          {
+            typeScale.map((t) => (
+              <tr>
+                <th scope="row"><code>{t.token}</code></th>
+                <td class="mono num">{t.size}px / {t.lh}</td>
+                <td class="mono num">{t.weight}</td>
+                <td class="mono">{t.tracking}</td>
+                <td>{t.family}</td>
+                <td>
+                  <span
+                    class={`scale-sample scale-sample--${t.css}`}
+                    style={`font-size:min(${t.size}px, 9vw);line-height:${t.lh};font-weight:${t.weight};letter-spacing:${t.tracking}`}
+                  >
+                    {t.sample}
+                  </span>
+                </td>
+              </tr>
+            ))
+          }
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>

@@ -1,0 +1,186 @@
+---
+import Icon from './Icon.astro';
+import MotionHero from './MotionHero.astro';
+import { site } from '../data/site';
+---
+
+<section class="hero" aria-labelledby="hero-title">
+  <div class="hero-bg" aria-hidden="true"></div>
+  <div class="container">
+    <p class="hero-pill num">
+      <span class="dot" aria-hidden="true"></span>
+      v{site.version} NOTARIZED · PURE SWIFT &amp; APPKIT · ZERO DEPENDENCIES · MIT LICENSE
+    </p>
+    <h1 id="hero-title">
+      The macOS dual-pane commander built for <span class="hl">raw speed</span> and <span class="hl2">AI agents</span>.
+    </h1>
+    <p class="lead">
+      Total Commander muscle memory — <kbd>F3</kbd> <kbd>F5</kbd> <kbd>F6</kbd> <kbd>F7</kbd> <kbd>F8</kbd> — on file
+      operations that call Darwin directly: <code>getattrlistbulk</code>, <code>clonefile</code>,
+      <code>fcopyfile</code>. A built-in 30-tool MCP server lets Claude Code, Claude Desktop and Codex drive it safely.
+      Free and MIT-licensed open source.
+    </p>
+
+    <div class="actions">
+      <a class="btn btn-primary" href={site.download}>
+        <Icon name="download" />
+        Download <span class="num">v{site.version}</span>
+        <span class="sub">Universal · notarized .zip</span>
+      </a>
+      <a class="btn" href={site.repo} rel="noopener">
+        <Icon name="github" />
+        Browse GitHub &amp; Issues
+      </a>
+      <a class="btn btn-ghost" href="#benchmarks">
+        <Icon name="chart" />
+        View Benchmarks
+      </a>
+      <a class="btn btn-ghost" href={site.designSystem} rel="noopener">
+        Design System <span aria-hidden="true">↗</span>
+      </a>
+    </div>
+
+    <ul class="spec" aria-label="Platform">
+      <li>macOS <span class="num">13–27</span></li>
+      <li>Apple Silicon + Intel</li>
+      <li>Apple Notarized</li>
+      <li>WCAG <span class="num">2.2</span> AA</li>
+    </ul>
+
+    <MotionHero />
+  </div>
+</section>
+
+<style>
+  .hero {
+    position: relative;
+    padding-block: clamp(48px, 8vw, 104px) var(--space-8);
+    overflow: hidden;
+  }
+
+  .hero-bg {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+      radial-gradient(48% 40% at 18% 8%, var(--cobalt-soft), transparent 70%),
+      radial-gradient(40% 36% at 86% 18%, var(--amber-soft), transparent 70%),
+      linear-gradient(to bottom, transparent 60%, var(--canvas));
+  }
+
+  .hero-bg::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(var(--hairline) 1px, transparent 1px),
+      linear-gradient(90deg, var(--hairline) 1px, transparent 1px);
+    background-size: 56px 56px;
+    mask-image: radial-gradient(70% 60% at 50% 20%, #000 20%, transparent 75%);
+    -webkit-mask-image: radial-gradient(70% 60% at 50% 20%, #000 20%, transparent 75%);
+    opacity: 0.45;
+  }
+
+  .container {
+    position: relative;
+  }
+
+  .hero-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+    max-width: 100%;
+    padding: 7px 14px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--hairline);
+    background: var(--glass);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 500;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+  }
+
+  .hero-pill .dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--success);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--success) 20%, transparent);
+  }
+
+  h1 {
+    margin-top: var(--space-5);
+    max-width: 17ch;
+    font-size: clamp(2.4rem, 1.2rem + 5.2vw, 4.8rem);
+    font-weight: 800;
+    letter-spacing: -0.035em;
+    line-height: 1.02;
+  }
+
+  .hl {
+    color: var(--amber-text);
+  }
+
+  .hl2 {
+    color: var(--cobalt);
+  }
+
+  .lead {
+    margin-top: var(--space-5);
+    max-width: 68ch;
+    font-size: clamp(1.05rem, 0.98rem + 0.3vw, 1.22rem);
+    color: var(--text-secondary);
+    line-height: 1.7;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: var(--space-6);
+  }
+
+  .actions .btn-primary {
+    min-height: 52px;
+    padding-inline: 22px;
+  }
+
+  .sub {
+    padding-left: 10px;
+    margin-left: 2px;
+    border-left: 1px solid color-mix(in srgb, var(--cta-text) 25%, transparent);
+    font-weight: 500;
+    font-size: 0.8rem;
+    opacity: 0.85;
+  }
+
+  @media (max-width: 520px) {
+    .sub {
+      display: none;
+    }
+    .actions .btn {
+      flex: 1 1 100%;
+    }
+  }
+
+  .spec {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 0;
+    list-style: none;
+    margin-top: var(--space-5);
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+
+  .spec li + li::before {
+    content: '·';
+    padding-inline: 10px;
+    color: var(--text-muted);
+  }
+</style>

@@ -1,0 +1,271 @@
+---
+import Icon from './Icon.astro';
+import { site } from '../data/site';
+
+const links = [
+  { href: '/#features', label: 'Features' },
+  { href: '/#compare', label: 'Compare' },
+  { href: '/#benchmarks', label: 'Benchmarks' },
+  { href: '/#mcp', label: 'MCP & Tech' },
+  { href: '/#download', label: 'Download' },
+];
+---
+
+<a class="skip-link" href="#main">Skip to main content</a>
+
+<header class="nav glass" data-nav>
+  <div class="nav-inner container">
+    <a class="brand" href="/">
+      <img src="/icons/icon-metal.png" alt="" width="36" height="36" />
+      <span class="brand-name">{site.name}</span>
+      <span class="brand-ver num" aria-hidden="true">v{site.version}</span>
+    </a>
+
+    <nav class="nav-links" aria-label="Primary">
+      <ul>
+        {links.map((l) => <li><a href={l.href}>{l.label}</a></li>)}
+        <li>
+          <a href={site.designSystem} rel="noopener">
+            Design System <Icon name="external" class="ext" /><span class="sr-only">(opens design.wscommander.com)</span>
+          </a>
+        </li>
+      </ul>
+    </nav>
+
+    <div class="nav-actions">
+      <button type="button" class="btn btn-ghost icon-btn theme-btn" data-theme-toggle aria-label="Switch to light theme">
+        <span class="i-sun"><Icon name="sun" /></span>
+        <span class="i-moon"><Icon name="moon" /></span>
+      </button>
+      <button type="button" class="btn btn-ghost icon-btn motion-btn" data-motion-toggle aria-label="Pause motion">
+        <span class="i-pause"><Icon name="pause" /></span>
+        <span class="i-play"><Icon name="play" /></span>
+      </button>
+      <a class="btn btn-ghost icon-btn gh-btn" href={site.repo} rel="noopener" aria-label="WS Commander on GitHub">
+        <Icon name="github" />
+      </a>
+      <a class="btn btn-primary btn-sm nav-cta" href={site.download} aria-label={`Download v${site.version}`}>
+        <Icon name="download" />
+        <span>Download <span class="num">v{site.version}</span></span>
+      </a>
+      <button
+        type="button"
+        class="btn btn-ghost icon-btn menu-btn"
+        aria-expanded="false"
+        aria-controls="mobile-menu"
+        aria-label="Menu"
+        data-menu-btn
+      >
+        <Icon name="menu" />
+      </button>
+    </div>
+  </div>
+
+  <nav id="mobile-menu" class="mobile-menu container" aria-label="Mobile" hidden data-menu>
+    <ul>
+      {links.map((l) => <li><a href={l.href}>{l.label}</a></li>)}
+      <li><a href={site.designSystem} rel="noopener">Design System <span aria-hidden="true">↗</span></a></li>
+      <li><a href={site.repo} rel="noopener">GitHub</a></li>
+    </ul>
+  </nav>
+</header>
+
+<style>
+  .nav {
+    position: sticky;
+    top: 0;
+    z-index: 100;
+    border-width: 0 0 1px;
+  }
+
+  .nav-inner {
+    max-width: 1400px;
+    display: flex;
+    align-items: center;
+    gap: 16px;
+    min-height: 68px;
+  }
+
+  .brand {
+    display: inline-flex;
+    min-width: var(--target-min);
+    align-items: center;
+    gap: 10px;
+    min-height: var(--target-min);
+    color: var(--text-primary);
+    text-decoration: none;
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: 1.02rem;
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+  }
+
+  .brand img {
+    width: 36px;
+    height: 36px;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.35));
+  }
+
+  .brand-ver {
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: var(--text-muted);
+    padding: 2px 7px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-pill);
+  }
+
+  .nav-links {
+    display: none;
+    margin-inline: auto;
+  }
+
+  .nav-links ul {
+    display: flex;
+    list-style: none;
+    gap: 2px;
+  }
+
+  .nav-links a,
+  .mobile-menu a {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: var(--target-min);
+    padding: 0 10px;
+    border-radius: var(--radius-pill);
+    color: var(--text-secondary);
+    text-decoration: none;
+    white-space: nowrap;
+    font-size: 0.92rem;
+    font-weight: 500;
+  }
+
+  .nav-links a:hover,
+  .mobile-menu a:hover {
+    color: var(--text-primary);
+    background: var(--surface-2);
+  }
+
+  .nav-links :global(.ext) {
+    width: 13px;
+    height: 13px;
+  }
+
+  .nav-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: auto;
+  }
+
+  .theme-btn .i-sun,
+  html[data-theme='light'] .theme-btn .i-moon {
+    display: none;
+  }
+  html[data-theme='light'] .theme-btn .i-sun {
+    display: inline;
+  }
+
+  .motion-btn .i-play,
+  html[data-motion='off'] .motion-btn .i-pause {
+    display: none;
+  }
+  html[data-motion='off'] .motion-btn .i-play {
+    display: inline;
+  }
+
+  .nav-cta {
+    margin-left: 6px;
+    white-space: nowrap;
+  }
+
+  .mobile-menu {
+    padding-bottom: 12px;
+  }
+
+  .mobile-menu ul {
+    list-style: none;
+    display: grid;
+    gap: 2px;
+  }
+
+  .mobile-menu a {
+    width: 100%;
+    font-size: 1rem;
+  }
+
+  @media (max-width: 560px) {
+    .brand-ver,
+    .nav-cta span {
+      display: none;
+    }
+    .nav-cta {
+      padding: 0;
+      width: var(--target-min);
+    }
+    .brand-name {
+      font-size: 0.95rem;
+    }
+  }
+
+  @media (max-width: 560px) {
+    .gh-btn {
+      display: none;
+    }
+  }
+
+  @media (max-width: 420px) {
+    /* Visually hidden but still the link's accessible name. */
+    .brand-name {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      overflow: hidden;
+      clip: rect(0 0 0 0);
+      white-space: nowrap;
+    }
+  }
+
+  @media (min-width: 1280px) and (max-width: 1399px) {
+    .brand-ver {
+      display: none;
+    }
+  }
+
+  @media (min-width: 1280px) {
+    .nav-links {
+      display: block;
+    }
+    .menu-btn,
+    .mobile-menu {
+      display: none !important;
+    }
+    .nav-actions {
+      margin-left: 0;
+    }
+  }
+</style>
+
+<script>
+  const btn = document.querySelector<HTMLButtonElement>('[data-menu-btn]');
+  const menu = document.querySelector<HTMLElement>('[data-menu]');
+  if (btn && menu) {
+    const set = (open: boolean) => {
+      btn.setAttribute('aria-expanded', String(open));
+      menu.hidden = !open;
+    };
+    btn.addEventListener('click', () => set(btn.getAttribute('aria-expanded') !== 'true'));
+    menu.addEventListener('click', (e) => {
+      if ((e.target as HTMLElement).closest('a')) set(false);
+    });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && btn.getAttribute('aria-expanded') === 'true') {
+        set(false);
+        btn.focus();
+      }
+    });
+  }
+</script>

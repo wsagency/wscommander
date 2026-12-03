@@ -1,0 +1,72 @@
+---
+import '../styles/site.css';
+import Topbar from '../components/Topbar.astro';
+import Footer from '../components/Footer.astro';
+
+interface Props {
+  title: string;
+  description: string;
+}
+
+const { title, description } = Astro.props;
+const canonical = new URL(Astro.url.pathname, Astro.site).href;
+const ogImage = new URL('/icons/apple-touch-icon.png', Astro.site).href;
+---
+
+<!doctype html>
+<html lang="en" class="wsc-brand" data-theme="dark" data-motion="running">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#07090d" />
+    <script is:inline>
+      // Early theme + motion init: runs before first paint so there is no theme flash.
+      (function () {
+        var d = document.documentElement, t = null, m = null;
+        try { t = localStorage.getItem('wsc-theme'); m = localStorage.getItem('wsc-motion'); } catch (e) {}
+        var theme = t === 'light' ? 'light' : 'dark';
+        d.setAttribute('data-theme', theme);
+        if (m !== 'paused' && m !== 'running') {
+          m = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'paused' : 'running';
+        }
+        d.setAttribute('data-motion', m);
+        var tc = document.querySelector('meta[name="theme-color"]');
+        if (tc) tc.setAttribute('content', theme === 'light' ? '#f6f4ee' : '#07090d');
+      })();
+    </script>
+
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/icons/favicon-64.png" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@500;600;700;800&display=swap"
+    />
+    <link rel="stylesheet" href="/tokens.css" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={ogImage} />
+    <meta name="twitter:card" content="summary" />
+  </head>
+  <body>
+    <a class="skip-link" href="#main">Skip to main content</a>
+    <div class="backdrop" aria-hidden="true"></div>
+    <Topbar />
+    <main id="main" tabindex="-1">
+      <slot />
+    </main>
+    <Footer />
+    <div id="announcer" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+    <script src="../scripts/site.ts"></script>
+  </body>
+</html>

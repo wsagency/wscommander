@@ -1,8 +1,46 @@
 # Changelog
 
-All notable changes are recorded here. This file has no release or version claims.
+All notable releases and engineering changes for **WS Commander** are documented here.
+See [GitHub Releases](https://github.com/wsagency/wscommander/releases) for notarized universal macOS downloads.
 
-## Unreleased
+## [Unreleased]
+
+## [1.0.8] - 2026-12-02
+- **Parallel Run Now in Operations:** Added a **Run Now** control next to Pause and Cancel on queued Operations rows (`OperationAdmissionOrder.startParallel`, `FileOperationQueue.runNow`, `PaneOperationQueue.runNow`) so operations like **Create folder**, Trash, or disjoint copies can start immediately in parallel with active or globally paused transfers, while safely rejecting overlapping paths or shared remote sessions.
+- **Multi-Folder Recursive Sizing on `Space`:** Pressing `Space` with a mixed selection of folders and files now computes recursive sizes for **all** selected local folders concurrently without dropping selected files (`DirectorySizeCalculator`).
+- **Fixed `NSAlert` Accessory Layouts:** Resolved zero-frame layout collapsing in **Columns for …** (`Settings > Panels`) via explicit fitting-size calculation and a two-column layout when > 6 columns exist, along with sizing fixes in Inspector Find/Go To, Compare Directories, Archive Pack/Unpack options, and Change Attributes.
+- **Stable Operations Toolbar Transfer Pill:** Reserved monotonic width (`>= 176 px` active, `32 px` idle) with left-aligned tabular digits on the toolbar Operations pill so neighboring toolbar icons never shift as speeds and decimals change.
+
+## [1.0.7] - 2026-11-24
+- **Automatic Per-App Function Keys (`F1–F12`):** Automatically switches hardware Apple `F1–F12` standard function-key mode via IOKit while WS Commander is focused and restores the previous system state when switching away (`Settings > Keyboard`).
+- **5 Embedded Dock Icon Finishes:** Added live-switchable **Brushed Metal**, **Glass (Auto Light/Dark)**, **Glass White**, **Glass Dark**, **Glass Red**, and **Glass Blue** app icons in `Settings > Panels` and Dock rendering.
+- **Network Volumes Auto-Browse & `Location` Column:** Opening **Network Volumes** automatically starts Bonjour discovery (**Browse Nearby**); added a **Location** pane column displaying volume/server/protocol context (e.g. `AppleTV · nas920 SMB`).
+- **Markdown Images & Linear-Time Syntax Highlighting:** Added opt-in bounded local/remote Markdown preview images (`Settings > Viewer, Editor & Terminal`) and linear-time regex token highlighting in the Lister, Built-in Editor, and Markdown code blocks.
+
+## [1.0.6] - 2026-11-23
+- Fixed path-bar autocomplete popover clipping, single-click tab reliability, searchable volume picker, and bundle modification-time invalidation for LaunchServices/IconServices icon caches (`build-release.sh` & `install-on-mac.sh`).
+
+## [1.0.5] - 2026-11-23
+- Split the Operations window into **In Progress** and **Completed** tables with clickable destination folder links and **Open in New Tab** buttons.
+- Added the live Toolbar Operations transfer pill (`% · throughput/s`) and inline path autocomplete in the pane navigation bar.
+- Improved delete-confirmation keyboard navigation, post-operation cursor restoration, and `Ctrl+D` hotlist menu placement.
+
+## [1.0.4] - 2026-11-23
+- Fixed SMB rename reservations on mounts using macOS `MACL`, stale write timestamps, and `0700` mount permissions, and hardened SMB placeholder checks.
+
+## [1.0.3] - 2026-11-22
+- Hardened SMB rename reservations through fresh file handles before marking conflicts.
+
+## [1.0.2] - 2026-11-22
+- Added opt-in **Direct Copy (SMB)** (`DirectCopyRoute`, `wsc-direct-copy`, and User Command Bar action) supporting recursive folder copies directly from a source Mac to a destination SMB share over SSH with optional SHA-256 readback verification and cooperative `F2` pause/handoff.
+
+## [1.0.1] - 2026-11-22
+- Added immediate SMB regular-file rename support with reservation guards and foreground Copy/Move sheets with **`Queue (F2)`** background handoff.
+
+## [1.0.0] - 2026-11-19
+- Initial public release candidate: dual-pane AppKit workspace, `WscommanderCore`, Total Commander shortcuts, tabbed/Branch/Quick View panes, local + archive (`ZIP`/`TAR`/`bsdtar`/external) + `FTP`/`SFTP`/`SMB` support, Lister (`F3`) + Built-in Atomic Editor (`F4`), Batch Rename (`⌘⇧M`), Find Files (`⌘F`) incl. archive search, checksums (`CRC-32`–`BLAKE3`), Synchronize/Compare/Duplicates, native themes + Liquid Glass, `wsc` CLI, 30-tool MCP server (`wsc mcp`), App Intents, and English/Croatian localizations.
+
+## Earlier Engineering Notes
 - Preview the local MCP configuration as JSON or Codex TOML before copying it.
 - Fix a crash when quitting after the main window closes. Add the creator credit above the About panel copyright and shorten the bottom-bar Quit button.
 - Switch workspace themes from View > Theme or Settings > Panels. Choose the original design, native macOS and Glass appearances, or Commander Classic, Nord, Dracula, and Solarized Light.

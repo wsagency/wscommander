@@ -1,0 +1,87 @@
+---
+import '../styles/global.css';
+import { site } from '../data/site';
+
+interface Props {
+  title: string;
+  description: string;
+}
+
+const { title, description } = Astro.props;
+const canonical = new URL(Astro.url.pathname, site.url).href;
+const ogImage = new URL('/icons/icon-metal.png', site.url).href;
+
+const jsonLd = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: site.name,
+  softwareVersion: site.version,
+  operatingSystem: `macOS ${site.minMacOS} or later`,
+  applicationCategory: 'UtilitiesApplication',
+  license: 'https://opensource.org/licenses/MIT',
+  downloadUrl: site.download,
+  url: site.url,
+  codeRepository: site.repo,
+  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+  author: { '@type': 'Person', name: site.creator.name, url: site.creator.url },
+  publisher: { '@type': 'Organization', name: site.agency.legal, url: site.agency.url },
+};
+---
+
+<!doctype html>
+<html lang="en" data-theme="dark" data-motion="on">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <meta name="description" content={description} />
+    <link rel="canonical" href={canonical} />
+    <meta name="theme-color" content="#07090d" />
+    <meta name="color-scheme" content="dark light" />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content={site.name} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={ogImage} />
+    <meta name="twitter:card" content="summary" />
+
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="64x64" href="/icons/favicon-64.png" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="sitemap" href="/sitemap.xml" />
+
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Manrope:wght@500;600;700;800&display=swap"
+    />
+    <link rel="stylesheet" href="/tokens.css" />
+
+    <script is:inline>
+      // Apply saved theme / motion before first paint (no flash).
+      (function () {
+        var d = document.documentElement;
+        try {
+          var t = localStorage.getItem('wsc-theme');
+          if (t === 'light' || t === 'dark') d.setAttribute('data-theme', t);
+          var m = localStorage.getItem('wsc-motion');
+          if (m === 'on' || m === 'off') d.setAttribute('data-motion', m);
+          else if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) d.setAttribute('data-motion', 'off');
+        } catch (e) {
+          if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) d.setAttribute('data-motion', 'off');
+        }
+      })();
+    </script>
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+  </head>
+  <body>
+    <slot />
+    <div id="live-region" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+    <script>
+      import '../scripts/app';
+    </script>
+  </body>
+</html>

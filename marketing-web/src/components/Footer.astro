@@ -1,0 +1,168 @@
+---
+import { site } from '../data/site';
+
+const year = 2026;
+---
+
+<footer class="footer" aria-labelledby="footer-title">
+  <h2 id="footer-title" class="sr-only">Site footer</h2>
+  <div class="container inner">
+    <div class="col about">
+      <a class="brand" href="/">
+        <img src="/icons/icon-metal.png" alt="" width="40" height="40" loading="lazy" />
+        <span>{site.name} <span class="num ver">v{site.version}</span></span>
+      </a>
+      <p>
+        Developed by <a href={site.creator.url} rel="noopener">{site.creator.name} ({site.creator.handle})</a>
+      </p>
+      <p>
+        MIT open source · <a href={site.repo} rel="noopener">github.com/wsagency/wscommander</a>
+      </p>
+      <p class="legal num">© {year} {site.creator.name} ({site.agency.legal} / {site.agency.name}). Free software under the MIT License.</p>
+    </div>
+
+    <nav class="col" aria-label="Product and community">
+      <ul class="links">
+        <li><a href="#features">Features</a></li>
+        <li><a href="#compare">Compare</a></li>
+        <li><a href="#benchmarks">Benchmarks</a></li>
+        <li><a href={site.releases} rel="noopener">Releases</a></li>
+        <li><a href={site.issues} rel="noopener">Issues</a></li>
+        <li><a href={site.designSystem} rel="noopener">Design System</a></li>
+        <li><a href={site.license} rel="noopener">MIT License</a></li>
+      </ul>
+    </nav>
+
+    <div class="col credit-col">
+      <a class="ws-credit" href={site.agency.url} rel="noopener">
+        <span>Made with</span>
+        <svg class="heart" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" focusable="false">
+          <path
+            d="M12 20.3 10.6 19C5.4 14.4 2 11.3 2 7.6 2 4.6 4.4 2.3 7.3 2.3c1.7 0 3.3.8 4.7 2 1.4-1.2 3-2 4.7-2 2.9 0 5.3 2.3 5.3 5.3 0 3.7-3.4 6.8-8.6 11.4L12 20.3Z"
+          ></path>
+        </svg>
+        <span class="sr-only">love</span>
+        <span>by</span>
+        <img class="sign on-light" src="/brand/sign-color.svg" alt="WS Agency" width="58" height="24" />
+        <img class="sign on-dark" src="/brand/sign-white.svg" alt="WS Agency" width="58" height="24" />
+      </a>
+    </div>
+  </div>
+</footer>
+
+<style>
+  .footer {
+    border-top: 1px solid var(--hairline);
+    background: var(--surface-1);
+    padding-block: var(--space-7);
+  }
+
+  .inner {
+    display: grid;
+    gap: 32px;
+  }
+
+  @media (min-width: 900px) {
+    .inner {
+      grid-template-columns: 1.3fr 1fr auto;
+      align-items: start;
+    }
+  }
+
+  .col p {
+    margin-top: 8px;
+    color: var(--text-secondary);
+    font-size: 0.92rem;
+  }
+
+  .col a {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--target-min);
+  }
+
+  .brand {
+    gap: 10px;
+    color: var(--text-primary);
+    text-decoration: none;
+    font-family: var(--font-display);
+    font-weight: 800;
+    font-size: 1.05rem;
+  }
+
+  .brand img {
+    width: 40px;
+    height: 40px;
+  }
+
+  .ver {
+    font-family: var(--font-mono);
+    font-weight: 500;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+
+  .legal {
+    color: var(--text-muted) !important;
+    font-size: 0.82rem !important;
+  }
+
+  .links {
+    list-style: none;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 24px;
+  }
+
+  .links a {
+    color: var(--text-secondary);
+    text-decoration: none;
+    font-size: 0.95rem;
+  }
+
+  .links a:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+  }
+
+  .ws-credit {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-height: 44px;
+    padding: 0 16px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-pill);
+    background: var(--surface-2);
+    color: var(--text-secondary);
+    font-size: 0.92rem;
+    font-weight: 500;
+    text-decoration: none;
+    white-space: nowrap;
+  }
+
+  .ws-credit:hover {
+    border-color: var(--border-ui);
+    color: var(--text-primary);
+  }
+
+  .heart {
+    width: 16px;
+    height: 16px;
+    fill: #e5484d;
+  }
+
+  .sign {
+    width: 58px;
+    height: auto;
+  }
+
+  .on-light,
+  :global(html[data-theme='light']) .on-dark {
+    display: none;
+  }
+
+  :global(html[data-theme='light']) .on-light {
+    display: block;
+  }
+</style>

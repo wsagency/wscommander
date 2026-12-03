@@ -1,0 +1,87 @@
+---
+import SectionHead from '../SectionHead.astro';
+import { creditHtml, symbolsHtml, lockupHtml, creditCss } from '../../data/snippets';
+const tones = ['light', 'dark'] as const;
+---
+
+<section class="section" id="branding" aria-labelledby="branding-title">
+  <div class="wrap">
+    <SectionHead num="07" label="BRANDING, CREDITS & WS AGENCY ATTRIBUTION" titleId="branding-title">
+      <Fragment slot="title">Made by people.<br />Credited with care.</Fragment>
+      <Fragment slot="lede">WS Commander is an open-source project by WS Agency. The attribution badge follows the accessible pattern from the upstream WS Agency brand kit.</Fragment>
+    </SectionHead>
+
+    <div class="grid grid--2">
+      <article class="card credit-card">
+        <span class="credit-card__monogram" aria-hidden="true">KL</span>
+        <div>
+          <p class="card__label">Developer · design system</p>
+          <h3>Kristijan Lukačin</h3>
+          <p class="muted">Designed and built WS Commander and this design system: tokens, glass, motion and the native macOS app.</p>
+          <a class="pill-cta pill-cta--quiet" href="https://github.com/klukacin">@klukacin on GitHub <span aria-hidden="true">↗</span></a>
+        </div>
+      </article>
+      <article class="card credit-card">
+        <span class="credit-card__logo">
+          <img class="on-light-theme" src="/brand/sign-color.svg" alt="" width="80" height="33" />
+          <img class="on-dark-theme" src="/brand/sign-white.svg" alt="" width="80" height="33" />
+        </span>
+        <div>
+          <p class="card__label">Studio · publisher</p>
+          <h3>WS Agency</h3>
+          <p class="muted">Digital product studio. The amber and cobalt in this system trace back to the WS Agency Original and Blue identities.</p>
+          <div class="btn-row">
+            <a class="pill-cta pill-cta--quiet" href="https://ws.agency/">ws.agency <span aria-hidden="true">↗</span></a>
+            <a class="pill-cta pill-cta--quiet" href="https://design.ws.agency/">Upstream brand kit <span aria-hidden="true">↗</span></a>
+          </div>
+        </div>
+      </article>
+    </div>
+
+    <h3 class="subhead">“Made with love by WS Agency” badge</h3>
+    <div class="grid grid--2">
+      {
+        tones.map((tone) => (
+          <div class={`badge-stage badge-stage--${tone}`}>
+            <p class="badge-stage__label mono">{tone === 'light' ? 'Light surface' : 'Dark surface'}</p>
+            <div class="badge-stage__row">
+              <Fragment set:html={symbolsHtml(tone)} />
+              <Fragment set:html={creditHtml(tone)} />
+              <Fragment set:html={creditHtml(tone, true)} />
+            </div>
+            <Fragment set:html={lockupHtml(tone)} />
+          </div>
+        ))
+      }
+    </div>
+
+    <div class="grid grid--2 snippet-grid">
+      <div class="snippet">
+        <div class="snippet__head">
+          <h4 id="snip-html-title">Badge HTML · automatic theme</h4>
+          <button type="button" class="btn btn--sm btn--secondary" data-copy-target="#snip-html" data-copy-label="badge HTML snippet">Copy HTML</button>
+        </div>
+        <pre class="code code--scroll" role="region" tabindex="0" aria-labelledby="snip-html-title"><code id="snip-html">{creditHtml('auto', true)}</code></pre>
+      </div>
+      <div class="snippet">
+        <div class="snippet__head">
+          <h4 id="snip-css-title">Badge CSS · uses tokens.css</h4>
+          <button type="button" class="btn btn--sm btn--secondary" data-copy-target="#snip-css" data-copy-label="badge CSS snippet">Copy CSS</button>
+        </div>
+        <pre class="code code--scroll" role="region" tabindex="0" aria-labelledby="snip-css-title"><code id="snip-css">{creditCss}</code></pre>
+      </div>
+    </div>
+
+    <h3 class="subhead">WS Agency marks</h3>
+    <div class="grid grid--2 marks">
+      <figure class="mark-tile mark-tile--light">
+        <img src="/brand/full-color.svg" alt="WS Agency full logo, colour version" width="205" height="110" />
+        <figcaption class="mono small"><a href="/brand/full-color.svg" download>full-color.svg</a> · <a href="/brand/sign-color.svg" download>sign-color.svg</a> · <a href="/brand/full-dark.svg" download>full-dark.svg</a></figcaption>
+      </figure>
+      <figure class="mark-tile mark-tile--dark">
+        <img src="/brand/full-white.svg" alt="WS Agency full logo, white version" width="205" height="110" />
+        <figcaption class="mono small"><a href="/brand/full-white.svg" download>full-white.svg</a> · <a href="/brand/sign-white.svg" download>sign-white.svg</a> · <a href="/brand/sign-dark.svg" download>sign-dark.svg</a></figcaption>
+      </figure>
+    </div>
+  </div>
+</section>

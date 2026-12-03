@@ -1,0 +1,392 @@
+---
+import Icon from './Icon.astro';
+import { site, wscPath } from '../data/site';
+
+const finishes = [
+  { id: 'icon-metal', name: 'Brushed Metal' },
+  { id: 'icon-glass-white', name: 'Glass White' },
+  { id: 'icon-glass-dark', name: 'Glass Dark' },
+  { id: 'icon-glass-red', name: 'Glass Red' },
+  { id: 'icon-glass-blue', name: 'Glass Blue' },
+];
+
+const claudeCode = `claude mcp add --transport stdio --scope user ws-commander -- "${wscPath}" mcp`;
+const claudeDesktop = `{
+  "mcpServers": {
+    "ws-commander": {
+      "command": "${wscPath}",
+      "args": ["mcp"]
+    }
+  }
+}`;
+const codexToml = `[mcp_servers.ws-commander]
+command = "${wscPath}"
+args = ["mcp"]`;
+const codexCli = `codex mcp add ws-commander -- "${wscPath}" mcp`;
+const wscCli = `# put wsc on your PATH once
+ln -s "${wscPath}" /usr/local/bin/wsc
+
+wsc .                 # open the current folder in the active pane
+wsc ~/left ~/right    # left pane and right pane
+wsc -t ~/Downloads    # open a folder in a new tab
+wsc notes.txt         # open its folder with the file selected
+wsc --version         # show the version
+wsc mcp               # run the MCP server for AI agents`;
+const socketProbe = `printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \\
+  | nc -U "$HOME/Library/Application Support/Wscommander/ipc/api.sock"`;
+
+const tools = {
+  read: ['get_state', 'list_directory', 'get_selection', 'get_file_info', 'read_text_file', 'search_start', 'search_results', 'search_stop', 'checksum', 'compare_directories', 'list_operations', 'get_operation', 'list_commands', 'list_remote_profiles'],
+  view: ['navigate_pane', 'activate_pane', 'select_entries', 'open_tab', 'close_tab', 'select_tab', 'run_command'],
+  change: ['copy', 'move', 'rename', 'create_directory', 'pack', 'extract', 'trash', 'delete', 'control_operation'],
+};
+---
+
+<section class="section" id="mcp" aria-labelledby="mcp-title">
+  <div class="container">
+    <div class="section-head" data-reveal>
+      <p class="eyebrow">Architecture, security &amp; wsc mcp</p>
+      <h2 class="section-title" id="mcp-title">Built for agents. Locked down by default.</h2>
+      <p class="section-lead">
+        <code>wsc mcp</code> bridges any MCP client to WS Commander over a private Unix socket on your Mac. Nothing listens
+        on the network, and nothing changes on disk unless you allow it.
+      </p>
+    </div>
+
+    <div class="layout">
+      <div class="card finishes" data-reveal>
+        <h3 id="finish-title">Five embedded dock icon finishes</h3>
+        <p class="muted">Switch live in Settings. Pick one to preview it here.</p>
+        <div class="preview">
+          <img src="/icons/icon-metal.png" alt="WS Commander icon, Brushed Metal finish" width="512" height="512" data-finish-img />
+        </div>
+        <fieldset class="swatches">
+          <legend class="sr-only">Icon finish</legend>
+          {
+            finishes.map((f, i) => (
+              <label class="swatch">
+                <input type="radio" name="finish" value={f.id} data-name={f.name} checked={i === 0} />
+                <img src={`/icons/${f.id}.png`} alt="" width="48" height="48" loading="lazy" decoding="async" />
+                <span>{f.name}</span>
+              </label>
+            ))
+          }
+        </fieldset>
+      </div>
+
+      <div class="card config" data-tabs data-announce data-reveal>
+        <div class="tablist" role="tablist" aria-label="Setup and security">
+          <button type="button" class="tab" role="tab" id="ct-claude" aria-controls="cp-claude" aria-selected="true" tabindex="0">Claude Code</button>
+          <button type="button" class="tab" role="tab" id="ct-codex" aria-controls="cp-codex" aria-selected="false" tabindex="-1">Codex TOML</button>
+          <button type="button" class="tab" role="tab" id="ct-socket" aria-controls="cp-socket" aria-selected="false" tabindex="-1">Socket safety</button>
+          <button type="button" class="tab" role="tab" id="ct-cli" aria-controls="cp-cli" aria-selected="false" tabindex="-1">wsc CLI</button>
+        </div>
+
+        <div class="panel" role="tabpanel" id="cp-claude" aria-labelledby="ct-claude">
+          <p>Enable the API in <strong>Settings › Automation</strong>, then add the server for your macOS user:</p>
+          <div class="snippet">
+            <pre class="code" tabindex="0" id="snip-claude"><code>{claudeCode}</code></pre>
+            <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-claude" data-copy-name="Claude Code command">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <p>Claude Desktop and other JSON clients use the same server:</p>
+          <div class="snippet">
+            <pre class="code" tabindex="0" id="snip-desktop"><code>{claudeDesktop}</code></pre>
+            <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-desktop" data-copy-name="JSON configuration">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="panel" role="tabpanel" id="cp-codex" aria-labelledby="ct-codex" hidden>
+          <p>Add to <code>~/.codex/config.toml</code> (or <code>.codex/config.toml</code> in a trusted project):</p>
+          <div class="snippet">
+            <pre class="code" tabindex="0" id="snip-codex"><code>{codexToml}</code></pre>
+            <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-codex" data-copy-name="Codex TOML">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <p>Or register it from Terminal:</p>
+          <div class="snippet">
+            <pre class="code" tabindex="0" id="snip-codex-cli"><code>{codexCli}</code></pre>
+            <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-codex-cli" data-copy-name="Codex command">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="panel" role="tabpanel" id="cp-socket" aria-labelledby="ct-socket" hidden>
+          <ul class="safety">
+            <li>
+              <strong>Three independent switches.</strong> Read &amp; navigate · Allow file changes · Allow destructive
+              operations without confirmation. All off by default.
+            </li>
+            <li>
+              <strong>Owner-only socket.</strong> <code>api.sock</code> is created with mode <code>0600</code> in a
+              <code>0700</code> folder; connections from other users are closed.
+            </li>
+            <li>
+              <strong>Protected paths.</strong> <code>/</code>, top-level folders, volume roots and your home folder are
+              refused as move, rename, Trash or delete targets — even through symlinks.
+            </li>
+            <li>
+              <strong>Checked twice.</strong> File-changing requests are re-checked when they are queued; turning a switch
+              off withdraws work that has not started.
+            </li>
+            <li>
+              <strong>Audited.</strong> Every call is logged to
+              <code>~/Library/Application Support/Wscommander/automation-audit.jsonl</code>.
+            </li>
+            <li><strong>No network listener.</strong> Passwords and Keychain items are never returned.</li>
+          </ul>
+          <div class="snippet">
+            <pre class="code" tabindex="0" id="snip-socket"><code>{socketProbe}</code></pre>
+            <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-socket" data-copy-name="Socket example">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="panel" role="tabpanel" id="cp-cli" aria-labelledby="ct-cli" hidden>
+          <p><code>wsc</code> ships inside the app bundle. Link it once, then open folders straight from Terminal:</p>
+          <div class="snippet">
+            <pre class="code" tabindex="0" id="snip-cli"><code>{wscCli}</code></pre>
+            <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-cli" data-copy-name="wsc examples">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card tools" data-reveal>
+      <h3>The 30 MCP tools</h3>
+      <div class="tool-groups">
+        <div>
+          <h4><span class="num">{tools.read.length}</span> read-only</h4>
+          <ul>{tools.read.map((t) => <li><code>{t}</code></li>)}</ul>
+        </div>
+        <div>
+          <h4><span class="num">{tools.view.length}</span> change the view only</h4>
+          <ul>{tools.view.map((t) => <li><code>{t}</code></li>)}</ul>
+        </div>
+        <div>
+          <h4><span class="num">{tools.change.length}</span> need “Allow file changes”</h4>
+          <ul>{tools.change.map((t) => <li><code>{t}</code></li>)}</ul>
+        </div>
+      </div>
+      <p class="muted">
+        Full method reference: <a href={site.automationDoc} rel="noopener">dev-docs/automation-api.md</a>
+      </p>
+    </div>
+  </div>
+</section>
+
+<style>
+  .layout {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 16px;
+  }
+
+  @media (min-width: 980px) {
+    .layout {
+      grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.4fr);
+    }
+  }
+
+  .card {
+    padding: 26px;
+  }
+
+  h3 {
+    font-size: 1.2rem;
+  }
+
+  .muted {
+    margin-top: 6px;
+    color: var(--text-muted);
+    font-size: 0.92rem;
+  }
+
+  .preview {
+    display: grid;
+    place-items: center;
+    margin: 18px 0;
+    padding: 24px;
+    border-radius: var(--radius-lg);
+    background:
+      radial-gradient(60% 60% at 50% 40%, var(--cobalt-soft), transparent 70%),
+      var(--surface-2);
+  }
+
+  .preview img {
+    width: min(220px, 70%);
+    height: auto;
+    filter: drop-shadow(0 18px 30px rgba(0, 0, 0, 0.35));
+    transition: transform var(--dur-med) var(--ease-out);
+  }
+
+  .swatches {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .swatch {
+    position: relative;
+    display: grid;
+    justify-items: center;
+    gap: 6px;
+    min-height: var(--target-min);
+    padding: 10px 6px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-1);
+    font-size: 0.78rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+    text-align: center;
+    cursor: pointer;
+  }
+
+  .swatch img {
+    width: 48px;
+    height: 48px;
+  }
+
+  .swatch input {
+    position: absolute;
+    opacity: 0;
+    inset: 0;
+    margin: 0;
+    cursor: pointer;
+  }
+
+  .swatch:has(input:checked) {
+    border-color: var(--amber);
+    color: var(--text-primary);
+    box-shadow: 0 0 0 3px var(--amber-soft);
+  }
+
+  .swatch:has(input:focus-visible) {
+    outline: 2px solid var(--focus);
+    outline-offset: 2px;
+  }
+
+  .config .tablist {
+    margin-bottom: 18px;
+    border-radius: var(--radius-lg);
+  }
+
+  .panel > p {
+    color: var(--text-secondary);
+    margin: 14px 0 8px;
+  }
+
+  .panel > p:first-child {
+    margin-top: 0;
+  }
+
+  .snippet {
+    position: relative;
+  }
+
+  .snippet .code {
+    padding-right: 110px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .copy {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    background: var(--surface-1);
+  }
+
+  .copy[data-copied='true'] {
+    border-color: var(--success);
+  }
+
+  .safety {
+    list-style: none;
+    display: grid;
+    gap: 10px;
+    margin-bottom: 16px;
+    color: var(--text-secondary);
+  }
+
+  .safety li {
+    padding-left: 18px;
+    position: relative;
+  }
+
+  .safety li::before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0.62em;
+    width: 7px;
+    height: 7px;
+    border-radius: 2px;
+    background: var(--amber);
+  }
+
+  .safety strong {
+    color: var(--text-primary);
+  }
+
+  .tools {
+    margin-top: 16px;
+  }
+
+  .tool-groups {
+    display: grid;
+    gap: 18px;
+    margin-top: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  }
+
+  h4 {
+    font-size: 0.95rem;
+    margin-bottom: 10px;
+    color: var(--text-secondary);
+  }
+
+  h4 .num {
+    color: var(--amber-text);
+    font-size: 1.1rem;
+    margin-right: 4px;
+  }
+
+  .tool-groups ul {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .tool-groups code {
+    font-size: 0.78rem;
+  }
+</style>
+
+<script>
+  import { announce } from '../scripts/app';
+
+  const img = document.querySelector<HTMLImageElement>('[data-finish-img]');
+  document.querySelectorAll<HTMLInputElement>('input[name="finish"]').forEach((input) => {
+    input.addEventListener('change', () => {
+      if (!img || !input.checked) return;
+      const name = input.dataset.name ?? '';
+      img.src = `/icons/${input.value}.png`;
+      img.alt = `WS Commander icon, ${name} finish`;
+      announce(`${name} finish shown`);
+    });
+  });
+</script>

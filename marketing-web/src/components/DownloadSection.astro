@@ -1,0 +1,192 @@
+---
+import Icon from './Icon.astro';
+import { site } from '../data/site';
+---
+
+<section class="section" id="download" aria-labelledby="download-title">
+  <div class="container">
+    <div class="grid">
+      <div class="card main" data-reveal>
+        <img class="app-icon" src="/icons/icon-metal.png" alt="" width="96" height="96" loading="lazy" decoding="async" />
+        <p class="eyebrow">Download · open source</p>
+        <h2 class="section-title" id="download-title">Get WS Commander <span class="num">v{site.version}</span></h2>
+        <p class="lead">
+          Universal binary for Apple Silicon and Intel. Signed and notarized by Apple. macOS {site.minMacOS} or later,
+          verified through macOS 27.2. Build <span class="num">{site.build}</span>.
+        </p>
+
+        <a class="btn btn-primary big" href={site.download}>
+          <Icon name="download" />
+          Download WS Commander <span class="num">v{site.version}</span>
+          <span class="sub">Universal notarized ZIP</span>
+        </a>
+
+        <div class="sha">
+          <p class="sha-label" id="sha-label">SHA-256 of <code>{site.downloadFile}</code></p>
+          <div class="sha-row">
+            <code class="sha-val num" id="sha-value">{site.sha256}</code>
+            <button type="button" class="btn btn-sm" data-copy data-copy-target="sha-value" data-copy-name="SHA-256 checksum">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <p class="verify">Verify in Terminal: <code>shasum -a 256 ~/Downloads/{site.downloadFile}</code></p>
+        </div>
+
+        <ul class="links">
+          <li><a class="btn btn-sm" href={site.releases} rel="noopener">GitHub Releases</a></li>
+          <li><a class="btn btn-sm" href={site.issues} rel="noopener">Report an issue / request a feature</a></li>
+          <li><a class="btn btn-sm" href={site.license} rel="noopener">MIT License</a></li>
+          <li><a class="btn btn-sm" href={site.changelog} rel="noopener">Changelog</a></li>
+        </ul>
+      </div>
+
+      <div class="card a11y" data-reveal>
+        <span class="badge"><Icon name="shield" /> WCAG 2.2 AA</span>
+        <h3>Accessible by design</h3>
+        <ul>
+          <li><strong>Keyboard first.</strong> Every control on this page works from the keyboard, with a skip link and a visible focus ring.</li>
+          <li><strong>Contrast.</strong> At least 4.5:1 for text and 3:1 for interface elements in both Dark and Light themes.</li>
+          <li><strong>Targets.</strong> Buttons and links are at least 44 × 44 px.</li>
+          <li><strong>Motion you control.</strong> Pause every animation from the toolbar; <code>prefers-reduced-motion</code> starts the page paused with the same content.</li>
+          <li><strong>Announcements.</strong> Copies, theme and tab changes are announced politely to screen readers.</li>
+        </ul>
+        <a class="btn btn-sm ds" href={site.designSystem} rel="noopener">
+          Explore the design system <span aria-hidden="true">↗</span>
+        </a>
+      </div>
+    </div>
+  </div>
+</section>
+
+<style>
+  .grid {
+    display: grid;
+    gap: 16px;
+  }
+
+  @media (min-width: 980px) {
+    .grid {
+      grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr);
+    }
+  }
+
+  .card {
+    padding: clamp(22px, 4vw, 40px);
+  }
+
+  .main {
+    background:
+      radial-gradient(70% 70% at 0% 0%, var(--amber-soft), transparent 60%),
+      var(--surface-1);
+  }
+
+  .app-icon {
+    width: 80px;
+    height: 80px;
+    margin-bottom: 18px;
+    filter: drop-shadow(0 12px 22px rgba(0, 0, 0, 0.35));
+  }
+
+  .lead {
+    margin-top: 12px;
+    color: var(--text-secondary);
+    font-size: 1.05rem;
+    max-width: 60ch;
+  }
+
+  .big {
+    margin-top: 24px;
+    min-height: 56px;
+    padding-inline: 24px;
+    font-size: 1.02rem;
+    flex-wrap: wrap;
+  }
+
+  .sub {
+    padding-left: 10px;
+    border-left: 1px solid color-mix(in srgb, var(--cta-text) 25%, transparent);
+    font-weight: 500;
+    font-size: 0.82rem;
+  }
+
+  .sha {
+    margin-top: 24px;
+    padding: 16px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--canvas);
+  }
+
+  .sha-label,
+  .verify {
+    font-size: 0.85rem;
+    color: var(--text-muted);
+  }
+
+  .sha-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin: 8px 0;
+  }
+
+  .sha-val {
+    flex: 1 1 300px;
+    min-width: 0;
+    padding: 0;
+    border: 0;
+    background: none;
+    font-size: 0.86rem;
+    color: var(--text-primary);
+    overflow-wrap: anywhere;
+    word-break: break-all;
+  }
+
+  .links {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 20px;
+  }
+
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--cobalt);
+    color: var(--cobalt);
+    font-weight: 700;
+    font-size: 0.85rem;
+  }
+
+  .badge :global(svg) {
+    width: 16px;
+    height: 16px;
+  }
+
+  .a11y h3 {
+    margin-top: 16px;
+    font-size: 1.4rem;
+  }
+
+  .a11y ul {
+    list-style: none;
+    display: grid;
+    gap: 12px;
+    margin-top: 16px;
+    color: var(--text-secondary);
+    font-size: 0.95rem;
+  }
+
+  .a11y strong {
+    color: var(--text-primary);
+  }
+
+  .ds {
+    margin-top: 22px;
+  }
+</style>

@@ -1,0 +1,89 @@
+---
+import SectionHead from '../SectionHead.astro';
+import { spacing, radii } from '../../data/tokens';
+---
+
+<section class="section" id="foundations" aria-labelledby="foundations-title">
+  <div class="wrap">
+    <SectionHead num="01" label="FOUNDATIONS" titleId="foundations-title">
+      <Fragment slot="title">Four pixels.<br />Everything aligns.</Fragment>
+      <Fragment slot="lede">A 4&nbsp;px base unit, a 1280&nbsp;px container and four radii. Hairlines separate; glass layers stack; focus is never subtle.</Fragment>
+    </SectionHead>
+
+    <div class="grid grid--2">
+      <article class="card">
+        <p class="card__label">Spacing scale · 4 px base</p>
+        <h3>Rhythm tokens</h3>
+        <ul class="space-list">
+          {
+            spacing.map((s) => (
+              <li>
+                <code>{s.token}</code>
+                <span class="space-bar" style={`width:${s.px}px`} aria-hidden="true" />
+                <span class="mono num">{s.px}px</span>
+              </li>
+            ))
+          }
+        </ul>
+      </article>
+
+      <article class="card">
+        <p class="card__label">Layout · --container</p>
+        <h3>1280 px · 12 columns</h3>
+        <div class="grid-demo" aria-hidden="true">
+          {Array.from({ length: 12 }, () => <span />)}
+        </div>
+        <dl class="spec">
+          <div><dt>Container</dt><dd><code>--container: 1280px</code></dd></div>
+          <div><dt>Gutter</dt><dd><code>--gutter: 32px</code> · 16px under 720px</dd></div>
+          <div><dt>Section rhythm</dt><dd><code>--space-24</code> top · hairline divider</dd></div>
+          <div><dt>Hit target</dt><dd><code>--target-min: 44px</code></dd></div>
+        </dl>
+      </article>
+
+      <article class="card">
+        <p class="card__label">Radii</p>
+        <h3>From hairline badge to window</h3>
+        <ul class="radius-list">
+          {
+            radii.map((r) => (
+              <li>
+                <span class="radius-box" style={`border-radius:${r.px}px`} aria-hidden="true" />
+                <strong>{r.px}px</strong>
+                <span class="muted small">{r.use}</span>
+                <code>{r.token}</code>
+              </li>
+            ))
+          }
+        </ul>
+      </article>
+
+      <article class="card">
+        <p class="card__label">Chrome layers</p>
+        <h3>Glass over surfaces over canvas</h3>
+        <div class="layers" aria-hidden="true">
+          <div class="layer layer--canvas"><span>--bg-canvas</span></div>
+          <div class="layer layer--s1"><span>--bg-surface-1</span></div>
+          <div class="layer layer--s2"><span>--bg-surface-2</span></div>
+          <div class="layer layer--glass"><span>--bg-glass · blur 18px</span></div>
+        </div>
+        <p class="small muted">Each layer carries a 1&nbsp;px <code>--border-subtle</code> hairline and a 1&nbsp;px top specular highlight. Controls use <code>--border-ui</code> for 3:1 non-text contrast.</p>
+      </article>
+    </div>
+
+    <article class="card card--wide focus-card">
+      <div>
+        <p class="card__label">Focus · SC 2.4.7 / 2.4.11</p>
+        <h3>A focus ring you can find from across the room</h3>
+        <p class="muted">Every interactive element shows a 3&nbsp;px <code>--focus-ring</code> outline offset by 3&nbsp;px on <code>:focus-visible</code>. Sticky chrome never hides the focused element: sections reserve <code>scroll-padding-top</code>.</p>
+      </div>
+      <div class="focus-demo">
+        <span class="btn btn--secondary is-focused" aria-hidden="true">Focused control</span>
+        <pre class="code"><code>:focus-visible {'{'}
+  outline: 3px solid var(--focus-ring);
+  outline-offset: 3px;
+{'}'}</code></pre>
+      </div>
+    </article>
+  </div>
+</section>

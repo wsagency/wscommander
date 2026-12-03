@@ -1,0 +1,1350 @@
+---
+import Icon from './Icon.astro';
+
+const scenes = [
+  {
+    id: 'panes',
+    label: 'Dual-Pane & Multi-Folder Space',
+    short: 'Dual-Pane',
+    caption:
+      'Mark three folders with Insert, press Space, and WS Commander sizes every selected folder recursively at once.',
+  },
+  {
+    id: 'queue',
+    label: 'Parallel Run Now Queue',
+    short: 'Run Now',
+    caption:
+      'A slow NAS copy keeps running while Run Now starts Create folder and Trash in parallel; an overlapping copy waits its turn.',
+  },
+  {
+    id: 'direct',
+    label: 'Direct Copy (SMB)',
+    short: 'Direct Copy',
+    caption:
+      'Data flows Source Mac → NAS over SSH. Your workstation only orchestrates and verifies the metadata fingerprint — no double hop.',
+  },
+  {
+    id: 'mcp',
+    label: '30-Tool MCP Server',
+    short: 'MCP',
+    caption:
+      'An AI agent calls wsc mcp over a private, owner-only Unix socket. File changes need explicit permission and every call is audited.',
+  },
+];
+
+const leftRows = [
+  { name: '..', size: '', date: '', dir: true, up: true },
+  { name: 'Footage', size: '1.42 GB', date: '02.12.2026', dir: true, mark: 1 },
+  { name: 'Invoices', size: '18.6 MB', date: '28.11.2026', dir: true, mark: 2 },
+  { name: 'Sources', size: '402 MB', date: '01.12.2026', dir: true, mark: 3 },
+  { name: 'Tests', size: '<DIR>', date: '30.11.2026', dir: true },
+  { name: 'README.md', size: '41 KB', date: '03.12.2026' },
+  { name: 'LICENSE', size: '1 KB', date: '18.11.2026' },
+];
+
+const rightRows = [
+  { name: '..', size: '', date: '' },
+  { name: 'Backups', size: '<DIR>', date: '29.11.2026', dir: true },
+  { name: 'Media', size: '<DIR>', date: '27.11.2026', dir: true },
+  { name: 'Shared', size: '<DIR>', date: '21.11.2026', dir: true },
+  { name: 'archive-2026.tar.xz', size: '2.31 GB', date: '15.11.2026' },
+  { name: 'notes.txt', size: '3 KB', date: '02.12.2026' },
+];
+
+const mcpLines = [
+  { dir: '→', text: '{"method":"tools/call","params":{"name":"get_state"}}' },
+  { dir: '←', text: '{"activePane":"left","panes":{"left":{"path":"~/Footage"},…}}' },
+  { dir: '→', text: '{"method":"tools/call","params":{"name":"search_start",…}}' },
+  { dir: '←', text: '{"searchId":"s-1","state":"running"}' },
+  { dir: '→', text: '{"method":"tools/call","params":{"name":"copy",…}}' },
+  { dir: '←', text: '{"operationId":"op-7","state":"awaitingConfirmation"}' },
+];
+---
+
+<div class="stage" data-stage data-reveal>
+  <div class="stage-bar" data-tabs>
+    <div class="stage-tabs" role="tablist" aria-label="Product showcase scenes">
+      {
+        scenes.map((s, i) => (
+          <button
+            type="button"
+            role="tab"
+            id={`scene-tab-${s.id}`}
+            aria-controls={`scene-${s.id}`}
+            aria-selected={i === 0 ? 'true' : 'false'}
+            tabindex={i === 0 ? 0 : -1}
+            class="stage-tab"
+          >
+            <span class="stage-tab-num num" aria-hidden="true">0{i + 1}</span>
+            <span class="stage-tab-label">{s.label}</span>
+            <span class="stage-tab-progress" aria-hidden="true"><span data-progress /></span>
+          </button>
+        ))
+      }
+    </div>
+    <button type="button" class="btn btn-sm stage-motion" data-motion-toggle aria-label="Pause motion">
+      <span class="i-pause"><Icon name="pause" /></span>
+      <span class="i-play"><Icon name="play" /></span>
+      <span data-motion-label aria-hidden="true">Pause motion</span>
+    </button>
+  </div>
+
+  <div class="window">
+    <div class="titlebar" aria-hidden="true">
+      <span class="lights"><i></i><i></i><i></i></span>
+      <span class="wtitle">WS Commander</span>
+      <span class="pill-status num"><span class="dot"></span> 2 operations</span>
+    </div>
+
+    {
+      scenes.map((s, i) => (
+        <div
+          class={`scene scene-${s.id}${i === 0 ? ' is-playing' : ''}`}
+          role="tabpanel"
+          id={`scene-${s.id}`}
+          aria-labelledby={`scene-tab-${s.id}`}
+          hidden={i !== 0}
+          data-scene
+        >
+          <p class="sr-only">{s.caption}</p>
+          <div class="scene-visual" aria-hidden="true">
+            {s.id === 'panes' && (
+              <div class="panes">
+                <div class="pane is-active">
+                  <div class="pane-tabs"><span class="ptab on">~/Projects</span><span class="ptab">Downloads</span></div>
+                  <div class="pane-path">/Users/me/Projects</div>
+                  <div class="rows">
+                    <div class="row head"><span>Name</span><span>Size</span><span class="col-date">Modified</span></div>
+                    {leftRows.map((r) => (
+                      <div class={`row${r.mark ? ` mark mark-${r.mark}` : ''}${r.up ? ' cursor-row' : ''}`}>
+                        <span class="name">{r.dir ? <b class="ico-dir" /> : <b class="ico-file" />}{r.name}</span>
+                        <span class="size num">
+                          {r.mark ? (
+                            <>
+                              <em class="sz-dir">&lt;DIR&gt;</em>
+                              <em class="sz-val">{r.size}</em>
+                            </>
+                          ) : (
+                            r.size
+                          )}
+                        </span>
+                        <span class="col-date num">{r.date}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div class="pane-status num">
+                    <span class="st-a">0 of 6 selected</span>
+                    <span class="st-b">3 folders selected · 1.84 GB</span>
+                  </div>
+                </div>
+                <div class="pane">
+                  <div class="pane-tabs"><span class="ptab on">NAS</span></div>
+                  <div class="pane-path">/Volumes/NAS · smb</div>
+                  <div class="rows">
+                    <div class="row head"><span>Name</span><span>Size</span><span class="col-date">Modified</span></div>
+                    {rightRows.map((r) => (
+                      <div class="row">
+                        <span class="name">{r.dir ? <b class="ico-dir" /> : <b class="ico-file" />}{r.name}</span>
+                        <span class="size num">{r.size}</span>
+                        <span class="col-date num">{r.date}</span>
+                      </div>
+                    ))}
+                  </div>
+                  <div class="pane-status num">6 items · 412 GB free</div>
+                </div>
+                <div class="keys">
+                  <kbd class="k k1">Insert</kbd>
+                  <kbd class="k k2">Insert</kbd>
+                  <kbd class="k k3">Insert</kbd>
+                  <kbd class="k k4">Space</kbd>
+                </div>
+                <svg class="cursor cursor-panes" viewBox="0 0 24 24"><path d="M5 3l14 8-6.5 1.5L9 19z" /></svg>
+              </div>
+            )}
+
+            {s.id === 'queue' && (
+              <div class="ops">
+                <div class="ops-head">
+                  <span>Operations</span>
+                  <kbd class="k-f2">F2 → Background</kbd>
+                </div>
+                <div class="op op-copy">
+                  <div class="op-title"><b>Copy</b> Footage → /Volumes/NAS/Media</div>
+                  <div class="op-state run">Running</div>
+                  <div class="bar"><span class="fill fill-slow" /></div>
+                </div>
+                <div class="op op-mk">
+                  <div class="op-title"><b>Create folder</b> Invoices/2026-12</div>
+                  <div class="op-state">
+                    <span class="s-q">Queued</span>
+                    <span class="s-btn">Run Now</span>
+                    <span class="s-done">Done ✓</span>
+                  </div>
+                  <div class="bar"><span class="fill fill-mk" /></div>
+                </div>
+                <div class="op op-trash">
+                  <div class="op-title"><b>Move to Trash</b> 3 items</div>
+                  <div class="op-state">
+                    <span class="s-q">Queued</span>
+                    <span class="s-btn">Run Now</span>
+                    <span class="s-done">Done ✓</span>
+                  </div>
+                  <div class="bar"><span class="fill fill-trash" /></div>
+                </div>
+                <div class="op op-wait">
+                  <div class="op-title"><b>Copy</b> Footage/Raw → ~/Backup</div>
+                  <div class="op-state wait">Waiting · overlaps active copy</div>
+                  <div class="bar"><span class="fill" style="width:0" /></div>
+                </div>
+                <svg class="cursor cursor-queue" viewBox="0 0 24 24"><path d="M5 3l14 8-6.5 1.5L9 19z" /></svg>
+              </div>
+            )}
+
+            {s.id === 'direct' && (
+              <div class="direct">
+                <svg class="net" viewBox="0 0 600 300" role="presentation">
+                  <defs>
+                    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                      <path d="M0 0 10 5 0 10z" class="arrowhead" />
+                    </marker>
+                  </defs>
+                  <path class="hop" d="M110 230 L300 70 L490 230" />
+                  <g class="hop-x">
+                    <circle cx="300" cy="130" r="13" />
+                    <path d="M294 124l12 12M306 124l-12 12" />
+                  </g>
+                  <text class="lbl lbl-hop" x="300" y="164" text-anchor="middle">double hop avoided</text>
+                  <path class="ctrl" d="M270 82 L132 210" />
+                  <text class="lbl lbl-ctrl" x="158" y="128" text-anchor="middle">SSH control</text>
+                  <path class="direct-line" d="M184 250 L414 250" marker-end="url(#arrow)" />
+                  <g class="packets">
+                    <circle class="pk pk1" cx="192" cy="250" r="5" />
+                    <circle class="pk pk2" cx="192" cy="250" r="5" />
+                    <circle class="pk pk3" cx="192" cy="250" r="5" />
+                    <circle class="pk pk4" cx="192" cy="250" r="5" />
+                  </g>
+                  <text class="lbl lbl-direct" x="300" y="282" text-anchor="middle">data: Source Mac → NAS</text>
+                  <g class="node" transform="translate(300 62)">
+                    <rect x="-82" y="-26" width="164" height="52" rx="12" />
+                    <text y="-3" text-anchor="middle" class="n1">Your Mac</text>
+                    <text y="14" text-anchor="middle" class="n2">WS Commander</text>
+                  </g>
+                  <g class="node" transform="translate(98 240)">
+                    <rect x="-78" y="-26" width="156" height="52" rx="12" />
+                    <text y="-3" text-anchor="middle" class="n1">Source Mac</text>
+                    <text y="14" text-anchor="middle" class="n2">mounts both shares</text>
+                  </g>
+                  <g class="node node-nas" transform="translate(502 240)">
+                    <rect x="-78" y="-26" width="156" height="52" rx="12" />
+                    <text y="-3" text-anchor="middle" class="n1">NAS</text>
+                    <text y="14" text-anchor="middle" class="n2">SMB share</text>
+                  </g>
+                </svg>
+                <div class="verify"><span class="ok">✓</span> Metadata fingerprint verified</div>
+              </div>
+            )}
+
+            {s.id === 'mcp' && (
+              <div class="mcp">
+                <div class="agent">
+                  <div class="agent-head">AI agent</div>
+                  <p class="prompt"><span class="caret-p">›</span> Find the .mov files in ~/Footage and copy them to the NAS.</p>
+                  <div class="perms">
+                    <span class="perm on">✓ Enable local API</span>
+                    <span class="perm on">✓ Allow file changes</span>
+                    <span class="perm off">✕ Destructive without confirmation</span>
+                  </div>
+                  <div class="audit num">→ automation-audit.jsonl</div>
+                </div>
+                <div class="rpc">
+                  <div class="rpc-head"><span>wsc mcp</span><span class="sock">api.sock · 0600</span></div>
+                  <ol class="rpc-lines">
+                    {mcpLines.map((l, i) => (
+                      <li class={`rl rl-${i + 1} ${l.dir === '→' ? 'out' : 'in'}`}>
+                        <span class="dir">{l.dir}</span>
+                        <code>{l.text}</code>
+                      </li>
+                    ))}
+                  </ol>
+                  <span class="blink" />
+                </div>
+              </div>
+            )}
+          </div>
+          <p class="scene-caption">{s.caption}</p>
+        </div>
+      ))
+    }
+  </div>
+</div>
+
+<style>
+  .stage {
+    position: relative;
+    margin-top: var(--space-7);
+  }
+
+  .stage-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-bottom: 14px;
+  }
+
+  .stage-tabs {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 6px;
+    flex: 1 1 560px;
+  }
+
+  @media (min-width: 900px) {
+    .stage-tabs {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+  }
+
+  .stage-tab {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-height: 52px;
+    padding: 8px 14px 12px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-1);
+    color: var(--text-secondary);
+    font-size: 0.86rem;
+    font-weight: 600;
+    text-align: left;
+    line-height: 1.25;
+    cursor: pointer;
+    overflow: hidden;
+    transition:
+      border-color var(--dur-fast),
+      color var(--dur-fast),
+      background-color var(--dur-fast);
+  }
+
+  .stage-tab:hover {
+    color: var(--text-primary);
+    border-color: var(--border-ui);
+  }
+
+  .stage-tab[aria-selected='true'] {
+    color: var(--text-primary);
+    border-color: var(--border-ui);
+    background: var(--surface-2);
+  }
+
+  .stage-tab-num {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--text-muted);
+  }
+
+  .stage-tab[aria-selected='true'] .stage-tab-num {
+    color: var(--amber-text);
+  }
+
+  .stage-tab-progress {
+    position: absolute;
+    left: 12px;
+    right: 12px;
+    bottom: 5px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--hairline);
+    overflow: hidden;
+  }
+
+  .stage-tab-progress span {
+    display: block;
+    height: 100%;
+    width: 0;
+    background: var(--amber);
+  }
+
+  .stage-tab[aria-selected='true'] .stage-tab-progress span {
+    width: var(--p, 100%);
+  }
+
+  .stage-motion .i-play,
+  :global(html[data-motion='off']) .stage-motion .i-pause {
+    display: none;
+  }
+  :global(html[data-motion='off']) .stage-motion .i-play {
+    display: inline;
+  }
+
+  /* ---------- Window chrome ---------- */
+  .window {
+    position: relative;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--hairline);
+    background: var(--glass);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    box-shadow: var(--shadow-2);
+    overflow: hidden;
+  }
+
+  .window::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: var(--glow);
+    pointer-events: none;
+  }
+
+  .titlebar {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    height: 42px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--hairline);
+    background: color-mix(in srgb, var(--surface-2) 70%, transparent);
+  }
+
+  .lights {
+    display: flex;
+    gap: 7px;
+  }
+
+  .lights i {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    background: #ff5f57;
+  }
+  .lights i:nth-child(2) {
+    background: #febc2e;
+  }
+  .lights i:nth-child(3) {
+    background: #28c840;
+  }
+
+  .wtitle {
+    flex: 1;
+    text-align: center;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--text-secondary);
+  }
+
+  .pill-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--hairline);
+    font-size: 0.72rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .pill-status .dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--amber);
+    animation: pulse 1.6s ease-in-out infinite;
+  }
+
+  .scene {
+    position: relative;
+    padding: 16px;
+  }
+
+  .scene-visual {
+    position: relative;
+    min-height: 330px;
+  }
+
+  .scene-caption {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--hairline);
+    color: var(--text-secondary);
+    font-size: 0.92rem;
+  }
+
+  .cursor {
+    position: absolute;
+    width: 22px;
+    height: 22px;
+    z-index: 5;
+    fill: var(--text-primary);
+    stroke: var(--canvas);
+    stroke-width: 1.4;
+    filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.4));
+    opacity: 0;
+  }
+
+  /* ---------- Scene 1: panes ---------- */
+  .panes {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 0.74rem;
+  }
+
+  .pane {
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    background: var(--surface-1);
+    overflow: hidden;
+    min-width: 0;
+  }
+
+  .pane.is-active {
+    border-color: var(--border-ui);
+  }
+
+  .pane-tabs {
+    display: flex;
+    gap: 4px;
+    padding: 6px 6px 0;
+    background: var(--surface-2);
+  }
+
+  .ptab {
+    padding: 4px 10px;
+    border-radius: 6px 6px 0 0;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .ptab.on {
+    background: var(--surface-1);
+    color: var(--text-primary);
+  }
+
+  .pane-path {
+    padding: 6px 10px;
+    color: var(--text-secondary);
+    border-bottom: 1px solid var(--hairline);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 72px 84px;
+    gap: 8px;
+    align-items: center;
+    height: 27px;
+    padding: 0 10px;
+    color: var(--text-primary);
+    white-space: nowrap;
+  }
+
+  .row > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .row.head {
+    color: var(--text-muted);
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .row .size,
+  .row .col-date {
+    text-align: right;
+    color: var(--text-secondary);
+  }
+
+  .row .name {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .ico-dir,
+  .ico-file {
+    flex: none;
+    width: 12px;
+    height: 10px;
+    border-radius: 2px;
+    background: var(--cobalt);
+    opacity: 0.85;
+  }
+
+  .ico-file {
+    width: 9px;
+    height: 11px;
+    background: var(--text-muted);
+  }
+
+  .cursor-row {
+    background: var(--cobalt-soft);
+  }
+
+  .row.mark .name,
+  .row.mark .size {
+    color: var(--amber-text);
+    font-weight: 600;
+  }
+
+  .size em {
+    font-style: normal;
+  }
+
+  .sz-dir {
+    display: none;
+  }
+
+  .pane-status {
+    display: grid;
+    padding: 7px 10px;
+    border-top: 1px solid var(--hairline);
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+  }
+
+  .pane-status > span {
+    grid-area: 1 / 1;
+  }
+
+  .st-a {
+    opacity: 0;
+  }
+
+  .keys {
+    position: absolute;
+    right: 8px;
+    top: 4px;
+    display: flex;
+    gap: 6px;
+    pointer-events: none;
+  }
+
+  .k {
+    font-size: 0.85rem;
+    padding: 4px 10px;
+    box-shadow: var(--shadow-1);
+    opacity: 0;
+  }
+
+  /* Animated timeline (8s): only while motion is on and the scene plays. */
+  :global(html[data-motion='on']) .scene-panes.is-playing .cursor-panes {
+    animation: cur-panes 8s var(--ease-out) both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .mark-1 .name,
+  :global(html[data-motion='on']) .scene-panes.is-playing .mark-1 .size {
+    animation: mark1 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .mark-2 .name,
+  :global(html[data-motion='on']) .scene-panes.is-playing .mark-2 .size {
+    animation: mark2 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .mark-3 .name,
+  :global(html[data-motion='on']) .scene-panes.is-playing .mark-3 .size {
+    animation: mark3 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .sz-dir {
+    display: inline;
+    animation: hide-at-60 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .sz-val {
+    animation: show-at-60 8s steps(1) both;
+    display: inline-block;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .sz-dir,
+  :global(html[data-motion='on']) .scene-panes.is-playing .sz-val {
+    grid-area: 1 / 1;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .size {
+    display: grid;
+    justify-items: end;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .st-a {
+    animation: hide-at-60 8s steps(1) both;
+    opacity: 1;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .st-b {
+    animation: show-at-60 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .k1 {
+    animation: key1 8s both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .k2 {
+    animation: key2 8s both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .k3 {
+    animation: key3 8s both;
+  }
+  :global(html[data-motion='on']) .scene-panes.is-playing .k4 {
+    animation: key4 8s both;
+  }
+
+  @keyframes cur-panes {
+    0% { opacity: 0; left: 60%; top: 85%; }
+    8% { opacity: 1; left: 60%; top: 85%; }
+    18% { left: 20%; top: 26%; }
+    30% { left: 20%; top: 34%; }
+    42% { left: 20%; top: 42%; }
+    80% { opacity: 1; left: 22%; top: 44%; }
+    100% { opacity: 0; left: 22%; top: 44%; }
+  }
+  @keyframes mark1 {
+    0% { color: var(--text-primary); font-weight: 400; }
+    20% { color: var(--amber-text); font-weight: 600; }
+  }
+  @keyframes mark2 {
+    0% { color: var(--text-primary); font-weight: 400; }
+    32% { color: var(--amber-text); font-weight: 600; }
+  }
+  @keyframes mark3 {
+    0% { color: var(--text-primary); font-weight: 400; }
+    44% { color: var(--amber-text); font-weight: 600; }
+  }
+  @keyframes hide-at-60 {
+    0% { opacity: 1; }
+    60%, 100% { opacity: 0; }
+  }
+  @keyframes show-at-60 {
+    0% { opacity: 0; }
+    60%, 100% { opacity: 1; }
+  }
+  @keyframes key1 {
+    0%, 16% { opacity: 0; transform: translateY(6px); }
+    19%, 89% { opacity: 1; transform: none; }
+    100% { opacity: 0; }
+  }
+  @keyframes key2 {
+    0%, 28% { opacity: 0; transform: translateY(6px); }
+    31%, 89% { opacity: 1; transform: none; }
+    100% { opacity: 0; }
+  }
+  @keyframes key3 {
+    0%, 40% { opacity: 0; transform: translateY(6px); }
+    43%, 89% { opacity: 1; transform: none; }
+    100% { opacity: 0; }
+  }
+  @keyframes key4 {
+    0%, 55% { opacity: 0; transform: translateY(6px) scale(0.96); }
+    58% { opacity: 1; transform: none; box-shadow: 0 0 0 4px var(--amber-soft); }
+    90% { opacity: 1; }
+    100% { opacity: 0; }
+  }
+
+  /* ---------- Scene 2: queue ---------- */
+  .ops {
+    position: relative;
+    display: grid;
+    gap: 10px;
+    font-size: 0.84rem;
+  }
+
+  .ops-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    color: var(--text-secondary);
+    font-weight: 600;
+  }
+
+  .op {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 8px 12px;
+    align-items: center;
+    padding: 12px 14px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    background: var(--surface-1);
+  }
+
+  .op-title {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--text-secondary);
+  }
+
+  .op-title b {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .op-state {
+    display: grid;
+    justify-items: end;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .op-state > span {
+    grid-area: 1 / 1;
+  }
+
+  .op-state.run {
+    color: var(--amber-text);
+  }
+
+  .op-state.wait {
+    color: var(--text-muted);
+  }
+
+  .s-q,
+  .s-btn {
+    opacity: 0;
+  }
+
+  .s-done {
+    color: var(--success);
+  }
+
+  .s-btn {
+    padding: 1px 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-ui);
+    color: var(--text-primary);
+  }
+
+  .bar {
+    grid-column: 1 / -1;
+    height: 6px;
+    border-radius: 6px;
+    background: var(--surface-2);
+    overflow: hidden;
+  }
+
+  .fill {
+    display: block;
+    height: 100%;
+    border-radius: 6px;
+    background: var(--amber);
+  }
+
+  .fill-slow {
+    width: 46%;
+  }
+
+  .fill-mk,
+  .fill-trash {
+    width: 100%;
+    background: var(--success);
+  }
+
+  :global(html[data-motion='on']) .scene-queue.is-playing .fill-slow {
+    animation: slow 8s linear both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .op-mk .s-q {
+    animation: show-until-25 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .op-mk .s-btn {
+    animation: btn-25-35 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .op-mk .s-done {
+    animation: show-at-45 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .fill-mk {
+    animation: grow-35-45 8s var(--ease-out) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .op-trash .s-q {
+    animation: show-until-50 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .op-trash .s-btn {
+    animation: btn-50-60 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .op-trash .s-done {
+    animation: show-at-72 8s steps(1) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .fill-trash {
+    animation: grow-60-72 8s var(--ease-out) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .cursor-queue {
+    animation: cur-queue 8s var(--ease-out) both;
+  }
+  :global(html[data-motion='on']) .scene-queue.is-playing .k-f2 {
+    animation: f2 8s both;
+  }
+
+  @keyframes slow {
+    from { width: 8%; }
+    to { width: 46%; }
+  }
+  @keyframes show-until-25 {
+    0% { opacity: 1; }
+    25%, 100% { opacity: 0; }
+  }
+  @keyframes show-until-50 {
+    0% { opacity: 1; }
+    50%, 100% { opacity: 0; }
+  }
+  @keyframes btn-25-35 {
+    0% { opacity: 0; }
+    25% { opacity: 1; background: transparent; }
+    32% { opacity: 1; background: var(--amber-soft); }
+    35%, 100% { opacity: 0; }
+  }
+  @keyframes btn-50-60 {
+    0% { opacity: 0; }
+    50% { opacity: 1; background: transparent; }
+    57% { opacity: 1; background: var(--amber-soft); }
+    60%, 100% { opacity: 0; }
+  }
+  @keyframes show-at-45 {
+    0% { opacity: 0; }
+    45%, 100% { opacity: 1; }
+  }
+  @keyframes show-at-72 {
+    0% { opacity: 0; }
+    72%, 100% { opacity: 1; }
+  }
+  @keyframes grow-35-45 {
+    0%, 35% { width: 0; }
+    45%, 100% { width: 100%; }
+  }
+  @keyframes grow-60-72 {
+    0%, 60% { width: 0; }
+    72%, 100% { width: 100%; }
+  }
+  @keyframes cur-queue {
+    0% { opacity: 0; right: 30%; top: 90%; }
+    10% { opacity: 1; }
+    28% { right: 4%; top: 37%; }
+    35% { right: 4%; top: 37%; }
+    52% { right: 4%; top: 58%; }
+    62% { right: 4%; top: 58%; }
+    88% { opacity: 1; right: 14%; top: 92%; }
+    100% { opacity: 0; right: 14%; top: 92%; }
+  }
+  @keyframes f2 {
+    0% { box-shadow: 0 0 0 0 var(--amber-soft); }
+    6% { box-shadow: 0 0 0 6px var(--amber-soft); }
+    16%, 100% { box-shadow: 0 0 0 0 transparent; }
+  }
+
+  /* ---------- Scene 3: direct copy ---------- */
+  .direct {
+    position: relative;
+    display: grid;
+    place-items: center;
+    min-height: 330px;
+  }
+
+  .net {
+    width: 100%;
+    max-width: 640px;
+    height: auto;
+    overflow: visible;
+    font-family: var(--font-body);
+  }
+
+  .node rect {
+    fill: var(--surface-1);
+    stroke: var(--border-ui);
+    stroke-width: 1;
+  }
+
+  .node-nas rect {
+    stroke: var(--amber);
+  }
+
+  .node .n1 {
+    fill: var(--text-primary);
+    font-weight: 700;
+    font-size: 15px;
+  }
+
+  .node .n2 {
+    fill: var(--text-muted);
+    font-size: 11.5px;
+  }
+
+  .hop {
+    fill: none;
+    stroke: var(--text-muted);
+    stroke-width: 1.5;
+    stroke-dasharray: 4 6;
+    opacity: 0.6;
+  }
+
+  .hop-x circle {
+    fill: var(--surface-2);
+    stroke: var(--text-muted);
+  }
+
+  .hop-x path {
+    stroke: var(--text-secondary);
+    stroke-width: 2;
+    stroke-linecap: round;
+  }
+
+  .ctrl {
+    fill: none;
+    stroke: var(--cobalt);
+    stroke-width: 1.6;
+    stroke-dasharray: 2 6;
+    stroke-linecap: round;
+  }
+
+  .direct-line {
+    fill: none;
+    stroke: var(--amber);
+    stroke-width: 3;
+    stroke-linecap: round;
+  }
+
+  .arrowhead {
+    fill: var(--amber);
+  }
+
+  .lbl {
+    font-size: 12px;
+    fill: var(--text-secondary);
+  }
+
+  .lbl-direct {
+    fill: var(--amber-text);
+    font-weight: 600;
+  }
+
+  .lbl-ctrl {
+    fill: var(--cobalt);
+  }
+
+  .pk {
+    fill: var(--amber);
+    opacity: 0;
+  }
+
+  .verify {
+    margin-top: 8px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 12px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-pill);
+    background: var(--surface-1);
+    font-size: 0.84rem;
+    color: var(--text-primary);
+  }
+
+  .verify .ok {
+    color: var(--success);
+    font-weight: 700;
+  }
+
+  :global(html[data-motion='on']) .scene-direct.is-playing .pk {
+    animation: packet 1.8s linear infinite;
+  }
+  :global(html[data-motion='on']) .scene-direct.is-playing .pk2 {
+    animation-delay: 0.45s;
+  }
+  :global(html[data-motion='on']) .scene-direct.is-playing .pk3 {
+    animation-delay: 0.9s;
+  }
+  :global(html[data-motion='on']) .scene-direct.is-playing .pk4 {
+    animation-delay: 1.35s;
+  }
+  :global(html[data-motion='on']) .scene-direct.is-playing .ctrl {
+    animation: dash 1.2s linear infinite;
+  }
+  :global(html[data-motion='on']) .scene-direct.is-playing .verify {
+    animation: show-at-72 8s steps(1) both;
+  }
+
+  @keyframes packet {
+    0% { opacity: 0; transform: translateX(0); }
+    10% { opacity: 1; }
+    85% { opacity: 1; }
+    100% { opacity: 0; transform: translateX(205px); }
+  }
+  @keyframes dash {
+    to { stroke-dashoffset: -16; }
+  }
+
+  /* ---------- Scene 4: MCP ---------- */
+  .mcp {
+    display: grid;
+    grid-template-columns: minmax(0, 0.8fr) minmax(0, 1.2fr);
+    gap: 12px;
+    min-height: 330px;
+  }
+
+  .agent,
+  .rpc {
+    position: relative;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    background: var(--surface-1);
+    padding: 14px;
+    min-width: 0;
+  }
+
+  .rpc {
+    background: var(--canvas);
+  }
+
+  .agent-head,
+  .rpc-head {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    margin-bottom: 10px;
+  }
+
+  .sock {
+    text-transform: none;
+    letter-spacing: 0;
+    color: var(--cobalt);
+  }
+
+  .prompt {
+    font-size: 0.92rem;
+    color: var(--text-primary);
+    margin-bottom: 14px;
+  }
+
+  .caret-p {
+    color: var(--amber-text);
+    font-weight: 700;
+  }
+
+  .perms {
+    display: grid;
+    gap: 6px;
+    margin-bottom: 12px;
+  }
+
+  .perm {
+    font-size: 0.78rem;
+    padding: 5px 10px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--hairline);
+    background: var(--surface-2);
+  }
+
+  .perm.on {
+    color: var(--text-primary);
+  }
+
+  .perm.off {
+    color: var(--text-muted);
+  }
+
+  .audit {
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    color: var(--text-secondary);
+  }
+
+  .rpc-lines {
+    list-style: none;
+    display: grid;
+    gap: 8px;
+    font-size: 0.74rem;
+  }
+
+  .rl {
+    display: grid;
+    grid-template-columns: 16px minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .rl code {
+    padding: 0;
+    border: 0;
+    background: none;
+    font-size: inherit;
+    color: var(--text-secondary);
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+  }
+
+  .rl.out .dir {
+    color: var(--amber-text);
+  }
+
+  .rl.in .dir {
+    color: var(--cobalt);
+  }
+
+  .blink {
+    display: inline-block;
+    width: 8px;
+    height: 14px;
+    margin: 8px 0 0 22px;
+    background: var(--amber);
+    animation: blink 1s steps(1) infinite;
+  }
+
+  :global(html[data-motion='on']) .scene-mcp.is-playing .rl {
+    animation-duration: 8s;
+    animation-timing-function: steps(1);
+    animation-fill-mode: both;
+  }
+  :global(html[data-motion='on']) .scene-mcp.is-playing .rl-1 { animation-name: l1; }
+  :global(html[data-motion='on']) .scene-mcp.is-playing .rl-2 { animation-name: l2; }
+  :global(html[data-motion='on']) .scene-mcp.is-playing .rl-3 { animation-name: l3; }
+  :global(html[data-motion='on']) .scene-mcp.is-playing .rl-4 { animation-name: l4; }
+  :global(html[data-motion='on']) .scene-mcp.is-playing .rl-5 { animation-name: l5; }
+  :global(html[data-motion='on']) .scene-mcp.is-playing .rl-6 { animation-name: l6; }
+
+  @keyframes l1 { 0% { opacity: 0; } 6%, 100% { opacity: 1; } }
+  @keyframes l2 { 0% { opacity: 0; } 18%, 100% { opacity: 1; } }
+  @keyframes l3 { 0% { opacity: 0; } 32%, 100% { opacity: 1; } }
+  @keyframes l4 { 0% { opacity: 0; } 44%, 100% { opacity: 1; } }
+  @keyframes l5 { 0% { opacity: 0; } 58%, 100% { opacity: 1; } }
+  @keyframes l6 { 0% { opacity: 0; } 70%, 100% { opacity: 1; } }
+  @keyframes blink {
+    50% { opacity: 0; }
+  }
+  @keyframes pulse {
+    50% { opacity: 0.35; }
+  }
+
+  /* ---------- Small screens ---------- */
+  @media (max-width: 720px) {
+    .panes {
+      grid-template-columns: 1fr;
+    }
+    .panes .pane:nth-child(2) {
+      display: none;
+    }
+    .mcp {
+      grid-template-columns: 1fr;
+    }
+    .scene-visual {
+      min-height: 0;
+    }
+    .direct {
+      min-height: 0;
+    }
+    .panes {
+      padding-bottom: 36px;
+    }
+    .keys {
+      top: auto;
+      bottom: 0;
+      right: auto;
+      left: 0;
+    }
+    .k {
+      font-size: 0.72rem;
+      padding: 3px 7px;
+    }
+    .ptab:not(.on) {
+      display: none;
+    }
+  }
+
+  @media (max-width: 480px) {
+    .row {
+      grid-template-columns: minmax(0, 1fr) 70px;
+    }
+    .col-date {
+      display: none;
+    }
+    .pill-status {
+      display: none;
+    }
+    .stage-tab {
+      font-size: 0.8rem;
+      padding-inline: 10px;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .fill,
+    .pk,
+    .blink {
+      forced-color-adjust: none;
+    }
+  }
+</style>
+
+<script>
+  import { activateTab, motionOn, type TabsChangeDetail } from '../scripts/app';
+
+  const SCENE_MS = 8000;
+
+  document.querySelectorAll<HTMLElement>('[data-stage]').forEach((stage) => {
+    const tabsEl = stage.querySelector<HTMLElement>('[data-tabs]');
+    const scenes = Array.from(stage.querySelectorAll<HTMLElement>('[data-scene]'));
+    const progress = Array.from(stage.querySelectorAll<HTMLElement>('[data-progress]'));
+    if (!tabsEl || scenes.length === 0) return;
+
+    let index = 0;
+    let elapsed = 0;
+    let last = performance.now();
+    let inView = true;
+    let focusInTabs = false;
+
+    const restart = (i: number) => {
+      scenes.forEach((s) => s.classList.remove('is-playing'));
+      // Force reflow so CSS animations restart from 0.
+      void scenes[i]?.offsetWidth;
+      scenes[i]?.classList.add('is-playing');
+      elapsed = 0;
+      paint();
+    };
+
+    const paint = () => {
+      const pct = motionOn() ? Math.min(100, (elapsed / SCENE_MS) * 100) : 100;
+      progress.forEach((p, j) => {
+        p.style.setProperty('width', j === index ? `${pct}%` : '0%');
+      });
+    };
+
+    tabsEl.addEventListener('tabs:change', (e) => {
+      const detail = (e as CustomEvent<TabsChangeDetail>).detail;
+      index = detail.index;
+      restart(index);
+    });
+
+    document.addEventListener('wsc:motion', () => {
+      last = performance.now();
+      restart(index);
+    });
+
+    tabsEl.addEventListener('focusin', () => (focusInTabs = true));
+    tabsEl.addEventListener('focusout', () => (focusInTabs = false));
+
+    if ('IntersectionObserver' in window) {
+      new IntersectionObserver((entries) => {
+        inView = entries.some((en) => en.isIntersecting);
+      }).observe(stage);
+    }
+
+    const tick = (now: number) => {
+      const dt = now - last;
+      last = now;
+      if (motionOn() && inView && !focusInTabs && !document.hidden) {
+        elapsed += dt;
+        if (elapsed >= SCENE_MS) {
+          activateTab(tabsEl, (index + 1) % scenes.length, false);
+        }
+      }
+      paint();
+      requestAnimationFrame(tick);
+    };
+    requestAnimationFrame(tick);
+  });
+</script>

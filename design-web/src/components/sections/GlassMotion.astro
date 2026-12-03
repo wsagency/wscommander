@@ -1,0 +1,102 @@
+---
+import SectionHead from '../SectionHead.astro';
+---
+
+<section class="section" id="glass-motion" aria-labelledby="glass-title">
+  <div class="wrap">
+    <SectionHead num="04" label="GLASS & MOTION SYSTEM" titleId="glass-title">
+      <Fragment slot="title">Translucent chrome.<br />Motion that yields.</Fragment>
+      <Fragment slot="lede">Glass is reserved for chrome that floats above content. Motion is short, decelerating, and pauses instantly with the Motion toggle or <code>prefers-reduced-motion</code>.</Fragment>
+    </SectionHead>
+
+    <div class="glass-lab">
+      <div class="glass-stage" aria-hidden="true">
+        <span class="blob blob--amber"></span>
+        <span class="blob blob--cobalt"></span>
+        <span class="blob blob--mint"></span>
+        <img class="glass-stage__icon" src="/icons/icon-glass-blue.png" alt="" width="160" height="160" />
+        <div class="mac-window" id="glass-window">
+          <div class="mac-window__bar">
+            <span class="lights"><i></i><i></i><i></i></span>
+            <span class="mac-window__title">Macintosh HD — Projects</span>
+          </div>
+          <div class="mac-window__panes">
+            <ul>
+              <li>Applications</li>
+              <li class="is-cursor">Projects</li>
+              <li>Downloads</li>
+              <li>Library</li>
+            </ul>
+            <ul>
+              <li>wscommander</li>
+              <li>design-web</li>
+              <li>marketing-web</li>
+              <li>notes.md</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+      <div class="glass-controls card">
+        <p class="card__label">Live material</p>
+        <h3>macOS window layer</h3>
+        <div class="field">
+          <label for="blur-range">Backdrop blur</label>
+          <input id="blur-range" type="range" min="0" max="40" step="1" value="18" aria-describedby="glass-css" />
+        </div>
+        <div class="field">
+          <label for="sat-range">Saturation</label>
+          <input id="sat-range" type="range" min="100" max="220" step="10" value="180" aria-describedby="glass-css" />
+        </div>
+        <div class="field field--check">
+          <input id="specular-check" type="checkbox" checked />
+          <label for="specular-check">1 px specular top highlight</label>
+        </div>
+        <pre class="code"><code id="glass-css">background: var(--bg-glass);
+backdrop-filter: <output id="glass-value" for="blur-range sat-range">blur(18px) saturate(180%)</output>;
+border: 1px solid var(--border-subtle);
+box-shadow: inset 0 1px 0 var(--specular);</code></pre>
+      </div>
+    </div>
+
+    <div class="grid grid--3 motion-grid">
+      <article class="card">
+        <p class="card__label">Easing · --ease-precision</p>
+        <h3>cubic-bezier(0.16, 1, 0.3, 1)</h3>
+        <svg class="curve" viewBox="0 0 220 160" role="img" aria-labelledby="curve-title">
+          <title id="curve-title">Easing curve: fast start, long precise deceleration, compared with linear</title>
+          <path class="curve__grid" d="M20 140H200M20 20H200M20 20V140M200 20V140"></path>
+          <path class="curve__linear" d="M20 140L200 20"></path>
+          <path class="curve__ease" d="M20 140C48.8 20 74 20 200 20"></path>
+          <circle class="curve__dot" r="5" cx="0" cy="0"></circle>
+        </svg>
+        <p class="small muted">Fast out, long settle. Feels instant, lands without bounce.</p>
+      </article>
+
+      <article class="card">
+        <p class="card__label">Duration tokens</p>
+        <h3>120 · 220 · 380 ms</h3>
+        <ul class="durations">
+          <li><code>--dur-fast</code><span class="track" aria-hidden="true"><span class="runner runner--fast"></span></span><span class="mono small">120ms · hover, press</span></li>
+          <li><code>--dur-base</code><span class="track" aria-hidden="true"><span class="runner runner--base"></span></span><span class="mono small">220ms · panels, tabs</span></li>
+          <li><code>--dur-slow</code><span class="track" aria-hidden="true"><span class="runner runner--slow"></span></span><span class="mono small">380ms · sheets, windows</span></li>
+        </ul>
+        <p class="small muted">Paused or reduced motion collapses all three to <code>0ms</code>.</p>
+      </article>
+
+      <article class="card">
+        <p class="card__label">Live signal</p>
+        <h3>Transfer in flight</h3>
+        <div class="signal" aria-hidden="true">
+          <div class="signal__bars">{Array.from({ length: 14 }, (_, i) => <span style={`--i:${i}`} />)}</div>
+          <div class="signal__progress"><span></span></div>
+          <div class="signal__row">
+            <span class="spinner"></span>
+            <span class="mono small tnum">Copying 2,401 items</span>
+            <span class="scan"></span>
+          </div>
+        </div>
+        <p class="small muted">Motion status: <strong class="mono" id="motion-status">running</strong></p>
+      </article>
+    </div>
+  </div>
+</section>

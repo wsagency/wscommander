@@ -1,0 +1,143 @@
+name: Deploy Websites
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  marketing:
+    name: Build & Deploy Marketing (wscommander.com)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: marketing-web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: marketing-web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check Astro project
+        run: npx astro check
+
+      - name: Build static site
+        run: npm run build
+
+      - name: Write deployed commit stamp
+        run: printf '{"commit":"%s"}\n' "$GITHUB_SHA" > dist/version.json
+
+      - name: Deploy Worker to Cloudflare
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN_MARKETING }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ] || [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "Missing Cloudflare deployment secrets (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN_MARKETING)." >&2
+            exit 1
+          fi
+          npx --yes wrangler@4.135.0 deploy --config wrangler.jsonc --tag "${GITHUB_SHA::12}" --message "$GITHUB_SHA"
+
+      - name: Verify live endpoints
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          ok=0
+          for attempt in $(seq 1 12); do
+            status_ver=$(curl -sS -o /tmp/version.json -w '%{http_code}' 'https://wscommander.com/version.json' || echo '000')
+            commit_val=$(jq -er '.commit // empty' /tmp/version.json 2>/dev/null || true)
+            status_404=$(curl -sS -o /dev/null -w '%{http_code}' 'https://wscommander.com/__healthcheck-missing-404__' || echo '000')
+            hdrs=$(curl -sS -D - -o /dev/null 'https://www.wscommander.com/healthcheck-redirect?a=1&b=2' || true)
+            status_www=$(printf '%s\n' "$hdrs" | awk 'NR==1 { print $2 }')
+            loc_www=$(printf '%s\n' "$hdrs" | tr -d '\r' | awk 'tolower($1) == "location:" { print $2; exit }')
+            if [ "$status_ver" = "200" ] && [ "$commit_val" = "$GITHUB_SHA" ] && [ "$status_404" = "404" ] && [ "$status_www" = "301" ] && [ "$loc_www" = "https://wscommander.com/healthcheck-redirect?a=1&b=2" ]; then
+              echo "Marketing health check passed on attempt $attempt"
+              ok=1
+              break
+            fi
+            echo "Attempt $attempt/12: version=$status_ver ($commit_val), 404=$status_404, www=$status_www ($loc_www)"
+            sleep 5
+          done
+          [ "$ok" = "1" ]
+
+  design:
+    name: Build & Deploy Design System (design.wscommander.com)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: design-web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: design-web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type-check Astro project
+        run: npx astro check
+
+      - name: Build static site
+        run: npm run build
+
+      - name: Write deployed commit stamp
+        run: printf '{"commit":"%s"}\n' "$GITHUB_SHA" > dist/version.json
+
+      - name: Deploy Worker to Cloudflare
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN_DESIGN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ] || [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
+            echo "Missing Cloudflare deployment secrets (CLOUDFLARE_ACCOUNT_ID / CLOUDFLARE_API_TOKEN_DESIGN)." >&2
+            exit 1
+          fi
+          npx --yes wrangler@4.135.0 deploy --config wrangler.jsonc --tag "${GITHUB_SHA::12}" --message "$GITHUB_SHA"
+
+      - name: Verify live endpoints
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: |
+          set -euo pipefail
+          ok=0
+          for attempt in $(seq 1 12); do
+            status_ver=$(curl -sS -o /tmp/version.json -w '%{http_code}' 'https://design.wscommander.com/version.json' || echo '000')
+            commit_val=$(jq -er '.commit // empty' /tmp/version.json 2>/dev/null || true)
+            status_404=$(curl -sS -o /dev/null -w '%{http_code}' 'https://design.wscommander.com/__healthcheck-missing-404__' || echo '000')
+            if [ "$status_ver" = "200" ] && [ "$commit_val" = "$GITHUB_SHA" ] && [ "$status_404" = "404" ]; then
+              echo "Design system health check passed on attempt $attempt"
+              ok=1
+              break
+            fi
+            echo "Attempt $attempt/12: version=$status_ver ($commit_val), 404=$status_404"
+            sleep 5
+          done
+          [ "$ok" = "1" ]

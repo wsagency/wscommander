@@ -2,3 +2,9 @@ build/
 /.wt/
 .DS_Store
 *.profraw
+marketing-web/node_modules/
+marketing-web/dist/
+marketing-web/.astro/
+design-web/node_modules/
+design-web/dist/
+design-web/.astro/

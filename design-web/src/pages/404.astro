@@ -1,0 +1,23 @@
+---
+import Base from '../layouts/Base.astro';
+---
+
+<Base
+  title="404 · Page Not Found — WS Commander Design System"
+  description="The requested page could not be found on design.wscommander.com."
+>
+  <section class="hero" aria-labelledby="not-found-title">
+    <div class="wrap" style="padding-block: var(--space-8) var(--space-12)">
+      <p class="eyebrow"><span class="eyebrow__num">404</span> · NOT FOUND</p>
+      <h1 id="not-found-title" class="hero__title">Page not found.</h1>
+      <p class="hero__lede">
+        The requested URL does not exist on the WS Commander Design System site. Use the links below to return to the
+        system reference or open the downloadable CSS tokens directly.
+      </p>
+      <div class="hero__actions">
+        <a class="btn btn--primary" href="/">Back to Design System</a>
+        <a class="btn btn--secondary" href="https://wscommander.com">Visit wscommander.com</a>
+      </div>
+    </div>
+  </section>
+</Base>

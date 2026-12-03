@@ -1,0 +1,186 @@
+---
+interface Feature {
+  t: string;
+  d: string;
+}
+interface Group {
+  id: string;
+  label: string;
+  intro: string;
+  items: Feature[];
+}
+
+const groups: Group[] = [
+  {
+    id: 'nav',
+    label: 'Navigation & Panes',
+    intro: 'Two independent panes with tabs, history and per-location memory — tuned for the keyboard.',
+    items: [
+      { t: 'Dual tabbed panes', d: 'Each tab keeps its own local, archive or remote location and back/forward history.' },
+      { t: 'Branch View <kbd>⌥⌘B</kbd>', d: 'Flat recursive listing of the current folder, or of just the selected folders.' },
+      { t: 'Quick View <kbd>⌥⌘Q</kbd>', d: 'Preview the cursor entry in place of the inactive pane without losing its location.' },
+      { t: 'Directory Tree <kbd>⌃F8</kbd>', d: 'A navigable folder tree beside the file list.' },
+      { t: 'Directory Hotlist <kbd>⌃D</kbd>', d: 'Named folders in grouped menus with numbered shortcut indices.' },
+      { t: 'Live Quick Filter', d: 'Filter entries as you type, or switch to native type-to-select.' },
+      {
+        t: 'Command Line',
+        d: '<kbd>Ctrl</kbd>+<kbd>Return</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Return</kbd> insert names and paths; output drawer <kbd>⌃O</kbd>.',
+      },
+      { t: 'User Command Bar', d: 'Your own buttons for scripts and tools, one click away.' },
+      { t: 'Full / Brief / Thumbnails', d: 'Per-tab view modes with configurable, reorderable Full-view columns.' },
+      { t: 'Location column', d: 'See where results live: <code>Share · Host</code> for SMB and SFTP.' },
+      { t: 'Per-location column memory', d: 'Column visibility, order and widths saved per path, with a shared default.' },
+      { t: 'Multi-folder <kbd>Space</kbd> sizing', d: 'Recursive sizes for all selected folders at once.' },
+    ],
+  },
+  {
+    id: 'engine',
+    label: 'File Engine & Transfers',
+    intro: 'A copy engine that calls Darwin directly, checks before it overwrites, and never blocks your next task.',
+    items: [
+      { t: 'Editable F5/F6 destination', d: 'Rename on the fly, use relative paths, or copy within the same folder.' },
+      { t: 'Cooperative cancellation', d: 'Cancel any transfer cleanly, mid-file.' },
+      { t: 'APFS <code>clonefile</code>', d: 'Copy-on-write clones for single files and whole directory trees.' },
+      { t: '<code>fcopyfile(COPYFILE_DATA)</code>', d: 'Streaming copies with metadata preserved.' },
+      { t: 'SHA-256 verification', d: 'Optional post-copy verification toggle.' },
+      { t: 'Conflict sheet', d: 'Apply to All, Keep Both, Overwrite Older — with live file-identity re-checks (“The existing item changed”).' },
+      { t: 'Atomic safe delete & Trash', d: 'Deletes and Trash moves that never half-finish silently.' },
+      { t: '<em>Run Now</em> parallel queue', d: 'Run disjoint operations alongside slow transfers; a stable toolbar transfer pill shows progress.' },
+    ],
+  },
+  {
+    id: 'lister',
+    label: 'Lister (F3) & Editor (F4)',
+    intro: 'Inspect anything — gigabyte logs included — and edit text without losing ACLs, xattrs or line endings.',
+    items: [
+      { t: 'Six Lister modes', d: 'Random-access Text, Hex, Image, Preview, Web and Markdown.' },
+      { t: 'Markdown images with CSP', d: 'Bounded local and remote images under a content security policy.' },
+      { t: 'Linear-time syntax highlighting', d: 'Regex highlighting without catastrophic backtracking.' },
+      { t: '1 GiB+ Text/Hex Find', d: 'Boyer–Moore–Horspool byte scanning.' },
+      { t: 'Native <kbd>F4</kbd> Editor', d: 'Mixed line-ending detection and live Markdown split preview.' },
+      { t: 'Encoding detection', d: '<code>UTF-8</code>, <code>UTF-16</code>, <code>Latin-1</code>, <code>Windows-1250/1252</code>, <code>MacRoman</code>.' },
+      { t: 'External-edit conflict guard', d: 'Warns before overwriting a file changed by another app.' },
+      { t: 'Atomic saves', d: 'Temp file + rename, preserving ACLs and extended attributes.' },
+    ],
+  },
+  {
+    id: 'net',
+    label: 'Archives, Network & Utilities',
+    intro: 'Archives as folders, real remote protocols, and the classic Total Commander utility belt.',
+    items: [
+      { t: 'Native ZIP & TAR editing', d: '<kbd>F5</kbd> add, <kbd>F8</kbd> delete, <kbd>F7</kbd> new folder — inside the archive.' },
+      { t: '<code>bsdtar</code> formats', d: '<code>.tar.gz</code>, <code>.tar.xz</code>, <code>.tar.bz2</code>, 7z, CPIO, AR, XAR, ISO9660, plus external RAR/CAB definitions.' },
+      { t: 'SFTP', d: 'SSH key, agent or AskPass authentication with a host-key Trust UI.' },
+      { t: 'FTP & FTPS', d: 'Explicit TLS with <code>MLST</code>/<code>MLSD</code> checks that prevent accidental overwrites.' },
+      { t: 'Browse Nearby', d: 'Bonjour discovery for SMB, AFP, WebDAV, SFTP and FTP.' },
+      { t: 'Batch Rename <kbd>⌘⇧M</kbd>', d: 'Regex, masks, per-folder counters, cycle-safe staging and Undo.' },
+      { t: 'Synchronize Directories', d: 'Recursive sync with a reviewable plan and category filters.' },
+      { t: 'Duplicate Files', d: 'Duplicate search with Reveal, Select in Pane and confirmed move to Trash.' },
+      { t: 'Compare Directories <kbd>⇧F2</kbd>', d: 'Side-by-side tree differences.' },
+      { t: 'Verify / Create Checksums', d: '9 hash algorithms, including <code>BLAKE3</code> and <code>SHA3-512</code>.' },
+      { t: 'Split / Combine & encoders', d: 'Split and join files; Base64, UUE and XXE.' },
+      { t: 'Change Attributes <kbd>⌘⌥A</kbd>', d: 'Tri-state permissions, hidden and locked attributes.' },
+    ],
+  },
+];
+---
+
+<section class="section" id="features" aria-labelledby="features-title">
+  <div class="container">
+    <div class="section-head" data-reveal>
+      <p class="eyebrow">Feature explorer</p>
+      <h2 class="section-title" id="features-title">Everything a commander should do — and then some.</h2>
+      <p class="section-lead">Pick a category. Use the arrow keys to move between tabs.</p>
+    </div>
+
+    <div class="explorer" data-tabs data-announce>
+      <div class="tablist" role="tablist" aria-label="Feature categories">
+        {
+          groups.map((g, i) => (
+            <button
+              type="button"
+              class="tab"
+              role="tab"
+              id={`ft-${g.id}`}
+              aria-controls={`fp-${g.id}`}
+              aria-selected={i === 0 ? 'true' : 'false'}
+              tabindex={i === 0 ? 0 : -1}
+            >
+              {g.label}
+            </button>
+          ))
+        }
+      </div>
+
+      {
+        groups.map((g, i) => (
+          <div class="panel" role="tabpanel" id={`fp-${g.id}`} aria-labelledby={`ft-${g.id}`} hidden={i !== 0} tabindex="0">
+            <p class="intro">{g.intro}</p>
+            <ul class="grid">
+              {g.items.map((f) => (
+                <li class="feat">
+                  <h3 set:html={f.t} />
+                  <p set:html={f.d} />
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))
+      }
+    </div>
+  </div>
+</section>
+
+<style>
+  .explorer .tablist {
+    margin-bottom: var(--space-5);
+    border-radius: var(--radius-lg);
+  }
+
+  .panel {
+    border-radius: var(--radius-lg);
+  }
+
+  .intro {
+    margin-bottom: var(--space-5);
+    color: var(--text-secondary);
+    font-size: 1.05rem;
+  }
+
+  .grid {
+    list-style: none;
+    display: grid;
+    gap: 12px;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 270px), 1fr));
+  }
+
+  .feat {
+    padding: 18px 20px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-1);
+    transition: border-color var(--dur-fast);
+  }
+
+  .feat:hover {
+    border-color: var(--border-ui);
+  }
+
+  .feat h3 {
+    font-size: 1rem;
+    font-weight: 700;
+    margin-bottom: 6px;
+    letter-spacing: -0.01em;
+    line-height: 1.35;
+  }
+
+  .feat :global(h3 em) {
+    font-style: normal;
+    color: var(--amber-text);
+  }
+
+  .feat p {
+    font-size: 0.92rem;
+    color: var(--text-secondary);
+  }
+</style>

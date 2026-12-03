@@ -1,0 +1,474 @@
+---
+import { site } from '../data/site';
+
+const tiles = [
+  { v: '317', u: 'ms', t: '100,000-entry directory listing', d: 'getattrlistbulk, 256 KiB buffers · warm p50' },
+  { v: '2,401', u: 'MB/s', t: '1 GiB streaming copy', d: 'fcopyfile(COPYFILE_DATA) + callback · p50 0.447 s' },
+  { v: '38.5', u: 'GB/s', t: '1 GiB APFS clone', d: 'clonefile · 28.0–38.5 GB/s logical (0.028–0.038 s)' },
+  { v: '0.713', u: 's', t: '10,000 × 4 KiB tree clone', d: 'p50 · 5.57× faster than 4.089 s' },
+  { v: '2,046.5', u: 'MB/s', t: '1 GiB Lister Find', d: 'Boyer–Moore–Horspool · ASCII case-sensitive p50' },
+  { v: '< 50', u: 'ms', t: 'Selection status, 100,000 entries', d: 'Verified in the AppKit smoke test' },
+];
+
+interface Pair {
+  title: string;
+  unit: string;
+  better: 'lower' | 'higher';
+  before: number;
+  after: number;
+  beforeLabel: string;
+  afterLabel: string;
+  gain: string;
+  beforeName: string;
+}
+
+const pairs: Pair[] = [
+  {
+    title: '100,000-entry listing',
+    unit: 's',
+    better: 'lower',
+    before: 0.724,
+    after: 0.317,
+    beforeLabel: '0.724 s',
+    afterLabel: '0.317 s',
+    gain: '2.3× faster',
+    beforeName: 'lstat per entry',
+  },
+  {
+    title: '10,000 × 4 KiB tree clone',
+    unit: 's',
+    better: 'lower',
+    before: 4.089,
+    after: 0.713,
+    beforeLabel: '4.089 s',
+    afterLabel: '0.713 s',
+    gain: '5.57× faster',
+    beforeName: 'per-file clone',
+  },
+  {
+    title: '1 GiB Lister Find (ASCII)',
+    unit: 'MB/s',
+    better: 'higher',
+    before: 219.8,
+    after: 2046.5,
+    beforeLabel: '219.8 MB/s',
+    afterLabel: '2,046.5 MB/s',
+    gain: '9.3× faster',
+    beforeName: 'previous search',
+  },
+  {
+    title: 'SFTP upload, 100 MiB',
+    unit: 's',
+    better: 'lower',
+    before: 0.8,
+    after: 0.4,
+    beforeLabel: '0.8 s',
+    afterLabel: '0.4 s',
+    gain: '2× faster',
+    beforeName: 'with readback',
+  },
+  {
+    title: 'SFTP upload, 1,000 × 4 KiB',
+    unit: 's',
+    better: 'lower',
+    before: 1.2,
+    after: 0.8,
+    beforeLabel: '1.2 s',
+    afterLabel: '0.8 s',
+    gain: '1.5× faster',
+    beforeName: 'with readback',
+  },
+];
+
+const pct = (v: number, p: Pair) => `${((v / Math.max(p.before, p.after)) * 100).toFixed(1)}%`;
+---
+
+<section class="section" id="benchmarks" aria-labelledby="bench-title">
+  <div class="container">
+    <div class="section-head" data-reveal>
+      <p class="eyebrow">Verified benchmarks</p>
+      <h2 class="section-title" id="bench-title">Measured, not marketed.</h2>
+      <p class="section-lead">
+        Every number below comes from the reproducible <code>Benchmarks/</code> scripts and is recorded in
+        <code>dev-docs/performance-results.md</code>.
+      </p>
+    </div>
+
+    <ul class="tiles">
+      {
+        tiles.map((t) => (
+          <li class="tile card" data-reveal>
+            <p class="val num">
+              {t.v}
+              <span class="unit">{t.u}</span>
+            </p>
+            <h3>{t.t}</h3>
+            <p class="det">{t.d}</p>
+          </li>
+        ))
+      }
+    </ul>
+
+    <div class="chart card" data-reveal data-bars>
+      <div class="chart-head">
+        <h3 id="gains-title">Before and after optimization</h3>
+        <ul class="legend" aria-label="Legend">
+          <li><span class="sw base" aria-hidden="true"></span> Earlier implementation</li>
+          <li><span class="sw now" aria-hidden="true"></span> WS Commander today</li>
+        </ul>
+      </div>
+      <p class="chart-sub">Each comparison has its own scale. Bars are direct-labeled; see the table for the exact data.</p>
+
+      <div class="multiples" aria-describedby="gains-title">
+        {
+          pairs.map((p) => (
+            <figure class="mult">
+              <figcaption>
+                <span class="m-title">{p.title}</span>
+                <span class="m-gain num">{p.gain}</span>
+              </figcaption>
+              <p class="m-hint">{p.better === 'lower' ? 'Time · lower is better' : 'Throughput · higher is better'}</p>
+              <div class="bars" role="img" aria-label={`${p.title}: earlier ${p.beforeLabel} (${p.beforeName}), now ${p.afterLabel}, ${p.gain}`}>
+                <div class="bar-row">
+                  <span class="b-name">Earlier</span>
+                  <span class="track">
+                    <span class="bar base" style={`--w:${pct(p.before, p)}`} />
+                  </span>
+                  <span class="b-val num">{p.beforeLabel}</span>
+                </div>
+                <div class="bar-row">
+                  <span class="b-name">Today</span>
+                  <span class="track">
+                    <span class="bar now" style={`--w:${pct(p.after, p)}`} />
+                  </span>
+                  <span class="b-val num strong">{p.afterLabel}</span>
+                </div>
+              </div>
+            </figure>
+          ))
+        }
+      </div>
+
+      <details class="data">
+        <summary>Show data as a table</summary>
+        <div class="tbl-wrap" tabindex="0" role="region" aria-label="Benchmark data table">
+          <table class="num">
+            <caption class="sr-only">Benchmark results before and after optimization</caption>
+            <thead>
+              <tr>
+                <th scope="col">Benchmark</th>
+                <th scope="col">Earlier</th>
+                <th scope="col">Today</th>
+                <th scope="col">Gain</th>
+              </tr>
+            </thead>
+            <tbody>
+              {
+                pairs.map((p) => (
+                  <tr>
+                    <th scope="row">{p.title}</th>
+                    <td>
+                      {p.beforeLabel} <span class="muted">({p.beforeName})</span>
+                    </td>
+                    <td>{p.afterLabel}</td>
+                    <td>{p.gain}</td>
+                  </tr>
+                ))
+              }
+              <tr>
+                <th scope="row">1 GiB Lister Find (ASCII case-insensitive, UTF-8)</th>
+                <td>—</td>
+                <td>1,721.2 MB/s</td>
+                <td>—</td>
+              </tr>
+              <tr>
+                <th scope="row">Directory listing, 1,000 / 10,000 entries</th>
+                <td>—</td>
+                <td>2.5–3.4 ms / 28.6–36.1 ms</td>
+                <td>—</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+
+    <aside class="disclosure" aria-label="Benchmark methodology">
+      <p>
+        <strong>Methodology.</strong> Measured on a <code>Mac17,2</code> (Apple Silicon, arm64), macOS 26.1, local APFS,
+        with the Core sources and harness compiled using <code>swiftc -O</code>. Listing p50 is the warm median
+        (0.316715 s after the latest rebase; best run 0.285 s). Copy and clone figures are logical bytes per p50 second on a
+        warm, busy host — not a media-write specification. Your hardware will differ; run the scripts yourself.
+      </p>
+      <p class="links">
+        <a href={site.benchmarksDir} rel="noopener">Benchmarks/ scripts on GitHub</a>
+        <a href={site.perfResults} rel="noopener">dev-docs/performance-results.md</a>
+      </p>
+    </aside>
+  </div>
+</section>
+
+<style>
+  .tiles {
+    list-style: none;
+    display: grid;
+    gap: 14px;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr));
+  }
+
+  .tile {
+    padding: 22px 24px;
+  }
+
+  .val {
+    font-family: var(--font-display);
+    font-size: clamp(2.2rem, 1.8rem + 1.6vw, 3rem);
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1;
+    color: var(--text-primary);
+  }
+
+  .unit {
+    margin-left: 4px;
+    font-size: 0.42em;
+    font-weight: 700;
+    letter-spacing: 0;
+    color: var(--amber-text);
+  }
+
+  .tile h3 {
+    margin-top: 14px;
+    font-size: 1rem;
+    font-weight: 700;
+  }
+
+  .det {
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .chart {
+    margin-top: 20px;
+    padding: 26px;
+  }
+
+  .chart-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .chart-head h3 {
+    font-size: 1.25rem;
+  }
+
+  .legend {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    font-size: 0.88rem;
+    color: var(--text-secondary);
+  }
+
+  .legend li {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sw {
+    width: 14px;
+    height: 10px;
+    border-radius: 3px;
+  }
+
+  .sw.base,
+  .bar.base {
+    background: var(--chart-baseline);
+  }
+
+  .sw.now,
+  .bar.now {
+    background: var(--amber);
+  }
+
+  .chart-sub {
+    margin-top: 6px;
+    font-size: 0.86rem;
+    color: var(--text-muted);
+  }
+
+  .multiples {
+    display: grid;
+    gap: 14px;
+    margin-top: 20px;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
+  }
+
+  .mult {
+    margin: 0;
+    padding: 16px 18px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+  }
+
+  figcaption {
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 0.95rem;
+    color: var(--text-primary);
+  }
+
+  .m-gain {
+    color: var(--amber-text);
+    white-space: nowrap;
+  }
+
+  .m-hint {
+    margin-top: 2px;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+
+  .bars {
+    display: grid;
+    gap: 8px;
+    margin-top: 12px;
+  }
+
+  .bar-row {
+    display: grid;
+    grid-template-columns: 54px minmax(0, 1fr) 104px;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.82rem;
+  }
+
+  .b-name {
+    color: var(--text-secondary);
+  }
+
+  .track {
+    height: 14px;
+  }
+
+  .bar {
+    display: block;
+    height: 100%;
+    width: var(--w);
+    min-width: 4px;
+    border-radius: 0 4px 4px 0;
+  }
+
+  :global(html.js) [data-bars]:not(.is-visible) .bar {
+    width: 0;
+  }
+
+  :global(html.js) [data-bars] .bar {
+    transition: width 900ms var(--ease-out) 150ms;
+  }
+
+  :global(html[data-motion='off']) [data-bars] .bar {
+    width: var(--w) !important;
+    transition: none;
+  }
+
+  .b-val {
+    text-align: right;
+    font-family: var(--font-mono);
+    font-size: 0.8rem;
+    color: var(--text-secondary);
+    white-space: nowrap;
+  }
+
+  .b-val.strong {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .data {
+    margin-top: 18px;
+  }
+
+  summary {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--target-min);
+    padding: 0 14px;
+    border: 1px solid var(--border-ui);
+    border-radius: var(--radius-pill);
+    font-weight: 600;
+    font-size: 0.9rem;
+    cursor: pointer;
+  }
+
+  .tbl-wrap {
+    margin-top: 12px;
+    overflow-x: auto;
+  }
+
+  .data table {
+    width: 100%;
+    min-width: 560px;
+    border-collapse: collapse;
+    font-size: 0.88rem;
+  }
+
+  .data th,
+  .data td {
+    padding: 10px 12px;
+    text-align: left;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .data thead th {
+    color: var(--text-muted);
+    font-weight: 600;
+  }
+
+  .data td {
+    color: var(--text-secondary);
+  }
+
+  .muted {
+    color: var(--text-muted);
+  }
+
+  .disclosure {
+    margin-top: 20px;
+    padding: 18px 22px;
+    border-left: 3px solid var(--amber);
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    background: var(--surface-1);
+    color: var(--text-secondary);
+    font-size: 0.92rem;
+  }
+
+  .disclosure strong {
+    color: var(--text-primary);
+  }
+
+  .links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 18px;
+    margin-top: 8px;
+  }
+
+  .links a {
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--target-min);
+    font-weight: 600;
+  }
+</style>

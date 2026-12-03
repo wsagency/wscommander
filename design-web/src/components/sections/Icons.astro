@@ -1,0 +1,56 @@
+---
+import SectionHead from '../SectionHead.astro';
+import { icons } from '../../data/tokens';
+const first = icons[0]!;
+---
+
+<section class="section" id="icons" aria-labelledby="icons-title">
+  <div class="wrap">
+    <SectionHead num="05" label="APP ICONS & FINISHES" titleId="icons-title">
+      <Fragment slot="title">Five finishes.<br />One silhouette.</Fragment>
+      <Fragment slot="lede">Brushed Metal ships by default; four glass finishes are selectable in Settings. Choose a finish on either Dock to inspect it on both pedestals.</Fragment>
+    </SectionHead>
+
+    <div class="docks">
+      {
+        (['light', 'dark'] as const).map((tone) => (
+          <div class={`dock-stage dock-stage--${tone}`}>
+            <p class="dock-stage__label mono">{tone === 'light' ? 'Light Dock · Alabaster wallpaper' : 'Dark Dock · Obsidian wallpaper'}</p>
+            <ul class="dock" aria-label={`${tone === 'light' ? 'Light' : 'Dark'} Dock icon finishes`}>
+              {icons.map((icon, i) => (
+                <li>
+                  <button type="button" class="dock__item" data-icon={icon.id} aria-pressed={i === 0 ? 'true' : 'false'}>
+                    <img src={icon.file} alt="" width="512" height="512" loading="lazy" decoding="async" />
+                    <span class="dock__name">{icon.name}</span>
+                    <span class="dock__dot" aria-hidden="true" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        ))
+      }
+    </div>
+
+    <article class="card icon-inspector" aria-labelledby="inspector-title">
+      <div class="icon-inspector__pair">
+        <div class="icon-inspector__tile icon-inspector__tile--light">
+          <img data-inspector-img src={first.file} alt={`${first.name} icon on a light background`} width="512" height="512" />
+        </div>
+        <div class="icon-inspector__tile icon-inspector__tile--dark">
+          <img data-inspector-img src={first.file} alt={`${first.name} icon on a dark background`} width="512" height="512" />
+        </div>
+      </div>
+      <div class="icon-inspector__meta">
+        <p class="card__label" data-inspector-tag>{first.tag}</p>
+        <h3 id="inspector-title" data-inspector-name>{first.name}</h3>
+        <p class="muted" data-inspector-note>{first.note}</p>
+        <dl class="spec">
+          <div><dt>Master</dt><dd class="mono">512 × 512 PNG</dd></div>
+          <div><dt>File</dt><dd><a data-inspector-link href={first.file} download>{first.file}</a></dd></div>
+        </dl>
+      </div>
+    </article>
+    <script is:inline type="application/json" id="icon-data" set:html={JSON.stringify(icons)} />
+  </div>
+</section>

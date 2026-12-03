@@ -1,0 +1,105 @@
+---
+import Icon from './Icon.astro';
+import { site } from '../data/site';
+---
+
+<section class="section agency" aria-labelledby="agency-title">
+  <div class="container">
+    <div class="banner" data-reveal>
+      <div class="copy">
+        <p class="eyebrow">Built by {site.agency.name}</p>
+        <h2 id="agency-title">Need an AI project, autonomous workflow, or native macOS software?</h2>
+        <p class="lead">
+          The team behind WS Commander designs and ships production AI integrations, agent workflows and native Apple
+          software — engineered with the same care for speed, security and accessibility you see here.
+        </p>
+      </div>
+      <div class="actions">
+        <a class="btn btn-primary" href={site.agency.contact} rel="noopener">
+          Start a project with WS Agency <Icon name="arrow-right" />
+        </a>
+        <a class="btn" href={`mailto:${site.agency.email}`}>
+          <Icon name="mail" />
+          {site.agency.email}
+        </a>
+      </div>
+      <img class="sign sign-dark-theme" src="/brand/sign-white.svg" alt="" width="203" height="84" loading="lazy" />
+      <img class="sign sign-light-theme" src="/brand/sign-color.svg" alt="" width="203" height="84" loading="lazy" />
+    </div>
+  </div>
+</section>
+
+<style>
+  .banner {
+    position: relative;
+    display: grid;
+    gap: 28px;
+    padding: clamp(28px, 5vw, 56px);
+    border-radius: var(--radius-xl);
+    border: 1px solid var(--hairline);
+    background:
+      radial-gradient(60% 80% at 100% 0%, var(--amber-soft), transparent 65%),
+      radial-gradient(50% 70% at 0% 100%, var(--cobalt-soft), transparent 65%),
+      var(--surface-1);
+    box-shadow: var(--shadow-2);
+    overflow: hidden;
+  }
+
+  @media (min-width: 980px) {
+    .banner {
+      grid-template-columns: minmax(0, 1.6fr) auto;
+      align-items: end;
+    }
+  }
+
+  .copy,
+  .actions {
+    position: relative;
+    z-index: 1;
+  }
+
+  h2 {
+    font-size: clamp(1.8rem, 1.2rem + 2.4vw, 2.8rem);
+    font-weight: 800;
+    max-width: 22ch;
+  }
+
+  .lead {
+    margin-top: 14px;
+    max-width: 62ch;
+    color: var(--text-secondary);
+    font-size: 1.05rem;
+  }
+
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  @media (min-width: 980px) {
+    .actions {
+      flex-direction: column;
+      align-items: stretch;
+    }
+  }
+
+  .sign {
+    position: absolute;
+    right: -20px;
+    top: -10px;
+    width: 260px;
+    height: auto;
+    opacity: 0.07;
+    pointer-events: none;
+  }
+
+  .sign-light-theme,
+  :global(html[data-theme='light']) .sign-dark-theme {
+    display: none;
+  }
+
+  :global(html[data-theme='light']) .sign-light-theme {
+    display: block;
+  }
+</style>

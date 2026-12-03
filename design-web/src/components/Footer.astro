@@ -1,0 +1,24 @@
+---
+import { creditHtml } from '../data/snippets';
+---
+
+<footer class="site-footer">
+  <div class="wrap site-footer__grid">
+    <div class="site-footer__brand">
+      <p class="site-footer__mark">
+        <img src="/icons/favicon-64.png" alt="" width="32" height="32" />
+        <strong>WS COMMANDER / DESIGN SYSTEM</strong>
+      </p>
+      <p class="small muted">v1.0.8 · MIT · December 2026 · Obsidian Instrument / Brushed Alabaster</p>
+      <p class="small">
+        <a href="/tokens.css">tokens.css</a> · <a href="https://wscommander.com">wscommander.com</a> ·
+        <a href="https://github.com/wsagency/wscommander">GitHub</a> · <a href="https://design.ws.agency/">WS Agency brand kit</a>
+      </p>
+    </div>
+    <div class="site-footer__credits">
+      <p>Developed by <a href="https://github.com/klukacin">Kristijan Lukačin (@klukacin)</a></p>
+      <div class="site-credit" set:html={creditHtml('auto', true)} />
+      <p><a class="site-footer__cta" href="https://ws.agency/contact">Need an AI project? <span aria-hidden="true">→</span></a></p>
+    </div>
+  </div>
+</footer>

@@ -1,0 +1,31 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Hero from '../components/Hero.astro';
+import Differentiators from '../components/Differentiators.astro';
+import FeatureExplorer from '../components/FeatureExplorer.astro';
+import CompareMatrix from '../components/CompareMatrix.astro';
+import Benchmarks from '../components/Benchmarks.astro';
+import TechSection from '../components/TechSection.astro';
+import DownloadSection from '../components/DownloadSection.astro';
+import AgencyCta from '../components/AgencyCta.astro';
+import Footer from '../components/Footer.astro';
+---
+
+<Base
+  title="WS Commander — the native macOS dual-pane file manager for speed and AI agents"
+  description="Free, MIT-licensed dual-pane file manager for macOS in pure Swift and AppKit. Total Commander shortcuts, Darwin-speed copies, APFS clones, Direct Copy (SMB) and a built-in 30-tool MCP server for AI agents."
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <Hero />
+    <Differentiators />
+    <FeatureExplorer />
+    <CompareMatrix />
+    <Benchmarks />
+    <TechSection />
+    <DownloadSection />
+    <AgencyCta />
+  </main>
+  <Footer />
+</Base>

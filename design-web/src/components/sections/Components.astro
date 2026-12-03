@@ -1,0 +1,222 @@
+---
+import SectionHead from '../SectionHead.astro';
+
+const leftRows = [
+  { name: '..', size: '', date: '', kind: 'up' },
+  { name: 'Movies', size: '—', date: '02.12.2026 21:40', kind: 'dir' },
+  { name: 'Series', size: '—', date: '28.11.2026 09:12', kind: 'dir' },
+  { name: 'render-final.mov', size: '4.21 GB', date: '01.12.2026 18:03', kind: 'file' },
+  { name: 'trailer-4k.mp4', size: '812 MB', date: '30.11.2026 22:51', kind: 'file' },
+];
+const rightRows = [
+  { name: '..', size: '', date: '', kind: 'up' },
+  { name: 'Archive', size: '—', date: '14.10.2026 11:20', kind: 'dir' },
+  { name: 'backup-2026.zip', size: '18.4 GB', date: '01.12.2026 03:00', kind: 'file' },
+  { name: 'README.md', size: '4 KB', date: '22.11.2026 16:44', kind: 'file' },
+];
+const panes = [
+  { id: 'left', title: 'Left pane · local', location: '~/Movies', pill: 'Macintosh HD', rows: leftRows, cursor: 3 },
+  { id: 'right', title: 'Right pane · network', location: '/Volumes/Media', pill: 'AppleTV · nas920 SMB', rows: rightRows, cursor: 2 },
+];
+const commands = [
+  { name: 'Copy to Other Pane', key: 'F5' },
+  { name: 'Move to Other Pane', key: 'F6' },
+  { name: 'Compare Directories', key: '⌥⌘C' },
+  { name: 'Toggle Bookmarks Bar', key: '⌥⌘B' },
+  { name: 'Open Terminal Here', key: '⌥⌘T' },
+  { name: 'Show Operations Queue', key: '⌘⇧O' },
+];
+---
+
+<section class="section" id="components" aria-labelledby="components-title">
+  <div class="wrap">
+    <SectionHead num="06" label="INTERACTIVE COMPONENTS" titleId="components-title">
+      <Fragment slot="title">Real controls.<br />Real tokens.</Fragment>
+      <Fragment slot="lede">Every specimen below is built only from <code>tokens.css</code> and is fully keyboard operable. Try Tab, arrow keys and Space.</Fragment>
+    </SectionHead>
+
+    <div class="grid grid--2">
+      <article class="card">
+        <p class="card__label">Buttons & CTAs</p>
+        <h3>Actions</h3>
+        <div class="btn-row">
+          <button type="button" class="btn btn--primary">Primary action</button>
+          <button type="button" class="btn btn--secondary">Secondary</button>
+          <button type="button" class="btn btn--ghost">Ghost</button>
+        </div>
+        <div class="btn-row">
+          <a class="pill-cta" href="https://wscommander.com"><span class="pill-cta__dot" aria-hidden="true"></span>Download for macOS <span aria-hidden="true">→</span></a>
+          <a class="pill-cta pill-cta--quiet" href="https://github.com/wsagency/wscommander">Star on GitHub</a>
+        </div>
+      </article>
+
+      <article class="card">
+        <p class="card__label">Keycaps · &lt;kbd&gt;</p>
+        <h3>Shortcuts</h3>
+        <ul class="keys">
+          <li><kbd>⌘</kbd><kbd>K</kbd><span>Command palette</span></li>
+          <li><kbd>⌥</kbd><kbd>⌘</kbd><kbd>B</kbd><span>Bookmarks bar</span></li>
+          <li><kbd class="kbd--wide">Space</kbd><span>Mark &amp; size</span></li>
+          <li><kbd>F5</kbd><span>Copy</span></li>
+          <li><kbd>F6</kbd><span>Move</span></li>
+        </ul>
+      </article>
+    </div>
+
+    <article class="card card--wide">
+      <p class="card__label">Dual-pane file rows · amber cursor · Location pill</p>
+      <h3>File panes</h3>
+      <p class="small muted">Focus a pane and use ↑ ↓ Home End to move the cursor; Tab switches panes.</p>
+      <div class="dual-pane">
+        {
+          panes.map((p) => (
+            <div class="pane">
+              <div class="pane__head">
+                <span class="mono small pane__path">{p.location}</span>
+                <span class="loc-pill">
+                  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2">
+                    <rect x="3" y="5" width="18" height="12" rx="2" />
+                    <path d="M8 21h8M12 17v4" />
+                  </svg>
+                  {p.pill}
+                </span>
+              </div>
+              <div class="pane__cols" aria-hidden="true">
+                <span>Name</span>
+                <span>Size</span>
+                <span>Modified</span>
+              </div>
+              <ul
+                class="pane__list"
+                role="listbox"
+                tabindex="0"
+                aria-label={`${p.title}, ${p.location}`}
+                aria-activedescendant={`${p.id}-row-${p.cursor}`}
+                data-pane
+              >
+                {p.rows.map((r, i) => (
+                  <li
+                    id={`${p.id}-row-${i}`}
+                    role="option"
+                    class={`file-row file-row--${r.kind}`}
+                    aria-selected={i === p.cursor ? 'true' : 'false'}
+                  >
+                    <span class="file-row__name">
+                      <span class={`ficon ficon--${r.kind}`} aria-hidden="true" />
+                      {r.name}
+                    </span>
+                    <span class="file-row__size">{r.size}</span>
+                    <span class="file-row__date">{r.date}</span>
+                  </li>
+                ))}
+              </ul>
+              <p class="pane__status mono">{p.rows.length - 1} items · 1 cursor</p>
+            </div>
+          ))
+        }
+      </div>
+    </article>
+
+    <article class="card card--wide">
+      <div class="ops-head">
+        <div>
+          <p class="card__label">Operations queue · toolbar transfer pill</p>
+          <h3>Background transfers</h3>
+        </div>
+        <span class="transfer-pill" id="transfer-pill">
+          <svg class="ring" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true"><circle cx="10" cy="10" r="8"></circle><circle class="ring__fill" cx="10" cy="10" r="8" pathLength="100"></circle></svg>
+          <span class="tnum" id="pill-text">75% · 19,9 MB/s</span>
+        </span>
+      </div>
+      <div class="op-row" id="op-row">
+        <div class="op-row__info">
+          <p class="op-row__title">Copying <strong>render-final.mov</strong> → <span class="mono small">AppleTV · nas920 SMB</span></p>
+          <div class="op-row__bar" role="progressbar" aria-label="Copy progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="75" aria-valuetext="75 percent, 19,9 megabytes per second">
+            <span class="op-row__fill"></span>
+          </div>
+          <p class="mono small muted tnum" id="op-state">3.16 GB of 4.21 GB · about 53 s left</p>
+        </div>
+        <div class="op-row__actions">
+          <button type="button" class="btn btn--sm btn--secondary" data-op="run">Run Now</button>
+          <button type="button" class="btn btn--sm btn--secondary" data-op="pause" aria-pressed="false">Pause</button>
+          <button type="button" class="btn btn--sm btn--danger" data-op="cancel">Cancel</button>
+          <button type="button" class="btn btn--sm btn--icon" data-op="dismiss" aria-label="Remove from queue">
+            <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+          </button>
+        </div>
+      </div>
+      <button type="button" class="btn btn--sm btn--ghost" id="op-restore" hidden>Restore demo row</button>
+    </article>
+
+    <div class="grid grid--2">
+      <article class="card">
+        <p class="card__label">Command palette · ⌘⇧P</p>
+        <h3>Search commands</h3>
+        <div class="palette glass">
+          <div class="palette__field">
+            <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+            <label for="palette-input" class="sr-only">Search commands</label>
+            <input id="palette-input" type="search" placeholder="Search commands…" autocomplete="off" aria-describedby="palette-count" />
+            <span class="palette__kbd" aria-hidden="true"><kbd>⌘</kbd><kbd>⇧</kbd><kbd>P</kbd></span>
+          </div>
+          <ul class="palette__list" id="palette-list">
+            {
+              commands.map((c, i) => (
+                <li class={i === 0 ? 'is-first' : ''}>
+                  <span>{c.name}</span>
+                  <kbd>{c.key}</kbd>
+                </li>
+              ))
+            }
+          </ul>
+          <p class="palette__count mono small muted" id="palette-count">{commands.length} commands</p>
+        </div>
+      </article>
+
+      <article class="card">
+        <p class="card__label">Tabs · role="tablist"</p>
+        <h3>Component docs</h3>
+        <div class="tabs" data-tabs>
+          <div class="tabs__list" role="tablist" aria-label="Button documentation">
+            <button type="button" role="tab" id="tab-usage" aria-controls="panel-usage" aria-selected="true">Usage</button>
+            <button type="button" role="tab" id="tab-tokens" aria-controls="panel-tokens" aria-selected="false" tabindex="-1">Tokens</button>
+            <button type="button" role="tab" id="tab-spec" aria-controls="panel-spec" aria-selected="false" tabindex="-1">Spec</button>
+          </div>
+          <div class="tabs__panel" role="tabpanel" id="panel-usage" aria-labelledby="tab-usage" tabindex="0">
+            <p>One primary action per surface. Pair it with a secondary or ghost button; never two primaries side by side.</p>
+          </div>
+          <div class="tabs__panel" role="tabpanel" id="panel-tokens" aria-labelledby="tab-tokens" tabindex="0" hidden>
+            <p class="mono small">--cta-bg · --cta-fg · --border-ui · --radius-control · --dur-fast · --ease-precision</p>
+          </div>
+          <div class="tabs__panel" role="tabpanel" id="panel-spec" aria-labelledby="tab-spec" tabindex="0" hidden>
+            <p>Min 44 × 44 px. Inter 600 14 px. 3 px focus outline at 3 px offset. Contrast 19.9:1 (dark) and 17.6:1 (light).</p>
+          </div>
+        </div>
+        <p class="small muted">← → Home End move between tabs.</p>
+      </article>
+    </div>
+
+    <article class="card card--wide">
+      <p class="card__label">Status & alert banners</p>
+      <h3>Feedback</h3>
+      <div class="banners">
+        <div class="banner banner--info">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5M12 8h.01"></path></svg>
+          <p><strong>Info:</strong> nas920 is reachable over SMB 3.1.1. Credentials stay in your Keychain.</p>
+        </div>
+        <div class="banner banner--success">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"></circle><path d="M8 12.5l2.5 2.5L16 9.5"></path></svg>
+          <p><strong>Success:</strong> 2,401 items copied in 317 ms of UI time.</p>
+        </div>
+        <div class="banner banner--warning">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l10 18H2L12 3Z"></path><path d="M12 10v4M12 17h.01"></path></svg>
+          <p><strong>Warning:</strong> 3 files already exist at the destination. Choose Replace, Skip or Keep Both.</p>
+        </div>
+        <div class="banner banner--danger">
+          <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"></circle><path d="M15 9l-6 6M9 9l6 6"></path></svg>
+          <p><strong>Error:</strong> The volume “Backup” was disconnected. The operation is paused, not lost.</p>
+        </div>
+      </div>
+    </article>
+  </div>
+</section>
