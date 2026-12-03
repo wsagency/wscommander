@@ -878,6 +878,7 @@ final class AutomationDispatcherTests: XCTestCase {
         for id in ["file.copy", "file.move", "file.rename", "file.createFolder", "archive.pack", "archive.unpack",
                    "utility.changeAttributes", "utility.createSymbolicLink", "utility.createHardLink",
                    "utility.synchronizeDirectories", "utility.findDuplicates", "utility.createChecksums",
+                   "utility.uninstallApplication", "utility.safeCleaner",
                    "mark.saveSelection", "file.pasteClipboard"] {
             XCTAssertEqual(AutomationCommandPolicy.policy(for: CommandID(id)), .denied, id)
         }

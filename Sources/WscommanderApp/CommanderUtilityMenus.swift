@@ -49,6 +49,8 @@ final class CommanderUtilityMenus: NSObject {
         dispatcher.register("utility.decodeFile", handler: { [weak self] in self?.decodeFile($0) }) { [weak self] in self?.canPerform("utility.decodeFile") ?? false }
         dispatcher.register("utility.synchronizeDirectories", handler: { [weak self] in self?.synchronize($0) }) { [weak self] in self?.canPerform("utility.synchronizeDirectories") ?? false }
         dispatcher.register("utility.findDuplicates", handler: { [weak self] in self?.findDuplicates($0) }) { [weak self] in self?.canPerform("utility.findDuplicates") ?? false }
+        dispatcher.register("utility.uninstallApplication", handler: { [weak self] in self?.uninstallApplication($0) }) { [weak self] in self?.canPerform("utility.uninstallApplication") ?? false }
+        dispatcher.register("utility.safeCleaner", handler: { [weak self] in self?.openSafeCleaner($0) }) { [weak self] in self?.canPerform("utility.safeCleaner") ?? false }
         dispatcher.register("mark.copyNames", handler: { [weak self] in self?.copyNames($0) }) { [weak self] in self?.canPerform("mark.copyNames") ?? false }
         dispatcher.register("mark.copyPaths", handler: { [weak self] in self?.copyPaths($0) }) { [weak self] in self?.canPerform("mark.copyPaths") ?? false }
         dispatcher.register("mark.copyDetails", handler: { [weak self] in self?.copyDetails($0) }) { [weak self] in self?.canPerform("mark.copyDetails") ?? false }
@@ -86,6 +88,9 @@ final class CommanderUtilityMenus: NSObject {
     }
 
     private func canPerform(_ commandID: String) -> Bool {
+        if commandID == "utility.uninstallApplication" || commandID == "utility.safeCleaner" {
+            return true
+        }
         guard localDirectory != nil else { return false }
         switch commandID {
         case "utility.synchronizeDirectories":
@@ -318,6 +323,32 @@ final class CommanderUtilityMenus: NSObject {
                 })
             }
         }
+    }
+
+    @objc private func uninstallApplication(_ sender: Any?) {
+        let selectedApp: URL? = (files.count == 1 && files[0].pathExtension.lowercased() == "app") ? files[0] : nil
+        AppUninstallerWindowController.open(
+            initialApplicationURL: selectedApp,
+            trashURLs: trashURLs,
+            applicationLauncher: applicationLauncher,
+            onDidTrash: { [weak self] in
+                self?.leftPane().refresh()
+                self?.rightPane().refresh()
+            }
+        )
+    }
+
+    @objc private func openSafeCleaner(_ sender: Any?) {
+        let initialDirectory = localDirectory ?? FileManager.default.homeDirectoryForCurrentUser
+        SafeCleanerWindowController.open(
+            initialProjectDirectory: initialDirectory,
+            trashURLs: trashURLs,
+            applicationLauncher: applicationLauncher,
+            onDidTrash: { [weak self] in
+                self?.leftPane().refresh()
+                self?.rightPane().refresh()
+            }
+        )
     }
 
     @objc private func changeAttributes(_ sender: Any?) {

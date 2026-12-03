@@ -305,6 +305,8 @@ public enum BuiltInCommands {
         command("utility.decodeFile", "Decode File…", .utilities, app, menu: ["Files"]),
         command("utility.synchronizeDirectories", "Synchronize Directories…", .utilities, app, menu: ["Commands"]),
         command("utility.findDuplicates", "Find Duplicate Files…", .utilities, app, menu: ["Commands"]),
+        command("utility.uninstallApplication", "Uninstall Application…", .utilities, app, menu: ["Commands"]),
+        command("utility.safeCleaner", "Safe Cleaner & Project Purge…", .utilities, app, menu: ["Commands"]),
         command("navigation.hotlistMenu", "Directory Hotlist", .navigation, [.menu], menu: ["Commands"], isMenuGroup: true),
         command("mark.copyNames", "Copy Names", .mark, app, menu: ["Mark"]),
         command("mark.copyPaths", "Copy Full Paths", .mark, app, menu: ["Mark"]),

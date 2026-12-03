@@ -49,6 +49,19 @@ final class PaneContextMenuController: NSObject {
                 }
                 if id == "view.toggleHiddenFiles" { menuItem.state = showsHiddenFiles ? .on : .off }
                 menu.addItem(menuItem)
+                if id == "file.trash",
+                   target == .entries,
+                   kind == .local,
+                   selectedLocalURLs.count == 1,
+                   selectedLocalURLs[0].pathExtension.lowercased() == "app" {
+                    let uninstallID: CommandID = "utility.uninstallApplication"
+                    let uninstallTitle = dispatcher.localizedTitle(for: uninstallID)
+                        ?? String(localized: "Uninstall Application…", comment: "Pane context menu: open Smart App Uninstaller for the selected app bundle.")
+                    let uninstallItem = NSMenuItem(title: uninstallTitle, action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
+                    uninstallItem.target = dispatcher
+                    uninstallItem.representedObject = uninstallID.rawValue
+                    menu.addItem(uninstallItem)
+                }
             case .openWith:
                 menu.addItem(openWithItem())
             case .share:

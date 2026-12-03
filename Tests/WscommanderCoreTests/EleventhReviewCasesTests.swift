@@ -159,7 +159,7 @@ final class EleventhReviewCasesTests: XCTestCase {
                         "file.cutClipboard", "file.copyClipboard", "file.pasteClipboard", "file.pasteMove",
                         "mark.saveSelection", "edit.undo", "edit.redo"]
         let utilities = BuiltInCommands.definitions.map(\.id.rawValue).filter { $0.hasPrefix("utility.") }
-        XCTAssertEqual(utilities.count, 12, "the utilities changed: \(utilities)")
+        XCTAssertEqual(utilities.count, 14, "the utilities changed: \(utilities)")
         let registered = Set(BuiltInCommands.definitions.map(\.id.rawValue))
         let (dispatcher, host, session) = dispatcher(commands: changing + utilities)
         defer { dispatcher.shutdown() }

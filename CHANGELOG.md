@@ -4,6 +4,7 @@ All notable releases and engineering changes for **WS Commander** are documented
 Current `1.0.x` builds are **Public Beta** releases — see [GitHub Releases](https://github.com/wsagency/wscommander/releases) for Apple-notarized universal macOS downloads.
 
 ## [Unreleased]
+- **Smart App Uninstaller & Safe Cleaner:** Added `AppUninstaller` (`Commands > Uninstall Application…` and `.app` right-click context menu) to inspect bundle IDs, `Library` leftovers, containers, LaunchAgents/Daemons, and installer `.pkg` receipts with running-app warnings and system/SIP protection, plus `SafeCleaner` (`Commands > Safe Cleaner & Project Purge…`) for safe dev/system caches, marker-verified project build artifacts (`node_modules`, `target`, `.build`, `DerivedData`, `.next`, `.nuxt`, `dist`, `.venv`, `__pycache__`, `.gradle`, `Pods`), old installers, persistent JSON whitelist (`CleanerWhitelistStore`), and read-only Mole CLI detection — all moving checked items safely via WS Commander's Trash / Operations queue.
 - **First-Launch Onboarding & Contextual Full Disk Access Prompt:** Added a non-blocking **Welcome & Setup…** sheet (`App > Welcome & Setup…`, shown once on first launch) presenting the Public Beta disclaimer and a live Full Disk Access check with direct shortcut to *System Settings > Privacy & Security > Full Disk Access*, plus a contextual **`Grant Full Disk Access…`** status-bar button whenever a local folder listing encounters a macOS permission-denied error (`FullDiskAccessInspector`, `OnboardingWindowController`).
 
 ## [1.0.8] (Beta) - 2026-12-02
