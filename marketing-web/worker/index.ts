@@ -1092,7 +1092,11 @@ export default {
     }
 
     // 6. Explicit discovery & schema asset MIME types.
-    if (path === '/.well-known/mcp-registry-auth' || path === '/e2031defa47ae7eb25642986c3c555dc.txt') {
+    if (
+      path === '/.well-known/mcp-registry-auth' ||
+      path === '/.well-known/mcptry-verify.txt' ||
+      path === '/e2031defa47ae7eb25642986c3c555dc.txt'
+    ) {
       const asset = await env.ASSETS.fetch(new Request(new URL(path, url.origin), request));
       return cloneWithHeaders(asset, {
         'Content-Type': 'text/plain; charset=utf-8',
