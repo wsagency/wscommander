@@ -1,6 +1,6 @@
 # WS Commander
 
-**Status:** Public Beta (`v1.0.8 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE)
+**Status:** Public Beta (`v1.0.9 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE)
 
 *Developed by [Kristijan Lukačin (@klukacin)](https://github.com/klukacin) · Made with love by [WS Agency](https://ws.agency/)*
 
@@ -11,11 +11,11 @@ WS Commander is a native macOS dual-pane file manager for local APFS/HFS+ volume
 
 ## Installation, Notes & Warning
 
-1. Download **`WS-Commander-1.0.8-universal-notarized.zip`** from the [latest GitHub Release](https://github.com/wsagency/wscommander/releases/latest) (or via [wscommander.com](https://wscommander.com/#download)).
+1. Download **`WS-Commander-1.0.9-universal-notarized.zip`** from the [latest GitHub Release](https://github.com/wsagency/wscommander/releases/latest) (or via [wscommander.com](https://wscommander.com/#download)).
 2. Verify the SHA-256 checksum before installing:
    ```sh
-   shasum -a 256 ~/Downloads/WS-Commander-1.0.8-universal-notarized.zip
-   # Expected: 9ba1b582b9f631ca7be0500b3438a5df0aa7e1993df19abeb6d23f21e2861638
+   shasum -a 256 ~/Downloads/WS-Commander-1.0.9-universal-notarized.zip
+   # Expected: 0b011194eb75273ab02ac149a6273a9c0605afcbc27c29c5b758e2b8e3ff75a5
    ```
 3. Unzip the archive and drag **WS Commander.app** into `/Applications`.
 4. Optionally confirm Gatekeeper & Apple notarization:
@@ -30,7 +30,7 @@ WS Commander is a native macOS dual-pane file manager for local APFS/HFS+ volume
 > [!NOTE]
 > **Installation Notes**
 > - **Compatibility:** Universal Binary (`arm64` + `x86_64`) for macOS 13.0 or later, verified through macOS 27.2.
-> - **Full Disk Access (Recommended, optional):** Basic folders work via standard macOS prompts. Granting **Full Disk Access** in *System Settings > Privacy & Security > Full Disk Access* avoids repeated folder prompts and lets Find Files (`⌘F`), `Space` sizing, Branch View, and Sync read protected `~/Library` and backup folders. On future beta builds, WS Commander also includes a first-launch **WS Commander > Welcome & Setup…** onboarding sheet and a contextual **`Grant Full Disk Access…`** status-bar button whenever a local listing hits permission denial. Note: if you enable the optional local Automation API / MCP server, connected AI clients inherit WS Commander's file access.
+> - **Full Disk Access (Recommended, optional):** Basic folders work via standard macOS prompts. Granting **Full Disk Access** in *System Settings > Privacy & Security > Full Disk Access* avoids repeated folder prompts and lets Find Files (`⌘F`), `Space` sizing, Branch View, Smart App Uninstaller, and Sync read protected `~/Library` and backup folders. WS Commander includes a first-launch **WS Commander > Welcome & Setup…** onboarding sheet and a contextual **`Grant Full Disk Access…`** status-bar button whenever a local listing hits permission denial. Note: if you enable the optional local Automation API / MCP server, connected AI clients inherit WS Commander's file access.
 > - **Automation API & MCP (`wsc mcp`):** Disabled (**off**) by default. Enable read/mutate permissions explicitly in *Settings > Automation*.
 > - **Direct Copy (SMB):** Optional and opt-in; verifies SSH/SMB targets before copying directly between Macs and NAS shares.
 > - **Feedback & Bug Reports:** Report any beta regressions or feature requests on [GitHub Issues](https://github.com/wsagency/wscommander/issues).

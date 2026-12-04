@@ -2,12 +2,12 @@
 import { site } from '../data/site';
 
 const tiles = [
-  { v: '317', u: 'ms', t: '100,000-entry directory listing', d: 'getattrlistbulk, 256 KiB buffers · warm p50' },
-  { v: '2,401', u: 'MB/s', t: '1 GiB streaming copy', d: 'fcopyfile(COPYFILE_DATA) + callback · p50 0.447 s' },
-  { v: '38.5', u: 'GB/s', t: '1 GiB APFS clone', d: 'clonefile · 28.0–38.5 GB/s logical (0.028–0.038 s)' },
-  { v: '0.713', u: 's', t: '10,000 × 4 KiB tree clone', d: 'p50 · 5.57× faster than 4.089 s' },
-  { v: '2,046.5', u: 'MB/s', t: '1 GiB Lister Find', d: 'Boyer–Moore–Horspool · ASCII case-sensitive p50' },
-  { v: '< 50', u: 'ms', t: 'Selection status, 100,000 entries', d: 'Verified in the AppKit smoke test' },
+  { v: '136', u: 'ms', t: '100,000-entry directory listing', d: 'getattrlistbulk, 256 KiB buffers · warm p50 (macOS 27.2.1)' },
+  { v: '4,145', u: 'MB/s', t: '1 GiB streaming copy', d: 'fcopyfile(COPYFILE_DATA) + callback · p50 0.259 s' },
+  { v: '15.7', u: 'GB/s', t: 'CRC-32 checksum (256 MiB)', d: 'zlib.crc32_z · 26.4× faster than byte table loop' },
+  { v: '3,231', u: 'MB/s', t: '1 GiB Whole-Word Lister Find', d: 'BMH raw bytes + Unicode bounds · 6.6× faster than ICU regex' },
+  { v: '4,361', u: 'MB/s', t: '1 GiB Lister Find (ASCII)', d: 'Boyer–Moore–Horspool · ASCII case-sensitive p50' },
+  { v: '2,676', u: 'MB/s', t: 'Parallel ZIP Deflate create', d: '200 × 256 KiB entries · 8.8× faster via bounded workers' },
 ];
 
 interface Pair {
@@ -24,59 +24,70 @@ interface Pair {
 
 const pairs: Pair[] = [
   {
-    title: '100,000-entry listing',
+    title: 'Find Files content scan (4,000 files)',
+    unit: 'MB/s',
+    better: 'higher',
+    before: 21.5,
+    after: 664.9,
+    beforeLabel: '21.5 MB/s',
+    afterLabel: '664.9 MB/s',
+    gain: '30.9× faster',
+    beforeName: 'sequential String decode',
+  },
+  {
+    title: 'CRC-32 checksum (256 MiB)',
+    unit: 'MB/s',
+    better: 'higher',
+    before: 593.7,
+    after: 15667.6,
+    beforeLabel: '593.7 MB/s',
+    afterLabel: '15,667.6 MB/s',
+    gain: '26.4× faster',
+    beforeName: 'byte-at-a-time table',
+  },
+  {
+    title: 'Lister Go-to-Line (2M lines)',
+    unit: 'MB/s',
+    better: 'higher',
+    before: 364.2,
+    after: 9419.5,
+    beforeLabel: '364.2 MB/s',
+    afterLabel: '9,419.5 MB/s',
+    gain: '25.9× faster',
+    beforeName: 'Data.enumerated()',
+  },
+  {
+    title: '1 GiB Lister Find (whole-word)',
+    unit: 'MB/s',
+    better: 'higher',
+    before: 487.6,
+    after: 3231.2,
+    beforeLabel: '487.6 MB/s',
+    afterLabel: '3,231.2 MB/s',
+    gain: '6.6× faster',
+    beforeName: 'ICU regex fallback',
+  },
+  {
+    title: 'Parallel ZIP Deflate create (200 files)',
+    unit: 'MB/s',
+    better: 'higher',
+    before: 302.8,
+    after: 2675.5,
+    beforeLabel: '302.8 MB/s',
+    afterLabel: '2,675.5 MB/s',
+    gain: '8.8× faster',
+    beforeName: 'serial single-entry',
+  },
+  {
+    title: '100,000-entry directory listing',
     unit: 's',
     better: 'lower',
     before: 0.724,
-    after: 0.317,
+    after: 0.136,
     beforeLabel: '0.724 s',
-    afterLabel: '0.317 s',
-    gain: '2.3× faster',
+    afterLabel: '0.136 s',
+    gain: '5.3× faster',
     beforeName: 'lstat per entry',
-  },
-  {
-    title: '10,000 × 4 KiB tree clone',
-    unit: 's',
-    better: 'lower',
-    before: 4.089,
-    after: 0.713,
-    beforeLabel: '4.089 s',
-    afterLabel: '0.713 s',
-    gain: '5.57× faster',
-    beforeName: 'per-file clone',
-  },
-  {
-    title: '1 GiB Lister Find (ASCII)',
-    unit: 'MB/s',
-    better: 'higher',
-    before: 219.8,
-    after: 2046.5,
-    beforeLabel: '219.8 MB/s',
-    afterLabel: '2,046.5 MB/s',
-    gain: '9.3× faster',
-    beforeName: 'previous search',
-  },
-  {
-    title: 'SFTP upload, 100 MiB',
-    unit: 's',
-    better: 'lower',
-    before: 0.8,
-    after: 0.4,
-    beforeLabel: '0.8 s',
-    afterLabel: '0.4 s',
-    gain: '2× faster',
-    beforeName: 'with readback',
-  },
-  {
-    title: 'SFTP upload, 1,000 × 4 KiB',
-    unit: 's',
-    better: 'lower',
-    before: 1.2,
-    after: 0.8,
-    beforeLabel: '1.2 s',
-    afterLabel: '0.8 s',
-    gain: '1.5× faster',
-    beforeName: 'with readback',
   },
 ];
 
@@ -178,13 +189,19 @@ const pct = (v: number, p: Pair) => `${((v / Math.max(p.before, p.after)) * 100)
               <tr>
                 <th scope="row">1 GiB Lister Find (ASCII case-insensitive, UTF-8)</th>
                 <td>—</td>
-                <td>1,721.2 MB/s</td>
+                <td>3,329.3 MB/s</td>
                 <td>—</td>
+              </tr>
+              <tr>
+                <th scope="row">BLAKE3 / Binary Compare / Duplicate Finder (256 MiB / 75 MiB)</th>
+                <td>1,033.8 / 5,451.5 / 1,233.0 MB/s</td>
+                <td>1,596.6 / 21,133.7 / 3,804.7 MB/s</td>
+                <td>1.54× / 3.9× / 3.1× faster</td>
               </tr>
               <tr>
                 <th scope="row">Directory listing, 1,000 / 10,000 entries</th>
                 <td>—</td>
-                <td>2.5–3.4 ms / 28.6–36.1 ms</td>
+                <td>2.53 ms / 11.54 ms</td>
                 <td>—</td>
               </tr>
             </tbody>
@@ -195,9 +212,9 @@ const pct = (v: number, p: Pair) => `${((v / Math.max(p.before, p.after)) * 100)
 
     <aside class="disclosure" aria-label="Benchmark methodology">
       <p>
-        <strong>Methodology.</strong> Measured on a <code>Mac17,2</code> (Apple Silicon, arm64), macOS 26.1, local APFS,
+        <strong>Methodology.</strong> Measured on a <code>Mac17,2</code> (Apple Silicon, arm64), macOS 27.2.1 (prior baseline series on macOS 26.1), local APFS,
         with the Core sources and harness compiled using <code>swiftc -O</code>. Listing p50 is the warm median
-        (0.316715 s after the latest rebase; best run 0.285 s). Copy and clone figures are logical bytes per p50 second on a
+        (0.135734 s on macOS 27.2.1; 0.316715 s on macOS 26.1). Copy and clone figures are logical bytes per p50 second on a
         warm, busy host — not a media-write specification. Your hardware will differ; run the scripts yourself.
       </p>
       <p class="links">
