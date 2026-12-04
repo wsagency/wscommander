@@ -1,5 +1,7 @@
 # WS Commander
 
+[![mcptry](https://mcptry.com/badge/com.wscommander/docs)](https://mcptry.com/servers/com.wscommander/docs)
+
 **Status:** Public Beta (`v1.0.10 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE)
 
 *Developed by [Kristijan Lukačin (@klukacin)](https://github.com/klukacin) · Made with love by [WS Agency](https://ws.agency/)*
