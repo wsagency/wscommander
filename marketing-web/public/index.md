@@ -7,12 +7,12 @@ last-updated: 2026-12-04
 
 # WS Commander
 
-> Free ($0 USD), MIT-licensed native macOS `13.0+` dual-pane file manager built in pure Swift 5 and AppKit with zero third-party dependencies, Developer ID signed & Apple notarized (`v1.0.9 Beta`, build `10`).
+> Free ($0 USD), MIT-licensed native macOS `13.0+` dual-pane file manager built in pure Swift 5 and AppKit with zero third-party dependencies, Developer ID signed & Apple notarized (`v1.0.10 Beta`, build `11`).
 
 ## Quick Facts
 
-- **Download:** [WS-Commander-1.0.9-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.9/WS-Commander-1.0.9-universal-notarized.zip)
-- **SHA-256:** `0b011194eb75273ab02ac149a6273a9c0605afcbc27c29c5b758e2b8e3ff75a5`
+- **Download:** [WS-Commander-1.0.10-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip)
+- **SHA-256:** `54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3`
 - **Source & Organization:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) ([`@wsagency`](https://github.com/wsagency))
 - **Creator & Publisher:** Kristijan Lukačin (`@klukacin`) · WEB solutions Ltd (WS Agency), Zagreb, Croatia
 - **License & Price:** MIT Open Source · `$0 USD` forever

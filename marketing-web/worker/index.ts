@@ -639,7 +639,7 @@ const MCP_TOOLS = [
   {
     name: 'get_mcp_setup_guide',
     description:
-      'Return copy-paste configuration and security checklist to connect a local macOS AI client (Claude Code, Claude Desktop, Codex, wsc CLI, or raw Unix socket) to WS Commander.',
+      'Return copy-paste configuration and security checklist to connect a local macOS AI client or install wsc guard rules (claude-code, claude-desktop, codex, cli, guard-claude, guard-codex, or socket).',
     annotations: {
       title: 'Get Local wsc mcp Client Configuration',
       readOnlyHint: true,
@@ -652,8 +652,8 @@ const MCP_TOOLS = [
       properties: {
         client: {
           type: 'string',
-          enum: ['claude-code', 'claude-desktop', 'codex', 'cli', 'socket'],
-          description: 'Target MCP client or interface ("claude-code", "claude-desktop", "codex", "cli", or "socket").',
+          enum: ['claude-code', 'claude-desktop', 'codex', 'cli', 'guard-claude', 'guard-codex', 'socket'],
+          description: 'Target MCP client, guard target, or interface ("claude-code", "claude-desktop", "codex", "cli", "guard-claude", "guard-codex", or "socket").',
         },
       },
       required: ['client'],
@@ -680,7 +680,7 @@ const MCP_RESOURCES = [
     uri: 'wsc://docs/overview',
     name: 'WS Commander Docs Overview',
     title: 'WS Commander Documentation & MCP Guide',
-    description: 'Markdown summary of WS Commander v1.0.9 Beta, benchmarks, SHA-256 verification, and 30 local MCP tools.',
+    description: 'Markdown summary of WS Commander v1.0.10 Beta, benchmarks, SHA-256 verification, and 30 local MCP tools.',
     mimeType: 'text/markdown',
   },
   {

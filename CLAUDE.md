@@ -1,25 +1,31 @@
-# WS Commander Repository Guide
+# CLAUDE.md — Claude Code Guide for WS Commander
 
-Read [`CONTEXT.md`](CONTEXT.md) for the domain glossary and architecture terminology, and [`README.md`](README.md) for product features, build/test commands, automation API details, and CLI usage.
+Read [`AGENTS.md`](AGENTS.md) for the complete architecture, release, notarization, Cloudflare Workers, and Agentic Web rules, [`CONTEXT.md`](CONTEXT.md) for the domain glossary, [`README.md`](README.md) for product capabilities and verified benchmarks, and [`dev-docs/automation-api.md`](dev-docs/automation-api.md) for the local JSON-RPC / MCP specification.
 
-## Key Commands
+## Key Verification Commands
 
-- Build & test macOS app:
-  ```bash
-  xcodebuild -project Wscommander.xcodeproj -scheme Wscommander -destination 'platform=macOS' test
-  ```
-- Build static marketing site:
-  ```bash
-  cd marketing-web && npm ci && npm run build
-  ```
-- Build static design system site:
-  ```bash
-  cd design-web && npm ci && npm run build
-  ```
+```bash
+# macOS App + Core suite
+xcodebuild -project Wscommander.xcodeproj -scheme Wscommander -destination 'platform=macOS' test
 
-## Where your changes appear
+# CLI, MCP launcher, Agent Guard, and Direct SMB Copy tests
+sh Tests/wsc/test-wsc.sh && sh Tests/wsc/test-wsc-mcp.sh && sh Tests/wsc/test-wsc-guard.sh && /usr/bin/perl Tests/wsc/test-direct-copy.pl
 
-- `Sources/`, `Tests/`, `Wscommander.xcodeproj/`, `Scripts/` → Native macOS application (`WS Commander.app`), shipped as Universal Binary Apple-notarized archives via GitHub Releases on `https://github.com/wsagency/wscommander/releases`.
-- `marketing-web/` → Marketing website at `https://wscommander.com` (Cloudflare Worker `wscommander-marketing`; `www.wscommander.com` 301-redirects to the apex domain preserving path and query string). Deployed automatically on push to `main` via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml).
-- `design-web/` → Design System website at `https://design.wscommander.com` (Cloudflare Worker `wscommander-design`, serving `/tokens.css`, contrast matrix, and accessible component specimens). Deployed automatically on push to `main` via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml).
+# Static sites (must pass Astro type-check & build; zero new npm deps)
+(cd marketing-web && npm ci && npx astro check && npm run build)
+(cd design-web && npm ci && npx astro check && npm run build)
+```
+
+## Non-Negotiable Rules
+
+1. **Core isolation:** `Sources/WscommanderCore/` must stay strictly `AppKit`-free and free of `String(localized:)`.
+2. **Remotes & secrets:** Push public commits and release tags **ONLY to `github`** (`wsagency/wscommander`); NEVER push to internal `origin`. Never commit keys, credentials, `.wrangler/`, or `build/`.
+3. **Cloudflare Workers:** Keep `"compatibility_date": "2026-09-25"` (pinned `wrangler@4.135.0`), `"html_handling": "drop-trailing-slash"`, and `"run_worker_first": true` in both `wrangler.jsonc` files. When updating `SKILL.md` or version numbers, synchronize all manifests and recompute the exact `sha256:` in `marketing-web/public/.well-known/agent-skills/index.json` (plus publish `server.json` via `mcp-publisher`).
+4. **AI Agent File Guard (`wsc guard`):** Keep `Sources/wsc/wsc` byte-identical to `Scripts/agent-guard/*`. When automating file operations on a macOS workstation with `ws-commander` MCP enabled, follow [`Scripts/agent-guard/agent-policy-snippet.md`](Scripts/agent-guard/agent-policy-snippet.md) (`mcp__ws-commander__*` over raw `rm`/`mv`/`cp`/`scp`/`sftp`/`rsync`).
+
+## Where Your Changes Appear
+
+- `Sources/`, `Tests/`, `Wscommander.xcodeproj/`, `Scripts/` → Native macOS Universal application (`WS Commander.app`) shipped via GitHub Releases on `https://github.com/wsagency/wscommander/releases`.
+- `marketing-web/` → `https://wscommander.com` (Cloudflare Worker `wscommander-marketing`; `www.` 301-redirects to apex; auto-deployed on `main` push via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml)).
+- `design-web/` → `https://design.wscommander.com` (Cloudflare Worker `wscommander-design`; auto-deployed on `main` push).
 - `CHANGELOG.md` → Versioned release history for the macOS app and platform milestones.

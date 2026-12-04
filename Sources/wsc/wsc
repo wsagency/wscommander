@@ -4,6 +4,7 @@
 # Builds wscommander://open URLs (see ExternalOpenRequest in WscommanderCore) and hands them to
 # the app by bundle identifier. Uses only POSIX sh, od, awk and /usr/bin/open.
 # `wsc mcp` runs the MCP server helper from the same app bundle (Contents/Helpers/wsc-mcp).
+# `wsc guard` prints or installs Claude Code and Codex guardrails enforcing WS Commander MCP.
 
 set -u
 
@@ -14,6 +15,7 @@ usage() {
     cat <<'EOF'
 Usage: wsc [-t] [PATH [PATH]]
        wsc mcp
+       wsc guard <print|install> ...
 
 Open folders in WS Commander.
 
@@ -22,14 +24,40 @@ Open folders in WS Commander.
   wsc PATH1 PATH2    open PATH1 in the left pane and PATH2 in the right pane
   wsc mcp            serve WS Commander's automation tools to an MCP client on
                      standard input and output (enable Settings > Automation)
+  wsc guard ...      print or install Claude Code & Codex guardrails that block
+                     raw shell file mutations and enforce WS Commander MCP
 
-A file PATH opens its folder with the file selected. A folder named mcp is ./mcp.
+A file PATH opens its folder with the file selected. Folders named mcp or guard are ./mcp and ./guard.
 
 Options:
   -t                 open each PATH in a new tab
   -h, --help         show this help
       --version      show the version
   --                 treat the remaining arguments as paths
+EOF
+}
+
+guard_usage() {
+    cat <<'EOF'
+Usage: wsc guard print <claude-hook|claude-settings|codex|prompt>
+       wsc guard install <claude-code|codex> [--dry-run]
+       wsc guard help
+
+Print or install AI agent guardrails that route destructive, copy/move, and
+remote transfer commands to WS Commander's 30-tool MCP server (wsc mcp).
+
+Subcommands:
+  print claude-hook       output the Claude Code PreToolUse hook script
+  print claude-settings   output the Claude Code settings.json deny + hook snippet
+  print codex             output OpenAI Codex execpolicy rules (.rules)
+  print prompt            output global CLAUDE.md / AGENTS.md policy snippet
+  install claude-code     install ~/.claude/hooks/force-wscommander.js and merge
+                          ~/.claude/settings.json non-destructively (creates .bak)
+  install codex           install ~/.codex/rules/wscommander.rules
+
+Options:
+  --dry-run               show planned changes without writing files
+  -h, --help              show this help
 EOF
 }
 
@@ -116,9 +144,788 @@ run_mcp() {
     exec "$helper" "$@"
 }
 
+print_guard_claude_hook() {
+    cat <<'__WSC_GUARD_EOF__'
+#!/usr/bin/env node
+'use strict';
+
+// Claude Code PreToolUse hook that enforces WS Commander MCP for file operations.
+// Installed via: wsc guard install claude-code
+
+const fs = require('fs');
+
+const BLOCKED_COMMANDS = new Set([
+  'rm',
+  'rmdir',
+  'unlink',
+  'srm',
+  'shred',
+  'trash',
+  'mv',
+  'cp',
+  'ditto',
+  'rsync',
+  'scp',
+  'sftp',
+  'ftp',
+  'ncftp',
+  'lftp',
+]);
+
+const WRAPPER_COMMANDS = new Set([
+  'sudo',
+  'env',
+  'command',
+  'builtin',
+  'exec',
+  'nohup',
+  'time',
+]);
+
+const SUDO_ARG_FLAGS = new Set(['-C', '-D', '-R', '-T', '-U', '-a', '-c', '-g', '-h', '-p', '-r', '-t', '-u']);
+const ENV_ARG_FLAGS = new Set(['-u', '-C', '-S', '-P']);
+const INLINE_DESTRUCTIVE_RE =
+  /(?:\b(?:shutil\.rmtree|os\.remove|os\.unlink|os\.rmdir|unlinkSync|rmSync|rmdirSync|FileUtils\.rm_rf|FileUtils\.rm_r|File\.delete|unlink\s*\()|\.unlink\s*\()/;
+const FIND_DESTRUCTIVE_RE = /(?:^|\s)(?:-delete|-exec(?:dir)?\s+(?:\/\S*\/)?(?:rm|mv|cp|unlink|rmdir)\b)/;
+const XARGS_DESTRUCTIVE_RE = /(?:^|\s|\/)(?:rm|rmdir|unlink|mv|cp|ditto|rsync|scp)\b/;
+const ENV_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+function deny(ruleName) {
+  const output = {
+    hookSpecificOutput: {
+      hookEventName: 'PreToolUse',
+      permissionDecision: 'deny',
+      permissionDecisionReason:
+        `Blocked by WS Commander Guard (${ruleName}). Use WS Commander MCP tools ` +
+        '(mcp__ws-commander__*: trash, delete, copy, move, rename, pack, extract) ' +
+        'so protected paths, confirmation sheets, and audit logging are enforced.',
+    },
+  };
+  process.stdout.write(JSON.stringify(output) + '\n');
+  process.exit(0);
+}
+
+// Split shell input into execution segments at unquoted ;, &&, ||, |, newline, backticks, and $(.
+// Quoted strings (like git commit -m "fix rm -rf" or grep "rm -rf" README.md) stay inside their segment.
+function splitCommandSegments(input) {
+  const segments = [];
+  let current = '';
+  let quote = null;
+  let i = 0;
+
+  const pushCurrent = () => {
+    const trimmed = current.trim();
+    if (trimmed) {
+      segments.push(trimmed);
+    }
+    current = '';
+  };
+
+  while (i < input.length) {
+    const ch = input[i];
+    const next = i + 1 < input.length ? input[i + 1] : '';
+
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < input.length) {
+        current += ch + next;
+        i += 2;
+        continue;
+      }
+      if (ch === '`') {
+        pushCurrent();
+        i += 1;
+        continue;
+      }
+      if (ch === '$' && next === '(') {
+        pushCurrent();
+        i += 2;
+        continue;
+      }
+      current += ch;
+      if (ch === '"') {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+
+    // Outside quotes
+    if (ch === '\\' && i + 1 < input.length) {
+      current += ch + next;
+      i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      current += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '\r' || ch === '`') {
+      pushCurrent();
+      i += 1;
+      continue;
+    }
+    if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+      pushCurrent();
+      i += 2;
+      continue;
+    }
+    if (ch === '|' || ch === '&') {
+      pushCurrent();
+      i += 1;
+      continue;
+    }
+    if (ch === '$' && next === '(') {
+      pushCurrent();
+      i += 2;
+      continue;
+    }
+
+    current += ch;
+    i += 1;
+  }
+
+  pushCurrent();
+  return segments;
+}
+
+function tokenizeSegment(segment) {
+  const tokens = [];
+  let current = '';
+  let quote = null;
+  let hasToken = false;
+  let i = 0;
+
+  // Strip leading subshell parens such as `(rm -rf /tmp/x)` or remaining `)` from `$(...)`.
+  let cleaned = segment.trim().replace(/^\(+/, '').trim();
+
+  while (i < cleaned.length) {
+    const ch = cleaned[i];
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '\\' && i + 1 < cleaned.length) {
+        current += cleaned[i + 1];
+        i += 2;
+      } else if (ch === '"') {
+        quote = null;
+        i += 1;
+      } else {
+        current += ch;
+        i += 1;
+      }
+      hasToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (hasToken) {
+        tokens.push(current);
+        current = '';
+        hasToken = false;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      hasToken = true;
+      i += 1;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < cleaned.length) {
+      current += cleaned[i + 1];
+      hasToken = true;
+      i += 2;
+      continue;
+    }
+    if (ch === ')' && !hasToken) {
+      i += 1;
+      continue;
+    }
+    current += ch;
+    hasToken = true;
+    i += 1;
+  }
+
+  if (hasToken) {
+    if (current.endsWith(')') && !current.includes('(')) {
+      current = current.replace(/\)+$/, '');
+    }
+    if (current) {
+      tokens.push(current);
+    }
+  }
+  return tokens;
+}
+
+function stripKnownPrefix(token) {
+  return token.replace(/^(?:\/bin\/|\/usr\/bin\/|\/usr\/local\/bin\/|\/opt\/homebrew\/bin\/)/, '').replace(/^.*\//, '');
+}
+
+function inspectSegment(segment) {
+  const tokens = tokenizeSegment(segment);
+  if (tokens.length === 0) {
+    return null;
+  }
+
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (ENV_ASSIGN_RE.test(tok)) {
+      idx += 1;
+      continue;
+    }
+    const base = stripKnownPrefix(tok);
+    if (!WRAPPER_COMMANDS.has(base)) {
+      break;
+    }
+    idx += 1;
+    while (idx < tokens.length && tokens[idx].startsWith('-') && tokens[idx] !== '--') {
+      const flag = tokens[idx];
+      idx += 1;
+      if ((base === 'sudo' && SUDO_ARG_FLAGS.has(flag)) || (base === 'env' && ENV_ARG_FLAGS.has(flag))) {
+        if (idx < tokens.length) {
+          idx += 1;
+        }
+      }
+    }
+    if (idx < tokens.length && tokens[idx] === '--') {
+      idx += 1;
+    }
+  }
+
+  if (idx >= tokens.length) {
+    return null;
+  }
+
+  const rawExe = tokens[idx];
+  const exe = stripKnownPrefix(rawExe);
+  const restTokens = tokens.slice(idx + 1);
+  const restJoined = restTokens.join(' ');
+
+  if (exe === 'wsc' || exe === 'git') {
+    return null;
+  }
+
+  if (BLOCKED_COMMANDS.has(exe)) {
+    return `command '${exe}'`;
+  }
+
+  if (exe === 'find' && FIND_DESTRUCTIVE_RE.test(restJoined)) {
+    return 'find destructive action';
+  }
+
+  if (exe === 'xargs' && XARGS_DESTRUCTIVE_RE.test(restJoined)) {
+    return 'xargs file command';
+  }
+
+  if (/^python(?:\d+(?:\.\d+)*)?$/.test(exe) || exe === 'node' || exe === 'ruby' || exe === 'perl' || exe === 'osascript') {
+    if (INLINE_DESTRUCTIVE_RE.test(segment)) {
+      return `inline ${exe} filesystem removal`;
+    }
+  }
+
+  return null;
+}
+
+function main() {
+  let rawInput = '';
+  try {
+    rawInput = fs.readFileSync(0, 'utf8');
+  } catch {
+    process.exit(0);
+  }
+  if (!rawInput || !rawInput.trim()) {
+    process.exit(0);
+  }
+
+  let payload;
+  try {
+    payload = JSON.parse(rawInput);
+  } catch {
+    process.exit(0);
+  }
+
+  if (!payload || typeof payload.tool_name !== 'string' || payload.tool_name.toLowerCase() !== 'bash') {
+    process.exit(0);
+  }
+
+  const command = payload.tool_input && payload.tool_input.command;
+  if (typeof command !== 'string' || !command.trim()) {
+    process.exit(0);
+  }
+
+  const segments = splitCommandSegments(command);
+  for (const segment of segments) {
+    const matched = inspectSegment(segment);
+    if (matched) {
+      deny(matched);
+    }
+  }
+
+  process.exit(0);
+}
+
+main();
+__WSC_GUARD_EOF__
+}
+
+print_guard_claude_settings() {
+    cat <<'__WSC_GUARD_EOF__'
+{
+  "permissions": {
+    "deny": [
+      "Bash(rm *)",
+      "Bash(/bin/rm *)",
+      "Bash(sudo rm *)",
+      "Bash(rmdir *)",
+      "Bash(unlink *)",
+      "Bash(scp *)",
+      "Bash(sftp *)",
+      "Bash(ftp *)",
+      "Bash(rsync *)",
+      "Bash(ditto *)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.claude/hooks/force-wscommander.js"
+          }
+        ]
+      }
+    ]
+  }
+}
+__WSC_GUARD_EOF__
+}
+
+print_guard_codex() {
+    cat <<'__WSC_GUARD_EOF__'
+# WS Commander AI Agent File Guard rules for OpenAI Codex (~/.codex/rules/wscommander.rules)
+# Installed via: wsc guard install codex
+# Pair with [mcp_servers.ws-commander] and sandbox_mode = "workspace-write" in ~/.codex/config.toml.
+# Note: `find -delete` and inline script deletions are caught by Claude Code's PreToolUse AST hook;
+# Codex prefix_rule blocks direct filesystem and remote transfer commands at the execpolicy boundary.
+
+prefix_rule(
+    pattern = ["rm"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of shell rm so protected paths, confirmation sheets, and audit logging are enforced.",
+)
+
+prefix_rule(
+    pattern = ["/bin/rm"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of /bin/rm.",
+)
+
+prefix_rule(
+    pattern = ["sudo", "rm"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of sudo rm.",
+)
+
+prefix_rule(
+    pattern = ["rmdir"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of rmdir.",
+)
+
+prefix_rule(
+    pattern = ["unlink"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of unlink.",
+)
+
+prefix_rule(
+    pattern = ["mv"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__move or rename) instead of shell mv so conflict handling and staging safety apply.",
+)
+
+prefix_rule(
+    pattern = ["cp"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__copy) instead of shell cp so APFS clonefile, fcopyfile, and queue safety apply.",
+)
+
+prefix_rule(
+    pattern = ["ditto"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__copy or pack/extract) instead of ditto.",
+)
+
+prefix_rule(
+    pattern = ["scp"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP remote transfers (copy/move with remote profiles) instead of scp so credentials stay in macOS Keychain.",
+)
+
+prefix_rule(
+    pattern = ["sftp"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP remote transfers instead of sftp.",
+)
+
+prefix_rule(
+    pattern = ["ftp"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP remote transfers instead of ftp.",
+)
+
+prefix_rule(
+    pattern = ["rsync"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (copy, move, or compare_directories) instead of rsync.",
+)
+__WSC_GUARD_EOF__
+}
+
+print_guard_prompt() {
+    cat <<'__WSC_GUARD_EOF__'
+## WS Commander MCP File Safety Policy (`CLAUDE.md` / `AGENTS.md`)
+
+- For ALL filesystem mutations outside trivial single-file source edits (copy, move, rename, mkdir, archive pack/extract, Trash, delete, large directory search, checksums, and SFTP/FTP remote operations), you MUST use the `ws-commander` MCP tools (`mcp__ws-commander__*` via `wsc mcp`).
+- NEVER run `rm`, `rmdir`, `unlink`, `mv`, `cp`, `ditto`, `rsync`, `scp`, `sftp`, `ftp`, `find -delete`, or inline Python/Node deletion scripts via shell tools when `ws-commander` MCP is available.
+- Always prefer `trash` over `delete` unless permanent deletion was explicitly requested.
+- If a WS Commander MCP permission switch ("Enable local automation API" / "Allow file changes" / "Allow destructive operations without confirmation") denies a call, ask the user to toggle it in **Settings > Automation** — never attempt to bypass via shell commands.
+__WSC_GUARD_EOF__
+}
+
+merge_claude_settings() {
+    settings_file=$1
+    canonical_file=$2
+    output_file=$3
+
+    if command -v node >/dev/null 2>&1; then
+        node -e '
+            const fs = require("fs");
+            const settingsPath = process.argv[1];
+            const canonicalPath = process.argv[2];
+            const outputPath = process.argv[3];
+            const canonical = JSON.parse(fs.readFileSync(canonicalPath, "utf8"));
+            let data = {};
+            if (fs.existsSync(settingsPath)) {
+                const raw = fs.readFileSync(settingsPath, "utf8");
+                if (raw.trim().length > 0) {
+                    data = JSON.parse(raw);
+                }
+            }
+            if (!data || typeof data !== "object" || Array.isArray(data)) {
+                throw new Error("Root JSON value must be an object");
+            }
+            if (data.permissions === undefined) {
+                data.permissions = {};
+            }
+            if (!data.permissions || typeof data.permissions !== "object" || Array.isArray(data.permissions)) {
+                throw new Error("permissions must be a JSON object");
+            }
+            if (data.permissions.deny === undefined) {
+                data.permissions.deny = [];
+            }
+            if (!Array.isArray(data.permissions.deny)) {
+                throw new Error("permissions.deny must be a JSON array");
+            }
+            for (const rule of canonical.permissions.deny) {
+                if (!data.permissions.deny.includes(rule)) {
+                    data.permissions.deny.push(rule);
+                }
+            }
+            if (data.hooks === undefined) {
+                data.hooks = {};
+            }
+            if (!data.hooks || typeof data.hooks !== "object" || Array.isArray(data.hooks)) {
+                throw new Error("hooks must be a JSON object");
+            }
+            if (data.hooks.PreToolUse === undefined) {
+                data.hooks.PreToolUse = [];
+            }
+            if (!Array.isArray(data.hooks.PreToolUse)) {
+                throw new Error("hooks.PreToolUse must be a JSON array");
+            }
+            const hookCmd = canonical.hooks.PreToolUse[0].hooks[0].command;
+            let alreadyHasHook = false;
+            let bashEntry = null;
+            for (const entry of data.hooks.PreToolUse) {
+                if (entry && typeof entry === "object" && entry.matcher === "Bash" && Array.isArray(entry.hooks)) {
+                    if (!bashEntry) {
+                        bashEntry = entry;
+                    }
+                    for (const h of entry.hooks) {
+                        if (h && typeof h === "object" && h.type === "command" && h.command === hookCmd) {
+                            alreadyHasHook = true;
+                        }
+                    }
+                }
+            }
+            if (!alreadyHasHook) {
+                const hookObj = { type: "command", command: hookCmd };
+                if (bashEntry) {
+                    bashEntry.hooks.push(hookObj);
+                } else {
+                    data.hooks.PreToolUse.push({ matcher: "Bash", hooks: [hookObj] });
+                }
+            }
+            fs.writeFileSync(outputPath, JSON.stringify(data, null, 2) + "\n", "utf8");
+        ' "$settings_file" "$canonical_file" "$output_file"
+        return $?
+    fi
+
+    if command -v python3 >/dev/null 2>&1; then
+        python3 - "$settings_file" "$canonical_file" "$output_file" <<'__WSC_PY_EOF__'
+import json
+import os
+import sys
+
+settings_path, canonical_path, output_path = sys.argv[1:4]
+with open(canonical_path, "r", encoding="utf-8") as fh:
+    canonical = json.load(fh)
+
+data = {}
+if os.path.exists(settings_path):
+    with open(settings_path, "r", encoding="utf-8") as fh:
+        raw = fh.read()
+    if raw.strip():
+        data = json.loads(raw)
+
+if not isinstance(data, dict):
+    raise ValueError("Root JSON value must be an object")
+
+permissions = data.setdefault("permissions", {})
+if not isinstance(permissions, dict):
+    raise ValueError("permissions must be a JSON object")
+deny = permissions.setdefault("deny", [])
+if not isinstance(deny, list):
+    raise ValueError("permissions.deny must be a JSON array")
+for rule in canonical["permissions"]["deny"]:
+    if rule not in deny:
+        deny.append(rule)
+
+hooks = data.setdefault("hooks", {})
+if not isinstance(hooks, dict):
+    raise ValueError("hooks must be a JSON object")
+pre_tool_use = hooks.setdefault("PreToolUse", [])
+if not isinstance(pre_tool_use, list):
+    raise ValueError("hooks.PreToolUse must be a JSON array")
+
+hook_cmd = canonical["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+already = False
+bash_entry = None
+for entry in pre_tool_use:
+    if isinstance(entry, dict) and entry.get("matcher") == "Bash" and isinstance(entry.get("hooks"), list):
+        if bash_entry is None:
+            bash_entry = entry
+        for h in entry["hooks"]:
+            if isinstance(h, dict) and h.get("type") == "command" and h.get("command") == hook_cmd:
+                already = True
+
+if not already:
+    hook_obj = {"type": "command", "command": hook_cmd}
+    if bash_entry is not None:
+        bash_entry["hooks"].append(hook_obj)
+    else:
+        pre_tool_use.append({"matcher": "Bash", "hooks": [hook_obj]})
+
+with open(output_path, "w", encoding="utf-8") as fh:
+    json.dump(data, fh, indent=2)
+    fh.write("\n")
+__WSC_PY_EOF__
+        return $?
+    fi
+
+    printf 'wsc guard: node or python3 is required to merge %s safely\n' "$settings_file" >&2
+    return 1
+}
+
+install_guard_claude() {
+    dry_run=$1
+    claude_dir=$HOME/.claude
+    hooks_dir=$claude_dir/hooks
+    hook_file=$hooks_dir/force-wscommander.js
+    settings_file=$claude_dir/settings.json
+
+    if [ "$dry_run" -eq 1 ]; then
+        printf '[dry-run] Would create directory: %s\n' "$hooks_dir"
+        printf '[dry-run] Would write executable PreToolUse hook (0755): %s\n' "$hook_file"
+        if [ -e "$settings_file" ]; then
+            printf '[dry-run] Would back up %s to %s.bak\n' "$settings_file" "$settings_file"
+            printf '[dry-run] Would merge permissions.deny & hooks.PreToolUse into %s:\n' "$settings_file"
+        else
+            printf '[dry-run] Would create %s with:\n' "$settings_file"
+        fi
+        print_guard_claude_settings
+        exit 0
+    fi
+
+    tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/wsc-guard.XXXXXX") || exit 1
+    canonical_file=$tmp_dir/canonical.json
+    merged_file=$tmp_dir/merged.json
+    print_guard_claude_settings > "$canonical_file" || { rm -rf "$tmp_dir"; exit 1; }
+
+    if ! merge_claude_settings "$settings_file" "$canonical_file" "$merged_file" 2>"$tmp_dir/err.txt"; then
+        printf 'wsc guard: failed to update %s: %s\n' "$settings_file" "$(cat "$tmp_dir/err.txt")" >&2
+        rm -rf "$tmp_dir"
+        exit 1
+    fi
+
+    mkdir -p "$hooks_dir" || { rm -rf "$tmp_dir"; exit 1; }
+    hook_tmp="$tmp_dir/force-wscommander.js"
+    print_guard_claude_hook > "$hook_tmp" && chmod 755 "$hook_tmp" && mv -f "$hook_tmp" "$hook_file" || {
+        rm -rf "$tmp_dir"
+        exit 1
+    }
+
+    if [ -e "$settings_file" ]; then
+        cp -p "$settings_file" "$settings_file.bak" || { rm -rf "$tmp_dir"; exit 1; }
+    fi
+    chmod 644 "$merged_file" && mv -f "$merged_file" "$settings_file" || {
+        rm -rf "$tmp_dir"
+        exit 1
+    }
+    rm -rf "$tmp_dir"
+
+    printf 'Installed Claude Code guard hook: %s\n' "$hook_file"
+    printf 'Updated Claude Code settings:   %s\n' "$settings_file"
+    if [ -e "$settings_file.bak" ]; then
+        printf 'Previous settings backup:       %s.bak\n' "$settings_file"
+    fi
+    printf 'Next step: ensure ws-commander MCP is registered (claude mcp add --transport stdio --scope user ws-commander -- "/Applications/WS Commander.app/Contents/Resources/bin/wsc" mcp)\n'
+    exit 0
+}
+
+install_guard_codex() {
+    dry_run=$1
+    rules_dir=$HOME/.codex/rules
+    rules_file=$rules_dir/wscommander.rules
+
+    if [ "$dry_run" -eq 1 ]; then
+        printf '[dry-run] Would create directory: %s\n' "$rules_dir"
+        printf '[dry-run] Would write Codex execpolicy rules: %s\n' "$rules_file"
+        print_guard_codex
+        exit 0
+    fi
+
+    mkdir -p "$rules_dir" || exit 1
+    rules_tmp=$rules_file.tmp.$$
+    print_guard_codex > "$rules_tmp" && chmod 644 "$rules_tmp" && mv -f "$rules_tmp" "$rules_file" || {
+        rm -f "$rules_tmp"
+        exit 1
+    }
+    printf 'Installed Codex execpolicy rules: %s\n' "$rules_file"
+    printf 'Reminder: ensure [mcp_servers.ws-commander] and sandbox_mode = "workspace-write" are configured in %s/.codex/config.toml\n' "$HOME"
+    exit 0
+}
+
+run_guard() {
+    if [ $# -eq 0 ]; then
+        guard_usage
+        exit 0
+    fi
+    subcmd=$1
+    shift
+    case $subcmd in
+        -h|--help|help)
+            guard_usage
+            exit 0
+            ;;
+        print)
+            if [ $# -ne 1 ]; then
+                printf 'wsc guard: print requires one target (claude-hook|claude-settings|codex|prompt)\n' >&2
+                guard_usage >&2
+                exit 2
+            fi
+            case $1 in
+                claude-hook) print_guard_claude_hook; exit 0 ;;
+                claude-settings) print_guard_claude_settings; exit 0 ;;
+                codex) print_guard_codex; exit 0 ;;
+                prompt) print_guard_prompt; exit 0 ;;
+                *)
+                    printf 'wsc guard: unknown print target: %s\n' "$1" >&2
+                    guard_usage >&2
+                    exit 2
+                    ;;
+            esac
+            ;;
+        install)
+            if [ $# -lt 1 ]; then
+                printf 'wsc guard: install requires a client (claude-code|codex)\n' >&2
+                guard_usage >&2
+                exit 2
+            fi
+            client=$1
+            shift
+            dry_run=0
+            while [ $# -gt 0 ]; do
+                case $1 in
+                    --dry-run)
+                        if [ "$dry_run" -eq 1 ]; then
+                            printf 'wsc guard: duplicate option: --dry-run\n' >&2
+                            guard_usage >&2
+                            exit 2
+                        fi
+                        dry_run=1
+                        shift
+                        ;;
+                    -h|--help)
+                        guard_usage
+                        exit 0
+                        ;;
+                    *)
+                        printf 'wsc guard: unknown option: %s\n' "$1" >&2
+                        guard_usage >&2
+                        exit 2
+                        ;;
+                esac
+            done
+            case $client in
+                claude-code) install_guard_claude "$dry_run" ;;
+                codex) install_guard_codex "$dry_run" ;;
+                *)
+                    printf 'wsc guard: unknown install client: %s\n' "$client" >&2
+                    guard_usage >&2
+                    exit 2
+                    ;;
+            esac
+            ;;
+        *)
+            printf 'wsc guard: unknown subcommand: %s\n' "$subcmd" >&2
+            guard_usage >&2
+            exit 2
+            ;;
+    esac
+}
+
 if [ "${1-}" = mcp ]; then
     shift
     run_mcp "$@"
+fi
+
+if [ "${1-}" = guard ]; then
+    shift
+    run_guard "$@"
 fi
 
 new_tab=0

@@ -1,0 +1,77 @@
+# WS Commander AI Agent File Guard rules for OpenAI Codex (~/.codex/rules/wscommander.rules)
+# Installed via: wsc guard install codex
+# Pair with [mcp_servers.ws-commander] and sandbox_mode = "workspace-write" in ~/.codex/config.toml.
+# Note: `find -delete` and inline script deletions are caught by Claude Code's PreToolUse AST hook;
+# Codex prefix_rule blocks direct filesystem and remote transfer commands at the execpolicy boundary.
+
+prefix_rule(
+    pattern = ["rm"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of shell rm so protected paths, confirmation sheets, and audit logging are enforced.",
+)
+
+prefix_rule(
+    pattern = ["/bin/rm"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of /bin/rm.",
+)
+
+prefix_rule(
+    pattern = ["sudo", "rm"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of sudo rm.",
+)
+
+prefix_rule(
+    pattern = ["rmdir"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of rmdir.",
+)
+
+prefix_rule(
+    pattern = ["unlink"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__trash or delete) instead of unlink.",
+)
+
+prefix_rule(
+    pattern = ["mv"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__move or rename) instead of shell mv so conflict handling and staging safety apply.",
+)
+
+prefix_rule(
+    pattern = ["cp"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__copy) instead of shell cp so APFS clonefile, fcopyfile, and queue safety apply.",
+)
+
+prefix_rule(
+    pattern = ["ditto"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (mcp__ws-commander__copy or pack/extract) instead of ditto.",
+)
+
+prefix_rule(
+    pattern = ["scp"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP remote transfers (copy/move with remote profiles) instead of scp so credentials stay in macOS Keychain.",
+)
+
+prefix_rule(
+    pattern = ["sftp"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP remote transfers instead of sftp.",
+)
+
+prefix_rule(
+    pattern = ["ftp"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP remote transfers instead of ftp.",
+)
+
+prefix_rule(
+    pattern = ["rsync"],
+    decision = "forbidden",
+    justification = "Use WS Commander MCP (copy, move, or compare_directories) instead of rsync.",
+)

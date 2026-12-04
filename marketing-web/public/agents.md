@@ -57,12 +57,17 @@ Use Streamable HTTP (`POST https://wscommander.com/api/mcp`) for zero-auth docum
 
 ## 4. Installing & Wiring Local Desktop `wsc mcp` on macOS
 
-1. Download `https://github.com/wsagency/wscommander/releases/download/v1.0.9/WS-Commander-1.0.9-universal-notarized.zip`.
-2. Verify SHA-256 equals `0b011194eb75273ab02ac149a6273a9c0605afcbc27c29c5b758e2b8e3ff75a5`.
+1. Download `https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip`.
+2. Verify SHA-256 equals `54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3`.
 3. Install `WS Commander.app` into `/Applications` and ask the user to enable **Settings -> Automation -> Enable local automation API**.
-4. Register the stdio bridge:
+4. Register the stdio bridge and optionally install `wsc guard` rules so agents cannot bypass `wsc mcp` with raw `rm`/`mv`/`cp`/`scp`/`sftp`/`rsync`:
 
 ```bash
 claude mcp add --transport stdio --scope user ws-commander -- \
   "/Applications/WS Commander.app/Contents/Resources/bin/wsc" mcp
+
+# Enforce wsc mcp in Claude Code / Codex:
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install claude-code --dry-run
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install claude-code
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install codex
 ```

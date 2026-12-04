@@ -77,6 +77,32 @@ codex mcp add ws-commander -- "${wscPath}" mcp`}</code></pre>
           </article>
         </div>
 
+        <article class="card pad" id="guard">
+          <h2>3. Enforce WS Commander for AI Agents (<code>wsc guard</code>)</h2>
+          <p>
+            Giving an agent both shell access and <code>wsc mcp</code> still leaves raw <code>rm -rf</code>,{' '}
+            <code>mv</code>, <code>cp</code>, <code>scp</code>, <code>sftp</code>, and <code>rsync</code> open unless
+            harness guardrails block them. <code>wsc guard</code> ships 4-layer protection directly inside the bundle:
+          </p>
+          <ul class="list">
+            <li><strong>Tool deny list:</strong> Blocks <code>Bash(rm *)</code>, <code>sudo rm</code>, <code>unlink</code>, <code>scp</code>, <code>sftp</code>, <code>rsync</code>, and <code>ditto</code> in <code>~/.claude/settings.json</code>.</li>
+            <li><strong>PreToolUse AST hook / Codex execpolicy:</strong> Intercepts multi-statement shell pipelines, wrappers, <code>find -delete</code>, and inline Python/Node deletions while sparing <code>git</code>, <code>swift</code>, <code>xcodebuild</code>, and <code>wsc</code>.</li>
+            <li><strong>Prompt policy &amp; WS Commander kernel safety:</strong> Combines global <code>CLAUDE.md</code>/<code>AGENTS.md</code> rules with WS Commander&rsquo;s protected-path guards, confirmation sheets, and <code>automation-audit.jsonl</code>.</li>
+          </ul>
+          <pre class="code" tabindex="0"><code>{`# Preview changes safely without modifying files
+"${wscPath}" guard install claude-code --dry-run
+"${wscPath}" guard install codex --dry-run
+
+# Install Claude Code PreToolUse hook + non-destructive settings.json merge (.bak created)
+"${wscPath}" guard install claude-code
+
+# Install OpenAI Codex Starlark execpolicy (~/.codex/rules/wscommander.rules)
+"${wscPath}" guard install codex
+
+# Print templates directly (claude-hook | claude-settings | codex | prompt)
+"${wscPath}" guard print prompt`}</code></pre>
+        </article>
+
         <article class="card pad">
           <h2>All 30 Local Desktop MCP Tools</h2>
           <div class="grid-3">

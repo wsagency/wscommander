@@ -50,6 +50,16 @@ Claude Desktop JSON (`claude_desktop_config.json`):
 - **Protected roots:** `/`, top-level system directories, volume roots, and `$HOME` are blocked from move, rename, Trash, or delete even through symlinks.
 - **Full audit log:** Every call appends to `~/Library/Application Support/Wscommander/automation-audit.jsonl`. Passwords and Keychain items are never returned.
 
+### Enforce WS Commander MCP with `wsc guard`
+
+Prevent Claude Code or OpenAI Codex from bypassing WS Commander via raw `rm`, `mv`, `cp`, `scp`, `sftp`, `rsync`, or inline Python/Node deletion calls:
+
+```bash
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install claude-code --dry-run
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install claude-code
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install codex
+```
+
 ### Complete 30-Tool List
 
 - **Read-Only (14):** `get_state`, `list_directory`, `get_selection`, `get_file_info`, `read_text_file`, `search_start`, `search_results`, `search_stop`, `checksum`, `compare_directories`, `list_operations`, `get_operation`, `list_commands`, `list_remote_profiles`

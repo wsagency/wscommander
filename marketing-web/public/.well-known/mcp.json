@@ -44,13 +44,13 @@
     },
     {
       "name": "get_mcp_setup_guide",
-      "description": "Return copy-paste configuration and security checklist to connect a local macOS AI client (Claude Code, Claude Desktop, Codex, wsc CLI, or raw Unix socket) to WS Commander.",
+      "description": "Return copy-paste configuration and security checklist to connect a local macOS AI client or install wsc guard rules (Claude Code, Claude Desktop, Codex, wsc CLI, or raw Unix socket).",
       "inputSchema": {
         "type": "object",
         "properties": {
           "client": {
             "type": "string",
-            "enum": ["claude-code", "claude-desktop", "codex", "cli", "socket"],
+            "enum": ["claude-code", "claude-desktop", "codex", "cli", "guard-claude", "guard-codex", "socket"],
             "description": "Target client identifier."
           }
         },

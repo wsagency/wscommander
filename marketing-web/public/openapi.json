@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "WS Commander Public API",
-    "version": "1.0.9",
+    "version": "1.0.10",
     "description": "Zero-authentication, read-only public REST and NLWeb API for WS Commander on macOS. Exposes release metadata, SHA-256 verification checksums, verified Apple Silicon benchmarks, the 30 local wsc mcp desktop tools, client setup guides, and searchable documentation. Authentication: none required for any endpoint (open sandbox). Rate limits: standard RFC RateLimit-Limit, RateLimit-Remaining, RateLimit-Reset, and RateLimit-Policy headers are returned on every response, with Retry-After on HTTP 429. Versioning policy: breaking schema or envelope changes increment the URL major path segment (/api/v1/ -> /api/v2/); every response includes API-Version (YYYY-MM-DD). Deprecation policy: endpoints or versions scheduled for removal advertise RFC 9745 Deprecation and RFC 8594 Sunset headers at least 90 days before retirement alongside migration notes at /docs. Errors use RFC 9457 application/problem+json with code, title, status, detail, and hint.",
     "contact": {
       "name": "WEB solutions Ltd (WS Agency)",
@@ -243,7 +243,7 @@
             "description": "Target client identifier.",
             "schema": {
               "type": "string",
-              "enum": ["claude-code", "claude-desktop", "codex", "cli", "socket"]
+              "enum": ["claude-code", "claude-desktop", "codex", "cli", "guard-claude", "guard-codex", "socket"]
             }
           }
         ],

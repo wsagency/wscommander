@@ -26,12 +26,22 @@ const codexCli = `codex mcp add ws-commander -- "${wscPath}" mcp`;
 const wscCli = `# put wsc on your PATH once
 ln -s "${wscPath}" /usr/local/bin/wsc
 
-wsc .                 # open the current folder in the active pane
-wsc ~/left ~/right    # left pane and right pane
-wsc -t ~/Downloads    # open a folder in a new tab
-wsc notes.txt         # open its folder with the file selected
-wsc --version         # show the version
-wsc mcp               # run the MCP server for AI agents`;
+wsc .                             # open the current folder in the active pane
+wsc ~/left ~/right                # left pane and right pane
+wsc -t ~/Downloads                # open a folder in a new tab
+wsc notes.txt                     # open its folder with the file selected
+wsc --version                     # show the version
+wsc mcp                           # run the MCP server for AI agents
+wsc guard install claude-code     # enforce MCP via Claude Code hook & deny list
+wsc guard install codex           # enforce MCP via Codex execpolicy rules`;
+const guardClaudeCli = `# preview first without modifying ~/.claude/
+"${wscPath}" guard install claude-code --dry-run
+
+# install ~/.claude/hooks/force-wscommander.js & safely merge ~/.claude/settings.json
+"${wscPath}" guard install claude-code`;
+const guardCodexCli = `# install Starlark prefix_rule blocks into ~/.codex/rules/wscommander.rules
+"${wscPath}" guard install codex --dry-run
+"${wscPath}" guard install codex`;
 const socketProbe = `printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \\
   | nc -U "$HOME/Library/Application Support/Wscommander/ipc/api.sock"`;
 
@@ -78,6 +88,7 @@ const tools = {
         <div class="tablist" role="tablist" aria-label="Setup and security">
           <button type="button" class="tab" role="tab" id="ct-claude" aria-controls="cp-claude" aria-selected="true" tabindex="0">Claude Code</button>
           <button type="button" class="tab" role="tab" id="ct-codex" aria-controls="cp-codex" aria-selected="false" tabindex="-1">Codex TOML</button>
+          <button type="button" class="tab" role="tab" id="ct-guard" aria-controls="cp-guard" aria-selected="false" tabindex="-1">Agent Guard</button>
           <button type="button" class="tab" role="tab" id="ct-socket" aria-controls="cp-socket" aria-selected="false" tabindex="-1">Socket safety</button>
           <button type="button" class="tab" role="tab" id="ct-cli" aria-controls="cp-cli" aria-selected="false" tabindex="-1">wsc CLI</button>
         </div>
@@ -111,6 +122,23 @@ const tools = {
           <div class="snippet">
             <pre class="code" tabindex="0" id="snip-codex-cli"><code>{codexCli}</code></pre>
             <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-codex-cli" data-copy-name="Codex command">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="panel" role="tabpanel" id="cp-guard" aria-labelledby="ct-guard" hidden>
+          <p>Block raw <code>rm</code>, <code>mv</code>, <code>cp</code>, <code>scp</code>, <code>sftp</code>, and <code>rsync</code> so Claude Code and Codex use WS Commander&rsquo;s guarded MCP tools:</p>
+          <div class="snippet">
+            <pre class="code" tabindex="0" id="snip-guard-claude"><code>{guardClaudeCli}</code></pre>
+            <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-guard-claude" data-copy-name="Claude Code guard command">
+              <Icon name="copy" /><span data-copy-label>Copy</span>
+            </button>
+          </div>
+          <p>For OpenAI Codex CLI (<code>~/.codex/rules/wscommander.rules</code>):</p>
+          <div class="snippet">
+            <pre class="code" tabindex="0" id="snip-guard-codex"><code>{guardCodexCli}</code></pre>
+            <button type="button" class="btn btn-sm copy" data-copy data-copy-target="snip-guard-codex" data-copy-name="Codex guard command">
               <Icon name="copy" /><span data-copy-label>Copy</span>
             </button>
           </div>

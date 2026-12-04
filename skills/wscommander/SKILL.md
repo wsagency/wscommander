@@ -1,21 +1,21 @@
 ---
 name: wscommander
-description: Install, verify, and drive WS Commander on macOS using its notarized Universal Binary release, wsc CLI, public Docs MCP, and local 30-tool wsc mcp server.
+description: Install, verify, enforce wsc guard rules, and drive WS Commander on macOS using its notarized Universal Binary release, wsc CLI, public Docs MCP, and local 30-tool wsc mcp server.
 ---
 
 # WS Commander Skill
 
-Use this skill when assisting a macOS user with installing **WS Commander**, verifying release integrity, linking `wsc`, querying documentation/benchmarks, or configuring local AI automation via `wsc mcp`.
+Use this skill when assisting a macOS user with installing **WS Commander**, verifying release integrity, linking `wsc`, enforcing MCP file safety via `wsc guard`, querying documentation/benchmarks, or configuring local AI automation via `wsc mcp`.
 
 ## 1. Download & Verify Latest Release
 
-- Product: WS Commander `v1.0.9 Beta` (build `10`), MIT License (`$0 USD`)
-- Archive: `https://github.com/wsagency/wscommander/releases/download/v1.0.9/WS-Commander-1.0.9-universal-notarized.zip`
-- SHA-256: `0b011194eb75273ab02ac149a6273a9c0605afcbc27c29c5b758e2b8e3ff75a5`
+- Product: WS Commander `v1.0.10 Beta` (build `11`), MIT License (`$0 USD`)
+- Archive: `https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip`
+- SHA-256: `54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3`
 - Machine-readable check: `curl -sS https://wscommander.com/api/v1/release`
 
 ```bash
-shasum -a 256 ~/Downloads/WS-Commander-1.0.9-universal-notarized.zip
+shasum -a 256 ~/Downloads/WS-Commander-1.0.10-universal-notarized.zip
 spctl -a -vv "/Applications/WS Commander.app"
 ```
 
@@ -39,7 +39,24 @@ codex mcp add ws-commander -- \
 - View-only tools (7): `navigate_pane`, `activate_pane`, `select_entries`, `open_tab`, `close_tab`, `select_tab`, `run_command`
 - File-changing tools (9, require **Allow file changes**): `copy`, `move`, `rename`, `create_directory`, `pack`, `extract`, `trash`, `delete`, `control_operation`
 
-## 3. Remote Read-Only Docs MCP & REST Sandbox
+## 3. Enforce `ws-commander` MCP with `wsc guard`
+
+Prevent Claude Code or Codex from bypassing `wsc mcp` via raw shell `rm`, `mv`, `cp`, `scp`, `sftp`, `rsync`, or inline Python/Node deletion scripts:
+
+```bash
+# Claude Code (~/.claude/hooks/force-wscommander.js + ~/.claude/settings.json merge with .bak)
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install claude-code --dry-run
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install claude-code
+
+# OpenAI Codex (~/.codex/rules/wscommander.rules)
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install codex --dry-run
+"/Applications/WS Commander.app/Contents/Resources/bin/wsc" guard install codex
+
+# Print templates directly
+wsc guard print <claude-hook|claude-settings|codex|prompt>
+```
+
+## 4. Remote Read-Only Docs MCP & REST Sandbox
 
 - Streamable HTTP Docs MCP: `https://wscommander.com/api/mcp`
 - OpenAPI 3.1 Spec: `https://wscommander.com/openapi.json`

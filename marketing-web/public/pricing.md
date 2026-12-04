@@ -11,9 +11,9 @@ WS Commander is 100% free and open-source software licensed under the **MIT Lice
 
 ## Included in $0 USD MIT Open Source
 
-- **macOS Desktop Application (`v1.0.9 Beta`, build `10`):** Dual-pane Swift 5 + AppKit interface, Universal Binary (`arm64` + `x86_64`), Developer ID signed & Apple notarized (`macOS 13.0+`).
+- **macOS Desktop Application (`v1.0.10 Beta`, build `11`):** Dual-pane Swift 5 + AppKit interface, Universal Binary (`arm64` + `x86_64`), Developer ID signed & Apple notarized (`macOS 13.0+`).
 - **All Power-User Engines Included:** Parallel `Run Now` queue + `F2` handoff, APFS `clonefile`, Direct Copy (SMB) SSH offload, F3 6-mode Lister, F4 Editor, inline ZIP/TAR editing, SFTP/FTPS/Bonjour, Batch Rename, Synchronize Directories, Duplicate Finder, 9 checksum algorithms (`BLAKE3`, `SHA3-512`, `CRC-32`, `SHA-256`), Smart App Uninstaller, and Safe Cleaner.
-- **CLI & Local MCP Automation:** `wsc` binary and the 30-tool local MCP server (`wsc mcp`) over owner-only Unix socket `api.sock`.
+- **CLI, Agent Guard & Local MCP Automation:** `wsc` binary, `wsc guard` harness enforcement templates, and the 30-tool local MCP server (`wsc mcp`) over owner-only Unix socket `api.sock`.
 - **Public Developer APIs (`$0 USD`, No API Key Required):**
   - Open Read-Only REST API: `https://wscommander.com/api/v1/*` ([OpenAPI 3.1](/openapi.json))
   - Public Streamable HTTP Docs MCP Server: `https://wscommander.com/api/mcp`

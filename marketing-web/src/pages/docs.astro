@@ -77,10 +77,13 @@ spctl -a -vv "/Applications/WS Commander.app"`}</code></pre>
           <pre class="code" tabindex="0"><code>{`sudo mkdir -p /usr/local/bin
 ln -sf "${wscPath}" /usr/local/bin/wsc
 
-wsc .                  # Open working directory in active pane
-wsc ~/left ~/right     # Set left and right pane paths
-wsc -t ~/Downloads     # Open path in a new tab
-wsc mcp                # Start 30-tool local MCP server over stdio`}</code></pre>
+wsc .                              # Open working directory in active pane
+wsc ~/left ~/right                 # Set left and right pane paths
+wsc -t ~/Downloads                 # Open path in a new tab
+wsc mcp                            # Start 30-tool local MCP server over stdio
+wsc guard install claude-code      # Install Claude Code PreToolUse hook + deny list
+wsc guard install codex            # Install Codex execpolicy rules
+wsc guard print <target>           # Print hook, settings, codex, or prompt snippet`}</code></pre>
         </article>
 
         <article class="card pad" id="rest-api">
@@ -96,7 +99,7 @@ wsc mcp                # Start 30-tool local MCP server over stdio`}</code></pre
             <li><code>GET /api/v1/tools?group=all&amp;q=...</code> — Paginated 30 local <code>wsc mcp</code> tools</li>
             <li><code>GET /api/v1/docs?q=...</code> — Search documentation topics</li>
             <li><code>GET /api/v1/docs/{'{slug}'}</code> — Fetch a single documentation topic by slug</li>
-            <li><code>GET /api/v1/setup/{'{client}'}</code> — Client snippet for <code>claude-code</code>, <code>claude-desktop</code>, <code>codex</code>, <code>cli</code>, or <code>socket</code></li>
+            <li><code>GET /api/v1/setup/{'{client}'}</code> — Client setup snippet for <code>claude-code</code>, <code>claude-desktop</code>, <code>codex</code>, <code>cli</code>, <code>guard-claude</code>, <code>guard-codex</code>, or <code>socket</code></li>
             <li><code>POST /ask</code> &amp; <code>GET /ask?query=...</code> — NLWeb v0.55 search (JSON or SSE streaming)</li>
             <li><code>POST /api/mcp</code> — Streamable HTTP Docs MCP server (<a href="/api/mcp/server-card">server-card</a>)</li>
           </ul>

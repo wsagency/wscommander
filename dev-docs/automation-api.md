@@ -267,3 +267,13 @@ What this does not cover: the time between the comparison and the delete request
 ## MCP bridge
 
 `wsc mcp` (`Contents/Helpers/wsc-mcp`) serves the tools above over stdio. `WSCOMMANDER_API_SOCKET` overrides the socket path. A failed API call becomes a tool result with `isError: true` whose text is the error message and code; an unknown tool is JSON-RPC `-32602`. Results are returned as a JSON text block and, for protocol revisions from `2025-06-18`, as `structuredContent`.
+
+## Enforcing MCP Usage in AI Harnesses (`wsc guard`)
+
+Agents connected to both a shell tool (`Bash`) and `wsc mcp` can otherwise bypass WS Commander's protected-path guards, confirmation sheets, and JSONL audit log unless the harness constrains shell file commands. WS Commander bundles self-contained harness guardrails directly inside `wsc`:
+
+- `wsc guard print claude-hook` / `claude-settings` / `codex` / `prompt` — Print the canonical templates matching [`Scripts/agent-guard/`](../Scripts/agent-guard/).
+- `wsc guard install claude-code [--dry-run]` — Installs `~/.claude/hooks/force-wscommander.js` (`PreToolUse` AST/segment hook blocking `rm`, `rmdir`, `unlink`, `mv`, `cp`, `ditto`, `rsync`, `scp`, `sftp`, `ftp`, `find -delete`, destructive `xargs`, and inline Python/Node/Ruby/Perl deletion calls while allowing `git`, `swift`, `xcodebuild`, `npm`, and `wsc`), and merges `permissions.deny` + `hooks.PreToolUse` non-destructively and idempotently into `~/.claude/settings.json` (creating `settings.json.bak` and aborting without clobbering on invalid JSON).
+- `wsc guard install codex [--dry-run]` — Installs Codex Starlark `execpolicy` rules into `~/.codex/rules/wscommander.rules` without disturbing existing `.rules` files.
+
+Run `sh Tests/wsc/test-wsc-guard.sh` (or pass a built `WS Commander.app/Contents/Resources/bin/wsc`) to verify template parity, non-destructive installation, and hook allow/deny behavior.

@@ -3,10 +3,10 @@
 
 export const RELEASE_INFO = {
   product: 'WS Commander',
-  version: '1.0.9',
+  version: '1.0.10',
   stage: 'Beta',
-  versionLabel: '1.0.9 Beta',
-  build: '10',
+  versionLabel: '1.0.10 Beta',
+  build: '11',
   releaseDate: '2026-12-04',
   minMacOS: '13.0',
   testedThroughMacOS: '27.2',
@@ -17,12 +17,12 @@ export const RELEASE_INFO = {
   developerId: 'WEB rjesenja d.o.o. (5X68L55TNU)',
   notaryStatus: 'Apple Notarized (Accepted & stapled)',
   downloadUrl:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.9/WS-Commander-1.0.9-universal-notarized.zip',
-  downloadFile: 'WS-Commander-1.0.9-universal-notarized.zip',
-  sha256: '0b011194eb75273ab02ac149a6273a9c0605afcbc27c29c5b758e2b8e3ff75a5',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip',
+  downloadFile: 'WS-Commander-1.0.10-universal-notarized.zip',
+  sha256: '54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3',
   sha256SumsUrl:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.9/SHA256SUMS.txt',
-  releaseNotesUrl: 'https://github.com/wsagency/wscommander/releases/tag/v1.0.9',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.10/SHA256SUMS.txt',
+  releaseNotesUrl: 'https://github.com/wsagency/wscommander/releases/tag/v1.0.10',
   repositoryUrl: 'https://github.com/wsagency/wscommander',
   websiteUrl: 'https://wscommander.com',
   designSystemUrl: 'https://design.wscommander.com',
@@ -293,9 +293,25 @@ export const SETUP_CONFIGS: Record<string, SetupConfig> = {
     client: 'cli',
     title: 'wsc Command Line Interface',
     instructions:
-      'Symlink wsc from inside WS Commander.app onto your PATH to open dual panes, tabs, or launch the stdio MCP bridge from Terminal:',
+      'Symlink wsc from inside WS Commander.app onto your PATH to open dual panes, tabs, spawn wsc mcp, or install AI agent guardrails via wsc guard:',
     configFormat: 'shell',
-    snippet: `ln -s "${RELEASE_INFO.wscBinaryPath}" /usr/local/bin/wsc\nwsc .                 # open current folder in active pane\nwsc ~/left ~/right    # left pane and right pane\nwsc -t ~/Downloads    # open folder in a new tab\nwsc --version         # show version\nwsc mcp               # run the local 30-tool MCP server`,
+    snippet: `ln -s "${RELEASE_INFO.wscBinaryPath}" /usr/local/bin/wsc\nwsc .                          # open current folder in active pane\nwsc ~/left ~/right             # left pane and right pane\nwsc -t ~/Downloads             # open folder in a new tab\nwsc --version                  # show version\nwsc mcp                        # run the local 30-tool MCP server\nwsc guard install claude-code  # install Claude Code PreToolUse hook & deny list\nwsc guard install codex        # install Codex execpolicy rules`,
+  },
+  'guard-claude': {
+    client: 'guard-claude',
+    title: 'AI Agent File Guard for Claude Code (wsc guard)',
+    instructions:
+      'Install ~/.claude/hooks/force-wscommander.js and merge permissions.deny + hooks.PreToolUse non-destructively (creates settings.json.bak; preview first with --dry-run):',
+    configFormat: 'shell',
+    snippet: `"${RELEASE_INFO.wscBinaryPath}" guard install claude-code --dry-run\n"${RELEASE_INFO.wscBinaryPath}" guard install claude-code`,
+  },
+  'guard-codex': {
+    client: 'guard-codex',
+    title: 'AI Agent File Guard for OpenAI Codex (wsc guard)',
+    instructions:
+      'Install Starlark prefix_rule rules into ~/.codex/rules/wscommander.rules to block rm/mv/cp/ditto/rsync/scp/sftp and direct agents to wsc mcp:',
+    configFormat: 'shell',
+    snippet: `"${RELEASE_INFO.wscBinaryPath}" guard install codex --dry-run\n"${RELEASE_INFO.wscBinaryPath}" guard install codex`,
   },
   socket: {
     client: 'socket',
@@ -348,6 +364,16 @@ export const DOC_ARTICLES: DocArticle[] = [
     body: `WS Commander embeds 30 local MCP tools (14 read-only, 7 view-only, 9 file-changing) exposed by \`${RELEASE_INFO.wscBinaryPath} mcp\`. Communication goes over owner-only Unix socket \`${RELEASE_INFO.ipcSocketPath}\` (mode 0600 inside 0700 folder; no TCP network ports are opened). Protected paths (/, top-level system directories, volume roots, home directory — even through symlinks) are blocked from move, rename, Trash, or delete. Every request is logged to \`${RELEASE_INFO.auditLogPath}\`, and passwords/Keychain items are never exposed.`,
   },
   {
+    slug: 'agent-file-guard',
+    title: 'Enforcing WS Commander MCP for AI Agents (wsc guard)',
+    url: 'https://wscommander.com/mcp#guard',
+    markdownUrl: 'https://wscommander.com/mcp.md',
+    summary:
+      'Four-layer harness guardrail (permissions.deny, PreToolUse AST hook / Codex execpolicy, CLAUDE.md policy, and ProtectedLocations) blocking raw rm/mv/cp/scp/rsync in favor of wsc mcp.',
+    tags: ['guard', 'wsc', 'claude-code', 'codex', 'hooks', 'execpolicy', 'security'],
+    body: `Install deterministic harness guardrails directly from \`wsc\`: run \`${RELEASE_INFO.wscBinaryPath} guard install claude-code\` (writes \`~/.claude/hooks/force-wscommander.js\` and safely merges \`permissions.deny\` + \`hooks.PreToolUse\` into \`~/.claude/settings.json\` with a \`.bak\` backup) or \`${RELEASE_INFO.wscBinaryPath} guard install codex\` (writes \`~/.codex/rules/wscommander.rules\`). Pass \`--dry-run\` to preview, or \`wsc guard print <claude-hook|claude-settings|codex|prompt>\` to inspect templates.`,
+  },
+  {
     slug: 'public-api-and-docs-mcp',
     title: 'Public Read-Only REST API, OpenAPI 3.1, Docs MCP & NLWeb',
     url: 'https://wscommander.com/developers',
@@ -393,7 +419,7 @@ export const SERVER_CARD = {
   $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
   name: 'com.wscommander/docs',
   title: 'WS Commander Docs',
-  version: '1.0.9',
+  version: '1.0.10',
   description: 'Search WS Commander docs, benchmarks, latest release SHA-256, and MCP setup guides.',
   websiteUrl: 'https://wscommander.com/mcp',
   icons: [

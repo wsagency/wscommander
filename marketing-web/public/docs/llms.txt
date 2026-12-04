@@ -4,7 +4,7 @@
 
 ## Technical Guides
 
-- [WS Commander API & Documentation](/docs.md): Installation, SHA-256 checksum verification, `wsc` CLI, public REST endpoints, versioning, rate limits, and RFC 9457 error handling
+- [WS Commander API & Documentation](/docs.md): Installation, SHA-256 checksum verification, `wsc` CLI & `wsc guard`, public REST endpoints, versioning, rate limits, and RFC 9457 error handling
 - [Developer Portal & Zero-Auth Sandbox](/developers.md): Copy-paste `curl` commands for `/api/v1/*`, `/ask`, and `/api/mcp`
 - [MCP Server Guide (Remote Docs + Local 30-Tool Bridge)](/mcp.md): Full tool catalog (`14` read-only, `7` view-only, `9` file-changing) and Claude/Codex setup configs
 - [Agent Integration Walkthrough](/agents.md): How AI agents discover, verify, install, and automate WS Commander safely
