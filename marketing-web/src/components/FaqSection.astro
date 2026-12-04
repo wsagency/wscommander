@@ -1,0 +1,54 @@
+---
+import { faqItems } from '../data/faq';
+---
+
+<section class="section" id="faq" aria-labelledby="faq-title">
+  <div class="container">
+    <div class="section-head" data-reveal>
+      <p class="eyebrow">Frequently asked questions</p>
+      <h2 class="section-title" id="faq-title">Clear answers for humans and agents.</h2>
+      <p class="section-lead">
+        Licensing, Gatekeeper notarization, local <code>wsc mcp</code> safety, and how Darwin syscalls work — also
+        queryable over <a href="/docs">Docs</a>, <a href="/developers">Public API</a>, or <a href="/mcp">Docs MCP</a>.
+      </p>
+    </div>
+
+    <div class="faq-grid">
+      {
+        faqItems.map((item) => (
+          <article class="card faq-card" data-reveal>
+            <h3>{item.q}</h3>
+            <p>{item.a}</p>
+          </article>
+        ))
+      }
+    </div>
+  </div>
+</section>
+
+<style>
+  .faq-grid {
+    display: grid;
+    gap: 14px;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 340px), 1fr));
+  }
+
+  .faq-card {
+    padding: 22px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .faq-card h3 {
+    font-size: 1.05rem;
+    font-weight: 700;
+    line-height: 1.35;
+  }
+
+  .faq-card p {
+    color: var(--text-secondary);
+    font-size: 0.94rem;
+    line-height: 1.65;
+  }
+</style>

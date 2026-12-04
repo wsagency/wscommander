@@ -1,0 +1,131 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import { site } from '../data/site';
+---
+
+<Base
+  title="About WS Commander — Built by Kristijan Lukačin & WEB solutions Ltd (WS Agency)"
+  description="Meet the team and engineering philosophy behind WS Commander, the pure Swift and AppKit dual-pane file manager for macOS."
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="about-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">About WS Commander</p>
+          <h1 class="section-title" id="about-title">Pure macOS speed, engineered by WS Agency.</h1>
+          <p class="section-lead">
+            WS Commander was created by <strong>{site.creator.name}</strong> ({site.creator.handle}) at{' '}
+            <strong>{site.agency.legal}</strong> ({site.agency.name}) in Zagreb, Croatia — built to deliver true
+            Total Commander muscle memory on modern macOS without Electron bloat or hidden subscriptions.
+          </p>
+        </header>
+
+        <div class="grid-2">
+          <article class="card pad">
+            <h2>Engineering Principles</h2>
+            <p>
+              Instead of wrapping web views or bundling third-party runtimes, WS Commander compiles as a native
+              Universal Binary (<code>arm64</code> + <code>x86_64</code>) using pure Swift 5 and AppKit with zero
+              third-party SPM or CocoaPods dependencies.
+            </p>
+            <p>
+              Core file paths call Darwin syscalls directly — <code>getattrlistbulk</code>, <code>clonefile</code>,
+              <code>fcopyfile</code>, descriptor-relative <code>openat</code>, <code>zlib.crc32_z</code>, and
+              Boyer–Moore–Horspool raw-byte search — and every headline figure is backed by reproducible benchmark
+              scripts in the public repository.
+            </p>
+          </article>
+
+          <article class="card pad">
+            <h2>Built for Both Humans and AI Agents</h2>
+            <p>
+              Modern developer workflows span terminal agents and desktop tools. WS Commander bridges both through
+              <code>wsc mcp</code>: a 30-tool local Model Context Protocol server over an owner-only Unix socket,
+              protected by three off-by-default permission switches and an immutable JSONL audit log.
+            </p>
+            <p>
+              Every release is signed with our Developer ID certificate (WEB rjesenja d.o.o.), notarized by Apple, and
+              published transparently under the MIT License with public SHA-256 checksums.
+            </p>
+          </article>
+        </div>
+
+        <article class="card pad">
+          <h2>Publisher &amp; Verification Details</h2>
+          <dl class="facts">
+            <div><dt>Software</dt><dd>{site.name} v{site.version} {site.stage} (Build {site.build})</dd></div>
+            <div><dt>Author</dt><dd><a href={site.creator.url} rel="noopener">{site.creator.name} ({site.creator.handle})</a></dd></div>
+            <div><dt>Organization</dt><dd>{site.agency.legal} ({site.agency.name})</dd></div>
+            <div><dt>Location</dt><dd>{site.agency.address.street}, {site.agency.address.postalCode} {site.agency.address.city}, Croatia</dd></div>
+            <div><dt>License</dt><dd><a href={site.license} rel="noopener">MIT Open Source ($0 USD)</a></dd></div>
+            <div><dt>Source &amp; Org</dt><dd><a href={site.repo} rel="noopener">{site.repo}</a> · <a href={site.orgUrl} rel="noopener">@wsagency</a></dd></div>
+          </dl>
+          <div class="actions">
+            <a class="btn btn-primary" href="/docs">Read API &amp; Docs</a>
+            <a class="btn" href="/contact">Contact Us</a>
+            <a class="btn btn-ghost" href="/privacy">Privacy Policy</a>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 20px;
+  }
+  .grid-2 {
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 12px;
+  }
+  .pad h2 {
+    font-size: 1.25rem;
+  }
+  .pad p {
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+  .facts {
+    display: grid;
+    gap: 10px;
+    margin: 4px 0 8px;
+  }
+  .facts div {
+    display: grid;
+    gap: 4px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--hairline);
+  }
+  @media (min-width: 680px) {
+    .facts div {
+      grid-template-columns: 180px minmax(0, 1fr);
+    }
+  }
+  dt {
+    font-weight: 600;
+    color: var(--text-muted);
+    font-size: 0.9rem;
+  }
+  dd {
+    margin: 0;
+    color: var(--text-primary);
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 6px;
+  }
+</style>

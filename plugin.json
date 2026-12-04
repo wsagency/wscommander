@@ -1,0 +1,21 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "wscommander",
+  "version": "1.0.9",
+  "description": "Install, verify SHA-256 checksums, query documentation/benchmarks, and safely drive WS Commander on macOS via the 30-tool wsc mcp bridge and public Docs MCP server.",
+  "author": {
+    "name": "Kristijan Lukačin",
+    "url": "https://github.com/klukacin"
+  },
+  "homepage": "https://wscommander.com",
+  "repository": "https://github.com/wsagency/wscommander",
+  "license": "MIT",
+  "keywords": [
+    "macos",
+    "file-manager",
+    "swift",
+    "mcp",
+    "dual-pane",
+    "total-commander"
+  ]
+}

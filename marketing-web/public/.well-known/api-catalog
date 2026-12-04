@@ -1,0 +1,48 @@
+{
+  "linkset": [
+    {
+      "anchor": "https://wscommander.com/",
+      "item": [
+        {
+          "href": "https://wscommander.com/openapi.json",
+          "type": "application/vnd.oai.openapi+json;version=3.1",
+          "title": "WS Commander Public REST API"
+        },
+        {
+          "href": "https://wscommander.com/api/mcp",
+          "type": "application/json",
+          "title": "WS Commander Docs MCP Server (Streamable HTTP)"
+        },
+        {
+          "href": "https://wscommander.com/ask",
+          "type": "application/json",
+          "title": "Ask WS Commander (NLWeb v0.55)"
+        }
+      ],
+      "service-desc": [
+        {
+          "href": "https://wscommander.com/openapi.json",
+          "type": "application/vnd.oai.openapi+json;version=3.1",
+          "title": "WS Commander OpenAPI 3.1 specification"
+        }
+      ],
+      "service-doc": [
+        {
+          "href": "https://wscommander.com/docs",
+          "type": "text/html",
+          "title": "WS Commander API & Documentation"
+        },
+        {
+          "href": "https://wscommander.com/developers",
+          "type": "text/html",
+          "title": "WS Commander Developer Portal"
+        },
+        {
+          "href": "https://wscommander.com/llms.txt",
+          "type": "text/markdown",
+          "title": "WS Commander llms.txt"
+        }
+      ]
+    }
+  ]
+}

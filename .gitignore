@@ -5,6 +5,8 @@ build/
 marketing-web/node_modules/
 marketing-web/dist/
 marketing-web/.astro/
+marketing-web/.wrangler/
 design-web/node_modules/
 design-web/dist/
 design-web/.astro/
+design-web/.wrangler/

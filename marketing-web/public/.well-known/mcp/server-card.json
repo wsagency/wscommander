@@ -1,0 +1,24 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+  "name": "com.wscommander/docs",
+  "title": "WS Commander Docs",
+  "version": "1.0.9",
+  "description": "Search WS Commander docs, benchmarks, latest release SHA-256, and MCP setup guides.",
+  "websiteUrl": "https://wscommander.com/mcp",
+  "icons": [
+    {
+      "src": "https://wscommander.com/icons/icon-metal.png"
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://wscommander.com/api/mcp",
+      "supportedProtocolVersions": ["2025-11-25", "2025-06-18"]
+    }
+  ],
+  "kind": "docs",
+  "_meta": {
+    "ai.ora/kind": "docs"
+  }
+}

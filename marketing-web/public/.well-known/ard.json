@@ -1,0 +1,82 @@
+{
+  "specVersion": "1.0",
+  "host": {
+    "displayName": "WS Commander",
+    "identifier": "did:web:wscommander.com",
+    "documentationUrl": "https://wscommander.com/docs"
+  },
+  "entries": [
+    {
+      "identifier": "urn:air:wscommander.com:mcp:docs",
+      "displayName": "WS Commander Docs MCP Server",
+      "type": "application/mcp-server-card+json",
+      "url": "https://wscommander.com/api/mcp/server-card",
+      "description": "Public read-only Streamable HTTP MCP server for WS Commander documentation, Apple Silicon benchmarks, release SHA-256 verification, and local wsc mcp setup guides.",
+      "tags": ["macos", "file-manager", "swift", "mcp", "docs", "benchmarks"],
+      "capabilities": ["search_wscommander_docs", "get_release_manifest", "get_mcp_setup_guide"],
+      "representativeQueries": [
+        "what is the latest WS Commander release SHA-256",
+        "how do I configure wsc mcp for Claude Code or Codex",
+        "what are the WS Commander Apple Silicon benchmarks"
+      ],
+      "auth": { "status": "none" },
+      "trustManifest": {
+        "identity": "did:web:wscommander.com",
+        "identityType": "did"
+      }
+    },
+    {
+      "identifier": "urn:air:wscommander.com:api:rest",
+      "displayName": "WS Commander Public REST API",
+      "type": "application/vnd.oai.openapi+json;version=3.1",
+      "url": "https://wscommander.com/openapi.json",
+      "description": "Zero-auth public read-only REST API exposing /api/v1/release, paginated /api/v1/benchmarks, paginated /api/v1/tools, /api/v1/docs, and /api/v1/setup/{client}.",
+      "tags": ["openapi", "rest", "release", "benchmarks", "mcp-tools"],
+      "capabilities": ["getReleaseManifest", "listBenchmarks", "listLocalMcpTools", "searchDocumentation", "getClientSetupGuide"],
+      "representativeQueries": [
+        "get latest notarized macOS build download URL",
+        "list the 30 local desktop MCP tools"
+      ],
+      "auth": { "status": "none" },
+      "trustManifest": {
+        "identity": "did:web:wscommander.com",
+        "identityType": "did"
+      }
+    },
+    {
+      "identifier": "urn:air:wscommander.com:api:nlweb-ask",
+      "displayName": "Ask WS Commander (NLWeb v0.55)",
+      "type": "application/json",
+      "url": "https://wscommander.com/ask",
+      "description": "Search published WS Commander technical documentation and benchmarks with NLWeb v0.55 (JSON or SSE streaming). No authentication required.",
+      "tags": ["nlweb", "search", "documentation"],
+      "capabilities": ["ask"],
+      "representativeQueries": [
+        "how does Direct Copy SMB offload work",
+        "what security guarantees does wsc mcp enforce"
+      ],
+      "auth": { "status": "none" },
+      "trustManifest": {
+        "identity": "did:web:wscommander.com",
+        "identityType": "did"
+      }
+    },
+    {
+      "identifier": "urn:air:wscommander.com:skill:wscommander",
+      "displayName": "WS Commander Agent Skill",
+      "type": "text/markdown",
+      "url": "https://wscommander.com/.well-known/agent-skills/wscommander/SKILL.md",
+      "description": "Agent skill instructions for downloading, verifying SHA-256, installing WS Commander on macOS, and wiring local wsc mcp automation.",
+      "tags": ["agent-skill", "macos", "wsc", "mcp"],
+      "capabilities": ["install", "verify", "configure-mcp"],
+      "representativeQueries": [
+        "install WS Commander and configure Claude Code wsc mcp"
+      ],
+      "auth": { "status": "none" },
+      "trustManifest": {
+        "identity": "did:web:wscommander.com",
+        "identityType": "did"
+      }
+    }
+  ]
+}

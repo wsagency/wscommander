@@ -1,0 +1,62 @@
+{
+  "name": "WS Commander Docs",
+  "kind": "docs",
+  "description": "Public read-only MCP server for WS Commander documentation, Apple Silicon benchmarks, release SHA-256 verification, and local 30-tool wsc mcp setup guides.",
+  "icon": "https://wscommander.com/icons/icon-metal.png",
+  "url": "https://wscommander.com/api/mcp",
+  "transport": "streamable-http",
+  "capabilities": {
+    "tools": true,
+    "resources": true
+  },
+  "servers": [
+    {
+      "name": "com.wscommander/docs",
+      "url": "https://wscommander.com/api/mcp",
+      "card": "https://wscommander.com/api/mcp/server-card"
+    }
+  ],
+  "tools": [
+    {
+      "name": "search_wscommander_docs",
+      "description": "Search WS Commander documentation articles covering macOS installation, SHA-256 checksums, the wsc CLI, local socket security, and pricing.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "Search keywords or question." },
+          "limit": { "type": "integer", "minimum": 1, "maximum": 10, "description": "Max matching topics (1-10)." }
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_release_manifest",
+      "description": "Retrieve the current WS Commander macOS release metadata (version, build, notarized ZIP download URL, SHA-256 checksum, license) and optional Apple Silicon benchmarks.",
+      "_meta": { "ui": { "resourceUri": "ui://wscommander/release-card" } },
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "include_benchmarks": { "type": "boolean", "description": "Include Apple Silicon benchmarks." }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_mcp_setup_guide",
+      "description": "Return copy-paste configuration and security checklist to connect a local macOS AI client (Claude Code, Claude Desktop, Codex, wsc CLI, or raw Unix socket) to WS Commander.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "client": {
+            "type": "string",
+            "enum": ["claude-code", "claude-desktop", "codex", "cli", "socket"],
+            "description": "Target client identifier."
+          }
+        },
+        "required": ["client"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

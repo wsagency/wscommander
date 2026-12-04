@@ -5,26 +5,95 @@ import { site } from '../data/site';
 interface Props {
   title: string;
   description: string;
+  markdownPath?: string;
+  extraJsonLd?: Record<string, unknown>[];
 }
 
-const { title, description } = Astro.props;
-const canonical = new URL(Astro.url.pathname, site.url).href;
+const { title, description, markdownPath, extraJsonLd = [] } = Astro.props;
+
+const pathname = Astro.url.pathname.length > 1 ? Astro.url.pathname.replace(/\/+$/, '') : '/';
+const resolvedMarkdownPath =
+  markdownPath !== undefined
+    ? markdownPath
+    : pathname === '/' || pathname === '/index.html'
+      ? '/index.md'
+      : `${pathname}.md`;
+
+const canonical = new URL(pathname, site.url).href;
 const ogImage = new URL('/icons/icon-metal.png', site.url).href;
+const orgId = `${site.url}/#organization`;
+const websiteId = `${site.url}/#website`;
+const appId = `${site.url}/#software`;
+
+const jsonLdGraph: Record<string, unknown>[] = [
+  {
+    '@type': 'Organization',
+    '@id': orgId,
+    name: site.agency.legal,
+    alternateName: site.agency.name,
+    url: site.agency.url,
+    logo: ogImage,
+    sameAs: [site.orgUrl, site.repo, site.agency.url, site.designSystem],
+    contactPoint: {
+      '@type': 'ContactPoint',
+      contactType: 'technical support',
+      email: site.agency.email,
+      url: `${site.url}/contact`,
+    },
+    address: {
+      '@type': 'PostalAddress',
+      streetAddress: site.agency.address.street,
+      addressLocality: site.agency.address.city,
+      postalCode: site.agency.address.postalCode,
+      addressCountry: site.agency.address.country,
+    },
+  },
+  {
+    '@type': 'WebSite',
+    '@id': websiteId,
+    name: site.name,
+    url: site.url,
+    description: site.description,
+    publisher: { '@id': orgId },
+  },
+  {
+    '@type': 'SoftwareApplication',
+    '@id': appId,
+    name: site.name,
+    description: site.description,
+    keywords: 'macOS dual-pane file manager, Swift AppKit file manager, MCP server file manager, Total Commander alternative macOS',
+    softwareVersion: site.versionLabel,
+    operatingSystem: `macOS ${site.minMacOS} or later`,
+    applicationCategory: 'UtilitiesApplication',
+    license: 'https://opensource.org/licenses/MIT',
+    downloadUrl: site.download,
+    url: site.url,
+    codeRepository: site.repo,
+    sameAs: [site.repo, site.designSystem],
+    featureList: [
+      'Classic Total Commander dual-pane workflow (F3-F8) with automatic hardware F1-F12 IOKit switching',
+      'Direct Darwin syscalls: getattrlistbulk, APFS clonefile, fcopyfile, Boyer-Moore-Horspool search',
+      'Built-in 30-tool local MCP server (wsc mcp) over owner-only Unix socket api.sock',
+      'Direct Copy (SMB) Source Mac to NAS offload over SSH',
+      'Parallel Run Now transfer queue with F2 background handoff',
+      'Smart App Uninstaller and Safe Cleaner',
+    ],
+    offers: {
+      '@type': 'Offer',
+      price: '0',
+      priceCurrency: 'USD',
+      availability: 'https://schema.org/InStock',
+      url: `${site.url}/pricing`,
+    },
+    author: { '@type': 'Person', name: site.creator.name, url: site.creator.url },
+    publisher: { '@id': orgId },
+  },
+  ...extraJsonLd,
+];
 
 const jsonLd = {
   '@context': 'https://schema.org',
-  '@type': 'SoftwareApplication',
-  name: site.name,
-  softwareVersion: site.versionLabel,
-  operatingSystem: `macOS ${site.minMacOS} or later`,
-  applicationCategory: 'UtilitiesApplication',
-  license: 'https://opensource.org/licenses/MIT',
-  downloadUrl: site.download,
-  url: site.url,
-  codeRepository: site.repo,
-  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
-  author: { '@type': 'Person', name: site.creator.name, url: site.creator.url },
-  publisher: { '@type': 'Organization', name: site.agency.legal, url: site.agency.url },
+  '@graph': jsonLdGraph,
 };
 ---
 
@@ -35,6 +104,7 @@ const jsonLd = {
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>{title}</title>
     <meta name="description" content={description} />
+    <meta name="keywords" content="macOS dual-pane file manager, Swift AppKit file manager, Total Commander alternative macOS, MCP server" />
     <link rel="canonical" href={canonical} />
     <meta name="theme-color" content="#07090d" />
     <meta name="color-scheme" content="dark light" />
@@ -51,6 +121,11 @@ const jsonLd = {
     <link rel="icon" type="image/png" sizes="64x64" href="/icons/favicon-64.png" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
     <link rel="sitemap" href="/sitemap.xml" />
+    {resolvedMarkdownPath && <link rel="alternate" type="text/markdown" href={resolvedMarkdownPath} />}
+    <link rel="ard" href="/.well-known/ard.json" type="application/json" />
+    <link rel="ai-catalog" href="/.well-known/ai-catalog.json" type="application/json" />
+    <link rel="describedby" href="/llms.txt" type="text/markdown" />
+    <link rel="api-catalog" href="/.well-known/api-catalog" type="application/linkset+json" />
 
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />

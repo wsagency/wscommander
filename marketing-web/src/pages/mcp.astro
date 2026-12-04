@@ -1,0 +1,161 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import { site, wscPath } from '../data/site';
+
+const readTools = [
+  'get_state',
+  'list_directory',
+  'get_selection',
+  'get_file_info',
+  'read_text_file',
+  'search_start',
+  'search_results',
+  'search_stop',
+  'checksum',
+  'compare_directories',
+  'list_operations',
+  'get_operation',
+  'list_commands',
+  'list_remote_profiles',
+];
+
+const viewTools = ['navigate_pane', 'activate_pane', 'select_entries', 'open_tab', 'close_tab', 'select_tab', 'run_command'];
+const changeTools = ['copy', 'move', 'rename', 'create_directory', 'pack', 'extract', 'trash', 'delete', 'control_operation'];
+---
+
+<Base
+  title="WS Commander MCP Server — Remote Docs MCP & Local 30-Tool wsc mcp"
+  description="Connect AI coding agents to WS Commander via our public Streamable HTTP Docs MCP server (wscommander.com/api/mcp) or the local 30-tool macOS stdio server (wsc mcp)."
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="mcp-page-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">Model Context Protocol (MCP)</p>
+          <h1 class="section-title" id="mcp-page-title">WS Commander MCP Server</h1>
+          <p class="section-lead">
+            Two complementary MCP surfaces: a public read-only Docs MCP server at <code>https://wscommander.com/api/mcp</code>{' '}
+            and an owner-only 30-tool local macOS desktop server (<code>wsc mcp</code>) over stdio + Unix domain socket.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="/api/mcp/server-card">View MCP Server Card</a>
+            <a class="btn" href="/.well-known/mcp.json">/.well-known/mcp.json</a>
+            <a class="btn btn-ghost" href="/mcp.md">/mcp.md</a>
+          </div>
+        </header>
+
+        <div class="grid-2">
+          <article class="card pad">
+            <h2>1. Public Remote Docs MCP (Streamable HTTP)</h2>
+            <p>
+              <strong>Endpoint:</strong> <code>https://wscommander.com/api/mcp</code> (no authentication needed).
+              Exposes three focused read-only tools and three MCP resources including interactive MCP App card{' '}
+              <code>ui://wscommander/release-card</code>:
+            </p>
+            <ul class="list">
+              <li><code>search_wscommander_docs</code> — Search documentation guides by keyword</li>
+              <li><code>get_release_manifest</code> — Latest macOS Universal ZIP, notarization status &amp; SHA-256</li>
+              <li><code>get_mcp_setup_guide</code> — Client configs for Claude Code, Claude Desktop, Codex, CLI, socket</li>
+            </ul>
+          </article>
+
+          <article class="card pad">
+            <h2>2. Local 30-Tool Desktop MCP (wsc mcp)</h2>
+            <p>
+              Enable <em>Settings &rsaquo; Automation</em> in WS Commander.app, then add the stdio bridge to Claude
+              Code, Claude Desktop, or Codex. Zero TCP ports are opened; calls route over <code>0600 api.sock</code>:
+            </p>
+            <pre class="code" tabindex="0"><code>{`# Claude Code
+claude mcp add --transport stdio --scope user ws-commander -- "${wscPath}" mcp
+
+# Codex CLI
+codex mcp add ws-commander -- "${wscPath}" mcp`}</code></pre>
+          </article>
+        </div>
+
+        <article class="card pad">
+          <h2>All 30 Local Desktop MCP Tools</h2>
+          <div class="grid-3">
+            <div>
+              <h3>14 Read-Only Tools</h3>
+              <ul class="tool-list">{readTools.map((t) => <li><code>{t}</code></li>)}</ul>
+            </div>
+            <div>
+              <h3>7 View-Only Tools</h3>
+              <ul class="tool-list">{viewTools.map((t) => <li><code>{t}</code></li>)}</ul>
+            </div>
+            <div>
+              <h3>9 File-Changing Tools</h3>
+              <ul class="tool-list">{changeTools.map((t) => <li><code>{t}</code></li>)}</ul>
+            </div>
+          </div>
+          <p class="muted">
+            Full JSON-RPC specification: <a href={site.automationDoc} rel="noopener">dev-docs/automation-api.md</a> ·
+            Query live via REST: <a href="/api/v1/tools">/api/v1/tools</a>.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 20px;
+  }
+  .grid-2 {
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  }
+  .grid-3 {
+    display: grid;
+    gap: 18px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 12px;
+    align-content: start;
+  }
+  .pad h2 {
+    font-size: 1.25rem;
+  }
+  .pad h3 {
+    font-size: 1rem;
+    margin-bottom: 8px;
+    color: var(--amber-text);
+  }
+  .pad p,
+  .list {
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+  .list {
+    padding-left: 20px;
+    display: grid;
+    gap: 8px;
+  }
+  .tool-list {
+    list-style: none;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .muted {
+    color: var(--text-muted);
+    font-size: 0.9rem;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 20px;
+  }
+</style>

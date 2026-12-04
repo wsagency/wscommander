@@ -1,4 +1,7 @@
-// Site-wide behaviour: theme, motion, tabs, copy buttons, scroll reveal.
+// Site-wide behaviour: theme, motion, tabs, copy buttons, scroll reveal, WebMCP.
+import { registerWebMcpTools } from './webmcp';
+
+registerWebMcpTools();
 
 const root = document.documentElement;
 root.classList.add('js');

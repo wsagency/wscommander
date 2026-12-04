@@ -4,12 +4,15 @@
 export const site = {
   name: 'WS Commander',
   url: 'https://wscommander.com',
+  description:
+    'Free, MIT-licensed native macOS dual-pane file manager built in pure Swift 5 and AppKit with Darwin syscalls, Direct SMB Copy offload, parallel transfer queue, and a built-in 30-tool MCP server.',
   version: '1.0.9',
   stage: 'Beta',
   versionLabel: '1.0.9 Beta',
   build: '10',
   minMacOS: '13.0',
   repo: 'https://github.com/wsagency/wscommander',
+  orgUrl: 'https://github.com/wsagency',
   issues: 'https://github.com/wsagency/wscommander/issues',
   newIssue: 'https://github.com/wsagency/wscommander/issues/new',
   releases: 'https://github.com/wsagency/wscommander/releases',
@@ -30,6 +33,12 @@ export const site = {
     url: 'https://ws.agency/',
     contact: 'https://ws.agency/contact',
     email: 'hello@ws.agency',
+    address: {
+      street: 'Markusevecka cesta 115',
+      city: 'Zagreb',
+      postalCode: 'HR-10000',
+      country: 'HR',
+    },
   },
 } as const;
 

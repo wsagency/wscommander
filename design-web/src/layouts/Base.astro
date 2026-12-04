@@ -6,11 +6,35 @@ import Footer from '../components/Footer.astro';
 interface Props {
   title: string;
   description: string;
+  markdownPath?: string;
 }
 
-const { title, description } = Astro.props;
-const canonical = new URL(Astro.url.pathname, Astro.site).href;
+const { title, description, markdownPath } = Astro.props;
+const pathname = Astro.url.pathname.length > 1 ? Astro.url.pathname.replace(/\/+$/, '') : '/';
+const resolvedMarkdownPath =
+  markdownPath !== undefined ? markdownPath : pathname === '/' || pathname === '/index.html' ? '/index.md' : '';
+
+const canonical = new URL(pathname, Astro.site).href;
 const ogImage = new URL('/icons/apple-touch-icon.png', Astro.site).href;
+
+const jsonLd = {
+  '@context': 'https://schema.org',
+  '@graph': [
+    {
+      '@type': 'WebSite',
+      '@id': 'https://design.wscommander.com/#website',
+      name: 'WS Commander Design System',
+      url: 'https://design.wscommander.com',
+      description,
+      publisher: {
+        '@type': 'Organization',
+        name: 'WEB solutions Ltd',
+        alternateName: 'WS Agency',
+        url: 'https://ws.agency/',
+      },
+    },
+  ],
+};
 ---
 
 <!doctype html>
@@ -42,6 +66,9 @@ const ogImage = new URL('/icons/apple-touch-icon.png', Astro.site).href;
     <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
     <link rel="icon" type="image/png" sizes="64x64" href="/icons/favicon-64.png" />
     <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="sitemap" href="/sitemap.xml" />
+    {resolvedMarkdownPath && <link rel="alternate" type="text/markdown" href={resolvedMarkdownPath} />}
+    <link rel="describedby" href="/llms.txt" type="text/markdown" />
 
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -57,6 +84,7 @@ const ogImage = new URL('/icons/apple-touch-icon.png', Astro.site).href;
     <meta property="og:url" content={canonical} />
     <meta property="og:image" content={ogImage} />
     <meta name="twitter:card" content="summary" />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
   </head>
   <body>
     <a class="skip-link" href="#main">Skip to main content</a>

@@ -1,0 +1,39 @@
+{
+  "name": "WS Commander Docs Agent",
+  "description": "Official agent interface for WS Commander — retrieve latest notarized macOS release & SHA-256 checksums, Apple Silicon benchmarks, and wsc mcp configuration guides.",
+  "url": "https://wscommander.com",
+  "version": "1.0.9",
+  "provider": {
+    "organization": "WEB solutions Ltd (WS Agency)",
+    "url": "https://ws.agency/"
+  },
+  "documentationUrl": "https://wscommander.com/docs",
+  "capabilities": {
+    "streaming": true,
+    "pushNotifications": false
+  },
+  "defaultInputModes": ["text/plain", "application/json"],
+  "defaultOutputModes": ["application/json", "text/markdown"],
+  "endpoints": {
+    "mcp": "https://wscommander.com/api/mcp",
+    "nlweb": "https://wscommander.com/ask",
+    "openapi": "https://wscommander.com/openapi.json"
+  },
+  "skills": [
+    {
+      "id": "get_release_manifest",
+      "name": "get_release_manifest",
+      "description": "Retrieve latest WS Commander macOS version, Universal notarized ZIP download URL, and SHA-256 verification checksum."
+    },
+    {
+      "id": "search_wscommander_docs",
+      "name": "search_wscommander_docs",
+      "description": "Search WS Commander features, wsc CLI reference, Darwin benchmarks, Direct SMB Copy, and local socket security."
+    },
+    {
+      "id": "get_mcp_setup_guide",
+      "name": "get_mcp_setup_guide",
+      "description": "Generate copy-paste configuration to connect Claude Code, Claude Desktop, or Codex to the local 30-tool wsc mcp server."
+    }
+  ]
+}

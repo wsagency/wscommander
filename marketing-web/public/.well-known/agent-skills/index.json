@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
+  "skills": [
+    {
+      "name": "wscommander",
+      "type": "skill-md",
+      "description": "Install, verify, and drive WS Commander on macOS using its notarized Universal Binary release, wsc CLI, public Docs MCP, and local 30-tool wsc mcp server.",
+      "url": "/.well-known/agent-skills/wscommander/SKILL.md",
+      "digest": "sha256:f49645a8f4c1682baa3c646698c3033a1563692417fbaa49dbb7df012b2fee17"
+    }
+  ]
+}

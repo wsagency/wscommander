@@ -1,0 +1,14 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "ws-commander-docs": {
+      "type": "streamable-http",
+      "url": "https://wscommander.com/api/mcp"
+    },
+    "ws-commander": {
+      "type": "stdio",
+      "command": "/Applications/WS Commander.app/Contents/Resources/bin/wsc",
+      "args": ["mcp"]
+    }
+  }
+}

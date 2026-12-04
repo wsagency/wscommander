@@ -1,0 +1,9 @@
+# WS Commander Design System
+
+> Official Obsidian & Glass (dark) and Brushed Alabaster (light) design system, CSS custom properties, typography rules, glass/motion system, and WCAG 2.2 AA accessibility reference for WS Commander.
+
+## Resources
+
+- [Design System Home (Markdown)](https://design.wscommander.com/index.md): Foundations, color contrast matrix, Inter / Manrope / JetBrains Mono scales, Liquid Glass, motion pause controls, icons, components, and WCAG 2.2 AA rules
+- [Design Tokens CSS (/tokens.css)](https://design.wscommander.com/tokens.css): Raw stylesheet defining light/dark custom properties (`--canvas`, `--surface-*`, `--amber`, `--cobalt`, `--radius-*`, `--dur-*`)
+- [WS Commander Main Site (llms.txt)](https://wscommander.com/llms.txt): Product download, benchmarks, REST API, and MCP server documentation

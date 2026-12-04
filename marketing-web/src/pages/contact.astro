@@ -1,0 +1,112 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import { site } from '../data/site';
+---
+
+<Base
+  title="Contact WS Commander & WEB solutions Ltd (WS Agency)"
+  description="Official support email, GitHub issue tracker, security vulnerability disclosure, and registered business details for WS Commander."
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="contact-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">Contact &amp; support</p>
+          <h1 class="section-title" id="contact-title">Reach the WS Commander maintainers.</h1>
+          <p class="section-lead">
+            Bug reports, feature proposals, security disclosures, and custom macOS or AI agent consulting inquiries go
+            straight to Kristijan Lukačin and the WEB solutions Ltd (WS Agency) engineering team.
+          </p>
+        </header>
+
+        <div class="grid-2">
+          <article class="card pad">
+            <h2>Technical Support &amp; Inquiries</h2>
+            <p>
+              For general support, notarization questions, partnership inquiries, or custom AI workflow and native
+              macOS engineering work, reach us directly by email or through the WS Agency contact page.
+            </p>
+            <ul class="list">
+              <li><strong>Direct Email:</strong> <a href={`mailto:${site.agency.email}`}>{site.agency.email}</a></li>
+              <li><strong>Agency Website:</strong> <a href={site.agency.contact} rel="noopener">{site.agency.contact}</a></li>
+              <li><strong>Maintainer:</strong> <a href={site.creator.url} rel="noopener">{site.creator.name} ({site.creator.handle})</a></li>
+              <li><strong>GitHub Organization:</strong> <a href={site.orgUrl} rel="noopener">{site.orgUrl}</a></li>
+            </ul>
+            <div class="actions">
+              <a class="btn btn-primary" href={`mailto:${site.agency.email}`}>Email {site.agency.email}</a>
+              <a class="btn" href={site.agency.contact} rel="noopener">WS Agency Contact</a>
+            </div>
+          </article>
+
+          <article class="card pad">
+            <h2>Bug Reports &amp; Security Disclosure</h2>
+            <p>
+              Please report reproducible macOS bugs, keyboard/VoiceOver issues, transfer edge cases, and documentation
+              gaps on our public GitHub Issues tracker so everyone benefits from fixes.
+            </p>
+            <p>
+              If you discover a security concern affecting the local Automation socket, archive extraction, SMB Direct
+              Copy, or macOS privilege boundaries, please email <a href={`mailto:${site.agency.email}`}>{site.agency.email}</a>{' '}
+              with steps to reproduce before opening a public issue.
+            </p>
+            <div class="actions">
+              <a class="btn btn-primary" href={site.newIssue} rel="noopener">Open a GitHub Issue</a>
+              <a class="btn" href={site.issues} rel="noopener">Browse Existing Issues</a>
+            </div>
+          </article>
+        </div>
+
+        <article class="card pad">
+          <h2>Registered Publisher Address</h2>
+          <p>
+            <strong>{site.agency.legal}</strong> ({site.agency.name})<br />
+            {site.agency.address.street}, {site.agency.address.postalCode} {site.agency.address.city}, Croatia
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 20px;
+  }
+  .grid-2 {
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 12px;
+  }
+  .pad h2 {
+    font-size: 1.25rem;
+  }
+  .pad p,
+  .list {
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+  .list {
+    list-style: none;
+    display: grid;
+    gap: 8px;
+  }
+  .list strong {
+    color: var(--text-primary);
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 6px;
+  }
+</style>

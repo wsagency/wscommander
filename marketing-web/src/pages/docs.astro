@@ -1,0 +1,165 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import { site, wscPath } from '../data/site';
+
+const howToJsonLd = {
+  '@type': 'HowTo',
+  name: 'Install WS Commander and connect wsc mcp',
+  description: 'Download the Apple-notarized macOS archive, verify SHA-256, and enable local MCP automation.',
+  step: [
+    {
+      '@type': 'HowToStep',
+      name: 'Download and verify SHA-256',
+      text: `Download ${site.downloadFile} and run shasum -a 256 to confirm ${site.sha256}.`,
+    },
+    {
+      '@type': 'HowToStep',
+      name: 'Copy WS Commander.app and check Gatekeeper',
+      text: 'Drag WS Commander.app to /Applications and verify Notarized Developer ID with spctl -a -vv.',
+    },
+    {
+      '@type': 'HowToStep',
+      name: 'Enable Automation & register wsc mcp',
+      text: `Enable Settings -> Automation and register "${wscPath}" mcp in Claude Code, Claude Desktop, or Codex.`,
+    },
+  ],
+};
+---
+
+<Base
+  title="WS Commander API & Documentation — CLI, REST, OpenAPI & MCP"
+  description="Complete technical documentation for WS Commander: macOS install & SHA-256 verification, wsc CLI, local 30-tool MCP server, public read-only REST API, and OpenAPI 3.1."
+  extraJsonLd={[howToJsonLd]}
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="docs-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">Documentation &amp; API reference</p>
+          <h1 class="section-title" id="docs-title">WS Commander API &amp; Documentation</h1>
+          <p class="section-lead">
+            Human-readable docs and machine-readable references for WS Commander v{site.version} {site.stage} — also
+            available as <a href="/llms.txt">/llms.txt</a>, <a href="/llms-full.txt">/llms-full.txt</a>,{' '}
+            <a href="/docs/llms.txt">/docs/llms.txt</a>, and <a href="/docs.md">/docs.md</a>.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="/developers">Developer Portal &amp; Sandbox</a>
+            <a class="btn" href="/openapi.json">OpenAPI 3.1 JSON</a>
+            <a class="btn" href="/mcp">MCP Server Guide</a>
+          </div>
+        </header>
+
+        <article class="card pad" id="install">
+          <h2>1. Installation, Apple Notarization &amp; Checksum Verification</h2>
+          <p>
+            WS Commander distributes a signed Universal Binary (<code>arm64</code> + <code>x86_64</code>) for macOS{' '}
+            {site.minMacOS} or later, tested through macOS 27.2. Verify the download before moving it to{' '}
+            <code>/Applications</code>:
+          </p>
+          <pre class="code" tabindex="0"><code>{`curl -LO "${site.download}"
+shasum -a 256 "${site.downloadFile}"
+# Expected: ${site.sha256}
+
+unzip -q "${site.downloadFile}"
+mv "WS Commander.app" /Applications/
+spctl -a -vv "/Applications/WS Commander.app"`}</code></pre>
+        </article>
+
+        <article class="card pad" id="cli">
+          <h2>2. Command Line Tool (wsc) &amp; MCP Bridge</h2>
+          <p>
+            The <code>wsc</code> binary ships directly inside the app bundle. Link it into your <code>PATH</code> once
+            to launch dual-pane windows, open tabs, inspect versions, or spawn the stdio MCP bridge:
+          </p>
+          <pre class="code" tabindex="0"><code>{`sudo mkdir -p /usr/local/bin
+ln -sf "${wscPath}" /usr/local/bin/wsc
+
+wsc .                  # Open working directory in active pane
+wsc ~/left ~/right     # Set left and right pane paths
+wsc -t ~/Downloads     # Open path in a new tab
+wsc mcp                # Start 30-tool local MCP server over stdio`}</code></pre>
+        </article>
+
+        <article class="card pad" id="rest-api">
+          <h2>3. Public Read-Only REST API (/api/v1/*)</h2>
+          <p>
+            <code>https://wscommander.com/api/v1/*</code> is open with zero API key or account friction so AI agents and
+            scripts can query verified release metadata, benchmarks, and setup configs cleanly. See{' '}
+            <a href="/openapi.json">/openapi.json</a> and <a href="/.well-known/api-catalog">/.well-known/api-catalog</a>.
+          </p>
+          <ul class="endpoints">
+            <li><code>GET /api/v1/release</code> — Latest version, notarized ZIP URL, SHA-256, and platform requirements</li>
+            <li><code>GET /api/v1/benchmarks?category=all&amp;limit=10</code> — Paginated Apple Silicon benchmarks</li>
+            <li><code>GET /api/v1/tools?group=all&amp;q=...</code> — Paginated 30 local <code>wsc mcp</code> tools</li>
+            <li><code>GET /api/v1/docs?q=...</code> — Search documentation topics</li>
+            <li><code>GET /api/v1/docs/{'{slug}'}</code> — Fetch a single documentation topic by slug</li>
+            <li><code>GET /api/v1/setup/{'{client}'}</code> — Client snippet for <code>claude-code</code>, <code>claude-desktop</code>, <code>codex</code>, <code>cli</code>, or <code>socket</code></li>
+            <li><code>POST /ask</code> &amp; <code>GET /ask?query=...</code> — NLWeb v0.55 search (JSON or SSE streaming)</li>
+            <li><code>POST /api/mcp</code> — Streamable HTTP Docs MCP server (<a href="/api/mcp/server-card">server-card</a>)</li>
+          </ul>
+        </article>
+
+        <article class="card pad" id="errors">
+          <h2>4. Authentication, Versioning, Rate Limits &amp; Error Model</h2>
+          <p>
+            <strong>Authentication:</strong> None required for public read endpoints, Docs MCP (<code>/api/mcp</code>),
+            or NLWeb (<code>/ask</code>). Local macOS automation (<code>wsc mcp</code>) authenticates strictly via
+            OS file ownership on Unix domain socket <code>0600 api.sock</code>.
+          </p>
+          <p>
+            <strong>Versioning &amp; Deprecation:</strong> Breaking REST changes increment the path major version
+            (<code>/api/v2/</code>). All responses include <code>API-Version: 2026-12-04</code>, plus RFC{' '}
+            <code>RateLimit-Limit</code>, <code>RateLimit-Remaining</code>, <code>RateLimit-Reset</code> headers. Deprecated
+            routes emit <code>Deprecation</code> and <code>Sunset</code> headers at least 90 days before removal.
+          </p>
+          <p>
+            <strong>Errors (RFC 9457):</strong> 4xx and 5xx API failures return{' '}
+            <code>application/problem+json</code> carrying <code>type</code>, <code>title</code>, <code>status</code>,{' '}
+            <code>code</code>, <code>detail</code>, and a corrective <code>hint</code>.
+          </p>
+          <p>
+            Repository agent rules &amp; plugin manifest:{' '}
+            <a href={`${site.repo}/blob/main/AGENTS.md`} rel="noopener">AGENTS.md</a> ·{' '}
+            <a href={`${site.repo}/blob/main/CLAUDE.md`} rel="noopener">CLAUDE.md</a> ·{' '}
+            <a href={`${site.repo}/blob/main/plugin.json`} rel="noopener">plugin.json</a>.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 20px;
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 12px;
+  }
+  .pad h2 {
+    font-size: 1.28rem;
+  }
+  .pad p,
+  .endpoints {
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+  .endpoints {
+    padding-left: 20px;
+    display: grid;
+    gap: 8px;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 20px;
+  }
+</style>

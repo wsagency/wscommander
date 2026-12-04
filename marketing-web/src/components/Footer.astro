@@ -16,18 +16,28 @@ const year = 2026;
         Developed by <a href={site.creator.url} rel="noopener">{site.creator.name} ({site.creator.handle})</a>
       </p>
       <p>
-        Public beta · MIT open source · <a href={site.repo} rel="noopener">github.com/wsagency/wscommander</a>
+        Public beta · MIT open source · <a href={site.repo} rel="noopener">github.com/wsagency/wscommander</a> ·{' '}
+        <a href={site.orgUrl} rel="noopener">@wsagency</a>
       </p>
       <p class="legal num">© {year} {site.creator.name} ({site.agency.legal} / {site.agency.name}). Free software under the MIT License.</p>
     </div>
 
-    <nav class="col" aria-label="Product and community">
+    <nav class="col" aria-label="Product, docs and trust">
       <ul class="links">
-        <li><a href="#features">Features</a></li>
-        <li><a href="#compare">Compare</a></li>
-        <li><a href="#benchmarks">Benchmarks</a></li>
+        <li><a href="/#features">Features</a></li>
+        <li><a href="/#compare">Compare</a></li>
+        <li><a href="/#benchmarks">Benchmarks</a></li>
+        <li><a href="/#faq">FAQ</a></li>
+        <li><a href="/docs">API &amp; Docs</a></li>
+        <li><a href="/developers">Developers</a></li>
+        <li><a href="/mcp">MCP Server</a></li>
+        <li><a href="/pricing">Pricing ($0 MIT)</a></li>
+        <li><a href="/about">About</a></li>
+        <li><a href="/contact">Contact</a></li>
+        <li><a href="/privacy">Privacy</a></li>
+        <li><a href="/llms.txt">llms.txt</a></li>
+        <li><a href="/openapi.json">OpenAPI 3.1</a></li>
         <li><a href={site.releases} rel="noopener">Releases</a></li>
-        <li><a href={site.issues} rel="noopener">Issues</a></li>
         <li><a href={site.designSystem} rel="noopener">Design System</a></li>
         <li><a href={site.license} rel="noopener">MIT License</a></li>
       </ul>

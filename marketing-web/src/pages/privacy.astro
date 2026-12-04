@@ -1,0 +1,90 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import { site } from '../data/site';
+---
+
+<Base
+  title="Privacy Policy — WS Commander macOS App & wscommander.com"
+  description="WS Commander collects zero application telemetry or analytics, opens zero network ports, and sets no tracking cookies on wscommander.com."
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="privacy-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">Privacy policy</p>
+          <h1 class="section-title" id="privacy-title">Zero telemetry in the app. Zero trackers on the web.</h1>
+          <p class="section-lead">
+            Effective December 4, 2026 · Applies to the native WS Commander macOS application and{' '}
+            <code>wscommander.com</code> operated by {site.agency.legal} ({site.agency.name}).
+          </p>
+        </header>
+
+        <article class="card pad">
+          <h2>1. WS Commander macOS Application</h2>
+          <p>
+            WS Commander runs locally on your Mac with zero telemetry, zero analytics SDKs, zero crash phone-home
+            beacons, and zero mandatory accounts. Your filenames, directory listings, search queries, archives, and
+            remote server profiles never leave your machine.
+          </p>
+          <p>
+            Optional SFTP/FTP credentials are stored in your local macOS Keychain and are never exposed over the local
+            Automation API or <code>wsc mcp</code>.
+          </p>
+          <p>
+            When you explicitly enable the optional local Automation API in <em>Settings &rsaquo; Automation</em>,
+            WS Commander opens a mode-<code>0600</code> Unix domain socket inside a mode-<code>0700</code> folder on
+            your Mac (<code>~/Library/Application Support/Wscommander/ipc/api.sock</code>) with no TCP/network listener
+            and records local audit logs strictly on your own disk in <code>automation-audit.jsonl</code>.
+          </p>
+        </article>
+
+        <article class="card pad">
+          <h2>2. wscommander.com Website &amp; Public Read-Only APIs</h2>
+          <p>
+            This static website and its public read-only documentation APIs (<code>/api/v1/*</code>,{' '}
+            <code>/api/mcp</code>, and <code>/ask</code>) set no advertising cookies, use no third-party behavioral
+            analytics scripts, and store no user accounts or personal query history. Theme and motion preferences stay
+            strictly inside your browser’s <code>localStorage</code>.
+          </p>
+          <p>
+            Traffic is routed via Cloudflare Workers &amp; Assets to serve static HTML, Markdown alternates, and public
+            documentation JSON. Standard transient edge network metadata (such as IP rate-limiting headers) may be
+            processed briefly by Cloudflare solely to deliver content and prevent abuse.
+          </p>
+        </article>
+
+        <article class="card pad">
+          <h2>3. Contact &amp; Data Rights</h2>
+          <p>
+            If you email <a href={`mailto:${site.agency.email}`}>{site.agency.email}</a>, we use your message only to
+            respond to your request. Questions regarding this privacy policy may be addressed to {site.agency.legal},{' '}
+            {site.agency.address.street}, {site.agency.address.postalCode} {site.agency.address.city}, Croatia.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 20px;
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 12px;
+  }
+  .pad h2 {
+    font-size: 1.25rem;
+  }
+  .pad p {
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+</style>

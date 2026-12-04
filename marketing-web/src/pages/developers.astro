@@ -1,0 +1,122 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import { wscPath } from '../data/site';
+---
+
+<Base
+  title="WS Commander Developer Portal — REST API, OpenAPI 3.1, MCP & NLWeb"
+  description="Zero-auth developer sandbox, OpenAPI 3.1 specification, Streamable HTTP Docs MCP server, NLWeb v0.55 search, and WebMCP documentation for WS Commander."
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="dev-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">Developer portal &amp; zero-auth sandbox</p>
+          <h1 class="section-title" id="dev-title">WS Commander Developer Portal</h1>
+          <p class="section-lead">
+            Query live release manifests, benchmarks, client setup configs, Docs MCP tools, and NLWeb search directly
+            over HTTPS with zero API keys or sign-up required.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="/openapi.json">OpenAPI 3.1 Spec</a>
+            <a class="btn" href="/.well-known/ard.json">ARD Catalog (JSON)</a>
+            <a class="btn" href="/.well-known/api-catalog">API Catalog (RFC 9727)</a>
+            <a class="btn btn-ghost" href="/developers.md">/developers.md</a>
+          </div>
+        </header>
+
+        <div class="grid-2">
+          <article class="card pad">
+            <h2>Quickstart: Open Read-Only Sandbox</h2>
+            <p>
+              Every <code>/api/v1/*</code> endpoint, <code>POST /ask</code>, and <code>POST /api/mcp</code> works
+              immediately in read-only sandbox mode without credentials or billing setup:
+            </p>
+            <pre class="code" tabindex="0"><code>{`# 1. Fetch release & SHA-256 manifest
+curl -sS https://wscommander.com/api/v1/release
+
+# 2. Paginate Apple Silicon benchmarks
+curl -sS "https://wscommander.com/api/v1/benchmarks?category=search&limit=3"
+
+# 3. Query NLWeb v0.55 (or pass prefer.streaming: true)
+curl -sS -X POST https://wscommander.com/ask \\
+  -H "Content-Type: application/json" \\
+  -d '{"query":{"text":"How do I verify SHA-256 and setup wsc mcp?"}}'`}</code></pre>
+          </article>
+
+          <article class="card pad">
+            <h2>Remote Docs MCP &amp; WebMCP</h2>
+            <p>
+              Connect MCP clients to <code>https://wscommander.com/api/mcp</code> (Streamable HTTP) or verify our
+              server card at <code>/.well-known/mcp/server-card.json</code>:
+            </p>
+            <pre class="code" tabindex="0"><code>{`curl -sS -X POST https://wscommander.com/api/mcp \\
+  -H "Content-Type: application/json" \\
+  -H "Accept: application/json, text/event-stream" \\
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'`}</code></pre>
+            <p>
+              Inside supported browsers (Chrome WebMCP / ChatGPT Desktop), every <code>wscommander.com</code> page
+              also registers 5 read-only <code>document.modelContext.registerTool()</code> functions:{' '}
+              <code>get_latest_release</code>, <code>search_wscommander_docs</code>, <code>get_benchmarks</code>,{' '}
+              <code>get_mcp_setup_config</code>, and <code>list_local_mcp_tools</code>.
+            </p>
+          </article>
+        </div>
+
+        <article class="card pad">
+          <h2>Machine-Readable Discovery Index</h2>
+          <ul class="manifest-list">
+            <li><strong>Agentic Resource Discovery (ARD):</strong> <a href="/.well-known/ard.json">/.well-known/ard.json</a></li>
+            <li><strong>AI Catalog Standard v1.0:</strong> <a href="/.well-known/ai-catalog.json">/.well-known/ai-catalog.json</a></li>
+            <li><strong>Agent Skills v0.2.0:</strong> <a href="/.well-known/agent-skills/index.json">/.well-known/agent-skills/index.json</a></li>
+            <li><strong>A2A Agent Card:</strong> <a href="/.well-known/agent-card.json">/.well-known/agent-card.json</a></li>
+            <li><strong>MCP Server Card:</strong> <a href="/api/mcp/server-card">/api/mcp/server-card</a></li>
+            <li><strong>llms.txt &amp; Full Reference:</strong> <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a> · <a href="/agents.md">/agents.md</a></li>
+            <li><strong>Local Desktop Bridge:</strong> <code>{wscPath} mcp</code> (<a href="/mcp">full local MCP docs</a>)</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 20px;
+  }
+  .grid-2 {
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 12px;
+    align-content: start;
+  }
+  .pad h2 {
+    font-size: 1.25rem;
+  }
+  .pad p,
+  .manifest-list {
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+  .manifest-list {
+    padding-left: 20px;
+    display: grid;
+    gap: 8px;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 20px;
+  }
+</style>

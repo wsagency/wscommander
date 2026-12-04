@@ -1,0 +1,125 @@
+---
+import Base from '../layouts/Base.astro';
+import Navbar from '../components/Navbar.astro';
+import Footer from '../components/Footer.astro';
+import { site } from '../data/site';
+
+const pricingSchema = {
+  '@type': 'Product',
+  name: `${site.name} for macOS`,
+  description: site.description,
+  brand: { '@type': 'Brand', name: site.agency.name },
+  offers: {
+    '@type': 'Offer',
+    price: '0',
+    priceCurrency: 'USD',
+    availability: 'https://schema.org/InStock',
+    url: `${site.url}/pricing`,
+    priceValidUntil: '2030-12-31',
+  },
+};
+---
+
+<Base
+  title="Pricing — Free ($0 USD) & MIT Open Source | WS Commander"
+  description="WS Commander is 100% free ($0 USD forever) under the MIT License with every capability unlocked, no subscriptions, and no API keys required."
+  extraJsonLd={[pricingSchema]}
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="pricing-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">Transparent pricing</p>
+          <h1 class="section-title" id="pricing-title">$0 USD forever. Open source under MIT.</h1>
+          <p class="section-lead">
+            No Pro paywall, no annual license key, no time-limited trial, and no sign-up required for either humans or
+            AI agents.
+          </p>
+        </header>
+
+        <div class="grid-2">
+          <article class="card pad featured">
+            <span class="chip">macOS App · v{site.version} {site.stage}</span>
+            <h2>WS Commander Desktop &amp; CLI ($0 USD)</h2>
+            <p class="price num">$0 <span>MIT License</span></p>
+            <ul class="list">
+              <li>Dual-pane Swift 5 + AppKit commander for macOS {site.minMacOS}+ (Universal arm64 + x86_64)</li>
+              <li>Developer ID signed &amp; Apple notarized builds with verified SHA-256 checksums</li>
+              <li>Parallel <em>Run Now</em> queue, APFS <code>clonefile</code>, and Direct SMB Copy SSH offload</li>
+              <li>Built-in 30-tool local MCP server (<code>wsc mcp</code>) and <code>wsc</code> CLI</li>
+              <li>Smart App Uninstaller, Safe Cleaner, 9 hash algorithms (BLAKE3, SHA3-512), native archive edits</li>
+            </ul>
+            <div class="actions">
+              <a class="btn btn-primary" href={site.download}>Download v{site.version} {site.stage}</a>
+              <a class="btn btn-ghost" href="/pricing.md">View /pricing.md</a>
+            </div>
+          </article>
+
+          <article class="card pad">
+            <span class="chip">Public API &amp; Docs MCP</span>
+            <h2>Developer Sandbox &amp; Docs ($0 USD · No API Key)</h2>
+            <p class="price num">$0 <span>Open Read Access</span></p>
+            <ul class="list">
+              <li>Zero-auth REST API at <code>/api/v1/*</code> with OpenAPI 3.1 schema (<code>/openapi.json</code>)</li>
+              <li>Streamable HTTP Docs MCP server at <code>/api/mcp</code> and NLWeb search at <code>/ask</code></li>
+              <li>In-browser WebMCP tools via <code>document.modelContext.registerTool()</code></li>
+              <li>Optional custom macOS engineering or enterprise AI automation available separately via <a href={site.agency.contact} rel="noopener">WS Agency</a></li>
+            </ul>
+            <div class="actions">
+              <a class="btn" href="/developers">Open Developer Portal</a>
+              <a class="btn btn-ghost" href="/contact">Custom Consulting</a>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 20px;
+  }
+  .grid-2 {
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 14px;
+    align-content: start;
+  }
+  .featured {
+    border-color: color-mix(in srgb, var(--amber) 45%, var(--hairline));
+    background: radial-gradient(70% 60% at 100% 0%, var(--amber-soft), transparent 65%), var(--surface-1);
+  }
+  .price {
+    font-family: var(--font-display);
+    font-size: 2.4rem;
+    font-weight: 800;
+    line-height: 1.1;
+  }
+  .price span {
+    font-size: 0.95rem;
+    font-weight: 600;
+    color: var(--amber-text);
+    margin-left: 8px;
+  }
+  .list {
+    padding-left: 20px;
+    display: grid;
+    gap: 8px;
+    color: var(--text-secondary);
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 6px;
+  }
+</style>
