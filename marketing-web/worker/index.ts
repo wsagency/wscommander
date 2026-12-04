@@ -45,6 +45,8 @@ const MARKDOWN_ASSET_PATHS = new Set([
   '/llms.txt',
   '/llms-full.txt',
   '/docs/llms.txt',
+  '/developers/llms.txt',
+  '/mcp/llms.txt',
   '/agents.md',
   '/.well-known/agent-skills/wscommander/SKILL.md',
 ]);

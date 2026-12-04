@@ -1,0 +1,8 @@
+# WS Commander — MCP Server Index
+
+> Section index for WS Commander's public Streamable HTTP Docs MCP server (`https://wscommander.com/api/mcp`) and the local 30-tool macOS stdio bridge (`wsc mcp`).
+
+- [MCP Server Guide (Markdown)](/mcp.md): Client setup snippets (Claude Code, Claude Desktop, Codex), socket security, and all 30 local tools
+- [Docs MCP Server Card](/api/mcp/server-card): Standardized MCP server card (`com.wscommander/docs`)
+- [Well-Known MCP Manifest](/.well-known/mcp.json): Tool declarations and Streamable HTTP endpoint
+- [Local Tools Catalog](/api/v1/tools): Live JSON listing of read, view, and change desktop tools

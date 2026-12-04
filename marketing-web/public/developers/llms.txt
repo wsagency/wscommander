@@ -1,0 +1,9 @@
+# WS Commander — Developer Portal Index
+
+> Section index for WS Commander's zero-auth REST API (`/api/v1/*`), OpenAPI 3.1 specification, NLWeb v0.55 search (`/ask`), and in-browser WebMCP tools.
+
+- [Developer Portal (Markdown)](/developers.md): Live curl examples, WebMCP tool list, and discovery endpoints
+- [OpenAPI 3.1 Specification](/openapi.json): Typed JSON schemas, cursor pagination, and RFC 9457 error model
+- [RFC 9727 API Catalog](/.well-known/api-catalog): Machine-readable API linkset
+- [Release Endpoint](/api/v1/release): Current macOS release, notarized ZIP URL, and SHA-256 checksum
+- [NLWeb Search Endpoint](/ask): Semantic documentation query (`POST /ask` / `GET /ask`)
