@@ -330,23 +330,104 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
         let excludeMatcher = FileNamePattern.Matcher(patterns: excludePatterns)
         let nameRegex = try criteria.makeNameRegex()
         let contentRegex = try criteria.makeContentRegex()
+        let fastScanner = criteria.content.flatMap { SearchStreamScanner(contentCriteria: $0) }
+        let childBatchSize = SearchParallel.width * 4
 
-        func visit(_ url: URL, depth: Int) throws {
+        func metadataMatches(name: String, info: stat, isLink: Bool) -> Bool {
+            criteria.metadataMatches(
+                name: name,
+                size: UInt64(max(info.st_size, 0)),
+                modifiedAt: Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000),
+                isHidden: name.hasPrefix(".") || (info.st_flags & UInt32(UF_HIDDEN)) != 0,
+                isSymbolicLink: isLink,
+                isDirectory: info.st_mode & S_IFMT == S_IFDIR,
+                isExecutable: (info.st_mode & 0o111) != 0,
+                now: now,
+                calendar: calendar,
+                nameRegex: nameRegex,
+                includeMatcher: includeMatcher,
+                excludeMatcher: excludeMatcher
+            )
+        }
+
+        /// Lists a directory with `getattrlistbulk`, falling back to FileManager (and its error) on failure.
+        func listChildren(of url: URL) throws -> [SearchChild]? {
+            var children: [SearchChild]
+            do {
+                children = try SearchBulkDirectory.entries(atPath: url.path).map { entry in
+                    if entry.isRegularFile {
+                        return SearchChild(name: entry.name, url: url.appendingPathComponent(entry.name, isDirectory: false),
+                                           info: entry.regularFileStat)
+                    }
+                    let childURL = entry.isDirectory
+                        ? url.appendingPathComponent(entry.name, isDirectory: true)
+                        : url.appendingPathComponent(entry.name)
+                    return SearchChild(name: entry.name, url: childURL, info: nil)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                do {
+                    children = try FileManager.default.contentsOfDirectory(atPath: url.path).map {
+                        SearchChild(name: $0, url: url.appendingPathComponent($0), info: nil)
+                    }
+                } catch {
+                    inaccessible.append(url)
+                    issues.append(SearchWalkIssue(url: url, message: error.localizedDescription))
+                    return nil
+                }
+            }
+            children.sort { $0.name < $1.name }
+            return children
+        }
+
+        /// Evaluates content criteria for listed regular files in parallel; results are consumed in walk order.
+        func precomputeContent(_ batch: ArraySlice<SearchChild>) -> [Result<Bool, Error>?] {
+            var results = [Result<Bool, Error>?](repeating: nil, count: batch.count)
+            guard let content = criteria.content, SearchParallel.width > 1 else { return results }
+            var candidates: [(offset: Int, url: URL)] = []
+            for (offset, child) in batch.enumerated() {
+                guard let info = child.info else { continue }
+                if criteria.searchArchives && (info.st_size >= 32_774 || ArchiveFormat.hasBuiltInArchiveFilename(child.url)
+                    || ArchiveBackendRegistry.shared.matchesFilename(child.url)) { continue }
+                guard metadataMatches(name: child.name, info: info, isLink: false) else { continue }
+                candidates.append((offset, child.url))
+            }
+            guard candidates.count > 1 else { return results }
+            let computed = SearchCancellation.withCheck { checkCancellation in
+                SearchParallel.map(count: candidates.count) { index in
+                    Result {
+                        try criteria.contentMatches(candidates[index].url, criteria: content, regex: contentRegex,
+                                                    fastScanner: fastScanner, checkCancellation: checkCancellation)
+                    }
+                }
+            }
+            for (candidate, result) in zip(candidates, computed) { results[candidate.offset] = result }
+            return results
+        }
+
+        func visit(_ url: URL, depth: Int, listedInfo: stat? = nil, precomputedContent: Result<Bool, Error>? = nil) throws {
             try Task.checkCancellation()
             guard !reachedMatchLimit else { return }
             let path = url.standardizedFileURL.path
             guard seen.insert(path).inserted else { return }
-            var linkInfo = stat()
-            guard lstat(url.path, &linkInfo) == 0 else { return }
-            let isLink = (linkInfo.st_mode & S_IFMT) == S_IFLNK
-            if isLink && !criteria.followSymlinks {
-                try process(url, info: linkInfo, isLink: true, depth: depth)
-                return
-            }
             var info = stat()
-            if stat(url.path, &info) != 0 {
-                issues.append(SearchWalkIssue(url: url, message: String(cString: strerror(errno))))
-                return
+            var isLink = false
+            if let listedInfo {
+                // Regular files listed by getattrlistbulk already carry lstat/stat-equivalent metadata.
+                info = listedInfo
+            } else {
+                var linkInfo = stat()
+                guard lstat(url.path, &linkInfo) == 0 else { return }
+                isLink = (linkInfo.st_mode & S_IFMT) == S_IFLNK
+                if isLink && !criteria.followSymlinks {
+                    try process(url, info: linkInfo, isLink: true, depth: depth)
+                    return
+                }
+                if stat(url.path, &info) != 0 {
+                    issues.append(SearchWalkIssue(url: url, message: String(cString: strerror(errno))))
+                    return
+                }
             }
             let mode = info.st_mode & S_IFMT
             let archiveCandidate = mode == S_IFREG && criteria.searchArchives && !isLink
@@ -370,23 +451,25 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 visited += 1
                 progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: url))
             } else {
-                try process(url, info: info, isLink: isLink, depth: depth)
+                try process(url, info: info, isLink: isLink, depth: depth, precomputedContent: precomputedContent)
             }
             if reachedMatchLimit { return }
             if mode == S_IFDIR {
                 guard criteria.maximumDepth.map({ depth <= $0 }) ?? true else { return }
                 let identity = SearchDirectoryIdentity(device: UInt64(info.st_dev), inode: UInt64(info.st_ino))
                 guard visitedDirectories.insert(identity).inserted else { return }
-                let children: [String]
-                do { children = try FileManager.default.contentsOfDirectory(atPath: url.path).sorted() }
-                catch {
-                    inaccessible.append(url)
-                    issues.append(SearchWalkIssue(url: url, message: error.localizedDescription))
-                    return
-                }
-                for name in children {
-                    try visit(url.appendingPathComponent(name), depth: depth + 1)
-                    if reachedMatchLimit { break }
+                guard let children = try listChildren(of: url) else { return }
+                var batchStart = 0
+                while batchStart < children.count && !reachedMatchLimit {
+                    let batchEnd = min(children.count, batchStart + childBatchSize)
+                    let precomputed = precomputeContent(children[batchStart..<batchEnd])
+                    for index in batchStart..<batchEnd {
+                        let child = children[index]
+                        try visit(child.url, depth: depth + 1, listedInfo: child.info,
+                                  precomputedContent: precomputed[index - batchStart])
+                        if reachedMatchLimit { break }
+                    }
+                    batchStart = batchEnd
                 }
             } else if let detectedArchiveFormat {
                 try visitArchive(url, format: detectedArchiveFormat)
@@ -440,7 +523,8 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                                 try temporaryFolder.recording { try archive.extract(entry.path, temporary) }
                                 let extracted = temporary.appendingPathComponent(entryPath)
                                 try temporaryFolder.require(extracted)
-                                found = try criteria.contentMatches(extracted, criteria: content, regex: contentRegex)
+                                found = try criteria.contentMatches(extracted, criteria: content, regex: contentRegex,
+                                                                    fastScanner: fastScanner)
                             } catch is CancellationError {
                                 throw CancellationError()
                             } catch {
@@ -490,41 +574,27 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                 issues.append(SearchWalkIssue(url: archiveURL, message: error.localizedDescription))
             }
         }
-        func process(_ url: URL, info: stat, isLink: Bool, depth: Int) throws {
+        func process(_ url: URL, info: stat, isLink: Bool, depth: Int, precomputedContent: Result<Bool, Error>? = nil) throws {
             try Task.checkCancellation()
             visited += 1
             let mode = info.st_mode & S_IFMT
             let isDirectory = mode == S_IFDIR
             let name = url.lastPathComponent
-            let hidden = name.hasPrefix(".") || (info.st_flags & UInt32(UF_HIDDEN)) != 0
-            let executable = (info.st_mode & 0o111) != 0
             let size = UInt64(max(info.st_size, 0))
             let modified = Date(timeIntervalSince1970: TimeInterval(info.st_mtimespec.tv_sec) + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000)
 
-            guard criteria.metadataMatches(
-                name: name,
-                size: size,
-                modifiedAt: modified,
-                isHidden: hidden,
-                isSymbolicLink: isLink,
-                isDirectory: isDirectory,
-                isExecutable: executable,
-                now: now,
-                calendar: calendar,
-                nameRegex: nameRegex,
-                includeMatcher: includeMatcher,
-                excludeMatcher: excludeMatcher
-            ) else {
+            guard metadataMatches(name: name, info: info, isLink: isLink) else {
                 progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: url))
                 return
             }
 
             if let content = criteria.content, !isDirectory {
                 do {
-                    let found = try criteria.contentMatches(
+                    let found = try precomputedContent?.get() ?? criteria.contentMatches(
                         url,
                         criteria: content,
-                        regex: contentRegex
+                        regex: contentRegex,
+                        fastScanner: fastScanner
                     )
                     guard found else {
                         progress?(SearchWalkProgress(visitedCount: visited, matchCount: matches.count, currentURL: url))
@@ -656,34 +726,57 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
     private func contentMatches(
         _ url: URL,
         criteria: SearchContentCriteria,
-        regex: NSRegularExpression?
+        regex: NSRegularExpression?,
+        fastScanner: SearchStreamScanner? = nil,
+        checkCancellation: () throws -> Void = { try Task.checkCancellation() }
     ) throws -> Bool {
-        let descriptor = open(url.path, O_RDONLY | (followSymlinks ? 0 : O_NOFOLLOW))
+        let descriptor = open(url.path, O_RDONLY | O_CLOEXEC | (followSymlinks ? 0 : O_NOFOLLOW))
         guard descriptor >= 0 else { throw SearchCriteriaError.invalidTextEncoding(url) }
         defer { close(descriptor) }
+
+        if let fastScanner {
+            let outcome: SearchStreamScanner.Outcome
+            do {
+                outcome = try fastScanner.scan(descriptor: descriptor, stopOnMatch: true, checkCancellation: checkCancellation)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                throw SearchCriteriaError.invalidTextEncoding(url)
+            }
+            if outcome.invalidEncoding { throw SearchCriteriaError.invalidTextEncoding(url) }
+            return outcome.found != criteria.filesNotContaining
+        }
 
         let overlap = criteria.isRegularExpression
             ? 64 * 1024
             : max(criteria.text.count + (criteria.wholeWords ? 2 : 0), 4)
-        var bytes = Data()
+        let chunkSize = 64 * 1024
+        let capacity = chunkSize + 64
+        let storage = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+        defer { storage.deallocate() }
+        var pending = 0
         var previousText = ""
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: 64 * 1024, alignment: 1)
-        defer { buffer.deallocate() }
 
         while true {
-            try Task.checkCancellation()
-            let count = read(descriptor, buffer, 64 * 1024)
+            try checkCancellation()
+            let count = read(descriptor, storage + pending, min(chunkSize, capacity - pending))
             if count < 0 {
                 if errno == EINTR { continue }
                 throw SearchCriteriaError.invalidTextEncoding(url)
             }
             let isFinal = count == 0
-            if count > 0 { bytes.append(buffer.assumingMemoryBound(to: UInt8.self), count: count) }
+            pending += count
 
-            let processCount = decodablePrefixLength(bytes, encoding: criteria.encoding, final: isFinal)
+            let processCount = decodablePrefixLength(
+                UnsafeBufferPointer(start: storage, count: pending),
+                encoding: criteria.encoding,
+                final: isFinal
+            )
             if processCount > 0 {
-                let data = Data(bytes.prefix(processCount))
-                guard let decoded = String(data: data, encoding: criteria.encoding.stringEncoding) else {
+                guard let decoded = String(
+                    bytes: UnsafeBufferPointer(start: storage, count: processCount),
+                    encoding: criteria.encoding.stringEncoding
+                ) else {
                     throw SearchCriteriaError.invalidTextEncoding(url)
                 }
                 let window = previousText + decoded
@@ -691,7 +784,8 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
                     return !criteria.filesNotContaining
                 }
                 previousText = String(window.suffix(overlap))
-                bytes = Data(bytes.dropFirst(processCount))
+                pending -= processCount
+                if pending > 0 { memmove(storage, storage + processCount, pending) }
             } else if isFinal && !previousText.isEmpty,
                       containsMatch(previousText, criteria: criteria, regex: regex, isFinal: true) {
                 return !criteria.filesNotContaining
@@ -701,7 +795,7 @@ public struct SearchCriteria: Codable, Sendable, Equatable {
     }
 
     private func decodablePrefixLength(
-        _ data: Data,
+        _ data: UnsafeBufferPointer<UInt8>,
         encoding: SearchTextEncoding,
         final: Bool
     ) -> Int {
@@ -893,5 +987,548 @@ private extension NSRegularExpression {
     func matches(_ value: String) -> Bool {
         let range = NSRange(value.startIndex..<value.endIndex, in: value)
         return firstMatch(in: value, range: range) != nil
+    }
+}
+
+// MARK: - Fast search primitives shared by Find Files and Quick Search
+
+/// A directory child awaiting a walk visit; `info` is set for regular files listed in bulk.
+private struct SearchChild {
+    let name: String
+    let url: URL
+    let info: stat?
+}
+
+/// One `getattrlistbulk` record.
+struct SearchBulkEntry {
+    let name: String
+    let objectType: UInt32
+    let accessMask: UInt32
+    let flags: UInt32
+    let fileID: UInt64
+    let size: Int64
+    let modified: timespec
+    /// The filesystem reported a per-entry error; callers must resolve this entry individually.
+    let failed: Bool
+
+    var isRegularFile: Bool { !failed && objectType == VREG.rawValue }
+    var isDirectory: Bool { !failed && objectType == VDIR.rawValue }
+    var isSymbolicLink: Bool { !failed && objectType == VLNK.rawValue }
+
+    /// `lstat`/`stat`-equivalent metadata for a regular file (the two agree for non-links).
+    var regularFileStat: stat {
+        var info = stat()
+        info.st_mode = mode_t(S_IFREG) | mode_t(truncatingIfNeeded: accessMask & 0o7777)
+        info.st_flags = flags
+        info.st_size = off_t(size)
+        info.st_mtimespec = modified
+        info.st_ino = fileID
+        return info
+    }
+}
+
+enum SearchBulkDirectory {
+    private static let bufferSize = 256 * 1024
+
+    /// Lists `path` with `getattrlistbulk`. Throws on any failure so callers can fall back.
+    static func entries(atPath path: String) throws -> [SearchBulkEntry] {
+        let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+
+        var attributes = attrlist()
+        attributes.bitmapcount = UInt16(ATTR_BIT_MAP_COUNT)
+        attributes.commonattr = UInt32(ATTR_CMN_RETURNED_ATTRS) | UInt32(ATTR_CMN_NAME) | UInt32(ATTR_CMN_OBJTYPE) |
+            UInt32(ATTR_CMN_MODTIME) | UInt32(ATTR_CMN_ACCESSMASK) | UInt32(ATTR_CMN_FLAGS) |
+            UInt32(ATTR_CMN_FILEID) | UInt32(ATTR_CMN_ERROR)
+        attributes.fileattr = UInt32(ATTR_FILE_DATALENGTH)
+
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: bufferSize, alignment: 16)
+        defer { buffer.deallocate() }
+        var result: [SearchBulkEntry] = []
+        while true {
+            try Task.checkCancellation()
+            let count = getattrlistbulk(fd, &attributes, buffer, bufferSize, 0)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            if count == 0 { break }
+
+            var cursor = buffer
+            for _ in 0..<count {
+                let recordLength = Int(cursor.loadUnaligned(as: UInt32.self))
+                guard recordLength >= MemoryLayout<UInt32>.size + MemoryLayout<attribute_set_t>.size,
+                      recordLength <= bufferSize else { throw POSIXError(.EIO) }
+                let recordEnd = cursor.advanced(by: recordLength)
+                var field = cursor.advanced(by: MemoryLayout<UInt32>.size)
+                let returned = field.loadUnaligned(as: attribute_set_t.self)
+                field = field.advanced(by: MemoryLayout<attribute_set_t>.size)
+
+                var name: String?
+                var objectType: UInt32 = 0
+                var modified = timespec()
+                var accessMask: UInt32 = 0
+                var flags: UInt32 = 0
+                var fileID: UInt64 = 0
+                var entryError: Int32 = 0
+                var size: Int64 = 0
+
+                if returned.commonattr & UInt32(ATTR_CMN_NAME) != 0 {
+                    let reference = field.loadUnaligned(as: attrreference_t.self)
+                    let nameStart = field.advanced(by: Int(reference.attr_dataoffset))
+                    let nameLength = Int(reference.attr_length)
+                    guard nameLength > 0, nameStart >= field, nameStart.advanced(by: nameLength) <= recordEnd else {
+                        throw POSIXError(.EIO)
+                    }
+                    let bytes = UnsafeBufferPointer(start: nameStart.assumingMemoryBound(to: UInt8.self), count: nameLength)
+                    name = String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+                    field = field.advanced(by: MemoryLayout<attrreference_t>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_OBJTYPE) != 0 {
+                    objectType = field.loadUnaligned(as: fsobj_type_t.self)
+                    field = field.advanced(by: MemoryLayout<fsobj_type_t>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_MODTIME) != 0 {
+                    modified = field.loadUnaligned(as: timespec.self)
+                    field = field.advanced(by: MemoryLayout<timespec>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_ACCESSMASK) != 0 {
+                    accessMask = field.loadUnaligned(as: UInt32.self)
+                    field = field.advanced(by: MemoryLayout<UInt32>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_FLAGS) != 0 {
+                    flags = field.loadUnaligned(as: UInt32.self)
+                    field = field.advanced(by: MemoryLayout<UInt32>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_FILEID) != 0 {
+                    fileID = field.loadUnaligned(as: UInt64.self)
+                    field = field.advanced(by: MemoryLayout<UInt64>.size)
+                }
+                if returned.commonattr & UInt32(ATTR_CMN_ERROR) != 0 {
+                    entryError = field.loadUnaligned(as: Int32.self)
+                    field = field.advanced(by: MemoryLayout<Int32>.size)
+                }
+                let hasSize = returned.fileattr & UInt32(ATTR_FILE_DATALENGTH) != 0
+                if hasSize {
+                    size = field.loadUnaligned(as: Int64.self)
+                }
+                guard field <= recordEnd, let name else { throw POSIXError(.EIO) }
+                let complete = returned.commonattr & UInt32(ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS)
+                    == UInt32(ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_ACCESSMASK | ATTR_CMN_FLAGS)
+                let regularWithoutSize = objectType == VREG.rawValue && !hasSize
+                result.append(SearchBulkEntry(
+                    name: name, objectType: objectType, accessMask: accessMask, flags: flags, fileID: fileID,
+                    size: size, modified: modified, failed: entryError != 0 || !complete || regularWithoutSize
+                ))
+                cursor = recordEnd
+            }
+        }
+        return result
+    }
+}
+
+/// Bounded fan-out for independent per-file work.
+enum SearchParallel {
+    static let width = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+
+    /// Maps `0..<count` on at most `width` threads, returning results in index order.
+    static func map<T>(count: Int, _ transform: (Int) -> T) -> [T] {
+        let workers = min(width, count)
+        guard workers > 1 else { return (0..<count).map(transform) }
+        let results = UnsafeMutableBufferPointer<T?>.allocate(capacity: count)
+        results.initialize(repeating: nil)
+        defer {
+            _ = results.deinitialize()
+            results.deallocate()
+        }
+        let lock = NSLock()
+        var nextIndex = 0
+        DispatchQueue.concurrentPerform(iterations: workers) { _ in
+            while true {
+                lock.lock()
+                let index = nextIndex
+                nextIndex += 1
+                lock.unlock()
+                guard index < count else { return }
+                results[index] = transform(index)
+            }
+        }
+        return results.map { $0! }
+    }
+}
+
+enum SearchCancellation {
+    /// Provides a cancellation check for the current task that is safe to call from worker threads
+    /// for the duration of `body` (`Task.checkCancellation()` only sees the calling thread's task).
+    static func withCheck<T>(_ body: (_ checkCancellation: () throws -> Void) throws -> T) rethrows -> T {
+        try withUnsafeCurrentTask { task in
+            try body {
+                if task?.isCancelled == true { throw CancellationError() }
+            }
+        }
+    }
+}
+
+/// Boyer–Moore–Horspool byte matcher with optional ASCII case folding.
+struct SearchByteMatcher: Sendable {
+    /// Needle bytes; lowercased when `foldsASCIICase`.
+    let needle: [UInt8]
+    let foldsASCIICase: Bool
+    private let shifts: [Int]
+
+    init(needle: [UInt8], foldASCIICase: Bool) {
+        let folded = foldASCIICase ? needle.map(Self.fold) : needle
+        self.needle = folded
+        foldsASCIICase = foldASCIICase
+        var shifts = [Int](repeating: folded.count, count: 256)
+        for index in 0..<max(folded.count - 1, 0) {
+            shifts[Int(folded[index])] = folded.count - 1 - index
+        }
+        if foldASCIICase {
+            for byte in UInt8(ascii: "A")...UInt8(ascii: "Z") { shifts[Int(byte)] = shifts[Int(byte | 0x20)] }
+        }
+        self.shifts = shifts
+    }
+
+    @inline(__always)
+    static func fold(_ byte: UInt8) -> UInt8 {
+        byte &- 0x41 < 26 ? byte | 0x20 : byte
+    }
+
+    /// Start offset of the first match lying entirely within `base[from..<to]`.
+    func firstMatch(in base: UnsafePointer<UInt8>, from: Int, to: Int) -> Int? {
+        let length = needle.count
+        guard length > 0, from >= 0, to - from >= length else { return nil }
+        return needle.withUnsafeBufferPointer { pattern -> Int? in
+            guard let patternBase = pattern.baseAddress else { return nil }
+            if !foldsASCIICase {
+                guard let found = memmem(base + from, to - from, patternBase, length) else { return nil }
+                return base.distance(to: found.assumingMemoryBound(to: UInt8.self))
+            }
+            return shifts.withUnsafeBufferPointer { shift -> Int? in
+                let last = length - 1
+                let lastByte = pattern[last]
+                var index = from
+                while index + length <= to {
+                    let byte = Self.fold(base[index + last])
+                    if byte == lastByte {
+                        var offset = last - 1
+                        while offset >= 0 && Self.fold(base[index + offset]) == pattern[offset] { offset -= 1 }
+                        if offset < 0 { return index }
+                    }
+                    index += shift[Int(byte)]
+                }
+                return nil
+            }
+        }
+    }
+}
+
+enum SearchUTF8 {
+    static func isASCII(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+        guard let base = bytes.baseAddress else { return true }
+        return validPrefixLength(base, count: bytes.count, final: true, asciiOnly: true) != nil
+    }
+
+    /// Length of the prefix made of complete, valid UTF-8 sequences. Returns `nil` on invalid input
+    /// (or, when `final`, a truncated trailing sequence). A valid partial trailing sequence is left
+    /// for the next call when `final` is false.
+    static func validPrefixLength(_ bytes: UnsafePointer<UInt8>, count: Int, final: Bool, asciiOnly: Bool = false) -> Int? {
+        let raw = UnsafeRawPointer(bytes)
+        var index = 0
+        while index < count {
+            while index + 8 <= count && raw.loadUnaligned(fromByteOffset: index, as: UInt64.self) & 0x8080_8080_8080_8080 == 0 {
+                index += 8
+            }
+            guard index < count else { break }
+            let lead = bytes[index]
+            if lead < 0x80 { index += 1; continue }
+            if asciiOnly { return nil }
+            var low: UInt8 = 0x80
+            var high: UInt8 = 0xBF
+            let continuation: Int
+            switch lead {
+            case 0xC2...0xDF: continuation = 1
+            case 0xE0: continuation = 2; low = 0xA0
+            case 0xE1...0xEC, 0xEE, 0xEF: continuation = 2
+            case 0xED: continuation = 2; high = 0x9F
+            case 0xF0: continuation = 3; low = 0x90
+            case 0xF1...0xF3: continuation = 3
+            case 0xF4: continuation = 3; high = 0x8F
+            default: return nil
+            }
+            for offset in 1...continuation {
+                guard index + offset < count else { return final ? nil : index }
+                let byte = bytes[index + offset]
+                if offset == 1 {
+                    guard byte >= low && byte <= high else { return nil }
+                } else {
+                    guard byte & 0xC0 == 0x80 else { return nil }
+                }
+            }
+            index += continuation + 1
+        }
+        return count
+    }
+
+    /// Decodes the validated scalar starting at `index`.
+    static func scalar(at index: Int, in bytes: UnsafePointer<UInt8>, end: Int) -> (scalar: Unicode.Scalar, length: Int)? {
+        guard index < end else { return nil }
+        let lead = bytes[index]
+        let length = lead < 0x80 ? 1 : (lead < 0xE0 ? 2 : (lead < 0xF0 ? 3 : 4))
+        guard index + length <= end else { return nil }
+        var value = length == 1 ? UInt32(lead) : UInt32(lead) & (0x7F >> UInt32(length))
+        for offset in 1..<length { value = (value << 6) | UInt32(bytes[index + offset] & 0x3F) }
+        return Unicode.Scalar(value).map { ($0, length) }
+    }
+
+    /// Decodes the validated scalar ending just before `index`.
+    static func scalar(before index: Int, in bytes: UnsafePointer<UInt8>, start: Int) -> (scalar: Unicode.Scalar, length: Int)? {
+        var lead = index - 1
+        while lead > start && index - lead < 4 && bytes[lead] & 0xC0 == 0x80 { lead -= 1 }
+        guard lead >= start, let decoded = scalar(at: lead, in: bytes, end: index), decoded.length == index - lead else { return nil }
+        return decoded
+    }
+
+    /// True when `scalar` continues the preceding grapheme cluster instead of starting a new one.
+    static func extendsGrapheme(_ scalar: Unicode.Scalar) -> Bool {
+        guard scalar.value >= 0x300 else { return false }
+        let properties = scalar.properties
+        return properties.isGraphemeExtend || scalar.value == 0x200D || properties.generalCategory == .spacingMark
+            || (0x1F3FB...0x1F3FF).contains(scalar.value)
+    }
+
+    static func isWord(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.value < 0x80 {
+            let byte = UInt8(scalar.value)
+            return byte == UInt8(ascii: "_") || (byte >= 0x30 && byte <= 0x39) || SearchByteMatcher.fold(byte) &- 0x61 < 26
+        }
+        return CharacterSet.alphanumerics.contains(scalar)
+    }
+}
+
+/// Streaming raw-byte content scanner for ASCII-compatible encodings (UTF-8, ISO Latin 1, Windows-1252).
+/// Matches are only accepted at grapheme-cluster boundaries so results agree with `String` searching.
+struct SearchStreamScanner: Sendable {
+    struct Outcome {
+        var found = false
+        var invalidEncoding = false
+        var containsNUL = false
+        var exceededLimit = false
+    }
+
+    private struct SingleByteTables: Sendable {
+        let valid: [Bool]
+        let word: [Bool]
+
+        init(encoding: String.Encoding) {
+            var valid = [Bool](repeating: true, count: 256)
+            var word = [Bool](repeating: false, count: 256)
+            for byte in 0..<256 {
+                guard let decoded = String(data: Data([UInt8(byte)]), encoding: encoding) else {
+                    valid[byte] = false
+                    continue
+                }
+                word[byte] = decoded.unicodeScalars.contains(where: SearchUTF8.isWord)
+            }
+            self.valid = valid
+            self.word = word
+        }
+
+        static let isoLatin1 = SingleByteTables(encoding: .isoLatin1)
+        static let windows1252 = SingleByteTables(encoding: .windowsCP1252)
+    }
+
+    private static let chunkSize = 256 * 1024
+    /// Bytes of context kept around undecided candidates (left word boundary / right grapheme lookahead).
+    private static let contextMargin = 32
+
+    let matcher: SearchByteMatcher
+    private let singleByte: SingleByteTables?
+    private let wholeWords: Bool
+    private let needleStartsWithLF: Bool
+    private let needleEndsWithCR: Bool
+    private let needleEndsWithControl: Bool
+    /// Mirrors `range(of:options:locale:)` with a locale (collation-based) instead of plain `range(of:)`.
+    private let localeSemantics: Bool
+
+    /// UTF-8 scanner for an ASCII query, matching like `range(of:options:locale:)` with a fixed locale.
+    init(localeAwareUTF8Matcher matcher: SearchByteMatcher) {
+        self.init(matcher: matcher, singleByte: nil, wholeWords: false, localeSemantics: true)
+    }
+
+    /// Fast scanner for plain-text content criteria, or `nil` when `String` searching is required
+    /// (regular expressions, UTF-16, or queries whose matching depends on Unicode case folding).
+    init?(contentCriteria criteria: SearchContentCriteria) {
+        guard !criteria.isRegularExpression, !criteria.text.isEmpty else { return nil }
+        let isASCII = criteria.text.utf8.allSatisfy { $0 < 0x80 }
+        let tables: SingleByteTables?
+        switch criteria.encoding {
+        case .utf8: tables = nil
+        case .isoLatin1: tables = .isoLatin1
+        case .windows1252: tables = .windows1252
+        case .utf16LittleEndian, .utf16BigEndian: return nil
+        }
+        let needle: [UInt8]
+        if isASCII {
+            needle = Array(criteria.text.utf8)
+        } else {
+            // Single-byte encodings have no combining sequences, so a case-sensitive byte match is exact.
+            guard criteria.caseSensitive, tables != nil,
+                  let data = criteria.text.data(using: criteria.encoding.stringEncoding, allowLossyConversion: false),
+                  String(data: data, encoding: criteria.encoding.stringEncoding) == criteria.text else { return nil }
+            needle = [UInt8](data)
+        }
+        self.init(
+            matcher: SearchByteMatcher(needle: needle, foldASCIICase: !criteria.caseSensitive && isASCII),
+            singleByte: tables,
+            wholeWords: criteria.wholeWords,
+            localeSemantics: false
+        )
+    }
+
+    private init(matcher: SearchByteMatcher, singleByte: SingleByteTables?, wholeWords: Bool, localeSemantics: Bool) {
+        self.matcher = matcher
+        self.singleByte = singleByte
+        self.wholeWords = wholeWords
+        self.localeSemantics = localeSemantics
+        needleStartsWithLF = matcher.needle.first == 0x0A
+        needleEndsWithCR = matcher.needle.last == 0x0D
+        needleEndsWithControl = matcher.needle.last.map { $0 < 0x20 || $0 == 0x7F } ?? false
+    }
+
+    /// Whether `scalar` right after a candidate glues onto its last character, so `String` search
+    /// would not report a match there (checked empirically against Foundation).
+    private func blocksMatch(_ scalar: Unicode.Scalar) -> Bool {
+        guard SearchUTF8.extendsGrapheme(scalar) else { return false }
+        if localeSemantics {
+            return scalar.value != 0x200D && scalar.properties.generalCategory != .spacingMark
+        }
+        return !needleEndsWithControl
+    }
+
+    /// Streams `descriptor` through one reusable buffer. Stops at the first match when `stopOnMatch`,
+    /// at invalid encoding, at a NUL byte when `detectNUL`, or once `byteLimit` bytes have been read.
+    func scan(
+        descriptor: Int32,
+        byteLimit: Int64? = nil,
+        stopOnMatch: Bool,
+        detectNUL: Bool = false,
+        checkCancellation: () throws -> Void
+    ) throws -> Outcome {
+        let needleLength = matcher.needle.count
+        let capacity = Self.chunkSize + needleLength + 2 * Self.contextMargin + 8
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+        defer { buffer.deallocate() }
+        var outcome = Outcome()
+        var filled = 0
+        var validated = 0
+        var searchFrom = 0
+        var total: Int64 = 0
+
+        while true {
+            try checkCancellation()
+            var want = capacity - filled
+            if let byteLimit {
+                if total >= byteLimit {
+                    outcome.exceededLimit = true
+                    return outcome
+                }
+                want = Int(min(Int64(want), byteLimit - total))
+            }
+            let count = read(descriptor, buffer + filled, want)
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            let isFinal = count == 0
+            total += Int64(count)
+            if detectNUL && count > 0 && memchr(buffer + filled, 0, count) != nil {
+                outcome.containsNUL = true
+                return outcome
+            }
+            filled += count
+
+            if let singleByte {
+                for index in validated..<filled where !singleByte.valid[Int(buffer[index])] {
+                    outcome.invalidEncoding = true
+                    return outcome
+                }
+                validated = filled
+            } else {
+                guard let length = SearchUTF8.validPrefixLength(buffer + validated, count: filled - validated, final: isFinal) else {
+                    outcome.invalidEncoding = true
+                    return outcome
+                }
+                validated += length
+            }
+
+            if !outcome.found {
+                // Candidates starting after `decidableLimit` lack right-hand context until the next read.
+                let decidableLimit = isFinal ? Int.max : validated - needleLength - Self.contextMargin
+                var position = searchFrom
+                var deferred: Int?
+                while let start = matcher.firstMatch(in: buffer, from: position, to: validated) {
+                    if start > decidableLimit {
+                        deferred = start
+                        break
+                    }
+                    if accepts(buffer, start: start, end: start + needleLength, limit: validated) {
+                        outcome.found = true
+                        break
+                    }
+                    position = start + 1
+                }
+                if outcome.found {
+                    if stopOnMatch { return outcome }
+                } else {
+                    searchFrom = deferred ?? max(position, validated - needleLength + 1)
+                }
+            }
+            if isFinal { return outcome }
+
+            let keepFrom = outcome.found ? validated : min(validated, max(0, searchFrom - Self.contextMargin))
+            if keepFrom > 0 {
+                filled -= keepFrom
+                if filled > 0 { memmove(buffer, buffer + keepFrom, filled) }
+                validated -= keepFrom
+                searchFrom = max(0, searchFrom - keepFrom)
+            }
+        }
+    }
+
+    private func accepts(_ bytes: UnsafePointer<UInt8>, start: Int, end: Int, limit: Int) -> Bool {
+        // Plain String search treats "\r\n" as one composed sequence and never splits it.
+        if !localeSemantics {
+            if needleEndsWithCR && end < limit && bytes[end] == 0x0A { return false }
+            if needleStartsWithLF && start > 0 && bytes[start - 1] == 0x0D { return false }
+        }
+        if let singleByte {
+            guard wholeWords else { return true }
+            if start > 0 && singleByte.word[Int(bytes[start - 1])] { return false }
+            if end < limit && singleByte.word[Int(bytes[end])] { return false }
+            return true
+        }
+        let next = SearchUTF8.scalar(at: end, in: bytes, end: limit)
+        if let next, blocksMatch(next.scalar) { return false }
+        guard wholeWords else { return true }
+        // Previous character: trailing extenders plus their base scalar.
+        var index = start
+        while index > 0, let previous = SearchUTF8.scalar(before: index, in: bytes, start: 0) {
+            if SearchUTF8.isWord(previous.scalar) { return false }
+            guard SearchUTF8.extendsGrapheme(previous.scalar) else { break }
+            index -= previous.length
+        }
+        // Next character: base scalar plus following extenders.
+        if let next {
+            if SearchUTF8.isWord(next.scalar) { return false }
+            var index = end + next.length
+            while let following = SearchUTF8.scalar(at: index, in: bytes, end: limit), SearchUTF8.extendsGrapheme(following.scalar) {
+                if SearchUTF8.isWord(following.scalar) { return false }
+                index += following.length
+            }
+        }
+        return true
     }
 }

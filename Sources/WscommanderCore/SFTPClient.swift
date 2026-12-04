@@ -758,7 +758,7 @@ public actor SFTPClient: RemoteFileSystem {
         receive: (Data, UInt64) throws -> Void
     ) async throws {
         let chunkSize: UInt32 = 64 * 1024
-        let maximumOutstanding = 4
+        let maximumOutstanding = 32
         var nextOffset: UInt64 = 0
         var bytesReceived: UInt64 = 0
         var pending: [UInt32: (offset: UInt64, requested: UInt32)] = [:]
@@ -812,7 +812,7 @@ public actor SFTPClient: RemoteFileSystem {
         progress: @escaping @Sendable (RemoteTransferProgress) -> Void
     ) async throws {
         let chunkSize = 64 * 1024
-        let maximumOutstanding = 4
+        let maximumOutstanding = 32
         let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: chunkSize)
         defer { buffer.deallocate() }
         var nextOffset: UInt64 = 0

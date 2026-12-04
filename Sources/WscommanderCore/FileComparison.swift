@@ -68,7 +68,7 @@ public struct TextComparisonOptions: Sendable, Equatable {
 
 /// Compares regular files using streaming binary or bounded text algorithms.
 public struct FileComparison {
-    private static let bufferSize = 64 * 1024
+    private static let bufferSize = 256 * 1024
 
     /// Compares files byte-for-byte and reports the first differing byte offset.
     public static func binary(_ left: URL, _ right: URL) throws -> BinaryComparisonResult {
@@ -98,16 +98,18 @@ public struct FileComparison {
             let rightCount = try readFully(rightDescriptor, into: rightBuffer, capacity: bufferSize)
             let commonCount = min(leftCount, rightCount)
 
-            for index in 0..<commonCount {
-                let leftByte = leftBuffer.load(fromByteOffset: index, as: UInt8.self)
-                let rightByte = rightBuffer.load(fromByteOffset: index, as: UInt8.self)
-                if leftByte != rightByte {
-                    return BinaryComparisonResult(
-                        identical: false,
-                        firstDifference: offset + UInt64(index),
-                        leftSize: UInt64(leftInfo.st_size),
-                        rightSize: UInt64(rightInfo.st_size)
-                    )
+            if commonCount > 0 && Darwin.memcmp(leftBuffer, rightBuffer, commonCount) != 0 {
+                for index in 0..<commonCount {
+                    let leftByte = leftBuffer.load(fromByteOffset: index, as: UInt8.self)
+                    let rightByte = rightBuffer.load(fromByteOffset: index, as: UInt8.self)
+                    if leftByte != rightByte {
+                        return BinaryComparisonResult(
+                            identical: false,
+                            firstDifference: offset + UInt64(index),
+                            leftSize: UInt64(leftInfo.st_size),
+                            rightSize: UInt64(rightInfo.st_size)
+                        )
+                    }
                 }
             }
 
@@ -145,8 +147,16 @@ public struct FileComparison {
             return value
         }
 
-        let leftKeys = leftLines.map(normalized)
-        let rightKeys = rightLines.map(normalized)
+        var identifiers: [String: Int] = [:]
+        func identifier(_ line: String) -> Int {
+            let key = normalized(line)
+            if let existing = identifiers[key] { return existing }
+            let next = identifiers.count
+            identifiers[key] = next
+            return next
+        }
+        let leftKeys = leftLines.map(identifier)
+        let rightKeys = rightLines.map(identifier)
         return try myersDiff(
             leftLines,
             rightLines,
@@ -156,103 +166,74 @@ public struct FileComparison {
         )
     }
 
+    /// Diffs interned line keys with linear-space bidirectional Myers (Myers 1986, section 4b).
+    /// Throws `textTooLarge` when the shortest edit script is longer than `maximumEditDistance`.
     private static func myersDiff(
         _ left: [String],
         _ right: [String],
-        leftKeys: [String],
-        rightKeys: [String],
+        leftKeys: [Int],
+        rightKeys: [Int],
         maximumEditDistance: Int
     ) throws -> [TextDiffLine] {
-        let leftCount = left.count
-        let rightCount = right.count
-        let maximumDistance = min(leftCount + rightCount, maximumEditDistance)
-        let offset = maximumDistance + 1
-        let vectorWidth = 2 * maximumDistance + 3
-        var vector = Array(repeating: -1, count: vectorWidth)
-        vector[offset + 1] = 0
-        var trace: [[Int]] = []
-        var foundDistance: Int?
+        var prefix = 0
+        while prefix < leftKeys.count && prefix < rightKeys.count && leftKeys[prefix] == rightKeys[prefix] {
+            prefix += 1
+        }
+        var suffix = 0
+        while suffix < leftKeys.count - prefix && suffix < rightKeys.count - prefix &&
+                leftKeys[leftKeys.count - 1 - suffix] == rightKeys[rightKeys.count - 1 - suffix] {
+            suffix += 1
+        }
+        let leftEnd = leftKeys.count - suffix
+        let rightEnd = rightKeys.count - suffix
+        let leftCount = leftEnd - prefix
+        let rightCount = rightEnd - prefix
 
-        if leftCount + rightCount == 0 {
-            foundDistance = 0
+        var differ = LinearMyers(left: leftKeys, right: rightKeys, maximumEditDistance: maximumEditDistance)
+        if leftCount > 0 && rightCount > 0 {
+            guard let snake = differ.middleSnake(prefix, leftEnd, prefix, rightEnd, limited: true),
+                  snake.distance <= maximumEditDistance else {
+                throw FileComparisonError.textTooLarge
+            }
+            differ.edits.reserveCapacity(leftKeys.count + rightKeys.count)
+            for index in 0..<prefix { differ.edits.append(.equal(index, index)) }
+            differ.diff(prefix, snake.startX, prefix, snake.startY)
+            for step in 0..<(snake.endX - snake.startX) {
+                differ.edits.append(.equal(snake.startX + step, snake.startY + step))
+            }
+            differ.diff(snake.endX, leftEnd, snake.endY, rightEnd)
         } else {
-            for distance in 0...maximumDistance {
-                var reachedEnd = false
-                for diagonal in stride(from: -distance, through: distance, by: 2) {
-                    let index = offset + diagonal
-                    let previousX: Int
-                    if diagonal == -distance ||
-                        (diagonal != distance && vector[index - 1] < vector[index + 1]) {
-                        previousX = vector[index + 1]
-                    } else {
-                        previousX = vector[index - 1] + 1
-                    }
-                    var x = previousX
-                    var y = x - diagonal
-                    while x < leftCount && y < rightCount && leftKeys[x] == rightKeys[y] {
-                        x += 1
-                        y += 1
-                    }
-                    vector[index] = x
-                    if x >= leftCount && y >= rightCount {
-                        reachedEnd = true
-                        break
-                    }
-                }
-                trace.append(vector)
-                if reachedEnd {
-                    foundDistance = distance
-                    break
-                }
-            }
+            guard leftCount + rightCount <= maximumEditDistance else { throw FileComparisonError.textTooLarge }
+            for index in 0..<prefix { differ.edits.append(.equal(index, index)) }
+            for index in prefix..<leftEnd { differ.edits.append(.delete(index)) }
+            for index in prefix..<rightEnd { differ.edits.append(.insert(index)) }
         }
-        guard let editDistance = foundDistance else { throw FileComparisonError.textTooLarge }
+        for step in 0..<suffix { differ.edits.append(.equal(leftEnd + step, rightEnd + step)) }
 
-        var x = leftCount
-        var y = rightCount
+        // Each run of edits between equal lines is listed as its deletions, then its insertions,
+        // so that `classifyChanges` pairs them into changed lines.
         var operations: [TextDiffLine] = []
-        if editDistance > 0 {
-            for distance in stride(from: editDistance, through: 1, by: -1) {
-                let previous = trace[distance - 1]
-                let diagonal = x - y
-                let index = offset + diagonal
-                let previousDiagonal: Int
-                if diagonal == -distance ||
-                    (diagonal != distance && previous[index - 1] < previous[index + 1]) {
-                    previousDiagonal = diagonal + 1
-                } else {
-                    previousDiagonal = diagonal - 1
-                }
-                let previousX = previous[offset + previousDiagonal]
-                let previousY = previousX - previousDiagonal
-                while x > previousX && y > previousY {
-                    x -= 1
-                    y -= 1
-                    operations.append(TextDiffLine(kind: .equal, left: left[x], right: right[y]))
-                }
-                if x == previousX {
-                    y -= 1
-                    operations.append(TextDiffLine(kind: .inserted, left: nil, right: right[y]))
-                } else {
-                    x -= 1
-                    operations.append(TextDiffLine(kind: .deleted, left: left[x], right: nil))
-                }
+        operations.reserveCapacity(differ.edits.count)
+        var deletions: [TextDiffLine] = []
+        var insertions: [TextDiffLine] = []
+        func flushGap() {
+            operations.append(contentsOf: deletions)
+            operations.append(contentsOf: insertions)
+            deletions.removeAll(keepingCapacity: true)
+            insertions.removeAll(keepingCapacity: true)
+        }
+        for edit in differ.edits {
+            switch edit {
+            case .equal(let x, let y):
+                flushGap()
+                operations.append(TextDiffLine(kind: .equal, left: left[x], right: right[y]))
+            case .delete(let x):
+                deletions.append(TextDiffLine(kind: .deleted, left: left[x], right: nil))
+            case .insert(let y):
+                insertions.append(TextDiffLine(kind: .inserted, left: nil, right: right[y]))
             }
         }
-        while x > 0 && y > 0 {
-            x -= 1
-            y -= 1
-            operations.append(TextDiffLine(kind: .equal, left: left[x], right: right[y]))
-        }
-        while x > 0 {
-            x -= 1
-            operations.append(TextDiffLine(kind: .deleted, left: left[x], right: nil))
-        }
-        while y > 0 {
-            y -= 1
-            operations.append(TextDiffLine(kind: .inserted, left: nil, right: right[y]))
-        }
-        operations.reverse()
+        flushGap()
         return classifyChanges(in: operations)
     }
 
@@ -351,5 +332,147 @@ public struct FileComparison {
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW)
         guard descriptor >= 0 else { throw CorePOSIXError(errno) }
         return descriptor
+    }
+}
+
+private enum LineEdit {
+    case equal(Int, Int)
+    case delete(Int)
+    case insert(Int)
+}
+
+/// Linear-space bidirectional Myers diff over interned line identifiers. The forward and
+/// backward furthest-reaching vectors are sized once for the top-level search; every
+/// subproblem's edit distance is at most the top-level distance, so they fit.
+private struct LinearMyers {
+    struct Snake {
+        let startX: Int
+        let startY: Int
+        let endX: Int
+        let endY: Int
+        let distance: Int
+    }
+
+    let left: [Int]
+    let right: [Int]
+    let depthLimit: Int
+    let offset: Int
+    var forward: [Int]
+    var backward: [Int]
+    var edits: [LineEdit] = []
+
+    init(left: [Int], right: [Int], maximumEditDistance: Int) {
+        self.left = left
+        self.right = right
+        let natural = (left.count + right.count) / 2 + (left.count + right.count) % 2
+        let bounded = maximumEditDistance / 2 + maximumEditDistance % 2
+        depthLimit = min(natural, bounded)
+        offset = depthLimit + 1
+        forward = Array(repeating: -1, count: 2 * depthLimit + 3)
+        backward = Array(repeating: -1, count: 2 * depthLimit + 3)
+    }
+
+    /// Finds the middle snake of `left[leftStart..<leftEnd]` and `right[rightStart..<rightEnd]`,
+    /// both non-empty, in absolute coordinates. With `limited`, returns nil when the edit
+    /// distance cannot fit the configured maximum.
+    mutating func middleSnake(
+        _ leftStart: Int, _ leftEnd: Int, _ rightStart: Int, _ rightEnd: Int, limited: Bool
+    ) -> Snake? {
+        let n = leftEnd - leftStart
+        let m = rightEnd - rightStart
+        let delta = n - m
+        let odd = delta & 1 != 0
+        let natural = (n + m) / 2 + (n + m) % 2
+        let maximumDepth = limited ? min(natural, depthLimit) : natural
+        forward[offset + 1] = 0
+        backward[offset + 1] = 0
+
+        for depth in 0...maximumDepth {
+            for diagonal in stride(from: -depth, through: depth, by: 2) {
+                let index = offset + diagonal
+                var x: Int
+                if diagonal == -depth || (diagonal != depth && forward[index - 1] < forward[index + 1]) {
+                    x = forward[index + 1]
+                } else {
+                    x = forward[index - 1] + 1
+                }
+                var y = x - diagonal
+                let startX = x
+                let startY = y
+                while x < n && y < m && left[leftStart + x] == right[rightStart + y] {
+                    x += 1
+                    y += 1
+                }
+                forward[index] = x
+                let reverseDiagonal = delta - diagonal
+                if odd && reverseDiagonal >= -(depth - 1) && reverseDiagonal <= depth - 1 &&
+                    x + backward[offset + reverseDiagonal] >= n {
+                    return Snake(
+                        startX: leftStart + startX, startY: rightStart + startY,
+                        endX: leftStart + x, endY: rightStart + y,
+                        distance: 2 * depth - 1
+                    )
+                }
+            }
+            for diagonal in stride(from: -depth, through: depth, by: 2) {
+                let index = offset + diagonal
+                var x: Int
+                if diagonal == -depth || (diagonal != depth && backward[index - 1] < backward[index + 1]) {
+                    x = backward[index + 1]
+                } else {
+                    x = backward[index - 1] + 1
+                }
+                var y = x - diagonal
+                let startX = x
+                let startY = y
+                while x < n && y < m && left[leftEnd - 1 - x] == right[rightEnd - 1 - y] {
+                    x += 1
+                    y += 1
+                }
+                backward[index] = x
+                let forwardDiagonal = delta - diagonal
+                if !odd && forwardDiagonal >= -depth && forwardDiagonal <= depth &&
+                    x + forward[offset + forwardDiagonal] >= n {
+                    return Snake(
+                        startX: leftEnd - x, startY: rightEnd - y,
+                        endX: leftEnd - startX, endY: rightEnd - startY,
+                        distance: 2 * depth
+                    )
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Appends the shortest edit script of the two ranges to `edits`, in order.
+    mutating func diff(_ leftStart: Int, _ leftEnd: Int, _ rightStart: Int, _ rightEnd: Int) {
+        var leftStart = leftStart
+        var rightStart = rightStart
+        var leftEnd = leftEnd
+        var rightEnd = rightEnd
+        while leftStart < leftEnd && rightStart < rightEnd && left[leftStart] == right[rightStart] {
+            edits.append(.equal(leftStart, rightStart))
+            leftStart += 1
+            rightStart += 1
+        }
+        var suffix = 0
+        while leftStart < leftEnd && rightStart < rightEnd && left[leftEnd - 1] == right[rightEnd - 1] {
+            leftEnd -= 1
+            rightEnd -= 1
+            suffix += 1
+        }
+
+        if leftStart == leftEnd || rightStart == rightEnd {
+            for index in leftStart..<leftEnd { edits.append(.delete(index)) }
+            for index in rightStart..<rightEnd { edits.append(.insert(index)) }
+        } else if let snake = middleSnake(leftStart, leftEnd, rightStart, rightEnd, limited: false) {
+            diff(leftStart, snake.startX, rightStart, snake.startY)
+            for step in 0..<(snake.endX - snake.startX) {
+                edits.append(.equal(snake.startX + step, snake.startY + step))
+            }
+            diff(snake.endX, leftEnd, snake.endY, rightEnd)
+        }
+
+        for step in 0..<suffix { edits.append(.equal(leftEnd + step, rightEnd + step)) }
     }
 }

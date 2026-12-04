@@ -106,19 +106,24 @@ public final class PagedFileReader: @unchecked Sendable {
                 byteNeedle = Array(data)
             }
         }
-        if options.mode == .text, !options.regularExpression, !options.wholeWords, let encoding {
+        if options.mode == .text, !options.regularExpression, let encoding, let foundationEncoding {
             let asciiQuery = query.utf8.allSatisfy { $0 < 0x80 }
             let asciiCompatible: Bool
             switch encoding {
             case .utf8, .windowsCP1252, .isoLatin1, .windowsCP1250, .macRoman: asciiCompatible = true
             case .utf16LittleEndian, .utf16BigEndian: asciiCompatible = false
             }
-            if options.caseSensitive || (asciiQuery && asciiCompatible) {
+            let eligible = options.wholeWords
+                ? asciiCompatible && (options.caseSensitive || asciiQuery)
+                : options.caseSensitive || (asciiQuery && asciiCompatible)
+            if eligible {
                 let folded = !options.caseSensitive
                 let needle = byteNeedle
                 guard !needle.isEmpty else { return nil }
+                let wordBoundary = options.wholeWords ? WordBoundaryEncoding(foundationEncoding, isUTF8: encoding == .utf8) : nil
                 return try searchRawBytes(needle, from: startOffset, backwards: backwards,
-                                          caseInsensitiveASCII: folded, chunkSize: options.chunkSize, progress: progress)
+                                          caseInsensitiveASCII: folded, wordBoundary: wordBoundary,
+                                          chunkSize: options.chunkSize, progress: progress)
             }
         }
         let regex: NSRegularExpression?
@@ -208,7 +213,7 @@ public final class PagedFileReader: @unchecked Sendable {
     }
 
     private func searchRawBytes(_ needle: [UInt8], from startOffset: UInt64, backwards: Bool,
-                                caseInsensitiveASCII: Bool, chunkSize: Int,
+                                caseInsensitiveASCII: Bool, wordBoundary: WordBoundaryEncoding?, chunkSize: Int,
                                 progress: (@Sendable (Double) -> Void)?) throws -> InspectorSearchMatch? {
         guard !needle.isEmpty else { return nil }
         let overlap = needle.count - 1
@@ -224,7 +229,59 @@ public final class PagedFileReader: @unchecked Sendable {
         }
         let total = max(UInt64(1), fileSize)
 
-        func foundRange(_ count: Int, _ eligible: (Int) -> Bool) -> InspectorSearchMatch? {
+        /// Copies `length` file bytes starting at `absolute` from the current window, or preads them when they lie outside it.
+        func contextBytes(at absolute: UInt64, length: Int, validCount: Int) throws -> [UInt8] {
+            let windowEnd = baseOffset + UInt64(validCount)
+            if absolute >= baseOffset, absolute + UInt64(length) <= windowEnd {
+                let start = Int(absolute - baseOffset)
+                return Array(UnsafeBufferPointer(start: bytes.advanced(by: start), count: length))
+            }
+            return try [UInt8](unsafeUninitializedCapacity: length) { storage, initialized in
+                initialized = try preadIntoBuffer(storage.baseAddress!, count: length, offset: absolute)
+            }
+        }
+
+        /// Mirrors ICU `[\p{L}\p{M}\p{N}_]` for the scalar ending at (`preceding`) or starting at `absolute`.
+        func isWordCharacter(adjacentTo absolute: UInt64, preceding: Bool, validCount: Int,
+                             encoding wordBoundary: WordBoundaryEncoding) throws -> Bool {
+            let byteOffset = preceding ? absolute - 1 : absolute
+            let byte: UInt8
+            if byteOffset >= baseOffset, byteOffset < baseOffset + UInt64(validCount) {
+                byte = bytes[Int(byteOffset - baseOffset)]
+            } else {
+                var single: UInt8 = 0
+                let read = try withUnsafeMutablePointer(to: &single) { try preadIntoBuffer($0, count: 1, offset: byteOffset) }
+                guard read == 1 else { return false }
+                byte = single
+            }
+            if byte < 0x80 { return Self.asciiWordTable[Int(byte)] }
+            let scalarBytes: [UInt8]
+            if !wordBoundary.isUTF8 {
+                scalarBytes = [byte]
+            } else if preceding {
+                let window = try contextBytes(at: absolute - min(4, absolute), length: Int(min(4, absolute)), validCount: validCount)
+                var lead = window.count - 1
+                while lead > 0, window.count - lead < 4, window[lead] & 0xc0 == 0x80 { lead -= 1 }
+                scalarBytes = Array(window[lead...])
+            } else {
+                let length = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : byte >= 0xc0 ? 2 : 1
+                scalarBytes = try contextBytes(at: absolute, length: Int(min(UInt64(length), fileSize - absolute)), validCount: validCount)
+            }
+            guard let decoded = String(data: Data(scalarBytes), encoding: wordBoundary.encoding)?.unicodeScalars,
+                  let scalar = preceding ? decoded.last : decoded.first else { return false }
+            return Self.isUnicodeWordScalar(scalar)
+        }
+
+        func accept(_ start: Int, _ validCount: Int) throws -> Bool {
+            guard let wordBoundary else { return true }
+            let absStart = baseOffset + UInt64(start)
+            let absEnd = absStart + UInt64(needle.count)
+            if absStart > 0, try isWordCharacter(adjacentTo: absStart, preceding: true, validCount: validCount, encoding: wordBoundary) { return false }
+            if absEnd < fileSize, try isWordCharacter(adjacentTo: absEnd, preceding: false, validCount: validCount, encoding: wordBoundary) { return false }
+            return true
+        }
+
+        func foundRange(_ count: Int, _ eligible: (Int) -> Bool) throws -> InspectorSearchMatch? {
             guard count >= needle.count else { return nil }
             let limit = count - needle.count
             if caseInsensitiveASCII {
@@ -232,7 +289,7 @@ public final class PagedFileReader: @unchecked Sendable {
                     for start in stride(from: limit, through: 0, by: -1) where eligible(start) {
                         var i = needle.count - 1
                         while i >= 0 && Self.asciiFoldTable[Int(bytes[start + i])] == needle[i] { i -= 1 }
-                        if i < 0 { let offset = baseOffset + UInt64(start); return InspectorSearchMatch(byteRange: offset..<(offset + UInt64(needle.count))) }
+                        if i < 0, try accept(start, count) { let offset = baseOffset + UInt64(start); return InspectorSearchMatch(byteRange: offset..<(offset + UInt64(needle.count))) }
                     }
                 } else {
                     var start = 0
@@ -242,7 +299,7 @@ public final class PagedFileReader: @unchecked Sendable {
                             if last == needle[needle.count - 1] {
                                 var i = needle.count - 2
                                 while i >= 0 && Self.asciiFoldTable[Int(bytes[start + i])] == needle[i] { i -= 1 }
-                                if i < 0 { let offset = baseOffset + UInt64(start); return InspectorSearchMatch(byteRange: offset..<(offset + UInt64(needle.count))) }
+                                if i < 0, try accept(start, count) { let offset = baseOffset + UInt64(start); return InspectorSearchMatch(byteRange: offset..<(offset + UInt64(needle.count))) }
                             }
                             start += skip[Int(last)]
                         } else { start += 1 }
@@ -252,7 +309,7 @@ public final class PagedFileReader: @unchecked Sendable {
                 for start in stride(from: limit, through: 0, by: -1) where eligible(start) {
                     var i = needle.count - 1
                     while i >= 0 && bytes[start + i] == needle[i] { i -= 1 }
-                    if i < 0 { let offset = baseOffset + UInt64(start); return InspectorSearchMatch(byteRange: offset..<(offset + UInt64(needle.count))) }
+                    if i < 0, try accept(start, count) { let offset = baseOffset + UInt64(start); return InspectorSearchMatch(byteRange: offset..<(offset + UInt64(needle.count))) }
                 }
             } else {
                 var start = 0
@@ -262,7 +319,7 @@ public final class PagedFileReader: @unchecked Sendable {
                         if last == needle[needle.count - 1] {
                             var i = needle.count - 2
                             while i >= 0 && bytes[start + i] == needle[i] { i -= 1 }
-                            if i < 0 { let offset = baseOffset + UInt64(start); return InspectorSearchMatch(byteRange: offset..<(offset + UInt64(needle.count))) }
+                            if i < 0, try accept(start, count) { let offset = baseOffset + UInt64(start); return InspectorSearchMatch(byteRange: offset..<(offset + UInt64(needle.count))) }
                         }
                         start += skip[Int(last)]
                     } else { start += 1 }
@@ -282,7 +339,7 @@ public final class PagedFileReader: @unchecked Sendable {
                 guard count > 0 else { break }
                 if carryCount > 0 { memmove(bytes.advanced(by: count), bytes.advanced(by: chunkSize), carryCount) }
                 baseOffset = begin
-                if let result = foundRange(count + carryCount, { start in UInt64(start) + begin < startOffset }) { progress?(1); return result }
+                if let result = try foundRange(count + carryCount, { start in UInt64(start) + begin < startOffset }) { progress?(1); return result }
                 let newCarryCount = min(overlap, count + carryCount)
                 if newCarryCount > 0 { memmove(bytes.advanced(by: chunkSize), bytes, newCarryCount) }
                 carryCount = newCarryCount
@@ -300,7 +357,7 @@ public final class PagedFileReader: @unchecked Sendable {
                 let count = try preadIntoBuffer(bytes.advanced(by: carryCount), count: amount, offset: cursor)
                 guard count > 0 else { break }
                 baseOffset = cursor - UInt64(carryCount)
-                if let result = foundRange(carryCount + count, { baseOffset + UInt64($0) >= startOffset }) { progress?(1); return result }
+                if let result = try foundRange(carryCount + count, { baseOffset + UInt64($0) >= startOffset }) { progress?(1); return result }
                 let newCarryCount = min(overlap, carryCount + count)
                 if newCarryCount > 0 { memmove(bytes.advanced(by: chunkSize), bytes.advanced(by: carryCount + count - newCarryCount), newCarryCount) }
                 carryCount = newCarryCount
@@ -320,6 +377,29 @@ public final class PagedFileReader: @unchecked Sendable {
         return result
     }
 
+    private struct WordBoundaryEncoding {
+        let encoding: String.Encoding
+        let isUTF8: Bool
+        init(_ encoding: String.Encoding, isUTF8: Bool) { self.encoding = encoding; self.isUTF8 = isUTF8 }
+    }
+
+    private static let asciiWordTable: [Bool] = (0...255).map { value in
+        (65...90).contains(value) || (97...122).contains(value) || (48...57).contains(value) || value == 95
+    }
+
+    /// Exact ICU `[\p{L}\p{M}\p{N}_]` membership via the scalar's general category.
+    private static func isUnicodeWordScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar == "_" { return true }
+        switch scalar.properties.generalCategory {
+        case .uppercaseLetter, .lowercaseLetter, .titlecaseLetter, .modifierLetter, .otherLetter,
+             .nonspacingMark, .spacingMark, .enclosingMark,
+             .decimalNumber, .letterNumber, .otherNumber:
+            return true
+        default:
+            return false
+        }
+    }
+
     private static let asciiFoldTable: [UInt8] = (0...255).map { value in
         let byte = UInt8(value)
         return byte >= 65 && byte <= 90 ? byte + 32 : byte
@@ -335,17 +415,24 @@ public final class PagedFileReader: @unchecked Sendable {
 
     public func offset(forLine line: UInt64, chunkSize: Int = 256 * 1024) throws -> UInt64 {
         guard line > 1 else { return 0 }
+        let capacity = max(1, chunkSize)
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+        defer { buffer.deallocate() }
         var offset: UInt64 = 0
         var current: UInt64 = 1
         while offset < fileSize {
             try Task.checkCancellation()
-            let data = try read(offset: offset, count: chunkSize)
-            if data.isEmpty { break }
-            for (index, byte) in data.enumerated() where byte == 0x0a {
+            let amount = min(capacity, Int(min(UInt64(Int.max), fileSize - offset)))
+            let count = try preadIntoBuffer(buffer, count: amount, offset: offset)
+            if count <= 0 { break }
+            var scan = UnsafeMutableRawPointer(buffer)
+            let end = UnsafeMutableRawPointer(buffer.advanced(by: count))
+            while scan < end, let hit = Darwin.memchr(scan, 0x0a, end - scan) {
                 current += 1
-                if current == line { return offset + UInt64(index) + 1 }
+                if current == line { return offset + UInt64(hit - UnsafeMutableRawPointer(buffer)) + 1 }
+                scan = hit + 1
             }
-            offset += UInt64(data.count)
+            offset += UInt64(count)
         }
         return fileSize
     }

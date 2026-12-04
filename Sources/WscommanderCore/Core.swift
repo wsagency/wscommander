@@ -322,27 +322,108 @@ public struct LocalDirectoryListing: DirectoryListing {
 }
 
 public enum FileNamePattern {
-    public struct Matcher {
-        private let expressions: [NSRegularExpression]
+    /// Case-insensitive `*`/`?` wildcard matcher for `;`-separated patterns.
+    public struct Matcher: Sendable {
+        private struct Pattern: Sendable {
+            /// Lowercased ASCII bytes, or `nil` when the pattern contains non-ASCII characters.
+            let ascii: [UInt8]?
+            let characters: [Character]
+        }
+
+        private let patterns: [Pattern]
 
         public init(patterns: String) {
-            expressions = patterns.split(separator: ";").compactMap { part in
+            self.patterns = patterns.split(separator: ";").compactMap { part in
                 let pattern = part.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !pattern.isEmpty else { return nil }
-                let expression = pattern.reduce(into: "^") { result, character in
-                    switch character {
-                    case "*": result += ".*"
-                    case "?": result += "."
-                    default: result += NSRegularExpression.escapedPattern(for: String(character))
-                    }
-                } + "$"
-                return try? NSRegularExpression(pattern: expression, options: [.caseInsensitive])
+                let lowered = pattern.lowercased()
+                let isASCII = pattern.utf8.allSatisfy { $0 < 0x80 }
+                return Pattern(ascii: isASCII ? Array(lowered.utf8) : nil, characters: Array(lowered))
             }
         }
 
         public func matches(_ name: String) -> Bool {
-            let range = NSRange(name.startIndex..<name.endIndex, in: name)
-            return expressions.contains { $0.firstMatch(in: name, range: range) != nil }
+            guard !patterns.isEmpty else { return false }
+            var name = name
+            let asciiResult: Bool? = name.withUTF8 { bytes in
+                guard Self.isASCII(bytes) else { return nil }
+                var unicodeCandidate = false
+                for pattern in patterns {
+                    guard let ascii = pattern.ascii else { unicodeCandidate = true; continue }
+                    if ascii.withUnsafeBufferPointer({ Self.asciiGlob($0, bytes) }) { return true }
+                }
+                return unicodeCandidate ? nil : false
+            }
+            if let asciiResult { return asciiResult }
+            let characters = Array(name.lowercased())
+            return patterns.contains { Self.characterGlob($0.characters, characters) }
+        }
+
+        private static func isASCII(_ bytes: UnsafeBufferPointer<UInt8>) -> Bool {
+            var index = 0
+            let count = bytes.count
+            if let base = bytes.baseAddress {
+                let raw = UnsafeRawPointer(base)
+                while index + 8 <= count {
+                    if raw.loadUnaligned(fromByteOffset: index, as: UInt64.self) & 0x8080_8080_8080_8080 != 0 { return false }
+                    index += 8
+                }
+            }
+            while index < count {
+                if bytes[index] >= 0x80 { return false }
+                index += 1
+            }
+            return true
+        }
+
+        @inline(__always)
+        private static func foldASCII(_ byte: UInt8) -> UInt8 {
+            byte &- 0x41 < 26 ? byte | 0x20 : byte
+        }
+
+        /// Iterative glob with single-star backtracking; `pattern` is already lowercased.
+        private static func asciiGlob(_ pattern: UnsafeBufferPointer<UInt8>, _ name: UnsafeBufferPointer<UInt8>) -> Bool {
+            var p = 0, n = 0
+            var star = -1, starName = 0
+            while n < name.count {
+                if p < pattern.count {
+                    let token = pattern[p]
+                    if token == UInt8(ascii: "*") {
+                        star = p; starName = n; p += 1
+                        continue
+                    }
+                    if token == UInt8(ascii: "?") || token == foldASCII(name[n]) {
+                        p += 1; n += 1
+                        continue
+                    }
+                }
+                guard star >= 0 else { return false }
+                p = star + 1; starName += 1; n = starName
+            }
+            while p < pattern.count && pattern[p] == UInt8(ascii: "*") { p += 1 }
+            return p == pattern.count
+        }
+
+        private static func characterGlob(_ pattern: [Character], _ name: [Character]) -> Bool {
+            var p = 0, n = 0
+            var star = -1, starName = 0
+            while n < name.count {
+                if p < pattern.count {
+                    let token = pattern[p]
+                    if token == "*" {
+                        star = p; starName = n; p += 1
+                        continue
+                    }
+                    if token == "?" || token == name[n] {
+                        p += 1; n += 1
+                        continue
+                    }
+                }
+                guard star >= 0 else { return false }
+                p = star + 1; starName += 1; n = starName
+            }
+            while p < pattern.count && pattern[p] == "*" { p += 1 }
+            return p == pattern.count
         }
     }
 

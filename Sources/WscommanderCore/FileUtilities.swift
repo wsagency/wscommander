@@ -364,6 +364,61 @@ public struct ChecksumVerification: Sendable, Equatable {
     }
 }
 
+/// Read size for `FileChecksums.digest`; larger than `utilityBufferSize` to cut syscalls while hashing.
+private let checksumBufferSize = 256 * 1024
+
+/// Streaming state for exactly one checksum algorithm.
+private enum ActiveChecksum {
+    case crc32(UInt32)
+    case md5(Insecure.MD5)
+    case sha1(Insecure.SHA1)
+    case sha256(SHA256)
+    case sha384(SHA384)
+    case sha512(SHA512)
+    case sha3(SHA3)
+    case blake3(BLAKE3)
+
+    init(_ algorithm: ChecksumAlgorithm) {
+        switch algorithm {
+        case .crc32: self = .crc32(0xffff_ffff)
+        case .md5: self = .md5(Insecure.MD5())
+        case .sha1: self = .sha1(Insecure.SHA1())
+        case .sha256: self = .sha256(SHA256())
+        case .sha384: self = .sha384(SHA384())
+        case .sha512: self = .sha512(SHA512())
+        case .sha3_256: self = .sha3(SHA3(bits: 256))
+        case .sha3_512: self = .sha3(SHA3(bits: 512))
+        case .blake3: self = .blake3(BLAKE3())
+        }
+    }
+
+    mutating func update(_ input: UnsafeRawBufferPointer) {
+        switch self {
+        case .crc32(let crc): self = .crc32(CRC32.update(crc, input))
+        case .md5(var state): state.update(bufferPointer: input); self = .md5(state)
+        case .sha1(var state): state.update(bufferPointer: input); self = .sha1(state)
+        case .sha256(var state): state.update(bufferPointer: input); self = .sha256(state)
+        case .sha384(var state): state.update(bufferPointer: input); self = .sha384(state)
+        case .sha512(var state): state.update(bufferPointer: input); self = .sha512(state)
+        case .sha3(var state): state.update(input); self = .sha3(state)
+        case .blake3(var state): state.update(input); self = .blake3(state)
+        }
+    }
+
+    mutating func finalize() -> [UInt8] {
+        switch self {
+        case .crc32(let crc): return withUnsafeBytes(of: crc ^ 0xffff_ffff) { Array($0.reversed()) }
+        case .md5(let state): return Array(state.finalize())
+        case .sha1(let state): return Array(state.finalize())
+        case .sha256(let state): return Array(state.finalize())
+        case .sha384(let state): return Array(state.finalize())
+        case .sha512(let state): return Array(state.finalize())
+        case .sha3(var state): return state.finalize()
+        case .blake3(var state): return state.finalize()
+        }
+    }
+}
+
 /// Computes, writes, and verifies standard checksum files.
 public enum FileChecksums {
     /// Computes a file digest using a single bounded reusable buffer. With `length`, the digest
@@ -372,23 +427,15 @@ public enum FileChecksums {
         var remaining = length
         let descriptor = try openUtilityFile(url)
         defer { _ = close(descriptor) }
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: utilityBufferSize, alignment: 1)
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: checksumBufferSize, alignment: 1)
         defer { buffer.deallocate() }
 
-        var crc: UInt32 = 0xffff_ffff
-        var md5 = Insecure.MD5()
-        var sha1 = Insecure.SHA1()
-        var sha256 = SHA256()
-        var sha384 = SHA384()
-        var sha512 = SHA512()
-        var sha3_256 = SHA3(bits: 256)
-        var sha3_512 = SHA3(bits: 512)
-        var blake3 = BLAKE3()
-
+        // Only the selected algorithm's state is constructed.
+        var hasher = ActiveChecksum(algorithm)
         while true {
             try Task.checkCancellation()
             if remaining == 0 { break }
-            let count = read(descriptor, buffer, Int(min(UInt64(utilityBufferSize), remaining ?? .max)))
+            let count = read(descriptor, buffer, Int(min(UInt64(checksumBufferSize), remaining ?? .max)))
             if count == 0 {
                 guard remaining == nil else { throw CorePOSIXError(code: EIO, path: url.path) }
                 break
@@ -398,34 +445,10 @@ public enum FileChecksums {
                 throw CorePOSIXError(errno)
             }
             remaining = remaining.map { $0 - UInt64(count) }
-            buffer.withMemoryRebound(to: UInt8.self, capacity: count) { bytes in
-                let input = UnsafeRawBufferPointer(start: bytes, count: count)
-                switch algorithm {
-                case .crc32: crc = CRC32.update(crc, input)
-                case .md5: md5.update(bufferPointer: input)
-                case .sha1: sha1.update(bufferPointer: input)
-                case .sha256: sha256.update(bufferPointer: input)
-                case .sha384: sha384.update(bufferPointer: input)
-                case .sha512: sha512.update(bufferPointer: input)
-                case .sha3_256: sha3_256.update(input)
-                case .sha3_512: sha3_512.update(input)
-                case .blake3: blake3.update(input)
-                }
-            }
+            hasher.update(UnsafeRawBufferPointer(start: buffer, count: count))
         }
 
-        let digestBytes: [UInt8]
-        switch algorithm {
-        case .crc32: digestBytes = withUnsafeBytes(of: crc ^ 0xffff_ffff) { Array($0.reversed()) }
-        case .md5: digestBytes = Array(md5.finalize())
-        case .sha1: digestBytes = Array(sha1.finalize())
-        case .sha256: digestBytes = Array(sha256.finalize())
-        case .sha384: digestBytes = Array(sha384.finalize())
-        case .sha512: digestBytes = Array(sha512.finalize())
-        case .sha3_256: digestBytes = sha3_256.finalize()
-        case .sha3_512: digestBytes = sha3_512.finalize()
-        case .blake3: digestBytes = blake3.finalize()
-        }
+        let digestBytes = hasher.finalize()
         return digestBytes.map { String(format: "%02x", $0) }.joined()
     }
 

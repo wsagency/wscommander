@@ -1,6 +1,7 @@
 import Compression
 import Darwin
 import Foundation
+import zlib
 
 /// Errors encountered while reading or writing a ZIP archive.
 public enum ZipArchiveError: Error, LocalizedError, Sendable {
@@ -821,163 +822,119 @@ public enum ZipArchiveWriter {
 
         var centralDirectory: [Data] = []
         var added: [String] = []
-        for (file, name, isDirectory) in files {
-            try Task.checkCancellation()
-            let nameData = Data(name.utf8)
-            guard nameData.count <= 65_535 else {
-                throw ZipArchiveError.invalidArchive("filename too long")
-            }
-            var fileInfo = stat()
-            guard lstat(file.path, &fileInfo) == 0 else {
-                throw ZipArchiveError.io(String(cString: strerror(errno)))
-            }
-            guard (fileInfo.st_mode & S_IFMT) != S_IFLNK else {
-                skippedSymlinks.append(file.path)
-                continue
-            }
-            let isRegularFile = !isDirectory
-            guard !isRegularFile || (fileInfo.st_mode & S_IFMT) == S_IFREG else {
-                continue
-            }
-
-            let localHeaderOffset = try handle.offset()
-            let compressionMethod: UInt16 = method == .deflate && isRegularFile ? 8 : 0
-            let expectedSize = isRegularFile ? UInt64(max(0, fileInfo.st_size)) : 0
-            let timestamp = Self.dosTimestamp(
-                Date(timeIntervalSince1970: TimeInterval(fileInfo.st_mtimespec.tv_sec))
-            )
-            var localHeader = Data()
-            localHeader.put32(0x04034b50)
-            localHeader.put16(45)
-            localHeader.put16(0x808)
-            localHeader.put16(compressionMethod)
-            localHeader.put16(timestamp.time)
-            localHeader.put16(timestamp.date)
-            localHeader.put32(0)
-            localHeader.put32(0xffff_ffff)
-            localHeader.put32(0xffff_ffff)
-            localHeader.put16(UInt16(nameData.count))
-            localHeader.put16(20)
-            localHeader.append(nameData)
-            localHeader.put16(1)
-            localHeader.put16(16)
-            localHeader.put64(0)
-            localHeader.put64(0)
-            try handle.write(contentsOf: localHeader)
-
-            var crc: UInt32 = 0xffff_ffff
-            var uncompressedSize: UInt64 = 0
-            var compressedSize: UInt64 = 0
-            if isRegularFile {
-                let inputDescriptor = open(file.path, O_RDONLY | O_NOFOLLOW)
-                guard inputDescriptor >= 0 else {
+        let workerCount = max(1, min(ProcessInfo.processInfo.activeProcessorCount, 8))
+        var nextFile = 0
+        while nextFile < files.count {
+            // Plan a window of entries in archive order; small DEFLATE files in it are encoded in parallel.
+            var window: [PlannedZipEntry] = []
+            var windowBytes: UInt64 = 0
+            while nextFile < files.count && windowBytes < Self.parallelWindowBytes && window.count < Self.parallelWindowEntries {
+                let (file, name, isDirectory) = files[nextFile]
+                nextFile += 1
+                try Task.checkCancellation()
+                let nameData = Data(name.utf8)
+                guard nameData.count <= 65_535 else {
+                    throw ZipArchiveError.invalidArchive("filename too long")
+                }
+                var fileInfo = stat()
+                guard lstat(file.path, &fileInfo) == 0 else {
                     throw ZipArchiveError.io(String(cString: strerror(errno)))
                 }
-                defer { _ = close(inputDescriptor) }
-                var openedInfo = stat()
-                guard fstat(inputDescriptor, &openedInfo) == 0,
-                      (openedInfo.st_mode & S_IFMT) == S_IFREG,
-                      openedInfo.st_dev == fileInfo.st_dev,
-                      openedInfo.st_ino == fileInfo.st_ino else {
-                    throw ZipArchiveError.io(String(localized: "Source changed while creating archive.", bundle: .main, comment: "ZIP archive error."))
+                guard (fileInfo.st_mode & S_IFMT) != S_IFLNK else {
+                    skippedSymlinks.append(file.path)
+                    continue
                 }
-
-                let bufferSize = 65_536
-                let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-                let outputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
-                defer {
-                    inputBuffer.deallocate()
-                    outputBuffer.deallocate()
+                let isRegularFile = !isDirectory
+                guard !isRegularFile || (fileInfo.st_mode & S_IFMT) == S_IFREG else {
+                    continue
                 }
-                var stream = compression_stream(
-                    dst_ptr: outputBuffer,
-                    dst_size: bufferSize,
-                    src_ptr: UnsafePointer(inputBuffer),
-                    src_size: 0,
-                    state: nil
-                )
-                if compressionMethod == 8 {
-                    guard compression_stream_init(&stream, COMPRESSION_STREAM_ENCODE, COMPRESSION_ZLIB) != COMPRESSION_STATUS_ERROR else {
-                        throw ZipArchiveError.invalidArchive("cannot initialize deflate encoder")
-                    }
-                }
-                defer {
-                    if compressionMethod == 8 {
-                        compression_stream_destroy(&stream)
-                    }
-                }
-
-                var endReached = false
-                var streamEnded = false
-                while !endReached || (compressionMethod == 8 && !streamEnded) {
-                    try Task.checkCancellation()
-                    if !endReached && stream.src_size == 0 {
-                        let count = try readChunkFromDescriptor(
-                            inputDescriptor,
-                            into: inputBuffer,
-                            count: bufferSize
-                        )
-                        endReached = count == 0
-                        if count > 0 {
-                            let inputBytes = UnsafeRawBufferPointer(start: inputBuffer, count: count)
-                            crc = CRC32.update(crc, inputBytes)
-                            uncompressedSize += UInt64(count)
-                        }
-
-                        if compressionMethod == 0 {
-                            if count > 0 {
-                                let inputBytes = UnsafeRawBufferPointer(start: inputBuffer, count: count)
-                                try writeAllToDescriptor(outputDescriptor, bytes: inputBytes)
-                                compressedSize += UInt64(count)
-                            }
-                            progress?(name, uncompressedSize, expectedSize)
-                            continue
-                        }
-                        stream.src_ptr = UnsafePointer(inputBuffer)
-                        stream.src_size = count
-                    }
-
-                    if compressionMethod == 8 {
-                        stream.dst_ptr = outputBuffer
-                        stream.dst_size = bufferSize
-                        let flags = endReached ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
-                        let status = compression_stream_process(&stream, flags)
-                        let produced = bufferSize - stream.dst_size
-                        if produced > 0 {
-                            let outputBytes = UnsafeRawBufferPointer(start: outputBuffer, count: produced)
-                            try writeAllToDescriptor(outputDescriptor, bytes: outputBytes)
-                            compressedSize += UInt64(produced)
-                        }
-                        if status == COMPRESSION_STATUS_ERROR {
-                            throw ZipArchiveError.invalidArchive("deflate encoding failed")
-                        }
-                        streamEnded = status == COMPRESSION_STATUS_END
-                        if !streamEnded && stream.src_size == 0 && endReached && produced == 0 {
-                            throw ZipArchiveError.invalidArchive("deflate encoder stalled")
-                        }
-                    }
-                    progress?(name, uncompressedSize, expectedSize)
-                }
+                let expectedSize = isRegularFile ? UInt64(max(0, fileInfo.st_size)) : 0
+                let parallel = isRegularFile && method == .deflate && expectedSize <= Self.parallelFileLimit
+                if parallel { windowBytes += expectedSize }
+                window.append(PlannedZipEntry(
+                    url: file, name: name, nameData: nameData, isDirectory: isDirectory,
+                    info: fileInfo, expectedSize: expectedSize, parallel: parallel
+                ))
             }
-            crc ^= 0xffff_ffff
-            let descriptor = Self.dataDescriptor(
-                crc: crc,
-                compressedSize: compressedSize,
-                uncompressedSize: uncompressedSize
-            )
-            try handle.write(contentsOf: descriptor)
-            let centralEntry = Self.centralDirectoryEntry(
-                name: nameData,
-                method: compressionMethod,
-                isDirectory: isDirectory,
-                timestamp: timestamp,
-                crc: crc,
-                compressedSize: compressedSize,
-                uncompressedSize: uncompressedSize,
-                localOffset: localHeaderOffset
-            )
-            centralDirectory.append(centralEntry)
-            added.append(name)
+
+            let encoded = Self.encodeInParallel(window, workerCount: workerCount)
+            try Task.checkCancellation()
+
+            for (index, entry) in window.enumerated() {
+                try Task.checkCancellation()
+                let name = entry.name
+                let nameData = entry.nameData
+                let isDirectory = entry.isDirectory
+                let isRegularFile = !isDirectory
+                let expectedSize = entry.expectedSize
+                let localHeaderOffset = try handle.offset()
+                let compressionMethod: UInt16 = method == .deflate && isRegularFile ? 8 : 0
+                let timestamp = Self.dosTimestamp(
+                    Date(timeIntervalSince1970: TimeInterval(entry.info.st_mtimespec.tv_sec))
+                )
+                var localHeader = Data()
+                localHeader.put32(0x04034b50)
+                localHeader.put16(45)
+                localHeader.put16(0x808)
+                localHeader.put16(compressionMethod)
+                localHeader.put16(timestamp.time)
+                localHeader.put16(timestamp.date)
+                localHeader.put32(0)
+                localHeader.put32(0xffff_ffff)
+                localHeader.put32(0xffff_ffff)
+                localHeader.put16(UInt16(nameData.count))
+                localHeader.put16(20)
+                localHeader.append(nameData)
+                localHeader.put16(1)
+                localHeader.put16(16)
+                localHeader.put64(0)
+                localHeader.put64(0)
+                try handle.write(contentsOf: localHeader)
+
+                var crc: UInt32 = 0xffff_ffff
+                var uncompressedSize: UInt64 = 0
+                var compressedSize: UInt64 = 0
+                if let result = encoded[index] {
+                    let body = try result.get()
+                    try body.data.withUnsafeBytes { try writeAllToDescriptor(outputDescriptor, bytes: $0) }
+                    crc = body.crc
+                    uncompressedSize = body.uncompressedSize
+                    compressedSize = UInt64(body.data.count)
+                    progress?(name, uncompressedSize, expectedSize)
+                } else if isRegularFile {
+                    let inputDescriptor = try Self.openValidated(entry)
+                    defer { _ = close(inputDescriptor) }
+                    let totals = try Self.encode(
+                        inputDescriptor,
+                        deflate: compressionMethod == 8,
+                        checkCancellation: { try Task.checkCancellation() },
+                        emit: { try writeAllToDescriptor(outputDescriptor, bytes: $0) },
+                        progress: { progress?(name, $0, expectedSize) }
+                    )
+                    crc = totals.crc
+                    uncompressedSize = totals.uncompressedSize
+                    compressedSize = totals.compressedSize
+                }
+                crc ^= 0xffff_ffff
+                let descriptor = Self.dataDescriptor(
+                    crc: crc,
+                    compressedSize: compressedSize,
+                    uncompressedSize: uncompressedSize
+                )
+                try handle.write(contentsOf: descriptor)
+                let centralEntry = Self.centralDirectoryEntry(
+                    name: nameData,
+                    method: compressionMethod,
+                    isDirectory: isDirectory,
+                    timestamp: timestamp,
+                    crc: crc,
+                    compressedSize: compressedSize,
+                    uncompressedSize: uncompressedSize,
+                    localOffset: localHeaderOffset
+                )
+                centralDirectory.append(centralEntry)
+                added.append(name)
+            }
         }
         try Task.checkCancellation()
         let centralDirectoryOffset = try handle.offset()
@@ -1025,6 +982,202 @@ public enum ZipArchiveWriter {
         try Task.checkCancellation()
         completed = true
         return ArchiveCreationResult(added: added, skippedSymlinks: skippedSymlinks, created: created)
+    }
+
+    /// Regular files up to this size are DEFLATE-encoded into memory by parallel workers.
+    private static let parallelFileLimit: UInt64 = 4 * 1024 * 1024
+    /// Upper bound (plus at most one file) of uncompressed bytes encoded in memory per window.
+    private static let parallelWindowBytes: UInt64 = 64 * 1024 * 1024
+    private static let parallelWindowEntries = 4096
+
+    private struct PlannedZipEntry {
+        let url: URL
+        let name: String
+        let nameData: Data
+        let isDirectory: Bool
+        /// `lstat` taken while planning; the opened descriptor must still match it.
+        let info: stat
+        let expectedSize: UInt64
+        let parallel: Bool
+    }
+
+    /// An entry body already compressed in memory; `crc` is still pre-inverted.
+    private struct EncodedZipEntry {
+        let data: Data
+        let crc: UInt32
+        let uncompressedSize: UInt64
+    }
+
+    /// Per-window results shared by the parallel encoders; each slot is written once.
+    private final class ParallelEncodingState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var results: [Int: Result<EncodedZipEntry, Error>] = [:]
+        private var next = 0
+        private var cancelled = false
+
+        func claim(_ count: Int) -> Int? {
+            lock.lock(); defer { lock.unlock() }
+            guard next < count else { return nil }
+            next += 1
+            return next - 1
+        }
+
+        func store(_ result: Result<EncodedZipEntry, Error>, at index: Int) {
+            lock.lock(); defer { lock.unlock() }
+            results[index] = result
+        }
+
+        /// Worker threads other than the caller have no task context, so the caller's
+        /// observation of `Task.isCancelled` is shared with them here.
+        func checkCancellation() throws {
+            lock.lock(); defer { lock.unlock() }
+            if Task.isCancelled { cancelled = true }
+            if cancelled { throw CancellationError() }
+        }
+
+        func take() -> [Int: Result<EncodedZipEntry, Error>] {
+            lock.lock(); defer { lock.unlock() }
+            return results
+        }
+    }
+
+    /// Encodes the window's parallel-eligible entries; keys are window indices.
+    private static func encodeInParallel(
+        _ window: [PlannedZipEntry],
+        workerCount: Int
+    ) -> [Int: Result<EncodedZipEntry, Error>] {
+        let jobs = window.indices.filter { window[$0].parallel }
+        guard !jobs.isEmpty else { return [:] }
+        let state = ParallelEncodingState()
+        DispatchQueue.concurrentPerform(iterations: min(workerCount, jobs.count)) { _ in
+            while let job = state.claim(jobs.count) {
+                let index = jobs[job]
+                let entry = window[index]
+                state.store(Result {
+                    try state.checkCancellation()
+                    let inputDescriptor = try openValidated(entry)
+                    defer { _ = close(inputDescriptor) }
+                    var data = Data(capacity: Int(entry.expectedSize) + 64)
+                    let totals = try encode(
+                        inputDescriptor,
+                        deflate: true,
+                        checkCancellation: { try state.checkCancellation() },
+                        emit: { data.append(contentsOf: $0) },
+                        progress: { _ in }
+                    )
+                    return EncodedZipEntry(data: data, crc: totals.crc, uncompressedSize: totals.uncompressedSize)
+                }, at: index)
+            }
+        }
+        return state.take()
+    }
+
+    /// Opens a planned regular file, rejecting it if it is no longer the file that was `lstat`ed.
+    private static func openValidated(_ entry: PlannedZipEntry) throws -> Int32 {
+        let inputDescriptor = open(entry.url.path, O_RDONLY | O_NOFOLLOW)
+        guard inputDescriptor >= 0 else {
+            throw ZipArchiveError.io(String(cString: strerror(errno)))
+        }
+        var openedInfo = stat()
+        guard fstat(inputDescriptor, &openedInfo) == 0,
+              (openedInfo.st_mode & S_IFMT) == S_IFREG,
+              openedInfo.st_dev == entry.info.st_dev,
+              openedInfo.st_ino == entry.info.st_ino else {
+            _ = close(inputDescriptor)
+            throw ZipArchiveError.io(String(localized: "Source changed while creating archive.", bundle: .main, comment: "ZIP archive error."))
+        }
+        return inputDescriptor
+    }
+
+    /// Streams a file through CRC32 and optional DEFLATE with bounded buffers, handing output to `emit`.
+    /// The returned `crc` is pre-inverted, like the running value callers start at `0xffff_ffff`.
+    private static func encode(
+        _ inputDescriptor: Int32,
+        deflate: Bool,
+        checkCancellation: () throws -> Void,
+        emit: (UnsafeRawBufferPointer) throws -> Void,
+        progress: (UInt64) -> Void
+    ) throws -> (crc: UInt32, uncompressedSize: UInt64, compressedSize: UInt64) {
+        var crc: UInt32 = 0xffff_ffff
+        var uncompressedSize: UInt64 = 0
+        var compressedSize: UInt64 = 0
+        let bufferSize = 65_536
+        let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        let outputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
+        defer {
+            inputBuffer.deallocate()
+            outputBuffer.deallocate()
+        }
+        var stream = compression_stream(
+            dst_ptr: outputBuffer,
+            dst_size: bufferSize,
+            src_ptr: UnsafePointer(inputBuffer),
+            src_size: 0,
+            state: nil
+        )
+        if deflate {
+            guard compression_stream_init(&stream, COMPRESSION_STREAM_ENCODE, COMPRESSION_ZLIB) != COMPRESSION_STATUS_ERROR else {
+                throw ZipArchiveError.invalidArchive("cannot initialize deflate encoder")
+            }
+        }
+        defer {
+            if deflate {
+                compression_stream_destroy(&stream)
+            }
+        }
+
+        var endReached = false
+        var streamEnded = false
+        while !endReached || (deflate && !streamEnded) {
+            try checkCancellation()
+            if !endReached && stream.src_size == 0 {
+                let count = try readChunkFromDescriptor(
+                    inputDescriptor,
+                    into: inputBuffer,
+                    count: bufferSize
+                )
+                endReached = count == 0
+                if count > 0 {
+                    let inputBytes = UnsafeRawBufferPointer(start: inputBuffer, count: count)
+                    crc = CRC32.update(crc, inputBytes)
+                    uncompressedSize += UInt64(count)
+                }
+
+                if !deflate {
+                    if count > 0 {
+                        let inputBytes = UnsafeRawBufferPointer(start: inputBuffer, count: count)
+                        try emit(inputBytes)
+                        compressedSize += UInt64(count)
+                    }
+                    progress(uncompressedSize)
+                    continue
+                }
+                stream.src_ptr = UnsafePointer(inputBuffer)
+                stream.src_size = count
+            }
+
+            if deflate {
+                stream.dst_ptr = outputBuffer
+                stream.dst_size = bufferSize
+                let flags = endReached ? Int32(COMPRESSION_STREAM_FINALIZE.rawValue) : 0
+                let status = compression_stream_process(&stream, flags)
+                let produced = bufferSize - stream.dst_size
+                if produced > 0 {
+                    let outputBytes = UnsafeRawBufferPointer(start: outputBuffer, count: produced)
+                    try emit(outputBytes)
+                    compressedSize += UInt64(produced)
+                }
+                if status == COMPRESSION_STATUS_ERROR {
+                    throw ZipArchiveError.invalidArchive("deflate encoding failed")
+                }
+                streamEnded = status == COMPRESSION_STATUS_END
+                if !streamEnded && stream.src_size == 0 && endReached && produced == 0 {
+                    throw ZipArchiveError.invalidArchive("deflate encoder stalled")
+                }
+            }
+            progress(uncompressedSize)
+        }
+        return (crc, uncompressedSize, compressedSize)
     }
 
     private static func dataDescriptor(
@@ -1147,20 +1300,12 @@ private func writeAllToDescriptor(_ descriptor: Int32, bytes: UnsafeRawBufferPoi
 }
 
 enum CRC32 {
-    private static let table: [UInt32] = (0..<256).map { index in
-        var value = UInt32(index)
-        for _ in 0..<8 {
-            value = value & 1 == 1 ? (value >> 1) ^ 0xedb88320 : value >> 1
-        }
-        return value
-    }
-
+    /// Advances a pre-inverted running CRC (callers start at `0xffff_ffff` and invert at the end)
+    /// using zlib's hardware-accelerated `crc32_z`, which works on non-inverted values.
     static func update(_ crc: UInt32, _ bytes: UnsafeRawBufferPointer) -> UInt32 {
-        var value = crc
-        for byte in bytes {
-            value = table[Int((value ^ UInt32(byte)) & 0xff)] ^ (value >> 8)
-        }
-        return value
+        guard let base = bytes.baseAddress, !bytes.isEmpty else { return crc }
+        let updated = zlib.crc32_z(uLong(crc ^ 0xffff_ffff), base.assumingMemoryBound(to: Bytef.self), z_size_t(bytes.count))
+        return UInt32(truncatingIfNeeded: updated) ^ 0xffff_ffff
     }
 }
 private extension Data {

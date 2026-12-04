@@ -167,3 +167,51 @@ The baseline executable was built from `fde4768` with the same `swiftc -O` harne
 | Decoded whole-word fallback | 245.0, 247.6, 244.2 | 245.0 | 236.2, 237.3, 236.9 | 236.9 | Report only |
 
 The optimized run printed start load average `{ 4.13 5.65 5.84 }`; the host was macOS 26.1, Mac17,2, arm64. The byte paths use one encoded needle, a reusable `pread` buffer, overlap of query-length minus one, and a Boyer–Moore–Horspool scan; ASCII-insensitive comparisons use a 256-byte folding table. Regex, whole-word, non-ASCII case-insensitive, and UTF-16 case-insensitive queries remain decoded. The decoded whole-word result is reported without a target because Foundation regular-expression scanning remains the dominant slow-path cost. Results are one host/cache state; the earlier user-reported 138 MB/s baseline was not independently reproduced by this fixture, whose baseline p50 was 219.8 MB/s.
+
+## Korak 0 Pure-Swift Core Hot-Path Optimization Results
+
+Executed on host `Mac17,2`, macOS `27.2.1`, `arm64`, local APFS volume (`/dev/disk3s5` on `/System/Volumes/Data`). Baseline (`Before`) measurements were captured directly from `5e9d7f2` before modifying any file under `Sources/WscommanderCore/`; `After` measurements ran on identical fixtures and harness (`Benchmarks/run-core-hotpaths-benchmark.sh` and `Benchmarks/run-search-benchmark.sh`). Zero third-party dependencies were added; only standard Apple system modules (`CryptoKit`, `zlib`, `Darwin`) and pure Swift concurrency/byte-level algorithms are used.
+
+### Summary of Optimizations
+1. **Hashing (`ModernChecksums.swift`, `ZipArchive.swift`, `FileUtilities.swift`):** Dispatched `SHA3` (256/512) to `CryptoKit.SHA3_256`/`SHA3_512` on macOS 26.0+ (preserving scalar Keccak fallback for macOS 13–25); rewrote `BLAKE3` with inline fixed buffers/chaining stack and unaligned `UInt32` loads (zero per-chunk heap allocations); switched `CRC32.update` to `zlib.crc32_z`; lazy single-algorithm initialization + 256 KiB buffer in `FileChecksums.digest`.
+2. **Parallel ZIP Creation (`ZipArchive.swift`):** Parallelized DEFLATE + CRC-32 across bounded batches (`min(activeProcessorCount, 8)`, up to 64 MiB / 4096 entries in flight, regular `.deflate` entries ≤ 4 MiB) before deterministic sequential writing, keeping TOCTOU `st_dev`/`st_ino` validation and larger/`.store` streaming intact.
+3. **Lister Search (`PagedFileReader.swift`):** Extended raw-byte Boyer–Moore–Horspool scanning to cover `wholeWords: true` on ASCII-compatible encodings (O(1) ASCII table + exact Unicode `\p{L}\p{M}\p{N}_` scalar boundary verification across chunk edges) and rewrote `offset(forLine:)` with `Darwin.memchr` + reusable buffer.
+4. **Find Files & Quick Search (`Core.swift`, `SearchCriteria.swift`, `DirectorySearching.swift`):** Replaced `NSRegularExpression` in `FileNamePattern.Matcher` with an iterative zero-regex glob matcher; switched `SearchCriteria` and `LocalDirectorySearcher` directory enumeration to `getattrlistbulk`, skipping `lstat`/`stat` for regular files and parallelizing content scans up to 8 workers with a reusable 256 KiB `SearchStreamScanner` (BMH + UTF-8 check + whole-word boundaries).
+5. **Diff, Duplicates & SFTP (`FileComparison.swift`, `DuplicateFinder.swift`, `SFTPClient.swift`):** Upgraded `FileComparison.binary` to 256 KiB `Darwin.memcmp`; replaced O(D²) `FileComparison.text` trace matrix (~268 MB max) with `Int`-interned keys + linear-space bidirectional Myers divide-and-conquer (`LinearMyers`); parallelized `DuplicateFinder` prefix and full SHA-256 stages (with a single-read shortcut for files ≤ 4 KiB and bugfix for short reads in `prefixHash`); raised `SFTPClient` pipeline window from `4` (256 KiB) to `32` requests (2 MiB) in flight.
+
+### Core Hot-Paths Benchmark (`Benchmarks/run-core-hotpaths-benchmark.sh`)
+
+Each scenario runs 1 warmup + 3 measured runs and reports p50 median latency (`ms`) and decimal throughput (`MB/s`). Bit-exact digests and counts matched identically between Before and After runs.
+
+| Scenario | Before p50 (ms) | After p50 (ms) | Before (MB/s) | After (MB/s) | Speedup | Output Validation |
+|---|---:|---:|---:|---:|---:|---|
+| Find Files Content (`find_files_content_4k`, 32 MiB tree) | 1,486.44 ms | **48.07 ms** | 21.5 MB/s | **664.9 MB/s** | **30.9×** | matches=0 (full scan, exact) |
+| CRC-32 Hash (`hash_crc32_256m`, 256 MiB) | 452.13 ms | **17.13 ms** | 593.7 MB/s | **15,667.6 MB/s** | **26.4×** | digest `255a847a` |
+| Lister Go-to-Line (`lister_goto_line_2m`, 2M lines) | 455.78 ms | **17.62 ms** | 364.2 MB/s | **9,419.5 MB/s** | **25.9×** | offset `165999917` |
+| Lister Whole-Word (`lister_whole_word_256m`, 256 MiB) | 1,119.40 ms | **114.88 ms** | 239.8 MB/s | **2,336.7 MB/s** | **9.7×** | match=false |
+| ZIP Create Deflate (`zip_create_200x256k`, 50 MiB) | 173.15 ms | **19.60 ms** | 302.8 MB/s | **2,675.5 MB/s** | **8.8×** | entries=200 |
+| Quick Search (`quick_search_4k`, 32 MiB tree) | 386.44 ms | **56.52 ms** | 82.7 MB/s | **565.4 MB/s** | **6.8×** | matches=20 |
+| Binary Compare (`compare_binary_256m`, 2×256 MiB) | 98.48 ms | **25.40 ms** | 5,451.5 MB/s | **21,133.7 MB/s** | **3.9×** | identical=true |
+| Duplicate Finder (`duplicate_finder_600x128k`, 75 MiB) | 63.78 ms | **20.67 ms** | 1,233.0 MB/s | **3,804.7 MB/s** | **3.1×** | groups=200 |
+| Find Files Glob (`find_files_glob_4k`, 4k files) | 39.30 ms | **16.57 ms** | 813.3 MB/s | **1,928.7 MB/s** | **2.4×** | matches=2,400 |
+| ZIP Extract Deflate (`zip_extract_200x256k`, 50 MiB) | 154.44 ms | **82.77 ms** | 339.5 MB/s | **633.5 MB/s** | **1.9×** | entries=200 |
+| BLAKE3 Hash (`hash_blake3_256m`, 256 MiB) | 259.65 ms | **168.13 ms** | 1,033.8 MB/s | **1,596.6 MB/s** | **1.54×** | digest `becf6b3859f0` |
+| Text Diff (`compare_text_12k_lines`, 12k lines) | 37.17 ms | **27.91 ms** | 52.3 MB/s | **69.7 MB/s** | **1.33×** | O(D) space (no 268 MB trace) |
+| SHA3-256 Hash (`hash_sha3_256_256m`, 256 MiB) | 259.97 ms | 261.05 ms | 1,032.6 MB/s | 1,028.3 MB/s | ~1.0× | digest `96f556cd750a` (CryptoKit parity) |
+| SHA3-512 Hash (`hash_sha3_512_256m`, 256 MiB) | 473.20 ms | 480.98 ms | 567.3 MB/s | 558.1 MB/s | ~1.0× | digest `56efed4a7d0e` (CryptoKit parity) |
+
+### 1 GiB Lister Search & Zero-Regression Checks (`Mac17,2`, macOS 27.2.1, arm64)
+
+- **1 GiB Lister Search (`Benchmarks/run-search-benchmark.sh`):**
+  - `case-sensitive`: Before `0.249 s` (`4,320.8 MB/s` p50) → After `0.246 s` (**`4,360.9 MB/s`** p50)
+  - `case-insensitive`: Before `0.300 s` (`3,581.3 MB/s` p50) → After `0.323 s` (**`3,329.3 MB/s`** p50)
+  - **`slow` (`wholeWords: true`)**: Before `2.202 s` (`487.6 MB/s` p50) → After **`0.332 s`** (**`3,231.2 MB/s`** p50, run 3 `3,249.4 MB/s` — **6.6× faster!**)
+- **100k Directory Listing (`Benchmarks/run-listing-benchmark.sh`):**
+  - 1,000 entries: `0.002531 s` warm p50 / `0.003469 s` p95 (PASS)
+  - 10,000 entries: `0.011540 s` warm p50 / `0.014849 s` p95 (PASS)
+  - **100,000 entries:** **`0.135734 s`** warm p50 / `0.139650 s` p95 (PASS — well below the `0.36 s` target)
+- **Copy Benchmark (`Benchmarks/run-copy-benchmark.sh`):**
+  - Single 1 GiB clone: `0.006520 s` p50 (`164,694.86 MB/s`, SHA256=PASS, `shared_blocks=true`)
+  - Single 1 GiB forced streaming: `0.259018 s` p50 (`4,145.43 MB/s`, SHA256=PASS)
+  - Tree 10,000 × 4 KiB clone / streaming: `2.189290 s` / `2.313588 s` p50 (correctness=PASS)
+

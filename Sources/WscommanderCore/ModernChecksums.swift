@@ -1,5 +1,30 @@
+#if canImport(CryptoKit)
+import CryptoKit
+#endif
 import Darwin
 import Foundation
+
+#if canImport(CryptoKit)
+/// System SHA-3 hashers (macOS 26+) behind a non-availability-gated existential.
+private protocol NativeSHA3Hasher: Sendable {
+    mutating func update(_ input: UnsafeRawBufferPointer)
+    func finalizedBytes() -> [UInt8]
+}
+
+@available(macOS 26.0, *)
+private struct NativeSHA3_256: NativeSHA3Hasher {
+    var hasher = CryptoKit.SHA3_256()
+    mutating func update(_ input: UnsafeRawBufferPointer) { hasher.update(bufferPointer: input) }
+    func finalizedBytes() -> [UInt8] { Array(hasher.finalize()) }
+}
+
+@available(macOS 26.0, *)
+private struct NativeSHA3_512: NativeSHA3Hasher {
+    var hasher = CryptoKit.SHA3_512()
+    mutating func update(_ input: UnsafeRawBufferPointer) { hasher.update(bufferPointer: input) }
+    func finalizedBytes() -> [UInt8] { Array(hasher.finalize()) }
+}
+#endif
 
 /// Incremental SHA-3 (FIPS 202) and BLAKE3 hash implementations.
 private struct KeccakState: Sendable {
@@ -67,15 +92,31 @@ public struct SHA3: Sendable {
     private var buffer: [UInt8] = []
     private let outputBytes: Int
     private let rate: Int
+    #if canImport(CryptoKit)
+    /// CryptoKit hasher when available; the scalar Keccak below serves macOS 13–25.
+    private var native: (any NativeSHA3Hasher)?
+    #endif
 
     public init(bits: Int) {
         precondition(bits == 256 || bits == 512)
         outputBytes = bits / 8
         rate = bits == 256 ? 136 : 72
+        #if canImport(CryptoKit)
+        if #available(macOS 26.0, *) {
+            if bits == 256 { native = NativeSHA3_256() } else { native = NativeSHA3_512() }
+            return
+        }
+        #endif
         buffer.reserveCapacity(rate)
     }
 
     public mutating func update(_ input: UnsafeRawBufferPointer) {
+        #if canImport(CryptoKit)
+        if native != nil {
+            native!.update(input)
+            return
+        }
+        #endif
         var offset = 0
         if !buffer.isEmpty {
             let amount = min(rate - buffer.count, input.count)
@@ -98,6 +139,9 @@ public struct SHA3: Sendable {
     public mutating func update(_ data: Data) { data.withUnsafeBytes { update($0) } }
 
     public mutating func finalize() -> [UInt8] {
+        #if canImport(CryptoKit)
+        if let native { return native.finalizedBytes() }
+        #endif
         var final = buffer
         final.append(0x06)
         final.append(contentsOf: repeatElement(0, count: rate - final.count))
@@ -353,96 +397,214 @@ public struct SHA3: Sendable {
 
 /// Incremental BLAKE3 with 256-bit output.
 public struct BLAKE3: Sendable {
-    private var chunk = [UInt8]()
+    private typealias Bytes256 = (SIMD64<UInt8>, SIMD64<UInt8>, SIMD64<UInt8>, SIMD64<UInt8>)
+    private typealias Bytes1K = (Bytes256, Bytes256, Bytes256, Bytes256)
+    private typealias Bytes4K = (Bytes1K, Bytes1K, Bytes1K, Bytes1K)
+    private typealias CV4 = (SIMD8<UInt32>, SIMD8<UInt32>, SIMD8<UInt32>, SIMD8<UInt32>)
+    private typealias CV16 = (CV4, CV4, CV4, CV4)
+    private typealias CV64 = (CV16, CV16, CV16, CV16)
+    /// Chaining values of up to four chunks compressed in parallel, one SIMD lane per chunk.
+    private typealias LaneCVs = (
+        SIMD4<UInt32>, SIMD4<UInt32>, SIMD4<UInt32>, SIMD4<UInt32>,
+        SIMD4<UInt32>, SIMD4<UInt32>, SIMD4<UInt32>, SIMD4<UInt32>
+    )
+
+    /// Staging for up to four 1 KiB chunks; inline so hashing never allocates.
+    private var chunk: Bytes4K
+    private var chunkLength = 0
     private var chunkCounter: UInt64 = 0
-    private var stack = [[UInt32]]()
-    public init() { chunk.reserveCapacity(4096) }
+    /// Merkle subtree stack; BLAKE3 needs at most 54 entries for 2^64 bytes of input.
+    private var stack: CV64
+    private var stackCount = 0
+
+    public init() {
+        let zeroBytes = SIMD64<UInt8>()
+        let bytes256: Bytes256 = (zeroBytes, zeroBytes, zeroBytes, zeroBytes)
+        let bytes1K: Bytes1K = (bytes256, bytes256, bytes256, bytes256)
+        chunk = (bytes1K, bytes1K, bytes1K, bytes1K)
+        let zeroCV = SIMD8<UInt32>()
+        let cv4: CV4 = (zeroCV, zeroCV, zeroCV, zeroCV)
+        let cv16: CV16 = (cv4, cv4, cv4, cv4)
+        stack = (cv16, cv16, cv16, cv16)
+    }
 
     public mutating func update(_ input: UnsafeRawBufferPointer) {
-        let bytes = input.bindMemory(to: UInt8.self)
+        guard let base = input.baseAddress, !input.isEmpty else { return }
+        let total = input.count
         var offset = 0
-        while offset < bytes.count {
-            if chunk.count == 4096 { processChunks(4) }
-            let amount = min(4096 - chunk.count, bytes.count - offset)
-            chunk.append(contentsOf: bytes[offset..<(offset + amount)])
+        while offset < total {
+            if chunkLength == 4096 {
+                let counter = chunkCounter
+                let cvs = withUnsafeBytes(of: &chunk) { Self.compressChunks($0.baseAddress!, count: 4, counter: counter) }
+                pushCVs(cvs, count: 4)
+                chunkLength = 0
+            }
+            // Whole 4 KiB groups that are not the final input compress straight from the caller's bytes.
+            if chunkLength == 0 {
+                while total - offset > 4096 {
+                    let cvs = Self.compressChunks(base + offset, count: 4, counter: chunkCounter)
+                    pushCVs(cvs, count: 4)
+                    offset += 4096
+                }
+            }
+            let start = chunkLength
+            let amount = min(4096 - start, total - offset)
+            withUnsafeMutableBytes(of: &chunk) { staging in
+                (staging.baseAddress! + start).copyMemory(from: base + offset, byteCount: amount)
+            }
+            chunkLength = start + amount
             offset += amount
         }
     }
     public mutating func update(_ data: Data) { data.withUnsafeBytes { update($0) } }
 
     public mutating func finalize() -> [UInt8] {
-        while chunk.count > 1024 {
-            let completedChunks = min(4, (chunk.count - 1) / 1024)
-            processChunks(completedChunks)
+        var offset = 0
+        while chunkLength - offset > 1024 {
+            let completedChunks = min(4, (chunkLength - offset - 1) / 1024)
+            let start = offset
+            let counter = chunkCounter
+            let cvs = withUnsafeBytes(of: &chunk) {
+                Self.compressChunks($0.baseAddress! + start, count: completedChunks, counter: counter)
+            }
+            pushCVs(cvs, count: completedChunks)
+            offset += completedChunks * 1024
         }
-        var output = chunkOutput(chunk, counter: chunkCounter)
-        var parents = stack
-        while let left = parents.popLast() { output = parentOutput(left, output.chainingValue) }
+        let start = offset
+        let length = chunkLength - offset
+        let counter = chunkCounter
+        var output = withUnsafeBytes(of: &chunk) {
+            Self.chunkOutput($0.baseAddress! + start, count: length, counter: counter)
+        }
+        var index = stackCount
+        while index > 0 {
+            index -= 1
+            output = Self.parentOutput(stackValue(index), output.chainingValue)
+        }
         return output.rootBytes(32)
     }
 
-    private mutating func pushCV(_ input: [UInt32]) {
+    private func stackValue(_ index: Int) -> SIMD8<UInt32> {
+        withUnsafeBytes(of: stack) { $0.load(fromByteOffset: index * 32, as: SIMD8<UInt32>.self) }
+    }
+
+    private mutating func pushCVs(_ cvs: LaneCVs, count: Int) {
+        for lane in 0..<count {
+            pushCV(SIMD8(cvs.0[lane], cvs.1[lane], cvs.2[lane], cvs.3[lane], cvs.4[lane], cvs.5[lane], cvs.6[lane], cvs.7[lane]))
+        }
+    }
+
+    private mutating func pushCV(_ input: SIMD8<UInt32>) {
         var cv = input
         chunkCounter += 1
         var total = chunkCounter
-        while total & 1 == 0 {
-            cv = parentOutput(stack.removeLast(), cv).chainingValue
-            total >>= 1
+        var depth = stackCount
+        withUnsafeMutableBytes(of: &stack) { slots in
+            while total & 1 == 0 {
+                depth -= 1
+                let left = slots.load(fromByteOffset: depth * 32, as: SIMD8<UInt32>.self)
+                cv = Self.parentOutput(left, cv).chainingValue
+                total >>= 1
+            }
+            slots.storeBytes(of: cv, toByteOffset: depth * 32, as: SIMD8<UInt32>.self)
         }
-        stack.append(cv)
+        stackCount = depth + 1
     }
 
-    private mutating func processChunks(_ count: Int) {
-        precondition((1...4).contains(count) && chunk.count >= count * 1024)
+    /// Compresses `count` (1...4) consecutive 1 KiB chunks at `bytes`, one chunk per SIMD lane.
+    private static func compressChunks(_ bytes: UnsafeRawPointer, count: Int, counter: UInt64) -> LaneCVs {
+        precondition((1...4).contains(count))
         let iv = Self.iv
-        var cv = (0..<8).map { SIMD4<UInt32>(repeating: iv[$0]) }
-        var state = [SIMD4<UInt32>](repeating: SIMD4<UInt32>(repeating: 0), count: 16)
-        var message = [SIMD4<UInt32>](repeating: SIMD4<UInt32>(repeating: 0), count: 16)
+        var c0 = SIMD4<UInt32>(repeating: iv[0]), c1 = SIMD4<UInt32>(repeating: iv[1])
+        var c2 = SIMD4<UInt32>(repeating: iv[2]), c3 = SIMD4<UInt32>(repeating: iv[3])
+        var c4 = SIMD4<UInt32>(repeating: iv[4]), c5 = SIMD4<UInt32>(repeating: iv[5])
+        var c6 = SIMD4<UInt32>(repeating: iv[6]), c7 = SIMD4<UInt32>(repeating: iv[7])
         var countersLow = SIMD4<UInt32>(repeating: 0)
         var countersHigh = SIMD4<UInt32>(repeating: 0)
         for lane in 0..<count {
-            let value = chunkCounter + UInt64(lane)
+            let value = counter + UInt64(lane)
             countersLow[lane] = UInt32(truncatingIfNeeded: value)
             countersHigh[lane] = UInt32(truncatingIfNeeded: value >> 32)
         }
         for blockIndex in 0..<16 {
-            for wordIndex in 0..<16 {
-                var word = SIMD4<UInt32>(repeating: 0)
-                for lane in 0..<count {
-                    let offset = lane * 1024 + blockIndex * 64 + wordIndex * 4
-                    word[lane] = UInt32(chunk[offset]) | UInt32(chunk[offset + 1]) << 8 | UInt32(chunk[offset + 2]) << 16 | UInt32(chunk[offset + 3]) << 24
+            let block = blockIndex * 64
+            var m0 = laneWords(bytes, count, block), m1 = laneWords(bytes, count, block + 4)
+            var m2 = laneWords(bytes, count, block + 8), m3 = laneWords(bytes, count, block + 12)
+            var m4 = laneWords(bytes, count, block + 16), m5 = laneWords(bytes, count, block + 20)
+            var m6 = laneWords(bytes, count, block + 24), m7 = laneWords(bytes, count, block + 28)
+            var m8 = laneWords(bytes, count, block + 32), m9 = laneWords(bytes, count, block + 36)
+            var m10 = laneWords(bytes, count, block + 40), m11 = laneWords(bytes, count, block + 44)
+            var m12 = laneWords(bytes, count, block + 48), m13 = laneWords(bytes, count, block + 52)
+            var m14 = laneWords(bytes, count, block + 56), m15 = laneWords(bytes, count, block + 60)
+            var v0 = c0, v1 = c1, v2 = c2, v3 = c3, v4 = c4, v5 = c5, v6 = c6, v7 = c7
+            var v8 = SIMD4<UInt32>(repeating: iv[0]), v9 = SIMD4<UInt32>(repeating: iv[1])
+            var v10 = SIMD4<UInt32>(repeating: iv[2]), v11 = SIMD4<UInt32>(repeating: iv[3])
+            var v12 = countersLow, v13 = countersHigh
+            var v14 = SIMD4<UInt32>(repeating: 64)
+            var v15 = SIMD4<UInt32>(repeating: (blockIndex == 0 ? 1 : 0) | (blockIndex == 15 ? 2 : 0))
+            for round in 0..<7 {
+                g(&v0, &v4, &v8, &v12, m0, m1)
+                g(&v1, &v5, &v9, &v13, m2, m3)
+                g(&v2, &v6, &v10, &v14, m4, m5)
+                g(&v3, &v7, &v11, &v15, m6, m7)
+                g(&v0, &v5, &v10, &v15, m8, m9)
+                g(&v1, &v6, &v11, &v12, m10, m11)
+                g(&v2, &v7, &v8, &v13, m12, m13)
+                g(&v3, &v4, &v9, &v14, m14, m15)
+                if round < 6 {
+                    (m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15) =
+                        (m2, m6, m3, m10, m7, m0, m4, m13, m1, m11, m12, m5, m9, m14, m15, m8)
                 }
-                message[wordIndex] = word
             }
-            Self.compressFourChunks(
-                chainingValues: &cv,
-                state: &state,
-                message: message,
-                countersLow: countersLow,
-                countersHigh: countersHigh,
-                flags: (blockIndex == 0 ? 1 : 0) | (blockIndex == 15 ? 2 : 0)
+            c0 = v0 ^ v8; c1 = v1 ^ v9; c2 = v2 ^ v10; c3 = v3 ^ v11
+            c4 = v4 ^ v12; c5 = v5 ^ v13; c6 = v6 ^ v14; c7 = v7 ^ v15
+        }
+        return (c0, c1, c2, c3, c4, c5, c6, c7)
+    }
+
+    /// Gathers the little-endian word at `offset` from each of `count` chunks; absent lanes are zero.
+    @inline(__always) private static func laneWords(_ bytes: UnsafeRawPointer, _ count: Int, _ offset: Int) -> SIMD4<UInt32> {
+        if count == 4 {
+            return SIMD4(
+                bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self).littleEndian,
+                bytes.loadUnaligned(fromByteOffset: offset + 1024, as: UInt32.self).littleEndian,
+                bytes.loadUnaligned(fromByteOffset: offset + 2048, as: UInt32.self).littleEndian,
+                bytes.loadUnaligned(fromByteOffset: offset + 3072, as: UInt32.self).littleEndian
             )
         }
+        var result = SIMD4<UInt32>(repeating: 0)
         for lane in 0..<count {
-            var scalarCV = [UInt32](repeating: 0, count: 8)
-            for word in 0..<8 { scalarCV[word] = cv[word][lane] }
-            pushCV(scalarCV)
+            result[lane] = bytes.loadUnaligned(fromByteOffset: offset + lane * 1024, as: UInt32.self).littleEndian
         }
-        chunk.removeSubrange(0..<(count * 1024))
+        return result
+    }
+
+    @inline(__always) private static func g(
+        _ a: inout SIMD4<UInt32>, _ b: inout SIMD4<UInt32>, _ c: inout SIMD4<UInt32>, _ d: inout SIMD4<UInt32>,
+        _ x: SIMD4<UInt32>, _ y: SIMD4<UInt32>
+    ) {
+        a = a &+ b &+ x
+        d = rotateRight(d ^ a, 16)
+        c = c &+ d
+        b = rotateRight(b ^ c, 12)
+        a = a &+ b &+ y
+        d = rotateRight(d ^ a, 8)
+        c = c &+ d
+        b = rotateRight(b ^ c, 7)
     }
 
     private struct Output {
-        let cv: [UInt32]
+        let cv: SIMD8<UInt32>
         let block: SIMD16<UInt32>
         let counter: UInt64
         let blockLength: UInt32
         let flags: UInt32
-        var chainingValue: [UInt32] {
-            let output = BLAKE3.compress(cv, block, counter, blockLength, flags)
-            return (0..<8).map { output[$0] }
+        var chainingValue: SIMD8<UInt32> {
+            BLAKE3.compress(cv, block, counter, blockLength, flags).lowHalf
         }
         func rootBytes(_ count: Int) -> [UInt8] {
             var result: [UInt8] = []
+            result.reserveCapacity(count)
             var outputCounter: UInt64 = 0
             while result.count < count {
                 let words = BLAKE3.compress(cv, block, outputCounter, blockLength, flags | 8)
@@ -456,78 +618,40 @@ public struct BLAKE3: Sendable {
         }
     }
 
-    private func chunkOutput(_ bytes: [UInt8], counter: UInt64) -> Output {
-        let blocks = max(1, (bytes.count + 63) / 64)
+    /// Output of the final (possibly partial or empty) chunk of `count` <= 1024 bytes.
+    private static func chunkOutput(_ bytes: UnsafeRawPointer, count: Int, counter: UInt64) -> Output {
+        let blocks = max(1, (count + 63) / 64)
         var cv = Self.iv
         if blocks > 1 {
             for index in 0..<(blocks-1) {
-                let block = words(bytes, startingAt: index * 64, count: 64)
-                let output = Self.compress(cv, block, counter, 64, (index == 0 ? 1 : 0))
-                for word in 0..<8 { cv[word] = output[word] }
+                let block = fullBlock(bytes + index * 64)
+                cv = Self.compress(cv, block, counter, 64, (index == 0 ? 1 : 0)).lowHalf
             }
         }
         let start = (blocks-1)*64
-        let lastCount = bytes.count - start
-        return Output(cv: cv, block: words(bytes, startingAt: start, count: lastCount), counter: counter, blockLength: UInt32(lastCount), flags: 2 | (blocks == 1 ? 1 : 0))
+        let lastCount = count - start
+        var last = SIMD16<UInt32>(repeating: 0)
+        withUnsafeMutableBytes(of: &last) { $0.baseAddress!.copyMemory(from: bytes + start, byteCount: lastCount) }
+        for i in 0..<16 { last[i] = UInt32(littleEndian: last[i]) }
+        return Output(cv: cv, block: last, counter: counter, blockLength: UInt32(lastCount), flags: 2 | (blocks == 1 ? 1 : 0))
     }
 
-    private func parentOutput(_ left: [UInt32], _ right: [UInt32]) -> Output {
-        var block = SIMD16<UInt32>(repeating: 0)
-        for i in 0..<8 { block[i] = left[i]; block[i + 8] = right[i] }
-        return Output(cv: Self.iv, block: block, counter: 0, blockLength: 64, flags: 4)
-    }
-    private func words(_ bytes: [UInt8], startingAt start: Int, count: Int) -> SIMD16<UInt32> {
+    @inline(__always) private static func fullBlock(_ bytes: UnsafeRawPointer) -> SIMD16<UInt32> {
         var result = SIMD16<UInt32>(repeating: 0)
-        for i in 0..<count { result[i >> 2] |= UInt32(bytes[start + i]) << UInt32((i & 3) * 8) }
+        for i in 0..<16 { result[i] = bytes.loadUnaligned(fromByteOffset: i * 4, as: UInt32.self).littleEndian }
         return result
     }
-    private static let iv: [UInt32] = [0x6A09E667,0xBB67AE85,0x3C6EF372,0xA54FF53A,0x510E527F,0x9B05688C,0x1F83D9AB,0x5BE0CD19]
-    private static let messageSchedule: [[Int]] = [[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],[2,6,3,10,7,0,4,13,1,11,12,5,9,14,15,8],[3,4,10,12,13,2,7,14,6,5,9,0,11,15,8,1],[10,7,12,9,14,3,13,15,4,0,11,2,5,8,1,6],[12,13,9,11,15,10,14,8,7,2,5,3,0,1,6,4],[9,14,11,5,8,12,15,1,13,3,0,10,2,6,4,7],[11,15,5,0,1,9,8,6,14,10,2,12,3,4,7,13]]
+
+    private static func parentOutput(_ left: SIMD8<UInt32>, _ right: SIMD8<UInt32>) -> Output {
+        Output(cv: Self.iv, block: SIMD16(lowHalf: left, highHalf: right), counter: 0, blockLength: 64, flags: 4)
+    }
+    private static let iv = SIMD8<UInt32>(0x6A09E667,0xBB67AE85,0x3C6EF372,0xA54FF53A,0x510E527F,0x9B05688C,0x1F83D9AB,0x5BE0CD19)
 
     private static func rotateRight(_ value: SIMD4<UInt32>, _ amount: UInt32) -> SIMD4<UInt32> {
         (value &>> SIMD4<UInt32>(repeating: amount)) | (value &<< SIMD4<UInt32>(repeating: 32 - amount))
     }
 
-    @inline(__always) private static func mix(_ a: Int, _ b: Int, _ c: Int, _ d: Int, _ x: SIMD4<UInt32>, _ y: SIMD4<UInt32>, _ state: inout [SIMD4<UInt32>]) {
-        state[a] = state[a] &+ state[b] &+ x
-        state[d] = rotateRight(state[d] ^ state[a], 16)
-        state[c] = state[c] &+ state[d]
-        state[b] = rotateRight(state[b] ^ state[c], 12)
-        state[a] = state[a] &+ state[b] &+ y
-        state[d] = rotateRight(state[d] ^ state[a], 8)
-        state[c] = state[c] &+ state[d]
-        state[b] = rotateRight(state[b] ^ state[c], 7)
-    }
-
-    private static func compressFourChunks(
-        chainingValues: inout [SIMD4<UInt32>],
-        state: inout [SIMD4<UInt32>],
-        message: [SIMD4<UInt32>],
-        countersLow: SIMD4<UInt32>,
-        countersHigh: SIMD4<UInt32>,
-        flags: UInt32
-    ) {
-        for i in 0..<8 { state[i] = chainingValues[i] }
-        let iv = Self.iv
-        state[8] = SIMD4(repeating: iv[0]); state[9] = SIMD4(repeating: iv[1])
-        state[10] = SIMD4(repeating: iv[2]); state[11] = SIMD4(repeating: iv[3])
-        state[12] = countersLow; state[13] = countersHigh
-        state[14] = SIMD4(repeating: 64); state[15] = SIMD4(repeating: flags)
-        for round in 0..<7 {
-            let p = Self.messageSchedule[round]
-            mix(0,4,8,12,message[p[0]],message[p[1]],&state)
-            mix(1,5,9,13,message[p[2]],message[p[3]],&state)
-            mix(2,6,10,14,message[p[4]],message[p[5]],&state)
-            mix(3,7,11,15,message[p[6]],message[p[7]],&state)
-            mix(0,5,10,15,message[p[8]],message[p[9]],&state)
-            mix(1,6,11,12,message[p[10]],message[p[11]],&state)
-            mix(2,7,8,13,message[p[12]],message[p[13]],&state)
-            mix(3,4,9,14,message[p[14]],message[p[15]],&state)
-        }
-        for i in 0..<8 { chainingValues[i] = state[i] ^ state[i+8] }
-    }
-
-    private static func compress(_ cv: [UInt32], _ block: SIMD16<UInt32>, _ counter: UInt64, _ blockLen: UInt32, _ flags: UInt32) -> SIMD16<UInt32> {
+    private static func compress(_ cv: SIMD8<UInt32>, _ block: SIMD16<UInt32>, _ counter: UInt64, _ blockLen: UInt32, _ flags: UInt32) -> SIMD16<UInt32> {
         let iv = Self.iv
         var v0 = cv[0]
         var v1 = cv[1]

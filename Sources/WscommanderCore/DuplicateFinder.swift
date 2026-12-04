@@ -120,41 +120,47 @@ public enum DuplicateFinder {
 
         for root in roots { try visit(root) }
 
-        let bySize = Dictionary(grouping: candidates, by: \.size)
-        var groups: [DuplicateGroup] = []
-        for (size, sameSizeFiles) in bySize where sameSizeFiles.count > 1 {
-            try Task.checkCancellation()
-            var byPrefix: [String: [Candidate]] = [:]
-            for candidate in sameSizeFiles {
-                try Task.checkCancellation()
-                let prefix = try prefixHash(candidate.url)
-                byPrefix[prefix, default: []].append(candidate)
-            }
+        let sameSizeCandidates = Dictionary(grouping: candidates, by: \.size)
+            .values
+            .filter { $0.count > 1 }
+            .flatMap { $0 }
+        try Task.checkCancellation()
+        let prefixes = try parallelMap(sameSizeCandidates) { try prefixHash($0.url) }
 
-            for possibleDuplicates in byPrefix.values where possibleDuplicates.count > 1 {
-                try Task.checkCancellation()
-                var byFullHash: [String: [Candidate]] = [:]
-                for candidate in possibleDuplicates {
-                    let digest = try FileChecksums.digest(candidate.url, algorithm: .sha256)
-                    byFullHash[digest, default: []].append(candidate)
-                }
-                for (digest, equalContent) in byFullHash where equalContent.count > 1 {
-                    let nameGroups: [[Candidate]]
-                    if options.requireSameName {
-                        nameGroups = Array(Dictionary(grouping: equalContent, by: \.name).values)
-                    } else {
-                        nameGroups = [equalContent]
-                    }
-                    for nameGroup in nameGroups where nameGroup.count > 1 {
-                        let files = nameGroup
-                            .map { DuplicateFile(url: $0.url, name: $0.name, size: size, sha256: digest) }
-                            .sorted { $0.url.path < $1.url.path }
-                        groups.append(DuplicateGroup(
-                            files: files,
-                            wastedBytes: size * UInt64(files.count - 1)
-                        ))
-                    }
-                }
+        // A prefix read that ended before `prefixByteCount` covered the whole file, so its
+        // digest is already the full SHA-256.
+        var byPrefix: [PrefixKey: [(candidate: Candidate, completeDigest: String?)]] = [:]
+        for (candidate, prefix) in zip(sameSizeCandidates, prefixes) {
+            byPrefix[PrefixKey(size: candidate.size, digest: prefix.digest), default: []]
+                .append((candidate, prefix.coversFile ? prefix.digest : nil))
+        }
+        let possibleDuplicates = byPrefix.values.filter { $0.count > 1 }.flatMap { $0 }
+        try Task.checkCancellation()
+        let fullDigests = try parallelMap(possibleDuplicates) { entry in
+            try entry.completeDigest ?? FileChecksums.digest(entry.candidate.url, algorithm: .sha256)
+        }
+
+        var byFullHash: [PrefixKey: [Candidate]] = [:]
+        for (entry, digest) in zip(possibleDuplicates, fullDigests) {
+            byFullHash[PrefixKey(size: entry.candidate.size, digest: digest), default: []].append(entry.candidate)
+        }
+
+        var groups: [DuplicateGroup] = []
+        for (key, equalContent) in byFullHash where equalContent.count > 1 {
+            let nameGroups: [[Candidate]]
+            if options.requireSameName {
+                nameGroups = Array(Dictionary(grouping: equalContent, by: \.name).values)
+            } else {
+                nameGroups = [equalContent]
+            }
+            for nameGroup in nameGroups where nameGroup.count > 1 {
+                let files = nameGroup
+                    .map { DuplicateFile(url: $0.url, name: $0.name, size: key.size, sha256: key.digest) }
+                    .sorted { $0.url.path < $1.url.path }
+                groups.append(DuplicateGroup(
+                    files: files,
+                    wastedBytes: key.size * UInt64(files.count - 1)
+                ))
             }
         }
 
@@ -169,7 +175,9 @@ public enum DuplicateFinder {
         )
     }
 
-    private static func prefixHash(_ url: URL) throws -> String {
+    /// Hashes up to `prefixByteCount` leading bytes; `coversFile` is true when the read
+    /// reached the end of the file first, making `digest` the full-content SHA-256.
+    private static func prefixHash(_ url: URL) throws -> (digest: String, coversFile: Bool) {
         let descriptor = open(url.path, O_RDONLY | O_NOFOLLOW)
         guard descriptor >= 0 else { throw CorePOSIXError(errno) }
         defer { _ = close(descriptor) }
@@ -178,20 +186,69 @@ public enum DuplicateFinder {
         defer { buffer.deallocate() }
         var hasher = SHA256()
         var consumed = 0
+        var reachedEnd = false
         while consumed < prefixByteCount {
             try Task.checkCancellation()
             let count = read(descriptor, buffer.advanced(by: consumed), prefixByteCount - consumed)
-            if count == 0 { break }
+            if count == 0 {
+                reachedEnd = true
+                break
+            }
             if count < 0 {
                 if errno == EINTR { continue }
                 throw CorePOSIXError(errno)
             }
-            buffer.withMemoryRebound(to: UInt8.self, capacity: count) { bytes in
+            buffer.advanced(by: consumed).withMemoryRebound(to: UInt8.self, capacity: count) { bytes in
                 hasher.update(bufferPointer: UnsafeRawBufferPointer(start: bytes, count: count))
             }
             consumed += count
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        return (hasher.finalize().map { String(format: "%02x", $0) }.joined(), reachedEnd)
+    }
+
+    /// Applies `transform` to every element on up to eight threads, preserving input order.
+    /// The first error stops the remaining work and is rethrown; cancellation of the calling
+    /// task is observed by every worker.
+    private static func parallelMap<Element, Result>(
+        _ elements: [Element],
+        _ transform: (Element) throws -> Result
+    ) throws -> [Result] {
+        guard !elements.isEmpty else { return [] }
+        let lock = NSLock()
+        var results = [Result?](repeating: nil, count: elements.count)
+        var firstError: Error?
+        var nextIndex = 0
+        let workerCount = min(ProcessInfo.processInfo.activeProcessorCount, 8, elements.count)
+
+        withUnsafeCurrentTask { task in
+            DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+                while true {
+                    lock.lock()
+                    if task?.isCancelled == true, firstError == nil { firstError = CancellationError() }
+                    guard firstError == nil, nextIndex < elements.count else {
+                        lock.unlock()
+                        return
+                    }
+                    let index = nextIndex
+                    nextIndex += 1
+                    lock.unlock()
+
+                    do {
+                        let value = try transform(elements[index])
+                        lock.lock()
+                        results[index] = value
+                        lock.unlock()
+                    } catch {
+                        lock.lock()
+                        if firstError == nil { firstError = error }
+                        lock.unlock()
+                    }
+                }
+            }
+        }
+        try Task.checkCancellation()
+        if let firstError { throw firstError }
+        return results.map { $0! }
     }
 }
 
@@ -210,5 +267,10 @@ private struct Candidate {
     let url: URL
     let name: String
     let size: UInt64
+}
+
+private struct PrefixKey: Hashable {
+    let size: UInt64
+    let digest: String
 }
 
