@@ -116,12 +116,12 @@ final class EleventhReviewCasesTests: XCTestCase {
     /// took `lister.modeWeb`, `lister.modePreview`, `view.quickLook`, and `view.quickViewPane` off.
     private static let invocable: Set<String> = [
         "application.about", "navigation.openLocation", "search.find",
-        "pane.newTab", "pane.closeTab", "pane.selectAll", "pane.selectGroup", "pane.unselectGroup",
+        "pane.newTab", "pane.closeTab", "pane.selectAll", "pane.deselectAll", "pane.selectGroup", "pane.unselectGroup",
         "navigation.back", "navigation.forward", "navigation.goParent", "navigation.goHome", "navigation.refresh",
         "pane.swap", "pane.targetEqualsSource", "pane.nextTab", "pane.previousTab",
         "pane.openDirectoryInNewTab", "pane.openDirectoryInOtherPaneTab",
         "view.toggleHiddenFiles", "view.toggleDirectoryTree", "view.toggleCommandOutput",
-        "view.chooseDirectoryFromTree", "view.toggleUserCommandBar", "view.modeFull", "view.modeBrief",
+        "view.chooseDirectoryFromTree", "view.toggleUserCommandBar", "view.toggleFunctionBar", "view.toggleCommandLine", "view.modeFull", "view.modeBrief",
         "view.modeThumbnails", "view.branch", "view.branchSelectedDirectories", "view.cancelBranchListing",
         "pane.cursorLeft", "pane.cursorRight", "pane.cursorUp", "pane.cursorDown",
         "view.sortAscending", "view.sortDescending",

@@ -22,7 +22,9 @@ const SUPPORTED_MCP_PROTOCOLS = new Set(['2025-11-25', '2025-06-18', '2025-03-26
 const PAGE_TO_MARKDOWN: Record<string, string> = {
   '/': '/index.md',
   '/index.html': '/index.md',
+  '/compare/total-commander-alternatives-mac': '/compare/total-commander-alternatives-mac.md',
   '/docs': '/docs.md',
+  '/docs/mcp-server': '/docs/mcp-server.md',
   '/developers': '/developers.md',
   '/mcp': '/mcp.md',
   '/pricing': '/pricing.md',
@@ -680,7 +682,7 @@ const MCP_RESOURCES = [
     uri: 'wsc://docs/overview',
     name: 'WS Commander Docs Overview',
     title: 'WS Commander Documentation & MCP Guide',
-    description: 'Markdown summary of WS Commander v1.0.10 Beta, benchmarks, SHA-256 verification, and 30 local MCP tools.',
+    description: 'Markdown summary of WS Commander v1.0.12 Beta, benchmarks, SHA-256 verification, and 30 local MCP tools.',
     mimeType: 'text/markdown',
   },
   {

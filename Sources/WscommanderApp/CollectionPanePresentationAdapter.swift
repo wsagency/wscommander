@@ -70,9 +70,24 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     var rootView: NSView { scrollView }
     var focusView: NSView { collectionView }
     var cursorID: PaneEntryID? {
-        guard let snapshot, let row = collectionView.selectionIndexPaths.map(\.item).min(),
-              snapshot.entries.indices.contains(row) else { return nil }
-        return snapshot.entries[row].id
+        snapshot?.cursorID ?? snapshot.flatMap { snap in
+            guard let row = collectionView.selectionIndexPaths.map(\.item).min(),
+                  snap.entries.indices.contains(row) else { return nil }
+            return snap.entries[row].id
+        }
+    }
+
+    func updateSelectionState(markedIDs: Set<PaneEntryID>, cursorID: PaneEntryID?) {
+        guard snapshot != nil else { return }
+        snapshot?.selectedIDs = markedIDs
+        snapshot?.cursorID = cursorID
+        let showCursorHighlight = markedIDs.isEmpty
+        for item in collectionView.visibleItems() {
+            guard let entryItem = item as? PaneCollectionViewItem, let id = entryItem.entryID else { continue }
+            entryItem.isMarked = markedIDs.contains(id)
+            entryItem.isCursor = (cursorID == id)
+            entryItem.usesCursorFillWhenUnmarked = showCursorHighlight
+        }
     }
 
     func render(_ snapshot: PanePresentationSnapshot) {
@@ -162,7 +177,10 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         guard let snapshot, snapshot.entries.indices.contains(indexPath.item) else { return item }
         item.configure(entry: snapshot.entries[indexPath.item], mode: snapshot.mode,
                        thumbnailSize: CGFloat(thumbnailSizeSlider.doubleValue), paneID: snapshot.paneID,
-                       palette: palette, font: titleFont)
+                       palette: palette, font: titleFont,
+                       isMarked: snapshot.selectedIDs.contains(snapshot.entries[indexPath.item].id),
+                       isCursor: snapshot.cursorID == snapshot.entries[indexPath.item].id,
+                       usesCursorFillWhenUnmarked: snapshot.selectedIDs.isEmpty)
         return item
     }
 
@@ -276,6 +294,15 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
     private var thumbnailWidthConstraint: NSLayoutConstraint?
     private var thumbnailHeightConstraint: NSLayoutConstraint?
     private var palette: WorkspacePalette?
+    var isMarked = false {
+        didSet { if isMarked != oldValue { updateSelectionAppearance() } }
+    }
+    var isCursor = false {
+        didSet { if isCursor != oldValue { updateSelectionAppearance() } }
+    }
+    var usesCursorFillWhenUnmarked = true {
+        didSet { if usesCursorFillWhenUnmarked != oldValue { updateSelectionAppearance() } }
+    }
 
     override var isSelected: Bool {
         didSet { updateSelectionAppearance() }
@@ -303,19 +330,28 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
         super.prepareForReuse()
         entryID = nil
         palette = nil
+        isMarked = false
+        isCursor = false
+        usesCursorFillWhenUnmarked = true
         updateSelectionAppearance()
         thumbnailImageView.image = nil
         thumbnailImageView.isHidden = false
     }
 
     func configure(entry: PaneEntry, mode: PaneViewMode, thumbnailSize: CGFloat, paneID: String,
-                   palette: WorkspacePalette?, font: NSFont) {
+                   palette: WorkspacePalette?, font: NSFont,
+                   isMarked: Bool, isCursor: Bool, usesCursorFillWhenUnmarked: Bool) {
         self.entryID = entry.id
         self.paneID = paneID
         entryName = entry.name
         self.palette = palette
+        self.isMarked = entry.name != ".." && isMarked
+        self.isCursor = isCursor
+        self.usesCursorFillWhenUnmarked = usesCursorFillWhenUnmarked
         titleLabel.font = font
-        titleLabel.textColor = palette?.text ?? .labelColor
+        titleLabel.textColor = (entry.isDirectory && entry.name != "..")
+            ? (palette?.folderText ?? palette?.text ?? .labelColor)
+            : (palette?.text ?? .labelColor)
         updateSelectionAppearance()
         let displayName = entry.displayName
         titleLabel.stringValue = displayName
@@ -353,11 +389,21 @@ private final class PaneCollectionViewItem: NSCollectionViewItem {
     }
 
     private func updateSelectionAppearance() {
-        let accent = palette?.accent
-        stack.layer?.backgroundColor = nil
-        stack.wantsLayer = accent != nil
+        let markColor = palette?.markedRow ?? palette?.accent ?? .controlAccentColor
+        let borderColor = palette?.cursorBorder ?? palette?.accent ?? .controlAccentColor
+        let fill: CGColor?
+        if isMarked || (isSelected && !usesCursorFillWhenUnmarked) {
+            fill = markColor.withAlphaComponent(0.30).cgColor
+        } else if isCursor && usesCursorFillWhenUnmarked || isSelected {
+            fill = (palette?.accent ?? .controlAccentColor).withAlphaComponent(0.24).cgColor
+        } else {
+            fill = nil
+        }
+        stack.wantsLayer = fill != nil || isCursor
         stack.layer?.cornerRadius = 6
-        stack.layer?.backgroundColor = isSelected ? accent?.withAlphaComponent(0.32).cgColor : nil
+        stack.layer?.backgroundColor = fill
+        stack.layer?.borderWidth = isCursor ? 1.5 : 0
+        stack.layer?.borderColor = isCursor ? borderColor.withAlphaComponent(0.90).cgColor : nil
     }
 }
 

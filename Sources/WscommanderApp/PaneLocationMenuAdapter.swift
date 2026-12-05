@@ -43,9 +43,20 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     private struct PickerRow {
         let filterEntry: LocationPickerFilterEntry
         let image: NSImage?
+        let badge: String?
         let toolTip: String?
         let isChecked: Bool
         let action: PickerAction?
+
+        init(filterEntry: LocationPickerFilterEntry, image: NSImage?, badge: String? = nil,
+             toolTip: String?, isChecked: Bool, action: PickerAction?) {
+            self.filterEntry = filterEntry
+            self.image = image
+            self.badge = badge
+            self.toolTip = toolTip
+            self.isChecked = isChecked
+            self.action = action
+        }
     }
 
     let control = LocationPopUpButton()
@@ -156,23 +167,34 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         onOpenNetworkVolumes?()
     }
 
+    private func networkMetadata(for location: PaneLocation, volumes: [MountedVolume])
+        -> (badge: String?, serverHost: String?, serverURL: String?) {
+        guard case .local(let url) = location,
+              let volume = MountedVolume.containing(url, among: volumes),
+              !volume.isLocal else {
+            return (nil, nil, nil)
+        }
+        return (volume.displayServerBadge, volume.serverHost, volume.networkVolume?.serverURL?.absoluteString)
+    }
+
     private func buildPickerRows() -> [PickerRow] {
         guard let location, let displayString else { return [] }
         var rows: [PickerRow] = []
         let display = displayString(location)
-        let volumes: [MountedVolume]
+        let volumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
         let currentTitle: String
         let currentImage: NSImage?
         let currentNetworkVolume: NetworkVolumeInfo?
+        let currentVolume: MountedVolume?
         if case .local(let url) = location {
-            volumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
             let volume = MountedVolume.containing(url, among: volumes)
+            currentVolume = volume
             currentTitle = volume.map(volumeName) ?? url.lastPathComponent
             currentImage = volume.flatMap(volumeIcon)
                 ?? NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
             currentNetworkVolume = volume?.networkVolume
         } else {
-            volumes = []
+            currentVolume = nil
             currentTitle = display
             currentNetworkVolume = nil
             let imageName: String
@@ -180,15 +202,19 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             currentImage = NSImage(systemSymbolName: imageName, accessibilityDescription: nil)
         }
         let resolvedCurrentTitle = currentTitle.isEmpty ? display : currentTitle
-        let currentTip = currentNetworkVolume?.serverURL?.absoluteString ?? display
+        let currentServerURL = currentNetworkVolume?.serverURL?.absoluteString
+        let currentBadge = currentVolume?.displayServerBadge
+        let currentHost = currentVolume?.serverHost ?? ""
+        let currentTip = currentServerURL ?? display
         rows.append(PickerRow(
             filterEntry: LocationPickerFilterEntry(
                 id: "current",
                 kind: .item,
                 title: resolvedCurrentTitle,
-                searchableText: "\(display) \(currentTip)"
+                searchableText: "\(display) \(currentTip) \(currentHost) \(currentBadge ?? "")"
             ),
             image: currentImage,
+            badge: currentBadge,
             toolTip: currentTip,
             isChecked: true,
             action: .selectLocation(location)
@@ -215,15 +241,18 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             ))
             for (index, recent) in recentLocations.reversed().enumerated() {
                 let recentDisplay = displayString(recent)
+                let meta = networkMetadata(for: recent, volumes: volumes)
+                let recentTip = [recentDisplay, meta.serverURL].compactMap { $0 }.joined(separator: " — ")
                 rows.append(PickerRow(
                     filterEntry: LocationPickerFilterEntry(
                         id: "recent-\(index)",
                         kind: .item,
                         title: recentDisplay,
-                        searchableText: recentDisplay
+                        searchableText: "\(recentDisplay) \(meta.serverHost ?? "") \(meta.badge ?? "") \(meta.serverURL ?? "")"
                     ),
                     image: nil,
-                    toolTip: recentDisplay,
+                    badge: meta.badge,
+                    toolTip: recentTip,
                     isChecked: false,
                     action: .selectLocation(recent)
                 ))
@@ -296,15 +325,17 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         ))
         for (index, volume) in volumes.compactMap(\.networkVolume).enumerated() {
             let serverURL = volume.serverURL?.absoluteString ?? ""
+            let badge = volume.displayServerBadge
             let tip = serverURL.isEmpty ? volume.url.path : serverURL
             rows.append(PickerRow(
                 filterEntry: LocationPickerFilterEntry(
                     id: "net-volume-\(index)",
                     kind: .item,
                     title: volume.name,
-                    searchableText: "\(volume.name) \(serverURL) \(volume.url.path)"
+                    searchableText: "\(volume.name) \(serverURL) \(volume.serverHost ?? "") \(badge ?? "") \(volume.url.path)"
                 ),
                 image: networkIcon,
+                badge: badge,
                 toolTip: tip,
                 isChecked: false,
                 action: .selectLocation(.local(volume.url))
@@ -317,40 +348,51 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         guard let location, let displayString else { return }
         control.removeAllItems()
         let display = displayString(location)
-        let volumes: [MountedVolume]
+        let volumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
         let currentTitle: String
         let currentImage: NSImage?
         let currentNetworkVolume: NetworkVolumeInfo?
+        let currentBadge: String?
         if case .local(let url) = location {
-            volumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
             let volume = MountedVolume.containing(url, among: volumes)
             currentTitle = volume.map(volumeName) ?? url.lastPathComponent
             currentImage = volume.flatMap(volumeIcon)
                 ?? NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
             currentNetworkVolume = volume?.networkVolume
+            currentBadge = volume?.displayServerBadge
         } else {
-            volumes = []
             currentTitle = display
             currentNetworkVolume = nil
+            currentBadge = nil
             let imageName: String
             if case .archive = location { imageName = "archivebox" } else { imageName = "network" }
             currentImage = NSImage(systemSymbolName: imageName, accessibilityDescription: nil)
         }
-        let current = NSMenuItem(title: currentTitle.isEmpty ? display : currentTitle,
+        let baseCurrent = currentTitle.isEmpty ? display : currentTitle
+        let formattedCurrent = currentBadge.map { "\(baseCurrent) (\($0))" } ?? baseCurrent
+        let current = NSMenuItem(title: formattedCurrent,
                                  action: #selector(chooseLocation(_:)), keyEquivalent: "")
         current.target = self
         current.representedObject = location
         current.image = currentImage
         current.toolTip = currentNetworkVolume?.serverURL?.absoluteString
+        control.toolTip = currentNetworkVolume?.serverURL?.absoluteString ?? display
         control.menu?.addItem(current)
         control.menu?.addItem(.separator())
         let recentHeader = NSMenuItem(title: String(localized: "Recent"), action: nil, keyEquivalent: "")
         recentHeader.isEnabled = false
         control.menu?.addItem(recentHeader)
         for recent in recentLocations.reversed() {
-            let item = NSMenuItem(title: displayString(recent), action: #selector(chooseLocation(_:)), keyEquivalent: "")
+            let meta = networkMetadata(for: recent, volumes: volumes)
+            let baseRecent = displayString(recent)
+            let item = NSMenuItem(
+                title: meta.badge.map { "\(baseRecent)  [\($0)]" } ?? baseRecent,
+                action: #selector(chooseLocation(_:)),
+                keyEquivalent: ""
+            )
             item.target = self
             item.representedObject = recent
+            item.toolTip = meta.serverURL ?? baseRecent
             control.menu?.addItem(item)
         }
         if case .local = location {
@@ -713,7 +755,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             let controlInScreen = window.convertToScreen(controlInWindow)
             let screenFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
 
-            let width = min(520, max(340, controlInScreen.width))
+            let width = min(540, max(380, controlInScreen.width))
             let chromeHeight: CGFloat = 49
             let rawListHeight: CGFloat = displayedRows.isEmpty
                 ? 28
@@ -929,13 +971,20 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 let cell: NSTableCellView
                 let checkView: NSImageView
                 let iconView: NSImageView
+                let badgeContainer: NSView
+                let badgeLabel: NSTextField
                 if let reused = tableView.makeView(withIdentifier: itemID, owner: self) as? NSTableCellView,
                    let stack = reused.subviews.first as? NSStackView,
+                   stack.arrangedSubviews.count >= 4,
                    let reusedCheck = stack.arrangedSubviews[0] as? NSImageView,
-                   let reusedIcon = stack.arrangedSubviews[1] as? NSImageView {
+                   let reusedIcon = stack.arrangedSubviews[1] as? NSImageView,
+                   let reusedBadgeContainer = stack.arrangedSubviews[3] as NSView?,
+                   let reusedBadgeLabel = reusedBadgeContainer.subviews.first as? NSTextField {
                     cell = reused
                     checkView = reusedCheck
                     iconView = reusedIcon
+                    badgeContainer = reusedBadgeContainer
+                    badgeLabel = reusedBadgeLabel
                 } else {
                     cell = NSTableCellView()
                     cell.identifier = itemID
@@ -950,7 +999,22 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                     label.font = .systemFont(ofSize: 13)
                     label.textColor = .labelColor
                     label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-                    let stack = NSStackView(views: [checkView, iconView, label])
+                    badgeLabel = NSTextField(labelWithString: "")
+                    badgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
+                    badgeLabel.textColor = .secondaryLabelColor
+                    badgeLabel.lineBreakMode = .byTruncatingTail
+                    badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+                    badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+                    badgeContainer = NSView()
+                    badgeContainer.wantsLayer = true
+                    badgeContainer.layer?.cornerRadius = 4
+                    badgeContainer.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.35).cgColor
+                    badgeContainer.translatesAutoresizingMaskIntoConstraints = false
+                    badgeContainer.setContentHuggingPriority(.required, for: .horizontal)
+                    badgeContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    badgeContainer.addSubview(badgeLabel)
+                    let stack = NSStackView(views: [checkView, iconView, label, badgeContainer])
                     stack.orientation = .horizontal
                     stack.alignment = .centerY
                     stack.spacing = 6
@@ -963,6 +1027,10 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                         checkView.heightAnchor.constraint(equalToConstant: 12),
                         iconView.widthAnchor.constraint(equalToConstant: 16),
                         iconView.heightAnchor.constraint(equalToConstant: 16),
+                        badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 5),
+                        badgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -5),
+                        badgeLabel.topAnchor.constraint(equalTo: badgeContainer.topAnchor, constant: 1),
+                        badgeLabel.bottomAnchor.constraint(equalTo: badgeContainer.bottomAnchor, constant: -1),
                         stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
                         stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -8),
                         stack.topAnchor.constraint(equalTo: cell.topAnchor),
@@ -984,6 +1052,13 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 cell.textField?.lineBreakMode = (title.hasPrefix("/") || title.hasPrefix("~/"))
                     ? .byTruncatingMiddle : .byTruncatingTail
                 cell.textField?.stringValue = title
+                if let badge = entry.badge, !badge.isEmpty {
+                    badgeLabel.stringValue = badge
+                    badgeContainer.isHidden = false
+                } else {
+                    badgeLabel.stringValue = ""
+                    badgeContainer.isHidden = true
+                }
                 cell.toolTip = entry.toolTip
                 return cell
             }

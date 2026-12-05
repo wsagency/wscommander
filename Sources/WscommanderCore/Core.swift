@@ -959,6 +959,80 @@ public struct PaneSelectionModel: Sendable {
         cursorID = id
     }
 
+    /// Clears all marked items while keeping the current cursor position intact.
+    public mutating func clearMarks() {
+        selectedIDs.removeAll()
+    }
+
+    /// Marks or unmarks the specified entry identifiers without altering marks outside the set.
+    public mutating func setMarked<S: Sequence>(_ marked: Bool, for ids: S, entries: [PaneEntry]) where S.Element == PaneEntryID {
+        let validIDs = Set(entries.lazy.filter { $0.name != ".." }.map(\.id))
+        let targetIDs = validIDs.intersection(ids)
+        if marked {
+            selectedIDs.formUnion(targetIDs)
+        } else {
+            selectedIDs.subtract(targetIDs)
+        }
+    }
+
+    /// Moves the cursor to `id` (if nil or present in `entries`) without modifying existing marks.
+    public mutating func moveCursor(to id: PaneEntryID?, in entries: [PaneEntry]) {
+        guard let id else {
+            cursorID = nil
+            return
+        }
+        if entries.contains(where: { $0.id == id }) {
+            cursorID = id
+        }
+    }
+
+    /// Extends or applies a contiguous mark change across `[from...to]` and moves the cursor to `to`,
+    /// preserving any marks outside that range.
+    @discardableResult
+    public mutating func shiftMoveCursor(
+        from originID: PaneEntryID?,
+        to targetID: PaneEntryID,
+        markState: Bool? = nil,
+        in entries: [PaneEntry]
+    ) -> Bool {
+        guard let toIndex = entries.firstIndex(where: { $0.id == targetID }) else {
+            return false
+        }
+        let fromIndex = originID.flatMap { origin in entries.firstIndex(where: { $0.id == origin }) } ?? toIndex
+        let lower = min(fromIndex, toIndex)
+        let upper = max(fromIndex, toIndex)
+        let resolvedMark: Bool
+        if let markState {
+            resolvedMark = markState
+        } else if entries[toIndex].name == "..", entries[fromIndex].name != ".." {
+            resolvedMark = !selectedIDs.contains(entries[fromIndex].id)
+        } else {
+            resolvedMark = !selectedIDs.contains(targetID)
+        }
+        let rangeIDs = entries[lower...upper].compactMap { $0.name == ".." ? nil : $0.id }
+        if resolvedMark {
+            selectedIDs.formUnion(rangeIDs)
+        } else {
+            selectedIDs.subtract(rangeIDs)
+        }
+        cursorID = targetID
+        return resolvedMark
+    }
+
+    /// Returns marked entries, or falls back to the focused cursor entry (excluding `..`) when nothing is marked.
+    public func effectiveSelectedEntries(in entries: [PaneEntry]) -> [PaneEntry] {
+        let marked = selectedEntries(in: entries)
+        if !marked.isEmpty {
+            return marked
+        }
+        guard let cursorID,
+              let cursorEntry = entries.first(where: { $0.id == cursorID && $0.name != ".." })
+        else {
+            return []
+        }
+        return [cursorEntry]
+    }
+
     public func selectedEntries(in entries: [PaneEntry]) -> [PaneEntry] {
         entries.filter { selectedIDs.contains($0.id) && $0.name != ".." }
     }

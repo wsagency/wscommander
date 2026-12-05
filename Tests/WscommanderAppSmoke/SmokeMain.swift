@@ -5357,10 +5357,22 @@ private final class AppKitSmoke {
                 guard let markerRow = rowIndex(named: "left-marker.txt", in: leftTable) else { return }
                 leftTable.selectRowIndexes(IndexSet(integer: markerRow), byExtendingSelection: false)
                 leftTable.keyDown(with: insertEvent(for: window))
+                let downArrow = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                                                 timestamp: 0, windowNumber: window.windowNumber,
+                                                 context: nil, characters: "", charactersIgnoringModifiers: "",
+                                                 isARepeat: false, keyCode: 125)!
                 guard let noteRow = rowIndex(named: "notes.md", in: leftTable),
-                      panes[0].selectedEntries.map(\.name) == ["notes.md"],
-                      leftTable.selectedRow == noteRow else {
-                    fail("Insert did not toggle the current mark off and advance to the next row.", timer: timer)
+                      panes[0].markedEntries.map(\.name) == ["left-marker.txt"],
+                      panes[0].cursorEntry?.name == "notes.md",
+                      leftTable.numberOfRows > noteRow else {
+                    fail("Insert did not mark left-marker.txt and advance cursor to notes.md.", timer: timer)
+                    return
+                }
+                leftTable.keyDown(with: downArrow)
+                guard panes[0].markedEntries.map(\.name) == ["left-marker.txt"],
+                      self.appDelegate.commandDispatcher.invoke("pane.deselectAll"),
+                      panes[0].markedEntries.isEmpty else {
+                    fail("Sticky arrow navigation or Deselect All failed after Insert.", timer: timer)
                     return
                 }
                 didPrepareTrancheOneUI = true
@@ -7973,7 +7985,15 @@ private final class AppKitSmoke {
             return false
         }
         for url in [sizeDirA, sizeDirB, sizeFile] { try? FileManager.default.removeItem(at: url) }
+        let cleanupSizeGen = leftPane.listingSnapshot.generation
         leftPane.refresh()
+        guard awaitListing(leftPane, after: cleanupSizeGen, matching: {
+            $0.location == .local(leftDirectory)
+                && !$0.entries.contains { ["size-dir-a", "size-dir-b", "size-file.txt"].contains($0.name) }
+        }) != nil else {
+            fputs("SMOKE FAIL: multi-folder size fixtures did not clear after cleanup.\n", stderr)
+            return false
+        }
         return true
     }
     private func verifyUtilityMenusAndCopyNames(leftPane: PaneViewController, table: CommanderTableView) -> Bool {
@@ -8093,12 +8113,14 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: pane clipboard, comparison, tab, or selected-only interactions failed.\n", stderr)
             return false
         }
-        guard let noteRow = rowIndex(named: "notes.md", in: table),
+        guard let markerRow = rowIndex(named: "left-marker.txt", in: table),
+              let noteRow = rowIndex(named: "notes.md", in: table),
               let compareItem = findMenuItem(title: "Compare by Content…", in: application.mainMenu),
               let compareAction = compareItem.action, let compareTarget = compareItem.target else {
             fputs("SMOKE FAIL: compare fixture or menu action missing.\n", stderr); return false
         }
-        table.selectRowIndexes(IndexSet([row, noteRow]), byExtendingSelection: false)
+        leftPane.onActivate?()
+        table.selectRowIndexes(IndexSet([markerRow, noteRow]), byExtendingSelection: false)
         guard leftPane.selectedEntries.count == 2,
               application.sendAction(compareAction, to: compareTarget, from: compareItem) else {
             fputs("SMOKE FAIL: Compare by Content menu action did not launch for two selected files.\n", stderr); return false
@@ -10578,7 +10600,8 @@ private func runSearchCriteriaSmoke(home: URL) throws {
         try stopFileData.write(to: stopRoot.appendingPathComponent("stop-\(index).txt"))
     }
     let stopContentQuery = "WSCOMMANDER_STOP_CANCEL_SENTINEL"
-    let stopLargeFileSize = UInt64(64 * 1024 * 1024)
+    // APFS sparse file (zero allocated blocks); sized for ~9.7 GiB/s BMH raw-byte scan throughput under -O so full scan takes ~3s and Stop-button cancellation (including the 0.5s quiet check) has reliable headroom.
+    let stopLargeFileSize = UInt64(32) * 1024 * 1024 * 1024
     let largeStopFileNames = ["zz-stop-a.txt"]
     for name in largeStopFileNames {
         let url = stopRoot.appendingPathComponent(name)
@@ -11343,7 +11366,7 @@ private extension AppKitSmoke {
         let create = try editor(opening: newTheme)
         let name = try control("theme-editor-name", in: create, as: NSTextField.self)
         let base = try control("theme-editor-base", in: create, as: NSPopUpButton.self)
-        let font = try control("theme-editor-font", in: create, as: NSComboBox.self)
+        let font = try control("theme-editor-font", in: create, as: FontPickerControl.self)
         let size = try control("theme-editor-size", in: create, as: NSTextField.self)
         let save = try control("theme-editor-save", in: create, as: NSButton.self)
         save.performClick(nil)
@@ -11564,7 +11587,7 @@ private extension AppKitSmoke {
               let tabs = findView(content, identifier: "settings-tabs", as: NSTabView.self) else {
             return "Settings command did not open the full Settings window."
         }
-        let expectedPanes = ["General", "Panels", "Operations", "Viewer, Editor & Terminal", "Keyboard", "Remote", "Automation", "Advanced"]
+        let expectedPanes = ["General", "Panels", "Theme", "Operations", "Viewer, Editor & Terminal", "Keyboard", "Remote", "Automation", "Advanced"]
         guard tabs.tabViewItems.map(\.label) == expectedPanes else {
             return "Settings window is missing one or more approved panes."
         }
@@ -11573,13 +11596,12 @@ private extension AppKitSmoke {
             settingsWindow.close()
             return error.localizedDescription
         }
-        tabs.selectTabViewItem(withIdentifier: "panels")
+        tabs.selectTabViewItem(withIdentifier: "theme")
         guard let pane = panes.first,
               let table = findView(pane.view, identifier: "left-pane-table", as: NSTableView.self),
-              let density = findView(content, identifier: "settings-panels-rowDensity", as: NSPopUpButton.self),
               let themeChoice = findView(content, identifier: "settings-panels-theme", as: NSPopUpButton.self) else {
             settingsWindow.close()
-            return "Panel settings controls or the active pane table are unavailable."
+            return "Theme settings controls or the active pane table are unavailable."
         }
         if let failure = verifyWorkspaceThemes(window: window, pane: pane, table: table, choice: themeChoice) {
             settingsWindow.close()
@@ -11593,6 +11615,11 @@ private extension AppKitSmoke {
         catch {
             settingsWindow.close()
             return error.localizedDescription
+        }
+        tabs.selectTabViewItem(withIdentifier: "panels")
+        guard let density = findView(content, identifier: "settings-panels-rowDensity", as: NSPopUpButton.self) else {
+            settingsWindow.close()
+            return "Panel density control is unavailable."
         }
         density.selectItem(at: 0)
         guard let densityAction = density.action,
@@ -11761,6 +11788,88 @@ private extension AppKitSmoke {
             return columnsCheckError
         }
         print("SMOKE ASSERT PASS: Columns chooser NSAlert lays out its accessory checkboxes cleanly")
+
+        tabs.selectTabViewItem(withIdentifier: "keyboard")
+        settingsWindow.makeKeyAndOrderFront(nil)
+        settingsWindow.layoutIfNeeded()
+        content.layoutSubtreeIfNeeded()
+        guard let keyboardTable = findView(content, identifier: "keyboard-command-bindings", as: NSTableView.self) else {
+            settingsWindow.close()
+            return "Keyboard shortcuts table was missing in Settings."
+        }
+        keyboardTable.scrollRowToVisible(0)
+        keyboardTable.layoutSubtreeIfNeeded()
+        guard let recorder = findView(keyboardTable, identifier: "keyboard-binding-application.about", as: NSButton.self) else {
+            settingsWindow.close()
+            return "Shortcut recorder button for application.about was missing."
+        }
+        let originalBindings = appDelegate.settingsCoordinator.settings.keyboard.bindings
+        defer {
+            var restored = appDelegate.settingsCoordinator.settings.keyboard.bindings
+            if let prior = originalBindings["application.about"] {
+                restored["application.about"] = prior
+            } else {
+                restored.removeValue(forKey: "application.about")
+            }
+            _ = try? appDelegate.settingsCoordinator.update(.setBindings(restored))
+        }
+        let recorderCenter = recorder.convert(NSPoint(x: recorder.bounds.midX, y: recorder.bounds.midY), to: nil)
+        guard content.hitTest(recorderCenter) === recorder else {
+            settingsWindow.close()
+            return "Shortcut recorder button did not receive hitTest inside NSTableView."
+        }
+        guard recorder.attributedTitle.string == String(localized: "Click to record") else {
+            settingsWindow.close()
+            return "Initial unassigned recorder title was '\(recorder.attributedTitle.string)' instead of Click to record."
+        }
+        recorder.performClick(nil)
+        guard recorder.attributedTitle.string == String(localized: "Press shortcut…"),
+              settingsWindow.firstResponder === recorder else {
+            settingsWindow.close()
+            return "Clicking shortcut recorder did not enter recording state (title='\(recorder.attributedTitle.string)', firstResponder=\(settingsWindow.firstResponder.map { String(describing: type(of: $0)) } ?? "nil"))."
+        }
+        if let escapeEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: settingsWindow.windowNumber,
+            context: nil,
+            characters: "\u{1B}",
+            charactersIgnoringModifiers: "\u{1B}",
+            isARepeat: false,
+            keyCode: 53
+        ) {
+            settingsWindow.sendEvent(escapeEvent)
+        }
+        guard appDelegate.settingsCoordinator.settings.keyboard.bindings["application.about"] == nil,
+              recorder.attributedTitle.string == String(localized: "Click to record") else {
+            settingsWindow.close()
+            return "Escape did not cancel shortcut recording cleanly."
+        }
+        recorder.performClick(nil)
+        guard let captureEvent = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.option, .shift],
+            timestamp: 0,
+            windowNumber: settingsWindow.windowNumber,
+            context: nil,
+            characters: "a",
+            charactersIgnoringModifiers: "a",
+            isARepeat: false,
+            keyCode: 0
+        ) else {
+            settingsWindow.close()
+            return "Could not construct synthetic shortcut keyEvent."
+        }
+        settingsWindow.sendEvent(captureEvent)
+        let expectedBinding = KeyBinding(key: .character("a"), modifiers: [.option, .shift], scope: .pane)
+        guard appDelegate.settingsCoordinator.settings.keyboard.bindings["application.about"] == [expectedBinding] else {
+            settingsWindow.close()
+            return "Shortcut recorder did not save captured ⌥⇧A binding (actual=\(String(describing: appDelegate.settingsCoordinator.settings.keyboard.bindings["application.about"])))."
+        }
+        print("SMOKE ASSERT PASS: Keyboard shortcut recorder handles hit-test, click-to-record, Escape cancel, and key capture")
 
         settingsWindow.close()
         window.makeKeyAndOrderFront(nil)

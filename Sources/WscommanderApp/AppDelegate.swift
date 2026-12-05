@@ -46,10 +46,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private(set) var automationController: AutomationController?
     var trashCapabilityProvider: any TrashCapabilityProviding = SystemTrashCapabilityProvider()
     var showHiddenFiles = false
+    private var commandLineTemporarilyRevealed = false
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
     private var settingsWindowController: SettingsWindowController?
     private var onboardingSheetController: OnboardingWindowController?
+    private var updateWindowController: UpdateWindowController?
+    private var automaticUpdateCheckTask: Task<Void, Never>?
+    private var pendingUpdateRelaunch: PendingUpdateRelaunch?
     var commandPaletteWindowController: CommandPaletteWindowController?
     private var batchRenameWindowController: BatchRenameWindowController?
     private var remoteConnectionWindowController: RemoteConnectionWindowController?
@@ -198,7 +202,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         commandLineBar.currentFileNameProvider = { [weak self] in self?.activePane.selectedEntries.first?.name }
         commandLineBar.onCommand = { [weak self] command in self?.handleNonLocalCommand(command) ?? false }
-        commandLineBar.onCancel = { [weak self] in self?.activePane.focusTable() }
+        commandLineBar.onCancel = { [weak self] in
+            guard let self else { return }
+            if self.commandLineTemporarilyRevealed && !self.settingsCoordinator.effectivePanels.showCommandLine {
+                self.commandLineTemporarilyRevealed = false
+                self.workspaceController.setCommandLineVisible(false)
+            }
+            self.activePane.focusTable()
+        }
         userCommandBar = UserCommandBarViewController(commandDispatcher: commandDispatcher, applicationLauncher: applicationLauncher)
         userCommandBar.onCommandsChanged = { [weak self] hasCommands in
             guard let self else { return }
@@ -246,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         toolbar.displayMode = .iconOnly
         window.toolbar = toolbar
         applyWorkspaceTheme()
+        applyChromeSettings(settingsCoordinator.effectivePanels)
         window.setFrame(savedFrame, display: false)
         if saved.windowX == 0 && saved.windowY == 0 { window.center() }
         operationPresenter = FileOperationPresenter()
@@ -298,6 +310,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         presentPendingRemoteProfileStoreError()
         DispatchQueue.main.async { [weak self] in
             self?.showOnboarding(force: false)
+            self?.scheduleAutomaticUpdateCheckIfNeeded()
         }
     }
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -316,12 +329,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         functionKeyModeController?.systemDidWake()
     }
     func applicationWillTerminate(_ notification: Notification) {
+        automaticUpdateCheckTask?.cancel()
+        automaticUpdateCheckTask = nil
         functionKeyModeController?.applicationWillTerminate()
         appearanceObservation = nil
         NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
         closeNetworkWindows()
         automationController?.stop()
         removeInspectorStaging()
+        if let pending = pendingUpdateRelaunch {
+            pendingUpdateRelaunch = nil
+            do {
+                try AppUpdateInstaller.launchRelaunchHelper(pending)
+            } catch {
+                ApplicationLog.record("Failed to launch update relaunch helper: \(error.localizedDescription)", level: .errors)
+            }
+        }
     }
     func windowDidResize(_ notification: Notification) {
         if window.frame.width < 900 {
@@ -358,7 +381,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             return .terminateLater
         }
         if textEditors.hasUnsavedChanges {
-            textEditors.reviewUnsavedChanges { proceed in if proceed { NSApplication.shared.terminate(nil) } }
+            textEditors.reviewUnsavedChanges { [weak self] proceed in
+                if proceed {
+                    NSApplication.shared.terminate(nil)
+                } else {
+                    self?.pendingUpdateRelaunch = nil
+                }
+            }
             return .terminateCancel
         }
         isTerminating = true
@@ -431,6 +460,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         switch id.rawValue {
         case "view.toggleHiddenFiles": return showHiddenFiles ? .on : .off
         case "view.toggleUserCommandBar": return userCommandBar?.view.isHidden == false ? .on : .off
+        case "view.toggleFunctionBar": return settingsCoordinator?.effectivePanels.showFunctionBar != false ? .on : .off
+        case "view.toggleCommandLine": return settingsCoordinator?.effectivePanels.showCommandLine != false ? .on : .off
         case "view.toggleDirectoryTree": return treePanelItem == nil ? .off : .on
         case "view.branch": return activePane.isBranchViewActive && !activePane.isSelectedBranchViewActive ? .on : .off
         case "view.branchSelectedDirectories": return activePane.isSelectedBranchViewActive ? .on : .off
@@ -455,9 +486,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         if changed.contains(.workspaceTheme) { applyWorkspaceTheme() }
         if !changed.isDisjoint(with: [.panels, .quickSearchMode, .workspaceTheme]) {
-            let current = settingsCoordinator.settings
-            leftPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
-            rightPane.applySettings(panels: current.panels, quickSearchMode: current.general.quickSearchMode)
+            let panels = settingsCoordinator.effectivePanels
+            let general = (notification.userInfo?["settings"] as? ApplicationSettings)?.general ?? settingsCoordinator.settings.general
+            leftPane.applySettings(panels: panels, quickSearchMode: general.quickSearchMode)
+            rightPane.applySettings(panels: panels, quickSearchMode: general.quickSearchMode)
+            applyChromeSettings(panels)
             applyApplicationIcon()
         }
         if changed.contains(.showHiddenFiles) || changed.contains(.keyboardPreset) || changed.contains(.keyBindings) {
@@ -961,6 +994,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             settingsWindowController?.columnLocation = { [weak self] paneID in
                 (paneID == "left" ? self?.leftPane : self?.rightPane)?.navigation.location
             }
+            settingsWindowController?.onCheckForUpdates = { [weak self] in
+                self?.checkForUpdates(userInitiated: true)
+            }
         }
         settingsWindowController?.showWindow(self)
         WindowCentering.center(settingsWindowController?.window, on: window)
@@ -1001,6 +1037,74 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             self?.onboardingSheetController = nil
             self?.activePane.focusTable()
         }
+    }
+    func scheduleAutomaticUpdateCheckIfNeeded() {
+        let timestamp = UserDefaults.standard.object(forKey: UpdateCheckPolicy.lastCheckDefaultsKey) as? Double
+        let lastDate = timestamp.map(Date.init(timeIntervalSince1970:))
+        guard UpdateCheckPolicy.shouldRunAutomaticCheck(
+            isEnabled: settingsCoordinator.settings.general.automaticallyCheckForUpdates,
+            lastCheckDate: lastDate
+        ) else { return }
+
+        automaticUpdateCheckTask?.cancel()
+        let currentVersion = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "1.0.0"
+        let currentBuild = (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init)
+        let skipped = UserDefaults.standard.string(forKey: UpdateCheckPolicy.skippedVersionDefaultsKey)
+
+        automaticUpdateCheckTask = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 3_000_000_000)
+                guard let self, !self.isTerminating else { return }
+                let release = try await AppUpdateChecker.fetchRelease()
+                try Task.checkCancellation()
+                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: UpdateCheckPolicy.lastCheckDefaultsKey)
+                let outcome = AppUpdateChecker.evaluate(
+                    release: release,
+                    currentVersion: currentVersion,
+                    currentBuild: currentBuild,
+                    skippedVersion: skipped,
+                    userInitiated: false
+                )
+                guard !self.isTerminating,
+                      case .updateAvailable(let availableRelease) = outcome else {
+                    return
+                }
+                let controller = self.ensureUpdateWindowController()
+                controller.presentAvailableRelease(availableRelease)
+                controller.showWindow(self)
+                WindowCentering.center(controller.window, on: self.window)
+                controller.window?.makeKeyAndOrderFront(self)
+            } catch {
+                // Silent failure for background update checks; manual Check for Updates surfaces errors.
+            }
+        }
+    }
+
+    func checkForUpdates(userInitiated: Bool) {
+        automaticUpdateCheckTask?.cancel()
+        automaticUpdateCheckTask = nil
+        let controller = ensureUpdateWindowController()
+        controller.showWindow(self)
+        WindowCentering.center(controller.window, on: window)
+        controller.window?.makeKeyAndOrderFront(self)
+        controller.startCheck(userInitiated: userInitiated)
+    }
+
+    private func ensureUpdateWindowController() -> UpdateWindowController {
+        if let existing = updateWindowController {
+            return existing
+        }
+        let controller = UpdateWindowController()
+        controller.onRequestInstallAndRelaunch = { [weak self] pending in
+            guard let self else { return }
+            self.pendingUpdateRelaunch = pending
+            NSApplication.shared.terminate(nil)
+        }
+        controller.onSkipVersion = { version in
+            UserDefaults.standard.set(version, forKey: UpdateCheckPolicy.skippedVersionDefaultsKey)
+        }
+        updateWindowController = controller
+        return controller
     }
     func showCommandPalette() {
         if commandPaletteWindowController == nil {
@@ -1251,6 +1355,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         rightPane.view.nextKeyView = commandLineBar.focusField
         commandLineBar.focusField.nextKeyView = activePane.view
     }
+    func focusCommandLine() {
+        if !settingsCoordinator.effectivePanels.showCommandLine {
+            commandLineTemporarilyRevealed = true
+            workspaceController.setCommandLineVisible(true)
+        }
+        commandLineBar.focusCommandLine()
+    }
+
+    private func toolbarSymbolConfiguration(for size: ToolbarSizeOption) -> NSImage.SymbolConfiguration {
+        let pointSize: CGFloat = switch size {
+        case .compact: 13
+        case .regular: 16
+        case .large: 20
+        }
+        return NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
+    }
+
+    private func applyChromeSettings(_ panels: PanelSettings) {
+        workspaceController?.setFunctionBarVisible(panels.showFunctionBar)
+        if panels.showCommandLine {
+            commandLineTemporarilyRevealed = false
+        }
+        workspaceController?.setCommandLineVisible(panels.showCommandLine || commandLineTemporarilyRevealed)
+        workspaceController?.applyChromeSettings(panels)
+
+        let uiTypography = UITypography(panels)
+        let functionFontSize: CGFloat = switch panels.functionBarSize {
+        case .compact: max(10, uiTypography.small.pointSize)
+        case .regular: uiTypography.regular.pointSize
+        case .large: min(20, uiTypography.regular.pointSize + 2)
+        }
+        let functionFont = uiTypography.regular.withSize(functionFontSize)
+        let functionControlSize: NSControl.ControlSize = switch panels.functionBarSize {
+        case .compact: .small
+        case .regular: .regular
+        case .large: .large
+        }
+        if let functionBarView {
+            for case let button as NSButton in functionBarView.arrangedSubviews {
+                button.font = functionFont
+                button.controlSize = functionControlSize
+            }
+        }
+
+        if let toolbar = window?.toolbar {
+            let shouldBeVisible = panels.toolbarDisplayMode != .hidden
+            if toolbar.isVisible != shouldBeVisible {
+                toolbar.isVisible = shouldBeVisible
+            }
+            toolbar.displayMode = panels.toolbarDisplayMode == .iconAndLabel ? .iconAndLabel : .iconOnly
+            let symbolConfig = toolbarSymbolConfiguration(for: panels.toolbarSize)
+            let toolbarControlSize: NSControl.ControlSize = switch panels.toolbarSize {
+            case .compact: .small
+            case .regular: .regular
+            case .large: .large
+            }
+            for item in toolbar.items {
+                if let segmented = item.view as? NSSegmentedControl {
+                    segmented.controlSize = toolbarControlSize
+                    continue
+                }
+                let id = CommandID(item.itemIdentifier.rawValue)
+                if let symbol = commandRegistry.command(id: id)?.symbolName,
+                   let baseImage = NSImage(systemSymbolName: symbol, accessibilityDescription: item.label) {
+                    let configured = baseImage.withSymbolConfiguration(symbolConfig) ?? baseImage
+                    item.image = configured
+                    if let button = item.view as? NSButton {
+                        button.image = configured
+                        button.controlSize = toolbarControlSize
+                    }
+                }
+            }
+        }
+    }
+
     @objc func toggleUserCommandBar(_ sender: Any?) {
         let visible = userCommandBar.view.isHidden
         workspaceController.setButtonBarVisible(visible)
@@ -2853,7 +3032,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne,
                                              target: self, action: #selector(paneViewModeToolbarAction(_:)))
-            control.controlSize = .small
+            control.controlSize = switch settingsCoordinator.effectivePanels.toolbarSize {
+            case .compact: .small
+            case .regular: .regular
+            case .large: .large
+            }
             control.setAccessibilityIdentifier("pane-view-mode-control")
             for index in ids.indices {
                 control.setImage(NSImage(systemSymbolName: symbols[index], accessibilityDescription: labels[index]),
@@ -2878,8 +3061,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         let item = NSToolbarItem(itemIdentifier: itemIdentifier)
         item.label = title
         item.paletteLabel = title
-        if let symbol = definition.symbolName {
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        if let symbol = definition.symbolName,
+           let baseImage = NSImage(systemSymbolName: symbol, accessibilityDescription: title) {
+            let symbolConfig = toolbarSymbolConfiguration(for: settingsCoordinator.effectivePanels.toolbarSize)
+            item.image = baseImage.withSymbolConfiguration(symbolConfig) ?? baseImage
         }
         item.toolTip = commandMenuBuilder.menuTooltip(for: id, title: title)
         item.target = commandDispatcher
@@ -3046,7 +3231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func applyWorkspaceTheme() {
-        let appearance = settingsCoordinator.settings.panels.workspaceAppearance
+        let appearance = settingsCoordinator.effectivePanels.workspaceAppearance
         let theme = appearance.theme
         let app = NSApplication.shared
         if app.appearance?.name != theme.appearanceName {
@@ -3060,7 +3245,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     }
 
     private func applyApplicationIcon() {
-        let style = settingsCoordinator.settings.panels.appIcon
+        let style = settingsCoordinator.effectivePanels.appIcon
         if style == .metal {
             NSApplication.shared.applicationIconImage = nil
             NSApplication.shared.dockTile.display()

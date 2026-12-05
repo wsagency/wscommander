@@ -2,26 +2,26 @@
 title: WS Commander API & Documentation — CLI, REST, OpenAPI & MCP
 description: Complete technical documentation for WS Commander installation, SHA-256 verification, wsc CLI, local 30-tool MCP server, public read-only REST API, and OpenAPI 3.1.
 canonical: https://wscommander.com/docs
-last-updated: 2026-12-04
+last-updated: 2026-12-05
 ---
 
 # WS Commander API & Documentation
 
-Documentation index: [`/docs/llms.txt`](/docs/llms.txt) · OpenAPI 3.1: [`/openapi.json`](/openapi.json) · Developer Portal: [`/developers`](/developers.md) · MCP Server: [`/mcp`](/mcp.md)
+Documentation index: [`/docs/llms.txt`](/docs/llms.txt) · OpenAPI 3.1: [`/openapi.json`](/openapi.json) · MCP Setup & Parameters: [`/docs/mcp-server`](/docs/mcp-server.md) · Compare Alternatives: [`/compare/total-commander-alternatives-mac`](/compare/total-commander-alternatives-mac.md) · Developer Portal: [`/developers`](/developers.md) · MCP Server: [`/mcp`](/mcp.md)
 
 ## 1. Installation, Apple Notarization & Checksum Verification
 
 ```bash
-curl -LO "https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip"
-shasum -a 256 "WS-Commander-1.0.10-universal-notarized.zip"
-# Expected: 54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3
+curl -LO "https://github.com/wsagency/wscommander/releases/download/v1.0.12/WS-Commander-1.0.12-universal-notarized.zip"
+shasum -a 256 "WS-Commander-1.0.12-universal-notarized.zip"
+# Expected: fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1
 
-unzip -q "WS-Commander-1.0.10-universal-notarized.zip"
+unzip -q "WS-Commander-1.0.12-universal-notarized.zip"
 mv "WS Commander.app" /Applications/
 spctl -a -vv "/Applications/WS Commander.app"
 ```
 
-Every build (`v1.0.10 Beta`, build `11`) targets macOS `13.0+` (Universal `arm64` + `x86_64`), is signed with Developer ID (`WEB rjesenja d.o.o.`), and notarized by Apple.
+Every build (`v1.0.12 Beta`, build `13`) targets macOS `13.0+` (Universal `arm64` + `x86_64`), is signed with Developer ID (`WEB rjesenja d.o.o.`), and notarized by Apple.
 
 ## 2. Command Line Tool (`wsc`), `wsc guard` & Local MCP Bridge
 

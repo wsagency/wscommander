@@ -2,7 +2,7 @@
 title: WS Commander Agent Integration Guide
 description: How AI agents discover WS Commander capabilities, verify releases, call public read-only APIs, and safely connect to the local 30-tool wsc mcp server on macOS.
 canonical: https://wscommander.com/agents.md
-last-updated: 2026-12-04
+last-updated: 2026-12-05
 ---
 
 # WS Commander Agent Integration Guide
@@ -57,8 +57,8 @@ Use Streamable HTTP (`POST https://wscommander.com/api/mcp`) for zero-auth docum
 
 ## 4. Installing & Wiring Local Desktop `wsc mcp` on macOS
 
-1. Download `https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip`.
-2. Verify SHA-256 equals `54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3`.
+1. Download `https://github.com/wsagency/wscommander/releases/download/v1.0.12/WS-Commander-1.0.12-universal-notarized.zip`.
+2. Verify SHA-256 equals `fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1`.
 3. Install `WS Commander.app` into `/Applications` and ask the user to enable **Settings -> Automation -> Enable local automation API**.
 4. Register the stdio bridge and optionally install `wsc guard` rules so agents cannot bypass `wsc mcp` with raw `rm`/`mv`/`cp`/`scp`/`sftp`/`rsync`:
 

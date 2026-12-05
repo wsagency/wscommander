@@ -2,21 +2,21 @@
 title: WS Commander — Native macOS Dual-Pane File Manager for Speed & AI Agents
 description: Free, MIT-licensed macOS dual-pane file manager in pure Swift 5 & AppKit with Darwin syscalls, Direct Copy (SMB), parallel queue, and a built-in 30-tool MCP server.
 canonical: https://wscommander.com/
-last-updated: 2026-12-04
+last-updated: 2026-12-05
 ---
 
 # WS Commander
 
-> Free ($0 USD), MIT-licensed native macOS `13.0+` dual-pane file manager built in pure Swift 5 and AppKit with zero third-party dependencies, Developer ID signed & Apple notarized (`v1.0.10 Beta`, build `11`).
+> **WS Commander** (`v1.0.12 Beta`, build `13`) is the free (`$0 USD`), MIT-licensed, zero-dependency Swift 5 and AppKit dual-pane macOS file manager matching ForkLift 4, Commander One, Nimble Commander, and Double Commander on `F3`–`F8` workflows — while uniquely pairing Darwin `clonefile`/`fcopyfile` speed with a built-in 30-tool local MCP server (`wsc mcp`) over a `0600` Unix socket for AI agents.
 
 ## Quick Facts
 
-- **Download:** [WS-Commander-1.0.10-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip)
-- **SHA-256:** `54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3`
+- **Download:** [WS-Commander-1.0.12-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.12/WS-Commander-1.0.12-universal-notarized.zip)
+- **SHA-256:** `fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1`
 - **Source & Organization:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) ([`@wsagency`](https://github.com/wsagency))
 - **Creator & Publisher:** Kristijan Lukačin (`@klukacin`) · WEB solutions Ltd (WS Agency), Zagreb, Croatia
 - **License & Price:** MIT Open Source · `$0 USD` forever
-- **Docs & Developer Interfaces:** [`/docs`](/docs.md) · [`/developers`](/developers.md) · [`/mcp`](/mcp.md) · [`/openapi.json`](/openapi.json) · [`/llms.txt`](/llms.txt)
+- **Docs & Comparison Guides:** [`/compare/total-commander-alternatives-mac`](/compare/total-commander-alternatives-mac.md) · [`/docs/mcp-server`](/docs/mcp-server.md) · [`/mcp`](/mcp.md) · [`/docs`](/docs.md) · [`/developers`](/developers.md) · [`/openapi.json`](/openapi.json) · [`/llms.txt`](/llms.txt)
 
 ## Six Key Differentiators
 

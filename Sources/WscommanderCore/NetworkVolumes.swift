@@ -105,15 +105,36 @@ public struct NetworkVolumeInfo: Equatable, Sendable {
     public let name: String
     public let url: URL
     public let serverURL: URL?
+    public let serverHost: String?
     public let protocolName: String?
     public let capacity: Int64?
 
-    public init(name: String, url: URL, serverURL: URL?, protocolName: String?, capacity: Int64? = nil) {
+    public init(name: String, url: URL, serverURL: URL?, protocolName: String?, capacity: Int64? = nil, serverHost: String? = nil) {
         self.name = name
         self.url = url
         self.serverURL = serverURL
+        self.serverHost = serverHost ?? NetworkVolumeMounter.normalizedHostName(serverURL?.host)
         self.protocolName = protocolName
         self.capacity = capacity
+    }
+
+    public var displayServerBadge: String? {
+        Self.formatServerBadge(host: serverHost, protocolName: protocolName)
+    }
+
+    public static func formatServerBadge(host: String?, protocolName: String?) -> String? {
+        let trimmedHost = host?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedProto = protocolName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch (trimmedHost, trimmedProto) {
+        case let (host?, proto?) where !host.isEmpty && !proto.isEmpty:
+            return "\(host) · \(proto)"
+        case let (host?, _) where !host.isEmpty:
+            return host
+        case let (_, proto?) where !proto.isEmpty:
+            return proto
+        default:
+            return nil
+        }
     }
 }
 
@@ -124,15 +145,31 @@ public struct MountedVolume: Sendable {
     public let availableCapacity: Int64?
     public let networkVolume: NetworkVolumeInfo?
     public let networkLabel: String?
+    public let serverHost: String?
 
     public init(url: URL, isLocal: Bool, isBrowsable: Bool, availableCapacity: Int64?,
-                networkVolume: NetworkVolumeInfo?, networkLabel: String?) {
+                networkVolume: NetworkVolumeInfo?, networkLabel: String?, serverHost: String? = nil) {
         self.url = url
         self.isLocal = isLocal
         self.isBrowsable = isBrowsable
         self.availableCapacity = availableCapacity
         self.networkVolume = networkVolume
         self.networkLabel = networkLabel
+        self.serverHost = serverHost ?? networkVolume?.serverHost
+    }
+
+    public var displayServerBadge: String? {
+        if let badge = networkVolume?.displayServerBadge {
+            return badge
+        }
+        if let serverHost, !serverHost.isEmpty {
+            if let networkLabel, networkLabel.hasPrefix(serverHost + " ") {
+                let proto = String(networkLabel.dropFirst(serverHost.count + 1))
+                return NetworkVolumeInfo.formatServerBadge(host: serverHost, protocolName: proto)
+            }
+            return serverHost
+        }
+        return networkLabel
     }
 
     public static func containing(_ url: URL, among volumes: [Self]) -> Self? {
@@ -214,9 +251,11 @@ public actor NetworkVolumeMounter {
             let available = mount.f_blocks == 0 ? nil : capacity(blocks: mount.f_bavail, blockSize: blockSize)
             var networkVolume: NetworkVolumeInfo?
             var networkLabel: String?
+            var serverHost: String?
             if !isLocal {
                 let type = mountString(mount.f_fstypename)
                 let source = mountString(mount.f_mntfromname)
+                serverHost = normalizedServerHost(filesystemType: type, source: source)
                 networkLabel = networkVolumeLabel(filesystemType: type, source: source)
                 if isBrowsable, mount.f_flags & UInt32(bitPattern: MNT_AUTOMOUNTED) == 0,
                    networkFileSystems.contains(type) {
@@ -224,11 +263,13 @@ public actor NetworkVolumeMounter {
                     networkVolume = NetworkVolumeInfo(name: url.lastPathComponent, url: url,
                                                       serverURL: networkServerURL(filesystemType: type, source: source),
                                                       protocolName: protocolNames[type],
-                                                      capacity: total)
+                                                      capacity: total,
+                                                      serverHost: serverHost)
                 }
             }
             return MountedVolume(url: url, isLocal: isLocal, isBrowsable: isBrowsable,
-                                 availableCapacity: available, networkVolume: networkVolume, networkLabel: networkLabel)
+                                 availableCapacity: available, networkVolume: networkVolume,
+                                 networkLabel: networkLabel, serverHost: serverHost)
         }
     }
 
@@ -248,16 +289,32 @@ public actor NetworkVolumeMounter {
         return overflow || blockSize == 0 ? nil : Int64(exactly: bytes)
     }
 
-    static func networkVolumeLabel(filesystemType: String, source: String) -> String? {
-        guard let protocolName = protocolNames[filesystemType] else { return nil }
-        guard let components = mountSource(filesystemType: filesystemType, source: source),
-              var host = components.host?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
-              !host.isEmpty, host.rangeOfCharacter(from: .controlCharacters) == nil else { return protocolName }
+    public static func normalizedHostName(_ rawHost: String?) -> String? {
+        guard var host = rawHost?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+              !host.isEmpty, host.rangeOfCharacter(from: .controlCharacters) == nil
+        else {
+            return nil
+        }
         let suffixes = ["._smb._tcp.local", "._afpovertcp._tcp.local", ".local"]
         if let suffix = suffixes.first(where: { host.lowercased().hasSuffix($0) }) {
             host.removeLast(suffix.count)
         }
-        return host.isEmpty ? protocolName : "\(host) \(protocolName)"
+        return host.isEmpty ? nil : host
+    }
+
+    public static func normalizedServerHost(filesystemType: String, source: String) -> String? {
+        guard let components = mountSource(filesystemType: filesystemType, source: source) else {
+            return nil
+        }
+        return normalizedHostName(components.host)
+    }
+
+    static func networkVolumeLabel(filesystemType: String, source: String) -> String? {
+        guard let protocolName = protocolNames[filesystemType] else { return nil }
+        guard let host = normalizedServerHost(filesystemType: filesystemType, source: source) else {
+            return protocolName
+        }
+        return "\(host) \(protocolName)"
     }
 
     static func networkServerURL(filesystemType: String, source: String) -> URL? {

@@ -3,11 +3,11 @@
 
 export const RELEASE_INFO = {
   product: 'WS Commander',
-  version: '1.0.10',
+  version: '1.0.12',
   stage: 'Beta',
-  versionLabel: '1.0.10 Beta',
-  build: '11',
-  releaseDate: '2026-12-04',
+  versionLabel: '1.0.12 Beta',
+  build: '13',
+  releaseDate: '2026-12-05',
   minMacOS: '13.0',
   testedThroughMacOS: '27.2',
   architecture: ['arm64', 'x86_64'],
@@ -17,12 +17,12 @@ export const RELEASE_INFO = {
   developerId: 'WEB rjesenja d.o.o. (5X68L55TNU)',
   notaryStatus: 'Apple Notarized (Accepted & stapled)',
   downloadUrl:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip',
-  downloadFile: 'WS-Commander-1.0.10-universal-notarized.zip',
-  sha256: '54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.12/WS-Commander-1.0.12-universal-notarized.zip',
+  downloadFile: 'WS-Commander-1.0.12-universal-notarized.zip',
+  sha256: 'fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1',
   sha256SumsUrl:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.10/SHA256SUMS.txt',
-  releaseNotesUrl: 'https://github.com/wsagency/wscommander/releases/tag/v1.0.10',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.12/SHA256SUMS.txt',
+  releaseNotesUrl: 'https://github.com/wsagency/wscommander/releases/tag/v1.0.12',
   repositoryUrl: 'https://github.com/wsagency/wscommander',
   websiteUrl: 'https://wscommander.com',
   designSystemUrl: 'https://design.wscommander.com',
@@ -413,13 +413,33 @@ export const DOC_ARTICLES: DocArticle[] = [
     tags: ['privacy', 'about', 'contact', 'company', 'security', 'telemetry'],
     body: 'WS Commander collects zero analytics, zero telemetry, and opens zero network listeners. wscommander.com sets no tracking cookies and serves public documentation and read-only APIs with no user accounts. Built by Kristijan Lukačin (@klukacin) and WEB solutions Ltd (WS Agency), Markuševečka cesta 115, HR-10000 Zagreb, Croatia. Contact: hello@ws.agency or https://github.com/wsagency/wscommander/issues.',
   },
+  {
+    slug: 'total-commander-alternatives-mac',
+    title: 'Total Commander Alternatives for Mac (Free vs. Paid Comparison & F5/F6 Cheatsheet)',
+    url: 'https://wscommander.com/compare/total-commander-alternatives-mac',
+    markdownUrl: 'https://wscommander.com/compare/total-commander-alternatives-mac.md',
+    summary:
+      'Compare WS Commander ($0 MIT), Commander One, ForkLift 4, Nimble Commander, and Double Commander across price, Apple Silicon native stack, archives, SFTP/FTP, F5/F6 shortcuts, and MCP AI support.',
+    tags: ['compare', 'total-commander', 'alternatives', 'forklift', 'commander-one', 'nimble', 'double-commander', 'shortcuts'],
+    body: 'WS Commander is the free ($0), MIT-licensed, zero-dependency pure Swift 5 and AppKit Total Commander alternative for macOS, matching Commander One, ForkLift 4, Nimble Commander, and Double Commander on dual-pane F5/F6 workflows while uniquely providing Darwin syscalls, IOKit auto F1-F12 switching, Direct Copy (SMB), and a 30-tool local MCP server (wsc mcp) over an owner-only 0600 Unix socket.',
+  },
+  {
+    slug: 'mcp-server-setup-reference',
+    title: 'MCP Server Setup & 30-Tool Parameter Reference for Claude Code, Claude Desktop & Codex',
+    url: 'https://wscommander.com/docs/mcp-server',
+    markdownUrl: 'https://wscommander.com/docs/mcp-server.md',
+    summary:
+      'Step-by-step setup guide for wiring Claude Code, Claude Desktop, and OpenAI Codex to wsc mcp, complete 30-tool parameter table, typed path schemas, and owner-only 0600 Unix socket security details.',
+    tags: ['mcp', 'docs', 'claude-code', 'claude-desktop', 'codex', 'parameters', 'setup', 'security'],
+    body: `Configure Claude Code (claude mcp add --transport stdio --scope user ws-commander -- "${RELEASE_INFO.wscBinaryPath}" mcp), Claude Desktop (claude_desktop_config.json), or OpenAI Codex (~/.codex/config.toml) to communicate over ${RELEASE_INFO.ipcSocketPath} (mode 0600 inside 0700 dir) with zero API keys, three off-by-default switches, protected root enforcement, human confirmation sheets, and 30 typed MCP tools.`,
+  },
 ];
 
 export const SERVER_CARD = {
   $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
   name: 'com.wscommander/docs',
   title: 'WS Commander Docs',
-  version: '1.0.10',
+  version: '1.0.12',
   description: 'Search WS Commander docs, benchmarks, latest release SHA-256, and MCP setup guides.',
   websiteUrl: 'https://wscommander.com/mcp',
   icons: [

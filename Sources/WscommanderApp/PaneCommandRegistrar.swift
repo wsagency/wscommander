@@ -14,7 +14,7 @@ extension AppDelegate {
         dispatcher.register("commandLine.historyPrevious") { [weak self] _ in self?.commandLineBar.goToPreviousCommand() }
         dispatcher.register("commandLine.historyNext") { [weak self] _ in self?.commandLineBar.goToNextCommand() }
         dispatcher.register("commandLine.execute") { [weak self] _ in self?.commandLineBar.executeCommandLine() }
-        dispatcher.register("commandLine.focus") { [weak self] _ in self?.commandLineBar.focusCommandLine() }
+        dispatcher.register("commandLine.focus") { [weak self] _ in self?.focusCommandLine() }
         dispatcher.register("commandLine.cancel") { [weak self] _ in self?.commandLineBar.cancelCommandLine() }
         dispatcher.register("commandLine.insertCurrentName") { [weak self] _ in self?.commandLineBar.insertCurrentFileName() }
         dispatcher.register("commandLine.insertCurrentPath") { [weak self] _ in self?.commandLineBar.insertCurrentFilePath() }
@@ -43,6 +43,7 @@ extension AppDelegate {
         }
         dispatcher.register("file.pasteMove") { [weak self] _ in if let self { self.pasteClipboard(into: self.activePane, forceMove: true) } }
         dispatcher.register("pane.selectAll") { [weak self] _ in self?.activePane.selectAllVisibleEntries() }
+        dispatcher.register("pane.deselectAll") { [weak self] _ in self?.activePane.deselectAllEntries() }
         dispatcher.register("pane.selectGroup") { [weak self] _ in self?.promptForGroupSelection(selecting: true) }
         dispatcher.register("pane.unselectGroup") { [weak self] _ in self?.promptForGroupSelection(selecting: false) }
         dispatcher.register("navigation.back") { [weak self] _ in self?.goBack(nil) }

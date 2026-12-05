@@ -23,6 +23,18 @@ extension AppDelegate {
             self.toggleUserCommandBar(sender)
             self.refreshCommandSurfaces()
         }
+        dispatcher.register("view.toggleFunctionBar") { [weak self] _ in
+            guard let self else { return }
+            let next = !self.settingsCoordinator.settings.panels.showFunctionBar
+            _ = try? self.settingsCoordinator.update(.setShowFunctionBar(next))
+            self.refreshCommandSurfaces()
+        }
+        dispatcher.register("view.toggleCommandLine") { [weak self] _ in
+            guard let self else { return }
+            let next = !self.settingsCoordinator.settings.panels.showCommandLine
+            _ = try? self.settingsCoordinator.update(.setShowCommandLine(next))
+            self.refreshCommandSurfaces()
+        }
         dispatcher.register("view.modeFull") { [weak self] _ in self?.setPaneViewMode(.full) }
         dispatcher.register("view.modeBrief") { [weak self] _ in self?.setPaneViewMode(.brief) }
         dispatcher.register("view.modeThumbnails") { [weak self] _ in self?.setPaneViewMode(.thumbnails) }

@@ -4,13 +4,48 @@ import WscommanderCore
 private final class SettingsDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
+
 @MainActor
-final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
+final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, NSSearchFieldDelegate, NSTabViewDelegate {
+    private struct SearchEntry {
+        enum ActionKind {
+            case checkbox(id: String)
+            case choice(id: String, titles: [String])
+            case jump(tabID: String, controlID: String?, commandFilter: String?)
+
+            var jumpControlID: String? {
+                if case .jump(_, let controlID, _) = self { return controlID }
+                return nil
+            }
+
+            var jumpCommandFilter: String? {
+                if case .jump(_, _, let commandFilter) = self { return commandFilter }
+                return nil
+            }
+        }
+
+        let title: String
+        let tabID: String
+        let tabTitle: String
+        let keywords: String
+        let actionKind: ActionKind
+    }
+
     private let settings: SettingsCoordinator
     private let registry: CommandRegistry
     private let tabs = NSTabView()
     private let searchField = NSSearchField()
+    private let searchResultsScrollView = NSScrollView()
+    private let searchResultsDocument = SettingsDocumentView()
+    private let searchResultsStack = NSStackView()
     private var controls: [String: NSControl] = [:]
+    private var fontPickers: [String: FontPickerControl] = [:]
+    private var fontSizeControls: [String: FontSizeControl] = [:]
+    private var focusTargets: [String: NSView] = [:]
+    private var searchEntries: [SearchEntry] = []
+    private var inlineBindings: [(searchControl: NSControl, targetID: String)] = []
+    private var actionButtons: [NSButton] = []
+    private var datePreviewLabel: NSTextField?
     private let newThemeButton = NSButton()
     private let editThemeButton = NSButton()
     private let removeThemeButton = NSButton()
@@ -26,7 +61,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         self.registry = registry
         keyboardController = KeyboardSettingsWindowController(settings: settings, registry: registry)
         automationController = AutomationSettingsViewController(settings: settings, automation: automation)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 620),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable],
                               backing: .buffered, defer: false)
         window.title = String(localized: "Settings", comment: "Settings window title.")
@@ -42,80 +77,168 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     deinit { NotificationCenter.default.removeObserver(self) }
 
     var columnLocation: (String) -> PaneLocation? = { _ in nil }
+    var onCheckForUpdates: (() -> Void)?
 
     private func buildInterface() {
+        tabs.delegate = self
         tabs.setAccessibilityIdentifier("settings-tabs")
         tabs.setAccessibilityLabel(String(localized: "Settings panes", comment: "Accessibility label for the settings tabs."))
         tabs.translatesAutoresizingMaskIntoConstraints = false
-        addTab(String(localized: "General", comment: "Settings tab title."), id: "general", controls: [
-            textRow(String(localized: "Startup left location", comment: "Settings label for the initial left pane location."), id: "general.startupLeft", value: locationString(settings.settings.general.startupLeft), placeholder: String(localized: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path", comment: "Placeholder describing supported startup location formats.")),
-            textRow(String(localized: "Startup right location", comment: "Settings label for the initial right pane location."), id: "general.startupRight", value: locationString(settings.settings.general.startupRight), placeholder: String(localized: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path", comment: "Placeholder describing supported startup location formats.")),
-            checkbox(String(localized: "Show hidden files", comment: "Settings option to show hidden files."), id: "general.showHiddenFiles", value: settings.settings.general.showHiddenFiles),
-            checkbox(String(localized: "Confirm destructive operations", comment: "Settings option to confirm destructive file operations."), id: "general.confirmDestructiveOperations", value: settings.settings.general.confirmDestructiveOperations),
-            choiceRow(String(localized: "Quick search", comment: "Settings label for quick-search behavior."), id: "general.quickSearchMode", titles: [String(localized: "Type to filter", comment: "Quick-search mode."), String(localized: "Type to select", comment: "Quick-search mode.")], selected: settings.settings.general.quickSearchMode == .typeToFilter ? 0 : 1)
+
+        let generalTitle = String(localized: "General", comment: "Settings tab title.")
+        addTab(generalTitle, id: "general", controls: [
+            textRow(String(localized: "Startup left location", comment: "Settings label for the initial left pane location."), id: "general.startupLeft", tabID: "general", tabTitle: generalTitle, keywords: "startup path folder location left", value: locationString(settings.settings.general.startupLeft), placeholder: String(localized: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path", comment: "Placeholder describing supported startup location formats.")),
+            textRow(String(localized: "Startup right location", comment: "Settings label for the initial right pane location."), id: "general.startupRight", tabID: "general", tabTitle: generalTitle, keywords: "startup path folder location right", value: locationString(settings.settings.general.startupRight), placeholder: String(localized: "Path, archive:/path.zip!/inner, or remote:<profile-id>:/path", comment: "Placeholder describing supported startup location formats.")),
+            checkbox(String(localized: "Show hidden files", comment: "Settings option to show hidden files."), id: "general.showHiddenFiles", tabID: "general", tabTitle: generalTitle, keywords: "hidden dotfiles visibility", value: settings.settings.general.showHiddenFiles),
+            checkbox(String(localized: "Confirm destructive operations", comment: "Settings option to confirm destructive file operations."), id: "general.confirmDestructiveOperations", tabID: "general", tabTitle: generalTitle, keywords: "confirm delete trash overwrite warning", value: settings.settings.general.confirmDestructiveOperations),
+            choiceRow(String(localized: "Quick search", comment: "Settings label for quick-search behavior."), id: "general.quickSearchMode", tabID: "general", tabTitle: generalTitle, keywords: "filter type search jump", titles: [String(localized: "Type to filter", comment: "Quick-search mode."), String(localized: "Type to select", comment: "Quick-search mode.")], selected: settings.settings.general.quickSearchMode == .typeToFilter ? 0 : 1),
+            checkbox(String(localized: "Automatically check for updates", comment: "Settings option to automatically check for new releases once per day."), id: "general.automaticallyCheckForUpdates", tabID: "general", tabTitle: generalTitle, keywords: "update release version check", value: settings.settings.general.automaticallyCheckForUpdates),
+            buttonRow(String(localized: "Check for Updates…", comment: "Button in General settings to check for application updates."), action: #selector(checkForUpdates(_:)), identifier: "settings-check-for-updates", tabID: "general", tabTitle: generalTitle, keywords: "update release version")
         ])
-        let panels = settings.settings.panels
-        addTab(String(localized: "Panels", comment: "Settings tab title."), id: "panels", controls: [
-            workspaceThemeRow(),
+
+        let panels = settings.effectivePanels
+        let panelsTitle = String(localized: "Panels", comment: "Settings tab title.")
+        addTab(panelsTitle, id: "panels", controls: [
+            fontPickerRow(String(localized: "Panel font", comment: "Settings label for file-list panel font family."), id: "panels.fontName", tabID: "panels", tabTitle: panelsTitle, keywords: "font typeface family panels", value: activePanelFontName(from: panels)),
+            fontSizeRow(String(localized: "Panel font size", comment: "Settings label for file-list panel font size."), id: "panels.fontSize", tabID: "panels", tabTitle: panelsTitle, keywords: "font size text points panels", value: activePanelFontSize(from: panels), min: 8, max: 32),
+            choiceRow(String(localized: "Panel font weight", comment: "Settings label for file-list panel font weight."), id: "panels.fontWeight", tabID: "panels", tabTitle: panelsTitle, keywords: "font weight bold regular light medium semibold", titles: FontWeightOption.allCases.map(\.title), selected: weightIndex(activePanelFontWeight(from: panels))),
+            checkbox(String(localized: "Italic panel font", comment: "Settings option to render pane file names in italic."), id: "panels.fontItalic", tabID: "panels", tabTitle: panelsTitle, keywords: "italic oblique font style", value: activePanelFontItalic(from: panels)),
+            choiceRow(String(localized: "Row density", comment: "Settings label for pane row density."), id: "panels.rowDensity", tabID: "panels", tabTitle: panelsTitle, keywords: "density spacing row height compact regular comfortable", titles: [String(localized: "Compact", comment: "Pane row density."), String(localized: "Regular", comment: "Pane row density."), String(localized: "Comfortable", comment: "Pane row density.")], selected: densityIndex(panels.rowDensity)),
+            choiceRow(String(localized: "Date format", comment: "Settings label for date formatting."), id: "panels.dateFormat", tabID: "panels", tabTitle: panelsTitle, keywords: "date time modified format iso european us relative custom", titles: dateFormatTitles(for: panels), selected: dateFormatIndex(panels.dateFormat)),
+            customDateFormatRow(for: panels, tabID: "panels", tabTitle: panelsTitle),
+            choiceRow(String(localized: "File-size format", comment: "Settings label for file size formatting."), id: "panels.sizeFormat", tabID: "panels", tabTitle: panelsTitle, keywords: "size bytes kilobytes megabytes dynamic", titles: [String(localized: "Bytes", comment: "File-size unit."), String(localized: "Kilobytes", comment: "File-size unit."), String(localized: "Megabytes", comment: "File-size unit."), String(localized: "Dynamic", comment: "File size format option using suitable units.")], selected: sizeIndex(panels.sizeFormat)),
+            checkbox(String(localized: "Show file icons", comment: "Settings option to display file icons."), id: "panels.iconsEnabled", tabID: "panels", tabTitle: panelsTitle, keywords: "icons thumbnails files", value: panels.iconsEnabled),
+            checkbox(String(localized: "Directories first", comment: "Settings option to sort directories before files."), id: "panels.directoriesFirst", tabID: "panels", tabTitle: panelsTitle, keywords: "folders directories sort top", value: panels.directoriesFirst),
+            checkbox(String(localized: "Case-sensitive sorting", comment: "Settings option for case-sensitive sorting."), id: "panels.sortCaseSensitive", tabID: "panels", tabTitle: panelsTitle, keywords: "sort case sensitive alphabetical", value: panels.sortCaseSensitive),
+            buttonRow(String(localized: "Choose left-pane columns…", comment: "Button to configure columns in the left pane."), action: #selector(chooseLeftColumns(_:)), identifier: "settings-left-columns", tabID: "panels", tabTitle: panelsTitle, keywords: "columns metadata Finder tags permissions left"),
+            buttonRow(String(localized: "Choose right-pane columns…", comment: "Button to configure columns in the right pane."), action: #selector(chooseRightColumns(_:)), identifier: "settings-right-columns", tabID: "panels", tabTitle: panelsTitle, keywords: "columns metadata Finder tags permissions right")
+        ])
+
+        let themeTitle = String(localized: "Theme", comment: "Settings tab title for workspace colors, chrome fonts, and toolbars.")
+        addTab(themeTitle, id: "theme", controls: [
+            workspaceThemeRow(tabID: "theme", tabTitle: themeTitle),
             workspaceThemeButtons(),
-            choiceRow(String(localized: "App icon", comment: "Settings label for choosing the application icon finish."), id: "panels.appIcon", titles: [String(localized: "Brushed Metal (Default)", comment: "App icon finish option."), String(localized: "Glass (Auto Light/Dark)", comment: "App icon finish option matching light or dark appearance."), String(localized: "Glass White", comment: "App icon finish option."), String(localized: "Glass Dark", comment: "App icon finish option."), String(localized: "Glass Red", comment: "App icon finish option."), String(localized: "Glass Blue", comment: "App icon finish option.")], selected: appIconIndex(panels.appIcon)),
-            textRow(String(localized: "Font family (system or installed PostScript name)", comment: "Settings label for pane font family."), id: "panels.fontName", value: panels.selectedCustomTheme?.fontName ?? panels.fontName, placeholder: "system"),
-            numberRow(String(localized: "Font size", comment: "Settings label for pane font size."), id: "panels.fontSize", value: panels.selectedCustomTheme?.fontSize ?? panels.fontSize, min: 8, max: 32),
-            choiceRow(String(localized: "Row density", comment: "Settings label for pane row density."), id: "panels.rowDensity", titles: [String(localized: "Compact", comment: "Pane row density."), String(localized: "Regular", comment: "Pane row density."), String(localized: "Comfortable", comment: "Pane row density.")], selected: densityIndex(settings.settings.panels.rowDensity)),
-            choiceRow(String(localized: "Date format", comment: "Settings label for date formatting."), id: "panels.dateFormat", titles: [String(localized: "Locale", comment: "Date format option."), String(localized: "ISO 8601", comment: "International date and time format.")], selected: settings.settings.panels.dateFormat == .locale ? 0 : 1),
-            choiceRow(String(localized: "File-size format", comment: "Settings label for file size formatting."), id: "panels.sizeFormat", titles: [String(localized: "Bytes", comment: "File-size unit."), String(localized: "Kilobytes", comment: "File-size unit."), String(localized: "Megabytes", comment: "File-size unit."), String(localized: "Dynamic", comment: "File size format option using suitable units.")], selected: sizeIndex(settings.settings.panels.sizeFormat)),
-            checkbox(String(localized: "Show file icons", comment: "Settings option to display file icons."), id: "panels.iconsEnabled", value: settings.settings.panels.iconsEnabled),
-            checkbox(String(localized: "Directories first", comment: "Settings option to sort directories before files."), id: "panels.directoriesFirst", value: settings.settings.panels.directoriesFirst),
-            checkbox(String(localized: "Case-sensitive sorting", comment: "Settings option for case-sensitive sorting."), id: "panels.sortCaseSensitive", value: settings.settings.panels.sortCaseSensitive),
-            buttonRow(String(localized: "Choose left-pane columns…", comment: "Button to configure columns in the left pane."), action: #selector(chooseLeftColumns(_:)), identifier: "settings-left-columns"),
-            buttonRow(String(localized: "Choose right-pane columns…", comment: "Button to configure columns in the right pane."), action: #selector(chooseRightColumns(_:)), identifier: "settings-right-columns")
+            fontPickerRow(String(localized: "App & chrome font", comment: "Settings label for workspace chrome font family."), id: "panels.uiFontName", tabID: "theme", tabTitle: themeTitle, keywords: "ui chrome font app interface", value: panels.uiFontName),
+            fontSizeRow(String(localized: "App & chrome font size", comment: "Settings label for workspace chrome font size."), id: "panels.uiFontSize", tabID: "theme", tabTitle: themeTitle, keywords: "ui chrome font size interface", value: panels.uiFontSize, min: 9, max: 24),
+            choiceRow(String(localized: "App & chrome font weight", comment: "Settings label for workspace chrome font weight."), id: "panels.uiFontWeight", tabID: "theme", tabTitle: themeTitle, keywords: "ui chrome font weight", titles: FontWeightOption.allCases.map(\.title), selected: weightIndex(panels.uiFontWeight)),
+            checkbox(String(localized: "Italic app & chrome font", comment: "Settings option to render workspace chrome text in italic."), id: "panels.uiFontItalic", tabID: "theme", tabTitle: themeTitle, keywords: "ui chrome italic", value: panels.uiFontItalic),
+            captionRow(String(localized: "Applies to workspace chrome (path bars, tabs, function bar, command line, status bars). The top macOS menu bar font is controlled by macOS.", comment: "Informational caption explaining the scope of the App & chrome font setting.")),
+            choiceRow(String(localized: "App icon", comment: "Settings label for choosing the application icon finish."), id: "panels.appIcon", tabID: "theme", tabTitle: themeTitle, keywords: "icon dock finish glass metal", titles: [String(localized: "Brushed Metal (Default)", comment: "App icon finish option."), String(localized: "Glass (Auto Light/Dark)", comment: "App icon finish option matching light or dark appearance."), String(localized: "Glass White", comment: "App icon finish option."), String(localized: "Glass Dark", comment: "App icon finish option."), String(localized: "Glass Red", comment: "App icon finish option."), String(localized: "Glass Blue", comment: "App icon finish option.")], selected: appIconIndex(panels.appIcon)),
+            choiceRow(String(localized: "Toolbar display mode", comment: "Settings label for toolbar visibility and labels."), id: "panels.toolbarDisplayMode", tabID: "theme", tabTitle: themeTitle, keywords: "toolbar display icon label hidden hide", titles: [String(localized: "Icons and Labels", comment: "Toolbar display option."), String(localized: "Icons Only", comment: "Toolbar display option."), String(localized: "Hidden", comment: "Toolbar display option.")], selected: toolbarDisplayIndex(panels.toolbarDisplayMode)),
+            choiceRow(String(localized: "Toolbar size", comment: "Settings label for toolbar icon size."), id: "panels.toolbarSize", tabID: "theme", tabTitle: themeTitle, keywords: "toolbar size icons compact regular large", titles: [String(localized: "Compact", comment: "Toolbar size option."), String(localized: "Regular", comment: "Toolbar size option."), String(localized: "Large", comment: "Toolbar size option.")], selected: toolbarSizeIndex(panels.toolbarSize)),
+            checkbox(String(localized: "Show function key bar (F3–F8)", comment: "Settings option to show or hide the bottom function key bar."), id: "panels.showFunctionBar", tabID: "theme", tabTitle: themeTitle, keywords: "function bar f1 f3 f4 f5 f6 f7 f8 bottom hide show", value: panels.showFunctionBar),
+            choiceRow(String(localized: "Function key bar size", comment: "Settings label for bottom function key bar height."), id: "panels.functionBarSize", tabID: "theme", tabTitle: themeTitle, keywords: "function bar size height buttons", titles: [String(localized: "Compact", comment: "Function key bar size option."), String(localized: "Regular", comment: "Function key bar size option."), String(localized: "Large", comment: "Function key bar size option.")], selected: functionBarSizeIndex(panels.functionBarSize)),
+            checkbox(String(localized: "Show command line bar", comment: "Settings option to keep the bottom command line visible (⌃L temporarily reveals it when hidden)."), id: "panels.showCommandLine", tabID: "theme", tabTitle: themeTitle, keywords: "command line terminal bottom hide show ctrl-l", value: panels.showCommandLine)
         ])
         refreshWorkspaceThemeControls()
-        addTab(String(localized: "Operations", comment: "Settings tab title."), id: "operations", controls: [
-            checkbox(String(localized: "Verify copied files with SHA-256", comment: "Settings option to verify copies using a SHA-256 checksum."), id: "operations.verifyCopiesWithChecksum", value: settings.settings.operations.verifyCopiesWithChecksum),
-            checkbox(String(localized: "Use APFS clone optimization", comment: "Settings option to use APFS file cloning when copying."), id: "operations.cloneEnabled", value: settings.settings.operations.cloneEnabled),
-            choiceRow(String(localized: "Delete behavior", comment: "Settings label for deletion behavior."), id: "operations.deleteBehavior", titles: [String(localized: "Move to Trash", comment: "Deletion behavior option."), String(localized: "Permanently delete", comment: "Deletion behavior option.")], selected: settings.settings.operations.deleteBehavior == .trash ? 0 : 1),
-            checkbox(String(localized: "Confirm permanent deletion", comment: "Settings option to confirm permanent deletion."), id: "operations.confirmPermanentDelete", value: settings.settings.operations.confirmPermanentDelete),
-            choiceRow(String(localized: "Delete confirmation default", comment: "Settings label for the default button in delete confirmation dialogs."), id: "operations.deleteConfirmationDefault", titles: [String(localized: "Delete", comment: "Delete confirmation default button option."), String(localized: "Cancel", comment: "Delete confirmation default button option.")], selected: settings.settings.operations.deleteConfirmationDefault == .delete ? 0 : 1),
-            checkbox(String(localized: "Confirm copy/move destination", comment: "Settings option to show the editable F5/F6 destination before transferring."), id: "operations.confirmTransferDestination", value: settings.settings.operations.confirmTransferDestination)
+
+        let operationsTitle = String(localized: "Operations", comment: "Settings tab title.")
+        addTab(operationsTitle, id: "operations", controls: [
+            checkbox(String(localized: "Verify copied files with SHA-256", comment: "Settings option to verify copies using a SHA-256 checksum."), id: "operations.verifyCopiesWithChecksum", tabID: "operations", tabTitle: operationsTitle, keywords: "checksum verify sha256 copy", value: settings.settings.operations.verifyCopiesWithChecksum),
+            checkbox(String(localized: "Use APFS clone optimization", comment: "Settings option to use APFS file cloning when copying."), id: "operations.cloneEnabled", tabID: "operations", tabTitle: operationsTitle, keywords: "apfs clone copy optimization", value: settings.settings.operations.cloneEnabled),
+            choiceRow(String(localized: "Delete behavior", comment: "Settings label for deletion behavior."), id: "operations.deleteBehavior", tabID: "operations", tabTitle: operationsTitle, keywords: "delete trash permanent remove", titles: [String(localized: "Move to Trash", comment: "Deletion behavior option."), String(localized: "Permanently delete", comment: "Deletion behavior option.")], selected: settings.settings.operations.deleteBehavior == .trash ? 0 : 1),
+            checkbox(String(localized: "Confirm permanent deletion", comment: "Settings option to confirm permanent deletion."), id: "operations.confirmPermanentDelete", tabID: "operations", tabTitle: operationsTitle, keywords: "confirm permanent delete warning", value: settings.settings.operations.confirmPermanentDelete),
+            choiceRow(String(localized: "Delete confirmation default", comment: "Settings label for the default button in delete confirmation dialogs."), id: "operations.deleteConfirmationDefault", tabID: "operations", tabTitle: operationsTitle, keywords: "delete confirmation default cancel", titles: [String(localized: "Delete", comment: "Delete confirmation default button option."), String(localized: "Cancel", comment: "Delete confirmation default button option.")], selected: settings.settings.operations.deleteConfirmationDefault == .delete ? 0 : 1),
+            checkbox(String(localized: "Confirm copy/move destination", comment: "Settings option to show the editable F5/F6 destination before transferring."), id: "operations.confirmTransferDestination", tabID: "operations", tabTitle: operationsTitle, keywords: "copy move f5 f6 destination dialog confirm", value: settings.settings.operations.confirmTransferDestination)
         ])
-        addTab(String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences."), id: "viewer-editor-terminal", controls: fileOpenSettings.makeRows() + [
-            textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal"),
-            checkbox(String(localized: "Syntax highlighting in viewer and editor", comment: "Settings option to enable syntax highlighting in the Lister and built-in editor."), id: "viewer.syntaxHighlightingEnabled", value: settings.settings.viewerEditorTerminal.syntaxHighlightingEnabled),
-            checkbox(String(localized: "Load local images in Markdown preview", comment: "Settings option to load local raster images referenced by Markdown files."), id: "viewer.markdownLoadLocalImages", value: settings.settings.viewerEditorTerminal.markdownLoadLocalImages),
-            checkbox(String(localized: "Load external images in Markdown preview", comment: "Settings option to load remote HTTP/HTTPS raster images referenced by Markdown files."), id: "viewer.markdownLoadRemoteImages", value: settings.settings.viewerEditorTerminal.markdownLoadRemoteImages)
+
+        let viewerTitle = String(localized: "Viewer, Editor & Terminal", comment: "Settings tab title for viewer, editor, and terminal preferences.")
+        addTab(viewerTitle, id: "viewer-editor-terminal", controls: fileOpenSettings.makeRows() + [
+            textRow(String(localized: "Terminal bundle ID", comment: "Settings label for the terminal bundle identifier."), id: "viewer.terminalBundleIdentifier", tabID: "viewer-editor-terminal", tabTitle: viewerTitle, keywords: "terminal app bundle id iterm ghostty", value: settings.settings.viewerEditorTerminal.terminalBundleIdentifier, placeholder: "com.apple.Terminal"),
+            checkbox(String(localized: "Syntax highlighting in viewer and editor", comment: "Settings option to enable syntax highlighting in the Lister and built-in editor."), id: "viewer.syntaxHighlightingEnabled", tabID: "viewer-editor-terminal", tabTitle: viewerTitle, keywords: "syntax highlight code editor lister", value: settings.settings.viewerEditorTerminal.syntaxHighlightingEnabled),
+            checkbox(String(localized: "Load local images in Markdown preview", comment: "Settings option to load local raster images referenced by Markdown files."), id: "viewer.markdownLoadLocalImages", tabID: "viewer-editor-terminal", tabTitle: viewerTitle, keywords: "markdown local images preview", value: settings.settings.viewerEditorTerminal.markdownLoadLocalImages),
+            checkbox(String(localized: "Load external images in Markdown preview", comment: "Settings option to load remote HTTP/HTTPS raster images referenced by Markdown files."), id: "viewer.markdownLoadRemoteImages", tabID: "viewer-editor-terminal", tabTitle: viewerTitle, keywords: "markdown external remote http images preview", value: settings.settings.viewerEditorTerminal.markdownLoadRemoteImages)
         ])
-        addTab(String(localized: "Keyboard", comment: "Settings tab title."), id: "keyboard", controller: keyboardController)
-        addTab(String(localized: "Remote", comment: "Settings tab title for remote connection preferences."), id: "remote", controls: [
-            choiceRow(String(localized: "New FTP connection default", comment: "Settings label for the default security mode of new FTP connections."), id: "remote.tlsDefault", titles: [String(localized: "Explicit TLS", comment: "FTP security mode."), String(localized: "Plain FTP", comment: "FTP security mode without encryption.")], selected: settings.settings.remote.tlsDefault == .tls ? 0 : 1),
-            numberRow(String(localized: "Connect timeout (seconds)", comment: "Settings label for remote connection timeout."), id: "remote.connectTimeout", value: settings.settings.remote.connectTimeout, min: 1, max: 600),
-            numberRow(String(localized: "Read timeout (seconds)", comment: "Settings label for remote read timeout."), id: "remote.readTimeout", value: settings.settings.remote.readTimeout, min: 1, max: 3600),
-            numberRow(String(localized: "Write timeout (seconds)", comment: "Settings label for remote write timeout."), id: "remote.writeTimeout", value: settings.settings.remote.writeTimeout, min: 1, max: 3600)
+        registerSupplementalSearchEntries(tabID: "viewer-editor-terminal", tabTitle: viewerTitle, titles: [
+            (String(localized: "Default F3 viewer mode"), "viewer f3 lister external preview text hex"),
+            (String(localized: "Default F4 editor mode"), "editor f4 external application"),
+            (String(localized: "Per-extension overrides"), "extension open application viewer editor override")
         ])
-        addTab(String(localized: "Automation", comment: "Settings tab title for the local automation API."), id: "automation", controller: automationController)
-        addTab(String(localized: "Advanced", comment: "Settings tab title."), id: "advanced", controls: [
-            choiceRow(String(localized: "Logging level", comment: "Settings label for logging verbosity."), id: "advanced.logLevel", titles: [String(localized: "Errors", comment: "Logging level."), String(localized: "Warnings", comment: "Logging level."), String(localized: "Information", comment: "Logging level."), String(localized: "Debug", comment: "Logging level.")], selected: logIndex(settings.settings.advanced.logLevel)),
-            buttonRow(String(localized: "Reset all settings…", comment: "Button to reset all application settings."), action: #selector(confirmResetAll(_:)), identifier: "settings-reset-all")
+
+        let keyboardTitle = String(localized: "Keyboard", comment: "Settings tab title.")
+        addTab(keyboardTitle, id: "keyboard", controller: keyboardController)
+        registerSupplementalSearchEntries(tabID: "keyboard", tabTitle: keyboardTitle, titles: [
+            (String(localized: "Keyboard shortcut preset"), "preset total commander macOS shortcut"),
+            (String(localized: "Use F1–F12 as standard function keys while active"), "function keys f1 f12 keyboard fn"),
+            (String(localized: "Keyboard shortcuts"), "shortcut key binding command filter")
         ])
+
+        let remoteTitle = String(localized: "Remote", comment: "Settings tab title for remote connection preferences.")
+        addTab(remoteTitle, id: "remote", controls: [
+            choiceRow(String(localized: "New FTP connection default", comment: "Settings label for the default security mode of new FTP connections."), id: "remote.tlsDefault", tabID: "remote", tabTitle: remoteTitle, keywords: "ftp tls explicit plain security", titles: [String(localized: "Explicit TLS", comment: "FTP security mode."), String(localized: "Plain FTP", comment: "FTP security mode without encryption.")], selected: settings.settings.remote.tlsDefault == .tls ? 0 : 1),
+            numberRow(String(localized: "Connect timeout (seconds)", comment: "Settings label for remote connection timeout."), id: "remote.connectTimeout", tabID: "remote", tabTitle: remoteTitle, keywords: "remote ftp sftp connect timeout", value: settings.settings.remote.connectTimeout, min: 1, max: 600),
+            numberRow(String(localized: "Read timeout (seconds)", comment: "Settings label for remote read timeout."), id: "remote.readTimeout", tabID: "remote", tabTitle: remoteTitle, keywords: "remote ftp sftp read timeout", value: settings.settings.remote.readTimeout, min: 1, max: 3600),
+            numberRow(String(localized: "Write timeout (seconds)", comment: "Settings label for remote write timeout."), id: "remote.writeTimeout", tabID: "remote", tabTitle: remoteTitle, keywords: "remote ftp sftp write timeout", value: settings.settings.remote.writeTimeout, min: 1, max: 3600)
+        ])
+
+        let automationTitle = String(localized: "Automation", comment: "Settings tab title for the local automation API.")
+        addTab(automationTitle, id: "automation", controller: automationController)
+        registerSupplementalSearchEntries(tabID: "automation", tabTitle: automationTitle, titles: [
+            (String(localized: "Local automation API & MCP server"), "automation api mcp agent socket permissions cli wsc guard")
+        ])
+
+        let advancedTitle = String(localized: "Advanced", comment: "Settings tab title.")
+        addTab(advancedTitle, id: "advanced", controls: [
+            choiceRow(String(localized: "Logging level", comment: "Settings label for logging verbosity."), id: "advanced.logLevel", tabID: "advanced", tabTitle: advancedTitle, keywords: "logging log verbosity debug errors warnings", titles: [String(localized: "Errors", comment: "Logging level."), String(localized: "Warnings", comment: "Logging level."), String(localized: "Information", comment: "Logging level."), String(localized: "Debug", comment: "Logging level.")], selected: logIndex(settings.settings.advanced.logLevel)),
+            buttonRow(String(localized: "Reset all settings…", comment: "Button to reset all application settings."), action: #selector(confirmResetAll(_:)), identifier: "settings-reset-all", tabID: "advanced", tabTitle: advancedTitle, keywords: "reset restore defaults clear settings")
+        ])
+
+        for command in registry.commands where !command.surfaces.isEmpty && !command.isMenuGroup && !command.isDynamicMenuEntry {
+            let localizedCommand = String(localized: String.LocalizationValue(command.titleKey), comment: "Built-in command title shown in settings search.")
+            searchEntries.append(SearchEntry(
+                title: localizedCommand,
+                tabID: "keyboard",
+                tabTitle: keyboardTitle,
+                keywords: "\(command.id.rawValue) \(command.category.rawValue) shortcut key binding",
+                actionKind: .jump(tabID: "keyboard", controlID: nil, commandFilter: localizedCommand)
+            ))
+        }
+
         for tabControl in tabs.subviews.compactMap({ $0 as? NSSegmentedControl }) {
             tabControl.setAccessibilityLabel(String(localized: "Settings panes", comment: "Accessibility label for the settings tabs."))
         }
+
         searchField.placeholderString = String(localized: "Search settings", comment: "Placeholder for filtering settings tabs.")
         searchField.sendsSearchStringImmediately = true
         searchField.target = self
         searchField.action = #selector(searchSettings(_:))
+        searchField.delegate = self
         searchField.setAccessibilityIdentifier("settings-search")
         searchField.setAccessibilityLabel(String(localized: "Search settings", comment: "Accessibility label for settings search."))
         searchField.translatesAutoresizingMaskIntoConstraints = false
-        tabs.setAccessibilityIdentifier("settings-tabs")
-        tabs.translatesAutoresizingMaskIntoConstraints = false
+
+        searchResultsStack.orientation = .vertical
+        searchResultsStack.alignment = .leading
+        searchResultsStack.spacing = 10
+        searchResultsStack.edgeInsets = NSEdgeInsets(top: 14, left: 16, bottom: 14, right: 16)
+        searchResultsStack.translatesAutoresizingMaskIntoConstraints = false
+        searchResultsDocument.translatesAutoresizingMaskIntoConstraints = false
+        searchResultsDocument.addSubview(searchResultsStack)
+        NSLayoutConstraint.activate([
+            searchResultsStack.leadingAnchor.constraint(equalTo: searchResultsDocument.leadingAnchor),
+            searchResultsStack.trailingAnchor.constraint(equalTo: searchResultsDocument.trailingAnchor),
+            searchResultsStack.topAnchor.constraint(equalTo: searchResultsDocument.topAnchor),
+            searchResultsStack.bottomAnchor.constraint(equalTo: searchResultsDocument.bottomAnchor)
+        ])
+        searchResultsScrollView.hasVerticalScroller = true
+        searchResultsScrollView.hasHorizontalScroller = false
+        searchResultsScrollView.borderType = .bezelBorder
+        searchResultsScrollView.documentView = searchResultsDocument
+        searchResultsDocument.widthAnchor.constraint(equalTo: searchResultsScrollView.contentView.widthAnchor).isActive = true
+        searchResultsScrollView.translatesAutoresizingMaskIntoConstraints = false
+        searchResultsScrollView.isHidden = true
+        searchResultsScrollView.setAccessibilityIdentifier("settings-search-results")
+        searchResultsScrollView.setAccessibilityLabel(String(localized: "Matching settings", comment: "Accessibility label for settings search results list."))
+
         status.maximumNumberOfLines = 2
         status.setAccessibilityIdentifier("settings-status")
         status.setAccessibilityLabel(String(localized: "Settings status", comment: "Accessibility label for settings save and search status."))
         status.translatesAutoresizingMaskIntoConstraints = false
+
         let root = NSView()
         root.addSubview(searchField)
         root.addSubview(tabs)
+        root.addSubview(searchResultsScrollView)
         root.addSubview(status)
         NSLayoutConstraint.activate([
             searchField.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
@@ -125,20 +248,63 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             tabs.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -12),
             tabs.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 8),
             tabs.bottomAnchor.constraint(equalTo: status.topAnchor, constant: -8),
+            searchResultsScrollView.leadingAnchor.constraint(equalTo: tabs.leadingAnchor),
+            searchResultsScrollView.trailingAnchor.constraint(equalTo: tabs.trailingAnchor),
+            searchResultsScrollView.topAnchor.constraint(equalTo: tabs.topAnchor),
+            searchResultsScrollView.bottomAnchor.constraint(equalTo: tabs.bottomAnchor),
             status.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             status.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
             status.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
         ])
         window?.contentView = root
         window?.initialFirstResponder = searchField
-        let tabStrips = tabs.subviews.compactMap { $0 as? NSSegmentedControl }
-        let focusOrder: [NSView] = [searchField] + tabStrips + controls.keys.sorted().flatMap { id -> [NSView] in
-            guard let control = controls[id] else { return [] }
-            if id == "panels.theme" { return [control, newThemeButton, editThemeButton, removeThemeButton] }
-            return [control]
+        configureKeyViewLoop()
+    }
+
+    private func registerSupplementalSearchEntries(tabID: String, tabTitle: String, titles: [(String, String)]) {
+        for (title, keywords) in titles {
+            searchEntries.append(SearchEntry(
+                title: title,
+                tabID: tabID,
+                tabTitle: tabTitle,
+                keywords: keywords,
+                actionKind: .jump(tabID: tabID, controlID: nil, commandFilter: nil)
+            ))
         }
-        for (current, next) in zip(focusOrder, focusOrder.dropFirst()) { current.nextKeyView = next }
-        focusOrder.last?.nextKeyView = searchField
+    }
+
+    private func configureKeyViewLoop() {
+        guard let root = window?.contentView else { return }
+        var focusable: [NSView] = []
+        func collect(_ view: NSView) {
+            guard !view.isHidden else { return }
+            if let control = view as? NSControl, control.isEnabled, control.acceptsFirstResponder,
+               !(control is NSScroller),
+               !String(describing: type(of: control)).contains("NSOutlineViewDisclosureButton") {
+                focusable.append(control)
+            }
+            for child in view.subviews {
+                collect(child)
+            }
+        }
+        collect(root)
+        guard !focusable.isEmpty else { return }
+        // Place searchField first in loop if present, preserving visual order for all other controls.
+        var ordered: [NSView] = [searchField]
+        for view in focusable where view !== searchField {
+            ordered.append(view)
+        }
+        for (current, next) in zip(ordered, ordered.dropFirst()) {
+            current.nextKeyView = next
+        }
+        ordered.last?.nextKeyView = ordered.first
+    }
+
+    func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        if (tabViewItem?.identifier as? String) != "keyboard" {
+            keyboardController.cancelRecording()
+        }
+        configureKeyViewLoop()
     }
 
     private func addTab(_ title: String, id: String, controls rows: [NSView]) {
@@ -180,84 +346,319 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     @objc private func searchSettings(_ sender: NSSearchField) {
         let query = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
+            searchResultsScrollView.isHidden = true
+            tabs.isHidden = false
+            clearSearchResults()
             status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
+            configureKeyViewLoop()
             return
         }
-        let terms: [String: String] = [
-            "general": String(localized: "startup locations hidden files confirmations destructive quick search filter select", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "panels": String(localized: "theme appearance colors font size density date icons directories sorting case sensitivity custom columns metadata Finder tags iCloud permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "operations": String(localized: "verify checksum clone trash permanent delete confirmation", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "viewer-editor-terminal": String(localized: "viewer editor terminal bundle application F3 F4 extension override fallback Preview text hex markdown images syntax highlighting", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "keyboard": String(localized: "shortcut key binding preset command conflict", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "remote": String(localized: "TLS FTP SFTP connect read write timeout", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "automation": String(localized: "automation API MCP agent script socket audit log permissions", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms."),
-            "advanced": String(localized: "logging level reset", comment: "Hidden search keywords for a settings pane; translate as space-separated search terms.")
-        ]
-        if let item = tabs.tabViewItems.first(where: {
-            let id = $0.identifier as? String ?? ""
-            return $0.label.localizedCaseInsensitiveContains(query)
-                || (terms[id]?.localizedCaseInsensitiveContains(query) ?? false)
-        }) {
-            tabs.selectTabViewItem(item)
-            status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
-        } else {
-            status.stringValue = String(localized: "No settings pane matches “\(query)”.", comment: "Settings search status when no tab matches the query.")
+        rebuildSearchResults(matching: query)
+        tabs.isHidden = true
+        searchResultsScrollView.isHidden = false
+        configureKeyViewLoop()
+    }
+
+    private func clearSearchResults() {
+        inlineBindings.removeAll()
+        for subview in searchResultsStack.arrangedSubviews {
+            searchResultsStack.removeArrangedSubview(subview)
+            subview.removeFromSuperview()
         }
     }
-    private func textRow(_ title: String, id: String, value: String, placeholder: String) -> NSView {
+
+    private func rebuildSearchResults(matching query: String) {
+        clearSearchResults()
+        var settingMatches: [SearchEntry] = []
+        var commandMatches: [SearchEntry] = []
+        for entry in searchEntries {
+            let matchesTitle = entry.title.localizedCaseInsensitiveContains(query)
+            let matchesKeywords = entry.keywords.localizedCaseInsensitiveContains(query)
+            let matchesTab = entry.tabTitle.localizedCaseInsensitiveContains(query)
+            guard matchesTitle || matchesKeywords || matchesTab else { continue }
+            if entry.tabID == "keyboard", case .jump(_, _, .some) = entry.actionKind {
+                commandMatches.append(entry)
+            } else {
+                settingMatches.append(entry)
+            }
+        }
+        let matches = settingMatches + Array(commandMatches.prefix(35))
+        guard !matches.isEmpty else {
+            let emptyLabel = NSTextField(wrappingLabelWithString: String(localized: "No matching settings or shortcuts.", comment: "Empty state text when settings search yields no matches."))
+            emptyLabel.textColor = .secondaryLabelColor
+            emptyLabel.setAccessibilityIdentifier("settings-search-empty")
+            searchResultsStack.addArrangedSubview(emptyLabel)
+            status.stringValue = String(localized: "No settings match “\(query)”.", comment: "Settings search status when nothing matches.")
+            return
+        }
+
+        for (index, entry) in matches.enumerated() {
+            searchResultsStack.addArrangedSubview(makeSearchResultRow(entry, index: index))
+        }
+        status.stringValue = String.localizedStringWithFormat(
+            String(localized: "%1$lld matching settings", comment: "Settings search status with match count."),
+            Int64(matches.count)
+        )
+    }
+
+    private func makeSearchResultRow(_ entry: SearchEntry, index: Int) -> NSView {
+        let badgeLabel = NSTextField(labelWithString: entry.tabTitle)
+        badgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        badgeLabel.textColor = .secondaryLabelColor
+        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        let badge = NSView()
+        badge.wantsLayer = true
+        badge.layer?.cornerRadius = 4
+        badge.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.35).cgColor
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        badge.addSubview(badgeLabel)
+        NSLayoutConstraint.activate([
+            badgeLabel.leadingAnchor.constraint(equalTo: badge.leadingAnchor, constant: 6),
+            badgeLabel.trailingAnchor.constraint(equalTo: badge.trailingAnchor, constant: -6),
+            badgeLabel.topAnchor.constraint(equalTo: badge.topAnchor, constant: 2),
+            badgeLabel.bottomAnchor.constraint(equalTo: badge.bottomAnchor, constant: -2)
+        ])
+
+        let titleLabel = NSTextField(labelWithString: entry.title)
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        let leftStack = NSStackView(views: [badge, titleLabel])
+        leftStack.orientation = .horizontal
+        leftStack.alignment = .centerY
+        leftStack.spacing = 8
+
+        var trailingViews: [NSView] = []
+        switch entry.actionKind {
+        case .checkbox(let id):
+            let toggle = NSButton(checkboxWithTitle: String(localized: "Enabled", comment: "Inline toggle label inside settings search results."), target: self, action: #selector(inlineCheckboxChanged(_:)))
+            toggle.state = (controls[id] as? NSButton)?.state ?? .off
+            toggle.identifier = NSUserInterfaceItemIdentifier(id)
+            toggle.setAccessibilityIdentifier("settings-search-toggle-\(id)")
+            toggle.setAccessibilityLabel(String.localizedStringWithFormat(
+                String(localized: "%1$@: %2$@"), entry.tabTitle, entry.title
+            ))
+            inlineBindings.append((toggle, id))
+            trailingViews.append(toggle)
+        case .choice(let id, let titles):
+            let popup = NSPopUpButton()
+            popup.addItems(withTitles: titles)
+            let selected = (controls[id] as? NSPopUpButton)?.indexOfSelectedItem ?? 0
+            if selected >= 0, selected < popup.numberOfItems {
+                popup.selectItem(at: selected)
+            }
+            popup.identifier = NSUserInterfaceItemIdentifier(id)
+            popup.target = self
+            popup.action = #selector(inlineChoiceChanged(_:))
+            popup.setAccessibilityIdentifier("settings-search-choice-\(id)")
+            popup.setAccessibilityLabel(String.localizedStringWithFormat(
+                String(localized: "%1$@: %2$@"), entry.tabTitle, entry.title
+            ))
+            popup.widthAnchor.constraint(lessThanOrEqualToConstant: 210).isActive = true
+            inlineBindings.append((popup, id))
+            trailingViews.append(popup)
+        case .jump:
+            break
+        }
+
+        let openButton = NSButton(title: String(localized: "Open", comment: "Button in settings search result to jump to the setting's tab."), target: self, action: #selector(openSearchResult(_:)))
+        openButton.controlSize = .small
+        openButton.bezelStyle = .rounded
+        openButton.setAccessibilityIdentifier("settings-search-open-\(index)")
+        openButton.setAccessibilityLabel(String(localized: "Open \(entry.title) in \(entry.tabTitle)", comment: "Accessibility label for jumping to a searched setting."))
+        let commandPayload = entry.actionKind.jumpCommandFilter ?? ""
+        let targetIDPayload = entry.actionKind.jumpControlID ?? ""
+        openButton.identifier = NSUserInterfaceItemIdentifier("\(entry.tabID)|\(targetIDPayload)|\(commandPayload)")
+        trailingViews.append(openButton)
+
+        let row = NSStackView(views: [leftStack, NSView()] + trailingViews)
+        row.orientation = .horizontal
+        row.alignment = .centerY
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(greaterThanOrEqualToConstant: 700).isActive = true
+        return row
+    }
+
+    @objc private func inlineCheckboxChanged(_ sender: NSButton) {
+        guard let id = sender.identifier?.rawValue,
+              let target = controls[id] as? NSButton else { return }
+        target.state = sender.state
+        commit(target)
+    }
+
+    @objc private func inlineChoiceChanged(_ sender: NSPopUpButton) {
+        guard let id = sender.identifier?.rawValue,
+              let target = controls[id] as? NSPopUpButton else { return }
+        target.selectItem(at: sender.indexOfSelectedItem)
+        commit(target)
+    }
+
+    @objc private func openSearchResult(_ sender: NSButton) {
+        guard let raw = sender.identifier?.rawValue else { return }
+        let parts = raw.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        guard !parts.isEmpty else { return }
+        let tabID = parts[0]
+        let controlID = parts.count > 1 ? parts[1] : ""
+        let commandFilter = parts.count > 2 ? parts[2] : ""
+
+        searchField.stringValue = ""
+        searchResultsScrollView.isHidden = true
+        tabs.isHidden = false
+        clearSearchResults()
+        tabs.selectTabViewItem(withIdentifier: tabID)
+        configureKeyViewLoop()
+
+        if !commandFilter.isEmpty {
+            keyboardController.focusCommandFilter(commandFilter)
+        } else if !controlID.isEmpty, let targetView = focusTargets[controlID] ?? controls[controlID] {
+            targetView.scrollToVisible(targetView.bounds)
+            window?.makeFirstResponder(targetView)
+        }
+        status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
+    }
+
+    private func captionRow(_ text: String) -> NSView {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        label.textColor = .secondaryLabelColor
+        label.widthAnchor.constraint(lessThanOrEqualToConstant: 690).isActive = true
+        return label
+    }
+
+    private func fontPickerRow(_ title: String, id: String, tabID: String, tabTitle: String, keywords: String, value: String) -> NSView {
+        let picker = FontPickerControl()
+        picker.stringValue = value
+        picker.setControlAccessibility(identifier: "settings-\(id.replacingOccurrences(of: ".", with: "-"))", label: title)
+        picker.onChange = { [weak self] fontName in
+            self?.commitFontName(fontName, forID: id)
+        }
+        fontPickers[id] = picker
+        focusTargets[id] = picker.focusableControls.first ?? picker
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: keywords, actionKind: .jump(tabID: tabID, controlID: id, commandFilter: nil)))
+        return row(title, view: picker)
+    }
+
+    private func fontSizeRow(_ title: String, id: String, tabID: String, tabTitle: String, keywords: String, value: Double, min: Double, max: Double) -> NSView {
+        let control = FontSizeControl(value: value, min: min, max: max)
+        control.setControlAccessibility(identifier: "settings-\(id.replacingOccurrences(of: ".", with: "-"))", label: title)
+        control.onChange = { [weak self] size in
+            self?.commitFontSize(size, forID: id)
+        }
+        fontSizeControls[id] = control
+        focusTargets[id] = control.focusableControls.first ?? control
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: keywords, actionKind: .jump(tabID: tabID, controlID: id, commandFilter: nil)))
+        return row(title, view: control)
+    }
+
+    private func customDateFormatRow(for panels: PanelSettings, tabID: String, tabTitle: String) -> NSView {
+        let field = NSTextField(string: panels.customDateFormat)
+        field.placeholderString = String(localized: "yyyy-MM-dd HH:mm:ss", comment: "Custom date format pattern placeholder.")
+        field.identifier = NSUserInterfaceItemIdentifier("panels.customDateFormat")
+        field.setAccessibilityIdentifier("settings-panels-customDateFormat")
+        field.setAccessibilityLabel(String(localized: "Custom date pattern", comment: "Accessibility label for custom panel date format pattern field."))
+        field.delegate = self
+        field.target = self
+        field.action = #selector(valueChanged(_:))
+        field.widthAnchor.constraint(equalToConstant: 210).isActive = true
+        controls["panels.customDateFormat"] = field
+        focusTargets["panels.customDateFormat"] = field
+
+        let preview = NSTextField(labelWithString: formattedDatePreviewText(for: panels))
+        preview.textColor = .secondaryLabelColor
+        preview.font = .monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize, weight: .regular)
+        preview.lineBreakMode = .byTruncatingTail
+        preview.setAccessibilityIdentifier("settings-panels-datePreview")
+        datePreviewLabel = preview
+
+        let container = NSStackView(views: [field, preview])
+        container.orientation = .horizontal
+        container.alignment = .centerY
+        container.spacing = 10
+        let title = String(localized: "Custom date pattern", comment: "Settings label for user-defined panel date pattern.")
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: "date format pattern custom preview yyyy MM dd", actionKind: .jump(tabID: tabID, controlID: "panels.customDateFormat", commandFilter: nil)))
+        return row(title, view: container)
+    }
+
+    private func formattedDatePreviewText(for panels: PanelSettings, patternOverride: String? = nil) -> String {
+        let sample = PanelDateFormatting.previewString(
+            for: panels.dateFormat,
+            customPattern: patternOverride ?? panels.customDateFormat
+        )
+        return String(localized: "Example: \(sample)", comment: "Live formatted date example shown beside date format setting.")
+    }
+
+    private func textRow(_ title: String, id: String, tabID: String, tabTitle: String, keywords: String, value: String, placeholder: String) -> NSView {
         let field = NSTextField(string: value)
         field.placeholderString = placeholder
         field.identifier = NSUserInterfaceItemIdentifier(id)
         field.setAccessibilityIdentifier("settings-\(id.replacingOccurrences(of: ".", with: "-"))")
+        field.setAccessibilityLabel(title)
         field.delegate = self
         field.target = self
         field.action = #selector(valueChanged(_:))
         controls[id] = field
-        return row(title, control: field)
+        focusTargets[id] = field
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: keywords, actionKind: .jump(tabID: tabID, controlID: id, commandFilter: nil)))
+        return row(title, view: field)
     }
 
-    private func numberRow(_ title: String, id: String, value: Double, min: Double, max: Double) -> NSView {
+    private func numberRow(_ title: String, id: String, tabID: String, tabTitle: String, keywords: String, value: Double, min: Double, max: Double) -> NSView {
         let field = NSTextField()
         field.formatter = Self.numberFormatter
         field.doubleValue = value
         field.placeholderString = "\(Int(min))–\(Int(max))"
         field.identifier = NSUserInterfaceItemIdentifier(id)
         field.setAccessibilityIdentifier("settings-\(id.replacingOccurrences(of: ".", with: "-"))")
+        field.setAccessibilityLabel(title)
         field.delegate = self
         field.target = self
         field.action = #selector(valueChanged(_:))
         controls[id] = field
-        return row(title, control: field)
+        focusTargets[id] = field
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: keywords, actionKind: .jump(tabID: tabID, controlID: id, commandFilter: nil)))
+        return row(title, view: field)
     }
 
-    private func checkbox(_ title: String, id: String, value: Bool) -> NSView {
+    private func checkbox(_ title: String, id: String, tabID: String, tabTitle: String, keywords: String, value: Bool) -> NSView {
         let button = NSButton(checkboxWithTitle: title, target: self, action: #selector(valueChanged(_:)))
         button.state = value ? .on : .off
         button.identifier = NSUserInterfaceItemIdentifier(id)
         button.setAccessibilityIdentifier("settings-\(id.replacingOccurrences(of: ".", with: "-"))")
         controls[id] = button
+        focusTargets[id] = button
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: keywords, actionKind: .checkbox(id: id)))
         return button
     }
 
-    private func choiceRow(_ title: String, id: String, titles: [String], selected: Int) -> NSView {
+    private func choiceRow(_ title: String, id: String, tabID: String, tabTitle: String, keywords: String, titles: [String], selected: Int) -> NSView {
         let choice = NSPopUpButton()
         choice.addItems(withTitles: titles)
-        choice.selectItem(at: selected)
+        choice.selectItem(at: safeIndex(selected, count: max(1, titles.count)))
         choice.identifier = NSUserInterfaceItemIdentifier(id)
         choice.setAccessibilityIdentifier("settings-\(id.replacingOccurrences(of: ".", with: "-"))")
+        choice.setAccessibilityLabel(title)
         choice.target = self
         choice.action = #selector(valueChanged(_:))
         controls[id] = choice
-        return row(title, control: choice)
+        focusTargets[id] = choice
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: keywords, actionKind: .choice(id: id, titles: titles)))
+        return row(title, view: choice)
     }
 
-    private func workspaceThemeRow() -> NSView {
+    private func workspaceThemeRow(tabID: String, tabTitle: String) -> NSView {
         let choice = NSPopUpButton()
+        let title = String(localized: "Theme")
         choice.setAccessibilityIdentifier("settings-panels-theme")
+        choice.setAccessibilityLabel(title)
         choice.target = self
         choice.action = #selector(chooseWorkspaceTheme(_:))
         controls["panels.theme"] = choice
-        return row(String(localized: "Theme"), control: choice)
+        focusTargets["panels.theme"] = choice
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: "theme colors dark light glass nord dracula solarized preset", actionKind: .jump(tabID: tabID, controlID: "panels.theme", commandFilter: nil)))
+        return row(title, view: choice)
     }
 
     private func workspaceThemeButtons() -> NSView {
@@ -281,7 +682,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     }
 
     private func refreshWorkspaceThemeControls() {
-        let panels = settings.settings.panels
+        let panels = settings.effectivePanels
         if let choice = controls["panels.theme"] as? NSPopUpButton {
             choice.menu?.items = panels.workspaceThemeMenuItems()
             if let selected = choice.itemArray.first(where: {
@@ -291,8 +692,6 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         let isCustom = panels.selectedCustomTheme != nil
         editThemeButton.isEnabled = isCustom
         removeThemeButton.isEnabled = isCustom
-        controls["panels.fontName"]?.isEnabled = !isCustom
-        controls["panels.fontSize"]?.isEnabled = !isCustom
     }
 
     @objc private func chooseWorkspaceTheme(_ choice: NSPopUpButton) {
@@ -307,8 +706,15 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
     @objc private func newWorkspaceTheme(_ sender: NSButton) {
         let panels = settings.settings.panels
         let current = panels.selectedCustomTheme
-        let draft = CustomWorkspaceTheme(name: "", base: panels.theme, colors: current?.colors ?? .init(),
-                                         fontName: current?.fontName ?? panels.fontName, fontSize: current?.fontSize ?? panels.fontSize)
+        let draft = CustomWorkspaceTheme(
+            name: "",
+            base: panels.theme,
+            colors: current?.colors ?? .init(),
+            fontName: current?.fontName ?? panels.fontName,
+            fontSize: current?.fontSize ?? panels.fontSize,
+            fontWeight: current?.fontWeight ?? panels.fontWeight,
+            fontItalic: current?.fontItalic ?? panels.fontItalic
+        )
         openWorkspaceThemeEditor(draft, title: String(localized: "New Theme"))
     }
 
@@ -334,6 +740,16 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
                 return nil
             } catch { return error.localizedDescription }
         }
+        editor.onPreviewChange = { [weak self] previewDraft in
+            guard let self else { return }
+            var previewPanels = self.settings.settings.panels
+            previewPanels.saveCustomTheme(previewDraft)
+            previewPanels.selectTheme(.custom(previewDraft.id))
+            self.settings.setPreviewPanels(previewPanels)
+        }
+        editor.onCancelPreview = { [weak self] in
+            self?.settings.setPreviewPanels(nil)
+        }
         editor.present(on: window)
     }
 
@@ -352,11 +768,16 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         }
     }
 
-    private func buttonRow(_ title: String, action: Selector, identifier: String) -> NSView {
+    private func buttonRow(_ title: String, action: Selector, identifier: String, tabID: String, tabTitle: String, keywords: String) -> NSView {
         let button = NSButton(title: title, target: self, action: action)
+        button.identifier = NSUserInterfaceItemIdentifier(identifier)
         button.setAccessibilityIdentifier(identifier)
+        actionButtons.append(button)
+        focusTargets[identifier] = button
+        searchEntries.append(SearchEntry(title: title, tabID: tabID, tabTitle: tabTitle, keywords: keywords, actionKind: .jump(tabID: tabID, controlID: identifier, commandFilter: nil)))
         return button
     }
+
     @objc private func chooseLeftColumns(_ sender: NSButton) { chooseColumns(forPaneID: "left") }
 
     @objc private func chooseRightColumns(_ sender: NSButton) { chooseColumns(forPaneID: "right") }
@@ -439,25 +860,81 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         return (container, choices)
     }
 
-    private func row(_ title: String, control: NSControl) -> NSView {
+    private func row(_ title: String, view: NSView) -> NSView {
         let label = NSTextField(labelWithString: title)
-        control.setAccessibilityLabel(title)
         label.setContentHuggingPriority(.required, for: .horizontal)
-        label.widthAnchor.constraint(equalToConstant: 300).isActive = true
-        control.widthAnchor.constraint(equalToConstant: 380).isActive = true
-        let row = NSStackView(views: [label, control])
+        label.widthAnchor.constraint(equalToConstant: 280).isActive = true
+        if !(view is FontPickerControl || view is FontSizeControl || view is NSStackView) {
+            view.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        }
+        let row = NSStackView(views: [label, view])
         row.orientation = .horizontal
         row.alignment = .centerY
         row.spacing = 12
         return row
     }
 
+    func controlTextDidChange(_ notification: Notification) {
+        guard let field = notification.object as? NSTextField else { return }
+        if field.identifier?.rawValue == "panels.customDateFormat" {
+            var previewPanels = settings.effectivePanels
+            previewPanels.dateFormat = .custom
+            datePreviewLabel?.stringValue = formattedDatePreviewText(for: previewPanels, patternOverride: field.stringValue)
+        }
+    }
+
     func controlTextDidEndEditing(_ notification: Notification) {
         guard let field = notification.object as? NSTextField else { return }
+        if field === searchField { return }
         commit(field)
     }
 
     @objc private func valueChanged(_ sender: NSControl) { commit(sender) }
+
+    private func commitFontName(_ fontName: String, forID id: String) {
+        var updated = settings.settings
+        switch id {
+        case "panels.fontName":
+            updated.panels.fontName = fontName
+            if var preset = updated.panels.selectedCustomTheme {
+                preset.fontName = fontName
+                updated.panels.saveCustomTheme(preset)
+            }
+        case "panels.uiFontName":
+            updated.panels.uiFontName = fontName
+        default:
+            return
+        }
+        persist(updated, changedKeys: [.panels])
+    }
+
+    private func commitFontSize(_ size: Double, forID id: String) {
+        var updated = settings.settings
+        switch id {
+        case "panels.fontSize":
+            guard (8...32).contains(size) else { return }
+            updated.panels.fontSize = size
+            if var preset = updated.panels.selectedCustomTheme {
+                preset.fontSize = size
+                updated.panels.saveCustomTheme(preset)
+            }
+        case "panels.uiFontSize":
+            guard (9...24).contains(size) else { return }
+            updated.panels.uiFontSize = size
+        default:
+            return
+        }
+        persist(updated, changedKeys: [.panels])
+    }
+
+    private func persist(_ updated: ApplicationSettings, changedKeys: Set<SettingsChangedKey>) {
+        do {
+            _ = try settings.replace(with: updated, changedKeys: changedKeys)
+            status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
+        } catch {
+            showError(error.localizedDescription)
+        }
+    }
 
     private func commit(_ sender: NSControl) {
         guard let id = sender.identifier?.rawValue else { return }
@@ -491,17 +968,29 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "general.quickSearchMode":
             updated.general.quickSearchMode = selectedIndex == 0 ? .typeToFilter : .typeSelect
             changed = [.quickSearchMode]
-        case "panels.fontName":
-            let fontName = normalizedFontName((sender as? NSTextField)?.stringValue ?? "system")
-            guard fontName == "system" || NSFont(name: fontName, size: CGFloat(updated.panels.fontSize)) != nil else {
-                showError(String(localized: "Enter an installed font's PostScript name or “system”.", comment: "Validation error for an unavailable pane font."))
-                return
+        case "general.automaticallyCheckForUpdates":
+            updated.general.automaticallyCheckForUpdates = isOn
+            changed = [.updates]
+        case "panels.fontWeight":
+            let weight = FontWeightOption.allCases[safeIndex(selectedIndex, count: FontWeightOption.allCases.count)]
+            updated.panels.fontWeight = weight
+            if var preset = updated.panels.selectedCustomTheme {
+                preset.fontWeight = weight
+                updated.panels.saveCustomTheme(preset)
             }
-            updated.panels.fontName = fontName
             changed = [.panels]
-        case "panels.fontSize":
-            guard let value = (sender.objectValue as? NSNumber)?.doubleValue, (8...32).contains(value) else { showError(String(localized: "Font size must be between 8 and 32 points.", comment: "Settings validation error.")); return }
-            updated.panels.fontSize = value
+        case "panels.fontItalic":
+            updated.panels.fontItalic = isOn
+            if var preset = updated.panels.selectedCustomTheme {
+                preset.fontItalic = isOn
+                updated.panels.saveCustomTheme(preset)
+            }
+            changed = [.panels]
+        case "panels.uiFontWeight":
+            updated.panels.uiFontWeight = FontWeightOption.allCases[safeIndex(selectedIndex, count: FontWeightOption.allCases.count)]
+            changed = [.panels]
+        case "panels.uiFontItalic":
+            updated.panels.uiFontItalic = isOn
             changed = [.panels]
         case "panels.rowDensity":
             updated.panels.rowDensity = [.compact, .regular, .comfortable][safeIndex(selectedIndex, count: 3)]
@@ -509,8 +998,28 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         case "panels.appIcon":
             updated.panels.appIcon = AppIconStyle.allCases[safeIndex(selectedIndex, count: AppIconStyle.allCases.count)]
             changed = [.panels]
+        case "panels.toolbarDisplayMode":
+            updated.panels.toolbarDisplayMode = [ToolbarDisplayModeOption.iconAndLabel, .iconOnly, .hidden][safeIndex(selectedIndex, count: 3)]
+            changed = [.panels]
+        case "panels.toolbarSize":
+            updated.panels.toolbarSize = ToolbarSizeOption.allCases[safeIndex(selectedIndex, count: ToolbarSizeOption.allCases.count)]
+            changed = [.panels]
+        case "panels.showFunctionBar":
+            updated.panels.showFunctionBar = isOn
+            changed = [.panels]
+        case "panels.functionBarSize":
+            updated.panels.functionBarSize = FunctionBarSizeOption.allCases[safeIndex(selectedIndex, count: FunctionBarSizeOption.allCases.count)]
+            changed = [.panels]
+        case "panels.showCommandLine":
+            updated.panels.showCommandLine = isOn
+            changed = [.panels]
         case "panels.dateFormat":
-            updated.panels.dateFormat = selectedIndex == 0 ? .locale : .iso8601
+            updated.panels.dateFormat = PanelDateFormat.allCases[safeIndex(selectedIndex, count: PanelDateFormat.allCases.count)]
+            changed = [.panels]
+        case "panels.customDateFormat":
+            let pattern = PanelDateFormatting.sanitizedCustomPattern((sender as? NSTextField)?.stringValue ?? "")
+            updated.panels.customDateFormat = pattern
+            updated.panels.dateFormat = .custom
             changed = [.panels]
         case "panels.sizeFormat":
             updated.panels.sizeFormat = [.bytes, .kilobytes, .megabytes, .dynamic][safeIndex(selectedIndex, count: 4)]
@@ -577,10 +1086,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         default:
             return
         }
-        do {
-            _ = try settings.replace(with: updated, changedKeys: changed)
-            status.stringValue = String(localized: "Changes are saved immediately.", comment: "Settings saved status.")
-        } catch { showError(error.localizedDescription) }
+        persist(updated, changedKeys: changed)
     }
 
     @objc private func settingsDidChange(_ notification: Notification) {
@@ -598,6 +1104,14 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
 
     private func refreshControls() {
         let value = settings.settings
+        let panels = settings.effectivePanels
+        fontPickers["panels.fontName"]?.stringValue = activePanelFontName(from: panels)
+        fontSizeControls["panels.fontSize"]?.doubleValue = activePanelFontSize(from: panels)
+        fontPickers["panels.uiFontName"]?.stringValue = panels.uiFontName
+        fontSizeControls["panels.uiFontSize"]?.doubleValue = panels.uiFontSize
+        refreshDateFormatPopup(for: panels)
+        datePreviewLabel?.stringValue = formattedDatePreviewText(for: panels)
+
         for (id, control) in controls {
             switch id {
             case "general.startupLeft": (control as? NSTextField)?.stringValue = locationString(value.general.startupLeft)
@@ -605,15 +1119,27 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             case "general.showHiddenFiles": (control as? NSButton)?.state = value.general.showHiddenFiles ? .on : .off
             case "general.confirmDestructiveOperations": (control as? NSButton)?.state = value.general.confirmDestructiveOperations ? .on : .off
             case "general.quickSearchMode": (control as? NSPopUpButton)?.selectItem(at: value.general.quickSearchMode == .typeToFilter ? 0 : 1)
-            case "panels.fontName": (control as? NSTextField)?.stringValue = value.panels.selectedCustomTheme?.fontName ?? value.panels.fontName
-            case "panels.fontSize": (control as? NSTextField)?.doubleValue = value.panels.selectedCustomTheme?.fontSize ?? value.panels.fontSize
-            case "panels.rowDensity": (control as? NSPopUpButton)?.selectItem(at: densityIndex(value.panels.rowDensity))
-            case "panels.appIcon": (control as? NSPopUpButton)?.selectItem(at: appIconIndex(value.panels.appIcon))
-            case "panels.dateFormat": (control as? NSPopUpButton)?.selectItem(at: value.panels.dateFormat == .locale ? 0 : 1)
-            case "panels.sizeFormat": (control as? NSPopUpButton)?.selectItem(at: sizeIndex(value.panels.sizeFormat))
-            case "panels.iconsEnabled": (control as? NSButton)?.state = value.panels.iconsEnabled ? .on : .off
-            case "panels.directoriesFirst": (control as? NSButton)?.state = value.panels.directoriesFirst ? .on : .off
-            case "panels.sortCaseSensitive": (control as? NSButton)?.state = value.panels.sortCaseSensitive ? .on : .off
+            case "general.automaticallyCheckForUpdates": (control as? NSButton)?.state = value.general.automaticallyCheckForUpdates ? .on : .off
+            case "panels.fontWeight": (control as? NSPopUpButton)?.selectItem(at: weightIndex(activePanelFontWeight(from: panels)))
+            case "panels.fontItalic": (control as? NSButton)?.state = activePanelFontItalic(from: panels) ? .on : .off
+            case "panels.uiFontWeight": (control as? NSPopUpButton)?.selectItem(at: weightIndex(panels.uiFontWeight))
+            case "panels.uiFontItalic": (control as? NSButton)?.state = panels.uiFontItalic ? .on : .off
+            case "panels.rowDensity": (control as? NSPopUpButton)?.selectItem(at: densityIndex(panels.rowDensity))
+            case "panels.appIcon": (control as? NSPopUpButton)?.selectItem(at: appIconIndex(panels.appIcon))
+            case "panels.toolbarDisplayMode": (control as? NSPopUpButton)?.selectItem(at: toolbarDisplayIndex(panels.toolbarDisplayMode))
+            case "panels.toolbarSize": (control as? NSPopUpButton)?.selectItem(at: toolbarSizeIndex(panels.toolbarSize))
+            case "panels.showFunctionBar": (control as? NSButton)?.state = panels.showFunctionBar ? .on : .off
+            case "panels.functionBarSize": (control as? NSPopUpButton)?.selectItem(at: functionBarSizeIndex(panels.functionBarSize))
+            case "panels.showCommandLine": (control as? NSButton)?.state = panels.showCommandLine ? .on : .off
+            case "panels.dateFormat": (control as? NSPopUpButton)?.selectItem(at: dateFormatIndex(panels.dateFormat))
+            case "panels.customDateFormat":
+                if let field = control as? NSTextField, field.currentEditor() == nil {
+                    field.stringValue = panels.customDateFormat
+                }
+            case "panels.sizeFormat": (control as? NSPopUpButton)?.selectItem(at: sizeIndex(panels.sizeFormat))
+            case "panels.iconsEnabled": (control as? NSButton)?.state = panels.iconsEnabled ? .on : .off
+            case "panels.directoriesFirst": (control as? NSButton)?.state = panels.directoriesFirst ? .on : .off
+            case "panels.sortCaseSensitive": (control as? NSButton)?.state = panels.sortCaseSensitive ? .on : .off
             case "operations.verifyCopiesWithChecksum": (control as? NSButton)?.state = value.operations.verifyCopiesWithChecksum ? .on : .off
             case "operations.cloneEnabled": (control as? NSButton)?.state = value.operations.cloneEnabled ? .on : .off
             case "operations.deleteBehavior": (control as? NSPopUpButton)?.selectItem(at: value.operations.deleteBehavior == .trash ? 0 : 1)
@@ -632,7 +1158,65 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
             default: break
             }
         }
+        syncInlineSearchControls()
     }
+
+    private func syncInlineSearchControls() {
+        for binding in inlineBindings {
+            if let inlineCheck = binding.searchControl as? NSButton,
+               let source = controls[binding.targetID] as? NSButton {
+                inlineCheck.state = source.state
+            } else if let inlineChoice = binding.searchControl as? NSPopUpButton,
+                      let source = controls[binding.targetID] as? NSPopUpButton {
+                inlineChoice.selectItem(at: source.indexOfSelectedItem)
+            }
+        }
+    }
+
+    private func refreshDateFormatPopup(for panels: PanelSettings) {
+        guard let popup = controls["panels.dateFormat"] as? NSPopUpButton else { return }
+        let titles = dateFormatTitles(for: panels)
+        for (index, title) in titles.enumerated() where index < popup.numberOfItems {
+            popup.item(at: index)?.title = title
+        }
+        popup.selectItem(at: dateFormatIndex(panels.dateFormat))
+    }
+
+    private func activePanelFontName(from panels: PanelSettings) -> String {
+        panels.selectedCustomTheme?.fontName ?? panels.fontName
+    }
+
+    private func activePanelFontSize(from panels: PanelSettings) -> Double {
+        panels.selectedCustomTheme?.fontSize ?? panels.fontSize
+    }
+
+    private func activePanelFontWeight(from panels: PanelSettings) -> FontWeightOption {
+        panels.selectedCustomTheme?.fontWeight ?? panels.fontWeight
+    }
+
+    private func activePanelFontItalic(from panels: PanelSettings) -> Bool {
+        panels.selectedCustomTheme?.fontItalic ?? panels.fontItalic
+    }
+
+    private func dateFormatTitles(for panels: PanelSettings) -> [String] {
+        PanelDateFormat.allCases.map { format in
+            let sample = PanelDateFormatting.previewString(for: format, customPattern: panels.customDateFormat)
+            return switch format {
+            case .locale: String(localized: "Locale Default (\(sample))", comment: "Panel date format option with live sample.")
+            case .iso8601: String(localized: "ISO 8601 (\(sample))", comment: "Panel date format option with live sample.")
+            case .european: String(localized: "European (\(sample))", comment: "Panel date format option with live sample.")
+            case .us: String(localized: "US (\(sample))", comment: "Panel date format option with live sample.")
+            case .shortDateOnly: String(localized: "Short Date (\(sample))", comment: "Panel date format option with live sample.")
+            case .relative: String(localized: "Relative (\(sample))", comment: "Panel date format option with live sample.")
+            case .custom: String(localized: "Custom (\(sample))", comment: "Panel date format option with live sample.")
+            }
+        }
+    }
+
+    @objc private func checkForUpdates(_ sender: Any?) {
+        onCheckForUpdates?()
+    }
+
     @objc private func confirmResetAll(_ sender: Any?) {
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -691,16 +1275,18 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate {
         return value
     }
 
-    private func normalizedFontName(_ raw: String) -> String {
-        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty ? "system" : value
-    }
-
     private func safeIndex(_ index: Int, count: Int) -> Int { min(max(index, 0), count - 1) }
     private func appIconIndex(_ value: AppIconStyle) -> Int { AppIconStyle.allCases.firstIndex(of: value) ?? 0 }
     private func densityIndex(_ value: RowDensity) -> Int { [.compact, .regular, .comfortable].firstIndex(of: value) ?? 1 }
     private func sizeIndex(_ value: FileSizeFormat) -> Int { [.bytes, .kilobytes, .megabytes, .dynamic].firstIndex(of: value) ?? 3 }
     private func logIndex(_ value: ApplicationLogLevel) -> Int { [.errors, .warnings, .information, .debug].firstIndex(of: value) ?? 1 }
+    private func weightIndex(_ value: FontWeightOption) -> Int { FontWeightOption.allCases.firstIndex(of: value) ?? 1 }
+    private func dateFormatIndex(_ value: PanelDateFormat) -> Int { PanelDateFormat.allCases.firstIndex(of: value) ?? 0 }
+    private func toolbarDisplayIndex(_ value: ToolbarDisplayModeOption) -> Int {
+        [.iconAndLabel, .iconOnly, .hidden].firstIndex(of: value) ?? 1
+    }
+    private func toolbarSizeIndex(_ value: ToolbarSizeOption) -> Int { ToolbarSizeOption.allCases.firstIndex(of: value) ?? 1 }
+    private func functionBarSizeIndex(_ value: FunctionBarSizeOption) -> Int { FunctionBarSizeOption.allCases.firstIndex(of: value) ?? 1 }
 
     private static let numberFormatter: NumberFormatter = {
         let formatter = NumberFormatter()

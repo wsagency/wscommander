@@ -8,9 +8,13 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
     private let presetChoice = NSPopUpButton()
     private let filterField = NSSearchField()
     private let automaticFunctionKeysCheckbox = NSButton(checkboxWithTitle: String(localized: "Use F1–F12 as standard function keys while active", comment: "Keyboard setting to temporarily enable standard F1-F12 function keys while WS Commander is focused."), target: nil, action: nil)
-    private let table = NSTableView()
+    private let table = KeyboardShortcutsTableView()
     private let status = NSTextField(wrappingLabelWithString: String(localized: "Changes are saved immediately.", comment: "Keyboard settings saved status."))
     private var commands: [CommandDefinition] = []
+    private var recordingCommandID: CommandID?
+    private var keyMonitor: Any?
+    private var clickOutsideMonitor: Any?
+    private var windowObservers: [NSObjectProtocol] = []
 
     init(settings: SettingsCoordinator, registry: CommandRegistry) {
         self.settings = settings
@@ -22,9 +26,21 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
+    deinit {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        if let clickOutsideMonitor { NSEvent.removeMonitor(clickOutsideMonitor) }
+        for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+
     override func viewDidAppear() {
         super.viewDidAppear()
+        guard recordingCommandID == nil else { return }
         refresh()
+    }
+
+    override func viewWillDisappear() {
+        super.viewWillDisappear()
+        cancelRecording()
     }
 
     private func buildInterface() {
@@ -44,15 +60,19 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
 
         let commandColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("command"))
         commandColumn.title = String(localized: "Command", comment: "Keyboard settings command column heading.")
-        commandColumn.width = 280
+        commandColumn.width = 250
         let bindingColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("binding"))
         bindingColumn.title = String(localized: "Shortcut", comment: "Keyboard settings shortcut column heading.")
-        bindingColumn.width = 320
+        bindingColumn.width = 210
+        let actionsColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("actions"))
+        actionsColumn.title = String(localized: "Actions", comment: "Keyboard settings actions column heading.")
+        actionsColumn.width = 136
         let categoryColumn = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("category"))
         categoryColumn.title = String(localized: "Category", comment: "Keyboard settings category column heading.")
-        categoryColumn.width = 120
+        categoryColumn.width = 115
         table.addTableColumn(commandColumn)
         table.addTableColumn(bindingColumn)
+        table.addTableColumn(actionsColumn)
         table.addTableColumn(categoryColumn)
         table.headerView = NSTableHeaderView()
         table.dataSource = self
@@ -119,6 +139,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
     }
 
     func refresh() {
+        cancelRecording()
         presetChoice.selectItem(at: settings.settings.keyboard.preset == .totalCommander ? 0 : 1)
         automaticFunctionKeysCheckbox.state = settings.settings.keyboard.automaticStandardFunctionKeys ? .on : .off
         commands = registry.commands.filter { !$0.surfaces.isEmpty && !$0.isMenuGroup && !$0.isDynamicMenuEntry }
@@ -140,33 +161,50 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         case "binding":
             let cell = NSTableCellView()
             cell.identifier = NSUserInterfaceItemIdentifier("keyboard-binding-cell")
-            let stack = NSStackView()
-            stack.orientation = .horizontal
-            stack.spacing = 6
-            stack.translatesAutoresizingMaskIntoConstraints = false
-            let recorder = KeyBindingRecorderField()
-            recorder.isEditable = false
-            recorder.isSelectable = false
+            let recorder = KeyBindingRecorderButton()
+            recorder.bezelStyle = .rounded
+            recorder.setButtonType(.momentaryPushIn)
+            recorder.lineBreakMode = .byTruncatingTail
+            recorder.controlSize = .regular
+            recorder.translatesAutoresizingMaskIntoConstraints = false
+            recorder.commandID = definition.id
+            recorder.target = self
+            recorder.action = #selector(recorderClicked(_:))
             recorder.setAccessibilityLabel(String(localized: "Shortcut for \(String(localized: String.LocalizationValue(definition.titleKey)))", comment: "Accessibility label for recording the shortcut for a command."))
-            recorder.onCapture = { [weak self] binding in self?.setBinding(binding, for: definition.id) }
-            recorder.scope = captureScope(for: definition)
-            recorder.stringValue = bindingText(for: definition)
+            recorder.onKeyEvent = { [weak self] event in self?.handleRecordedKeyEvent(event, for: definition.id) ?? false }
+            applyRecorderDisplay(recorder, for: definition)
             recorder.setAccessibilityIdentifier("keyboard-binding-\(definition.id.rawValue)")
+            cell.addSubview(recorder)
+            NSLayoutConstraint.activate([
+                recorder.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+                recorder.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+                recorder.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
+            ])
+            return cell
+        case "actions":
+            let cell = NSTableCellView()
+            cell.identifier = NSUserInterfaceItemIdentifier("keyboard-actions-cell")
             let clear = NSButton(title: String(localized: "Clear", comment: "Clear a command's custom keyboard shortcut."), target: self, action: #selector(clearBinding(_:)))
+            clear.controlSize = .small
+            clear.bezelStyle = .rounded
             clear.identifier = NSUserInterfaceItemIdentifier(definition.id.rawValue)
             clear.setAccessibilityLabel(String(localized: "Clear shortcut for \(definition.id.rawValue)", comment: "Accessibility label for clearing a command's keyboard shortcut."))
             let reset = NSButton(title: String(localized: "Reset", comment: "Reset a command's keyboard shortcut to the selected preset."), target: self, action: #selector(resetBinding(_:)))
+            reset.controlSize = .small
+            reset.bezelStyle = .rounded
             reset.identifier = NSUserInterfaceItemIdentifier(definition.id.rawValue)
             reset.setAccessibilityLabel(String(localized: "Reset shortcut for \(definition.id.rawValue)", comment: "Accessibility label for resetting a command's keyboard shortcut."))
-            stack.addArrangedSubview(recorder)
-            stack.addArrangedSubview(clear)
-            stack.addArrangedSubview(reset)
+            let stack = NSStackView(views: [clear, reset])
+            stack.orientation = .horizontal
+            stack.alignment = .centerY
+            stack.distribution = .fillEqually
+            stack.spacing = 6
+            stack.translatesAutoresizingMaskIntoConstraints = false
             cell.addSubview(stack)
             NSLayoutConstraint.activate([
                 stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-                stack.trailingAnchor.constraint(lessThanOrEqualTo: cell.trailingAnchor, constant: -4),
-                stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                recorder.widthAnchor.constraint(greaterThanOrEqualToConstant: 132)
+                stack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+                stack.centerYAnchor.constraint(equalTo: cell.centerYAnchor)
             ])
             return cell
         default:
@@ -220,9 +258,38 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
             ?? definition.bindings(for: settings.settings.keyboard.preset)
     }
 
-    private func bindingText(for definition: CommandDefinition) -> String {
+    private func applyRecorderDisplay(_ recorder: KeyBindingRecorderButton, for definition: CommandDefinition) {
+        recorder.isRecording = (recordingCommandID == definition.id)
+        if recorder.isRecording {
+            recorder.bezelColor = .controlAccentColor
+            let prompt = String(localized: "Press shortcut…", comment: "Keyboard shortcut recorder prompt.")
+            recorder.attributedTitle = NSAttributedString(
+                string: prompt,
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .medium),
+                    .foregroundColor: NSColor.white
+                ]
+            )
+            return
+        }
+        recorder.bezelColor = nil
         let bindings = effectiveBindings(for: definition)
-        return bindings.isEmpty ? String(localized: "Unassigned — click to record", comment: "Keyboard settings shortcut placeholder.") : bindings.map(bindingTitle).joined(separator: ", ")
+        if bindings.isEmpty {
+            let placeholder = String(localized: "Click to record", comment: "Keyboard settings empty shortcut placeholder.")
+            let italicFont = NSFontManager.shared.convert(.systemFont(ofSize: NSFont.smallSystemFontSize), toHaveTrait: .italicFontMask)
+            recorder.attributedTitle = NSAttributedString(
+                string: placeholder,
+                attributes: [.font: italicFont, .foregroundColor: NSColor.secondaryLabelColor]
+            )
+        } else {
+            recorder.attributedTitle = NSAttributedString(
+                string: bindings.map(bindingTitle).joined(separator: ", "),
+                attributes: [
+                    .font: NSFont.systemFont(ofSize: NSFont.systemFontSize),
+                    .foregroundColor: NSColor.labelColor
+                ]
+            )
+        }
     }
 
     private func bindingTitle(_ binding: KeyBinding) -> String {
@@ -269,6 +336,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
     }
 
     @objc private func presetChanged(_ sender: Any?) {
+        cancelRecording()
         let preset: KeyBindingPreset = presetChoice.indexOfSelectedItem == 0 ? .totalCommander : .macOSStandard
         do {
             _ = try settings.update(.setKeyboardPreset(preset))
@@ -286,9 +354,20 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
         }
     }
 
-    @objc private func filterChanged(_ sender: Any?) { table.reloadData() }
+    func focusCommandFilter(_ query: String) {
+        cancelRecording()
+        filterField.stringValue = query
+        table.reloadData()
+        view.window?.makeFirstResponder(filterField)
+    }
+
+    @objc private func filterChanged(_ sender: Any?) {
+        cancelRecording()
+        table.reloadData()
+    }
 
     @objc private func clearBinding(_ sender: NSButton) {
+        cancelRecording()
         guard let rawID = sender.identifier?.rawValue else { return }
         var values = settings.settings.keyboard.bindings
         values[CommandID(rawID)] = []
@@ -300,6 +379,7 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
     }
 
     @objc private func resetBinding(_ sender: NSButton) {
+        cancelRecording()
         guard let rawID = sender.identifier?.rawValue else { return }
         var values = settings.settings.keyboard.bindings
         values.removeValue(forKey: CommandID(rawID))
@@ -308,6 +388,112 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
             table.reloadData()
             updateStatus()
         } catch { present(error) }
+    }
+
+    @objc private func recorderClicked(_ sender: KeyBindingRecorderButton) {
+        if recordingCommandID == sender.commandID {
+            cancelRecording()
+        } else {
+            startRecording(for: sender.commandID, button: sender)
+        }
+    }
+
+    private func startRecording(for id: CommandID, button: KeyBindingRecorderButton) {
+        cancelRecording()
+        recordingCommandID = id
+        if let definition = registry.command(id: id) {
+            applyRecorderDisplay(button, for: definition)
+        }
+        view.window?.makeFirstResponder(button)
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self,
+                  let activeID = self.recordingCommandID,
+                  let window = self.view.window,
+                  event.window === window else {
+                return event
+            }
+            return self.handleRecordedKeyEvent(event, for: activeID) ? nil : event
+        }
+
+        clickOutsideMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self, self.recordingCommandID != nil else { return event }
+            if let window = self.view.window, event.window === window,
+               let hit = window.contentView?.hitTest(event.locationInWindow),
+               Self.isDescendantOfRecorderButton(hit) {
+                return event
+            }
+            self.cancelRecording()
+            return event
+        }
+
+        if let window = view.window {
+            let center = NotificationCenter.default
+            windowObservers = [
+                center.addObserver(forName: NSWindow.willCloseNotification, object: window, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.cancelRecording() }
+                },
+                center.addObserver(forName: NSWindow.didResignKeyNotification, object: window, queue: .main) { [weak self] _ in
+                    Task { @MainActor [weak self] in self?.cancelRecording() }
+                }
+            ]
+        }
+    }
+
+    func cancelRecording() {
+        if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
+        keyMonitor = nil
+        if let clickOutsideMonitor { NSEvent.removeMonitor(clickOutsideMonitor) }
+        clickOutsideMonitor = nil
+        for observer in windowObservers { NotificationCenter.default.removeObserver(observer) }
+        windowObservers.removeAll()
+
+        let previousID = recordingCommandID
+        recordingCommandID = nil
+        guard let previousID,
+              let row = filteredCommands.firstIndex(where: { $0.id == previousID }),
+              row < table.numberOfRows else { return }
+        if let cell = table.view(atColumn: 1, row: row, makeIfNecessary: false) as? NSTableCellView,
+           let button = cell.subviews.first(where: { $0 is KeyBindingRecorderButton }) as? KeyBindingRecorderButton {
+            applyRecorderDisplay(button, for: filteredCommands[row])
+        } else {
+            table.reloadData(forRowIndexes: IndexSet(integer: row), columnIndexes: IndexSet(integer: 1))
+        }
+    }
+
+    private func handleRecordedKeyEvent(_ event: NSEvent, for id: CommandID) -> Bool {
+        guard recordingCommandID == id else { return false }
+        if event.keyCode == 53, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty {
+            cancelRecording()
+            return true
+        }
+        let scope = registry.command(id: id).map(captureScope(for:)) ?? .pane
+        guard let rawBinding = AppKitKeyBindingAdapter.binding(for: event, scope: scope) else {
+            NSSound.beep()
+            return true
+        }
+        let binding = stripImplicitFunctionModifier(rawBinding)
+        cancelRecording()
+        setBinding(binding, for: id)
+        return true
+    }
+
+    private func stripImplicitFunctionModifier(_ binding: KeyBinding) -> KeyBinding {
+        switch binding.key {
+        case .function, .pageUp, .pageDown, .forwardDelete, .insert, .help:
+            return KeyBinding(key: binding.key, modifiers: binding.modifiers.subtracting(.function), scope: binding.scope)
+        default:
+            return binding
+        }
+    }
+
+    private static func isDescendantOfRecorderButton(_ view: NSView) -> Bool {
+        var current: NSView? = view
+        while let candidate = current {
+            if candidate is KeyBindingRecorderButton { return true }
+            current = candidate.superview
+        }
+        return false
     }
 
     private func updateStatus() {
@@ -332,45 +518,32 @@ final class KeyboardSettingsWindowController: NSViewController, NSTableViewDataS
 }
 
 @MainActor
-private final class KeyBindingRecorderField: NSTextField {
-    var scope: BindingScope = .pane
-    var onCapture: ((KeyBinding) -> Void)?
-    private var isRecording = false
-    private var eventMonitor: Any?
+private final class KeyboardShortcutsTableView: NSTableView {
+    override func validateProposedFirstResponder(_ responder: NSResponder, for event: NSEvent?) -> Bool {
+        if responder is KeyBindingRecorderButton { return true }
+        return super.validateProposedFirstResponder(responder, for: event)
+    }
+}
+
+@MainActor
+private final class KeyBindingRecorderButton: NSButton {
+    var commandID: CommandID = CommandID("")
+    var isRecording = false
+    var onKeyEvent: ((NSEvent) -> Bool)?
 
     override var acceptsFirstResponder: Bool { true }
 
-    override func mouseDown(with event: NSEvent) {
-        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
-        eventMonitor = nil
-        isRecording = true
-        stringValue = String(localized: "Press shortcut…", comment: "Keyboard shortcut recorder prompt.")
-        window?.makeFirstResponder(self)
-        eventMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.isRecording, event.window === self.window else { return event }
-            self.capture(event)
-            return nil
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if isRecording {
+            return onKeyEvent?(event) ?? false
         }
-        super.mouseDown(with: event)
+        return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
-        guard isRecording else { super.keyDown(with: event); return }
-        capture(event)
-    }
-
-    private func capture(_ event: NSEvent) {
-        guard let binding = AppKitKeyBindingAdapter.binding(for: event, scope: scope) else {
-            NSSound.beep()
+        if isRecording, onKeyEvent?(event) == true {
             return
         }
-        isRecording = false
-        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
-        eventMonitor = nil
-        onCapture?(binding)
-    }
-
-    deinit {
-        if let eventMonitor { NSEvent.removeMonitor(eventMonitor) }
+        super.keyDown(with: event)
     }
 }

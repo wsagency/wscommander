@@ -27,6 +27,10 @@ export const faqItems: FaqItem[] = [
     a: 'Read/navigate, file modifications, and unconfirmed destructive actions are separated by independent switches (all off by default). Protected roots (/, top-level system directories, volume roots, and your home folder — even through symlinks) are blocked from move, rename, Trash, or delete, and Keychain passwords are never exposed.',
   },
   {
+    q: 'How does WS Commander compare to ForkLift, Commander One, Nimble Commander, and Double Commander for AI agent file access?',
+    a: `WS Commander is the only native macOS dual-pane file manager with a built-in 30-tool MCP server (${wscPath} mcp) and wsc guard enforcement for Claude Code, Claude Desktop, and Codex. ForkLift 4, Commander One, Nimble Commander, Double Commander, and macOS Finder ship zero built-in MCP tooling.`,
+  },
+  {
     q: 'How do APFS clones and Direct Copy (SMB) speed up large transfers?',
     a: 'Local copies call Darwin clonefile and fcopyfile(COPYFILE_DATA) directly for instant APFS copy-on-write clones or kernel-level streaming (4,145 MB/s measured on 1 GiB). For mounted remote NAS/SMB shares where the source Mac mounts the target, Direct Copy offloads the transfer Source Mac -> NAS over SSH without routing bytes through your workstation.',
   },

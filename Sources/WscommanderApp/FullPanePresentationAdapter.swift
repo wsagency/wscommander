@@ -7,8 +7,8 @@ struct PanePresentationSnapshot {
     let paneID: String
     let location: PaneLocation
     let entries: [PaneEntry]
-    let selectedIDs: Set<PaneEntryID>
-    let cursorID: PaneEntryID?
+    var selectedIDs: Set<PaneEntryID>
+    var cursorID: PaneEntryID?
     let recursiveSizes: [PaneEntryID: Int64]
     let branchPaths: [PaneEntryID: String]
     let cutEntryIDs: Set<PaneEntryID>
@@ -63,6 +63,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     private var configuredLayout: PaneColumnLayout?
     private var configuredBranchView = false
     private var configuredDateFormat: PanelDateFormat?
+    private var configuredCustomDateFormat: String?
     private(set) var metadataColumns: Set<PaneColumn> = []
     private var usesDateOnlyFormat = false
     private var isTrackingHeader = false
@@ -104,8 +105,35 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     var rootView: NSView { scrollView }
     var focusView: NSView { tableView }
     var cursorID: PaneEntryID? {
-        guard let snapshot, snapshot.entries.indices.contains(tableView.selectedRow) else { return nil }
-        return snapshot.entries[tableView.selectedRow].id
+        snapshot?.cursorID ?? snapshot.flatMap { snap in
+            snap.entries.indices.contains(tableView.selectedRow) ? snap.entries[tableView.selectedRow].id : nil
+        }
+    }
+
+    func updateSelectionState(markedIDs: Set<PaneEntryID>, cursorID: PaneEntryID?) {
+        guard snapshot != nil else { return }
+        snapshot?.selectedIDs = markedIDs
+        snapshot?.cursorID = cursorID
+        let showCursorHighlight = markedIDs.isEmpty
+        tableView.enumerateAvailableRowViews { [weak self] rowView, row in
+            guard let self, let snapshot = self.snapshot, snapshot.entries.indices.contains(row) else { return }
+            let entry = snapshot.entries[row]
+            let isMarked = entry.name != ".." && markedIDs.contains(entry.id)
+            let isCursor = cursorID == entry.id
+            if let paletteRow = rowView as? PaletteTableRowView {
+                paletteRow.isMarked = isMarked
+                paletteRow.isCursor = isCursor
+                paletteRow.usesCursorFillWhenUnmarked = showCursorHighlight
+                paletteRow.needsDisplay = true
+            }
+            if let nameCell = rowView.view(atColumn: 0) as? NSTableCellView {
+                let kind = String(localized: entry.isDirectory ? "Folder" : "File")
+                let marked = String(localized: isMarked ? "Marked" : "Not marked")
+                nameCell.setAccessibilityLabel(String.localizedStringWithFormat(
+                    String(localized: "%1$@, %2$@, %3$@"), nameCell.textField?.stringValue ?? entry.name, kind, marked
+                ))
+            }
+        }
     }
 
     func render(_ snapshot: PanePresentationSnapshot) {
@@ -139,9 +167,10 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         if configuredLocation != snapshot.location || configuredLayout != layout || configuredBranchView != snapshot.isBranchView {
             configureColumns(snapshot, layout: layout)
         } else {
-            if configuredDateFormat != snapshot.settings.dateFormat {
+            if configuredDateFormat != snapshot.settings.dateFormat || configuredCustomDateFormat != snapshot.settings.customDateFormat {
                 updateDateFormatter(dateOnly: usesDateOnlyFormat, settings: snapshot.settings)
                 configuredDateFormat = snapshot.settings.dateFormat
+                configuredCustomDateFormat = snapshot.settings.customDateFormat
             }
             if overrideChanged { tableView.headerView?.menu = buildColumnMenu(snapshot, layout: layout) }
         }
@@ -273,6 +302,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         fitColumns(layout, in: snapshot.location)
         updateDateFormatter(dateOnly: usesDateOnlyFormat, settings: snapshot.settings)
         configuredDateFormat = snapshot.settings.dateFormat
+        configuredCustomDateFormat = snapshot.settings.customDateFormat
     }
 
     private func makeHeader(title: String, theme: WorkspaceTheme) -> NSTableHeaderCell {
@@ -361,16 +391,19 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     private func updateDateFormatter(dateOnly: Bool, settings: PanelSettings) {
-        if settings.dateFormat == .iso8601 {
-            modifiedDateFormatter.locale = Locale(identifier: "en_US_POSIX")
-            modifiedDateFormatter.timeZone = TimeZone(secondsFromGMT: 0)
-            modifiedDateFormatter.dateFormat = dateOnly ? "yyyy-MM-dd" : "yyyy-MM-dd'T'HH:mm:ssXXXXX"
+        modifiedDateFormatter.timeZone = .current
+        if dateOnly {
+            if settings.dateFormat == .custom {
+                PanelDateFormatting.configure(modifiedDateFormatter, format: .custom, customPattern: settings.customDateFormat)
+            } else {
+                PanelDateFormatting.configure(modifiedDateFormatter, format: settings.dateFormat == .locale ? .locale : .shortDateOnly,
+                                              customPattern: settings.customDateFormat)
+                if settings.dateFormat == .locale {
+                    modifiedDateFormatter.timeStyle = .none
+                }
+            }
         } else {
-            modifiedDateFormatter.locale = .current
-            modifiedDateFormatter.timeZone = .current
-            modifiedDateFormatter.dateFormat = nil
-            modifiedDateFormatter.dateStyle = .short
-            modifiedDateFormatter.timeStyle = dateOnly ? .none : .short
+            PanelDateFormatting.configure(modifiedDateFormatter, format: settings.dateFormat, customPattern: settings.customDateFormat)
         }
     }
 
@@ -484,10 +517,14 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         }
         if columnID.rawValue == PaneColumn.finderTags.rawValue {
             cell.textField?.attributedStringValue = finderTagText(cell.textField?.stringValue ?? "")
+        } else if snapshot.cutEntryIDs.contains(entry.id) {
+            cell.textField?.textColor = palette?.text?.withAlphaComponent(0.55) ?? .secondaryLabelColor
+        } else if columnID.rawValue == "name", entry.isDirectory, entry.name != ".." {
+            cell.textField?.textColor = palette?.folderText ?? palette?.text ?? .labelColor
+        } else if columnID.rawValue != "name", columnID.rawValue != "path" {
+            cell.textField?.textColor = palette?.secondaryText ?? palette?.text?.withAlphaComponent(0.78) ?? .secondaryLabelColor
         } else {
-            cell.textField?.textColor = snapshot.cutEntryIDs.contains(entry.id)
-                ? (palette?.text?.withAlphaComponent(0.72) ?? .secondaryLabelColor)
-                : (palette?.text ?? .labelColor)
+            cell.textField?.textColor = palette?.text ?? .labelColor
         }
         if columnID.rawValue == "name" {
             let kind = String(localized: entry.isDirectory ? "Folder" : "File")
@@ -505,10 +542,22 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        guard let palette, palette.list != nil || palette.alternate != nil || palette.accent != nil else { return nil }
-        let alternate = palette.alternate ?? (palette.list != nil && appearance?.theme.usesNativeStyle == false
+        let alternate = palette?.alternate ?? (palette?.list != nil && appearance?.theme.usesNativeStyle == false
             ? NSColor.alternatingContentBackgroundColors.last : nil)
-        return PaletteTableRowView(fillColor: row.isMultiple(of: 2) ? palette.list : alternate, accent: palette.accent)
+        let fill = palette == nil ? nil : (row.isMultiple(of: 2) ? palette?.list : alternate)
+        let rowView = PaletteTableRowView(
+            fillColor: fill,
+            accent: palette?.accent,
+            markedColor: palette?.markedRow ?? palette?.accent ?? .controlAccentColor,
+            cursorBorderColor: palette?.cursorBorder ?? palette?.accent ?? .controlAccentColor
+        )
+        if let snapshot, snapshot.entries.indices.contains(row) {
+            let entry = snapshot.entries[row]
+            rowView.isMarked = entry.name != ".." && snapshot.selectedIDs.contains(entry.id)
+            rowView.isCursor = snapshot.cursorID == entry.id
+            rowView.usesCursorFillWhenUnmarked = snapshot.selectedIDs.isEmpty
+        }
+        return rowView
     }
 
     private func icon(for entry: PaneEntry) -> NSImage? {
@@ -569,31 +618,49 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
 final class PaletteTableRowView: NSTableRowView {
     let fillColor: NSColor?
     private let accent: NSColor?
+    private let markedColor: NSColor
+    private let cursorBorderColor: NSColor
+    var isMarked = false
+    var isCursor = false
+    var usesCursorFillWhenUnmarked = true
 
-    init(fillColor: NSColor?, accent: NSColor?) {
+    init(fillColor: NSColor?, accent: NSColor?, markedColor: NSColor = .controlAccentColor,
+         cursorBorderColor: NSColor = .controlAccentColor) {
         self.fillColor = fillColor
         self.accent = accent
+        self.markedColor = markedColor
+        self.cursorBorderColor = cursorBorderColor
         super.init(frame: .zero)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
-    override var interiorBackgroundStyle: NSView.BackgroundStyle {
-        accent == nil ? super.interiorBackgroundStyle : .normal
-    }
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { .normal }
 
     override func drawBackground(in dirtyRect: NSRect) {
-        // NSTableView assigns its own backgroundColor when it installs a row view.
-        guard let fillColor else { super.drawBackground(in: dirtyRect); return }
-        fillColor.setFill()
-        dirtyRect.fill()
+        if let fillColor {
+            fillColor.setFill()
+            dirtyRect.fill()
+        } else {
+            super.drawBackground(in: dirtyRect)
+        }
+        if isMarked {
+            markedColor.withAlphaComponent(isEmphasized ? 0.34 : 0.20).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 4, yRadius: 4).fill()
+        } else if isCursor && usesCursorFillWhenUnmarked {
+            (accent ?? .controlAccentColor).withAlphaComponent(isEmphasized ? 0.24 : 0.13).setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 4, yRadius: 4).fill()
+        }
+        if isCursor {
+            cursorBorderColor.withAlphaComponent(isEmphasized ? 0.92 : 0.52).setStroke()
+            let strokePath = NSBezierPath(roundedRect: bounds.insetBy(dx: 2.5, dy: 1.5), xRadius: 4, yRadius: 4)
+            strokePath.lineWidth = 1.5
+            strokePath.stroke()
+        }
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
-        guard let accent else { super.drawSelection(in: dirtyRect); return }
-        guard selectionHighlightStyle != .none else { return }
-        accent.withAlphaComponent(isEmphasized ? 0.34 : 0.20).setFill()
-        NSBezierPath(roundedRect: bounds.insetBy(dx: 2, dy: 1), xRadius: 4, yRadius: 4).fill()
+        // Marked rows and cursor border are painted consistently in drawBackground(in:).
     }
 }
 

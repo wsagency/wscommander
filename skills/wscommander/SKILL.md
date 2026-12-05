@@ -9,13 +9,13 @@ Use this skill when assisting a macOS user with installing **WS Commander**, ver
 
 ## 1. Download & Verify Latest Release
 
-- Product: WS Commander `v1.0.10 Beta` (build `11`), MIT License (`$0 USD`)
-- Archive: `https://github.com/wsagency/wscommander/releases/download/v1.0.10/WS-Commander-1.0.10-universal-notarized.zip`
-- SHA-256: `54977cc1c5f69c0381dbaf8552b60762389a9d859ecd6f400400b10f892c11e3`
+- Product: WS Commander `v1.0.12 Beta` (build `13`), MIT License (`$0 USD`)
+- Archive: `https://github.com/wsagency/wscommander/releases/download/v1.0.12/WS-Commander-1.0.12-universal-notarized.zip`
+- SHA-256: `fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1`
 - Machine-readable check: `curl -sS https://wscommander.com/api/v1/release`
 
 ```bash
-shasum -a 256 ~/Downloads/WS-Commander-1.0.10-universal-notarized.zip
+shasum -a 256 ~/Downloads/WS-Commander-1.0.12-universal-notarized.zip
 spctl -a -vv "/Applications/WS Commander.app"
 ```
 

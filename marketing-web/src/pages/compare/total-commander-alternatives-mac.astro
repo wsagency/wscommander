@@ -1,0 +1,459 @@
+---
+import Base from '../../layouts/Base.astro';
+import Navbar from '../../components/Navbar.astro';
+import Footer from '../../components/Footer.astro';
+import { site } from '../../data/site';
+
+type Kind = 'yes' | 'no' | 'part' | 'info';
+interface Cell {
+  k: Kind;
+  t: string;
+}
+
+const competitors = [
+  'WS Commander',
+  'Commander One',
+  'ForkLift 4',
+  'Nimble Commander',
+  'Double Commander',
+];
+
+const comparisonRows: { label: string; cells: Cell[] }[] = [
+  {
+    label: 'Price & license (Free vs. Paid)',
+    cells: [
+      { k: 'yes', t: 'Free ($0) · MIT open source' },
+      { k: 'part', t: 'Free basic / ~$29.99 Pro Pack' },
+      { k: 'info', t: '~$19.95–$34.95 paid license' },
+      { k: 'yes', t: 'Free · GPLv3 open source' },
+      { k: 'yes', t: 'Free · GPLv2 open source' },
+    ],
+  },
+  {
+    label: 'Apple Silicon native & UI stack',
+    cells: [
+      { k: 'yes', t: 'Yes (Universal arm64 + x86_64) · Pure Swift 5 + AppKit, zero third-party deps' },
+      { k: 'yes', t: 'Yes (Apple Silicon) · Swift + proprietary frameworks' },
+      { k: 'yes', t: 'Yes (Universal macOS) · Native Cocoa/AppKit' },
+      { k: 'yes', t: 'Yes (Apple Silicon) · C++ / Objective-C++' },
+      { k: 'part', t: 'Yes (arm64 macOS build) · Free Pascal / Lazarus Cocoa bridge' },
+    ],
+  },
+  {
+    label: 'Dual panes, tabs & orthodox navigation',
+    cells: [
+      { k: 'yes', t: 'Dual tabbed panes, Full/Brief/Thumbnails, Branch View (⌥⌘B), Quick View (⌥⌘Q), Tree (⌃F8)' },
+      { k: 'yes', t: 'Dual panes, Brief/Full/Thumbs, tabs, History & Favorites' },
+      { k: 'yes', t: 'Dual panes, column/icon views, tabs, Workspaces, Sync Browsing' },
+      { k: 'yes', t: 'Classic orthogonal dual panes, tabs, Overlapped panels' },
+      { k: 'yes', t: 'Dual tabbed panes, Brief/Full/Thumbs, custom columns' },
+    ],
+  },
+  {
+    label: 'Archive formats & inline editing',
+    cells: [
+      { k: 'yes', t: 'Inline ZIP/TAR edit; extract TAR.GZ/XZ/BZ2/7z/CPIO/AR/XAR/ISO + external RAR' },
+      { k: 'part', t: 'ZIP in Free; 7z, RAR, TAR, TBZ, TGZ extraction & edit in Pro Pack' },
+      { k: 'yes', t: 'ZIP, RAR, TAR, GZ, BZ2, 7z browse & pack/unpack' },
+      { k: 'yes', t: 'Browse/unpack libarchive formats (ZIP, TAR, 7z, RAR, ISO)' },
+      { k: 'yes', t: 'ZIP, TAR, GZ, BZ2, XZ, 7z via bundled & WCX plugins' },
+    ],
+  },
+  {
+    label: 'SFTP / FTP, SMB & cloud mounts',
+    cells: [
+      { k: 'part', t: 'SFTP (32-req pipeline), FTP/FTPS, SMB/AFP/NFS/WebDAV + Direct SMB Copy; cloud via File Provider' },
+      { k: 'yes', t: 'SFTP, FTP/FTPS, WebDAV, S3, Google Drive, OneDrive, Dropbox (Pro Pack)' },
+      { k: 'yes', t: 'SFTP, FTP, WebDAV, SMB, NFS, S3, Google Drive, OneDrive, Dropbox built in' },
+      { k: 'part', t: 'SFTP, FTP, WebDAV, Dropbox; no Direct NAS-to-NAS SSH offload' },
+      { k: 'part', t: 'FTP/FTPS/SMB plugins (WFX); cloud requires external plugins' },
+    ],
+  },
+  {
+    label: 'MCP / AI agent support',
+    cells: [
+      { k: 'yes', t: 'Built-in 30-tool stdio MCP server (wsc mcp over 0600 Unix socket) + wsc guard' },
+      { k: 'no', t: 'None' },
+      { k: 'no', t: 'None' },
+      { k: 'no', t: 'None' },
+      { k: 'no', t: 'None' },
+    ],
+  },
+  {
+    label: 'Direct NAS-to-NAS copy offload',
+    cells: [
+      { k: 'yes', t: 'Yes (Direct Copy SMB: Source Mac → NAS over SSH)' },
+      { k: 'no', t: 'Relays through Mac' },
+      { k: 'no', t: 'Server-side single host only' },
+      { k: 'no', t: 'Relays through Mac' },
+      { k: 'no', t: 'Relays through Mac' },
+    ],
+  },
+  {
+    label: 'Hardware F1–F12 auto-switcher & queue',
+    cells: [
+      { k: 'yes', t: 'IOKit auto F1–F12 while active + Parallel Run Now queue + F2 handoff' },
+      { k: 'part', t: 'F-key mappings; background queue (no IOKit hardware switcher)' },
+      { k: 'part', t: 'Customizable shortcuts + Sync/Transfer queue (no auto IOKit switcher)' },
+      { k: 'part', t: 'Classic F1–F10 keys + background ops (no auto IOKit F-key switcher)' },
+      { k: 'part', t: 'Total Commander F-keys + queue (no auto IOKit hardware switcher)' },
+    ],
+  },
+  {
+    label: 'Built-in Lister, Editor & Checksums',
+    cells: [
+      { k: 'yes', t: 'F3 6-mode Lister (4.3 GB/s find), F4 Atomic Editor, 9 checksums incl. BLAKE3 & SHA3-512' },
+      { k: 'part', t: 'Hex/Text/Media viewer in Pro; checksums partial' },
+      { k: 'part', t: 'Quick Look preview + inline text editor; multi-rename' },
+      { k: 'yes', t: 'Hex/Text viewer, built-in Terminal emulator, Batch Rename' },
+      { k: 'yes', t: 'Lister viewer/editor, multi-rename, checksum calc/verify' },
+    ],
+  },
+];
+
+const mark: Record<Kind, { sym: string; sr: string }> = {
+  yes: { sym: '✓', sr: 'Yes:' },
+  no: { sym: '✕', sr: 'No:' },
+  part: { sym: '◐', sr: 'Partial:' },
+  info: { sym: '', sr: '' },
+};
+
+const shortcuts = [
+  { key: 'F5', action: 'Copy to other pane', details: 'Prefills opposite pane path; supports Queue (F2) background handoff or Direct Copy (SMB).' },
+  { key: 'F6', action: 'Move / Rename into other pane', details: 'Editable destination sheet; same-volume atomic rename or copy-then-delete cross-volume move.' },
+  { key: 'F2 / ⇧F6', action: 'Rename in place', details: 'Selects filename without extension; cycle-safe staging and conflict resolution.' },
+  { key: 'F3', action: 'Inspect selected file (Lister)', details: 'Opens Text, Hex, Image, Preview, Web, or Markdown Lister with Boyer–Moore–Horspool gigabyte search.' },
+  { key: 'F4 / ⇧F4', action: 'Edit / Create file', details: 'F4 opens atomic built-in text editor (or external editor); ⇧F4 creates a new text file cleanly.' },
+  { key: 'F7', action: 'New Folder', details: 'Creates a directory in the active local, archive, or remote pane without clobbering existing entries.' },
+  { key: 'F8 / ⇧F8', action: 'Delete (Trash) / Permanent', details: 'Moves local items to Trash by default (⌘⌫ also works); ⇧F8 confirms permanent removal.' },
+  { key: '⌥F5 / ⌥F9', action: 'Pack ZIP / Unpack ZIP', details: 'Parallel DEFLATE archive pack into the other pane or unpack to destination.' },
+  { key: 'Insert / Space', action: 'Mark entry / Folder size', details: 'Insert marks and steps down; Space previews files or sizes all selected local directories concurrently.' },
+  { key: '+ / − / ∗', action: 'Select, unselect, invert', details: 'Wildcard group selection (⌘= / ⌘− / keypad +/−) and selection invert (keypad ∗).' },
+  { key: '⌘⇧M', action: 'Batch Rename', details: 'Multi-rename masks, regex/replace pairs, counters, live old/new preview, and Undo.' },
+  { key: '⌘⌥B / ⌘⌥Q', action: 'Branch View / Quick View', details: 'Flatten subdirectories recursively or preview cursor file in the opposite pane.' },
+  { key: '⌃D / ⌃F8', action: 'Directory Hotlist / Tree', details: 'Saved grouped favorites (⌃D) or synchronized resizable folder tree sidebar (⌃F8).' },
+  { key: '⌘U / ⌘⌥S', action: 'Swap panes / Target = Source', details: 'Swap left and right pane tabs or mirror active path to the opposite pane.' },
+  { key: '⌘K / ⌃K', action: 'Command Palette / Connect Server', details: '⌘K (or ⇧⌘P) opens Command Palette; ⌃K opens SMB/AFP/NFS/WebDAV Connect to Server with Bonjour.' },
+];
+
+const compareJsonLd = [
+  {
+    '@type': 'TechArticle',
+    headline: 'Total Commander Alternatives for Mac (Free vs. Paid) — 2026 Comparison',
+    description:
+      'Head-to-head comparison of WS Commander, Commander One, ForkLift 4, Nimble Commander, and Double Commander across price, Apple Silicon stack, archives, SFTP/FTP, F5/F6 shortcuts, and MCP AI agent support.',
+    datePublished: '2026-12-05',
+    dateModified: '2026-12-05',
+    url: `${site.url}/compare/total-commander-alternatives-mac`,
+    author: { '@type': 'Person', name: site.creator.name, url: site.creator.url },
+    publisher: { '@id': `${site.url}/#organization` },
+  },
+  {
+    '@type': 'FAQPage',
+    mainEntity: [
+      {
+        '@type': 'Question',
+        name: 'What is the best free Total Commander alternative for macOS?',
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: 'WS Commander is a free ($0), MIT-licensed Total Commander alternative built for macOS 13+ in pure Swift 5 and AppKit with zero third-party dependencies. It preserves classic F3–F8, Insert/+/-/∗, Branch View, and Quick View shortcuts, automatically switches Mac F1–F12 keys via IOKit, and adds a 30-tool local MCP server (wsc mcp).',
+        },
+      },
+      {
+        '@type': 'Question',
+        name: 'Which macOS dual-pane file managers support AI coding agents via MCP?',
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: 'WS Commander is currently the only native macOS dual-pane file manager with a built-in 30-tool stdio MCP server (wsc mcp) over an owner-only 0600 Unix socket, plus wsc guard hooks for Claude Code and Codex. Commander One, ForkLift 4, Nimble Commander, and Double Commander ship zero MCP integrations.',
+        },
+      },
+      {
+        '@type': 'Question',
+        name: 'How do paid alternatives like ForkLift 4 and Commander One Pro compare to WS Commander?',
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: 'ForkLift 4 (~$19.95–$34.95) and Commander One Pro (~$29.99) include built-in S3, Google Drive, OneDrive, and Dropbox clients. WS Commander is $0 MIT open source and mounts cloud drives through macOS File Provider while providing faster Darwin APFS syscalls, Direct Copy (SMB) NAS-to-NAS offload, BLAKE3/SHA3 checksums, and 30 MCP tools.',
+        },
+      },
+    ],
+  },
+];
+---
+
+<Base
+  title="Total Commander Alternatives for Mac (Free vs. Paid) — WS Commander"
+  description="Compare WS Commander, Commander One, ForkLift 4, Nimble Commander, and Double Commander across price, Apple Silicon native stack, archives, SFTP/FTP, F5/F6 shortcuts, and MCP AI agent support."
+  extraJsonLd={compareJsonLd}
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="compare-page-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">macOS File Manager Comparison · Updated Dec 2026</p>
+          <h1 class="section-title" id="compare-page-title">Total Commander Alternatives for Mac: Free vs. Paid</h1>
+          <p class="direct-answer">
+            <strong>WS Commander</strong> is the free ($0 USD), MIT-licensed, zero-dependency pure Swift 5 and AppKit
+            Total Commander alternative for macOS, matching Commander One, ForkLift 4, Nimble Commander, and Double
+            Commander on dual-pane <kbd>F5</kbd>/<kbd>F6</kbd> workflows while uniquely shipping Darwin syscalls, Direct
+            SMB Copy offload, and a 30-tool local MCP server (<code>wsc mcp</code>) for AI agents.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href={site.download}>Download WS Commander v{site.version} ({site.stage})</a>
+            <a class="btn" href="#shortcuts">F5 / F6 Shortcut Cheatsheet</a>
+            <a class="btn" href="/docs/mcp-server">MCP Setup &amp; 30-Tool Reference</a>
+            <a class="btn btn-ghost" href="/compare/total-commander-alternatives-mac.md">Markdown version</a>
+          </div>
+        </header>
+
+        <div class="table-wrap" role="region" aria-labelledby="matrix-caption" tabindex="0">
+          <table>
+            <caption id="matrix-caption" class="sr-only">
+              Comparison of Total Commander alternatives for macOS: WS Commander, Commander One, ForkLift 4, Nimble
+              Commander, and Double Commander
+            </caption>
+            <thead>
+              <tr>
+                <th scope="col" class="corner">Capability</th>
+                {competitors.map((name, idx) => <th scope="col" class={idx === 0 ? 'us' : ''}>{name}</th>)}
+              </tr>
+            </thead>
+            <tbody>
+              {
+                comparisonRows.map((row) => (
+                  <tr>
+                    <th scope="row">{row.label}</th>
+                    {row.cells.map((cell, idx) => (
+                      <td class={`${idx === 0 ? 'us ' : ''}k-${cell.k}`}>
+                        {mark[cell.k].sym && (
+                          <span class="sym" aria-hidden="true">
+                            {mark[cell.k].sym}
+                          </span>
+                        )}
+                        {mark[cell.k].sr && <span class="sr-only">{mark[cell.k].sr} </span>}
+                        <span>{cell.t}</span>
+                      </td>
+                    ))}
+                  </tr>
+                ))
+              }
+            </tbody>
+          </table>
+        </div>
+
+        <p class="muted">
+          List prices and feature scopes reflect vendor documentation as of December 2026. Found an inaccuracy?{' '}
+          <a href={site.newIssue} rel="noopener">File a GitHub issue</a> and we will update this matrix promptly.
+        </p>
+
+        <div class="grid-2">
+          <article class="card pad">
+            <h2>When to choose a Free alternative</h2>
+            <ul class="list">
+              <li>
+                <strong>Choose WS Commander ($0, MIT):</strong> Best if you want pure Swift 5 + AppKit speed with zero
+                third-party dependencies, automatic IOKit <code>F1–F12</code> function keys, APFS <code>clonefile</code>,
+                NAS-to-NAS <strong>Direct Copy (SMB)</strong> offload, Smart App Uninstaller, Safe Cleaner, or safe AI
+                agent automation via <a href="/mcp">30 MCP tools</a> + <code>wsc guard</code>.
+              </li>
+              <li>
+                <strong>Choose Nimble Commander (Free, GPLv3):</strong> Good native C++/Obj-C++ option if you want a
+                built-in terminal drawer inside the dual-pane frame and do not need MCP agent tools, Direct SMB Copy,
+                or MIT licensing.
+              </li>
+              <li>
+                <strong>Choose Double Commander (Free, GPLv2):</strong> Best if you share configs and WCX/WDX/WLX
+                plugins across Linux, Windows, and macOS and accept a Lazarus Cocoa UI layer rather than native AppKit.
+              </li>
+            </ul>
+          </article>
+
+          <article class="card pad">
+            <h2>When Paid macOS managers make sense</h2>
+            <ul class="list">
+              <li>
+                <strong>Commander One Pro (~$29.99) &amp; ForkLift 4 (~$19.95–$34.95):</strong> Worth paying for if your
+                primary workflow requires built-in proprietary S3, Backblaze B2, Google Drive, OneDrive, or Dropbox
+                connections without relying on macOS File Provider apps.
+              </li>
+              <li>
+                <strong>Honest trade-off:</strong> WS Commander keeps third-party cloud OAuth SDKs out of the binary by
+                mounting S3/Google Drive/OneDrive/iCloud volumes exposed via macOS File Provider or WebDAV, leaving the
+                app dependency-free, auditable, and MIT open source.
+              </li>
+            </ul>
+          </article>
+        </div>
+
+        <article class="card pad" id="shortcuts">
+          <div class="section-head tight">
+            <p class="eyebrow">Total Commander Muscle Memory</p>
+            <h2>Dual-Pane Keyboard Shortcuts (<kbd>F5</kbd> / <kbd>F6</kbd> Cheatsheet)</h2>
+            <p class="section-lead">
+              On MacBooks and Apple keyboards with media keys, WS Commander&rsquo;s built-in IOKit switcher
+              (<em>Settings &rsaquo; Keyboard</em>) automatically switches the top row to standard <code>F1–F12</code>{' '}
+              keys while WS Commander is active, restoring media keys when you switch away.
+            </p>
+          </div>
+
+          <div class="table-wrap inner-table" role="region" aria-label="Dual-pane keyboard shortcuts F5 F6 cheatsheet" tabindex="0">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Shortcut</th>
+                  <th scope="col">Command</th>
+                  <th scope="col">Total Commander / macOS behavior</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  shortcuts.map((s) => (
+                    <tr>
+                      <td><kbd>{s.key}</kbd></td>
+                      <td><strong>{s.action}</strong></td>
+                      <td>{s.details}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 24px;
+  }
+  .direct-answer {
+    max-width: 78ch;
+    margin-top: 14px;
+    padding: 16px 20px;
+    border-left: 3px solid var(--amber);
+    background: var(--surface-1);
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    color: var(--text-primary);
+    font-size: 1.04rem;
+    line-height: 1.65;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 20px;
+  }
+  .grid-2 {
+    display: grid;
+    gap: 16px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 14px;
+    align-content: start;
+  }
+  .pad h2 {
+    font-size: 1.25rem;
+  }
+  .list {
+    padding-left: 20px;
+    display: grid;
+    gap: 10px;
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+  .tight {
+    margin-bottom: 4px;
+  }
+  .muted {
+    color: var(--text-muted);
+    font-size: 0.9rem;
+  }
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-lg);
+    background: var(--surface-1);
+    box-shadow: var(--shadow-1);
+  }
+  .inner-table {
+    box-shadow: none;
+  }
+  table {
+    width: 100%;
+    min-width: 820px;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 0.9rem;
+  }
+  th,
+  td {
+    padding: 13px 16px;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--hairline);
+  }
+  tbody tr:last-child th,
+  tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  thead th {
+    font-family: var(--font-display);
+    font-size: 0.95rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    background: var(--surface-2);
+    white-space: nowrap;
+  }
+  tbody th {
+    width: 230px;
+    font-weight: 600;
+    color: var(--text-primary);
+    background: var(--surface-1);
+  }
+  thead th.corner {
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 500;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+  td {
+    color: var(--text-secondary);
+    min-width: 145px;
+  }
+  .us {
+    background: color-mix(in srgb, var(--amber) 8%, var(--surface-1));
+    color: var(--text-primary);
+    border-inline: 1px solid color-mix(in srgb, var(--amber) 35%, transparent);
+  }
+  thead th.us {
+    color: var(--amber-text);
+    background: color-mix(in srgb, var(--amber) 12%, var(--surface-2));
+  }
+  td.us {
+    font-weight: 600;
+  }
+  .sym {
+    display: inline-block;
+    width: 1.3em;
+    font-weight: 700;
+  }
+  .k-yes .sym {
+    color: var(--success);
+  }
+  .k-no .sym,
+  .k-no {
+    color: var(--text-muted);
+  }
+  .k-part .sym {
+    color: var(--amber-text);
+  }
+</style>

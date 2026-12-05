@@ -352,12 +352,12 @@ public enum AutomationCommandPolicy: String, Sendable {
     /// this process that reads the file and nothing else (see `renderingCommands`).
     static let allowedCommands: Set<String> = [
         "application.about", "navigation.openLocation", "search.find",
-        "pane.newTab", "pane.closeTab", "pane.selectAll", "pane.selectGroup", "pane.unselectGroup",
+        "pane.newTab", "pane.closeTab", "pane.selectAll", "pane.deselectAll", "pane.selectGroup", "pane.unselectGroup",
         "navigation.back", "navigation.forward", "navigation.goParent", "navigation.goHome", "navigation.refresh",
         "pane.swap", "pane.targetEqualsSource", "pane.nextTab", "pane.previousTab",
         "pane.openDirectoryInNewTab", "pane.openDirectoryInOtherPaneTab",
         "view.toggleHiddenFiles", "view.toggleDirectoryTree", "view.toggleCommandOutput",
-        "view.chooseDirectoryFromTree", "view.toggleUserCommandBar", "view.modeFull", "view.modeBrief",
+        "view.chooseDirectoryFromTree", "view.toggleUserCommandBar", "view.toggleFunctionBar", "view.toggleCommandLine", "view.modeFull", "view.modeBrief",
         "view.modeThumbnails", "view.branch", "view.branchSelectedDirectories", "view.cancelBranchListing",
         "pane.cursorLeft", "pane.cursorRight", "pane.cursorUp", "pane.cursorDown",
         "view.sortAscending", "view.sortDescending",
@@ -416,7 +416,7 @@ public enum AutomationCommandPolicy: String, Sendable {
     /// that hand a file to a renderer with network access, menus that track the mouse, remote
     /// connections, the hotlist (which is stored), and commands that only work inside another window.
     static let otherDeniedCommands: Set<String> = renderingCommands.union([
-        "application.quit", "application.onboarding", "window.close", "settings.open", "navigation.openHotlist",
+        "application.quit", "application.onboarding", "application.checkForUpdates", "window.close", "settings.open", "navigation.openHotlist",
         "file.inspect", "file.edit", "file.revealFinder",
         "search.openResult", "directoryChooser.choose", "directoryChooser.cancel",
         "net.connectServer", "net.disconnect", "remote.connect", "remote.connectSaved", "remote.disconnect",

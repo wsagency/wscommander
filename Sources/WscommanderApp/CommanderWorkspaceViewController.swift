@@ -32,6 +32,7 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
     private let rootStack = NSStackView()
     private let functionBarHost = NSView()
     private var functionBarHeight: NSLayoutConstraint!
+    private var commandLineHeight: NSLayoutConstraint!
     private var functionBarLayout: [NSLayoutConstraint] = []
     private var functionBarMaterial: NSView?
     private var appliedTheme: WorkspaceTheme?
@@ -97,7 +98,8 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
         splitController.view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         commandLineBar.view.widthAnchor.constraint(equalTo: contentStack.widthAnchor).isActive = true
         buttonBar.view.heightAnchor.constraint(equalToConstant: 32).isActive = true
-        commandLineBar.view.heightAnchor.constraint(equalToConstant: 32).isActive = true
+        commandLineHeight = commandLineBar.view.heightAnchor.constraint(equalToConstant: 32)
+        commandLineHeight.isActive = true
         outputDrawer.isHidden = true
         outputDrawer.setContentHuggingPriority(.required, for: .vertical)
         view = root
@@ -191,6 +193,23 @@ final class CommanderWorkspaceViewController: NSViewController, NSSplitViewDeleg
     }
 
     func setButtonBarVisible(_ visible: Bool) { buttonBar.view.isHidden = !visible }
+    func setFunctionBarVisible(_ visible: Bool) { functionBarHost.isHidden = !visible }
+    func setCommandLineVisible(_ visible: Bool) { commandLineBar.view.isHidden = !visible }
+
+    func applyChromeSettings(_ panels: PanelSettings) {
+        guard isViewLoaded else { return }
+        let uiTypography = UITypography(panels)
+        let baseFunctionHeight: CGFloat = switch panels.functionBarSize {
+        case .compact: 26
+        case .regular: 32
+        case .large: 38
+        }
+        let uiLineHeight = ceil(uiTypography.regular.ascender - uiTypography.regular.descender + 16)
+        functionBarHeight?.constant = max(baseFunctionHeight, uiLineHeight)
+        let cmdHeight = max(30, ceil(uiTypography.mono.ascender - uiTypography.mono.descender + 14))
+        commandLineHeight?.constant = cmdHeight
+        commandLineBar.applyTypography(uiTypography, barHeight: cmdHeight)
+    }
     func setOutputDrawerVisible(_ visible: Bool) {
         guard isViewLoaded else { return }
         if visible {

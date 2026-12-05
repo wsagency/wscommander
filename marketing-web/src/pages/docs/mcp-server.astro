@@ -1,0 +1,392 @@
+---
+import Base from '../../layouts/Base.astro';
+import Navbar from '../../components/Navbar.astro';
+import Footer from '../../components/Footer.astro';
+import { site, wscPath } from '../../data/site';
+import { MCP_TOOL_REFERENCE, TYPED_PATH_EXAMPLES } from '../../data/mcpTools';
+
+const claudeDesktopConfig = JSON.stringify(
+  {
+    mcpServers: {
+      'ws-commander': {
+        command: wscPath,
+        args: ['mcp'],
+      },
+    },
+  },
+  null,
+  2,
+);
+
+const codexConfigToml = `[mcp_servers.ws-commander]
+command = "${wscPath}"
+args = ["mcp"]`;
+
+const mcpServerJsonLd = [
+  {
+    '@type': 'TechArticle',
+    headline: 'WS Commander MCP Server Setup & 30-Tool Parameter Reference for Claude Code, Claude Desktop & Codex',
+    description:
+      'Step-by-step guide to connect Claude Code, Claude Desktop, and OpenAI Codex to WS Commander’s 30 local MCP tools (wsc mcp) over an owner-only Unix socket with zero API keys.',
+    datePublished: '2026-12-05',
+    dateModified: '2026-12-05',
+    url: `${site.url}/docs/mcp-server`,
+    author: { '@type': 'Person', name: site.creator.name, url: site.creator.url },
+    publisher: { '@id': `${site.url}/#organization` },
+  },
+  {
+    '@type': 'HowTo',
+    name: 'Wire Claude Code, Claude Desktop, or Codex to WS Commander wsc mcp',
+    description: 'Configure local macOS file automation over an owner-only 0600 Unix domain socket with zero API keys.',
+    step: [
+      {
+        '@type': 'HowToStep',
+        name: 'Install and verify WS Commander.app',
+        text: `Install ${site.downloadFile} into /Applications and verify SHA-256 equals ${site.sha256}.`,
+      },
+      {
+        '@type': 'HowToStep',
+        name: 'Enable switches in Settings > Automation',
+        text: 'Open WS Commander -> Settings -> Automation and toggle only the permission tiers you want (read/navigate, file changes, unconfirmed delete).',
+      },
+      {
+        '@type': 'HowToStep',
+        name: 'Register wsc mcp in Claude Code, Claude Desktop, or Codex',
+        text: `Configure your MCP client to spawn "${wscPath}" mcp over stdio.`,
+      },
+      {
+        '@type': 'HowToStep',
+        name: 'Optionally enforce via wsc guard and verify',
+        text: 'Run wsc guard install claude-code or wsc guard install codex so raw shell rm/mv/cp route through WS Commander.',
+      },
+    ],
+  },
+];
+---
+
+<Base
+  title="WS Commander MCP Server Setup (Claude Code, Claude Desktop & Codex) | Docs"
+  description="Complete 30-tool MCP parameter table, security model (0600 Unix socket, off-by-default switches, zero API keys), and step-by-step setup for Claude Code, Claude Desktop, and OpenAI Codex."
+  extraJsonLd={mcpServerJsonLd}
+>
+  <Navbar />
+  <main id="main" tabindex="-1">
+    <section class="section" aria-labelledby="mcp-docs-title">
+      <div class="container stack">
+        <header class="section-head">
+          <p class="eyebrow">Documentation &rsaquo; Local MCP Server · Updated Dec 2026</p>
+          <h1 class="section-title" id="mcp-docs-title">WS Commander MCP Server Setup &amp; 30-Tool Reference</h1>
+          <p class="direct-answer">
+            Wire Claude Code, Claude Desktop, and OpenAI Codex to safe local macOS file operations with{' '}
+            <code>wsc mcp</code>. Thirty typed tools communicate strictly over an owner-only <code>0600</code> Unix
+            domain socket with zero TCP listeners, zero API keys, three off-by-default permission switches, and full{' '}
+            <code>automation-audit.jsonl</code> logging.
+          </p>
+          <div class="actions">
+            <a class="btn btn-primary" href="#setup">Step-by-Step Setup</a>
+            <a class="btn" href="#security">Security Model</a>
+            <a class="btn" href="#tools">30-Tool Parameter Table</a>
+            <a class="btn btn-ghost" href="/docs/mcp-server.md">/docs/mcp-server.md</a>
+          </div>
+        </header>
+
+        <article class="card pad" id="setup">
+          <h2>1. Step-by-Step Setup for Claude Code, Claude Desktop &amp; Codex</h2>
+          <ol class="steps">
+            <li>
+              <strong>Install WS Commander (`v{site.version} {site.stage}`):</strong> Download{' '}
+              <a href={site.download}>{site.downloadFile}</a>, verify SHA-256 (<code>{site.sha256}</code>), unzip into{' '}
+              <code>/Applications/WS Commander.app</code>, and launch the app.
+            </li>
+            <li>
+              <strong>Enable your desired switches in <em>Settings &rsaquo; Automation</em>:</strong> All three switches
+              start <strong>off</strong>. Enable <em>Enable local automation API</em> for read &amp; navigation tools,
+              and add <em>Allow file changes</em> only when you want queued copies, moves, renames, archive packing, or
+              confirmed Trash operations.
+            </li>
+            <li>
+              <strong>Register the stdio MCP bridge (<code>wsc mcp</code>) in your client:</strong>
+            </li>
+          </ol>
+
+          <div class="grid-3">
+            <div class="subcard">
+              <h3>Step 3A · Claude Code</h3>
+              <p>Run once in Terminal, then verify inside Claude Code with <code>/mcp</code>:</p>
+              <pre class="code" tabindex="0"><code>{`claude mcp add --transport stdio --scope user ws-commander -- \\
+  "${wscPath}" mcp`}</code></pre>
+            </div>
+            <div class="subcard">
+              <h3>Step 3B · Claude Desktop</h3>
+              <p>Add to <code>~/Library/Application Support/Claude/claude_desktop_config.json</code> and restart:</p>
+              <pre class="code" tabindex="0"><code>{claudeDesktopConfig}</code></pre>
+            </div>
+            <div class="subcard">
+              <h3>Step 3C · OpenAI Codex</h3>
+              <p>Add to <code>~/.codex/config.toml</code> or run <code>codex mcp add</code>:</p>
+              <pre class="code" tabindex="0"><code>{`codex mcp add ws-commander -- "${wscPath}" mcp\n\n${codexConfigToml}`}</code></pre>
+            </div>
+          </div>
+
+          <h3>Step 4 (Recommended) · Block raw shell bypasses with <code>wsc guard</code></h3>
+          <pre class="code" tabindex="0"><code>{`# Preview changes cleanly before modifying ~/.claude/ or ~/.codex/
+"${wscPath}" guard install claude-code --dry-run
+"${wscPath}" guard install codex --dry-run
+
+# Apply non-destructive guardrails (.bak created for ~/.claude/settings.json)
+"${wscPath}" guard install claude-code
+"${wscPath}" guard install codex`}</code></pre>
+
+          <h3>Step 5 · Verify first call</h3>
+          <p>
+            Ask your agent to call <code>get_state</code> or <code>list_directory</code>, or test the local socket
+            directly in Terminal:
+          </p>
+          <pre class="code" tabindex="0"><code>{`printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \\
+  | nc -U "$HOME/Library/Application Support/Wscommander/ipc/api.sock"`}</code></pre>
+        </article>
+
+        <article class="card pad" id="security">
+          <h2>2. Security</h2>
+          <p>
+            WS Commander was designed so an autonomous coding agent can never silently escalate privileges or delete
+            directories without explicit macOS user boundaries:
+          </p>
+          <ul class="list">
+            <li>
+              <strong>Owner-only Unix socket:</strong> Traffic travels strictly over{' '}
+              <code>~/Library/Application Support/Wscommander/ipc/api.sock</code> (<code>0600</code> file mode inside a{' '}
+              <code>0700</code> directory). Any connection from another OS user is dropped immediately, and zero TCP or
+              UDP ports are ever opened.
+            </li>
+            <li>
+              <strong>No API key requirement:</strong> Authentication relies on macOS filesystem ownership of{' '}
+              <code>api.sock</code> rather than bearer tokens stored in plain-text env files or cloud dashboards.
+            </li>
+            <li>
+              <strong>Three off-by-default permission switches:</strong> Turning off <em>Allow file changes</em>{' '}
+              immediately withdraws unstarted queued agent mutations and stops running agent transfers before their next
+              file step (<code>Stopped: permission revoked</code>).
+            </li>
+            <li>
+              <strong>Human confirmation sheets &amp; protected roots:</strong> By default, <code>trash</code> and{' '}
+              <code>delete</code> pause in <code>awaitingConfirmation</code> and show WS Commander&rsquo;s confirmation
+              sheet naming the client. <code>/</code>, top-level OS folders, volume roots, and <code>$HOME</code>{' '}
+              (resolved through symlinks) are always refused for move, rename, Trash, or delete.
+            </li>
+            <li>
+              <strong>No Keychain leakage &amp; JSONL audit log:</strong> Remote SFTP/FTP passwords stay isolated inside
+              the macOS Keychain; every request is recorded in{' '}
+              <code>~/Library/Application Support/Wscommander/automation-audit.jsonl</code>.
+            </li>
+          </ul>
+        </article>
+
+        <article class="card pad" id="typed-paths">
+          <h2>3. Typed Path Object Schema</h2>
+          <p>
+            Every file or folder tool accepts explicit typed path objects rather than ambiguous string prefixes:
+          </p>
+          <div class="grid-3">
+            <div class="subcard">
+              <h3>Local Path</h3>
+              <pre class="code" tabindex="0"><code>{TYPED_PATH_EXAMPLES.local}</code></pre>
+            </div>
+            <div class="subcard">
+              <h3>Archive Entry</h3>
+              <pre class="code" tabindex="0"><code>{TYPED_PATH_EXAMPLES.archive}</code></pre>
+            </div>
+            <div class="subcard">
+              <h3>Connected Remote</h3>
+              <pre class="code" tabindex="0"><code>{TYPED_PATH_EXAMPLES.remote}</code></pre>
+            </div>
+          </div>
+        </article>
+
+        <article class="card pad" id="tools">
+          <h2>4. Complete 30-Tool Parameter Reference</h2>
+          <p>
+            Required parameters are marked with <code>*</code> and optional parameters with <code>?</code>. File
+            mutation tools queue into WS Commander&rsquo;s Operations window and return an <code>operationId</code>{' '}
+            immediately for polling via <code>get_operation</code>.
+          </p>
+          <div class="table-wrap" role="region" aria-label="All 30 WS Commander wsc mcp tools with parameters" tabindex="0">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Tool &amp; RPC Method</th>
+                  <th scope="col">Scope &amp; Switch</th>
+                  <th scope="col">Parameters (<code>*</code> required)</th>
+                  <th scope="col">Default</th>
+                  <th scope="col">Description</th>
+                </tr>
+              </thead>
+              <tbody>
+                {
+                  MCP_TOOL_REFERENCE.map((tool) => (
+                    <tr>
+                      <td>
+                        <code>{tool.name}</code>
+                        <div class="rpc num">{tool.apiMethod}</div>
+                      </td>
+                      <td>
+                        <span class={`badge badge-${tool.group}`}>
+                          {tool.group === 'read' ? 'Read-only' : tool.group === 'view' ? 'View-only' : 'File change'}
+                        </span>
+                        <div class="switch">{tool.permissionSwitch}</div>
+                      </td>
+                      <td><code>{tool.parameters}</code></td>
+                      <td class="nowrap">{tool.defaultState}</td>
+                      <td>{tool.description}</td>
+                    </tr>
+                  ))
+                }
+              </tbody>
+            </table>
+          </div>
+          <p class="muted">
+            Full JSON Schema source: <a href={site.automationDoc} rel="noopener">dev-docs/automation-api.md</a> ·
+            Security overview: <a href="/mcp">/mcp</a> · Live REST JSON: <a href="/api/v1/tools">/api/v1/tools</a>.
+          </p>
+        </article>
+      </div>
+    </section>
+  </main>
+  <Footer />
+</Base>
+
+<style>
+  .stack {
+    display: grid;
+    gap: 20px;
+  }
+  .direct-answer {
+    max-width: 78ch;
+    margin-top: 14px;
+    padding: 16px 20px;
+    border-left: 3px solid var(--amber);
+    background: var(--surface-1);
+    border-radius: 0 var(--radius-md) var(--radius-md) 0;
+    color: var(--text-primary);
+    font-size: 1.04rem;
+    line-height: 1.65;
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-top: 20px;
+  }
+  .pad {
+    padding: clamp(22px, 3vw, 32px);
+    display: grid;
+    gap: 14px;
+  }
+  .pad h2 {
+    font-size: 1.28rem;
+  }
+  .pad h3 {
+    font-size: 0.98rem;
+    color: var(--amber-text);
+  }
+  .pad p,
+  .list,
+  .steps {
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+  .list,
+  .steps {
+    padding-left: 20px;
+    display: grid;
+    gap: 10px;
+  }
+  .grid-3 {
+    display: grid;
+    gap: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+  }
+  .subcard {
+    padding: 14px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-2);
+    display: grid;
+    gap: 8px;
+    align-content: start;
+  }
+  .subcard p {
+    font-size: 0.9rem;
+  }
+  .table-wrap {
+    overflow-x: auto;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: var(--surface-1);
+  }
+  table {
+    width: 100%;
+    min-width: 820px;
+    border-collapse: separate;
+    border-spacing: 0;
+    font-size: 0.87rem;
+  }
+  th,
+  td {
+    padding: 11px 14px;
+    text-align: left;
+    vertical-align: top;
+    border-bottom: 1px solid var(--hairline);
+  }
+  tbody tr:last-child td {
+    border-bottom: 0;
+  }
+  thead th {
+    font-family: var(--font-display);
+    font-size: 0.88rem;
+    font-weight: 700;
+    color: var(--text-primary);
+    background: var(--surface-2);
+    white-space: nowrap;
+  }
+  .rpc {
+    margin-top: 4px;
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    color: var(--text-muted);
+  }
+  .switch {
+    margin-top: 5px;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+  .nowrap {
+    white-space: nowrap;
+  }
+  .muted {
+    color: var(--text-muted);
+    font-size: 0.9rem;
+  }
+  .badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    font-family: var(--font-mono);
+    font-size: 0.76rem;
+    font-weight: 600;
+    white-space: nowrap;
+    border: 1px solid var(--hairline);
+  }
+  .badge-read {
+    color: var(--success);
+    background: color-mix(in srgb, var(--success) 12%, transparent);
+  }
+  .badge-view {
+    color: var(--cobalt);
+    background: var(--cobalt-soft);
+  }
+  .badge-change {
+    color: var(--amber-text);
+    background: var(--amber-soft);
+  }
+</style>

@@ -55,15 +55,22 @@ final class KeyBindingTests: XCTestCase {
 
     func testConnectToServerCommandKBindingIsConflictFreeInBothPresets() throws {
         let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
-        let command = CommandID("net.connectServer")
+        let connect = CommandID("net.connectServer")
+        let palette = CommandID("commandPalette.show")
+        let controlK = KeyBinding(key: .character("k"), modifiers: [.control], scope: .pane)
         let commandK = KeyBinding(key: .character("k"), modifiers: [.command], scope: .pane)
-        XCTAssertEqual(registry.command(id: command)?.bindings(for: .totalCommander), [commandK])
-        XCTAssertEqual(registry.command(id: command)?.bindings(for: .macOSStandard), [commandK])
+        let shiftCommandP = KeyBinding(key: .character("p"), modifiers: [.command, .shift], scope: .pane)
+        XCTAssertEqual(registry.command(id: connect)?.bindings(for: .totalCommander), [controlK])
+        XCTAssertEqual(registry.command(id: connect)?.bindings(for: .macOSStandard), [controlK])
+        XCTAssertEqual(registry.command(id: palette)?.bindings(for: .totalCommander), [commandK, shiftCommandP])
+        XCTAssertEqual(registry.command(id: palette)?.bindings(for: .macOSStandard), [commandK, shiftCommandP])
         for preset in KeyBindingPreset.allCases {
             let bindings = Dictionary(uniqueKeysWithValues: registry.commands.map { ($0.id, $0.bindings(for: preset)) })
             let conflicts = KeyBindingAnalyzer.conflicts(in: bindings)
-            XCTAssertFalse(conflicts.contains { $0.firstCommand == command || $0.secondCommand == command },
-                           "Connect to Server has a conflicting binding in \(preset)")
+            XCTAssertFalse(conflicts.contains {
+                $0.firstCommand == connect || $0.secondCommand == connect ||
+                $0.firstCommand == palette || $0.secondCommand == palette
+            }, "Connect to Server or Command Palette has a conflicting binding in \(preset)")
         }
     }
     func testListerSearchNavigationAndViewCommandsAreAvailableInBothPresets() throws {

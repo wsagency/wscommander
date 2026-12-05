@@ -18,6 +18,7 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     private let applicationLauncher: any ExternalApplicationLaunching
     private var shellTask: Task<Void, Never>?
     private var executionGeneration = 0
+    private var rowContainerHeightConstraint: NSLayoutConstraint?
     public var onChangeDirectory: ((URL) -> Void)?
     public var onOpen: ((URL) -> Void)?
     public var currentFileNameProvider: (() -> String?)?
@@ -36,6 +37,14 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
     }
     public var hasCommandOutput: Bool { !outputView.string.isEmpty || !outputStatus.stringValue.isEmpty }
     public var focusField: NSView { field }
+
+    func applyTypography(_ typography: UITypography, barHeight: CGFloat) {
+        prompt.font = typography.mono
+        field.font = typography.mono
+        terminalButton.font = typography.small
+        stopButton.font = typography.small
+        rowContainerHeightConstraint?.constant = barHeight
+    }
 
     public init(directory: URL, applicationLauncher: any ExternalApplicationLaunching) {
         self.directory = directory.standardizedFileURL
@@ -97,12 +106,14 @@ public final class CommandLineBarViewController: NSViewController, NSTextFieldDe
         rootStack.spacing = 0
         rootStack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(rootStack)
+        let rowHeightConstraint = rowContainer.heightAnchor.constraint(equalToConstant: 32)
+        rowContainerHeightConstraint = rowHeightConstraint
         NSLayoutConstraint.activate([
             rootStack.leadingAnchor.constraint(equalTo: root.leadingAnchor),
             rootStack.trailingAnchor.constraint(equalTo: root.trailingAnchor),
             rootStack.topAnchor.constraint(equalTo: root.topAnchor),
             rootStack.bottomAnchor.constraint(equalTo: root.bottomAnchor),
-            rowContainer.heightAnchor.constraint(equalToConstant: 32)
+            rowHeightConstraint
         ])
         let outputHeader = NSStackView(views: [outputStatus, NSView(), closeOutputButton])
         outputHeader.orientation = .horizontal

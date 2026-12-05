@@ -7,40 +7,40 @@ interface Cell {
   t: string;
 }
 
-const products = ['WS Commander', 'ForkLift 4', 'Commander One', 'Path Finder', 'Nimble Commander', 'macOS Finder'];
+const products = ['WS Commander', 'ForkLift 4', 'Commander One', 'Nimble Commander', 'Double Commander', 'macOS Finder'];
 
 const rows: { label: string; cells: Cell[] }[] = [
   {
     label: 'Price & license',
     cells: [
-      { k: 'yes', t: 'Free · MIT open source' },
+      { k: 'yes', t: 'Free ($0) · MIT open source' },
       { k: 'info', t: '~$19.95–$34.95 paid' },
       { k: 'info', t: 'Free basic / ~$29.99 Pro' },
-      { k: 'info', t: '~$29.95/yr subscription or key' },
       { k: 'yes', t: 'Free · GPLv3' },
+      { k: 'yes', t: 'Free · GPLv2' },
       { k: 'info', t: 'Bundled with macOS' },
     ],
   },
   {
-    label: 'Language & UI stack',
+    label: 'Apple Silicon stack & deps',
     cells: [
-      { k: 'yes', t: 'Pure Swift + AppKit, zero deps' },
-      { k: 'info', t: 'Native Mac' },
+      { k: 'yes', t: 'Pure Swift 5 + AppKit, zero deps' },
+      { k: 'info', t: 'Native Mac (Cocoa)' },
       { k: 'info', t: 'Swift + proprietary' },
-      { k: 'info', t: 'Objective-C / Swift' },
       { k: 'info', t: 'C++ / Obj-C++' },
+      { k: 'part', t: 'Free Pascal / Lazarus Cocoa' },
       { k: 'info', t: 'Apple private' },
     ],
   },
   {
-    label: 'Built-in MCP server & socket API',
+    label: 'AI agent file access (MCP + guard)',
     cells: [
-      { k: 'yes', t: '30 tools + Unix socket' },
-      { k: 'no', t: 'No' },
-      { k: 'no', t: 'No' },
-      { k: 'no', t: 'No' },
-      { k: 'no', t: 'No' },
-      { k: 'no', t: 'No' },
+      { k: 'yes', t: '30-tool wsc mcp (0600 Unix socket) + wsc guard' },
+      { k: 'no', t: 'None' },
+      { k: 'no', t: 'None' },
+      { k: 'no', t: 'None' },
+      { k: 'no', t: 'None' },
+      { k: 'no', t: 'None (AppleScript only)' },
     ],
   },
   {
@@ -60,8 +60,8 @@ const rows: { label: string; cells: Cell[] }[] = [
       { k: 'yes', t: 'Yes' },
       { k: 'part', t: 'Queue · no Run Now / F2' },
       { k: 'part', t: 'Queue · no Run Now / F2' },
-      { k: 'part', t: 'Queue · no Run Now / F2' },
       { k: 'part', t: 'Background ops · no Run Now / F2' },
+      { k: 'part', t: 'Queue · no Run Now / F2' },
       { k: 'no', t: 'No queue' },
     ],
   },
@@ -82,8 +82,8 @@ const rows: { label: string; cells: Cell[] }[] = [
       { k: 'yes', t: 'Yes (6 modes + editor)' },
       { k: 'part', t: 'Partial (preview)' },
       { k: 'part', t: 'Partial (viewer)' },
-      { k: 'part', t: 'Partial (preview)' },
       { k: 'part', t: 'Partial (viewer)' },
+      { k: 'yes', t: 'Lister + editor' },
       { k: 'part', t: 'Quick Look only' },
     ],
   },
@@ -93,8 +93,8 @@ const rows: { label: string; cells: Cell[] }[] = [
       { k: 'part', t: 'Via macOS File Provider / mounted volumes' },
       { k: 'yes', t: 'Built-in' },
       { k: 'yes', t: 'Built-in (Pro)' },
-      { k: 'part', t: 'Via File Provider / mounted volumes' },
-      { k: 'part', t: 'Via File Provider / mounted volumes' },
+      { k: 'part', t: 'Dropbox + File Provider' },
+      { k: 'part', t: 'Plugins / File Provider' },
       { k: 'part', t: 'Via File Provider' },
     ],
   },
@@ -149,6 +149,15 @@ const mark: Record<Kind, { sym: string; sr: string }> = {
           }
         </tbody>
       </table>
+    </div>
+
+    <div class="compare-actions">
+      <a class="btn btn-primary" href="/compare/total-commander-alternatives-mac">
+        Full Total Commander Alternatives Breakdown &amp; F5/F6 Cheatsheet
+      </a>
+      <a class="btn" href="/docs/mcp-server">
+        30-Tool MCP Server Setup &amp; Parameter Reference
+      </a>
     </div>
 
     <p class="note">
@@ -278,5 +287,12 @@ const mark: Record<Kind, { sym: string; sr: string }> = {
     max-width: 90ch;
     font-size: 0.88rem;
     color: var(--text-muted);
+  }
+
+  .compare-actions {
+    margin-top: var(--space-5);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
   }
 </style>

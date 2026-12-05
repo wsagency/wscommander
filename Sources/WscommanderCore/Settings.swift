@@ -11,9 +11,40 @@ public enum RowDensity: String, Codable, Sendable {
     case comfortable
 }
 
-public enum PanelDateFormat: String, Codable, Sendable {
+public enum PanelDateFormat: String, CaseIterable, Codable, Sendable {
     case locale
     case iso8601
+    case european
+    case us
+    case shortDateOnly
+    case relative
+    case custom
+}
+
+public enum FontWeightOption: String, CaseIterable, Codable, Equatable, Sendable {
+    case light
+    case regular
+    case medium
+    case semibold
+    case bold
+}
+
+public enum ToolbarSizeOption: String, CaseIterable, Codable, Equatable, Sendable {
+    case compact
+    case regular
+    case large
+}
+
+public enum ToolbarDisplayModeOption: String, CaseIterable, Codable, Equatable, Sendable {
+    case iconAndLabel
+    case iconOnly
+    case hidden
+}
+
+public enum FunctionBarSizeOption: String, CaseIterable, Codable, Equatable, Sendable {
+    case compact
+    case regular
+    case large
 }
 
 public enum FileSizeFormat: String, Codable, Sendable {
@@ -61,15 +92,34 @@ public struct GeneralSettings: Codable, Equatable, Sendable {
     public var showHiddenFiles: Bool
     public var confirmDestructiveOperations: Bool
     public var quickSearchMode: QuickSearchMode
+    public var automaticallyCheckForUpdates: Bool
 
     public init(startupLeft: PaneLocation? = nil, startupRight: PaneLocation? = nil,
                 showHiddenFiles: Bool = false, confirmDestructiveOperations: Bool = true,
-                quickSearchMode: QuickSearchMode = .typeToFilter) {
+                quickSearchMode: QuickSearchMode = .typeToFilter,
+                automaticallyCheckForUpdates: Bool = true) {
         self.startupLeft = startupLeft
         self.startupRight = startupRight
         self.showHiddenFiles = showHiddenFiles
         self.confirmDestructiveOperations = confirmDestructiveOperations
         self.quickSearchMode = quickSearchMode
+        self.automaticallyCheckForUpdates = automaticallyCheckForUpdates
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case startupLeft, startupRight, showHiddenFiles, confirmDestructiveOperations, quickSearchMode, automaticallyCheckForUpdates
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            startupLeft: try values.decodeIfPresent(PaneLocation.self, forKey: .startupLeft),
+            startupRight: try values.decodeIfPresent(PaneLocation.self, forKey: .startupRight),
+            showHiddenFiles: try values.decode(Bool.self, forKey: .showHiddenFiles),
+            confirmDestructiveOperations: try values.decode(Bool.self, forKey: .confirmDestructiveOperations),
+            quickSearchMode: try values.decode(QuickSearchMode.self, forKey: .quickSearchMode),
+            automaticallyCheckForUpdates: try values.decodeIfPresent(Bool.self, forKey: .automaticallyCheckForUpdates) ?? true
+        )
     }
 }
 
@@ -231,14 +281,23 @@ public struct WorkspaceThemeColors: Codable, Equatable, Sendable {
     public var alternate: UInt32?
     public var text: UInt32?
     public var accent: UInt32?
+    public var folderText: UInt32?
+    public var markedRow: UInt32?
+    public var cursorBorder: UInt32?
+    public var secondaryText: UInt32?
 
     public init(chrome: UInt32? = nil, list: UInt32? = nil, alternate: UInt32? = nil,
-                text: UInt32? = nil, accent: UInt32? = nil) {
+                text: UInt32? = nil, accent: UInt32? = nil, folderText: UInt32? = nil,
+                markedRow: UInt32? = nil, cursorBorder: UInt32? = nil, secondaryText: UInt32? = nil) {
         self.chrome = chrome
         self.list = list
         self.alternate = alternate
         self.text = text
         self.accent = accent
+        self.folderText = folderText
+        self.markedRow = markedRow
+        self.cursorBorder = cursorBorder
+        self.secondaryText = secondaryText
     }
 
     fileprivate var validated: Self {
@@ -246,7 +305,9 @@ public struct WorkspaceThemeColors: Codable, Equatable, Sendable {
             value.flatMap { $0 <= 0xFF_FF_FF ? $0 : nil }
         }
         return Self(chrome: rgb(chrome), list: rgb(list), alternate: rgb(alternate),
-                    text: rgb(text), accent: rgb(accent))
+                    text: rgb(text), accent: rgb(accent), folderText: rgb(folderText),
+                    markedRow: rgb(markedRow), cursorBorder: rgb(cursorBorder),
+                    secondaryText: rgb(secondaryText))
     }
 }
 
@@ -257,15 +318,38 @@ public struct CustomWorkspaceTheme: Codable, Equatable, Identifiable, Sendable {
     public var colors: WorkspaceThemeColors
     public var fontName: String
     public var fontSize: Double
+    public var fontWeight: FontWeightOption
+    public var fontItalic: Bool
 
     public init(id: UUID = UUID(), name: String, base: WorkspaceTheme, colors: WorkspaceThemeColors = .init(),
-                fontName: String, fontSize: Double) {
+                fontName: String, fontSize: Double, fontWeight: FontWeightOption = .regular,
+                fontItalic: Bool = false) {
         self.id = id
         self.name = name
         self.base = base
         self.colors = colors
         self.fontName = fontName
         self.fontSize = fontSize
+        self.fontWeight = fontWeight
+        self.fontItalic = fontItalic
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, base, colors, fontName, fontSize, fontWeight, fontItalic
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try values.decode(UUID.self, forKey: .id),
+            name: try values.decode(String.self, forKey: .name),
+            base: try values.decode(WorkspaceTheme.self, forKey: .base),
+            colors: try values.decodeIfPresent(WorkspaceThemeColors.self, forKey: .colors) ?? .init(),
+            fontName: try values.decodeIfPresent(String.self, forKey: .fontName) ?? "system",
+            fontSize: try values.decodeIfPresent(Double.self, forKey: .fontSize) ?? 12,
+            fontWeight: try values.decodeIfPresent(FontWeightOption.self, forKey: .fontWeight) ?? .regular,
+            fontItalic: try values.decodeIfPresent(Bool.self, forKey: .fontItalic) ?? false
+        )
     }
 
     fileprivate var validated: Self? {
@@ -283,8 +367,15 @@ public struct CustomWorkspaceTheme: Codable, Equatable, Identifiable, Sendable {
 public struct PanelSettings: Codable, Equatable, Sendable {
     public var fontName: String
     public var fontSize: Double
+    public var fontWeight: FontWeightOption
+    public var fontItalic: Bool
+    public var uiFontName: String
+    public var uiFontSize: Double
+    public var uiFontWeight: FontWeightOption
+    public var uiFontItalic: Bool
     public var rowDensity: RowDensity
     public var dateFormat: PanelDateFormat
+    public var customDateFormat: String
     public var sizeFormat: FileSizeFormat
     public var iconsEnabled: Bool
     public var directoriesFirst: Bool
@@ -292,6 +383,11 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     public var leftColumns: [PaneColumn]
     public var rightColumns: [PaneColumn]
     public var appIcon: AppIconStyle
+    public var toolbarSize: ToolbarSizeOption
+    public var toolbarDisplayMode: ToolbarDisplayModeOption
+    public var showFunctionBar: Bool
+    public var functionBarSize: FunctionBarSizeOption
+    public var showCommandLine: Bool
     public private(set) var themeSelection: WorkspaceThemeSelection
     public private(set) var customThemes: [CustomWorkspaceTheme] = []
 
@@ -312,17 +408,33 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     }
 
     public init(fontName: String = "system", fontSize: Double = 12,
+                fontWeight: FontWeightOption = .regular, fontItalic: Bool = false,
+                uiFontName: String = "system", uiFontSize: Double = 13,
+                uiFontWeight: FontWeightOption = .regular, uiFontItalic: Bool = false,
                 rowDensity: RowDensity = .regular, dateFormat: PanelDateFormat = .locale,
+                customDateFormat: String = PanelDateFormatting.defaultCustomPattern,
                 sizeFormat: FileSizeFormat = .dynamic, iconsEnabled: Bool = true,
                 directoriesFirst: Bool = true, sortCaseSensitive: Bool = false,
                 leftColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes],
                 rightColumns: [PaneColumn] = [.name, .extension, .size, .modified, .attributes],
                 theme: WorkspaceTheme = .original,
-                appIcon: AppIconStyle = .metal) {
+                appIcon: AppIconStyle = .metal,
+                toolbarSize: ToolbarSizeOption = .regular,
+                toolbarDisplayMode: ToolbarDisplayModeOption = .iconOnly,
+                showFunctionBar: Bool = true,
+                functionBarSize: FunctionBarSizeOption = .regular,
+                showCommandLine: Bool = true) {
         self.fontName = fontName
         self.fontSize = fontSize
+        self.fontWeight = fontWeight
+        self.fontItalic = fontItalic
+        self.uiFontName = uiFontName
+        self.uiFontSize = uiFontSize
+        self.uiFontWeight = uiFontWeight
+        self.uiFontItalic = uiFontItalic
         self.rowDensity = rowDensity
         self.dateFormat = dateFormat
+        self.customDateFormat = PanelDateFormatting.sanitizedCustomPattern(customDateFormat)
         self.sizeFormat = sizeFormat
         self.iconsEnabled = iconsEnabled
         self.directoriesFirst = directoriesFirst
@@ -330,6 +442,11 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         self.leftColumns = Self.normalized(leftColumns)
         self.rightColumns = Self.normalized(rightColumns)
         self.appIcon = appIcon
+        self.toolbarSize = toolbarSize
+        self.toolbarDisplayMode = toolbarDisplayMode
+        self.showFunctionBar = showFunctionBar
+        self.functionBarSize = functionBarSize
+        self.showCommandLine = showCommandLine
         themeSelection = .builtIn(theme)
     }
 
@@ -364,9 +481,12 @@ public struct PanelSettings: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case fontName, fontSize, rowDensity, dateFormat, sizeFormat, iconsEnabled
+        case fontName, fontSize, fontWeight, fontItalic
+        case uiFontName, uiFontSize, uiFontWeight, uiFontItalic
+        case rowDensity, dateFormat, customDateFormat, sizeFormat, iconsEnabled
         case directoriesFirst, sortCaseSensitive, leftColumns, rightColumns, theme
-        case appIcon, customThemes, selectedCustomThemeID
+        case appIcon, toolbarSize, toolbarDisplayMode, showFunctionBar, functionBarSize, showCommandLine
+        case customThemes, selectedCustomThemeID
     }
 
     public init(from decoder: Decoder) throws {
@@ -375,8 +495,15 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         let appIcon = try values.decodeIfPresent(AppIconStyle.self, forKey: .appIcon) ?? .metal
         self.init(fontName: try values.decodeIfPresent(String.self, forKey: .fontName) ?? "system",
                   fontSize: try values.decodeIfPresent(Double.self, forKey: .fontSize) ?? 12,
+                  fontWeight: try values.decodeIfPresent(FontWeightOption.self, forKey: .fontWeight) ?? .regular,
+                  fontItalic: try values.decodeIfPresent(Bool.self, forKey: .fontItalic) ?? false,
+                  uiFontName: try values.decodeIfPresent(String.self, forKey: .uiFontName) ?? "system",
+                  uiFontSize: try values.decodeIfPresent(Double.self, forKey: .uiFontSize) ?? 13,
+                  uiFontWeight: try values.decodeIfPresent(FontWeightOption.self, forKey: .uiFontWeight) ?? .regular,
+                  uiFontItalic: try values.decodeIfPresent(Bool.self, forKey: .uiFontItalic) ?? false,
                   rowDensity: try values.decodeIfPresent(RowDensity.self, forKey: .rowDensity) ?? .regular,
                   dateFormat: try values.decodeIfPresent(PanelDateFormat.self, forKey: .dateFormat) ?? .locale,
+                  customDateFormat: try values.decodeIfPresent(String.self, forKey: .customDateFormat) ?? PanelDateFormatting.defaultCustomPattern,
                   sizeFormat: try values.decodeIfPresent(FileSizeFormat.self, forKey: .sizeFormat) ?? .dynamic,
                   iconsEnabled: try values.decodeIfPresent(Bool.self, forKey: .iconsEnabled) ?? true,
                   directoriesFirst: try values.decodeIfPresent(Bool.self, forKey: .directoriesFirst) ?? true,
@@ -384,7 +511,12 @@ public struct PanelSettings: Codable, Equatable, Sendable {
                   leftColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .leftColumns) ?? [.name, .extension, .size, .modified, .attributes],
                   rightColumns: try values.decodeIfPresent([PaneColumn].self, forKey: .rightColumns) ?? [.name, .extension, .size, .modified, .attributes],
                   theme: theme ?? .original,
-                  appIcon: appIcon)
+                  appIcon: appIcon,
+                  toolbarSize: try values.decodeIfPresent(ToolbarSizeOption.self, forKey: .toolbarSize) ?? .regular,
+                  toolbarDisplayMode: try values.decodeIfPresent(ToolbarDisplayModeOption.self, forKey: .toolbarDisplayMode) ?? .iconOnly,
+                  showFunctionBar: try values.decodeIfPresent(Bool.self, forKey: .showFunctionBar) ?? true,
+                  functionBarSize: try values.decodeIfPresent(FunctionBarSizeOption.self, forKey: .functionBarSize) ?? .regular,
+                  showCommandLine: try values.decodeIfPresent(Bool.self, forKey: .showCommandLine) ?? true)
         if var presets = try? values.nestedUnkeyedContainer(forKey: .customThemes) {
             var ids = Set<UUID>()
             var names = Set<String>()
@@ -407,8 +539,15 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         var values = encoder.container(keyedBy: CodingKeys.self)
         try values.encode(fontName, forKey: .fontName)
         try values.encode(fontSize, forKey: .fontSize)
+        try values.encode(fontWeight, forKey: .fontWeight)
+        try values.encode(fontItalic, forKey: .fontItalic)
+        try values.encode(uiFontName, forKey: .uiFontName)
+        try values.encode(uiFontSize, forKey: .uiFontSize)
+        try values.encode(uiFontWeight, forKey: .uiFontWeight)
+        try values.encode(uiFontItalic, forKey: .uiFontItalic)
         try values.encode(rowDensity, forKey: .rowDensity)
         try values.encode(dateFormat, forKey: .dateFormat)
+        try values.encode(customDateFormat, forKey: .customDateFormat)
         try values.encode(sizeFormat, forKey: .sizeFormat)
         try values.encode(iconsEnabled, forKey: .iconsEnabled)
         try values.encode(directoriesFirst, forKey: .directoriesFirst)
@@ -418,6 +557,11 @@ public struct PanelSettings: Codable, Equatable, Sendable {
         // Keep the built-in ID readable by releases that predate custom themes.
         try values.encode(theme, forKey: .theme)
         try values.encode(appIcon, forKey: .appIcon)
+        try values.encode(toolbarSize, forKey: .toolbarSize)
+        try values.encode(toolbarDisplayMode, forKey: .toolbarDisplayMode)
+        try values.encode(showFunctionBar, forKey: .showFunctionBar)
+        try values.encode(functionBarSize, forKey: .functionBarSize)
+        try values.encode(showCommandLine, forKey: .showCommandLine)
         if !customThemes.isEmpty { try values.encode(customThemes, forKey: .customThemes) }
         if case .custom(let id) = themeSelection { try values.encode(id, forKey: .selectedCustomThemeID) }
     }
@@ -800,6 +944,18 @@ public struct ApplicationSettings: Codable, Equatable, Sendable {
             }
             result.keyboard.automaticStandardFunctionKeys = value
             changedKey = .automaticFunctionKeys
+        case .setShowFunctionBar(let value):
+            guard result.panels.showFunctionBar != value else {
+                return SettingsChange(settings: self, revision: revision, changedKeys: [])
+            }
+            result.panels.showFunctionBar = value
+            changedKey = .panels
+        case .setShowCommandLine(let value):
+            guard result.panels.showCommandLine != value else {
+                return SettingsChange(settings: self, revision: revision, changedKeys: [])
+            }
+            result.panels.showCommandLine = value
+            changedKey = .panels
         }
         guard result != self else { return SettingsChange(settings: self, revision: revision, changedKeys: []) }
         return SettingsChange(settings: result, revision: SettingsRevision(revision.rawValue + 1), changedKeys: [changedKey])
@@ -814,6 +970,8 @@ public enum SettingsMutation: Sendable {
     case setBindings([CommandID: [KeyBinding]])
     case setWorkspaceTheme(WorkspaceTheme)
     case setAutomaticStandardFunctionKeys(Bool)
+    case setShowFunctionBar(Bool)
+    case setShowCommandLine(Bool)
 }
 
 public enum SettingsChangedKey: String, Hashable, Sendable {
@@ -833,6 +991,7 @@ public enum SettingsChangedKey: String, Hashable, Sendable {
     case remote
     case logging
     case automation
+    case updates
 }
 
 public struct SettingsRevision: RawRepresentable, Codable, Equatable, Sendable {

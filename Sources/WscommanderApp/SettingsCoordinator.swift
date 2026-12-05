@@ -44,7 +44,22 @@ final class SettingsCoordinator {
 
     private let store: SettingsStore
     private(set) var settings: ApplicationSettings = .default
+    private var previewPanelSettings: PanelSettings?
     private(set) var revision = SettingsRevision(0)
+
+    var effectivePanels: PanelSettings { previewPanelSettings ?? settings.panels }
+
+    func setPreviewPanels(_ panels: PanelSettings?) {
+        guard previewPanelSettings != panels else { return }
+        previewPanelSettings = panels
+        var snapshot = settings
+        snapshot.panels = panels ?? settings.panels
+        NotificationCenter.default.post(
+            name: Self.didChangeNotification,
+            object: self,
+            userInfo: ["settings": snapshot, "revision": revision, "changedKeys": Set<SettingsChangedKey>([.panels, .workspaceTheme])]
+        )
+    }
     private(set) var loadDiagnostic: String?
     var onPersistenceError: ((Error) -> Void)?
     private(set) var persistenceBlocked = false
@@ -124,6 +139,7 @@ final class SettingsCoordinator {
         guard !persistenceBlocked else { throw SettingsCoordinatorError.persistenceBlocked }
         guard !change.changedKeys.isEmpty else { return change }
         try store.save(change.settings)
+        previewPanelSettings = nil
         settings = change.settings
         revision = change.revision
         NotificationCenter.default.post(

@@ -4,6 +4,8 @@
 
 ## Technical Guides
 
+- [MCP Server Setup & 30-Tool Parameter Reference](/docs/mcp-server.md): Step-by-step setup for Claude Code, Claude Desktop, and Codex, security model, typed path schema, and full parameter table
+- [Total Commander Alternatives for Mac (Free vs. Paid)](/compare/total-commander-alternatives-mac.md): Side-by-side comparison vs. Commander One, ForkLift 4, Nimble Commander, and Double Commander plus F5/F6 cheatsheet
 - [WS Commander API & Documentation](/docs.md): Installation, SHA-256 checksum verification, `wsc` CLI & `wsc guard`, public REST endpoints, versioning, rate limits, and RFC 9457 error handling
 - [Developer Portal & Zero-Auth Sandbox](/developers.md): Copy-paste `curl` commands for `/api/v1/*`, `/ask`, and `/api/mcp`
 - [MCP Server Guide (Remote Docs + Local 30-Tool Bridge)](/mcp.md): Full tool catalog (`14` read-only, `7` view-only, `9` file-changing) and Claude/Codex setup configs

@@ -126,7 +126,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommanderUtilityMenus.swift", "HotlistControllers.swift", "NetworkConnectionWindowController.swift",
             "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift", "CommandLineBarViewController.swift",
             "UserCommandBarViewController.swift", "ExternalOpenHandling.swift", "TextEditorWindowController.swift",
-            "AutomationSettingsViewController.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "WorkspaceTheme.swift"
+            "AutomationSettingsViewController.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "UpdateWindowController.swift", "WorkspaceTheme.swift", "FontPickerControl.swift"
         ]
         let patterns = [
             #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,
@@ -238,7 +238,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "PaneDragDropAdapter.swift", "PaneLocationMenuAdapter.swift", "PaneQuickLookPreviewAdapter.swift",
             "PaneTabStripAdapter.swift", "PaneVolumeStatusAdapter.swift", "PaneMetadataLoader.swift",
             "CommanderTableView.swift", "OperationPresentationCoordinator.swift", "PaneContextMenuController.swift", "TextEditorWindowController.swift",
-            "TransferDestinationSheet.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "WorkspaceTheme.swift"
+            "TransferDestinationSheet.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "UpdateWindowController.swift", "WorkspaceTheme.swift", "FontPickerControl.swift"
         ]
         let coreFiles = [
             "ArchiveFormat.swift", "ArchiveBackend.swift", "ExternalArchiveBackend.swift",
