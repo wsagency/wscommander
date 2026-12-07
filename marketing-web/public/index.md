@@ -7,12 +7,12 @@ last-updated: 2026-12-07
 
 # WS Commander
 
-> **WS Commander** (`v1.0.13 Beta`, build `14`) is the free (`$0 USD`), MIT-licensed, zero-dependency Swift 5 and AppKit dual-pane macOS file manager matching ForkLift 4, Commander One, Nimble Commander, and Double Commander on `F3`–`F8` workflows — while uniquely pairing Darwin `clonefile`/`fcopyfile` speed with a built-in 30-tool local MCP server (`wsc mcp`) over a `0600` Unix socket for AI agents.
+> **WS Commander** (`v1.0.14 Beta`, build `15`) is the free (`$0 USD`), MIT-licensed, zero-dependency Swift 5 and AppKit dual-pane macOS file manager matching ForkLift 4, Commander One, Nimble Commander, and Double Commander on `F3`–`F8` workflows — while uniquely pairing Darwin `clonefile`/`fcopyfile` speed with a built-in 30-tool local MCP server (`wsc mcp`) over a `0600` Unix socket for AI agents.
 
 ## Quick Facts
 
-- **Download:** [WS-Commander-1.0.13-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.13/WS-Commander-1.0.13-universal-notarized.zip)
-- **SHA-256:** `ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3`
+- **Download:** [WS-Commander-1.0.14-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.14/WS-Commander-1.0.14-universal-notarized.zip)
+- **SHA-256:** `eafd3a0466d85e255d3449a027b835d9d8ba9ad99a5b4f6496018abfeb03b076`
 - **Source & Organization:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) ([`@wsagency`](https://github.com/wsagency))
 - **Creator & Publisher:** Kristijan Lukačin (`@klukacin`) · WEB solutions Ltd (WS Agency), Zagreb, Croatia
 - **License & Price:** MIT Open Source · `$0 USD` forever

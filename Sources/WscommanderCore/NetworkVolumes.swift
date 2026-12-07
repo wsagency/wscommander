@@ -136,6 +136,33 @@ public struct NetworkVolumeInfo: Equatable, Sendable {
             return nil
         }
     }
+
+    public static func formatLocationToolTip(
+        path: String,
+        serverLabel: String? = nil,
+        serverURL: String? = nil
+    ) -> String {
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedLabel = serverLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = (trimmedLabel?.isEmpty == false) ? trimmedLabel : nil
+        let trimmedURL = serverURL?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = (trimmedURL?.isEmpty == false && trimmedURL != trimmedPath) ? trimmedURL : nil
+
+        let detailLine: String?
+        switch (label, url) {
+        case (let label?, let url?):
+            detailLine = "\(label) — \(url)"
+        case (let label?, nil):
+            detailLine = label == trimmedPath ? nil : label
+        case (nil, let url?):
+            detailLine = url
+        case (nil, nil):
+            detailLine = nil
+        }
+
+        guard let detailLine else { return trimmedPath }
+        return trimmedPath.isEmpty ? detailLine : "\(trimmedPath)\n\(detailLine)"
+    }
 }
 
 public struct MountedVolume: Sendable {
@@ -472,6 +499,18 @@ public actor NetworkVolumeMounter {
     }
 }
 
+public struct ResolvedLocationServerMetadata: Equatable, Sendable {
+    public let badge: String?
+    public let serverHost: String?
+    public let serverURL: String?
+
+    public init(badge: String?, serverHost: String?, serverURL: String?) {
+        self.badge = badge
+        self.serverHost = serverHost
+        self.serverURL = serverURL
+    }
+}
+
 public struct CachedNetworkVolumeHost: Codable, Equatable, Sendable {
     public let serverHost: String?
     public let protocolName: String?
@@ -551,6 +590,47 @@ public struct NetworkVolumeHostCache: Sendable {
         return entries.lazy.filter { key, _ in
             key != "/" && (path == key || path.hasPrefix(key + "/"))
         }.max { $0.key.count < $1.key.count }?.value
+    }
+
+    public func resolveLocalMetadata(
+        for url: URL,
+        volumes: [MountedVolume],
+        localHost: String
+    ) -> ResolvedLocationServerMetadata {
+        let standardized = url.standardizedFileURL
+        if let volume = MountedVolume.containing(standardized, among: volumes) {
+            if !volume.isLocal {
+                return ResolvedLocationServerMetadata(
+                    badge: volume.displayServerBadge,
+                    serverHost: volume.serverHost,
+                    serverURL: volume.networkVolume?.serverURL?.absoluteString
+                )
+            }
+            if volume.url.standardizedFileURL.path == "/",
+               standardized.path.hasPrefix("/Volumes/"),
+               standardized.path != "/Volumes" {
+                if let cached = cachedHost(for: standardized) {
+                    return ResolvedLocationServerMetadata(
+                        badge: cached.displayServerBadge,
+                        serverHost: cached.serverHost,
+                        serverURL: cached.serverURLString
+                    )
+                }
+                return ResolvedLocationServerMetadata(badge: nil, serverHost: nil, serverURL: nil)
+            }
+            return ResolvedLocationServerMetadata(badge: localHost, serverHost: localHost, serverURL: nil)
+        }
+        if let cached = cachedHost(for: standardized) {
+            return ResolvedLocationServerMetadata(
+                badge: cached.displayServerBadge,
+                serverHost: cached.serverHost,
+                serverURL: cached.serverURLString
+            )
+        }
+        if standardized.path.hasPrefix("/Volumes/"), standardized.path != "/Volumes" {
+            return ResolvedLocationServerMetadata(badge: nil, serverHost: nil, serverURL: nil)
+        }
+        return ResolvedLocationServerMetadata(badge: localHost, serverHost: localHost, serverURL: nil)
     }
 
     private func inferredProtocolName(from volume: MountedVolume) -> String? {

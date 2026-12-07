@@ -57,8 +57,8 @@ Use Streamable HTTP (`POST https://wscommander.com/api/mcp`) for zero-auth docum
 
 ## 4. Installing & Wiring Local Desktop `wsc mcp` on macOS
 
-1. Download `https://github.com/wsagency/wscommander/releases/download/v1.0.13/WS-Commander-1.0.13-universal-notarized.zip`.
-2. Verify SHA-256 equals `ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3`.
+1. Download `https://github.com/wsagency/wscommander/releases/download/v1.0.14/WS-Commander-1.0.14-universal-notarized.zip`.
+2. Verify SHA-256 equals `eafd3a0466d85e255d3449a027b835d9d8ba9ad99a5b4f6496018abfeb03b076`.
 3. Install `WS Commander.app` into `/Applications` and ask the user to enable **Settings -> Automation -> Enable local automation API**.
 4. Register the stdio bridge and optionally install `wsc guard` rules so agents cannot bypass `wsc mcp` with raw `rm`/`mv`/`cp`/`scp`/`sftp`/`rsync`:
 

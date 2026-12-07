@@ -115,8 +115,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             backend: functionKeyModeBackend,
             isEnabled: settingsCoordinator.settings.keyboard.automaticStandardFunctionKeys
         )
-        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(workspaceDidWake(_:)),
-                                                          name: NSWorkspace.didWakeNotification, object: nil)
+        NetworkVolumeHostCache().record(volumes: NetworkVolumeMounter.mountedVolumes())
+        let workspaceNotifications = NSWorkspace.shared.notificationCenter
+        workspaceNotifications.addObserver(self, selector: #selector(workspaceDidWake(_:)),
+                                           name: NSWorkspace.didWakeNotification, object: nil)
+        workspaceNotifications.addObserver(self, selector: #selector(workspaceDidMountVolume(_:)),
+                                           name: NSWorkspace.didMountNotification, object: nil)
         appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
             Task { @MainActor [weak self] in self?.applyApplicationIcon() }
         }
@@ -328,12 +332,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     @objc private func workspaceDidWake(_ notification: Notification) {
         functionKeyModeController?.systemDidWake()
     }
+    @objc private func workspaceDidMountVolume(_ notification: Notification) {
+        NetworkVolumeHostCache().record(volumes: NetworkVolumeMounter.mountedVolumes())
+    }
     func applicationWillTerminate(_ notification: Notification) {
         automaticUpdateCheckTask?.cancel()
         automaticUpdateCheckTask = nil
         functionKeyModeController?.applicationWillTerminate()
         appearanceObservation = nil
-        NSWorkspace.shared.notificationCenter.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
+        let workspaceNotifications = NSWorkspace.shared.notificationCenter
+        workspaceNotifications.removeObserver(self, name: NSWorkspace.didWakeNotification, object: nil)
+        workspaceNotifications.removeObserver(self, name: NSWorkspace.didMountNotification, object: nil)
         closeNetworkWindows()
         automationController?.stop()
         removeInspectorStaging()

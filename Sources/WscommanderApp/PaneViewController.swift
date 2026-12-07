@@ -41,6 +41,18 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var recursiveSizeTask: Task<Void, Never>?
     private var recursiveSizes: [PaneEntryID: Int64] = [:]
     private var displayedRecursiveSizes: [PaneEntryID: Int64] = [:]
+    private var calculatingRecursiveSizeIDs: Set<PaneEntryID> = []
+    private var displayedCalculatingRecursiveSizeIDs: Set<PaneEntryID> = []
+    private var recursiveSizeProgress: [PaneEntryID: Int64] = [:]
+    var isCalculatingRecursiveSizes: Bool { !calculatingRecursiveSizeIDs.isEmpty }
+    var recursiveSizeMeasurer: @Sendable (URL, () -> Bool, @escaping @Sendable (Int64) -> Void) -> Int64? = { url, isCancelled, onProgress in
+        DirectorySizeCalculator.recursiveSize(
+            of: url,
+            isCancelled: isCancelled,
+            progressIntervalNanoseconds: 150_000_000,
+            onProgress: onProgress
+        )
+    }
     private var metadataLoader: PaneMetadataLoader!
     private var selectionModel = PaneSelectionModel()
     private var selectedIDs: Set<PaneEntryID> {
@@ -236,6 +248,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         tabStripAdapter = PaneTabStripAdapter(paneID: paneID)
         branchViewAdapter.onStart = { [weak self] in
             guard let self else { return }
+            self.cancelRecursiveSizeCalculation(notifyStatus: false)
+            self.recursiveSizes.removeAll()
+            self.displayedRecursiveSizes.removeAll()
             listingError = nil
             displayedLocation = nil
             sourceEntries = []
@@ -350,6 +365,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         collectionPresentation.onContextMenu = { [weak self] row in self?.contextMenu(forRow: row) }
         contextMenuController.onStatus = { [weak self] in self?.setStatus($0) }
         collectionPresentation.onForwardKey = { [weak self] event in self?.table.keyDown(with: event) }
+        collectionPresentation.onForwardKeyUp = { [weak self] event in self?.table.keyUp(with: event) }
         collectionPresentation.onThumbnailSizeChanged = { [weak self] in self?.updatePresentation() }
         tabs.restoreRecentLocations(recents)
         listingModel = PaneListingModel(navigation: tabs.activeNavigation)
@@ -464,7 +480,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         return PanePresentationSnapshot(paneID: paneID, location: navigation.location,
                                         entries: visibleEntries, selectedIDs: selectedIDs,
                                         cursorID: selectionModel.cursorID,
-                                        recursiveSizes: recursiveSizes, branchPaths: branchViewAdapter.paths,
+                                        recursiveSizes: recursiveSizes,
+                                        calculatingRecursiveSizeIDs: calculatingRecursiveSizeIDs,
+                                        recursiveSizeProgress: recursiveSizeProgress,
+                                        branchPaths: branchViewAdapter.paths,
                                         cutEntryIDs: cutEntryIDs, settings: panelSettings,
                                         mode: tabs.activeViewMode,
                                         isBranchView: branchViewAdapter.isActive,
@@ -1182,6 +1201,56 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         else { showQuickLook() }
     }
 
+    func cancelRecursiveSizeCalculation(notifyStatus: Bool = false) {
+        recursiveSizeRequest = UUID()
+        recursiveSizeTask?.cancel()
+        recursiveSizeTask = nil
+        let cleared = calculatingRecursiveSizeIDs
+        calculatingRecursiveSizeIDs.removeAll()
+        displayedCalculatingRecursiveSizeIDs.removeAll()
+        recursiveSizeProgress.removeAll()
+        if !cleared.isEmpty, !usesCollectionPresentation {
+            fullPresentation.updateRecursiveSizeProgress(
+                recursiveSizes: recursiveSizes,
+                calculatingIDs: [],
+                progress: [:],
+                affectedIDs: cleared
+            )
+        }
+        if notifyStatus {
+            displayStatus(String(localized: "Folder size calculation cancelled."))
+        } else {
+            updateStatus()
+        }
+    }
+
+    private func handleRecursiveSizeProgress(entryID: PaneEntryID, bytes: Int64, request: UUID) {
+        guard !Task.isCancelled,
+              request == recursiveSizeRequest,
+              calculatingRecursiveSizeIDs.contains(entryID) else { return }
+        recursiveSizeProgress[entryID] = bytes
+        if !usesCollectionPresentation {
+            fullPresentation.updateRecursiveSizeProgress(
+                recursiveSizes: recursiveSizes,
+                calculatingIDs: calculatingRecursiveSizeIDs,
+                progress: recursiveSizeProgress,
+                affectedIDs: [entryID]
+            )
+        }
+    }
+
+    private nonisolated static func measureRecursiveSize(
+        target: LocalDirectoryTarget,
+        measurer: @escaping @Sendable (URL, () -> Bool, @escaping @Sendable (Int64) -> Void) -> Int64?,
+        onProgress: @escaping @Sendable (Int64) -> Void
+    ) async -> (PaneEntryID, Int64?) {
+        let worker = Task.detached(priority: .userInitiated) {
+            measurer(target.url, { Task.isCancelled }, onProgress)
+        }
+        let size = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
+        return (target.entry.id, size)
+    }
+
     private func calculateRecursiveSizes(of entries: [PaneEntry]) {
         let targets = DirectorySizeCalculator.localDirectoryTargets(in: entries)
         guard !targets.isEmpty else {
@@ -1191,26 +1260,91 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         recursiveSizeTask?.cancel()
         let request = UUID()
         recursiveSizeRequest = request
-        if targets.count == 1 {
-            setStatus(String(localized: "Calculating size of \(targets[0].entry.name)…"))
-        } else {
-            setStatus(String(localized: "Calculating size of \(targets.count) folders…"))
+        let targetIDs = Set(targets.map(\.entry.id))
+        for id in targetIDs {
+            recursiveSizes.removeValue(forKey: id)
+            displayedRecursiveSizes.removeValue(forKey: id)
         }
-        recursiveSizeTask = Task { [weak self] in
+        calculatingRecursiveSizeIDs = targetIDs
+        displayedCalculatingRecursiveSizeIDs = targetIDs
+        recursiveSizeProgress.removeAll()
+        if !usesCollectionPresentation {
+            fullPresentation.updateRecursiveSizeProgress(
+                recursiveSizes: recursiveSizes,
+                calculatingIDs: calculatingRecursiveSizeIDs,
+                progress: recursiveSizeProgress,
+                affectedIDs: targetIDs
+            )
+        }
+        updateStatus()
+
+        let isNetwork = MountedVolume.containing(targets[0].url, among: NetworkVolumeMounter.mountedVolumes())?.isLocal == false
+        let maxConcurrency = min(isNetwork ? 2 : 4, targets.count)
+        let measurer = recursiveSizeMeasurer
+
+        recursiveSizeTask = Task { @MainActor [weak self] in
             var lastRefresh = Date()
-            for (index, target) in targets.enumerated() {
-                if Task.isCancelled { return }
-                let worker = Task.detached(priority: .utility) {
-                    DirectorySizeCalculator.recursiveSize(of: target.url, isCancelled: { Task.isCancelled })
+            var iterator = targets.makeIterator()
+            await withTaskGroup(of: (PaneEntryID, Int64?).self) { group in
+                let progressForTarget: (LocalDirectoryTarget) -> @Sendable (Int64) -> Void = { [weak self] target in
+                    let targetID = target.entry.id
+                    return { [weak self] bytes in
+                        Task { @MainActor [weak self] in
+                            self?.handleRecursiveSizeProgress(entryID: targetID, bytes: bytes, request: request)
+                        }
+                    }
                 }
-                let size = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
-                guard let self, !Task.isCancelled, request == self.recursiveSizeRequest, let size else { return }
-                self.recursiveSizes[target.entry.id] = size
-                let isLast = index == targets.count - 1
-                if targets.count <= 10 || isLast || Date().timeIntervalSince(lastRefresh) >= 0.15 {
-                    lastRefresh = Date()
-                    self.updateVisibleRows(origin: .ambient, showsProgress: false)
+                for _ in 0..<maxConcurrency {
+                    guard let nextTarget = iterator.next() else { break }
+                    let onProgress = progressForTarget(nextTarget)
+                    group.addTask {
+                        await Self.measureRecursiveSize(target: nextTarget, measurer: measurer, onProgress: onProgress)
+                    }
                 }
+                for await (entryID, size) in group {
+                    guard let self, !Task.isCancelled, request == self.recursiveSizeRequest else { break }
+                    self.calculatingRecursiveSizeIDs.remove(entryID)
+                    self.recursiveSizeProgress.removeValue(forKey: entryID)
+                    if let size {
+                        self.recursiveSizes[entryID] = size
+                    }
+                    let isLast = self.calculatingRecursiveSizeIDs.isEmpty
+                    if targets.count <= 10 || isLast || Date().timeIntervalSince(lastRefresh) >= 0.15 {
+                        lastRefresh = Date()
+                        self.updateVisibleRows(origin: .ambient, showsProgress: false)
+                    } else if !self.usesCollectionPresentation {
+                        self.fullPresentation.updateRecursiveSizeProgress(
+                            recursiveSizes: self.recursiveSizes,
+                            calculatingIDs: self.calculatingRecursiveSizeIDs,
+                            progress: self.recursiveSizeProgress,
+                            affectedIDs: [entryID]
+                        )
+                        self.updateStatus()
+                    }
+                    if let nextTarget = iterator.next(), !Task.isCancelled, request == self.recursiveSizeRequest {
+                        let onProgress = progressForTarget(nextTarget)
+                        group.addTask {
+                            await Self.measureRecursiveSize(target: nextTarget, measurer: measurer, onProgress: onProgress)
+                        }
+                    }
+                }
+            }
+            guard let self, request == self.recursiveSizeRequest, !Task.isCancelled else { return }
+            self.recursiveSizeTask = nil
+            if !self.calculatingRecursiveSizeIDs.isEmpty {
+                let leftover = self.calculatingRecursiveSizeIDs
+                self.calculatingRecursiveSizeIDs.removeAll()
+                self.displayedCalculatingRecursiveSizeIDs.removeAll()
+                self.recursiveSizeProgress.removeAll()
+                if !self.usesCollectionPresentation {
+                    self.fullPresentation.updateRecursiveSizeProgress(
+                        recursiveSizes: self.recursiveSizes,
+                        calculatingIDs: [],
+                        progress: [:],
+                        affectedIDs: leftover
+                    )
+                }
+                self.updateStatus()
             }
         }
     }
@@ -1534,8 +1668,21 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 return moveThumbnailCursor(direction, modifiers: extending ? [.shift] : [])
             }
             return false
+        case 53:
+            guard event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
+                  isCalculatingRecursiveSizes else { return false }
+            cancelRecursiveSizeCalculation(notifyStatus: true)
+            return true
         default: return false
         }
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if isCalculatingRecursiveSizes {
+            cancelRecursiveSizeCalculation(notifyStatus: true)
+            return
+        }
+        super.cancelOperation(sender)
     }
 
     @objc private func filterChanged(_ sender: Any?) { updateVisibleRows() }
@@ -1847,6 +1994,9 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             filterChanged(nil)
         }
         listingModel.setNavigation(tabs.activeNavigation)
+        cancelRecursiveSizeCalculation(notifyStatus: false)
+        recursiveSizes.removeAll()
+        displayedRecursiveSizes.removeAll()
         generation = UUID()
         restoreNotice = nil
         promptRemoteOnListing = true
@@ -1947,9 +2097,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             && origin == .ambient
             && visibleEntries == previousEntries
             && displayedRecursiveSizes == recursiveSizes
+            && displayedCalculatingRecursiveSizeIDs == calculatingRecursiveSizeIDs
             && pendingSelection == nil
         displayedLocation = branchViewAdapter.isActive ? nil : navigation.location
         displayedRecursiveSizes = recursiveSizes
+        displayedCalculatingRecursiveSizeIDs = calculatingRecursiveSizeIDs
         if entriesUnchanged {
             updateStatus()
             publishCommittedListingIfReady()
@@ -2047,7 +2199,17 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
         let filter = showOnlySelected ? String(localized: " · Showing selected only") : ""
         let notice = restoreNotice.map { String.localizedStringWithFormat(String(localized: " · Saved location unavailable: %1$@"), $0) } ?? ""
-        let message = "\(body)\(capacity)\(suffix)\(filter)\(notice)"
+        let calculating: String
+        if calculatingRecursiveSizeIDs.isEmpty {
+            calculating = ""
+        } else if calculatingRecursiveSizeIDs.count == 1,
+                  let targetID = calculatingRecursiveSizeIDs.first,
+                  let targetName = visibleEntries.first(where: { $0.id == targetID })?.name {
+            calculating = String(localized: " · Calculating size of \(targetName)… (Esc to cancel)")
+        } else {
+            calculating = String(localized: " · Calculating size of \(calculatingRecursiveSizeIDs.count) folders… (Esc to cancel)")
+        }
+        let message = "\(body)\(capacity)\(suffix)\(filter)\(notice)\(calculating)"
         return watcherWarning.map {
             String.localizedStringWithFormat(String(localized: "%1$@ · Watching unavailable: %2$@"), message, $0)
         } ?? message
@@ -2167,6 +2329,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                                    recentLocations: navigation.recentLocations,
                                    sizeFormat: panelSettings.sizeFormat,
                                    displayString: { router.displayString(for: $0) })
+        pathField.toolTip = locationMenuAdapter.currentLocationToolTip
     }
     private func displayedPath(for location: PaneLocation) -> String {
         guard case .local(let url) = location else { return router.displayString(for: location) }
@@ -2181,8 +2344,22 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private func updateTabStrip() {
         guard isViewLoaded else { return }
         let router = self.router
-        tabStripAdapter.render(navigations: tabs.navigations, activeIndex: tabs.activeIndex,
-                               displayString: { router.displayString(for: $0) })
+        let browsableVolumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
+        let localHost = NetworkVolumeMounter.localHostDisplayName()
+        let locationMenu = self.locationMenuAdapter
+        tabStripAdapter.render(
+            navigations: tabs.navigations,
+            activeIndex: tabs.activeIndex,
+            displayString: { router.displayString(for: $0) },
+            toolTip: { location in
+                locationMenu?.locationToolTip(
+                    for: location,
+                    displayString: { router.displayString(for: $0) },
+                    volumes: browsableVolumes,
+                    localHost: localHost
+                ) ?? router.displayString(for: location)
+            }
+        )
         tabStripAdapter.view.isHidden = tabs.navigations.count < 2
         if !tabStripAdapter.view.isHidden {
             activateWidthConstraint(tabStripWidthConstraint, for: tabStripAdapter.view)
@@ -2269,13 +2446,17 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         visibleRowsTask = nil
         visibleRowsRequestID = UUID()
         listingTask?.cancel()
-        recursiveSizeRequest = UUID()
-        recursiveSizeTask?.cancel()
-        recursiveSizeTask = nil
         let listingRequest = plan.map { listingModel.begin($0, selecting: selectionName) }
             ?? listingModel.beginRefresh(selecting: selectionName)
         self.listingRequest = listingRequest
         let isNavigation = listingRequest.destination != navigation.location
+        if isNavigation || origin == .user {
+            cancelRecursiveSizeCalculation(notifyStatus: false)
+            if isNavigation {
+                recursiveSizes.removeAll()
+                displayedRecursiveSizes.removeAll()
+            }
+        }
         let tabID = tabs.activeID
         let isRestore = restoreTracker.beginLoad(tab: tabID, destination: listingRequest.destination, isReload: plan == nil)
         if isNavigation, !isRestore { restoreNotice = nil }

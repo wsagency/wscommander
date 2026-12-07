@@ -42,11 +42,17 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
     private func rebuild(_ menu: NSMenu) {
         guard let commandDispatcher else { return }
         menu.removeAllItems()
+        let allVolumes = NetworkVolumeMounter.mountedVolumes()
+        let hostCache = NetworkVolumeHostCache()
+        hostCache.record(volumes: allVolumes)
+        let browsableVolumes = allVolumes.filter(\.isBrowsable)
+        let localHost = NetworkVolumeMounter.localHostDisplayName()
         var groups: [String: [DirectoryHotlistEntry]] = [:]
         var groupOrder: [String] = []
         for entry in hotlist.entries {
+            let entryToolTip = toolTip(for: entry.path, volumes: browsableVolumes, localHost: localHost, hostCache: hostCache)
             guard let name = entry.group?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
-                menu.addItem(item(for: entry, dispatcher: commandDispatcher))
+                menu.addItem(item(for: entry, toolTip: entryToolTip, dispatcher: commandDispatcher))
                 continue
             }
             if groups[name] == nil { groupOrder.append(name); groups[name] = [] }
@@ -56,7 +62,8 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
             let groupItem = NSMenuItem(title: group, action: nil, keyEquivalent: "")
             let submenu = NSMenu(title: group)
             for entry in groups[group] ?? [] {
-                submenu.addItem(item(for: entry, dispatcher: commandDispatcher))
+                let entryToolTip = toolTip(for: entry.path, volumes: browsableVolumes, localHost: localHost, hostCache: hostCache)
+                submenu.addItem(item(for: entry, toolTip: entryToolTip, dispatcher: commandDispatcher))
             }
             groupItem.submenu = submenu
             menu.addItem(groupItem)
@@ -69,12 +76,29 @@ public final class HotlistMenuController: NSObject, NSMenuDelegate {
                                  dispatcher: commandDispatcher))
     }
 
-    private func item(for entry: DirectoryHotlistEntry, dispatcher: CommandDispatcher) -> NSMenuItem {
+    private func toolTip(
+        for path: String,
+        volumes: [MountedVolume],
+        localHost: String,
+        hostCache: NetworkVolumeHostCache
+    ) -> String {
+        if let url = URL(string: path), let scheme = url.scheme, !scheme.isEmpty, scheme != "file" {
+            let host = NetworkVolumeMounter.normalizedHostName(url.host) ?? url.host
+            let proto = scheme.uppercased()
+            let badge = NetworkVolumeInfo.formatServerBadge(host: host, protocolName: proto)
+            return NetworkVolumeInfo.formatLocationToolTip(path: path, serverLabel: badge)
+        }
+        let fileURL = URL(fileURLWithPath: path)
+        let meta = hostCache.resolveLocalMetadata(for: fileURL, volumes: volumes, localHost: localHost)
+        return NetworkVolumeInfo.formatLocationToolTip(path: path, serverLabel: meta.badge, serverURL: meta.serverURL)
+    }
+
+    private func item(for entry: DirectoryHotlistEntry, toolTip: String, dispatcher: CommandDispatcher) -> NSMenuItem {
         let title = entry.shortcutIndex.map { "\($0).  \(entry.name)" } ?? entry.name
         let item = NSMenuItem(title: title, action: #selector(CommandDispatcher.dispatchMenuItem(_:)), keyEquivalent: "")
         item.target = dispatcher
         item.representedObject = CommandMenuInvocation(commandID: "navigation.hotlistEntry", payload: entry.path)
-        item.toolTip = entry.path
+        item.toolTip = toolTip
         if let index = entry.shortcutIndex, (1...9).contains(index) {
             let binding = KeyBinding(key: .character(String(index)), modifiers: [.control], scope: .application)
             if let shortcut = AppKitKeyBindingAdapter.menuEquivalent(for: binding) {

@@ -6,7 +6,7 @@
       "type": "skill-md",
       "description": "Install, verify, enforce wsc guard rules, and drive WS Commander on macOS using its notarized Universal Binary release, wsc CLI, public Docs MCP, and local 30-tool wsc mcp server.",
       "url": "/.well-known/agent-skills/wscommander/SKILL.md",
-      "digest": "sha256:fd0e5ec3d5d744210d8a822678ae306f94d652e9d06bd3212128bc91124862ad"
+      "digest": "sha256:0d0879bd2bf24d900b131f04691063a9cb0c6e6cac3b554b5d2f1664605be3cf"
     }
   ]
 }

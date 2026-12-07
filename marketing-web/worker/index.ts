@@ -682,7 +682,7 @@ const MCP_RESOURCES = [
     uri: 'wsc://docs/overview',
     name: 'WS Commander Docs Overview',
     title: 'WS Commander Documentation & MCP Guide',
-    description: 'Markdown summary of WS Commander v1.0.13 Beta, benchmarks, SHA-256 verification, and 30 local MCP tools.',
+    description: 'Markdown summary of WS Commander v1.0.14 Beta, benchmarks, SHA-256 verification, and 30 local MCP tools.',
     mimeType: 'text/markdown',
   },
   {

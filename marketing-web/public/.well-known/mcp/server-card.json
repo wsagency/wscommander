@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
   "name": "com.wscommander/docs",
   "title": "WS Commander Docs",
-  "version": "1.0.13",
+  "version": "1.0.14",
   "description": "Search WS Commander docs, benchmarks, latest release SHA-256, and MCP setup guides.",
   "websiteUrl": "https://wscommander.com/mcp",
   "icons": [

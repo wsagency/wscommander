@@ -43,6 +43,34 @@ final class DirectorySizeCalculatorTests: XCTestCase {
             checks += 1
             return checks > 1
         }))
+
+        // SFTP/local edge case: symlink to a large file must not contribute bytes, and live progress reports monotonically.
+        let outsideFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-outside-\(UUID().uuidString).bin")
+        try Data(repeating: 0x43, count: 999).write(to: outsideFile)
+        defer { try? FileManager.default.removeItem(at: outsideFile) }
+        try FileManager.default.createSymbolicLink(
+            at: root.appendingPathComponent("file-link.bin"),
+            withDestinationURL: outsideFile
+        )
+
+        var reported: [Int64] = []
+        let totalWithFileLink = DirectorySizeCalculator.recursiveSize(
+            of: root,
+            progressIntervalNanoseconds: 0,
+            onProgress: { reported.append($0) }
+        )
+        XCTAssertEqual(totalWithFileLink, 425)
+        XCTAssertFalse(reported.isEmpty)
+        XCTAssertEqual(reported.last, 425)
+        XCTAssertEqual(reported, reported.sorted())
+
+        // Unreadable subdirectory should not prevent counting accessible sibling files.
+        let locked = root.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
+        XCTAssertEqual(DirectorySizeCalculator.recursiveSize(of: root), 425)
     }
 
     func testPaneEntryStatisticsSumsMixedFilesAndMultipleCalculatedFolderSizes() {

@@ -58,7 +58,8 @@ final class PaneTabStripAdapter: NSObject {
     }
 
     func render(navigations: [PaneNavigation], activeIndex: Int,
-                displayString: (PaneLocation) -> String) {
+                displayString: (PaneLocation) -> String,
+                toolTip: ((PaneLocation) -> String)? = nil) {
         self.activeIndex = activeIndex
         for button in tabButtons {
             tabStrip.removeArrangedSubview(button)
@@ -67,6 +68,7 @@ final class PaneTabStripAdapter: NSObject {
         tabButtons.removeAll(keepingCapacity: true)
         for (index, navigation) in navigations.enumerated() {
             let path = displayString(navigation.location)
+            let resolvedToolTip = toolTip?(navigation.location) ?? path
             let button = PaneTabButton(title: navigation.location.displayTitle,
                                        target: self, action: #selector(selectTab(_:)))
             button.tag = index
@@ -83,8 +85,8 @@ final class PaneTabStripAdapter: NSObject {
                 String(localized: "Tab %1$lld: %2$@"), Int64(index + 1), path
             ))
             button.setAccessibilityValue(String(localized: index == activeIndex ? "Selected" : "Not selected"))
-            button.setAccessibilityHelp(path)
-            button.toolTip = path
+            button.setAccessibilityHelp(resolvedToolTip)
+            button.toolTip = resolvedToolTip
             tabStrip.insertArrangedSubview(button, at: index)
             tabButtons.append(button)
         }

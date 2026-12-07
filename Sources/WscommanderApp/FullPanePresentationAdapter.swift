@@ -9,7 +9,9 @@ struct PanePresentationSnapshot {
     let entries: [PaneEntry]
     var selectedIDs: Set<PaneEntryID>
     var cursorID: PaneEntryID?
-    let recursiveSizes: [PaneEntryID: Int64]
+    var recursiveSizes: [PaneEntryID: Int64]
+    var calculatingRecursiveSizeIDs: Set<PaneEntryID> = []
+    var recursiveSizeProgress: [PaneEntryID: Int64] = [:]
     let branchPaths: [PaneEntryID: String]
     let cutEntryIDs: Set<PaneEntryID>
     let settings: PanelSettings
@@ -135,6 +137,27 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
                 ))
             }
         }
+    }
+
+    func updateRecursiveSizeProgress(
+        recursiveSizes: [PaneEntryID: Int64],
+        calculatingIDs: Set<PaneEntryID>,
+        progress: [PaneEntryID: Int64],
+        affectedIDs: Set<PaneEntryID>
+    ) {
+        guard var current = snapshot else { return }
+        current.recursiveSizes = recursiveSizes
+        current.calculatingRecursiveSizeIDs = calculatingIDs
+        current.recursiveSizeProgress = progress
+        snapshot = current
+        guard !affectedIDs.isEmpty,
+              let sizeColumn = tableView.tableColumns.firstIndex(where: { $0.identifier.rawValue == "size" }) else { return }
+        var rows = IndexSet()
+        for (index, entry) in current.entries.enumerated() where affectedIDs.contains(entry.id) {
+            rows.insert(index)
+        }
+        guard !rows.isEmpty else { return }
+        tableView.reloadData(forRowIndexes: rows, columnIndexes: IndexSet(integer: sizeColumn))
     }
 
     func render(_ snapshot: PanePresentationSnapshot) {
@@ -454,30 +477,39 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
         guard let snapshot, snapshot.entries.indices.contains(row) else { return nil }
         let entry = snapshot.entries[row]
         let columnID = tableColumn?.identifier ?? NSUserInterfaceItemIdentifier("name")
-        let cell = tableView.makeView(withIdentifier: columnID, owner: self) as? NSTableCellView ?? {
-            let result = NSTableCellView()
-            let image = NSImageView()
-            image.translatesAutoresizingMaskIntoConstraints = false
-            image.imageScaling = .scaleProportionallyDown
-            let text = NSTextField(labelWithString: "")
-            text.lineBreakMode = .byTruncatingMiddle
-            text.translatesAutoresizingMaskIntoConstraints = false
-            result.addSubview(image)
-            result.addSubview(text)
-            result.imageView = image
-            result.textField = text
-            NSLayoutConstraint.activate([
-                image.leadingAnchor.constraint(equalTo: result.leadingAnchor, constant: columnID.rawValue == "name" ? 14 : 3),
-                image.centerYAnchor.constraint(equalTo: result.centerYAnchor),
-                image.widthAnchor.constraint(equalToConstant: 16),
-                image.heightAnchor.constraint(equalToConstant: 16),
-                text.leadingAnchor.constraint(equalTo: columnID.rawValue == "name" ? image.trailingAnchor : result.leadingAnchor, constant: 4),
-                text.trailingAnchor.constraint(equalTo: result.trailingAnchor, constant: -4),
-                text.centerYAnchor.constraint(equalTo: result.centerYAnchor)
-            ])
-            result.identifier = columnID
-            return result
-        }()
+        let cell: NSTableCellView
+        if columnID.rawValue == "size" {
+            cell = (tableView.makeView(withIdentifier: columnID, owner: self) as? SizeTableCellView) ?? {
+                let result = SizeTableCellView()
+                result.identifier = columnID
+                return result
+            }()
+        } else {
+            cell = tableView.makeView(withIdentifier: columnID, owner: self) as? NSTableCellView ?? {
+                let result = NSTableCellView()
+                let image = NSImageView()
+                image.translatesAutoresizingMaskIntoConstraints = false
+                image.imageScaling = .scaleProportionallyDown
+                let text = NSTextField(labelWithString: "")
+                text.lineBreakMode = .byTruncatingMiddle
+                text.translatesAutoresizingMaskIntoConstraints = false
+                result.addSubview(image)
+                result.addSubview(text)
+                result.imageView = image
+                result.textField = text
+                NSLayoutConstraint.activate([
+                    image.leadingAnchor.constraint(equalTo: result.leadingAnchor, constant: columnID.rawValue == "name" ? 14 : 3),
+                    image.centerYAnchor.constraint(equalTo: result.centerYAnchor),
+                    image.widthAnchor.constraint(equalToConstant: 16),
+                    image.heightAnchor.constraint(equalToConstant: 16),
+                    text.leadingAnchor.constraint(equalTo: columnID.rawValue == "name" ? image.trailingAnchor : result.leadingAnchor, constant: 4),
+                    text.trailingAnchor.constraint(equalTo: result.trailingAnchor, constant: -4),
+                    text.centerYAnchor.constraint(equalTo: result.centerYAnchor)
+                ])
+                result.identifier = columnID
+                return result
+            }()
+        }
         switch columnID.rawValue {
         case "name":
             let displayName = entry.displayName
@@ -490,10 +522,22 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             cell.textField?.stringValue = entry.isDirectory ? "" : URL(fileURLWithPath: entry.name).pathExtension
             cell.textField?.font = regularRowFont
         case "size":
-            if let size = snapshot.recursiveSizes[entry.id] { cell.textField?.stringValue = PaneStatusModel.formatSize(size, format: snapshot.settings.sizeFormat) }
-            else if entry.isDirectory { cell.textField?.stringValue = String(localized: "Folder") }
-            else if let size = entry.size { cell.textField?.stringValue = PaneStatusModel.formatSize(Int64(clamping: size), format: snapshot.settings.sizeFormat) }
-            else { cell.textField?.stringValue = String(localized: "Unknown") }
+            let isCalculating = snapshot.calculatingRecursiveSizeIDs.contains(entry.id)
+            if isCalculating {
+                if let partial = snapshot.recursiveSizeProgress[entry.id], partial > 0 {
+                    cell.textField?.stringValue = PaneStatusModel.formatSize(partial, format: snapshot.settings.sizeFormat) + "…"
+                } else {
+                    cell.textField?.stringValue = String(localized: "Calculating…")
+                }
+                cell.toolTip = String(localized: "Calculating folder size… Press Esc to cancel")
+            } else {
+                cell.toolTip = nil
+                if let size = snapshot.recursiveSizes[entry.id] { cell.textField?.stringValue = PaneStatusModel.formatSize(size, format: snapshot.settings.sizeFormat) }
+                else if entry.isDirectory { cell.textField?.stringValue = String(localized: "Folder") }
+                else if let size = entry.size { cell.textField?.stringValue = PaneStatusModel.formatSize(Int64(clamping: size), format: snapshot.settings.sizeFormat) }
+                else { cell.textField?.stringValue = String(localized: "Unknown") }
+            }
+            (cell as? SizeTableCellView)?.setCalculating(isCalculating)
             cell.textField?.alignment = .right
             cell.textField?.font = monospacedDigitRowFont
         case "modified":
@@ -526,6 +570,8 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             cell.textField?.textColor = palette?.text?.withAlphaComponent(0.55) ?? .secondaryLabelColor
         } else if columnID.rawValue == "name", entry.isDirectory, entry.name != ".." {
             cell.textField?.textColor = palette?.folderText ?? palette?.text ?? .labelColor
+        } else if columnID.rawValue == "size", snapshot.calculatingRecursiveSizeIDs.contains(entry.id) {
+            cell.textField?.textColor = palette?.accent ?? .controlAccentColor
         } else if columnID.rawValue != "name", columnID.rawValue != "path" {
             cell.textField?.textColor = palette?.secondaryText ?? palette?.text?.withAlphaComponent(0.78) ?? .secondaryLabelColor
         } else {
@@ -698,5 +744,59 @@ private final class AppearanceAwareTableHeaderCell: NSTableHeaderCell {
         let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
         textColor = isDark ? .white : .black
         super.draw(withFrame: cellFrame, in: controlView)
+    }
+}
+
+@MainActor
+private final class SizeTableCellView: NSTableCellView {
+    private let progressIndicator = NSProgressIndicator()
+    private var textTrailingConstraint: NSLayoutConstraint!
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        let text = NSTextField(labelWithString: "")
+        text.lineBreakMode = .byTruncatingMiddle
+        text.translatesAutoresizingMaskIntoConstraints = false
+        textField = text
+        addSubview(text)
+
+        progressIndicator.style = .spinning
+        progressIndicator.controlSize = .mini
+        progressIndicator.isDisplayedWhenStopped = false
+        progressIndicator.isHidden = true
+        progressIndicator.translatesAutoresizingMaskIntoConstraints = false
+        progressIndicator.setAccessibilityElement(false)
+        addSubview(progressIndicator)
+
+        let trailing = text.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4)
+        textTrailingConstraint = trailing
+        NSLayoutConstraint.activate([
+            text.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 4),
+            trailing,
+            text.centerYAnchor.constraint(equalTo: centerYAnchor),
+            progressIndicator.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            progressIndicator.centerYAnchor.constraint(equalTo: centerYAnchor),
+            progressIndicator.widthAnchor.constraint(equalToConstant: 12),
+            progressIndicator.heightAnchor.constraint(equalToConstant: 12)
+        ])
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        setCalculating(false)
+        toolTip = nil
+    }
+
+    func setCalculating(_ calculating: Bool) {
+        textTrailingConstraint.constant = calculating ? -20 : -4
+        if calculating {
+            if progressIndicator.isHidden { progressIndicator.isHidden = false }
+            progressIndicator.startAnimation(nil)
+        } else {
+            progressIndicator.stopAnimation(nil)
+            if !progressIndicator.isHidden { progressIndicator.isHidden = true }
+        }
     }
 }

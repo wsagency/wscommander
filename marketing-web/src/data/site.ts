@@ -6,10 +6,10 @@ export const site = {
   url: 'https://wscommander.com',
   description:
     'Free, MIT-licensed native macOS dual-pane file manager built in pure Swift 5 and AppKit with Darwin syscalls, Direct SMB Copy offload, parallel transfer queue, and a built-in 30-tool MCP server.',
-  version: '1.0.13',
+  version: '1.0.14',
   stage: 'Beta',
-  versionLabel: '1.0.13 Beta',
-  build: '14',
+  versionLabel: '1.0.14 Beta',
+  build: '15',
   minMacOS: '13.0',
   repo: 'https://github.com/wsagency/wscommander',
   orgUrl: 'https://github.com/wsagency',
@@ -22,9 +22,9 @@ export const site = {
   perfResults: 'https://github.com/wsagency/wscommander/blob/main/dev-docs/performance-results.md',
   automationDoc: 'https://github.com/wsagency/wscommander/blob/main/dev-docs/automation-api.md',
   download:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.13/WS-Commander-1.0.13-universal-notarized.zip',
-  downloadFile: 'WS-Commander-1.0.13-universal-notarized.zip',
-  sha256: 'ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.14/WS-Commander-1.0.14-universal-notarized.zip',
+  downloadFile: 'WS-Commander-1.0.14-universal-notarized.zip',
+  sha256: 'eafd3a0466d85e255d3449a027b835d9d8ba9ad99a5b4f6496018abfeb03b076',
   designSystem: 'https://design.wscommander.com',
   creator: { name: 'Kristijan Lukačin', handle: '@klukacin', url: 'https://github.com/klukacin' },
   agency: {

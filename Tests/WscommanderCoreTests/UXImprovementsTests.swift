@@ -293,4 +293,47 @@ final class UXImprovementsTests: XCTestCase {
             }
         }
     }
+
+    func testLocationToolTipFormattingIncludesServerName() {
+        XCTAssertEqual(
+            NetworkVolumeInfo.formatLocationToolTip(
+                path: "/Volumes/Downloads/file",
+                serverLabel: "nas920 · SMB",
+                serverURL: "smb://nas920.local/Downloads"
+            ),
+            "/Volumes/Downloads/file\nnas920 · SMB — smb://nas920.local/Downloads"
+        )
+        XCTAssertEqual(
+            NetworkVolumeInfo.formatLocationToolTip(
+                path: "/Volumes/Downloads/file",
+                serverLabel: "nas920 · SMB",
+                serverURL: nil
+            ),
+            "/Volumes/Downloads/file\nnas920 · SMB"
+        )
+        XCTAssertEqual(
+            NetworkVolumeInfo.formatLocationToolTip(
+                path: "/Users/klukacin/.claude",
+                serverLabel: "studio",
+                serverURL: nil
+            ),
+            "/Users/klukacin/.claude\nstudio"
+        )
+        XCTAssertEqual(
+            NetworkVolumeInfo.formatLocationToolTip(
+                path: "smb://nas920.local/",
+                serverLabel: "nas920 · SMB",
+                serverURL: "smb://nas920.local/"
+            ),
+            "smb://nas920.local/\nnas920 · SMB"
+        )
+        XCTAssertEqual(
+            NetworkVolumeInfo.formatLocationToolTip(
+                path: "/Volumes/Downloads/file",
+                serverLabel: nil,
+                serverURL: nil
+            ),
+            "/Volumes/Downloads/file"
+        )
+    }
 }

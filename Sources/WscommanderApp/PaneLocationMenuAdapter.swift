@@ -107,6 +107,25 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         rebuildMenu()
     }
 
+    var currentLocationToolTip: String? { control.toolTip }
+
+    func locationToolTip(
+        for location: PaneLocation,
+        displayString: (PaneLocation) -> String,
+        volumes: [MountedVolume]? = nil,
+        localHost: String? = nil
+    ) -> String {
+        let resolvedVolumes = volumes ?? NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
+        let resolvedHost = localHost ?? NetworkVolumeMounter.localHostDisplayName()
+        let display = displayString(location)
+        let meta = locationMetadata(for: location, volumes: resolvedVolumes, localHost: resolvedHost)
+        return NetworkVolumeInfo.formatLocationToolTip(
+            path: display,
+            serverLabel: meta.badge,
+            serverURL: meta.serverURL
+        )
+    }
+
     func togglePicker() {
         if picker.isVisible {
             dismissPicker(restoreFocus: true)
@@ -177,45 +196,34 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         for location: PaneLocation,
         volumes: [MountedVolume],
         localHost: String
-    ) -> (badge: String?, serverHost: String?, serverURL: String?) {
+    ) -> ResolvedLocationServerMetadata {
         switch location {
         case .local(let url):
-            let standardized = url.standardizedFileURL
-            if let volume = MountedVolume.containing(standardized, among: volumes) {
-                if !volume.isLocal {
-                    return (volume.displayServerBadge, volume.serverHost, volume.networkVolume?.serverURL?.absoluteString)
-                }
-                if volume.url.standardizedFileURL.path == "/",
-                   standardized.path.hasPrefix("/Volumes/"),
-                   standardized.path != "/Volumes" {
-                    if let cached = volumeHostCache.cachedHost(for: standardized) {
-                        return (cached.displayServerBadge, cached.serverHost, cached.serverURLString)
-                    }
-                    return (nil, nil, nil)
-                }
-                return (localHost, localHost, nil)
-            }
-            if let cached = volumeHostCache.cachedHost(for: standardized) {
-                return (cached.displayServerBadge, cached.serverHost, cached.serverURLString)
-            }
-            if standardized.path.hasPrefix("/Volumes/"), standardized.path != "/Volumes" {
-                return (nil, nil, nil)
-            }
-            return (localHost, localHost, nil)
+            return volumeHostCache.resolveLocalMetadata(for: url, volumes: volumes, localHost: localHost)
 
         case .archive(let url, _):
-            return locationMetadata(for: .local(url), volumes: volumes, localHost: localHost)
+            return volumeHostCache.resolveLocalMetadata(for: url, volumes: volumes, localHost: localHost)
 
         case .remote:
             let raw = displayString?(location) ?? ""
-            if let at = raw.lastIndex(of: "@") {
+            let parsedURL = URL(string: raw)
+            let proto = parsedURL?.scheme?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let protoLabel = (proto?.isEmpty == false) ? proto?.uppercased() : nil
+            var hostPart: String?
+            if let urlHost = NetworkVolumeMounter.normalizedHostName(parsedURL?.host), !urlHost.isEmpty {
+                hostPart = urlHost
+            } else if let at = raw.lastIndex(of: "@") {
                 let afterAt = raw[raw.index(after: at)...]
-                let hostPart = afterAt.split(whereSeparator: { $0 == "/" || $0 == ":" }).first.map(String.init)
-                if let hostPart, !hostPart.isEmpty {
-                    return (hostPart, hostPart, nil)
+                let parsed = afterAt.split(whereSeparator: { $0 == "/" || $0 == ":" }).first.map(String.init)
+                if let parsed, !parsed.isEmpty {
+                    hostPart = parsed
                 }
             }
-            return (String(localized: "Remote"), nil, nil)
+            if let hostPart {
+                let badge = NetworkVolumeInfo.formatServerBadge(host: hostPart, protocolName: protoLabel)
+                return ResolvedLocationServerMetadata(badge: badge, serverHost: hostPart, serverURL: nil)
+            }
+            return ResolvedLocationServerMetadata(badge: String(localized: "Remote"), serverHost: nil, serverURL: nil)
         }
     }
 
@@ -254,7 +262,11 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         }
         let resolvedCurrentTitle = currentTitle.isEmpty ? display : currentTitle
         let currentMeta = locationMetadata(for: location, volumes: volumes, localHost: localHost)
-        let currentTip = currentMeta.serverURL ?? display
+        let currentTip = NetworkVolumeInfo.formatLocationToolTip(
+            path: display,
+            serverLabel: currentMeta.badge,
+            serverURL: currentMeta.serverURL
+        )
         rows.append(PickerRow(
             filterEntry: LocationPickerFilterEntry(
                 id: "current",
@@ -302,7 +314,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 ),
                 image: homeImage,
                 badge: localHost,
-                toolTip: homeURL.path,
+                toolTip: NetworkVolumeInfo.formatLocationToolTip(path: homeURL.path, serverLabel: localHost),
                 isChecked: false,
                 action: .selectLocation(.local(homeURL))
             ))
@@ -319,7 +331,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                     ),
                     image: volumeIcon(volume),
                     badge: localHost,
-                    toolTip: volume.url.path,
+                    toolTip: NetworkVolumeInfo.formatLocationToolTip(path: volume.url.path, serverLabel: localHost),
                     isChecked: false,
                     action: .selectLocation(.local(volume.url))
                 ))
@@ -348,7 +360,11 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         for (index, volume) in mountedNetworkVolumes.enumerated() {
             let serverURL = volume.serverURL?.absoluteString ?? ""
             let badge = volume.displayServerBadge
-            let tip = serverURL.isEmpty ? volume.url.path : serverURL
+            let tip = NetworkVolumeInfo.formatLocationToolTip(
+                path: volume.url.path,
+                serverLabel: badge,
+                serverURL: serverURL
+            )
             rows.append(PickerRow(
                 filterEntry: LocationPickerFilterEntry(
                     id: "net-volume-\(index)",
@@ -382,6 +398,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             let protocolLabel = Self.protocolDisplayName(for: url)
             let serverTitle = hasSpecificShare ? host + url.path : host
             let badge = String.localizedStringWithFormat(String(localized: "%@ · Connect"), protocolLabel)
+            let serverBadge = NetworkVolumeInfo.formatServerBadge(host: host, protocolName: protocolLabel)
             rows.append(PickerRow(
                 filterEntry: LocationPickerFilterEntry(
                     id: "net-server-\(index)",
@@ -391,7 +408,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 ),
                 image: networkIcon,
                 badge: badge,
-                toolTip: url.absoluteString,
+                toolTip: NetworkVolumeInfo.formatLocationToolTip(path: url.absoluteString, serverLabel: serverBadge),
                 isChecked: false,
                 action: .connectNetworkServer(url)
             ))
@@ -433,7 +450,11 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             for (index, recent) in recentLocations.reversed().enumerated() {
                 let recentDisplay = displayString(recent)
                 let meta = locationMetadata(for: recent, volumes: volumes, localHost: localHost)
-                let recentTip = [recentDisplay, meta.serverURL].compactMap { $0 }.joined(separator: " — ")
+                let recentTip = NetworkVolumeInfo.formatLocationToolTip(
+                    path: recentDisplay,
+                    serverLabel: meta.badge,
+                    serverURL: meta.serverURL
+                )
                 rows.append(PickerRow(
                     filterEntry: LocationPickerFilterEntry(
                         id: "recent-\(index)",
@@ -462,7 +483,6 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         let localHost = NetworkVolumeMounter.localHostDisplayName()
         let currentTitle: String
         let currentImage: NSImage?
-        let currentNetworkURL: String?
         let currentHeaderSuffix: String?
         if case .local(let url) = location {
             let volume = MountedVolume.containing(url, among: volumes)
@@ -470,26 +490,28 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             currentImage = volume.flatMap(volumeIcon)
                 ?? NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
             if let volume, !volume.isLocal {
-                currentNetworkURL = volume.networkVolume?.serverURL?.absoluteString
                 currentHeaderSuffix = volume.serverHost ?? volume.displayServerBadge
             } else if url.standardizedFileURL.path.hasPrefix("/Volumes/"),
                       url.standardizedFileURL.path != "/Volumes",
                       volume?.url.standardizedFileURL.path == "/",
                       let cached = volumeHostCache.cachedHost(for: url) {
-                currentNetworkURL = cached.serverURLString
                 currentHeaderSuffix = cached.serverHost ?? cached.displayServerBadge
             } else {
-                currentNetworkURL = nil
                 currentHeaderSuffix = nil
             }
         } else {
             currentTitle = display
-            currentNetworkURL = nil
             currentHeaderSuffix = nil
             let imageName: String
             if case .archive = location { imageName = "archivebox" } else { imageName = "network" }
             currentImage = NSImage(systemSymbolName: imageName, accessibilityDescription: nil)
         }
+        let currentMeta = locationMetadata(for: location, volumes: volumes, localHost: localHost)
+        let currentTip = NetworkVolumeInfo.formatLocationToolTip(
+            path: display,
+            serverLabel: currentMeta.badge,
+            serverURL: currentMeta.serverURL
+        )
         let baseCurrent = currentTitle.isEmpty ? display : currentTitle
         let formattedCurrent = currentHeaderSuffix.map { "\(baseCurrent) · \($0)" } ?? baseCurrent
         let current = NSMenuItem(title: formattedCurrent,
@@ -497,8 +519,8 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         current.target = self
         current.representedObject = location
         current.image = currentImage
-        current.toolTip = currentNetworkURL ?? display
-        control.toolTip = currentNetworkURL ?? display
+        current.toolTip = currentTip
+        control.toolTip = currentTip
         control.menu?.addItem(current)
         control.menu?.addItem(.separator())
         let recentHeader = NSMenuItem(title: String(localized: "Recent"), action: nil, keyEquivalent: "")
@@ -514,7 +536,11 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             )
             item.target = self
             item.representedObject = recent
-            item.toolTip = meta.serverURL ?? baseRecent
+            item.toolTip = NetworkVolumeInfo.formatLocationToolTip(
+                path: baseRecent,
+                serverLabel: meta.badge,
+                serverURL: meta.serverURL
+            )
             control.menu?.addItem(item)
         }
         if case .local = location {
@@ -524,12 +550,14 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             home.image = MountedVolume.containing(homeURL, among: volumes)?.isLocal == true
                 ? NSWorkspace.shared.icon(forFile: homeURL.path)
                 : NSImage(systemSymbolName: "house", accessibilityDescription: nil)
+            home.toolTip = NetworkVolumeInfo.formatLocationToolTip(path: homeURL.path, serverLabel: localHost)
             for volume in volumes where volume.isLocal && volume.networkVolume == nil {
                 let available = volume.availableCapacity.map { PaneStatusModel.formatSize($0, format: sizeFormat) } ?? "?"
                 let name = volumeName(volume)
                 let title = String.localizedStringWithFormat(String(localized: "%@ · %@ free"), name, available)
                 let item = addMenuItem(title: title, location: .local(volume.url))
                 item.image = volumeIcon(volume)
+                item.toolTip = NetworkVolumeInfo.formatLocationToolTip(path: volume.url.path, serverLabel: localHost)
             }
         }
         control.menu?.addItem(.separator())
@@ -542,7 +570,11 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             let itemTitle = volume.displayServerBadge.map { "\(volume.name) (\($0))" } ?? volume.name
             let item = addMenuItem(title: itemTitle, location: .local(volume.url))
             item.image = networkIcon
-            item.toolTip = volume.serverURL?.absoluteString ?? volume.url.path
+            item.toolTip = NetworkVolumeInfo.formatLocationToolTip(
+                path: volume.url.path,
+                serverLabel: volume.displayServerBadge,
+                serverURL: volume.serverURL?.absoluteString
+            )
         }
     }
 

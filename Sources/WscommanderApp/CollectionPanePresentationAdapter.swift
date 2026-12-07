@@ -17,6 +17,7 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     var onThumbnailSizeChanged: (() -> Void)?
     var onActivate: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
+    var onForwardKeyUp: ((NSEvent) -> Void)?
     var onBeginCommandDrag: ((Int) -> Bool)?
     var onUpdateCommandDrag: ((Int) -> Void)?
     var onBeginShiftDrag: ((Int) -> Bool)?
@@ -50,6 +51,7 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         defaultBackgroundColors = collectionView.backgroundColors
         collectionView.onActivate = { [weak self] in self?.onActivate?() }
         collectionView.onForwardKey = { [weak self] event in self?.onForwardKey?(event) }
+        collectionView.onForwardKeyUp = { [weak self] event in self?.onForwardKeyUp?(event) }
         collectionView.onBeginCommandDrag = { [weak self] item in self?.onBeginCommandDrag?(item) ?? false }
         collectionView.onUpdateCommandDrag = { [weak self] item in self?.onUpdateCommandDrag?(item) }
         collectionView.onBeginShiftDrag = { [weak self] item in self?.onBeginShiftDrag?(item) ?? false }
@@ -277,6 +279,7 @@ final class CommanderPaneCollectionView: NSCollectionView {
     var mode: PaneViewMode = .full
     var onActivate: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
+    var onForwardKeyUp: ((NSEvent) -> Void)?
     var onContextMenu: ((Int?) -> NSMenu?)?
     var onBeginCommandDrag: ((Int) -> Bool)?
     var onUpdateCommandDrag: ((Int) -> Void)?
@@ -381,6 +384,14 @@ final class CommanderPaneCollectionView: NSCollectionView {
             onForwardKey(event)
         } else {
             super.keyDown(with: event)
+        }
+    }
+
+    override func keyUp(with event: NSEvent) {
+        if let onForwardKeyUp {
+            onForwardKeyUp(event)
+        } else {
+            super.keyUp(with: event)
         }
     }
 }

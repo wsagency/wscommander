@@ -7984,12 +7984,119 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: mixed folder+file Space did not compute all selected folder sizes.\n", stderr)
             return false
         }
-        for url in [sizeDirA, sizeDirB, sizeFile] { try? FileManager.default.removeItem(at: url) }
+
+        // Verify live in-cell progress/spinner, ambient watch survival, and Esc cancellation.
+        final class SizeGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var openFlag = false
+            var isOpen: Bool {
+                lock.lock(); defer { lock.unlock() }
+                return openFlag
+            }
+            func open() {
+                lock.lock(); openFlag = true; lock.unlock()
+            }
+        }
+        let defaultMeasurer = leftPane.recursiveSizeMeasurer
+        let sizeGate = SizeGate()
+        let ambientWatchURL = leftDirectory.appendingPathComponent("ambient-watch-ping.txt")
+        defer {
+            sizeGate.open()
+            leftPane.cancelRecursiveSizeCalculation(notifyStatus: false)
+            leftPane.recursiveSizeMeasurer = defaultMeasurer
+            try? FileManager.default.removeItem(at: ambientWatchURL)
+        }
+        leftPane.recursiveSizeMeasurer = { url, isCancelled, onProgress in
+            if url.lastPathComponent == "size-dir-a" {
+                onProgress(77)
+            }
+            while !sizeGate.isOpen {
+                if isCancelled() { return nil }
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return defaultMeasurer(url, isCancelled, onProgress)
+        }
+        leftPane.toggleQuickLook()
+        let expectedPartialA = PaneStatusModel.formatSize(77, format: sizeFormat) + "…"
+        let calcDeadline = Date().addingTimeInterval(5)
+        var calcVisualsReady = false
+        while Date() < calcDeadline {
+            if leftPane.isCalculatingRecursiveSizes,
+               let rA = rowIndex(named: "size-dir-a", in: leftTable),
+               let rB = rowIndex(named: "size-dir-b", in: leftTable),
+               let cellViewA = leftTable.view(atColumn: sizeColIndex, row: rA, makeIfNecessary: true) as? NSTableCellView,
+               let cellViewB = leftTable.view(atColumn: sizeColIndex, row: rB, makeIfNecessary: true) as? NSTableCellView,
+               cellViewA.textField?.stringValue == expectedPartialA,
+               cellViewB.textField?.stringValue == String(localized: "Calculating…"),
+               cellViewA.subviews.compactMap({ $0 as? NSProgressIndicator }).first?.isHidden == false,
+               cellViewB.subviews.compactMap({ $0 as? NSProgressIndicator }).first?.isHidden == false,
+               let statusText = findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue,
+               statusText.contains("(Esc to cancel)") {
+                calcVisualsReady = true
+                break
+            }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard calcVisualsReady else {
+            fputs("SMOKE FAIL: live in-cell Calculating indicator, partial size, or persistent Esc status did not appear.\n", stderr)
+            return false
+        }
+
+        // Ambient filesystem change in the same folder must NOT cancel ongoing folder-size calculation.
+        let beforeAmbientGen = leftPane.listingSnapshot.generation
+        do {
+            try Data("ping".utf8).write(to: ambientWatchURL)
+        } catch {
+            fputs("SMOKE FAIL: could not write ambient watch trigger file.\n", stderr)
+            return false
+        }
+        guard awaitListing(leftPane, after: beforeAmbientGen, matching: {
+            $0.location == .local(leftDirectory)
+                && $0.entries.contains { $0.name == "ambient-watch-ping.txt" }
+        }) != nil else {
+            fputs("SMOKE FAIL: ambient watch trigger file did not appear in listing.\n", stderr)
+            return false
+        }
+        guard leftPane.isCalculatingRecursiveSizes,
+              findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue.contains("(Esc to cancel)") == true else {
+            fputs("SMOKE FAIL: ambient reload prematurely cancelled active folder-size calculation.\n", stderr)
+            return false
+        }
+
+        // Esc in the active pane cancels folder-size calculation and restores Folder label + clears spinner.
+        mainWindow.makeFirstResponder(leftTable)
+        let escEvent = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: mainWindow.windowNumber, context: nil,
+            characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}", isARepeat: false, keyCode: 53
+        )!
+        leftTable.keyDown(with: escEvent)
+        let cancelDeadline = Date().addingTimeInterval(5)
+        var cancelledCleanly = false
+        while Date() < cancelDeadline {
+            if !leftPane.isCalculatingRecursiveSizes,
+               let rA = rowIndex(named: "size-dir-a", in: leftTable),
+               let cellViewA = leftTable.view(atColumn: sizeColIndex, row: rA, makeIfNecessary: true) as? NSTableCellView,
+               cellViewA.textField?.stringValue == String(localized: "Folder"),
+               cellViewA.subviews.compactMap({ $0 as? NSProgressIndicator }).first?.isHidden == true,
+               let statusText = findView(leftPane.view, identifier: "pane-left-status", as: NSTextField.self)?.stringValue,
+               !statusText.contains("(Esc to cancel)") {
+                cancelledCleanly = true
+                break
+            }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard cancelledCleanly else {
+            fputs("SMOKE FAIL: Esc did not cancel folder-size calculation or restore Folder cells cleanly.\n", stderr)
+            return false
+        }
+        leftPane.recursiveSizeMeasurer = defaultMeasurer
+        for url in [sizeDirA, sizeDirB, sizeFile, ambientWatchURL] { try? FileManager.default.removeItem(at: url) }
         let cleanupSizeGen = leftPane.listingSnapshot.generation
         leftPane.refresh()
         guard awaitListing(leftPane, after: cleanupSizeGen, matching: {
             $0.location == .local(leftDirectory)
-                && !$0.entries.contains { ["size-dir-a", "size-dir-b", "size-file.txt"].contains($0.name) }
+                && !$0.entries.contains { ["size-dir-a", "size-dir-b", "size-file.txt", "ambient-watch-ping.txt"].contains($0.name) }
         }) != nil else {
             fputs("SMOKE FAIL: multi-folder size fixtures did not clear after cleanup.\n", stderr)
             return false
@@ -8312,6 +8419,23 @@ private final class AppKitSmoke {
         let initialTexts = visibleTexts(in: volumeList)
         guard initialTexts.contains(expectedLocalHost), initialTexts.contains("Kristijan-M5") else {
             fputs("SMOKE FAIL: location dropdown lacked local host '\(expectedLocalHost)' or server 'Kristijan-M5': \(initialTexts).\n", stderr)
+            return false
+        }
+        let rowToolTips = (0..<volumeList.numberOfRows).compactMap { row -> String? in
+            volumeList.view(atColumn: 0, row: row, makeIfNecessary: true)?.toolTip
+        }
+        guard rowToolTips.contains(where: { $0.contains("\n\(expectedLocalHost)") }) else {
+            fputs("SMOKE FAIL: location dropdown local tooltips omitted server host '\(expectedLocalHost)': \(rowToolTips).\n", stderr)
+            return false
+        }
+        guard rowToolTips.contains(where: { $0.contains("smb://Kristijan-M5.local/") && $0.contains("Kristijan-M5 · SMB") }) else {
+            fputs("SMOKE FAIL: location dropdown recent-server tooltip omitted server label 'Kristijan-M5 · SMB': \(rowToolTips).\n", stderr)
+            return false
+        }
+        guard findView(leftPane.view, identifier: "pane-left-path", as: NSTextField.self)?.toolTip?.contains("\n\(expectedLocalHost)") == true,
+              findView(leftPane.view, identifier: "pane-left-volume-menu", as: NSPopUpButton.self)?.toolTip?.contains("\n\(expectedLocalHost)") == true,
+              findView(leftPane.view, identifier: "pane-left-tab-0", as: NSButton.self)?.toolTip?.contains("\n\(expectedLocalHost)") == true else {
+            fputs("SMOKE FAIL: path bar, location control, or tab tooltip omitted local host '\(expectedLocalHost)'.\n", stderr)
             return false
         }
         volumeSearch.stringValue = "m5"

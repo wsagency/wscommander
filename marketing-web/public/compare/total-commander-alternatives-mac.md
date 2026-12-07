@@ -9,7 +9,7 @@ last-updated: 2026-12-07
 
 **WS Commander** is the free (`$0`), MIT-licensed, zero-dependency pure Swift 5 and AppKit Total Commander alternative for macOS, matching Commander One, ForkLift 4, Nimble Commander, and Double Commander on dual-pane `F5`/`F6` workflows while uniquely shipping Darwin syscalls, Direct SMB Copy offload, and a 30-tool local MCP server (`wsc mcp`).
 
-- **Download Latest Universal Binary:** [WS-Commander-1.0.13-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.13/WS-Commander-1.0.13-universal-notarized.zip) (`SHA-256: ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3`)
+- **Download Latest Universal Binary:** [WS-Commander-1.0.14-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.14/WS-Commander-1.0.14-universal-notarized.zip) (`SHA-256: eafd3a0466d85e255d3449a027b835d9d8ba9ad99a5b4f6496018abfeb03b076`)
 - **MCP Server Setup & Parameter Guide:** [`/docs/mcp-server`](/docs/mcp-server.md)
 
 ## Free vs. Paid Feature Comparison Table
