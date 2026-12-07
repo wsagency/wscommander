@@ -1149,6 +1149,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             guard let pane else { return }
             self?.showNetworkVolumes(from: pane)
         }
+        pane.onConnectNetworkServer = { [weak self, weak pane] serverURL in
+            guard let self, let pane, self.canUseNetworkWindows, let parent = self.window else { return }
+            self.presentNetworkConnection(asSheetFor: parent, address: serverURL, startConnecting: true) {
+                NetworkDestination(pane)
+            }
+        }
+        pane.recentNetworkServersProvider = { [weak self] in
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("Wscommander", isDirectory: true)
+            let recentURL = self?.networkRecentServersFileURL ?? support.appendingPathComponent("recent-network-servers.json")
+            return (try? RecentServersStore(fileURL: recentURL).load()) ?? []
+        }
         pane.onSwitchPane = { [weak self] in self?.switchPane() }
         pane.onRouteCommand = { [weak self, weak pane] event in
             guard let self, let pane else { return false }

@@ -7994,6 +7994,356 @@ private final class AppKitSmoke {
             fputs("SMOKE FAIL: multi-folder size fixtures did not clear after cleanup.\n", stderr)
             return false
         }
+        guard verifyMouseDragSelectionAndLocationBadgesSmoke(
+            leftPane: leftPane, leftTable: leftTable, leftDirectory: leftDirectory, mainWindow: mainWindow
+        ) else {
+            return false
+        }
+        return true
+    }
+
+    private func verifyMouseDragSelectionAndLocationBadgesSmoke(
+        leftPane: PaneViewController,
+        leftTable: CommanderTableView,
+        leftDirectory: URL,
+        mainWindow: NSWindow
+    ) -> Bool {
+        let dragNames = ["drag-01.txt", "drag-02.txt", "drag-03.txt", "drag-04.txt"]
+        let dragURLs = dragNames.map { leftDirectory.appendingPathComponent($0) }
+        let originalSort = leftPane.sort
+        defer {
+            for url in dragURLs { try? FileManager.default.removeItem(at: url) }
+            if leftPane.viewMode != .full { leftPane.setViewMode(.full) }
+            if leftPane.sort != originalSort { leftPane.sort = originalSort }
+            leftPane.deselectAllEntries()
+            leftPane.dismissVolumeMenu()
+        }
+
+        do {
+            for url in dragURLs {
+                try Data("drag-fixture".utf8).write(to: url)
+            }
+        } catch {
+            fputs("SMOKE FAIL: could not create drag-selection fixtures: \(error.localizedDescription).\n", stderr)
+            return false
+        }
+        if leftPane.sort != .nameAscending {
+            leftPane.sort = .nameAscending
+        }
+        let gen = leftPane.listingSnapshot.generation
+        leftPane.refresh()
+        guard awaitListing(leftPane, after: gen, matching: { snap in
+            snap.location == .local(leftDirectory)
+                && dragNames.allSatisfy { name in snap.entries.contains { $0.name == name } }
+        }) != nil else {
+            fputs("SMOKE FAIL: drag-selection fixtures did not appear.\n", stderr)
+            return false
+        }
+
+        mainWindow.makeKeyAndOrderFront(nil)
+        mainWindow.layoutIfNeeded()
+        leftTable.layoutSubtreeIfNeeded()
+        leftTable.displayIfNeeded()
+
+        guard let r1 = rowIndex(named: "drag-01.txt", in: leftTable),
+              let r2 = rowIndex(named: "drag-02.txt", in: leftTable),
+              let r3 = rowIndex(named: "drag-03.txt", in: leftTable),
+              let r4 = rowIndex(named: "drag-04.txt", in: leftTable),
+              r2 == r1 + 1, r3 == r2 + 1, r4 == r3 + 1 else {
+            fputs("SMOKE FAIL: drag-selection rows were not consecutive.\n", stderr)
+            return false
+        }
+        leftTable.scrollRowToVisible(r4)
+        leftTable.scrollRowToVisible(r1)
+        leftTable.layoutSubtreeIfNeeded()
+        leftTable.displayIfNeeded()
+
+        let nameColIndex = leftTable.tableColumns.firstIndex { $0.identifier.rawValue == "name" } ?? 0
+        guard let cell1 = leftTable.view(atColumn: nameColIndex, row: r1, makeIfNecessary: true) as? NSTableCellView,
+              let textField1 = cell1.textField else {
+            fputs("SMOKE FAIL: missing name cell view for drag-01.txt.\n", stderr)
+            return false
+        }
+        let textRect1 = leftTable.convert(textField1.bounds, from: textField1)
+        let row1Rect = leftTable.rect(ofRow: r1)
+        let row2Rect = leftTable.rect(ofRow: r2)
+        let row3Rect = leftTable.rect(ofRow: r3)
+        let row4Rect = leftTable.rect(ofRow: r4)
+
+        let onTextX = min(textRect1.minX + 12, textRect1.maxX - 1)
+        let onTextR1 = NSPoint(x: onTextX, y: row1Rect.midY)
+        let onTextR2 = NSPoint(x: onTextX, y: row2Rect.midY)
+        let onTextR3 = NSPoint(x: onTextX, y: row3Rect.midY)
+        let onTextR4 = NSPoint(x: onTextX, y: row4Rect.midY)
+
+        guard leftTable.isPointOnFileContent(onTextR1, row: r1) else {
+            fputs("SMOKE FAIL: isPointOnFileContent returned false over filename text at \(onTextR1).\n", stderr)
+            return false
+        }
+
+        let nameColRect = leftTable.rect(ofColumn: nameColIndex)
+        if nameColRect.maxX > onTextX + 80 {
+            let whitespaceNamePoint = NSPoint(x: nameColRect.maxX - 8, y: row1Rect.midY)
+            guard !leftTable.isPointOnFileContent(whitespaceNamePoint, row: r1) else {
+                fputs("SMOKE FAIL: isPointOnFileContent returned true in Name-column whitespace.\n", stderr)
+                return false
+            }
+        }
+
+        guard let secondaryCol = leftTable.tableColumns.firstIndex(where: { !$0.isHidden && $0.identifier.rawValue != "name" }) else {
+            fputs("SMOKE FAIL: no visible secondary column for non-content drag test.\n", stderr)
+            return false
+        }
+        let secondaryX = leftTable.rect(ofColumn: secondaryCol).midX
+        guard !leftTable.isPointOnFileContent(NSPoint(x: secondaryX, y: row1Rect.midY), row: r1) else {
+            fputs("SMOKE FAIL: isPointOnFileContent returned true in a secondary column.\n", stderr)
+            return false
+        }
+
+        func postMouseDragSequence(points: [NSPoint], modifiers: NSEvent.ModifierFlags = []) {
+            guard let start = points.first, let end = points.last else { return }
+            for pt in points.dropFirst() {
+                let drag = NSEvent.mouseEvent(
+                    with: .leftMouseDragged,
+                    location: leftTable.convert(pt, to: nil),
+                    modifierFlags: modifiers,
+                    timestamp: 0,
+                    windowNumber: mainWindow.windowNumber,
+                    context: nil,
+                    eventNumber: 0,
+                    clickCount: 1,
+                    pressure: 1
+                )!
+                application.postEvent(drag, atStart: false)
+            }
+            let up = NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: leftTable.convert(end, to: nil),
+                modifierFlags: modifiers,
+                timestamp: 0,
+                windowNumber: mainWindow.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 0
+            )!
+            application.postEvent(up, atStart: false)
+            let down = NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: leftTable.convert(start, to: nil),
+                modifierFlags: modifiers,
+                timestamp: 0,
+                windowNumber: mainWindow.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            )!
+            leftTable.mouseDown(with: down)
+        }
+
+        // 1. Plain mouse marquee drag starting in secondary column across rows r1..r3.
+        leftPane.deselectAllEntries()
+        postMouseDragSequence(points: [
+            NSPoint(x: secondaryX, y: row1Rect.midY),
+            NSPoint(x: secondaryX, y: row2Rect.midY),
+            NSPoint(x: secondaryX, y: row3Rect.midY)
+        ])
+        guard Set(leftPane.markedEntries.map(\.name)) == ["drag-01.txt", "drag-02.txt", "drag-03.txt"],
+              !leftTable.isMarqueeOverlayVisible,
+              mainWindow.firstResponder === leftTable else {
+            fputs("SMOKE FAIL: plain marquee drag in non-content column selected \(leftPane.markedEntries.map(\.name)).\n", stderr)
+            return false
+        }
+
+        // 2. Plain click and upward marquee drag from empty area below the last row.
+        let lastRowRect = leftTable.rect(ofRow: leftTable.numberOfRows - 1)
+        if leftTable.bounds.maxY > lastRowRect.maxY + 24 {
+            let emptyPoint = NSPoint(x: secondaryX, y: lastRowRect.maxY + 20)
+            postMouseDragSequence(points: [emptyPoint])
+            guard leftPane.markedEntries.isEmpty else {
+                fputs("SMOKE FAIL: plain click in empty table area did not clear marks.\n", stderr)
+                return false
+            }
+            postMouseDragSequence(points: [emptyPoint, NSPoint(x: secondaryX, y: row3Rect.midY)])
+            let marked = Set(leftPane.markedEntries.map(\.name))
+            guard marked.contains("drag-03.txt"), marked.contains("drag-04.txt"),
+                  !marked.contains("drag-01.txt"), !marked.contains("drag-02.txt"),
+                  !leftTable.isMarqueeOverlayVisible else {
+                fputs("SMOKE FAIL: upward marquee drag from empty space selected \(marked).\n", stderr)
+                return false
+            }
+        }
+
+        // 3. Cmd+drag directly ON filename text: r1 -> r3 -> back to r2 shrinks selection cleanly.
+        leftPane.deselectAllEntries()
+        postMouseDragSequence(points: [onTextR1, onTextR3, onTextR2], modifiers: .command)
+        guard Set(leftPane.markedEntries.map(\.name)) == ["drag-01.txt", "drag-02.txt"] else {
+            fputs("SMOKE FAIL: reversible Cmd+drag directly on filename text selected \(leftPane.markedEntries.map(\.name)).\n", stderr)
+            return false
+        }
+
+        // 4. Second Cmd+drag starting on already-marked r1 unmarks r1..r2.
+        postMouseDragSequence(points: [onTextR1, onTextR2], modifiers: .command)
+        guard leftPane.markedEntries.isEmpty else {
+            fputs("SMOKE FAIL: Cmd+drag unmarking did not clear drag-01..02: \(leftPane.markedEntries.map(\.name)).\n", stderr)
+            return false
+        }
+
+        // 5. Shift+drag directly ON filename text from cursor at r1 down to r4 and back to r3.
+        postMouseDragSequence(points: [NSPoint(x: secondaryX, y: row1Rect.midY)])
+        guard leftPane.cursorEntry?.name == "drag-01.txt", leftPane.markedEntries.isEmpty else {
+            fputs("SMOKE FAIL: plain click did not position cursor on drag-01.txt.\n", stderr)
+            return false
+        }
+        postMouseDragSequence(points: [onTextR1, onTextR4, onTextR3], modifiers: .shift)
+        guard Set(leftPane.markedEntries.map(\.name)) == ["drag-01.txt", "drag-02.txt", "drag-03.txt"] else {
+            fputs("SMOKE FAIL: reversible Shift+drag directly on filename text selected \(leftPane.markedEntries.map(\.name)).\n", stderr)
+            return false
+        }
+
+        // 5b. Left 14pt gutter in Name column starts marquee drag-select cleanly.
+        leftPane.deselectAllEntries()
+        let leftGutterX = leftTable.convert(NSPoint(x: 5, y: cell1.bounds.midY), from: cell1).x
+        let leftGutterR1 = NSPoint(x: leftGutterX, y: row1Rect.midY)
+        let leftGutterR2 = NSPoint(x: leftGutterX, y: row2Rect.midY)
+        guard !leftTable.isPointOnFileContent(leftGutterR1, row: r1) else {
+            fputs("SMOKE FAIL: isPointOnFileContent returned true in 14pt left gutter.\n", stderr)
+            return false
+        }
+        postMouseDragSequence(points: [leftGutterR1, leftGutterR2])
+        guard Set(leftPane.markedEntries.map(\.name)) == ["drag-01.txt", "drag-02.txt"] else {
+            fputs("SMOKE FAIL: plain drag in 14pt left gutter selected \(leftPane.markedEntries.map(\.name)).\n", stderr)
+            return false
+        }
+
+        // 6. Brief presentation delegate didSelectItemsAt syncs selection to PaneViewController.
+        leftPane.deselectAllEntries()
+        leftPane.setViewMode(.brief)
+        mainWindow.layoutIfNeeded()
+        guard let collectionView = findView(leftPane.view, identifier: "pane-left-collection-view", as: CommanderPaneCollectionView.self) else {
+            fputs("SMOKE FAIL: missing CommanderPaneCollectionView in brief mode.\n", stderr)
+            return false
+        }
+        collectionView.layoutSubtreeIfNeeded()
+        let selectedPaths: Set<IndexPath> = [IndexPath(item: r1, section: 0), IndexPath(item: r2, section: 0)]
+        collectionView.selectionIndexPaths = selectedPaths
+        collectionView.delegate?.collectionView?(collectionView, didSelectItemsAt: selectedPaths)
+        guard Set(leftPane.markedEntries.map(\.name)) == ["drag-01.txt", "drag-02.txt"] else {
+            fputs("SMOKE FAIL: Brief NSCollectionView didSelectItemsAt did not sync selection: \(leftPane.markedEntries.map(\.name)).\n", stderr)
+            return false
+        }
+
+        // 6b. Thumbnails mode preserves sticky marks on plain arrow keys and extends marks with Shift+arrow.
+        leftPane.deselectAllEntries()
+        leftPane.setViewMode(.thumbnails)
+        mainWindow.layoutIfNeeded()
+        collectionView.layoutSubtreeIfNeeded()
+        _ = leftPane.selectEntries(named: ["drag-01.txt"])
+        let plainRight = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0,
+            windowNumber: mainWindow.windowNumber, context: nil,
+            characters: "\u{F703}", charactersIgnoringModifiers: "\u{F703}", isARepeat: false, keyCode: 124
+        )!
+        collectionView.keyDown(with: plainRight)
+        guard Set(leftPane.markedEntries.map(\.name)) == ["drag-01.txt"],
+              leftPane.cursorEntry?.name == "drag-02.txt" else {
+            fputs("SMOKE FAIL: Thumbnails plain arrow lost sticky selection or failed to move cursor: marked=\(leftPane.markedEntries.map(\.name)), cursor=\(String(describing: leftPane.cursorEntry?.name)).\n", stderr)
+            return false
+        }
+        let shiftRight = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: .shift, timestamp: 0,
+            windowNumber: mainWindow.windowNumber, context: nil,
+            characters: "\u{F703}", charactersIgnoringModifiers: "\u{F703}", isARepeat: false, keyCode: 124
+        )!
+        collectionView.keyDown(with: shiftRight)
+        guard Set(leftPane.markedEntries.map(\.name)) == ["drag-01.txt", "drag-02.txt", "drag-03.txt"],
+              leftPane.cursorEntry?.name == "drag-03.txt" else {
+            fputs("SMOKE FAIL: Thumbnails Shift+arrow did not extend marks cleanly: marked=\(leftPane.markedEntries.map(\.name)), cursor=\(String(describing: leftPane.cursorEntry?.name)).\n", stderr)
+            return false
+        }
+
+        leftPane.setViewMode(.full)
+        leftPane.deselectAllEntries()
+        mainWindow.layoutIfNeeded()
+
+        // 7. Location dropdown shows local host badge and saved network server entry filterable by hostname.
+        let previousProvider = leftPane.recentNetworkServersProvider
+        defer { leftPane.recentNetworkServersProvider = previousProvider }
+        leftPane.recentNetworkServersProvider = { (try? [NetworkServerAddress("smb://Kristijan-M5.local/")]) ?? [] }
+        leftPane.openVolumeMenu()
+        let expectedLocalHost = NetworkVolumeMounter.localHostDisplayName()
+        var volumeSearch: NSSearchField?
+        var volumeList: NSTableView?
+        let pickerDeadline = Date().addingTimeInterval(5)
+        while Date() < pickerDeadline {
+            for win in application.windows where win.isVisible {
+                if let content = win.contentView,
+                   let search = findView(content, identifier: "pane-left-volume-search", as: NSSearchField.self),
+                   let list = findView(content, identifier: "pane-left-volume-list", as: NSTableView.self),
+                   list.numberOfRows > 2 {
+                    volumeSearch = search
+                    volumeList = list
+                    break
+                }
+            }
+            if volumeList != nil { break }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard let volumeSearch, let volumeList else {
+            fputs("SMOKE FAIL: location dropdown did not open for server-badge check.\n", stderr)
+            return false
+        }
+        func visibleTexts(in table: NSTableView) -> [String] {
+            var texts: [String] = []
+            for r in 0..<table.numberOfRows {
+                if let cell = table.view(atColumn: 0, row: r, makeIfNecessary: true) {
+                    var stack = [cell]
+                    while let view = stack.popLast() {
+                        if let label = view as? NSTextField, !label.stringValue.isEmpty {
+                            texts.append(label.stringValue)
+                        }
+                        stack.append(contentsOf: view.subviews)
+                    }
+                }
+            }
+            return texts
+        }
+        let initialTexts = visibleTexts(in: volumeList)
+        guard initialTexts.contains(expectedLocalHost), initialTexts.contains("Kristijan-M5") else {
+            fputs("SMOKE FAIL: location dropdown lacked local host '\(expectedLocalHost)' or server 'Kristijan-M5': \(initialTexts).\n", stderr)
+            return false
+        }
+        volumeSearch.stringValue = "m5"
+        (volumeSearch.delegate as? NSControlTextEditingDelegate)?.controlTextDidChange?(
+            Notification(name: NSControl.textDidChangeNotification, object: volumeSearch)
+        )
+        let filterDeadline = Date().addingTimeInterval(3)
+        var filteredContainsM5 = false
+        while Date() < filterDeadline {
+            if volumeList.numberOfRows >= 1, visibleTexts(in: volumeList).contains("Kristijan-M5") {
+                filteredContainsM5 = true
+                break
+            }
+            _ = RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        guard filteredContainsM5 else {
+            fputs("SMOKE FAIL: filtering location dropdown for 'm5' did not retain Kristijan-M5.\n", stderr)
+            return false
+        }
+        leftPane.dismissVolumeMenu()
+
+        for url in dragURLs { try? FileManager.default.removeItem(at: url) }
+        let cleanupDragGen = leftPane.listingSnapshot.generation
+        leftPane.refresh()
+        guard awaitListing(leftPane, after: cleanupDragGen, matching: { snap in
+            snap.location == .local(leftDirectory)
+                && !dragNames.contains(where: { name in snap.entries.contains { $0.name == name } })
+        }) != nil else {
+            fputs("SMOKE FAIL: drag-selection fixtures did not clear after cleanup.\n", stderr)
+            return false
+        }
+        fputs("SMOKE_PHASE pane-interactions: mouse/Shift/Cmd drag-selection and location server badges passed.\n", stderr)
         return true
     }
     private func verifyUtilityMenusAndCopyNames(leftPane: PaneViewController, table: CommanderTableView) -> Bool {

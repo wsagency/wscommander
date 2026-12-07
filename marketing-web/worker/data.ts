@@ -3,11 +3,11 @@
 
 export const RELEASE_INFO = {
   product: 'WS Commander',
-  version: '1.0.12',
+  version: '1.0.13',
   stage: 'Beta',
-  versionLabel: '1.0.12 Beta',
-  build: '13',
-  releaseDate: '2026-12-05',
+  versionLabel: '1.0.13 Beta',
+  build: '14',
+  releaseDate: '2026-12-06',
   minMacOS: '13.0',
   testedThroughMacOS: '27.2',
   architecture: ['arm64', 'x86_64'],
@@ -17,12 +17,12 @@ export const RELEASE_INFO = {
   developerId: 'WEB rjesenja d.o.o. (5X68L55TNU)',
   notaryStatus: 'Apple Notarized (Accepted & stapled)',
   downloadUrl:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.12/WS-Commander-1.0.12-universal-notarized.zip',
-  downloadFile: 'WS-Commander-1.0.12-universal-notarized.zip',
-  sha256: 'fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.13/WS-Commander-1.0.13-universal-notarized.zip',
+  downloadFile: 'WS-Commander-1.0.13-universal-notarized.zip',
+  sha256: 'ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3',
   sha256SumsUrl:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.12/SHA256SUMS.txt',
-  releaseNotesUrl: 'https://github.com/wsagency/wscommander/releases/tag/v1.0.12',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.13/SHA256SUMS.txt',
+  releaseNotesUrl: 'https://github.com/wsagency/wscommander/releases/tag/v1.0.13',
   repositoryUrl: 'https://github.com/wsagency/wscommander',
   websiteUrl: 'https://wscommander.com',
   designSystemUrl: 'https://design.wscommander.com',
@@ -439,7 +439,7 @@ export const SERVER_CARD = {
   $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
   name: 'com.wscommander/docs',
   title: 'WS Commander Docs',
-  version: '1.0.12',
+  version: '1.0.13',
   description: 'Search WS Commander docs, benchmarks, latest release SHA-256, and MCP setup guides.',
   websiteUrl: 'https://wscommander.com/mcp',
   icons: [

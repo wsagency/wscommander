@@ -1,4 +1,5 @@
 import CoreServices
+import Darwin
 import Foundation
 
 public struct DirectoryChangeBatch: Sendable, Equatable {
@@ -113,10 +114,44 @@ public struct FSEventsDirectoryWatcher: DirectoryWatching {
         self.latency = max(latency, 0.01)
     }
 
+    public static func normalizedWatchPath(_ path: String) -> String {
+        guard path.count > 1 else { return path }
+        var normalized = path
+        while normalized.count > 1, normalized.hasSuffix("/") {
+            normalized.removeLast()
+        }
+        return normalized
+    }
+
+    /// Returns `true` only when `eventPath` names one of `watchedRoots` or an immediate child inside it,
+    /// discarding deep subtree chatter (such as nested `~/Library/**` caches when viewing `~`).
+    public static func isDirectChildOrSelf(_ eventPath: String, ofWatchedRoots watchedRoots: Set<String>) -> Bool {
+        let normalized = normalizedWatchPath(eventPath)
+        if watchedRoots.contains(normalized) {
+            return true
+        }
+        guard normalized != "/", let lastSlash = normalized.lastIndex(of: "/") else {
+            return false
+        }
+        let parent = lastSlash == normalized.startIndex ? "/" : String(normalized[..<lastSlash])
+        return watchedRoots.contains(parent)
+    }
+
     public func watch(_ directory: URL) throws -> DirectoryWatchSession {
         guard directory.isFileURL else { throw DirectoryWatchError.notALocalDirectory }
         let pair = AsyncStream<DirectoryChangeBatch>.makeStream(bufferingPolicy: .bufferingNewest(1))
-        let controller = FSEventStreamController(continuation: pair.continuation)
+        var roots: Set<String> = [
+            Self.normalizedWatchPath(directory.standardizedFileURL.path),
+            Self.normalizedWatchPath(directory.standardizedFileURL.resolvingSymlinksInPath().path),
+        ]
+        if let realPtr = Darwin.realpath(directory.path, nil) {
+            defer { free(realPtr) }
+            roots.insert(Self.normalizedWatchPath(String(cString: realPtr)))
+        }
+        let controller = FSEventStreamController(
+            continuation: pair.continuation,
+            watchedRoots: roots
+        )
         try controller.start(watching: directory, latency: latency)
         return DirectoryWatchSession(events: pair.stream, controller: controller)
     }
@@ -124,13 +159,15 @@ public struct FSEventsDirectoryWatcher: DirectoryWatching {
 
 private final class FSEventStreamController: @unchecked Sendable {
     private let continuation: AsyncStream<DirectoryChangeBatch>.Continuation
+    fileprivate let watchedRoots: Set<String>
     private let lock = NSLock()
     private var stream: FSEventStreamRef?
     private var started = false
     private var stopped = false
 
-    init(continuation: AsyncStream<DirectoryChangeBatch>.Continuation) {
+    init(continuation: AsyncStream<DirectoryChangeBatch>.Continuation, watchedRoots: Set<String>) {
         self.continuation = continuation
+        self.watchedRoots = watchedRoots
     }
 
     func start(watching directory: URL, latency: TimeInterval) throws {
@@ -201,7 +238,7 @@ private final class FSEventStreamController: @unchecked Sendable {
     deinit { stop() }
 }
 
-private let fseventStreamCallback: FSEventStreamCallback = { _, clientInfo, numberOfEvents, _, eventFlags, _ in
+private let fseventStreamCallback: FSEventStreamCallback = { _, clientInfo, numberOfEvents, eventPaths, eventFlags, _ in
     guard let clientInfo else { return }
     let controller = Unmanaged<FSEventStreamController>.fromOpaque(clientInfo).takeUnretainedValue()
     let fullRescanFlags = FSEventStreamEventFlags(
@@ -211,10 +248,20 @@ private let fseventStreamCallback: FSEventStreamCallback = { _, clientInfo, numb
         kFSEventStreamEventFlagEventIdsWrapped |
         kFSEventStreamEventFlagRootChanged
     )
+    let pathsPointer = eventPaths.assumingMemoryBound(to: UnsafePointer<CChar>.self)
     var fullReconciliation = false
-    for index in 0..<numberOfEvents where eventFlags[index] & fullRescanFlags != 0 {
-        fullReconciliation = true
-        break
+    var relevantCount = 0
+    for index in 0..<numberOfEvents {
+        if eventFlags[index] & fullRescanFlags != 0 {
+            fullReconciliation = true
+            relevantCount += 1
+        } else {
+            let path = String(cString: pathsPointer[index])
+            if FSEventsDirectoryWatcher.isDirectChildOrSelf(path, ofWatchedRoots: controller.watchedRoots) {
+                relevantCount += 1
+            }
+        }
     }
-    controller.emit(DirectoryChangeBatch(eventCount: numberOfEvents, requiresFullReconciliation: fullReconciliation))
+    guard relevantCount > 0 else { return }
+    controller.emit(DirectoryChangeBatch(eventCount: relevantCount, requiresFullReconciliation: fullReconciliation))
 }

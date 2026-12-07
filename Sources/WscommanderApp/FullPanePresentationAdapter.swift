@@ -73,6 +73,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
     private var regularRowFont = NSFont.systemFont(ofSize: 12)
     private var monospacedRowFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
     private var monospacedDigitRowFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+    private var localIconCache: [String: NSImage] = [:]
 
     override init() {
         super.init()
@@ -145,6 +146,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             tableView.usesAlternatingRowBackgroundColors = !theme.usesNativeStyle && palette?.list == nil && palette?.alternate == nil
             tableView.backgroundColor = palette?.list ?? defaultTableBackground
             scrollView.backgroundColor = palette?.list ?? defaultScrollBackground
+            tableView.marqueeAccentColor = palette?.markedRow ?? palette?.accent ?? .controlAccentColor
             for column in tableView.tableColumns where column.identifier.rawValue != "path" {
                 column.headerCell = makeHeader(title: column.title, theme: theme)
             }
@@ -258,6 +260,9 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             return
         }
         let supported = PaneColumn.available(in: snapshot.location)
+        if configuredLocation != snapshot.location {
+            localIconCache.removeAll(keepingCapacity: true)
+        }
         metadataColumns = Set(layout.visibleColumns).intersection(supported).subtracting([.name, .extension, .size, .modified, .location])
         for (index, preference) in layout.columns.enumerated() {
             let paneColumn = preference.id
@@ -462,7 +467,7 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             result.imageView = image
             result.textField = text
             NSLayoutConstraint.activate([
-                image.leadingAnchor.constraint(equalTo: result.leadingAnchor, constant: 3),
+                image.leadingAnchor.constraint(equalTo: result.leadingAnchor, constant: columnID.rawValue == "name" ? 14 : 3),
                 image.centerYAnchor.constraint(equalTo: result.centerYAnchor),
                 image.widthAnchor.constraint(equalToConstant: 16),
                 image.heightAnchor.constraint(equalToConstant: 16),
@@ -571,7 +576,16 @@ final class FullPanePresentationAdapter: NSObject, PanePresentationAdapter, @pre
             }
             // A per-file icon lookup can read custom icon metadata over the network.
             guard MountedVolume.containing(url, among: mountedVolumes)?.isLocal == false else {
-                return NSWorkspace.shared.icon(forFile: url.path)
+                let path = url.path
+                if let cached = localIconCache[path] {
+                    return cached
+                }
+                let image = NSWorkspace.shared.icon(forFile: path)
+                if localIconCache.count >= 512 {
+                    localIconCache.removeAll(keepingCapacity: true)
+                }
+                localIconCache[path] = image
+                return image
             }
             let type: UTType
             switch entry.kind {

@@ -1,14 +1,14 @@
 # WS Commander — Complete Technical Reference
 
-> WS Commander (`v1.0.12 Beta`, build `13`) is a free (`$0 USD`), MIT-licensed native macOS (`13.0+`) dual-pane file manager built in pure Swift 5 and AppKit with zero third-party dependencies, Apple Developer ID notarization, Darwin syscalls, Direct Copy (SMB) offload, a parallel `Run Now` queue, Smart App Uninstaller, Safe Cleaner, `wsc guard` agent file guardrails, and a built-in 30-tool local MCP server (`wsc mcp`).
+> WS Commander (`v1.0.13 Beta`, build `14`) is a free (`$0 USD`), MIT-licensed native macOS (`13.0+`) dual-pane file manager built in pure Swift 5 and AppKit with zero third-party dependencies, Apple Developer ID notarization, Darwin syscalls, Direct Copy (SMB) offload, a parallel `Run Now` queue, Smart App Uninstaller, Safe Cleaner, `wsc guard` agent file guardrails, and a built-in 30-tool local MCP server (`wsc mcp`).
 
 ## 1. Release, Checksum & Platform Facts
 
-- **Product:** WS Commander `1.0.12 Beta` (build `13`, released `2026-12-05`)
+- **Product:** WS Commander `1.0.13 Beta` (build `14`, released `2026-12-06`)
 - **Supported macOS:** macOS `13.0` or later (verified through macOS `27.2`), Universal Binary (`arm64` + `x86_64`)
 - **Signing & Notarization:** Signed with Developer ID (`WEB rjesenja d.o.o. (5X68L55TNU)`), notarized by Apple (`Accepted`, stapled)
-- **Download URL:** `https://github.com/wsagency/wscommander/releases/download/v1.0.12/WS-Commander-1.0.12-universal-notarized.zip`
-- **SHA-256 (`WS-Commander-1.0.12-universal-notarized.zip`):** `fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1`
+- **Download URL:** `https://github.com/wsagency/wscommander/releases/download/v1.0.13/WS-Commander-1.0.13-universal-notarized.zip`
+- **SHA-256 (`WS-Commander-1.0.13-universal-notarized.zip`):** `ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3`
 - **License & Price:** MIT Open Source, `$0 USD` forever, zero telemetry, zero ads, no account required
 - **Maintainer & Publisher:** Kristijan Lukačin (`@klukacin`) · WEB solutions Ltd (WS Agency), Markuševečka cesta 115, HR-10000 Zagreb, Croatia · `hello@ws.agency`
 - **Source & Org:** `https://github.com/wsagency/wscommander` · `https://github.com/wsagency`
@@ -17,8 +17,8 @@
 Verify locally in Terminal:
 
 ```bash
-shasum -a 256 ~/Downloads/WS-Commander-1.0.12-universal-notarized.zip
-# fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1
+shasum -a 256 ~/Downloads/WS-Commander-1.0.13-universal-notarized.zip
+# ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3
 spctl -a -vv "/Applications/WS Commander.app"
 # accepted · source=Notarized Developer ID
 ```

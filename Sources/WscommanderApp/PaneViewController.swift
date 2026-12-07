@@ -40,6 +40,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var listingTask: Task<Void, Never>?
     private var recursiveSizeTask: Task<Void, Never>?
     private var recursiveSizes: [PaneEntryID: Int64] = [:]
+    private var displayedRecursiveSizes: [PaneEntryID: Int64] = [:]
     private var metadataLoader: PaneMetadataLoader!
     private var selectionModel = PaneSelectionModel()
     private var selectedIDs: Set<PaneEntryID> {
@@ -90,6 +91,14 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var thumbnailControlsWidthConstraint: NSLayoutConstraint?
     private var isUpdatingCollectionSelection = false
     private var dragMarkTargetState = true
+    private var dragSessionBaseMarks: Set<PaneEntryID> = []
+    private var dragSessionRestoreMarks: Set<PaneEntryID> = []
+    private var dragSessionStartRow: Int = -1
+    private var dragSessionPreviousCursorID: PaneEntryID?
+    private var shiftAnchorID: PaneEntryID?
+    private var shiftSessionBaseMarks: Set<PaneEntryID>?
+    private var dragSessionPreviousShiftAnchorID: PaneEntryID?
+    private var dragSessionPreviousShiftBaseMarks: Set<PaneEntryID>?
     private let status = NSTextField(labelWithString: "")
     private let fullDiskAccessButton = NSButton(frame: .zero)
     private var showsFullDiskAccessPrompt = false
@@ -155,6 +164,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     var onSwitchPane: (() -> Void)?
     var onActivate: (() -> Void)?
     var onOpenNetworkVolumes: (() -> Void)?
+    var onConnectNetworkServer: ((URL) -> Void)?
+    var recentNetworkServersProvider: (() -> [NetworkServerAddress])?
     var onRouteCommand: ((NSEvent) -> Bool)?
     var onNavigationChanged: (() -> Void)?
     var onColumnLayoutEdit: ((SettingsMutation) -> Bool)?
@@ -261,6 +272,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             self?.focusTable()
         }
         locationMenuAdapter.onOpenNetworkVolumes = { [weak self] in self?.onOpenNetworkVolumes?() }
+        locationMenuAdapter.onConnectNetworkServer = { [weak self] url in self?.onConnectNetworkServer?(url) }
+        locationMenuAdapter.recentNetworkServersProvider = { [weak self] in self?.recentNetworkServersProvider?() ?? [] }
         pathAutocomplete.onCommit = { [weak self] item in
             guard let self else { return }
             self.pathField.stringValue = item.displayPath
@@ -314,6 +327,24 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         collectionPresentation.onSelectionChanged = { [weak self] indexes in
             self?.collectionSelectionDidChange(indexes)
         }
+        collectionPresentation.onBeginCommandDrag = { [weak self] row in
+            self?.beginCommandOrSpaceDrag(at: row) ?? false
+        }
+        collectionPresentation.onUpdateCommandDrag = { [weak self] row in
+            self?.updateCommandOrSpaceDrag(to: row)
+        }
+        collectionPresentation.onBeginShiftDrag = { [weak self] row in
+            self?.beginShiftDrag(at: row) ?? false
+        }
+        collectionPresentation.onUpdateShiftDrag = { [weak self] row in
+            self?.updateShiftDrag(to: row)
+        }
+        collectionPresentation.onCancelDragSelection = { [weak self] in
+            self?.cancelDragSelection()
+        }
+        collectionPresentation.onEndDragMark = { [weak self] in
+            self?.endDragMark()
+        }
         collectionPresentation.onActivate = { [weak self] in self?.onActivate?() }
         fullPresentation.onContextMenu = { [weak self] row in self?.contextMenu(forRow: row) }
         collectionPresentation.onContextMenu = { [weak self] row in self?.contextMenu(forRow: row) }
@@ -360,8 +391,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         let wasVisible = cursor >= 0 && (usesCollectionPresentation
             ? collectionPresentation.isItemVisible(at: cursor) : table.visibleRect.intersects(table.rect(ofRow: cursor)))
         let snapshot = presentationSnapshot()
-        fullPresentation.render(snapshot)
-        collectionPresentation.render(snapshot)
+        if usesCollectionPresentation {
+            collectionPresentation.render(snapshot)
+        } else {
+            fullPresentation.render(snapshot)
+        }
         syncPresentationSelectionAndCursor(scrollTo: wasVisible ? cursor : nil)
     }
 
@@ -533,13 +567,46 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         table.onArrowNavigation = { [weak self] keyCode, modifiers in
             self?.handleTableArrowNavigation(keyCode: keyCode, modifiers: modifiers) ?? false
         }
-        table.onBeginGutterOrSpaceDrag = { [weak self] row, spaceHeld in
-            self?.beginDragMark(at: row, spaceHeld: spaceHeld) ?? false
+        table.onCanDragRow = { [weak self] row in
+            guard let self, self.visibleEntries.indices.contains(row) else { return false }
+            return self.visibleEntries[row].name != ".."
         }
-        table.onDragMarkRow = { [weak self] row in self?.continueDragMark(at: row) }
-        table.onEndDragMark = { [weak self] in self?.endDragMark() }
-        table.onToggleMarkRow = { [weak self] row in self?.toggleMark(at: row) ?? false }
-        table.onShiftSelectToRow = { [weak self] row in self?.shiftSelect(to: row) ?? false }
+        table.onPlainClickRow = { [weak self] row in
+            guard let self else { return }
+            self.resetShiftSession()
+            self.setCursorRow(row, clearMarks: true)
+        }
+        table.onClearMarks = { [weak self] in
+            guard let self else { return }
+            self.resetShiftSession()
+            self.selectionModel.clearMarks()
+            self.syncPresentationSelectionAndCursor(scrollTo: nil, notifyCursorChanged: true)
+            self.announceMarkedSelection()
+        }
+        table.onBeginCommandOrSpaceDrag = { [weak self] row in
+            self?.beginCommandOrSpaceDrag(at: row) ?? false
+        }
+        table.onUpdateCommandOrSpaceDrag = { [weak self] row in
+            self?.updateCommandOrSpaceDrag(to: row)
+        }
+        table.onBeginShiftDrag = { [weak self] row in
+            self?.beginShiftDrag(at: row) ?? false
+        }
+        table.onUpdateShiftDrag = { [weak self] row in
+            self?.updateShiftDrag(to: row)
+        }
+        table.onBeginMarquee = { [weak self] mode in
+            self?.beginMarqueeSelection(mode: mode)
+        }
+        table.onUpdateMarquee = { [weak self] rows, cursorRow, mode in
+            self?.updateMarqueeSelection(rows: rows, cursorRow: cursorRow, mode: mode)
+        }
+        table.onCancelDragSelection = { [weak self] in
+            self?.cancelDragSelection()
+        }
+        table.onEndDragMark = { [weak self] in
+            self?.endDragMark()
+        }
         table.onPaneNavigation = { [weak self] event in self?.handlePaneNavigation(event) ?? false }
         table.onQuickSearch = { [weak self] event in self?.handleQuickSearch(event) ?? false }
         dragDropAdapter.install(on: table)
@@ -598,7 +665,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             statusRow.heightAnchor.constraint(equalToConstant: 18),
             thumbnailControls.heightAnchor.constraint(equalToConstant: 26),
             locationMenuAdapter.control.widthAnchor.constraint(greaterThanOrEqualToConstant: 110),
-            locationMenuAdapter.control.widthAnchor.constraint(lessThanOrEqualToConstant: 200)
+            locationMenuAdapter.control.widthAnchor.constraint(lessThanOrEqualToConstant: 240)
         ])
         view = root
         updateThemeChrome()
@@ -685,6 +752,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         if wasBranchView { cancelBranchView() }
         guard tabs.activeViewMode != mode || wasBranchView else { return }
         tabs.activeViewMode = mode
+        displayedLocation = nil
         updatePresentation()
         if wasBranchView { loadDirectory(origin: .ambient) } else { updateVisibleRows(origin: .ambient) }
         // Switching presentation does not make the current selection a new user selection.
@@ -695,9 +763,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         guard isViewLoaded else { return }
         cancelThumbnailRequests()
         let snapshot = presentationSnapshot()
-        fullPresentation.render(snapshot)
-        collectionPresentation.render(snapshot)
         let useCollection = usesCollectionPresentation
+        if useCollection {
+            collectionPresentation.render(snapshot)
+        } else {
+            fullPresentation.render(snapshot)
+        }
         scrollView.isHidden = useCollection
         collectionScrollView.isHidden = !useCollection
         thumbnailControls.isHidden = !useCollection || tabs.activeViewMode != .thumbnails
@@ -825,10 +896,19 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             let fallbackRow = matching.last ?? (visibleEntries.isEmpty ? nil : 0)
             selectionModel.setCursor(fallbackRow.flatMap { visibleEntries[$0].id })
         }
+        if let anchor = shiftAnchorID, !visibleEntries.contains(where: { $0.id == anchor }) {
+            resetShiftSession()
+        }
         syncPresentationSelectionAndCursor(scrollTo: scrollRow)
     }
 
+    private func resetShiftSession() {
+        shiftAnchorID = nil
+        shiftSessionBaseMarks = nil
+    }
+
     private func setSelectedRows(_ indexes: IndexSet, extending: Bool = false, origin: PaneViewChangeOrigin? = nil) {
+        resetShiftSession()
         var desired = extending ? currentSelectedIndexes : IndexSet()
         if extending { desired.formUnion(indexes) } else { desired = indexes }
         selectedIDs = Set(desired.compactMap { row in
@@ -843,6 +923,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private func setCursorRow(_ row: Int, clearMarks: Bool = false, origin: PaneViewChangeOrigin? = nil) {
         guard visibleEntries.indices.contains(row) else { return }
+        resetShiftSession()
         if clearMarks {
             selectionModel.clearMarks()
         }
@@ -855,35 +936,132 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         return movePaneCursor(keyCode: keyCode, extendingMarks: modifiers.contains(.shift))
     }
 
-    private func beginDragMark(at row: Int, spaceHeld _: Bool) -> Bool {
+    private func beginCommandOrSpaceDrag(at row: Int) -> Bool {
         guard visibleEntries.indices.contains(row) else { return false }
+        dragSessionRestoreMarks = selectionModel.selectedIDs
+        dragSessionPreviousCursorID = selectionModel.cursorID
+        dragSessionPreviousShiftAnchorID = shiftAnchorID
+        dragSessionPreviousShiftBaseMarks = shiftSessionBaseMarks
+        resetShiftSession()
         let entry = visibleEntries[row]
-        dragMarkTargetState = entry.name == ".." ? true : !selectedIDs.contains(entry.id)
-        if entry.name != ".." {
-            selectionModel.setMarked(dragMarkTargetState, for: [entry.id], entries: visibleEntries)
-        }
-        selectionModel.moveCursor(to: entry.id, in: visibleEntries)
+        dragSessionBaseMarks = selectionModel.selectedIDs
+        dragSessionStartRow = row
+        dragMarkTargetState = entry.name == ".." ? true : !dragSessionBaseMarks.contains(entry.id)
+        selectionModel.applyBrushRange(
+            baseMarks: dragSessionBaseMarks,
+            from: dragSessionStartRow,
+            to: row,
+            markState: dragMarkTargetState,
+            in: visibleEntries
+        )
         syncPresentationSelectionAndCursor(scrollTo: row)
         return true
     }
 
-    private func continueDragMark(at row: Int) {
-        guard visibleEntries.indices.contains(row) else { return }
-        let entry = visibleEntries[row]
-        if entry.name != ".." {
-            selectionModel.setMarked(dragMarkTargetState, for: [entry.id], entries: visibleEntries)
-        }
-        selectionModel.moveCursor(to: entry.id, in: visibleEntries)
+    private func updateCommandOrSpaceDrag(to row: Int) {
+        guard visibleEntries.indices.contains(row), dragSessionStartRow >= 0 else { return }
+        selectionModel.applyBrushRange(
+            baseMarks: dragSessionBaseMarks,
+            from: dragSessionStartRow,
+            to: row,
+            markState: dragMarkTargetState,
+            in: visibleEntries
+        )
         syncPresentationSelectionAndCursor(scrollTo: row)
+    }
+
+    private func beginShiftDrag(at row: Int) -> Bool {
+        guard visibleEntries.indices.contains(row) else { return false }
+        dragSessionRestoreMarks = selectionModel.selectedIDs
+        dragSessionPreviousCursorID = selectionModel.cursorID
+        dragSessionPreviousShiftAnchorID = shiftAnchorID
+        dragSessionPreviousShiftBaseMarks = shiftSessionBaseMarks
+
+        if let existingAnchor = shiftAnchorID,
+           let anchorIndex = visibleEntries.firstIndex(where: { $0.id == existingAnchor }),
+           let existingBase = shiftSessionBaseMarks {
+            dragSessionBaseMarks = existingBase
+            dragSessionStartRow = anchorIndex
+        } else {
+            let initialBase = selectionModel.selectedIDs
+            let anchorIndex: Int
+            if let cursor = cursorEntry,
+               let cursorIndex = visibleEntries.firstIndex(where: { $0.id == cursor.id }),
+               !(cursor.name == ".." && initialBase.isEmpty) {
+                anchorIndex = cursorIndex
+            } else {
+                anchorIndex = row
+            }
+            shiftAnchorID = visibleEntries[anchorIndex].id
+            shiftSessionBaseMarks = initialBase
+            dragSessionBaseMarks = initialBase
+            dragSessionStartRow = anchorIndex
+        }
+
+        dragMarkTargetState = true
+        selectionModel.applyBrushRange(
+            baseMarks: dragSessionBaseMarks,
+            from: dragSessionStartRow,
+            to: row,
+            markState: true,
+            in: visibleEntries
+        )
+        syncPresentationSelectionAndCursor(scrollTo: row)
+        return true
+    }
+
+    private func updateShiftDrag(to row: Int) {
+        guard visibleEntries.indices.contains(row), dragSessionStartRow >= 0 else { return }
+        selectionModel.applyBrushRange(
+            baseMarks: dragSessionBaseMarks,
+            from: dragSessionStartRow,
+            to: row,
+            markState: true,
+            in: visibleEntries
+        )
+        syncPresentationSelectionAndCursor(scrollTo: row)
+    }
+
+    private func beginMarqueeSelection(mode _: MarqueeSelectionMode) {
+        dragSessionRestoreMarks = selectionModel.selectedIDs
+        dragSessionPreviousCursorID = selectionModel.cursorID
+        dragSessionPreviousShiftAnchorID = shiftAnchorID
+        dragSessionPreviousShiftBaseMarks = shiftSessionBaseMarks
+        resetShiftSession()
+        dragSessionBaseMarks = selectionModel.selectedIDs
+        dragSessionStartRow = -1
+    }
+
+    private func updateMarqueeSelection(rows: IndexSet, cursorRow: Int?, mode: MarqueeSelectionMode) {
+        selectionModel.applyMarqueeSelection(
+            baseMarks: dragSessionBaseMarks,
+            intersectingRows: rows,
+            cursorRow: cursorRow,
+            mode: mode,
+            in: visibleEntries
+        )
+        syncPresentationSelectionAndCursor(scrollTo: cursorRow)
+    }
+
+    private func cancelDragSelection() {
+        selectionModel.replaceSelection(with: dragSessionRestoreMarks)
+        selectionModel.setCursor(dragSessionPreviousCursorID)
+        shiftAnchorID = dragSessionPreviousShiftAnchorID
+        shiftSessionBaseMarks = dragSessionPreviousShiftBaseMarks
+        syncPresentationSelectionAndCursor(scrollTo: nil)
     }
 
     private func endDragMark() {
         cursorChanged()
         announceMarkedSelection()
+        if showOnlySelected && !isUpdatingVisibleRows {
+            updateVisibleRows()
+        }
     }
 
     private func toggleMark(at row: Int) -> Bool {
         guard visibleEntries.indices.contains(row) else { return false }
+        resetShiftSession()
         let entry = visibleEntries[row]
         if entry.name != ".." {
             selectionModel.toggle(entry.id)
@@ -894,16 +1072,8 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         return true
     }
 
-    private func shiftSelect(to row: Int) -> Bool {
-        guard visibleEntries.indices.contains(row) else { return false }
-        let originID = cursorEntry?.id
-        selectionModel.shiftMoveCursor(from: originID, to: visibleEntries[row].id, markState: true, in: visibleEntries)
-        syncPresentationSelectionAndCursor(scrollTo: row, notifyCursorChanged: true)
-        announceMarkedSelection()
-        return true
-    }
-
     var canUseBriefNavigation: Bool { tabs.activeViewMode == .brief && !branchViewAdapter.isActive }
+    var canUseThumbnailNavigation: Bool { tabs.activeViewMode == .thumbnails && !branchViewAdapter.isActive }
     var commandBindingScope: BindingScope { canUseBriefNavigation ? .paneBrief : .pane }
     func moveBriefCursor(_ direction: KeyDirection, modifiers: KeyModifiers) -> Bool {
         guard canUseBriefNavigation else { return false }
@@ -916,6 +1086,32 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         case .down: next = current + 1
         case .up: next = current - 1
         }
+        return applyDirectionalMove(from: current, to: next, modifiers: modifiers)
+    }
+
+    func moveThumbnailCursor(_ direction: KeyDirection, modifiers: KeyModifiers) -> Bool {
+        guard canUseThumbnailNavigation, !visibleEntries.isEmpty else { return false }
+        let current = currentCursorIndex >= 0 ? currentCursorIndex : 0
+        let columns = collectionPresentation.columnsPerRow
+        let next: Int
+        switch direction {
+        case .left: next = current - 1
+        case .right: next = current + 1
+        case .up: next = current - columns
+        case .down:
+            if current + columns < visibleEntries.count {
+                next = current + columns
+            } else if current < visibleEntries.count - 1 {
+                next = visibleEntries.count - 1
+            } else {
+                next = current
+            }
+        }
+        guard next != current else { return true }
+        return applyDirectionalMove(from: current, to: next, modifiers: modifiers)
+    }
+
+    private func applyDirectionalMove(from current: Int, to next: Int, modifiers: KeyModifiers) -> Bool {
         guard visibleEntries.indices.contains(next) else { return true }
         if modifiers.contains(.command) {
             _ = toggleMark(at: next)
@@ -1075,6 +1271,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         }
     }
     func toggleCurrentMarkAndAdvance() {
+        resetShiftSession()
         let row = currentCursorIndex >= 0 ? currentCursorIndex : 0
         guard visibleEntries.indices.contains(row) else { return }
         let current = visibleEntries[row]
@@ -1116,6 +1313,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
                 guard let self, let row = self.visibleEntries.firstIndex(where: { $0.id == id }) else { return }
                 if let sortColumn = PaneVisibleRows.metadataSortColumn(for: self.sort),
                    values[sortColumn] != nil {
+                    self.displayedLocation = nil
                     self.updateVisibleRows(origin: .ambient, showsProgress: false)
                 } else {
                     if let sortColumn = PaneVisibleRows.metadataSortColumn(for: self.sort),
@@ -1159,6 +1357,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private func tableSelectionDidChange(_ indexes: IndexSet) {
         guard !isUpdatingVisibleRows, !isUpdatingCollectionSelection else { return }
         if indexes.count <= 1 {
+            resetShiftSession()
             selectionModel.clearMarks()
             let cursorIndex = indexes.last ?? -1
             selectionModel.setCursor(visibleEntries.indices.contains(cursorIndex) ? visibleEntries[cursorIndex].id : nil)
@@ -1178,7 +1377,12 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     }
     private func collectionSelectionDidChange(_ indexes: IndexSet) {
         guard usesCollectionPresentation, !isUpdatingCollectionSelection else { return }
-        if indexes.count <= 1 {
+        if indexes.isEmpty {
+            resetShiftSession()
+            selectionModel.clearMarks()
+            syncPresentationSelectionAndCursor(scrollTo: nil)
+        } else if indexes.count == 1 && NSEvent.modifierFlags.intersection([.command, .shift]).isEmpty {
+            resetShiftSession()
             selectionModel.clearMarks()
             let cursorIndex = indexes.min() ?? -1
             selectionModel.setCursor(visibleEntries.indices.contains(cursorIndex) ? visibleEntries[cursorIndex].id : nil)
@@ -1316,7 +1520,6 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         switch event.keyCode {
         case 115, 119, 116, 121: return movePaneCursor(keyCode: event.keyCode, extendingMarks: extending)
         case 123, 124, 125, 126:
-            guard canUseBriefNavigation else { return false }
             guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
             let direction: KeyDirection = switch event.keyCode {
             case 123: .left
@@ -1324,7 +1527,13 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             case 125: .down
             default: .up
             }
-            return moveBriefCursor(direction, modifiers: extending ? [.shift] : [])
+            if canUseBriefNavigation {
+                return moveBriefCursor(direction, modifiers: extending ? [.shift] : [])
+            }
+            if canUseThumbnailNavigation {
+                return moveThumbnailCursor(direction, modifiers: extending ? [.shift] : [])
+            }
+            return false
         default: return false
         }
     }
@@ -1733,11 +1942,26 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         visibleStatistics = prepared.statistics
         if !branchViewAdapter.isActive, let parent = parentEntry() { visibleEntries.insert(parent, at: 0) }
         if branchViewAdapter.isActive { visibleStatistics = PaneEntryStatistics(entries: visibleEntries, recursiveSizes: recursiveSizes) }
+        let entriesUnchanged = sameLocationReload
+            && !branchViewAdapter.isActive
+            && origin == .ambient
+            && visibleEntries == previousEntries
+            && displayedRecursiveSizes == recursiveSizes
+            && pendingSelection == nil
         displayedLocation = branchViewAdapter.isActive ? nil : navigation.location
-        if usesCollectionPresentation { cancelThumbnailRequests() }
-        refreshFullPresentation()
-        visibleTableRowsDidChange(Notification(name: NSView.boundsDidChangeNotification))
-        refreshCollectionPresentation()
+        displayedRecursiveSizes = recursiveSizes
+        if entriesUnchanged {
+            updateStatus()
+            publishCommittedListingIfReady()
+            return
+        }
+        if usesCollectionPresentation {
+            cancelThumbnailRequests()
+            refreshCollectionPresentation()
+        } else {
+            refreshFullPresentation()
+            visibleTableRowsDidChange(Notification(name: NSView.boundsDidChangeNotification))
+        }
         applySelectionFromIDs(
             neighborFallback: shouldSelectNeighborAfterRemoval ? (previousEntries, previousCursorIndex) : nil
         )
@@ -1883,6 +2107,7 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
         announceMarkedSelection()
     }
     func deselectAllEntries() {
+        resetShiftSession()
         selectionModel.clearMarks()
         syncPresentationSelectionAndCursor(scrollTo: nil, notifyCursorChanged: true)
         if showOnlySelected { updateVisibleRows() }

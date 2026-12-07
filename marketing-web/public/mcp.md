@@ -2,7 +2,7 @@
 title: WS Commander MCP Filesystem Server — Security & 30-Tool Reference
 description: Connect Claude Code, Claude Desktop, and OpenAI Codex to WS Commander on macOS over an owner-only 0600 Unix socket with off-by-default switches, 30 scoped MCP tools (wsc mcp), and wsc guard.
 canonical: https://wscommander.com/mcp
-last-updated: 2026-12-05
+last-updated: 2026-12-07
 ---
 
 # WS Commander MCP Filesystem Server

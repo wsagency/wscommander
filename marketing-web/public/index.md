@@ -2,17 +2,17 @@
 title: WS Commander — Native macOS Dual-Pane File Manager for Speed & AI Agents
 description: Free, MIT-licensed macOS dual-pane file manager in pure Swift 5 & AppKit with Darwin syscalls, Direct Copy (SMB), parallel queue, and a built-in 30-tool MCP server.
 canonical: https://wscommander.com/
-last-updated: 2026-12-05
+last-updated: 2026-12-07
 ---
 
 # WS Commander
 
-> **WS Commander** (`v1.0.12 Beta`, build `13`) is the free (`$0 USD`), MIT-licensed, zero-dependency Swift 5 and AppKit dual-pane macOS file manager matching ForkLift 4, Commander One, Nimble Commander, and Double Commander on `F3`–`F8` workflows — while uniquely pairing Darwin `clonefile`/`fcopyfile` speed with a built-in 30-tool local MCP server (`wsc mcp`) over a `0600` Unix socket for AI agents.
+> **WS Commander** (`v1.0.13 Beta`, build `14`) is the free (`$0 USD`), MIT-licensed, zero-dependency Swift 5 and AppKit dual-pane macOS file manager matching ForkLift 4, Commander One, Nimble Commander, and Double Commander on `F3`–`F8` workflows — while uniquely pairing Darwin `clonefile`/`fcopyfile` speed with a built-in 30-tool local MCP server (`wsc mcp`) over a `0600` Unix socket for AI agents.
 
 ## Quick Facts
 
-- **Download:** [WS-Commander-1.0.12-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.12/WS-Commander-1.0.12-universal-notarized.zip)
-- **SHA-256:** `fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1`
+- **Download:** [WS-Commander-1.0.13-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.13/WS-Commander-1.0.13-universal-notarized.zip)
+- **SHA-256:** `ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3`
 - **Source & Organization:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) ([`@wsagency`](https://github.com/wsagency))
 - **Creator & Publisher:** Kristijan Lukačin (`@klukacin`) · WEB solutions Ltd (WS Agency), Zagreb, Croatia
 - **License & Price:** MIT Open Source · `$0 USD` forever

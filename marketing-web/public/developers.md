@@ -2,7 +2,7 @@
 title: WS Commander Developer Portal — REST API, OpenAPI 3.1, MCP & NLWeb
 description: Zero-auth public developer sandbox, OpenAPI 3.1 specification, Streamable HTTP Docs MCP server, NLWeb v0.55 endpoint, and WebMCP integration guide.
 canonical: https://wscommander.com/developers
-last-updated: 2026-12-05
+last-updated: 2026-12-07
 ---
 
 # WS Commander Developer Portal

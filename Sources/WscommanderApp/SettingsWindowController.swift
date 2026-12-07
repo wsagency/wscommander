@@ -408,10 +408,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
         badgeLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let badge = NSView()
-        badge.wantsLayer = true
-        badge.layer?.cornerRadius = 4
-        badge.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.35).cgColor
+        let badge = SettingsSearchBadgeView()
         badge.translatesAutoresizingMaskIntoConstraints = false
         badge.addSubview(badgeLabel)
         NSLayoutConstraint.activate([
@@ -1295,4 +1292,33 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         formatter.maximumFractionDigits = 2
         return formatter
     }()
+}
+
+@MainActor
+private final class SettingsSearchBadgeView: NSView {
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.cornerRadius = 4
+            layer?.borderWidth = 0.5
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.11).cgColor
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
+        }
+    }
 }

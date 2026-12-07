@@ -45,7 +45,70 @@ final class UXImprovementsTests: XCTestCase {
         XCTAssertTrue(model.effectiveSelectedEntries(in: entries).isEmpty)
     }
 
-    func testNetworkVolumeHostNormalizationAndBadges() {
+    func testPaneSelectionModelBrushAndMarqueeDragSelection() {
+        let entries = [entry("..", isDir: true), entry("a.txt"), entry("b.txt"), entry("c.txt"), entry("d.txt")]
+        var model = PaneSelectionModel()
+        model.setMarked(true, for: [entries[4].id], entries: entries)
+        let baseMarks = model.selectedIDs
+
+        // Brush range 1 -> 3 marks a, b, c while keeping pre-existing d marked.
+        model.applyBrushRange(baseMarks: baseMarks, from: 1, to: 3, markState: true, in: entries)
+        XCTAssertEqual(model.selectedEntries(in: entries).map(\.name), ["a.txt", "b.txt", "c.txt", "d.txt"])
+        XCTAssertEqual(model.cursorID, entries[3].id)
+
+        // Pulling drag back from 3 -> 2 shrinks swept range to a, b while still keeping d marked.
+        model.applyBrushRange(baseMarks: baseMarks, from: 1, to: 2, markState: true, in: entries)
+        XCTAssertEqual(model.selectedEntries(in: entries).map(\.name), ["a.txt", "b.txt", "d.txt"])
+        XCTAssertEqual(model.cursorID, entries[2].id)
+
+        // Reverse brush unmarks [1...2] while keeping d marked; ".." is never marked even if in range [0...2].
+        let beforeUnmark = model.selectedIDs
+        model.applyBrushRange(baseMarks: beforeUnmark, from: 0, to: 2, markState: false, in: entries)
+        XCTAssertEqual(model.selectedEntries(in: entries).map(\.name), ["d.txt"])
+
+        // Marquee replace ignores ".." and replaces prior marks.
+        model.applyMarqueeSelection(
+            baseMarks: [entries[4].id],
+            intersectingRows: IndexSet([0, 1, 2]),
+            cursorRow: 2,
+            mode: .replace,
+            in: entries
+        )
+        XCTAssertEqual(model.selectedEntries(in: entries).map(\.name), ["a.txt", "b.txt"])
+        XCTAssertEqual(model.cursorID, entries[2].id)
+
+        // Marquee extend unions with baseMarks.
+        model.applyMarqueeSelection(
+            baseMarks: [entries[4].id],
+            intersectingRows: IndexSet([1, 2]),
+            cursorRow: 2,
+            mode: .extend,
+            in: entries
+        )
+        XCTAssertEqual(model.selectedEntries(in: entries).map(\.name), ["a.txt", "b.txt", "d.txt"])
+
+        // Marquee toggle performs symmetric difference (toggles overlap off, untouched on).
+        model.applyMarqueeSelection(
+            baseMarks: [entries[1].id, entries[4].id],
+            intersectingRows: IndexSet([1, 2]),
+            cursorRow: 2,
+            mode: .toggle,
+            in: entries
+        )
+        XCTAssertEqual(model.selectedEntries(in: entries).map(\.name), ["b.txt", "d.txt"])
+
+        // Empty marquee with .replace clears marks cleanly.
+        model.applyMarqueeSelection(
+            baseMarks: [entries[4].id],
+            intersectingRows: IndexSet(),
+            cursorRow: nil,
+            mode: .replace,
+            in: entries
+        )
+        XCTAssertTrue(model.selectedIDs.isEmpty)
+    }
+
+    func testNetworkVolumeHostNormalizationAndBadges() throws {
         XCTAssertEqual(
             NetworkVolumeMounter.normalizedServerHost(filesystemType: "smbfs", source: "//klukacin@m5._smb._tcp.local/Downloads"),
             "m5"
@@ -53,6 +116,18 @@ final class UXImprovementsTests: XCTestCase {
         XCTAssertEqual(
             NetworkVolumeMounter.normalizedServerHost(filesystemType: "smbfs", source: "//nas.local/Media"),
             "nas"
+        )
+        XCTAssertEqual(
+            NetworkVolumeMounter.normalizedServerHost(filesystemType: "smbfs", source: "//klukacin@Kristijan M5._smb._tcp.local/Downloads"),
+            "Kristijan M5"
+        )
+        XCTAssertEqual(
+            NetworkVolumeMounter.normalizedServerHost(filesystemType: "smbfs", source: "//klukacin@Kristijan%20M5._smb._tcp.local/Downloads"),
+            "Kristijan M5"
+        )
+        XCTAssertEqual(
+            NetworkVolumeMounter.normalizedServerHost(filesystemType: "smbfs", source: "//klukacin@Kristijan-M5.local/Macintosh HD"),
+            "Kristijan-M5"
         )
 
         let info = NetworkVolumeInfo(
@@ -75,6 +150,19 @@ final class UXImprovementsTests: XCTestCase {
             serverHost: "m5"
         )
         XCTAssertEqual(mounted.displayServerBadge, "m5 · SMB")
+
+        let tempCacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-host-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempCacheDir) }
+        let cache = NetworkVolumeHostCache(fileURL: tempCacheDir.appendingPathComponent("volume-host-cache.json"))
+        cache.record(volumes: [mounted])
+
+        let cachedSubdir = cache.cachedHost(for: URL(fileURLWithPath: "/Volumes/Downloads/Subfolder/File.txt"))
+        XCTAssertEqual(cachedSubdir?.serverHost, "m5")
+        XCTAssertEqual(cachedSubdir?.protocolName, "SMB")
+        XCTAssertEqual(cachedSubdir?.displayServerBadge, "m5 · SMB")
+        XCTAssertEqual(cachedSubdir?.serverURLString, "smb://m5/Downloads")
+        XCTAssertNil(cache.cachedHost(for: URL(fileURLWithPath: "/Volumes/DownloadsBackup/File.txt")))
     }
 
     func testPanelDateFormattingPresetsAndCustomPattern() {

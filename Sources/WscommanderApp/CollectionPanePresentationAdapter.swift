@@ -17,6 +17,12 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     var onThumbnailSizeChanged: (() -> Void)?
     var onActivate: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
+    var onBeginCommandDrag: ((Int) -> Bool)?
+    var onUpdateCommandDrag: ((Int) -> Void)?
+    var onBeginShiftDrag: ((Int) -> Bool)?
+    var onUpdateShiftDrag: ((Int) -> Void)?
+    var onCancelDragSelection: (() -> Void)?
+    var onEndDragMark: (() -> Void)?
     /// Called for a right-click with the clicked item index, or nil for empty space.
     var onContextMenu: ((Int?) -> NSMenu?)? {
         get { collectionView.onContextMenu }
@@ -24,6 +30,12 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     }
     var rowsPerColumn: Int {
         max(1, Int(collectionView.bounds.height / max(layout.itemSize.height, 1)))
+    }
+    var columnsPerRow: Int {
+        let width = collectionView.bounds.width
+        let itemWidth = max(1, layout.itemSize.width)
+        let spacing = max(0, layout.minimumInteritemSpacing)
+        return max(1, Int((width + spacing) / (itemWidth + spacing)))
     }
 
     private var snapshot: PanePresentationSnapshot?
@@ -38,6 +50,12 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         defaultBackgroundColors = collectionView.backgroundColors
         collectionView.onActivate = { [weak self] in self?.onActivate?() }
         collectionView.onForwardKey = { [weak self] event in self?.onForwardKey?(event) }
+        collectionView.onBeginCommandDrag = { [weak self] item in self?.onBeginCommandDrag?(item) ?? false }
+        collectionView.onUpdateCommandDrag = { [weak self] item in self?.onUpdateCommandDrag?(item) }
+        collectionView.onBeginShiftDrag = { [weak self] item in self?.onBeginShiftDrag?(item) ?? false }
+        collectionView.onUpdateShiftDrag = { [weak self] item in self?.onUpdateShiftDrag?(item) }
+        collectionView.onCancelDragSelection = { [weak self] in self?.onCancelDragSelection?() }
+        collectionView.onEndDragMark = { [weak self] in self?.onEndDragMark?() }
         collectionView.collectionViewLayout = layout
         collectionView.dataSource = self
         collectionView.delegate = self
@@ -136,7 +154,10 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
     }
 
     func applySelection(_ indexes: IndexSet) {
-        collectionView.selectionIndexPaths = Set(indexes.map { IndexPath(item: $0, section: 0) })
+        let target = Set(indexes.map { IndexPath(item: $0, section: 0) })
+        if collectionView.selectionIndexPaths != target {
+            collectionView.selectionIndexPaths = target
+        }
     }
 
     func scrollToItem(at row: Int) {
@@ -199,10 +220,12 @@ final class CollectionPanePresentationAdapter: NSObject, PanePresentationAdapter
         cancelThumbnail(for: id)
     }
 
-    func collectionViewSelectionDidChange(_ notification: Notification) {
-        onSelectionChanged?(IndexSet(collectionView.selectionIndexPaths.compactMap {
-            $0.section == 0 ? $0.item : nil
-        }))
+    func collectionView(_ collectionView: NSCollectionView, didSelectItemsAt indexPaths: Set<IndexPath>) {
+        onSelectionChanged?(selectedIndexes)
+    }
+
+    func collectionView(_ collectionView: NSCollectionView, didDeselectItemsAt indexPaths: Set<IndexPath>) {
+        onSelectionChanged?(selectedIndexes)
     }
 
     @objc private func thumbnailSizeChanged(_ sender: NSSlider) {
@@ -255,6 +278,12 @@ final class CommanderPaneCollectionView: NSCollectionView {
     var onActivate: (() -> Void)?
     var onForwardKey: ((NSEvent) -> Void)?
     var onContextMenu: ((Int?) -> NSMenu?)?
+    var onBeginCommandDrag: ((Int) -> Bool)?
+    var onUpdateCommandDrag: ((Int) -> Void)?
+    var onBeginShiftDrag: ((Int) -> Bool)?
+    var onUpdateShiftDrag: ((Int) -> Void)?
+    var onCancelDragSelection: (() -> Void)?
+    var onEndDragMark: (() -> Void)?
     override var acceptsFirstResponder: Bool { true }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -264,17 +293,91 @@ final class CommanderPaneCollectionView: NSCollectionView {
 
     override func mouseDown(with event: NSEvent) {
         onActivate?()
+        if window?.firstResponder !== self {
+            window?.makeFirstResponder(self)
+        }
+        let point = convert(event.locationInWindow, from: nil)
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if !modifiers.contains(.control),
+           let itemIndex = indexPathForItem(at: point)?.item {
+            if modifiers.contains(.command), onBeginCommandDrag?(itemIndex) == true {
+                trackItemRangeDrag(startingEvent: event, initialItem: itemIndex) { [weak self] hoveredItem in
+                    self?.onUpdateCommandDrag?(hoveredItem)
+                }
+                return
+            }
+            if modifiers.contains(.shift), onBeginShiftDrag?(itemIndex) == true {
+                trackItemRangeDrag(startingEvent: event, initialItem: itemIndex) { [weak self] hoveredItem in
+                    self?.onUpdateShiftDrag?(hoveredItem)
+                }
+                return
+            }
+        }
         super.mouseDown(with: event)
+    }
+
+    private func trackItemRangeDrag(startingEvent: NSEvent, initialItem: Int, onUpdateItem: (Int) -> Void) {
+        var lastItem = initialItem
+        var lastEvent = startingEvent
+        var cancelled = false
+
+        while true {
+            let currentPoint = convert(lastEvent.locationInWindow, from: nil)
+            let outsideVisible = !visibleRect.contains(currentPoint)
+            let deadline = outsideVisible ? Date(timeIntervalSinceNow: 0.03) : .distantFuture
+            guard let nextEvent = window?.nextEvent(
+                matching: [.leftMouseDragged, .leftMouseUp, .keyDown],
+                until: deadline,
+                inMode: .eventTracking,
+                dequeue: true
+            ) else {
+                if lastEvent.timestamp == 0 || (NSEvent.pressedMouseButtons & 1) == 0 {
+                    break
+                }
+                autoscroll(with: lastEvent)
+                if let hoveredItem = clampedHoveredItem(for: lastEvent), hoveredItem != lastItem {
+                    lastItem = hoveredItem
+                    onUpdateItem(hoveredItem)
+                }
+                continue
+            }
+
+            if nextEvent.type == .leftMouseUp {
+                break
+            }
+            if nextEvent.type == .keyDown {
+                if nextEvent.keyCode == 53 {
+                    cancelled = true
+                    break
+                }
+                continue
+            }
+
+            lastEvent = nextEvent
+            autoscroll(with: nextEvent)
+            if let hoveredItem = clampedHoveredItem(for: nextEvent), hoveredItem != lastItem {
+                lastItem = hoveredItem
+                onUpdateItem(hoveredItem)
+            }
+        }
+
+        if cancelled {
+            onCancelDragSelection?()
+        } else {
+            onEndDragMark?()
+        }
+    }
+
+    private func clampedHoveredItem(for event: NSEvent) -> Int? {
+        let point = convert(event.locationInWindow, from: nil)
+        let clampedX = min(max(point.x, bounds.minX + 1), max(bounds.minX + 1, bounds.maxX - 1))
+        let clampedY = min(max(point.y, bounds.minY + 1), max(bounds.minY + 1, bounds.maxY - 1))
+        return indexPathForItem(at: NSPoint(x: clampedX, y: clampedY))?.item
     }
 
     override func keyDown(with event: NSEvent) {
         onActivate?()
-        let isArrow = AppKitKeyBindingAdapter.binding(for: event, scope: .pane).map {
-            if case .arrow = $0.key { true } else { false }
-        } ?? false
-        if mode == .thumbnails, isArrow {
-            super.keyDown(with: event)
-        } else if let onForwardKey {
+        if let onForwardKey {
             onForwardKey(event)
         } else {
             super.keyDown(with: event)

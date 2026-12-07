@@ -2,7 +2,7 @@
 
 [![mcptry](https://mcptry.com/badge/com.wscommander/docs)](https://mcptry.com/servers/com.wscommander/docs)
 
-**Status:** Public Beta (`v1.0.12 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Compare:** [Total Commander Alternatives for Mac](https://wscommander.com/compare/total-commander-alternatives-mac) · **MCP Docs:** [30-Tool MCP Setup & Security](https://wscommander.com/docs/mcp-server) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE)
+**Status:** Public Beta (`v1.0.13 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Compare:** [Total Commander Alternatives for Mac](https://wscommander.com/compare/total-commander-alternatives-mac) · **MCP Docs:** [30-Tool MCP Setup & Security](https://wscommander.com/docs/mcp-server) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE)
 
 *Developed by [Kristijan Lukačin (@klukacin)](https://github.com/klukacin) · Made with love by [WS Agency](https://ws.agency/)*
 
@@ -13,11 +13,11 @@ WS Commander is a native macOS dual-pane file manager for local APFS/HFS+ volume
 
 ## Installation, Notes & Warning
 
-1. Download **`WS-Commander-1.0.12-universal-notarized.zip`** from the [latest GitHub Release](https://github.com/wsagency/wscommander/releases/latest) (or via [wscommander.com](https://wscommander.com/#download)).
+1. Download **`WS-Commander-1.0.13-universal-notarized.zip`** from the [latest GitHub Release](https://github.com/wsagency/wscommander/releases/latest) (or via [wscommander.com](https://wscommander.com/#download)).
 2. Verify the SHA-256 checksum before installing:
    ```sh
-   shasum -a 256 ~/Downloads/WS-Commander-1.0.12-universal-notarized.zip
-   # Expected: fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1
+   shasum -a 256 ~/Downloads/WS-Commander-1.0.13-universal-notarized.zip
+   # Expected: ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3
    ```
 3. Unzip the archive and drag **WS Commander.app** into `/Applications`.
 4. Optionally confirm Gatekeeper & Apple notarization:

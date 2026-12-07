@@ -924,6 +924,12 @@ public struct PaneListingModel: Sendable {
     }
 }
 
+public enum MarqueeSelectionMode: Sendable {
+    case replace
+    case extend
+    case toggle
+}
+
 public struct PaneSelectionModel: Sendable {
     public private(set) var selectedIDs: Set<PaneEntryID> = []
     public private(set) var cursorID: PaneEntryID?
@@ -1017,6 +1023,64 @@ public struct PaneSelectionModel: Sendable {
         }
         cursorID = targetID
         return resolvedMark
+    }
+
+    /// Recomputes marked entries from a drag-session baseline across the clamped inclusive row range
+    /// `[startRow...endRow]`, allowing drag reversals to shrink the swept selection cleanly.
+    public mutating func applyBrushRange(
+        baseMarks: Set<PaneEntryID>,
+        from startRow: Int,
+        to endRow: Int,
+        markState: Bool,
+        in entries: [PaneEntry]
+    ) {
+        guard !entries.isEmpty else {
+            selectedIDs = []
+            return
+        }
+        let clampedStart = min(max(0, startRow), entries.count - 1)
+        let clampedEnd = min(max(0, endRow), entries.count - 1)
+        let validAvailable = Set(entries.lazy.filter { $0.name != ".." }.map(\.id))
+        var updated = baseMarks.intersection(validAvailable)
+        let lower = min(clampedStart, clampedEnd)
+        let upper = max(clampedStart, clampedEnd)
+        let rangeIDs = entries[lower...upper].compactMap { $0.name == ".." ? nil : $0.id }
+        if markState {
+            updated.formUnion(rangeIDs)
+        } else {
+            updated.subtract(rangeIDs)
+        }
+        selectedIDs = updated
+        if entries.indices.contains(endRow) {
+            cursorID = entries[endRow].id
+        }
+    }
+
+    /// Applies a rectangular marquee selection against `baseMarks` using `mode`, ignoring `..` entries.
+    public mutating func applyMarqueeSelection(
+        baseMarks: Set<PaneEntryID>,
+        intersectingRows: IndexSet,
+        cursorRow: Int?,
+        mode: MarqueeSelectionMode,
+        in entries: [PaneEntry]
+    ) {
+        let validAvailable = Set(entries.lazy.filter { $0.name != ".." }.map(\.id))
+        let marqueeIDs = Set(intersectingRows.compactMap { row -> PaneEntryID? in
+            guard entries.indices.contains(row), entries[row].name != ".." else { return nil }
+            return entries[row].id
+        })
+        let preservedBase = baseMarks.intersection(validAvailable)
+        switch mode {
+        case .replace:
+            selectedIDs = marqueeIDs
+        case .extend:
+            selectedIDs = preservedBase.union(marqueeIDs)
+        case .toggle:
+            selectedIDs = preservedBase.symmetricDifference(marqueeIDs)
+        }
+        if let cursorRow, entries.indices.contains(cursorRow) {
+            cursorID = entries[cursorRow].id
+        }
     }
 
     /// Returns marked entries, or falls back to the focused cursor entry (excluding `..`) when nothing is marked.

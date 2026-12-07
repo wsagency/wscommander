@@ -38,6 +38,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     private enum PickerAction {
         case selectLocation(PaneLocation)
         case openNetworkVolumes
+        case connectNetworkServer(URL)
     }
 
     private struct PickerRow {
@@ -62,6 +63,9 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
     let control = LocationPopUpButton()
     var onSelectLocation: ((PaneLocation) -> Void)?
     var onOpenNetworkVolumes: (() -> Void)?
+    var onConnectNetworkServer: ((URL) -> Void)?
+    var recentNetworkServersProvider: (() -> [NetworkServerAddress])?
+    var volumeHostCache = NetworkVolumeHostCache()
     var onBeforeOpen: (() -> Void)?
     var onDismissToPane: (() -> Void)?
     var isMenuOpen: Bool { isNativeMenuOpen || picker.isVisible }
@@ -124,6 +128,8 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 self.onDismissToPane?()
             case .openNetworkVolumes:
                 self.onOpenNetworkVolumes?()
+            case .connectNetworkServer(let serverURL):
+                self.onConnectNetworkServer?(serverURL)
             }
         }
     }
@@ -167,57 +173,242 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         onOpenNetworkVolumes?()
     }
 
-    private func networkMetadata(for location: PaneLocation, volumes: [MountedVolume])
-        -> (badge: String?, serverHost: String?, serverURL: String?) {
-        guard case .local(let url) = location,
-              let volume = MountedVolume.containing(url, among: volumes),
-              !volume.isLocal else {
-            return (nil, nil, nil)
+    private func locationMetadata(
+        for location: PaneLocation,
+        volumes: [MountedVolume],
+        localHost: String
+    ) -> (badge: String?, serverHost: String?, serverURL: String?) {
+        switch location {
+        case .local(let url):
+            let standardized = url.standardizedFileURL
+            if let volume = MountedVolume.containing(standardized, among: volumes) {
+                if !volume.isLocal {
+                    return (volume.displayServerBadge, volume.serverHost, volume.networkVolume?.serverURL?.absoluteString)
+                }
+                if volume.url.standardizedFileURL.path == "/",
+                   standardized.path.hasPrefix("/Volumes/"),
+                   standardized.path != "/Volumes" {
+                    if let cached = volumeHostCache.cachedHost(for: standardized) {
+                        return (cached.displayServerBadge, cached.serverHost, cached.serverURLString)
+                    }
+                    return (nil, nil, nil)
+                }
+                return (localHost, localHost, nil)
+            }
+            if let cached = volumeHostCache.cachedHost(for: standardized) {
+                return (cached.displayServerBadge, cached.serverHost, cached.serverURLString)
+            }
+            if standardized.path.hasPrefix("/Volumes/"), standardized.path != "/Volumes" {
+                return (nil, nil, nil)
+            }
+            return (localHost, localHost, nil)
+
+        case .archive(let url, _):
+            return locationMetadata(for: .local(url), volumes: volumes, localHost: localHost)
+
+        case .remote:
+            let raw = displayString?(location) ?? ""
+            if let at = raw.lastIndex(of: "@") {
+                let afterAt = raw[raw.index(after: at)...]
+                let hostPart = afterAt.split(whereSeparator: { $0 == "/" || $0 == ":" }).first.map(String.init)
+                if let hostPart, !hostPart.isEmpty {
+                    return (hostPart, hostPart, nil)
+                }
+            }
+            return (String(localized: "Remote"), nil, nil)
         }
-        return (volume.displayServerBadge, volume.serverHost, volume.networkVolume?.serverURL?.absoluteString)
+    }
+
+    private static func protocolDisplayName(for url: URL) -> String {
+        switch url.scheme?.lowercased() {
+        case "smb": return "SMB"
+        case "afp": return "AFP"
+        case "nfs": return "NFS"
+        case "http", "https": return "WebDAV"
+        case "sftp": return "SFTP"
+        case "ftp": return "FTP"
+        default: return url.scheme?.uppercased() ?? "SMB"
+        }
     }
 
     private func buildPickerRows() -> [PickerRow] {
         guard let location, let displayString else { return [] }
         var rows: [PickerRow] = []
         let display = displayString(location)
-        let volumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
+        let allVolumes = NetworkVolumeMounter.mountedVolumes()
+        volumeHostCache.record(volumes: allVolumes)
+        let volumes = allVolumes.filter(\.isBrowsable)
+        let localHost = NetworkVolumeMounter.localHostDisplayName()
+
         let currentTitle: String
         let currentImage: NSImage?
-        let currentNetworkVolume: NetworkVolumeInfo?
-        let currentVolume: MountedVolume?
         if case .local(let url) = location {
             let volume = MountedVolume.containing(url, among: volumes)
-            currentVolume = volume
             currentTitle = volume.map(volumeName) ?? url.lastPathComponent
             currentImage = volume.flatMap(volumeIcon)
                 ?? NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
-            currentNetworkVolume = volume?.networkVolume
         } else {
-            currentVolume = nil
             currentTitle = display
-            currentNetworkVolume = nil
-            let imageName: String
-            if case .archive = location { imageName = "archivebox" } else { imageName = "network" }
+            let imageName = if case .archive = location { "archivebox" } else { "network" }
             currentImage = NSImage(systemSymbolName: imageName, accessibilityDescription: nil)
         }
         let resolvedCurrentTitle = currentTitle.isEmpty ? display : currentTitle
-        let currentServerURL = currentNetworkVolume?.serverURL?.absoluteString
-        let currentBadge = currentVolume?.displayServerBadge
-        let currentHost = currentVolume?.serverHost ?? ""
-        let currentTip = currentServerURL ?? display
+        let currentMeta = locationMetadata(for: location, volumes: volumes, localHost: localHost)
+        let currentTip = currentMeta.serverURL ?? display
         rows.append(PickerRow(
             filterEntry: LocationPickerFilterEntry(
                 id: "current",
                 kind: .item,
                 title: resolvedCurrentTitle,
-                searchableText: "\(display) \(currentTip) \(currentHost) \(currentBadge ?? "")"
+                searchableText: "\(display) \(currentTip) \(currentMeta.serverHost ?? "") \(currentMeta.badge ?? "")"
             ),
             image: currentImage,
-            badge: currentBadge,
+            badge: currentMeta.badge,
             toolTip: currentTip,
             isChecked: true,
             action: .selectLocation(location)
+        ))
+
+        if case .local = location {
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(id: "sep-local", kind: .separator, title: ""),
+                image: nil,
+                toolTip: nil,
+                isChecked: false,
+                action: nil
+            ))
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(
+                    id: "header-volumes",
+                    kind: .header,
+                    title: String(localized: "Volumes")
+                ),
+                image: nil,
+                toolTip: nil,
+                isChecked: false,
+                action: nil
+            ))
+            let homeURL = FileManager.default.homeDirectoryForCurrentUser
+            let homeTitle = String(localized: "Home")
+            let homeImage = MountedVolume.containing(homeURL, among: volumes)?.isLocal == true
+                ? NSWorkspace.shared.icon(forFile: homeURL.path)
+                : NSImage(systemSymbolName: "house", accessibilityDescription: nil)
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(
+                    id: "home",
+                    kind: .item,
+                    title: homeTitle,
+                    searchableText: "\(homeTitle) Home \(homeURL.path) \(localHost)"
+                ),
+                image: homeImage,
+                badge: localHost,
+                toolTip: homeURL.path,
+                isChecked: false,
+                action: .selectLocation(.local(homeURL))
+            ))
+            for (index, volume) in volumes.enumerated() where volume.isLocal && volume.networkVolume == nil {
+                let available = volume.availableCapacity.map { PaneStatusModel.formatSize($0, format: sizeFormat) } ?? "?"
+                let name = volumeName(volume)
+                let title = String.localizedStringWithFormat(String(localized: "%@ · %@ free"), name, available)
+                rows.append(PickerRow(
+                    filterEntry: LocationPickerFilterEntry(
+                        id: "volume-\(index)",
+                        kind: .item,
+                        title: title,
+                        searchableText: "\(name) \(volume.url.path) \(localHost)"
+                    ),
+                    image: volumeIcon(volume),
+                    badge: localHost,
+                    toolTip: volume.url.path,
+                    isChecked: false,
+                    action: .selectLocation(.local(volume.url))
+                ))
+            }
+        }
+
+        rows.append(PickerRow(
+            filterEntry: LocationPickerFilterEntry(id: "sep-network", kind: .separator, title: ""),
+            image: nil,
+            toolTip: nil,
+            isChecked: false,
+            action: nil
+        ))
+        rows.append(PickerRow(
+            filterEntry: LocationPickerFilterEntry(
+                id: "header-network",
+                kind: .header,
+                title: String(localized: "Network")
+            ),
+            image: nil,
+            toolTip: nil,
+            isChecked: false,
+            action: nil
+        ))
+        let mountedNetworkVolumes = volumes.compactMap(\.networkVolume)
+        for (index, volume) in mountedNetworkVolumes.enumerated() {
+            let serverURL = volume.serverURL?.absoluteString ?? ""
+            let badge = volume.displayServerBadge
+            let tip = serverURL.isEmpty ? volume.url.path : serverURL
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(
+                    id: "net-volume-\(index)",
+                    kind: .item,
+                    title: volume.name,
+                    searchableText: "\(volume.name) \(serverURL) \(volume.serverHost ?? "") \(badge ?? "") \(volume.url.path)"
+                ),
+                image: networkIcon,
+                badge: badge,
+                toolTip: tip,
+                isChecked: false,
+                action: .selectLocation(.local(volume.url))
+            ))
+        }
+
+        let mountedHosts = Set(mountedNetworkVolumes.compactMap { $0.serverHost?.lowercased() })
+        let mountedURLs = Set(mountedNetworkVolumes.compactMap { $0.serverURL?.absoluteString.lowercased() })
+        let recentServers = recentNetworkServersProvider?() ?? []
+        var seenServerURLs = Set<String>()
+        for (index, address) in recentServers.enumerated() {
+            let url = address.url
+            let urlKey = url.absoluteString.lowercased()
+            guard seenServerURLs.insert(urlKey).inserted else { continue }
+            let host = NetworkVolumeMounter.normalizedHostName(url.host) ?? url.host ?? url.absoluteString
+            let hasSpecificShare = !url.path.isEmpty && url.path != "/"
+            if hasSpecificShare {
+                if mountedURLs.contains(urlKey) { continue }
+            } else if mountedHosts.contains(host.lowercased()) {
+                continue
+            }
+            let protocolLabel = Self.protocolDisplayName(for: url)
+            let serverTitle = hasSpecificShare ? host + url.path : host
+            let badge = String.localizedStringWithFormat(String(localized: "%@ · Connect"), protocolLabel)
+            rows.append(PickerRow(
+                filterEntry: LocationPickerFilterEntry(
+                    id: "net-server-\(index)",
+                    kind: .item,
+                    title: serverTitle,
+                    searchableText: "\(serverTitle) \(host) \(protocolLabel) \(url.absoluteString) Connect"
+                ),
+                image: networkIcon,
+                badge: badge,
+                toolTip: url.absoluteString,
+                isChecked: false,
+                action: .connectNetworkServer(url)
+            ))
+        }
+
+        let networkVolumesTitle = String(localized: "Network Volumes…")
+        rows.append(PickerRow(
+            filterEntry: LocationPickerFilterEntry(
+                id: "network-volumes",
+                kind: .item,
+                title: networkVolumesTitle,
+                searchableText: networkVolumesTitle
+            ),
+            image: networkIcon,
+            toolTip: nil,
+            isChecked: false,
+            action: .openNetworkVolumes
         ))
 
         if !recentLocations.isEmpty {
@@ -241,7 +432,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             ))
             for (index, recent) in recentLocations.reversed().enumerated() {
                 let recentDisplay = displayString(recent)
-                let meta = networkMetadata(for: recent, volumes: volumes)
+                let meta = locationMetadata(for: recent, volumes: volumes, localHost: localHost)
                 let recentTip = [recentDisplay, meta.serverURL].compactMap { $0 }.joined(separator: " — ")
                 rows.append(PickerRow(
                     filterEntry: LocationPickerFilterEntry(
@@ -258,89 +449,6 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 ))
             }
         }
-
-        if case .local = location {
-            rows.append(PickerRow(
-                filterEntry: LocationPickerFilterEntry(id: "sep-local", kind: .separator, title: ""),
-                image: nil,
-                toolTip: nil,
-                isChecked: false,
-                action: nil
-            ))
-            let homeURL = FileManager.default.homeDirectoryForCurrentUser
-            let homeTitle = String(localized: "Home")
-            let homeImage = MountedVolume.containing(homeURL, among: volumes)?.isLocal == true
-                ? NSWorkspace.shared.icon(forFile: homeURL.path)
-                : NSImage(systemSymbolName: "house", accessibilityDescription: nil)
-            rows.append(PickerRow(
-                filterEntry: LocationPickerFilterEntry(
-                    id: "home",
-                    kind: .item,
-                    title: homeTitle,
-                    searchableText: "\(homeTitle) Home \(homeURL.path)"
-                ),
-                image: homeImage,
-                toolTip: homeURL.path,
-                isChecked: false,
-                action: .selectLocation(.local(homeURL))
-            ))
-            for (index, volume) in volumes.enumerated() where volume.networkVolume == nil {
-                let available = volume.availableCapacity.map { PaneStatusModel.formatSize($0, format: sizeFormat) } ?? "?"
-                let name = volumeName(volume)
-                let title = String.localizedStringWithFormat(String(localized: "%@ · %@ free"), name, available)
-                rows.append(PickerRow(
-                    filterEntry: LocationPickerFilterEntry(
-                        id: "volume-\(index)",
-                        kind: .item,
-                        title: title,
-                        searchableText: "\(name) \(volume.url.path)"
-                    ),
-                    image: volumeIcon(volume),
-                    toolTip: volume.url.path,
-                    isChecked: false,
-                    action: .selectLocation(.local(volume.url))
-                ))
-            }
-        }
-
-        rows.append(PickerRow(
-            filterEntry: LocationPickerFilterEntry(id: "sep-network", kind: .separator, title: ""),
-            image: nil,
-            toolTip: nil,
-            isChecked: false,
-            action: nil
-        ))
-        let networkVolumesTitle = String(localized: "Network Volumes…")
-        rows.append(PickerRow(
-            filterEntry: LocationPickerFilterEntry(
-                id: "network-volumes",
-                kind: .item,
-                title: networkVolumesTitle,
-                searchableText: networkVolumesTitle
-            ),
-            image: networkIcon,
-            toolTip: nil,
-            isChecked: false,
-            action: .openNetworkVolumes
-        ))
-        for (index, volume) in volumes.compactMap(\.networkVolume).enumerated() {
-            let serverURL = volume.serverURL?.absoluteString ?? ""
-            let badge = volume.displayServerBadge
-            let tip = serverURL.isEmpty ? volume.url.path : serverURL
-            rows.append(PickerRow(
-                filterEntry: LocationPickerFilterEntry(
-                    id: "net-volume-\(index)",
-                    kind: .item,
-                    title: volume.name,
-                    searchableText: "\(volume.name) \(serverURL) \(volume.serverHost ?? "") \(badge ?? "") \(volume.url.path)"
-                ),
-                image: networkIcon,
-                badge: badge,
-                toolTip: tip,
-                isChecked: false,
-                action: .selectLocation(.local(volume.url))
-            ))
-        }
         return rows
     }
 
@@ -348,42 +456,56 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         guard let location, let displayString else { return }
         control.removeAllItems()
         let display = displayString(location)
-        let volumes = NetworkVolumeMounter.mountedVolumes().filter(\.isBrowsable)
+        let allVolumes = NetworkVolumeMounter.mountedVolumes()
+        volumeHostCache.record(volumes: allVolumes)
+        let volumes = allVolumes.filter(\.isBrowsable)
+        let localHost = NetworkVolumeMounter.localHostDisplayName()
         let currentTitle: String
         let currentImage: NSImage?
-        let currentNetworkVolume: NetworkVolumeInfo?
-        let currentBadge: String?
+        let currentNetworkURL: String?
+        let currentHeaderSuffix: String?
         if case .local(let url) = location {
             let volume = MountedVolume.containing(url, among: volumes)
             currentTitle = volume.map(volumeName) ?? url.lastPathComponent
             currentImage = volume.flatMap(volumeIcon)
                 ?? NSImage(systemSymbolName: "folder", accessibilityDescription: nil)
-            currentNetworkVolume = volume?.networkVolume
-            currentBadge = volume?.displayServerBadge
+            if let volume, !volume.isLocal {
+                currentNetworkURL = volume.networkVolume?.serverURL?.absoluteString
+                currentHeaderSuffix = volume.serverHost ?? volume.displayServerBadge
+            } else if url.standardizedFileURL.path.hasPrefix("/Volumes/"),
+                      url.standardizedFileURL.path != "/Volumes",
+                      volume?.url.standardizedFileURL.path == "/",
+                      let cached = volumeHostCache.cachedHost(for: url) {
+                currentNetworkURL = cached.serverURLString
+                currentHeaderSuffix = cached.serverHost ?? cached.displayServerBadge
+            } else {
+                currentNetworkURL = nil
+                currentHeaderSuffix = nil
+            }
         } else {
             currentTitle = display
-            currentNetworkVolume = nil
-            currentBadge = nil
+            currentNetworkURL = nil
+            currentHeaderSuffix = nil
             let imageName: String
             if case .archive = location { imageName = "archivebox" } else { imageName = "network" }
             currentImage = NSImage(systemSymbolName: imageName, accessibilityDescription: nil)
         }
         let baseCurrent = currentTitle.isEmpty ? display : currentTitle
-        let formattedCurrent = currentBadge.map { "\(baseCurrent) (\($0))" } ?? baseCurrent
+        let formattedCurrent = currentHeaderSuffix.map { "\(baseCurrent) · \($0)" } ?? baseCurrent
         let current = NSMenuItem(title: formattedCurrent,
                                  action: #selector(chooseLocation(_:)), keyEquivalent: "")
         current.target = self
         current.representedObject = location
         current.image = currentImage
-        current.toolTip = currentNetworkVolume?.serverURL?.absoluteString
-        control.toolTip = currentNetworkVolume?.serverURL?.absoluteString ?? display
+        current.toolTip = currentNetworkURL ?? display
+        control.toolTip = currentNetworkURL ?? display
         control.menu?.addItem(current)
         control.menu?.addItem(.separator())
         let recentHeader = NSMenuItem(title: String(localized: "Recent"), action: nil, keyEquivalent: "")
         recentHeader.isEnabled = false
         control.menu?.addItem(recentHeader)
         for recent in recentLocations.reversed() {
-            let meta = networkMetadata(for: recent, volumes: volumes)
+            let meta = locationMetadata(for: recent, volumes: volumes, localHost: localHost)
             let baseRecent = displayString(recent)
             let item = NSMenuItem(
                 title: meta.badge.map { "\(baseRecent)  [\($0)]" } ?? baseRecent,
@@ -402,7 +524,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             home.image = MountedVolume.containing(homeURL, among: volumes)?.isLocal == true
                 ? NSWorkspace.shared.icon(forFile: homeURL.path)
                 : NSImage(systemSymbolName: "house", accessibilityDescription: nil)
-            for volume in volumes where volume.networkVolume == nil {
+            for volume in volumes where volume.isLocal && volume.networkVolume == nil {
                 let available = volume.availableCapacity.map { PaneStatusModel.formatSize($0, format: sizeFormat) } ?? "?"
                 let name = volumeName(volume)
                 let title = String.localizedStringWithFormat(String(localized: "%@ · %@ free"), name, available)
@@ -417,7 +539,8 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
         networkVolumes.image = networkIcon
         control.menu?.addItem(networkVolumes)
         for volume in volumes.compactMap(\.networkVolume) {
-            let item = addMenuItem(title: volume.name, location: .local(volume.url))
+            let itemTitle = volume.displayServerBadge.map { "\(volume.name) (\($0))" } ?? volume.name
+            let item = addMenuItem(title: itemTitle, location: .local(volume.url))
             item.image = networkIcon
             item.toolTip = volume.serverURL?.absoluteString ?? volume.url.path
         }
@@ -755,7 +878,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             let controlInScreen = window.convertToScreen(controlInWindow)
             let screenFrame = window.screen?.visibleFrame ?? NSScreen.main?.visibleFrame
 
-            let width = min(540, max(380, controlInScreen.width))
+            let width = min(560, max(440, controlInScreen.width))
             let chromeHeight: CGFloat = 49
             let rawListHeight: CGFloat = displayedRows.isEmpty
                 ? 28
@@ -835,7 +958,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             let callback = onSelectAction
             let restoreKey = switch action {
             case .selectLocation: true
-            case .openNetworkVolumes: false
+            case .openNetworkVolumes, .connectNetworkServer: false
             }
             dismiss(restoreParentKey: restoreKey)
             callback?(action)
@@ -853,7 +976,7 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
             let callback = onSelectAction
             let restoreKey = switch action {
             case .selectLocation: true
-            case .openNetworkVolumes: false
+            case .openNetworkVolumes, .connectNetworkServer: false
             }
             dismiss(restoreParentKey: restoreKey)
             callback?(action)
@@ -971,14 +1094,14 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 let cell: NSTableCellView
                 let checkView: NSImageView
                 let iconView: NSImageView
-                let badgeContainer: NSView
+                let badgeContainer: LocationBadgeView
                 let badgeLabel: NSTextField
                 if let reused = tableView.makeView(withIdentifier: itemID, owner: self) as? NSTableCellView,
                    let stack = reused.subviews.first as? NSStackView,
                    stack.arrangedSubviews.count >= 4,
                    let reusedCheck = stack.arrangedSubviews[0] as? NSImageView,
                    let reusedIcon = stack.arrangedSubviews[1] as? NSImageView,
-                   let reusedBadgeContainer = stack.arrangedSubviews[3] as NSView?,
+                   let reusedBadgeContainer = stack.arrangedSubviews[3] as? LocationBadgeView,
                    let reusedBadgeLabel = reusedBadgeContainer.subviews.first as? NSTextField {
                     cell = reused
                     checkView = reusedCheck
@@ -992,31 +1115,34 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                     checkView.imageScaling = .scaleProportionallyDown
                     checkView.contentTintColor = .labelColor
                     checkView.translatesAutoresizingMaskIntoConstraints = false
+                    checkView.setContentHuggingPriority(.required, for: .horizontal)
+                    checkView.setContentCompressionResistancePriority(.required, for: .horizontal)
                     iconView = NSImageView()
                     iconView.imageScaling = .scaleProportionallyDown
                     iconView.translatesAutoresizingMaskIntoConstraints = false
+                    iconView.setContentHuggingPriority(.required, for: .horizontal)
+                    iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
                     let label = NSTextField(labelWithString: "")
                     label.font = .systemFont(ofSize: 13)
                     label.textColor = .labelColor
+                    label.setContentHuggingPriority(.defaultLow, for: .horizontal)
                     label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
                     badgeLabel = NSTextField(labelWithString: "")
                     badgeLabel.font = .systemFont(ofSize: 11, weight: .medium)
                     badgeLabel.textColor = .secondaryLabelColor
                     badgeLabel.lineBreakMode = .byTruncatingTail
                     badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
-                    badgeLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    badgeLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
                     badgeLabel.translatesAutoresizingMaskIntoConstraints = false
-                    badgeContainer = NSView()
-                    badgeContainer.wantsLayer = true
-                    badgeContainer.layer?.cornerRadius = 4
-                    badgeContainer.layer?.backgroundColor = NSColor.quaternaryLabelColor.withAlphaComponent(0.35).cgColor
+                    badgeContainer = LocationBadgeView()
                     badgeContainer.translatesAutoresizingMaskIntoConstraints = false
                     badgeContainer.setContentHuggingPriority(.required, for: .horizontal)
-                    badgeContainer.setContentCompressionResistancePriority(.required, for: .horizontal)
+                    badgeContainer.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
                     badgeContainer.addSubview(badgeLabel)
                     let stack = NSStackView(views: [checkView, iconView, label, badgeContainer])
                     stack.orientation = .horizontal
                     stack.alignment = .centerY
+                    stack.distribution = .fill
                     stack.spacing = 6
                     stack.translatesAutoresizingMaskIntoConstraints = false
                     cell.imageView = iconView
@@ -1027,8 +1153,9 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                         checkView.heightAnchor.constraint(equalToConstant: 12),
                         iconView.widthAnchor.constraint(equalToConstant: 16),
                         iconView.heightAnchor.constraint(equalToConstant: 16),
-                        badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 5),
-                        badgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -5),
+                        badgeContainer.widthAnchor.constraint(lessThanOrEqualToConstant: 165),
+                        badgeLabel.leadingAnchor.constraint(equalTo: badgeContainer.leadingAnchor, constant: 6),
+                        badgeLabel.trailingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: -6),
                         badgeLabel.topAnchor.constraint(equalTo: badgeContainer.topAnchor, constant: 1),
                         badgeLabel.bottomAnchor.constraint(equalTo: badgeContainer.bottomAnchor, constant: -1),
                         stack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 8),
@@ -1062,6 +1189,35 @@ final class PaneLocationMenuAdapter: NSObject, NSMenuDelegate {
                 cell.toolTip = entry.toolTip
                 return cell
             }
+        }
+    }
+}
+
+@MainActor
+private final class LocationBadgeView: NSView {
+    override var wantsUpdateLayer: Bool { true }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.cornerRadius = 4
+            layer?.borderWidth = 0.5
+            layer?.backgroundColor = NSColor.labelColor.withAlphaComponent(0.11).cgColor
+            layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.45).cgColor
         }
     }
 }

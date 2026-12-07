@@ -290,7 +290,9 @@ public actor NetworkVolumeMounter {
     }
 
     public static func normalizedHostName(_ rawHost: String?) -> String? {
-        guard var host = rawHost?.trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+        let decoded = rawHost?.removingPercentEncoding ?? rawHost
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "."))
+        guard var host = decoded?.trimmingCharacters(in: trimSet),
               !host.isEmpty, host.rangeOfCharacter(from: .controlCharacters) == nil
         else {
             return nil
@@ -302,11 +304,16 @@ public actor NetworkVolumeMounter {
         return host.isEmpty ? nil : host
     }
 
+    public static func localHostDisplayName() -> String {
+        normalizedHostName(ProcessInfo.processInfo.hostName) ?? "This Mac"
+    }
+
     public static func normalizedServerHost(filesystemType: String, source: String) -> String? {
-        guard let components = mountSource(filesystemType: filesystemType, source: source) else {
+        guard let parts = parseMountSourceParts(filesystemType: filesystemType, source: source) else {
             return nil
         }
-        return normalizedHostName(components.host)
+        let hostForNormalization = (parts.isIPv6 && !parts.host.hasPrefix("[")) ? "[\(parts.host)]" : parts.host
+        return normalizedHostName(hostForNormalization)
     }
 
     static func networkVolumeLabel(filesystemType: String, source: String) -> String? {
@@ -318,26 +325,56 @@ public actor NetworkVolumeMounter {
     }
 
     static func networkServerURL(filesystemType: String, source: String) -> URL? {
-        guard var components = mountSource(filesystemType: filesystemType, source: source),
-              let host = components.host, !host.isEmpty else { return nil }
-        if components.scheme == nil {
+        guard let parts = parseMountSourceParts(filesystemType: filesystemType, source: source) else {
+            return nil
+        }
+        let scheme: String
+        if let explicitScheme = parts.scheme, !explicitScheme.isEmpty {
+            scheme = explicitScheme
+        } else {
             switch filesystemType {
-            case "smbfs", "cifs": components.scheme = "smb"
-            case "afpfs": components.scheme = "afp"
-            case "nfs": components.scheme = "nfs"
-            case "webdav", "webdavfs": components.scheme = "https"
-            case "sshfs": components.scheme = "sshfs"
+            case "smbfs", "cifs": scheme = "smb"
+            case "afpfs": scheme = "afp"
+            case "nfs": scheme = "nfs"
+            case "webdav", "webdavfs": scheme = "https"
+            case "sshfs": scheme = "sshfs"
             default: return nil
             }
         }
-        components.user = nil
-        components.password = nil
-        components.query = nil
-        components.fragment = nil
-        return components.url
+
+        let encodedHost: String
+        if parts.isIPv6 {
+            let bare = parts.host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            encodedHost = "[\(bare)]"
+        } else {
+            var allowedHost = CharacterSet.alphanumerics
+            allowedHost.formUnion(CharacterSet(charactersIn: "-._~"))
+            guard let escaped = parts.host.addingPercentEncoding(withAllowedCharacters: allowedHost),
+                  !escaped.isEmpty else {
+                return nil
+            }
+            encodedHost = escaped
+        }
+
+        let portSuffix = parts.port.map { ":\($0)" } ?? ""
+        let encodedPath: String
+        if parts.path.isEmpty {
+            encodedPath = ""
+        } else {
+            encodedPath = parts.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? parts.path
+        }
+        return URLComponents(string: "\(scheme)://\(encodedHost)\(portSuffix)\(encodedPath)")?.url
     }
 
-    private static func mountSource(filesystemType: String, source: String) -> URLComponents? {
+    private struct MountSourceParts {
+        let scheme: String?
+        let host: String
+        let isIPv6: Bool
+        let port: Int?
+        let path: String
+    }
+
+    private static func parseMountSourceParts(filesystemType: String, source: String) -> MountSourceParts? {
         var address = source
         // NFS and SSHFS can report `server:/export` instead of a URL.
         if !source.hasPrefix("//"), !source.contains("://"), let separator = source.range(of: ":/") {
@@ -346,7 +383,189 @@ public actor NetworkVolumeMounter {
             let needsBrackets = filesystemType == "nfs" && server.contains(":") && !server.hasPrefix("[")
             address = needsBrackets ? "//[\(server)]\(path)" : "//\(server)\(path)"
         }
-        return URLComponents(string: address)
+
+        if let components = URLComponents(string: address),
+           let rawHost = components.host, !rawHost.isEmpty {
+            let isIPv6 = rawHost.hasPrefix("[") || rawHost.contains(":")
+            return MountSourceParts(
+                scheme: components.scheme?.lowercased(),
+                host: rawHost,
+                isIPv6: isIPv6,
+                port: components.port,
+                path: components.path
+            )
+        }
+
+        // Manual fallback for mounts containing unescaped spaces/characters in Bonjour host names or share paths.
+        let scheme: String?
+        let rest: Substring
+        if let schemeRange = address.range(of: "://") {
+            let prefix = address[..<schemeRange.lowerBound]
+            guard !prefix.isEmpty, !prefix.contains("/"), !prefix.contains(" ") else { return nil }
+            scheme = String(prefix).lowercased()
+            rest = address[schemeRange.upperBound...]
+        } else if address.hasPrefix("//") {
+            scheme = nil
+            rest = address.dropFirst(2)
+        } else {
+            return nil
+        }
+
+        let beforeQuery = rest.split(whereSeparator: { $0 == "?" || $0 == "#" }).first ?? rest
+        let authority: Substring
+        let rawPath: String
+        if let slash = beforeQuery.firstIndex(of: "/") {
+            authority = beforeQuery[..<slash]
+            rawPath = String(beforeQuery[slash...])
+        } else {
+            authority = beforeQuery
+            rawPath = ""
+        }
+
+        let hostPort = authority.lastIndex(of: "@").map { authority[authority.index(after: $0)...] } ?? authority
+        guard !hostPort.isEmpty else { return nil }
+
+        let parsedHost: String
+        let isIPv6: Bool
+        var parsedPort: Int?
+        if hostPort.hasPrefix("[") {
+            guard let closeBracket = hostPort.firstIndex(of: "]") else { return nil }
+            let bracketed = String(hostPort[...closeBracket])
+            guard bracketed.count > 2 else { return nil }
+            parsedHost = bracketed
+            isIPv6 = true
+            let afterBracket = hostPort[hostPort.index(after: closeBracket)...]
+            if afterBracket.hasPrefix(":") {
+                let portSlice = afterBracket.dropFirst()
+                guard !portSlice.isEmpty, portSlice.allSatisfy(\.isNumber),
+                      let value = Int(portSlice), (1...Int(UInt16.max)).contains(value) else {
+                    return nil
+                }
+                parsedPort = value
+            } else if !afterBracket.isEmpty {
+                return nil
+            }
+        } else if let colon = hostPort.lastIndex(of: ":"),
+                  !hostPort[hostPort.index(after: colon)...].isEmpty,
+                  hostPort[hostPort.index(after: colon)...].allSatisfy(\.isNumber),
+                  let value = Int(hostPort[hostPort.index(after: colon)...]),
+                  (1...Int(UInt16.max)).contains(value) {
+            let rawHost = String(hostPort[..<colon])
+            parsedHost = rawHost.removingPercentEncoding ?? rawHost
+            isIPv6 = false
+            parsedPort = value
+        } else {
+            let rawHost = String(hostPort)
+            parsedHost = rawHost.removingPercentEncoding ?? rawHost
+            isIPv6 = false
+        }
+
+        guard !parsedHost.isEmpty else { return nil }
+        let decodedPath = rawPath.removingPercentEncoding ?? rawPath
+        return MountSourceParts(
+            scheme: scheme,
+            host: parsedHost,
+            isIPv6: isIPv6,
+            port: parsedPort,
+            path: decodedPath
+        )
+    }
+}
+
+public struct CachedNetworkVolumeHost: Codable, Equatable, Sendable {
+    public let serverHost: String?
+    public let protocolName: String?
+    public let serverURLString: String?
+
+    public init(serverHost: String?, protocolName: String?, serverURLString: String? = nil) {
+        self.serverHost = serverHost
+        self.protocolName = protocolName
+        self.serverURLString = serverURLString
+    }
+
+    public var displayServerBadge: String? {
+        NetworkVolumeInfo.formatServerBadge(host: serverHost, protocolName: protocolName)
+    }
+}
+
+/// Persistent mount-path to server-host cache so recently visited shares keep their host badges after unmounting.
+public struct NetworkVolumeHostCache: Sendable {
+    public static let maximumEntries = 100
+
+    public static var defaultFileURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        return support
+            .appendingPathComponent("Wscommander", isDirectory: true)
+            .appendingPathComponent("volume-host-cache.json")
+    }
+
+    private let fileURL: URL
+
+    public init(fileURL: URL = Self.defaultFileURL) {
+        self.fileURL = fileURL
+    }
+
+    public func load() -> [String: CachedNetworkVolumeHost] {
+        guard FileManager.default.fileExists(atPath: fileURL.path),
+              let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: CachedNetworkVolumeHost].self, from: data) else {
+            return [:]
+        }
+        return decoded
+    }
+
+    public func record(volumes: [MountedVolume]) {
+        let candidates = volumes.filter { !$0.isLocal && ($0.serverHost != nil || $0.networkVolume?.protocolName != nil) }
+        guard !candidates.isEmpty else { return }
+        var entries = load()
+        let previous = entries
+        for volume in candidates {
+            let path = volume.url.standardizedFileURL.path
+            guard path != "/" else { continue }
+            let proto = volume.networkVolume?.protocolName ?? inferredProtocolName(from: volume)
+            entries[path] = CachedNetworkVolumeHost(
+                serverHost: volume.serverHost,
+                protocolName: proto,
+                serverURLString: volume.networkVolume?.serverURL?.absoluteString
+            )
+        }
+        if entries.count > Self.maximumEntries {
+            let activePaths = Set(candidates.map { $0.url.standardizedFileURL.path })
+            for key in entries.keys.sorted() where entries.count > Self.maximumEntries && !activePaths.contains(key) {
+                entries.removeValue(forKey: key)
+            }
+            if entries.count > Self.maximumEntries {
+                for key in entries.keys.sorted() where entries.count > Self.maximumEntries {
+                    entries.removeValue(forKey: key)
+                }
+            }
+        }
+        guard entries != previous else { return }
+        save(entries)
+    }
+
+    public func cachedHost(for url: URL) -> CachedNetworkVolumeHost? {
+        let path = url.standardizedFileURL.path
+        let entries = load()
+        return entries.lazy.filter { key, _ in
+            key != "/" && (path == key || path.hasPrefix(key + "/"))
+        }.max { $0.key.count < $1.key.count }?.value
+    }
+
+    private func inferredProtocolName(from volume: MountedVolume) -> String? {
+        guard let label = volume.networkLabel, !label.isEmpty else { return nil }
+        if let host = volume.serverHost, label.hasPrefix(host + " ") {
+            return String(label.dropFirst(host.count + 1))
+        }
+        return label
+    }
+
+    private func save(_ entries: [String: CachedNetworkVolumeHost]) {
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        let directory = fileURL.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? data.write(to: fileURL, options: .atomic)
     }
 }
 

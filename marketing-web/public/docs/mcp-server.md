@@ -2,7 +2,7 @@
 title: WS Commander MCP Server Setup & 30-Tool Parameter Reference
 description: Wire Claude Code, Claude Desktop, and OpenAI Codex to safe local macOS file operations via wsc mcp with full parameters, security model, owner-only Unix socket, and off-by-default switches.
 canonical: https://wscommander.com/docs/mcp-server
-last-updated: 2026-12-05
+last-updated: 2026-12-07
 ---
 
 # WS Commander MCP Server Setup & 30-Tool Reference
@@ -11,7 +11,7 @@ Wire Claude Code, Claude Desktop, and OpenAI Codex to safe local macOS file oper
 
 ## 1. Step-by-Step Setup
 
-1. Install **WS Commander** `v1.0.12 Beta` (`WS-Commander-1.0.12-universal-notarized.zip`, `SHA-256: fec8f3e3c1400a987ed9d77c06ce6b250053349d03a14f9efb5edc56be9e3ad1`) into `/Applications` and launch it.
+1. Install **WS Commander** `v1.0.13 Beta` (`WS-Commander-1.0.13-universal-notarized.zip`, `SHA-256: ada25a2bf79170ca6199a10d0c49231c9d41d04dbb6ed7ab786193edc067d3b3`) into `/Applications` and launch it.
 2. Open **WS Commander -> Settings -> Automation** and turn on only the permission switches you want (all three default to off).
 3. Register the bundled stdio MCP bridge (`wsc mcp`):
 

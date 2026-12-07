@@ -3,7 +3,7 @@
   "name": "com.wscommander/docs",
   "title": "WS Commander Docs",
   "description": "Search WS Commander docs, Apple Silicon benchmarks, release SHA-256, and wsc mcp setup guides.",
-  "version": "1.0.12",
+  "version": "1.0.13",
   "websiteUrl": "https://wscommander.com/mcp",
   "repository": {
     "url": "https://github.com/wsagency/wscommander",

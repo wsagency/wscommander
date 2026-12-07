@@ -30,7 +30,7 @@ public enum PaneEntryReference: Hashable, Codable, Sendable {
     case remote(profileID: String, path: String)
 }
 
-public struct PaneEntry: Sendable, Identifiable {
+public struct PaneEntry: Sendable, Identifiable, Equatable {
     public let id: PaneEntryID
     public let reference: PaneEntryReference
     public let name: String
