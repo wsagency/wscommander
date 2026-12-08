@@ -1,0 +1,44 @@
+name: Feature Request
+description: Suggest an improvement or new capability for WS Commander
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Workflow
+      description: What file-management or automation workflow are you trying to solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the feature, shortcut, UI control, or CLI/MCP behavior you would like to see.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Dual-Pane UI & Selection
+        - File Transfers & Queue
+        - Direct Copy (SMB)
+        - Network (SMB / SFTP / FTP / Bonjour)
+        - Archives (ZIP / TAR / 7z)
+        - Lister (F3) / Editor (F4)
+        - Search / Batch Rename / Sync
+        - Auto-Updater
+        - CLI (wsc) / MCP (wsc mcp) / wsc guard
+        - Help & Documentation
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives Considered
+      description: Optional workarounds or Total Commander / macOS equivalents you compared against.
+    validations:
+      required: false

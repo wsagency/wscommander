@@ -1,6 +1,23 @@
-# WS Commander
-
-[![mcptry](https://mcptry.com/badge/com.wscommander/docs)](https://mcptry.com/servers/com.wscommander/docs)
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="marketing-web/public/icons/icon-glass-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="marketing-web/public/icons/icon-metal.png">
+    <img src="marketing-web/public/icons/icon-metal.png" alt="WS Commander app icon" width="96">
+  </picture>
+  <h1>WS Commander</h1>
+  <p><strong>Free, MIT-licensed native macOS dual-pane file manager in pure Swift 5 &amp; AppKit with zero third-party dependencies and a built-in 30-tool MCP server.</strong></p>
+  <p>
+    <a href="https://github.com/wsagency/wscommander/releases/tag/v1.0.15"><img src="https://img.shields.io/badge/release-v1.0.15%20Beta-0A66C2" alt="Release v1.0.15 Beta"></a>
+    <img src="https://img.shields.io/badge/macOS-13.0%2B%20Universal-1C1E21" alt="macOS 13.0+ Universal">
+    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1E7E34" alt="MIT License"></a>
+    <a href="https://mcptry.com/servers/com.wscommander/docs"><img src="https://mcptry.com/badge/com.wscommander/docs" alt="mcptry"></a>
+  </p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wscommander-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/wscommander-light.png">
+    <img src="docs/assets/wscommander-dark.png" alt="WS Commander dual-pane macOS interface in Dark and Light appearance" width="100%">
+  </picture>
+</div>
 
 **Status:** Public Beta (`v1.0.15 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Compare:** [Total Commander Alternatives for Mac](https://wscommander.com/compare/total-commander-alternatives-mac) · **MCP Docs:** [30-Tool MCP Setup & Security](https://wscommander.com/docs/mcp-server) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE)
 

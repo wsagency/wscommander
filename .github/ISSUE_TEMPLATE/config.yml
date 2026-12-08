@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation
+    url: https://wscommander.com/docs
+    about: Installation, SHA-256 verification, keyboard shortcuts, and wsc CLI reference
+  - name: MCP & AI Agent Guide
+    url: https://wscommander.com/mcp
+    about: Local 30-tool wsc mcp server setup and security model
+  - name: Security Policy
+    url: https://github.com/wsagency/wscommander/blob/main/SECURITY.md
+    about: How to privately report a security vulnerability (do not post in public issues)
