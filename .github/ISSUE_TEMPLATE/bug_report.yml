@@ -1,0 +1,75 @@
+name: Bug Report
+description: Report a bug, crash, or regression in WS Commander
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve WS Commander! Please share enough detail so we can reproduce the issue reliably.
+  - type: input
+    id: summary
+    attributes:
+      label: Summary
+      description: Short one-line description of what happened.
+      placeholder: e.g. Quick Filter stops responding after switching pane tabs
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Dual-Pane UI & Selection
+        - File Transfers & Queue
+        - Direct Copy (SMB)
+        - Network (SMB / SFTP / FTP / Bonjour)
+        - Archives (ZIP / TAR / 7z)
+        - Lister (F3) / Editor (F4)
+        - Search / Batch Rename / Sync
+        - Auto-Updater
+        - CLI (wsc) / MCP (wsc mcp) / wsc guard
+        - Help / Onboarding / Settings
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: WS Commander Version & Build
+      description: Found under WS Commander > About WS Commander or via wsc --version.
+      placeholder: e.g. 1.0.15 (build 16)
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: macOS Version & Architecture
+      placeholder: e.g. macOS 15.4 / Apple Silicon (arm64)
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps needed to trigger the problem.
+      placeholder: |
+        1. Open ...
+        2. Select ...
+        3. Press ...
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots
+      description: Optional console output, crash log excerpt, or screenshots (please redact private paths or credentials).
+    validations:
+      required: false
