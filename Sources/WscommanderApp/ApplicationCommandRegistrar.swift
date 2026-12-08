@@ -23,5 +23,11 @@ extension AppDelegate {
         dispatcher.register("commandPalette.show") { [weak self] _ in self?.showCommandPalette() }
         dispatcher.register("commandPalette.execute") { [weak self] _ in self?.commandPaletteWindowController?.runSelectedCommand() }
         dispatcher.register("commandPalette.cancel") { [weak self] _ in self?.commandPaletteWindowController?.closePalette() }
+        dispatcher.register("help.open") { [weak self] _ in self?.showHelp(topic: .gettingStarted) }
+        dispatcher.register("help.keyboardShortcuts") { [weak self] _ in self?.showHelp(topic: .keyboardShortcuts) }
+        dispatcher.register("help.onlineDocs") { [weak self] _ in self?.externalURLOpener(HelpLinks.documentationURL) }
+        dispatcher.register("help.mcpGuide") { [weak self] _ in self?.externalURLOpener(HelpLinks.mcpGuideURL) }
+        dispatcher.register("help.reportIssue") { [weak self] _ in self?.externalURLOpener(HelpLinks.reportIssueURL) }
+        dispatcher.register("help.releaseNotes") { [weak self] _ in self?.externalURLOpener(HelpLinks.releasesURL) }
     }
 }
