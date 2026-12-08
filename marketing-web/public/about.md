@@ -2,7 +2,7 @@
 title: About WS Commander — Built by Kristijan Lukačin & WEB solutions Ltd (WS Agency)
 description: Engineering philosophy, author, and legal publisher details for WS Commander on macOS.
 canonical: https://wscommander.com/about
-last-updated: 2026-12-07
+last-updated: 2026-12-08
 ---
 
 # About WS Commander

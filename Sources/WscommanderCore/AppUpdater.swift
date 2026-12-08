@@ -462,9 +462,17 @@ public enum AppUpdateVerifier {
         appURL: URL,
         requirement: String = designatedRequirement
     ) throws {
+        let trimmed = requirement.trimmingCharacters(in: .whitespacesAndNewlines)
+        let body = trimmed.hasPrefix("=")
+            ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+            : trimmed
+        guard !body.isEmpty else {
+            throw AppUpdateError.signatureVerificationFailed("Empty code signature requirement.")
+        }
+        let inlineRequirement = "=\(body)"
         let result = try runSynchronously(
             executablePath: "/usr/bin/codesign",
-            arguments: ["--verify", "--deep", "--strict", "-R", requirement, appURL.path]
+            arguments: ["--verify", "--deep", "--strict", "-R", inlineRequirement, appURL.path]
         ) { message in
             AppUpdateError.signatureVerificationFailed(message)
         }
@@ -591,7 +599,10 @@ public enum AppUpdateInstaller {
         """
         #!/bin/sh
         set -u
-        trap 'rm -f -- "$0"' EXIT HUP INT TERM
+        trap '' HUP
+        trap 'rm -f -- "$0"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
 
         pid="$1"
         staged="$2"
@@ -618,6 +629,10 @@ public enum AppUpdateInstaller {
         /bin/rm -rf -- "$backup" "$stage_root" 2>/dev/null || true
         /usr/bin/xattr -dr com.apple.quarantine "$target" 2>/dev/null || true
         /usr/bin/touch "$target" 2>/dev/null || true
+        lsregister='/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister'
+        if [ -x "$lsregister" ]; then
+            "$lsregister" -f "$target" >/dev/null 2>&1 || true
+        fi
 
         if [ "$launch_flag" = "1" ]; then
             /usr/bin/open -n "$target" >/dev/null 2>&1 || true

@@ -331,8 +331,12 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: pending.stagedAppURL.path))
 
         // Execute relaunch helper synchronously via /bin/sh with launch_flag=0 to verify atomic swap & cleanup.
+        let scriptSource = AppUpdateInstaller.relaunchScriptSource()
+        XCTAssertTrue(scriptSource.contains("trap '' HUP"))
+        XCTAssertTrue(scriptSource.contains("lsregister"))
+
         let scriptFile = tempDir.appendingPathComponent("relaunch.sh")
-        try AppUpdateInstaller.relaunchScriptSource().write(to: scriptFile, atomically: true, encoding: .utf8)
+        try scriptSource.write(to: scriptFile, atomically: true, encoding: .utf8)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = [
@@ -388,6 +392,71 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertFalse(decoded.confirmDestructiveOperations)
         XCTAssertEqual(decoded.quickSearchMode, .typeSelect)
         XCTAssertTrue(decoded.automaticallyCheckForUpdates)
+    }
+
+    func testVerifyCodeSignatureEnforcesInlineRequirement() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("wscommander-codesign-tests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let appURL = tempDir.appendingPathComponent("TestApp.app", isDirectory: true)
+        let contentsURL = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let macOSURL = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOSURL, withIntermediateDirectories: true)
+
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "io.wsagency.Wscommander.test",
+            "CFBundleExecutable": "TestApp",
+            "CFBundlePackageType": "APPL",
+            "CFBundleShortVersionString": "1.0.0",
+            "CFBundleVersion": "1",
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contentsURL.appendingPathComponent("Info.plist"))
+
+        let executableURL = macOSURL.appendingPathComponent("TestApp")
+        try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: executableURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executableURL.path)
+
+        let removeSig = Process()
+        removeSig.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        removeSig.arguments = ["--remove-signature", executableURL.path]
+        try removeSig.run()
+        removeSig.waitUntilExit()
+        XCTAssertEqual(removeSig.terminationStatus, 0)
+
+        let matchingRequirement = #"identifier "io.wsagency.Wscommander.test""#
+        XCTAssertThrowsError(try AppUpdateVerifier.verifyCodeSignature(appURL: appURL, requirement: matchingRequirement)) { error in
+            guard case .signatureVerificationFailed = error as? AppUpdateError else {
+                return XCTFail("Unexpected error for unsigned app: \(error)")
+            }
+        }
+
+        let adHocSign = Process()
+        adHocSign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        adHocSign.arguments = ["--force", "--sign", "-", "--identifier", "io.wsagency.Wscommander.test", appURL.path]
+        try adHocSign.run()
+        adHocSign.waitUntilExit()
+        XCTAssertEqual(adHocSign.terminationStatus, 0)
+
+        try AppUpdateVerifier.verifyCodeSignature(appURL: appURL, requirement: matchingRequirement)
+        try AppUpdateVerifier.verifyCodeSignature(appURL: appURL, requirement: "=\(matchingRequirement)")
+
+        let wrongRequirement = #"identifier "io.wsagency.OtherApp""#
+        XCTAssertThrowsError(try AppUpdateVerifier.verifyCodeSignature(appURL: appURL, requirement: wrongRequirement)) { error in
+            guard case .signatureVerificationFailed = error as? AppUpdateError else {
+                return XCTFail("Unexpected error for mismatched requirement: \(error)")
+            }
+        }
+
+        for emptyRequirement in ["   ", "="] {
+            XCTAssertThrowsError(try AppUpdateVerifier.verifyCodeSignature(appURL: appURL, requirement: emptyRequirement)) { error in
+                guard case .signatureVerificationFailed = error as? AppUpdateError else {
+                    return XCTFail("Unexpected error for empty requirement: \(error)")
+                }
+            }
+        }
     }
 
     func testAutomationCommandPolicyDeniesCheckForUpdates() {

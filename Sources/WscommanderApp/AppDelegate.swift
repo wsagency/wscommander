@@ -394,7 +394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 if proceed {
                     NSApplication.shared.terminate(nil)
                 } else {
-                    self?.pendingUpdateRelaunch = nil
+                    self?.cancelPendingUpdateRelaunch()
                 }
             }
             return .terminateCancel
@@ -1114,6 +1114,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         updateWindowController = controller
         return controller
+    }
+
+    private func cancelPendingUpdateRelaunch() {
+        if let pending = pendingUpdateRelaunch {
+            pendingUpdateRelaunch = nil
+            try? FileManager.default.removeItem(at: pending.stagingRootURL)
+        }
+        updateWindowController?.cancelPendingRelaunchAndClose()
     }
     func showCommandPalette() {
         if commandPaletteWindowController == nil {

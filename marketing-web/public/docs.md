@@ -2,7 +2,7 @@
 title: WS Commander API & Documentation — CLI, REST, OpenAPI & MCP
 description: Complete technical documentation for WS Commander installation, SHA-256 verification, wsc CLI, local 30-tool MCP server, public read-only REST API, and OpenAPI 3.1.
 canonical: https://wscommander.com/docs
-last-updated: 2026-12-07
+last-updated: 2026-12-08
 ---
 
 # WS Commander API & Documentation
@@ -12,16 +12,16 @@ Documentation index: [`/docs/llms.txt`](/docs/llms.txt) · OpenAPI 3.1: [`/opena
 ## 1. Installation, Apple Notarization & Checksum Verification
 
 ```bash
-curl -LO "https://github.com/wsagency/wscommander/releases/download/v1.0.14/WS-Commander-1.0.14-universal-notarized.zip"
-shasum -a 256 "WS-Commander-1.0.14-universal-notarized.zip"
-# Expected: eafd3a0466d85e255d3449a027b835d9d8ba9ad99a5b4f6496018abfeb03b076
+curl -LO "https://github.com/wsagency/wscommander/releases/download/v1.0.15/WS-Commander-1.0.15-universal-notarized.zip"
+shasum -a 256 "WS-Commander-1.0.15-universal-notarized.zip"
+# Expected: de6312e03c55a785798012460af066a44d23ff1d29591cc16b18784cada6e858
 
-unzip -q "WS-Commander-1.0.14-universal-notarized.zip"
+unzip -q "WS-Commander-1.0.15-universal-notarized.zip"
 mv "WS Commander.app" /Applications/
 spctl -a -vv "/Applications/WS Commander.app"
 ```
 
-Every build (`v1.0.14 Beta`, build `15`) targets macOS `13.0+` (Universal `arm64` + `x86_64`), is signed with Developer ID (`WEB rjesenja d.o.o.`), and notarized by Apple.
+Every build (`v1.0.15 Beta`, build `16`) targets macOS `13.0+` (Universal `arm64` + `x86_64`), is signed with Developer ID (`WEB rjesenja d.o.o.`), and notarized by Apple.
 
 ## 2. Command Line Tool (`wsc`), `wsc guard` & Local MCP Bridge
 

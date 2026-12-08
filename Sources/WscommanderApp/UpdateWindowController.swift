@@ -126,6 +126,12 @@ final class UpdateWindowController: NSWindowController, NSWindowDelegate {
         applyState()
     }
 
+    func cancelPendingRelaunchAndClose() {
+        handedOffForRelaunch = false
+        cancelOperationsAndCleanup(keepManualArchive: false)
+        close()
+    }
+
     func windowWillClose(_ notification: Notification) {
         if !handedOffForRelaunch {
             cancelOperationsAndCleanup(keepManualArchive: false)
