@@ -426,7 +426,8 @@ public enum AutomationCommandPolicy: String, Sendable {
         "commandPalette.show", "commandPalette.execute", "commandPalette.cancel",
         "commandLine.historyPrevious", "commandLine.historyNext", "commandLine.execute", "commandLine.cancel",
         "commandLine.insertCurrentName", "commandLine.insertCurrentPath",
-        "userCommandEditor.save", "userCommandEditor.cancel"
+        "userCommandEditor.save", "userCommandEditor.cancel",
+        "help.open", "help.keyboardShortcuts", "help.onlineDocs", "help.mcpGuide", "help.reportIssue", "help.releaseNotes"
     ])
 
     /// Every command that is not on the allow-list, by its reason.

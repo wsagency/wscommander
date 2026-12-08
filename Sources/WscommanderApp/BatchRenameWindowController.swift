@@ -42,6 +42,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     private let progress = NSProgressIndicator()
     private let applyButton = NSButton(title: String(localized: "Apply", comment: "Apply the planned batch rename operations."), target: nil, action: nil)
     private let cancelButton = NSButton(title: String(localized: "Cancel", comment: "Cancel batch rename."), target: nil, action: nil)
+    private let helpButton = NSButton()
     private let executor = BatchRenameExecutor()
     private let undoStore: RenameUndoStore
     private let progressRelay = BatchRenameProgressRelay()
@@ -57,6 +58,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     private var executionGeneration = UUID()
     private(set) var isRunning = false
     var onDidApply: (() -> Void)?
+    var onOpenHelp: ((HelpTopicID) -> Void)?
 
     init(selection: [URL], undoDirectoryURL: URL? = nil, presetFileURL: URL? = nil, lastSettingsFileURL: URL? = nil) {
         self.selection = selection
@@ -330,6 +332,13 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         cancelButton.target = self
         cancelButton.action = #selector(cancelRename(_:))
         cancelButton.isEnabled = false
+        helpButton.bezelStyle = .helpButton
+        helpButton.title = ""
+        helpButton.target = self
+        helpButton.action = #selector(openHelp(_:))
+        helpButton.setAccessibilityIdentifier("batch-rename-help-button")
+        helpButton.setAccessibilityLabel(String(localized: "Batch Rename help", comment: "Accessibility label for Batch Rename contextual help button."))
+        helpButton.toolTip = String(localized: "Open Help for Batch Rename", comment: "Tooltip for Batch Rename contextual help button.")
 
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let statusRow = NSStackView(views: [progress, status])
@@ -338,7 +347,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         statusRow.spacing = 10
         let buttonSpacer = NSView()
         buttonSpacer.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        let buttonRow = NSStackView(views: [buttonSpacer, cancelButton, applyButton])
+        let buttonRow = NSStackView(views: [helpButton, buttonSpacer, cancelButton, applyButton])
         buttonRow.orientation = .horizontal
         buttonRow.alignment = .centerY
         buttonRow.spacing = 10
@@ -374,7 +383,8 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         counterResetToggle.nextKeyView = previewOrderChoice
         previewOrderChoice.nextKeyView = editNamesButton
         editNamesButton.nextKeyView = table
-        table.nextKeyView = cancelButton
+        table.nextKeyView = helpButton
+        helpButton.nextKeyView = cancelButton
         cancelButton.nextKeyView = applyButton
         applyButton.nextKeyView = findField
         NSLayoutConstraint.activate([
@@ -641,6 +651,10 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
         executionTask?.cancel()
         status.stringValue = String(localized: "Cancelling; restoring original names where possible…", comment: "Status while cancelling and attempting to restore original filenames.")
         cancelButton.isEnabled = false
+    }
+
+    @objc private func openHelp(_ sender: Any?) {
+        onOpenHelp?(.searchUtilities)
     }
 
     private func persistUndoLog(from report: BatchRenameReport) -> String? {

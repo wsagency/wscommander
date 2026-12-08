@@ -174,7 +174,7 @@ public struct CommandRegistry: Sendable {
 }
 
 public enum BuiltInCommands {
-    public static let menuOrder = ["App", "File", "Edit", "Navigate", "View", "Files", "Commands", "Mark", "Window"]
+    public static let menuOrder = ["App", "File", "Edit", "Navigate", "View", "Files", "Commands", "Mark", "Window", "Help"]
     public static let functionBarOrder: [CommandID] = [
         "file.inspect", "file.edit", "file.copy", "file.move", "file.createFolder", "file.trash", "application.quit"
     ]
@@ -378,6 +378,14 @@ public enum BuiltInCommands {
         command("directoryChooser.choose", "Choose Directory", .navigation, [], tc: [key(.returnKey, [], .directoryChooser)]),
         command("directoryChooser.cancel", "Cancel Directory Choice", .navigation, [], tc: [key(.escape, [], .directoryChooser)]),
         command("userCommandEditor.save", "Save User Command", .utilities, [], tc: [key(.returnKey, [], .textEditing)]),
-        command("userCommandEditor.cancel", "Cancel User Command Editing", .utilities, [], tc: [key(.escape, [], .textEditing)])
+        command("userCommandEditor.cancel", "Cancel User Command Editing", .utilities, [], tc: [key(.escape, [], .textEditing)]),
+        command("help.open", "WS Commander Help", .window, app, menu: ["Help"],
+                tc: [key(.character("?"), [.command]), key(.function(1))],
+                mac: [key(.character("?"), [.command]), key(.function(1))]),
+        command("help.keyboardShortcuts", "Keyboard Shortcuts Reference", .window, app, menu: ["Help"]),
+        command("help.onlineDocs", "Online Documentation", .window, app, menu: ["Help"]),
+        command("help.mcpGuide", "MCP & AI Agent Guide", .window, app, menu: ["Help"]),
+        command("help.reportIssue", "Report an Issue on GitHub…", .window, app, menu: ["Help"]),
+        command("help.releaseNotes", "Release Notes", .window, app, menu: ["Help"])
     ]
 }

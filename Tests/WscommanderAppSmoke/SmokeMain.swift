@@ -19,6 +19,7 @@ private enum SmokePhase: String {
     case paneViewModes = "pane-view-modes"
     case paneColumns = "pane-columns"
     case appIntents = "app-intents"
+    case helpSystem = "help-system"
     case settings = "settings"
     case listerSearch = "lister-search"
     case listerFormats = "lister-formats"
@@ -165,7 +166,7 @@ enum WscommanderAppSmoke {
                   let phase = SmokePhase(rawValue: arguments[1]) {
             requestedPhase = phase
         } else {
-            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|pane-columns|transfer-controls|transfer-destination|transfer-handoff|transfer-sheets|interactive-rename|search|utility-dialogs|app-intents|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
+            fputs("usage: WscommanderAppSmoke [--phase pane-sources|pane-status|pane-interactions|quick-filter|pane-view-modes|pane-columns|transfer-controls|transfer-destination|transfer-handoff|transfer-sheets|interactive-rename|search|utility-dialogs|app-intents|help-system|settings|lister-search|lister-formats|network-connect|delete-no-trash|context-menu|text-editor|file-open-routing|transfer-conflicts|api]\n", stderr)
             return 2
         }
         let temporaryDirectory = FileManager.default.temporaryDirectory
@@ -1144,6 +1145,7 @@ private final class AppKitSmoke {
     private var appIntentsSmokeStarted = false
     private var appIntentsSmokeCompleted = false
     private var appIntentsSmokeStartedAt: Date?
+    private var isRunningHelpSystemSmoke = false
     private var contextMenuPhaseStartedAt: Date?
     private var externalURLBeforePaths: [String?]?
     private var networkVolumeSmokeStage = 0
@@ -5155,6 +5157,32 @@ private final class AppKitSmoke {
                 timer.invalidate()
                 utilityModalAutomationTimer?.invalidate()
                 stopApplication()
+            }
+            return
+        }
+        if requestedPhase == .helpSystem {
+            recordSmokePhase("help-system")
+            guard !isRunningHelpSystemSmoke,
+                  appDelegate.leftPane != nil, appDelegate.rightPane != nil,
+                  appDelegate.leftPane.listingSnapshot.generation > 0,
+                  appDelegate.rightPane.listingSnapshot.generation > 0,
+                  !appDelegate.leftPane.isListingInProgress,
+                  !appDelegate.rightPane.isListingInProgress else { return }
+            isRunningHelpSystemSmoke = true
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                do {
+                    try runHelpSystemSmoke()
+                    finishSmokePhase()
+                    succeeded = true
+                    print("SMOKE PHASE PASS: help-system")
+                    fflush(stdout)
+                    timer.invalidate()
+                    utilityModalAutomationTimer?.invalidate()
+                    stopApplication()
+                } catch {
+                    fail("Help system smoke failed: \(error.localizedDescription)", timer: timer)
+                }
             }
             return
         }
@@ -13494,6 +13522,90 @@ private extension AppKitSmoke {
             }
         }
     }
+
+    private func runHelpSystemSmoke() throws {
+        guard let helpMenu = NSApplication.shared.helpMenu else {
+            throw smokeFailure("NSApp.helpMenu was not installed.")
+        }
+        let itemIDs = helpMenu.items.compactMap { $0.representedObject as? String }
+        let expectedIDs = [
+            "help.open", "help.keyboardShortcuts",
+            "help.onlineDocs", "help.mcpGuide", "help.reportIssue", "help.releaseNotes"
+        ]
+        guard itemIDs == expectedIDs else {
+            throw smokeFailure("Help menu commands mismatch: \(itemIDs)")
+        }
+        guard let onlineIndex = helpMenu.items.firstIndex(where: { ($0.representedObject as? String) == "help.onlineDocs" }),
+              onlineIndex > 0, helpMenu.items[onlineIndex - 1].isSeparatorItem else {
+            throw smokeFailure("Help menu is missing the separator before online documentation links.")
+        }
+
+        var openedURLs: [URL] = []
+        appDelegate.externalURLOpener = { url in openedURLs.append(url) }
+        defer { appDelegate.externalURLOpener = { NSWorkspace.shared.open($0) } }
+
+        guard appDelegate.commandDispatcher.invoke("help.open"),
+              let helpController = appDelegate.helpWindowController,
+              let helpWindow = helpController.window,
+              helpWindow.isVisible else {
+            throw smokeFailure("Invoking help.open did not present HelpWindowController.")
+        }
+
+        helpController.selectTopic(.automationMcp)
+        guard helpController.selectedTopicID == .automationMcp,
+              helpController.renderedPlainText.contains("wsc mcp") else {
+            throw smokeFailure("HelpWindowController did not render CLI & MCP content for .automationMcp.")
+        }
+
+        helpController.applySearchQuery("Direct Copy")
+        guard helpController.visibleTopicIDs.contains(.transfersQueue) else {
+            throw smokeFailure("Help search for 'Direct Copy' did not match .transfersQueue: \(helpController.visibleTopicIDs)")
+        }
+
+        guard appDelegate.commandDispatcher.invoke("help.keyboardShortcuts"),
+              helpController.selectedTopicID == .keyboardShortcuts else {
+            throw smokeFailure("Invoking help.keyboardShortcuts did not select .keyboardShortcuts.")
+        }
+        let shortcutsText = helpController.renderedPlainText
+        guard shortcutsText.contains("F5"), shortcutsText.contains("F3") else {
+            throw smokeFailure("Dynamic Keyboard Shortcuts view did not render expected live F3/F5 bindings.")
+        }
+
+        helpController.applySearchQuery("Batch Rename")
+        guard helpController.visibleTopicIDs.contains(.keyboardShortcuts) else {
+            throw smokeFailure("Searching 'Batch Rename' did not keep .keyboardShortcuts visible.")
+        }
+        helpController.applySearchQuery("")
+
+        for (commandID, expectedURL) in [
+            ("help.onlineDocs", HelpLinks.documentationURL),
+            ("help.mcpGuide", HelpLinks.mcpGuideURL),
+            ("help.reportIssue", HelpLinks.reportIssueURL),
+            ("help.releaseNotes", HelpLinks.releasesURL)
+        ] {
+            guard appDelegate.commandDispatcher.invoke(commandID) else {
+                throw smokeFailure("Could not invoke \(commandID).")
+            }
+            guard openedURLs.last == expectedURL else {
+                throw smokeFailure("\(commandID) opened \(String(describing: openedURLs.last)) instead of \(expectedURL).")
+            }
+        }
+
+        appDelegate.showSettings()
+        guard let settingsController = appDelegate.settingsWindowController,
+              let settingsWindow = settingsController.window,
+              let settingsContent = settingsWindow.contentView,
+              let settingsHelpButton = findView(settingsContent, identifier: "settings-help-button", as: NSButton.self) else {
+            throw smokeFailure("Settings contextual ? help button was not found.")
+        }
+        settingsHelpButton.performClick(nil)
+        guard helpController.selectedTopicID == .gettingStarted else {
+            throw smokeFailure("Clicking Settings contextual ? on initial General tab selected \(String(describing: helpController.selectedTopicID)).")
+        }
+        settingsWindow.close()
+        helpWindow.close()
+        print("SMOKE_HELP_SYSTEM_PASS")
+    }
 }
 
 @MainActor
@@ -13656,7 +13768,8 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
         ),
         UtilityChecksumResultsWindowController(
             ChecksumVerification(entries: [ChecksumEntryResult(name: fixture.lastPathComponent, status: .ok)], malformedLines: [])
-        )
+        ),
+        HelpWindowController(commandRegistry: registry, bindingsProvider: { dispatcher.effectiveBindings(for: $0) }, onOpenURL: { _ in })
     ]
     for controller in controllers { controller.showWindow(nil) }
     if let palette = controllers[1] as? CommandPaletteWindowController { palette.showPalette() }

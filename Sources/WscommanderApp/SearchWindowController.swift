@@ -65,11 +65,13 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         didSet { revealButton.title = revealHandler == nil ? String(localized: "Reveal in Finder", comment: "Reveal a search result in Finder.") : String(localized: "Reveal in Pane", comment: "Reveal a search result in the active pane.") }
     }
     var revealArchiveHandler: ((URL, String, String) -> Void)?
+    var onOpenHelp: ((HelpTopicID) -> Void)?
     private let status = NSTextField(labelWithString: String(localized: "Enter a query to search this folder and its descendants.", comment: "Initial search status prompt."))
     private let progress = NSProgressIndicator()
     private let searchButton = NSButton(title: String(localized: "Search", comment: "Start searching for files."), target: nil, action: nil)
     private let cancelButton = NSButton(title: String(localized: "Cancel", comment: "Cancel an operation."), target: nil, action: nil)
     private let revealButton = NSButton(title: String(localized: "Reveal in Finder", comment: "Reveal a search result in Finder."), target: nil, action: nil)
+    private let helpButton = NSButton()
     private var results: [SearchDisplayResult] = []
     var hasSelectedResult: Bool {
         results.indices.contains(table.clickedRow) || results.indices.contains(table.selectedRow)
@@ -252,6 +254,13 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         templateButton.action = #selector(saveTemplate(_:))
         loadTemplateButton.target = self
         loadTemplateButton.action = #selector(loadTemplate(_:))
+        helpButton.bezelStyle = .helpButton
+        helpButton.title = ""
+        helpButton.target = self
+        helpButton.action = #selector(openHelp(_:))
+        helpButton.setAccessibilityIdentifier("search-help-button")
+        helpButton.setAccessibilityLabel(String(localized: "Search help", comment: "Accessibility label for Find Files contextual help button."))
+        helpButton.toolTip = String(localized: "Open Help for Find Files", comment: "Tooltip for Find Files contextual help button.")
 
         progress.isIndeterminate = true
         progress.controlSize = .small
@@ -277,7 +286,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
             ageUnitChoice
         ])
         let attributesRow = row([hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton])
-        let optionsRow = row([modeChoice, progress, cancelButton, revealButton, templateButton, loadTemplateButton])
+        let optionsRow = row([modeChoice, progress, cancelButton, revealButton, templateButton, loadTemplateButton, helpButton])
         let archivesRow = row([searchArchivesButton])
         let generalStack = NSStackView(views: [queryRow, textRow, contentOptions, archivesRow])
         generalStack.orientation = .vertical
@@ -320,7 +329,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         window?.defaultButtonCell = searchButton.cell as? NSButtonCell
         window?.initialFirstResponder = queryField
         let tabStrips = tabs.subviews.compactMap { $0 as? NSSegmentedControl }
-        let keyControls: [NSView] = [queryField] + tabStrips + [rootChoice, regexNameButton, contentEnabledButton, contentField, notContainingButton, nameRegexField, caseSensitiveButton, wholeWordsButton, contentRegexButton, encodingChoice, searchButton, modeChoice, depthField, minimumSizeField, maximumSizeField, sizeUnitChoice, modifiedAfterField, modifiedBeforeField, notOlderField, ageUnitChoice, hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton, searchArchivesButton, templateButton, loadTemplateButton, table, cancelButton, revealButton]
+        let keyControls: [NSView] = [queryField] + tabStrips + [rootChoice, regexNameButton, contentEnabledButton, contentField, notContainingButton, nameRegexField, caseSensitiveButton, wholeWordsButton, contentRegexButton, encodingChoice, searchButton, modeChoice, depthField, minimumSizeField, maximumSizeField, sizeUnitChoice, modifiedAfterField, modifiedBeforeField, notOlderField, ageUnitChoice, hiddenButton, symlinkButton, executableButton, filesOnlyButton, directoriesOnlyButton, searchArchivesButton, templateButton, loadTemplateButton, helpButton, table, cancelButton, revealButton]
         for (current, next) in zip(keyControls, keyControls.dropFirst()) { current.nextKeyView = next }
         keyControls.last?.nextKeyView = queryField
         NSLayoutConstraint.activate([
@@ -717,6 +726,8 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
     }
 
     @objc private func cancelSearchAction(_ sender: Any?) { cancelSearch() }
+
+    @objc private func openHelp(_ sender: Any?) { onOpenHelp?(.searchUtilities) }
 
     private func cancelSearch() {
         searchTask?.cancel()

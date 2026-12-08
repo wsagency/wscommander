@@ -8,6 +8,7 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
     private let dispatcher: CommandDispatcher
     private let stateProvider: @MainActor (CommandID) -> NSControl.StateValue?
     private(set) var menuItems: [CommandID: [NSMenuItem]] = [:]
+    private(set) var helpMenu: NSMenu?
     private var usesTextEditBindings = false
 
     init(registry: CommandRegistry, dispatcher: CommandDispatcher,
@@ -19,6 +20,7 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
 
     func buildMainMenu() -> NSMenu {
         menuItems.removeAll(keepingCapacity: true)
+        helpMenu = nil
         let mainMenu = CommandMainMenu()
         mainMenu.routeKeyEquivalent = { [weak self] event in
             guard let self else { return false }
@@ -32,6 +34,7 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
             let rootItem = NSMenuItem()
             let submenu = NSMenu(title: Self.localizedMenuTitle(title))
             if title == "Edit" { submenu.delegate = self }
+            if title == "Help" { helpMenu = submenu }
             rootItem.submenu = submenu
             mainMenu.addItem(rootItem)
             addCommands(in: submenu, menuPath: [title])
@@ -91,7 +94,8 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
         var previousCategory: CommandCategory?
         for definition in commands {
             if definition.isDynamicMenuEntry { continue }
-            if let previousCategory, previousCategory != definition.category, !menu.items.isEmpty {
+            if (previousCategory != nil && previousCategory != definition.category) || definition.id == "help.onlineDocs",
+               !menu.items.isEmpty {
                 menu.addItem(.separator())
             }
             let item: NSMenuItem
@@ -161,6 +165,7 @@ final class CommandMenuBuilder: NSObject, NSMenuDelegate {
         case "Commands": String(localized: "Commands", comment: "Commands menu title.")
         case "Mark": String(localized: "Mark", comment: "Mark menu title.")
         case "Window": String(localized: "Window", comment: "Window menu title.")
+        case "Help": String(localized: "Help", comment: "Help menu title.")
         default: key
         }
     }

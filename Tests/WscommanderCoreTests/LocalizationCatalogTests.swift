@@ -126,7 +126,7 @@ final class LocalizationCatalogTests: XCTestCase {
             "CommanderUtilityMenus.swift", "HotlistControllers.swift", "NetworkConnectionWindowController.swift",
             "RemoteConnectionWindowController.swift", "DirectoryTreeViewController.swift", "CommandLineBarViewController.swift",
             "UserCommandBarViewController.swift", "ExternalOpenHandling.swift", "TextEditorWindowController.swift",
-            "AutomationSettingsViewController.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "UpdateWindowController.swift", "WorkspaceTheme.swift", "FontPickerControl.swift"
+            "AutomationSettingsViewController.swift", "OnboardingWindowController.swift", "AppUninstallerWindowController.swift", "SafeCleanerWindowController.swift", "UpdateWindowController.swift", "WorkspaceTheme.swift", "FontPickerControl.swift", "HelpWindowController.swift"
         ]
         let patterns = [
             #"NSButton\((?:title|checkboxWithTitle):\s*\"[^\"]+\""#,

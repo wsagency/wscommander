@@ -49,9 +49,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var commandLineTemporarilyRevealed = false
     private var activePaneIndex = 0
     private var searchWindowController: SearchWindowController?
-    private var settingsWindowController: SettingsWindowController?
+    private(set) var settingsWindowController: SettingsWindowController?
     private var onboardingSheetController: OnboardingWindowController?
     private var updateWindowController: UpdateWindowController?
+    private(set) var helpWindowController: HelpWindowController?
+    var externalURLOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
     private var automaticUpdateCheckTask: Task<Void, Never>?
     private var pendingUpdateRelaunch: PendingUpdateRelaunch?
     var commandPaletteWindowController: CommandPaletteWindowController?
@@ -1006,6 +1008,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             settingsWindowController?.onCheckForUpdates = { [weak self] in
                 self?.checkForUpdates(userInitiated: true)
             }
+            settingsWindowController?.onOpenHelp = { [weak self] topic in
+                self?.showHelp(topic: topic)
+            }
         }
         settingsWindowController?.showWindow(self)
         WindowCentering.center(settingsWindowController?.window, on: window)
@@ -1131,6 +1136,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         }
         commandPaletteWindowController?.showPalette()
         WindowCentering.center(commandPaletteWindowController?.window, on: window)
+    }
+
+    func showHelp(topic: HelpTopicID = .gettingStarted) {
+        if helpWindowController == nil {
+            helpWindowController = HelpWindowController(
+                commandRegistry: commandRegistry,
+                bindingsProvider: { [weak self] id in
+                    self?.commandDispatcher.effectiveBindings(for: id) ?? []
+                },
+                onOpenURL: { [weak self] url in
+                    self?.externalURLOpener(url)
+                }
+            )
+        }
+        helpWindowController?.selectTopic(topic)
+        helpWindowController?.showWindow(self)
+        WindowCentering.center(helpWindowController?.window, on: window)
+        helpWindowController?.window?.makeKeyAndOrderFront(self)
     }
     func moveBriefCursor(_ direction: KeyDirection, sender: Any?) {
         guard let event = sender as? NSEvent,
@@ -1619,6 +1642,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 )
             }
             controller.setSelectedRoots(selectedRoots)
+            controller.onOpenHelp = { [weak self] topic in
+                self?.showHelp(topic: topic)
+            }
             searchWindowController = controller
             controller.showWindow(self)
             WindowCentering.center(controller.window, on: window)
@@ -1648,6 +1674,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         controller.onDidApply = { [weak self] in
             self?.leftPane.refresh()
             self?.rightPane.refresh()
+        }
+        controller.onOpenHelp = { [weak self] topic in
+            self?.showHelp(topic: topic)
         }
         batchRenameWindowController = controller
         controller.showWindow(self)
@@ -3251,6 +3280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             hotlistMenuController.makeMenu(dispatcher: commandDispatcher)
         refreshWorkspaceThemeMenu()
         NSApplication.shared.mainMenu = main
+        NSApplication.shared.helpMenu = commandMenuBuilder.helpMenu
     }
 
     @objc private func chooseWorkspaceTheme(_ item: NSMenuItem) {

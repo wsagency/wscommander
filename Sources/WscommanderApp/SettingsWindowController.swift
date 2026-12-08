@@ -50,6 +50,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     private let editThemeButton = NSButton()
     private let removeThemeButton = NSButton()
     private let status = NSTextField(wrappingLabelWithString: String(localized: "Changes are saved immediately.", comment: "Settings saved status."))
+    private let helpButton = NSButton()
     private let keyboardController: KeyboardSettingsWindowController
     private let automationController: AutomationSettingsViewController
     private lazy var fileOpenSettings = FileOpenSettingsControls(settings: settings) { [weak self] message in
@@ -78,6 +79,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
 
     var columnLocation: (String) -> PaneLocation? = { _ in nil }
     var onCheckForUpdates: (() -> Void)?
+    var onOpenHelp: ((HelpTopicID) -> Void)?
 
     private func buildInterface() {
         tabs.delegate = self
@@ -235,11 +237,21 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         status.setAccessibilityLabel(String(localized: "Settings status", comment: "Accessibility label for settings save and search status."))
         status.translatesAutoresizingMaskIntoConstraints = false
 
+        helpButton.bezelStyle = .helpButton
+        helpButton.title = ""
+        helpButton.target = self
+        helpButton.action = #selector(openHelp(_:))
+        helpButton.translatesAutoresizingMaskIntoConstraints = false
+        helpButton.setAccessibilityIdentifier("settings-help-button")
+        helpButton.setAccessibilityLabel(String(localized: "Settings help", comment: "Accessibility label for Settings contextual help button."))
+        helpButton.toolTip = String(localized: "Open Help for this Settings tab", comment: "Tooltip for Settings contextual help button.")
+
         let root = NSView()
         root.addSubview(searchField)
         root.addSubview(tabs)
         root.addSubview(searchResultsScrollView)
         root.addSubview(status)
+        root.addSubview(helpButton)
         NSLayoutConstraint.activate([
             searchField.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
             searchField.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
@@ -253,8 +265,10 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
             searchResultsScrollView.topAnchor.constraint(equalTo: tabs.topAnchor),
             searchResultsScrollView.bottomAnchor.constraint(equalTo: tabs.bottomAnchor),
             status.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            status.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            status.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
+            status.trailingAnchor.constraint(equalTo: helpButton.leadingAnchor, constant: -10),
+            status.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            helpButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            helpButton.centerYAnchor.constraint(equalTo: status.centerYAnchor)
         ])
         window?.contentView = root
         window?.initialFirstResponder = searchField
@@ -1212,6 +1226,11 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
 
     @objc private func checkForUpdates(_ sender: Any?) {
         onCheckForUpdates?()
+    }
+
+    @objc private func openHelp(_ sender: Any?) {
+        let activeTabID = tabs.selectedTabViewItem?.identifier as? String
+        onOpenHelp?(HelpCatalog.topicForSettingsTab(activeTabID))
     }
 
     @objc private func confirmResetAll(_ sender: Any?) {
