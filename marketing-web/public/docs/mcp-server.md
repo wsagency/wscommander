@@ -11,7 +11,7 @@ Wire Claude Code, Claude Desktop, and OpenAI Codex to safe local macOS file oper
 
 ## 1. Step-by-Step Setup
 
-1. Install **WS Commander** `v1.0.16 Beta` (`WS-Commander-1.0.16-universal-notarized.zip`, `SHA-256: e48a7bfed59b9e02907bbf6c795675147d6c6b714eaa71182aa97ead006f5f7d`) into `/Applications` and launch it.
+1. Install **WS Commander** `v1.0.17 Beta` (`WS-Commander-1.0.17-universal-notarized.zip`, `SHA-256: c9b323d02e7022e04b956cd29d557664357441a82152efef5d38de9cdf60054b`) into `/Applications` and launch it.
 2. Open **WS Commander -> Settings -> Automation** and turn on only the permission switches you want (all three default to off).
 3. Register the bundled stdio MCP bridge (`wsc mcp`):
 

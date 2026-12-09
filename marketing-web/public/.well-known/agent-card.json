@@ -2,7 +2,7 @@
   "name": "WS Commander Docs Agent",
   "description": "Official agent interface for WS Commander — retrieve latest notarized macOS release & SHA-256 checksums, Apple Silicon benchmarks, and wsc mcp configuration guides.",
   "url": "https://wscommander.com",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "provider": {
     "organization": "WEB solutions Ltd (WS Agency)",
     "url": "https://ws.agency/"

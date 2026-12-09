@@ -1,6 +1,6 @@
 cask "ws-commander" do
-  version "1.0.16"
-  sha256 "e48a7bfed59b9e02907bbf6c795675147d6c6b714eaa71182aa97ead006f5f7d"
+  version "1.0.17"
+  sha256 "c9b323d02e7022e04b956cd29d557664357441a82152efef5d38de9cdf60054b"
 
   url "https://github.com/wsagency/wscommander/releases/download/v#{version}/WS-Commander-#{version}-universal-notarized.zip"
   name "WS Commander"
