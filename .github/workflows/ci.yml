@@ -56,8 +56,9 @@ jobs:
       - name: Localization check
         run: python3 Scripts/l10n-check.py --check --status
 
-      # HelpCatalog.swift, marketing-web/src/data/generatedDocs.ts, and the user-guide block of
-      # marketing-web/public/docs.md are generated from docs/guide/*.md; fail when one is stale.
+      # HelpCatalog.swift, marketing-web/src/data/generatedDocs.ts, marketing-web/public/docs/<slug>.md,
+      # marketing-web/public/docs-search.json, and the user-guide block of marketing-web/public/docs.md
+      # are generated from docs/guide/*.md; fail when one is stale.
       - name: Docs sync check
         run: node Scripts/sync-docs.mjs --check
 

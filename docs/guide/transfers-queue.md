@@ -3,6 +3,7 @@ id: transfers-queue
 slug: transfers-queue
 helpTopicID: transfersQueue
 order: 4
+diataxis: how-to
 category: Files & Transfers
 title: File Transfers, Parallel Queue & Direct SMB Copy
 subtitle: APFS clonefile, F5/F6 destination sheets, F2 Queue, Run Now & Direct Copy
@@ -31,17 +32,19 @@ keywords:
 summary: Copy and move with F5/F6, hand transfers to the background queue with F2, run non-overlapping tasks in parallel with Run Now, and offload NAS copies with Direct Copy (SMB).
 ---
 
-## Foreground F5/F6, F2 Queue & Parallel Run Now
+## Copy and move files
 
-F5 Copies and F6 Moves open an editable destination sheet between local panes (toggleable in Settings > Operations) and start cleanly in the foreground using APFS clonefile or COPYFILE_METADATA streaming.
+Select files and press F5 to copy them or F6 to move them to the other pane. A destination sheet opens so that you can edit the target path first; for transfers between local panes you can turn the sheet off in **Settings > Operations**. Transfers start in the foreground and use APFS `clonefile` or `COPYFILE_METADATA` streaming.
 
-- Press Queue (F2) during F5/F6 setup or mid-transfer to hand an operation off to the background queue.
-- Open Window > Show/Hide Operations (Shift+Cmd+O) to monitor active throughput, inspect Completed destination links, or click Run Now on non-overlapping queued tasks.
-- F8 moves to Trash by default; Shift+F8 deletes permanently after explicit confirmation.
+- Press F2 (**Queue**) in the destination sheet or during a transfer to hand the operation to the background queue.
+- Choose **Window > Show/Hide Operations** (Shift+Cmd+O) to watch throughput, open the destination of a completed transfer, or click **Run Now** to start a queued task that does not overlap a running one.
+- Press F8 to move the selection to the Trash.
 
-## Direct Copy (SMB) Offload
+> **Warning:** Shift+F8 deletes the selection permanently after you confirm. Files deleted this way are not moved to the Trash.
 
-Opt-in Direct Copy orchestrates copies directly from a source Mac to a destination NAS share over SSH without bouncing file bytes through the controlling workstation.
+## Copy from a Mac to a NAS with Direct Copy (SMB)
 
-- Validates source/destination mount alignment before transferring bytes and detects concurrent source/destination replacements.
-- Supports optional SHA-256 readback verification of transferred files.
+Direct Copy is an opt-in mode that copies from a source Mac straight to a NAS share over SSH, so the file data does not pass through the Mac you are working on.
+
+- Before any data moves, Direct Copy checks that the source and destination mounts line up. During the transfer, it detects when a source or destination file is replaced.
+- You can turn on SHA-256 read-back verification of the transferred files.

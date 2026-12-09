@@ -1,7 +1,6 @@
 ---
-import Base from '../../layouts/Base.astro';
-import Navbar from '../../components/Navbar.astro';
-import Footer from '../../components/Footer.astro';
+import DocsLayout from '../../layouts/DocsLayout.astro';
+import CodeBlock from '../../components/CodeBlock.astro';
 import { site, wscPath } from '../../data/site';
 import { MCP_TOOL_REFERENCE, TYPED_PATH_EXAMPLES } from '../../data/mcpTools';
 
@@ -22,6 +21,21 @@ const codexConfigToml = `[mcp_servers.ws-commander]
 command = "${wscPath}"
 args = ["mcp"]`;
 
+const toc = [
+  { id: 'setup', label: 'Step-by-step setup' },
+  { id: 'security', label: 'Security' },
+  { id: 'typed-paths', label: 'Typed path objects' },
+  { id: 'tools', label: '30-tool parameter reference' },
+];
+
+const guardCode = `# Preview changes cleanly before modifying ~/.claude/ or ~/.codex/
+"${wscPath}" guard install claude-code --dry-run
+"${wscPath}" guard install codex --dry-run
+
+# Apply non-destructive guardrails (.bak created for ~/.claude/settings.json)
+"${wscPath}" guard install claude-code
+"${wscPath}" guard install codex`;
+
 const mcpServerJsonLd = [
   {
     '@type': 'TechArticle',
@@ -29,7 +43,7 @@ const mcpServerJsonLd = [
     description:
       'Step-by-step guide to connect Claude Code, Claude Desktop, and OpenAI Codex to WS Commander’s 30 local MCP tools (wsc mcp) over an owner-only Unix socket with zero API keys.',
     datePublished: '2026-12-05',
-    dateModified: '2026-12-08',
+    dateModified: '2026-12-09',
     url: `${site.url}/docs/mcp-server`,
     author: { '@type': 'Person', name: site.creator.name, url: site.creator.url },
     publisher: { '@id': `${site.url}/#organization` },
@@ -64,25 +78,24 @@ const mcpServerJsonLd = [
 ];
 ---
 
-<Base
+<DocsLayout
   title="WS Commander MCP Server Setup (Claude Code, Claude Desktop & Codex) | Docs"
   description="Complete 30-tool MCP parameter table, security model (0600 Unix socket, off-by-default switches, zero API keys), and step-by-step setup for Claude Code, Claude Desktop, and OpenAI Codex."
   extraJsonLd={mcpServerJsonLd}
+  crumb="Local MCP Server"
+  toc={toc}
+  sourcePath="marketing-web/src/pages/docs/mcp-server.astro"
 >
-  <Navbar />
-  <main id="main" tabindex="-1">
-    <section class="section" aria-labelledby="mcp-docs-title">
-      <div class="container stack">
-        <header class="section-head">
-          <p class="eyebrow">Documentation &rsaquo; Local MCP Server · Updated Dec 2026</p>
-          <h1 class="section-title" id="mcp-docs-title">WS Commander MCP Server Setup &amp; 30-Tool Reference</h1>
+        <header class="docs-head">
+          <p class="docs-kind">Reference · Updated Dec 2026</p>
+          <h1 class="docs-title" id="docs-title">WS Commander MCP Server Setup &amp; 30-Tool Reference</h1>
           <p class="direct-answer">
             Wire Claude Code, Claude Desktop, and OpenAI Codex to safe local macOS file operations with{' '}
             <code>wsc mcp</code>. Thirty typed tools communicate strictly over an owner-only <code>0600</code> Unix
             domain socket with zero TCP listeners, zero API keys, three off-by-default permission switches, and full{' '}
             <code>automation-audit.jsonl</code> logging.
           </p>
-          <div class="actions">
+          <div class="docs-actions">
             <a class="btn btn-primary" href="#setup">Step-by-Step Setup</a>
             <a class="btn" href="#security">Security Model</a>
             <a class="btn" href="#tools">30-Tool Parameter Table</a>
@@ -90,9 +103,9 @@ const mcpServerJsonLd = [
           </div>
         </header>
 
-        <article class="card pad" id="setup">
-          <h2>1. Step-by-Step Setup for Claude Code, Claude Desktop &amp; Codex</h2>
-          <ol class="steps">
+        <section class="docs-section" id="setup" aria-labelledby="docs-setup-title">
+          <h2 id="docs-setup-title">1. Step-by-Step Setup for Claude Code, Claude Desktop &amp; Codex</h2>
+          <ol class="docs-list">
             <li>
               <strong>Install WS Commander (`v{site.version} {site.stage}`):</strong> Download{' '}
               <a href={site.download}>{site.downloadFile}</a>, verify SHA-256 (<code>{site.sha256}</code>), unzip into{' '}
@@ -113,46 +126,40 @@ const mcpServerJsonLd = [
             <div class="subcard">
               <h3>Step 3A · Claude Code</h3>
               <p>Run once in Terminal, then verify inside Claude Code with <code>/mcp</code>:</p>
-              <pre class="code" tabindex="0"><code>{`claude mcp add --transport stdio --scope user ws-commander -- \\
-  "${wscPath}" mcp`}</code></pre>
+              <CodeBlock code={`claude mcp add --transport stdio --scope user ws-commander -- \\
+  "${wscPath}" mcp`} name="Claude Code command" />
             </div>
             <div class="subcard">
               <h3>Step 3B · Claude Desktop</h3>
               <p>Add to <code>~/Library/Application Support/Claude/claude_desktop_config.json</code> and restart:</p>
-              <pre class="code" tabindex="0"><code>{claudeDesktopConfig}</code></pre>
+              <CodeBlock code={claudeDesktopConfig} name="Claude Desktop configuration" />
             </div>
             <div class="subcard">
               <h3>Step 3C · OpenAI Codex</h3>
               <p>Add to <code>~/.codex/config.toml</code> or run <code>codex mcp add</code>:</p>
-              <pre class="code" tabindex="0"><code>{`codex mcp add ws-commander -- "${wscPath}" mcp\n\n${codexConfigToml}`}</code></pre>
+              <CodeBlock code={`codex mcp add ws-commander -- "${wscPath}" mcp\n\n${codexConfigToml}`} name="Codex configuration" />
             </div>
           </div>
 
           <h3>Step 4 (Recommended) · Block raw shell bypasses with <code>wsc guard</code></h3>
-          <pre class="code" tabindex="0"><code>{`# Preview changes cleanly before modifying ~/.claude/ or ~/.codex/
-"${wscPath}" guard install claude-code --dry-run
-"${wscPath}" guard install codex --dry-run
-
-# Apply non-destructive guardrails (.bak created for ~/.claude/settings.json)
-"${wscPath}" guard install claude-code
-"${wscPath}" guard install codex`}</code></pre>
+          <CodeBlock code={guardCode} name="wsc guard commands" />
 
           <h3>Step 5 · Verify first call</h3>
           <p>
             Ask your agent to call <code>get_state</code> or <code>list_directory</code>, or test the local socket
             directly in Terminal:
           </p>
-          <pre class="code" tabindex="0"><code>{`printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \\
-  | nc -U "$HOME/Library/Application Support/Wscommander/ipc/api.sock"`}</code></pre>
-        </article>
+          <CodeBlock code={`printf '%s\\n' '{"jsonrpc":"2.0","id":1,"method":"app.state"}' \\
+  | nc -U "$HOME/Library/Application Support/Wscommander/ipc/api.sock"`} name="Socket test command" />
+        </section>
 
-        <article class="card pad" id="security">
-          <h2>2. Security</h2>
+        <section class="docs-section" id="security" aria-labelledby="docs-security-title">
+          <h2 id="docs-security-title">2. Security</h2>
           <p>
             WS Commander was designed so an autonomous coding agent can never silently escalate privileges or delete
             directories without explicit macOS user boundaries:
           </p>
-          <ul class="list">
+          <ul class="docs-list">
             <li>
               <strong>Owner-only Unix socket:</strong> Traffic travels strictly over{' '}
               <code>~/Library/Application Support/Wscommander/ipc/api.sock</code> (<code>0600</code> file mode inside a{' '}
@@ -180,31 +187,31 @@ const mcpServerJsonLd = [
               <code>~/Library/Application Support/Wscommander/automation-audit.jsonl</code>.
             </li>
           </ul>
-        </article>
+        </section>
 
-        <article class="card pad" id="typed-paths">
-          <h2>3. Typed Path Object Schema</h2>
+        <section class="docs-section" id="typed-paths" aria-labelledby="docs-typed-paths-title">
+          <h2 id="docs-typed-paths-title">3. Typed Path Object Schema</h2>
           <p>
             Every file or folder tool accepts explicit typed path objects rather than ambiguous string prefixes:
           </p>
           <div class="grid-3">
             <div class="subcard">
               <h3>Local Path</h3>
-              <pre class="code" tabindex="0"><code>{TYPED_PATH_EXAMPLES.local}</code></pre>
+              <CodeBlock code={TYPED_PATH_EXAMPLES.local} name="Local path example" />
             </div>
             <div class="subcard">
               <h3>Archive Entry</h3>
-              <pre class="code" tabindex="0"><code>{TYPED_PATH_EXAMPLES.archive}</code></pre>
+              <CodeBlock code={TYPED_PATH_EXAMPLES.archive} name="Archive entry example" />
             </div>
             <div class="subcard">
               <h3>Connected Remote</h3>
-              <pre class="code" tabindex="0"><code>{TYPED_PATH_EXAMPLES.remote}</code></pre>
+              <CodeBlock code={TYPED_PATH_EXAMPLES.remote} name="Remote path example" />
             </div>
           </div>
-        </article>
+        </section>
 
-        <article class="card pad" id="tools">
-          <h2>4. Complete 30-Tool Parameter Reference</h2>
+        <section class="docs-section" id="tools" aria-labelledby="docs-tools-title">
+          <h2 id="docs-tools-title">4. Complete 30-Tool Parameter Reference</h2>
           <p>
             Required parameters are marked with <code>*</code> and optional parameters with <code>?</code>. File
             mutation tools queue into WS Commander&rsquo;s Operations window and return an <code>operationId</code>{' '}
@@ -224,7 +231,7 @@ const mcpServerJsonLd = [
               <tbody>
                 {
                   MCP_TOOL_REFERENCE.map((tool) => (
-                    <tr>
+                    <tr id={`tool-${tool.name}`}>
                       <td>
                         <code>{tool.name}</code>
                         <div class="rpc num">{tool.apiMethod}</div>
@@ -236,7 +243,7 @@ const mcpServerJsonLd = [
                         <div class="switch">{tool.permissionSwitch}</div>
                       </td>
                       <td><code>{tool.parameters}</code></td>
-                      <td class="nowrap">{tool.defaultState}</td>
+                      <td>{tool.defaultState}</td>
                       <td>{tool.description}</td>
                     </tr>
                   ))
@@ -248,21 +255,12 @@ const mcpServerJsonLd = [
             Full JSON Schema source: <a href={site.automationDoc} rel="noopener">dev-docs/automation-api.md</a> ·
             Security overview: <a href="/mcp">/mcp</a> · Live REST JSON: <a href="/api/v1/tools">/api/v1/tools</a>.
           </p>
-        </article>
-      </div>
-    </section>
-  </main>
-  <Footer />
-</Base>
+        </section>
+</DocsLayout>
 
 <style>
-  .stack {
-    display: grid;
-    gap: 20px;
-  }
   .direct-answer {
     max-width: 78ch;
-    margin-top: 14px;
     padding: 16px 20px;
     border-left: 3px solid var(--amber);
     background: var(--surface-1);
@@ -271,42 +269,13 @@ const mcpServerJsonLd = [
     font-size: 1.04rem;
     line-height: 1.65;
   }
-  .actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 10px;
-    margin-top: 20px;
-  }
-  .pad {
-    padding: clamp(22px, 3vw, 32px);
-    display: grid;
-    gap: 14px;
-  }
-  .pad h2 {
-    font-size: 1.28rem;
-  }
-  .pad h3 {
-    font-size: 0.98rem;
-    color: var(--amber-text);
-  }
-  .pad p,
-  .list,
-  .steps {
-    color: var(--text-secondary);
-    line-height: 1.65;
-  }
-  .list,
-  .steps {
-    padding-left: 20px;
-    display: grid;
-    gap: 10px;
-  }
   .grid-3 {
     display: grid;
     gap: 14px;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
   }
   .subcard {
+    min-width: 0;
     padding: 14px;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-md);
@@ -315,8 +284,15 @@ const mcpServerJsonLd = [
     gap: 8px;
     align-content: start;
   }
+  .subcard h3 {
+    color: var(--amber-text);
+    font-size: 0.98rem;
+  }
   .subcard p {
     font-size: 0.9rem;
+  }
+  tr[id] {
+    scroll-margin-top: 88px;
   }
   .table-wrap {
     overflow-x: auto;
@@ -326,7 +302,7 @@ const mcpServerJsonLd = [
   }
   table {
     width: 100%;
-    min-width: 820px;
+    min-width: 700px;
     border-collapse: separate;
     border-spacing: 0;
     font-size: 0.87rem;
@@ -347,7 +323,6 @@ const mcpServerJsonLd = [
     font-weight: 700;
     color: var(--text-primary);
     background: var(--surface-2);
-    white-space: nowrap;
   }
   .rpc {
     margin-top: 4px;
@@ -359,9 +334,6 @@ const mcpServerJsonLd = [
     margin-top: 5px;
     font-size: 0.8rem;
     color: var(--text-muted);
-  }
-  .nowrap {
-    white-space: nowrap;
   }
   .muted {
     color: var(--text-muted);

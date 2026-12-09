@@ -3,6 +3,7 @@ id: search-utilities
 slug: search-utilities
 helpTopicID: searchUtilities
 order: 6
+diataxis: how-to
 category: Tools
 title: Find Files, Batch Rename, Sync & Utilities
 subtitle: Parallel search, multi-rename masks, directory sync, duplicates & checksums
@@ -29,16 +30,26 @@ keywords:
 summary: Find files by name, content, size, date, and attributes, batch-rename with live previews and Undo, synchronize and compare directories, and compute checksums.
 ---
 
-## Find Files (Cmd+F)
+## Find files
 
-Search active panes, selected directories, or entire local volumes by wildcard/regex filenames, content (UTF-8, UTF-16, Latin-1, Windows-1252, case/whole-word/NOT), size, date, age, file attributes, and archive contents.
+Press Cmd+F to search the active pane, the selected folders, or whole local volumes. You can match file names by wildcard or regular expression, and filter by content, size, date, age, file attributes, and archive contents.
 
-- Enable Search in archives to inspect nested ZIP, TAR, and 7z entries.
-- Save reusable JSON templates or switch to Indexed Spotlight search when desired.
+- Content search reads UTF-8, UTF-16, Latin-1, and Windows-1252 text, with case-sensitive, whole-word, and NOT options.
+- Turn on **Search in archives** to look inside nested ZIP, TAR, and 7z entries.
+- Save a search as a reusable JSON template, or switch to indexed Spotlight search.
 
-## Batch Rename (Shift+Cmd+M) & Utilities
+## Rename many files at once
 
-Batch Rename offers live old/new previews, search/replace pairs, regex, placeholders for name/range/counter/parent/date, case modes, per-folder counters, saved presets, and mtime-checked Undo.
+Select files and press Shift+Cmd+M to open Batch Rename. It shows the old and new names side by side while you type.
 
-- Commands > Synchronize Directories… compares folders recursively with reviewable Copy/Delete plans and Shift+F2 Compare Directories highlights differences directly in the panes.
-- Files menu includes Split/Combine, Binary/Text Content Compare (Option+Cmd+D), Checksums (CRC-32, MD5, SHA-1/256/384/512, SHA3-256/512, BLAKE3), Change Attributes (Option+Cmd+A), and Symlink/Hardlink/Base64/UUE/XXE tools.
+- Combine search-and-replace pairs, regular expressions, case changes, and placeholders for name, range, counter, parent folder, and date.
+- Use per-folder counters, and save the rules you reuse as presets.
+- Undo restores the previous names after it checks that the files have not been modified since the rename.
+
+## Compare, synchronize, and verify files
+
+Choose **Commands > Synchronize Directories…** to compare two folders recursively and review the copy and delete plan before anything changes. Press Shift+F2 to compare the folders in the two panes and highlight the differences in place.
+
+- The **Files** menu contains **Split File…**, **Combine Files…**, **Compare by Content…** (Option+Cmd+D) for binary and text files, and **Change Attributes…** (Option+Cmd+A).
+- Checksums cover CRC-32, MD5, SHA-1, SHA-256, SHA-384, SHA-512, SHA3-256, SHA3-512, and BLAKE3.
+- The same menu creates symbolic links and hard links, and encodes or decodes Base64, UUE, and XXE.

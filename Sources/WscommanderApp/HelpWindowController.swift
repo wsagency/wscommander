@@ -11,7 +11,16 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private var filteredResults: [HelpSearchResult] = []
     private var selectedID: HelpTopicID = .gettingStarted
 
+    /// The rendered topic before match highlighting, and where each section heading is in it.
+    private var renderedTopic = NSAttributedString()
+    private var sectionRanges: [String: NSRange] = [:]
+    private var matchRanges: [NSRange] = []
+    private var activeMatchIndex = 0
+
     private let searchField = NSSearchField()
+    private let matchCountLabel = NSTextField(labelWithString: "")
+    private let previousMatchButton = NSButton(title: "", target: nil, action: nil)
+    private let nextMatchButton = NSButton(title: "", target: nil, action: nil)
     private let onlineDocsButton = NSButton(title: "", target: nil, action: nil)
     private let reportIssueButton = NSButton(title: "", target: nil, action: nil)
     private let topicsTable = NSTableView()
@@ -31,6 +40,19 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         contentTextView.string
     }
 
+    var matchCount: Int {
+        matchRanges.count
+    }
+
+    /// The highlighted occurrence that Next and Previous step from, if the query matches the topic.
+    var activeMatchRange: NSRange? {
+        matchRanges.indices.contains(activeMatchIndex) ? matchRanges[activeMatchIndex] : nil
+    }
+
+    var matchCounterText: String {
+        matchCountLabel.stringValue
+    }
+
     init(
         commandRegistry: CommandRegistry,
         bindingsProvider: @escaping (CommandID) -> [KeyBinding],
@@ -40,7 +62,7 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         self.bindingsProvider = bindingsProvider
         self.onOpenURL = onOpenURL
 
-        let window = NSWindow(
+        let window = HelpWindow(
             contentRect: NSRect(x: 0, y: 0, width: 820, height: 580),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
@@ -51,6 +73,7 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         window.isReleasedWhenClosed = false
         super.init(window: window)
         window.delegate = self
+        window.onKeyDown = { [weak self] event in self?.handleKeyDown(event) ?? false }
 
         buildUI(in: window)
         applySearchQuery("")
@@ -61,6 +84,11 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
 
     func selectTopic(_ id: HelpTopicID) {
+        selectTopic(id, sectionAnchor: nil)
+    }
+
+    /// Selects a topic and, when `sectionAnchor` names one of its sections, scrolls to that heading.
+    func selectTopic(_ id: HelpTopicID, sectionAnchor: String?) {
         if !filteredResults.contains(where: { $0.topic.id == id }) {
             currentQuery = ""
             searchField.stringValue = ""
@@ -74,6 +102,19 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
             topicsTable.scrollRowToVisible(row)
         }
         renderCurrentTopic()
+        if let sectionAnchor {
+            scrollToSection(sectionAnchor)
+        }
+    }
+
+    func focusSearchField() {
+        searchField.selectText(nil)
+    }
+
+    /// Whether the heading of a section is inside the visible part of the topic text.
+    func isSectionHeadingVisible(_ sectionAnchor: String) -> Bool {
+        guard let rect = sectionHeadingRect(sectionAnchor) else { return false }
+        return contentTextView.visibleRect.intersects(rect)
     }
 
     func applySearchQuery(_ query: String) {
@@ -112,8 +153,52 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         }
     }
 
+    /// ⌘F from the Edit menu or the keyboard: Help has one search field, so Find means "search Help".
+    @objc func performFindPanelAction(_ sender: Any?) {
+        focusSearchField()
+    }
+
     @objc private func searchChanged(_ sender: NSSearchField) {
         applySearchQuery(sender.stringValue)
+    }
+
+    @objc private func nextMatchClicked(_ sender: Any?) {
+        stepActiveMatch(by: 1)
+    }
+
+    @objc private func previousMatchClicked(_ sender: Any?) {
+        stepActiveMatch(by: -1)
+    }
+
+    /// Key handling shared by the whole Help window. Returns true when the event was consumed.
+    private func handleKeyDown(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if key == "f", modifiers == [.command] {
+            focusSearchField()
+            return true
+        }
+        if key == "g", modifiers == [.command] || modifiers == [.command, .shift] {
+            stepActiveMatch(by: modifiers.contains(.shift) ? -1 : 1)
+            return true
+        }
+
+        // Return and the arrow keys step through matches only where they have no other job.
+        let responder = window?.firstResponder
+        let inSearchField = responder != nil && responder === searchField.currentEditor()
+        guard !matchRanges.isEmpty, inSearchField || responder === contentTextView,
+              (responder as? NSTextView)?.hasMarkedText() != true else { return false }
+        let isReturn = event.keyCode == 36 || event.keyCode == 76 // Return, keypad Enter
+        if isReturn, modifiers.isEmpty || modifiers == [.shift] {
+            stepActiveMatch(by: modifiers == [.shift] ? -1 : 1)
+            return true
+        }
+        let isArrow = event.keyCode == 125 || event.keyCode == 126 // Down Arrow, Up Arrow
+        if isArrow, inSearchField, modifiers.isEmpty {
+            stepActiveMatch(by: event.keyCode == 125 ? 1 : -1)
+            return true
+        }
+        return false
     }
 
     @objc private func openOnlineDocs(_ sender: Any?) {
@@ -218,7 +303,37 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         reportIssueButton.setAccessibilityIdentifier("help-report-issue-button")
         reportIssueButton.setAccessibilityLabel(String(localized: "Report Issue", comment: "Button opening GitHub Issues for reporting a bug."))
 
-        let headerBar = NSStackView(views: [searchField, onlineDocsButton, reportIssueButton])
+        matchCountLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        matchCountLabel.textColor = .secondaryLabelColor
+        matchCountLabel.setContentHuggingPriority(.required, for: .horizontal)
+        matchCountLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        matchCountLabel.setAccessibilityIdentifier("help-match-count-label")
+        matchCountLabel.setAccessibilityLabel(String(localized: "Search matches in this topic", comment: "Accessibility label for the Help window counter of search matches in the selected topic."))
+
+        let previousMatchTitle = String(localized: "Previous match", comment: "Help window button that moves to the previous search match in the topic.")
+        previousMatchButton.image = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: previousMatchTitle)
+        previousMatchButton.action = #selector(previousMatchClicked(_:))
+        previousMatchButton.setAccessibilityIdentifier("help-previous-match-button")
+        previousMatchButton.setAccessibilityLabel(previousMatchTitle)
+        previousMatchButton.toolTip = previousMatchTitle
+
+        let nextMatchTitle = String(localized: "Next match", comment: "Help window button that moves to the next search match in the topic.")
+        nextMatchButton.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: nextMatchTitle)
+        nextMatchButton.action = #selector(nextMatchClicked(_:))
+        nextMatchButton.setAccessibilityIdentifier("help-next-match-button")
+        nextMatchButton.setAccessibilityLabel(nextMatchTitle)
+        nextMatchButton.toolTip = nextMatchTitle
+
+        for button in [previousMatchButton, nextMatchButton] {
+            button.bezelStyle = .rounded
+            button.imagePosition = .imageOnly
+            button.target = self
+            button.isEnabled = false
+        }
+
+        let headerBar = NSStackView(views: [
+            searchField, matchCountLabel, previousMatchButton, nextMatchButton, onlineDocsButton, reportIssueButton,
+        ])
         headerBar.orientation = .horizontal
         headerBar.alignment = .centerY
         headerBar.spacing = 8
@@ -302,7 +417,9 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
         window.contentView = root
         window.initialFirstResponder = searchField
-        searchField.nextKeyView = topicsTable
+        searchField.nextKeyView = previousMatchButton
+        previousMatchButton.nextKeyView = nextMatchButton
+        nextMatchButton.nextKeyView = topicsTable
         topicsTable.nextKeyView = onlineDocsButton
         onlineDocsButton.nextKeyView = reportIssueButton
         reportIssueButton.nextKeyView = searchField
@@ -327,12 +444,16 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
                     .foregroundColor: NSColor.secondaryLabelColor,
                 ]
             )
-            storage.setAttributedString(empty)
+            sectionRanges = [:]
+            // The "no topics" message is not topic text, so nothing in it is a search match.
+            showRenderedTopic(empty, in: storage, query: "", matchedSectionAnchor: nil)
             return
         }
 
-        let topic = filteredResults.first(where: { $0.topic.id == selectedID })?.topic ?? filteredResults[0].topic
+        let result = filteredResults.first(where: { $0.topic.id == selectedID }) ?? filteredResults[0]
+        let topic = result.topic
         let output = NSMutableAttributedString()
+        sectionRanges = [:]
 
         let titleParagraph = NSMutableParagraphStyle()
         titleParagraph.paragraphSpacing = 4
@@ -371,6 +492,7 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         codeParagraph.lineSpacing = 2
 
         for section in topic.sections {
+            sectionRanges[section.anchor] = NSRange(location: output.length, length: (section.heading as NSString).length)
             output.append(NSAttributedString(string: "\(section.heading)\n", attributes: [
                 .font: NSFont.systemFont(ofSize: 15, weight: .semibold),
                 .foregroundColor: NSColor.labelColor,
@@ -391,6 +513,20 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
                 ]))
             }
 
+            for callout in section.callouts {
+                let text = NSMutableAttributedString(string: "\(callout.kind.label): ", attributes: [
+                    .font: NSFont.systemFont(ofSize: 12.5, weight: .semibold),
+                    .foregroundColor: NSColor.labelColor,
+                    .paragraphStyle: bulletParagraph,
+                ])
+                text.append(NSAttributedString(string: "\(callout.text)\n", attributes: [
+                    .font: NSFont.systemFont(ofSize: 12.5),
+                    .foregroundColor: NSColor.labelColor,
+                    .paragraphStyle: bulletParagraph,
+                ]))
+                output.append(text)
+            }
+
             if let code = section.codeSnippet, !code.isEmpty {
                 output.append(NSAttributedString(string: "\(code)\n", attributes: [
                     .font: NSFont.monospacedSystemFont(ofSize: 12, weight: .regular),
@@ -405,8 +541,83 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
             appendLiveShortcutsSection(to: output, headingParagraph: headingParagraph, bodyParagraph: bodyParagraph)
         }
 
-        storage.setAttributedString(output)
-        contentTextView.scrollToBeginningOfDocument(nil)
+        showRenderedTopic(output, in: storage, query: currentQuery, matchedSectionAnchor: result.matchedSectionAnchor)
+    }
+
+    /// Shows a freshly rendered topic, highlights every occurrence of the query in it, and starts
+    /// at the first occurrence in the section that matched the search best.
+    private func showRenderedTopic(
+        _ topic: NSAttributedString,
+        in storage: NSTextStorage,
+        query: String,
+        matchedSectionAnchor: String?
+    ) {
+        renderedTopic = NSAttributedString(attributedString: topic)
+        storage.setAttributedString(topic)
+        matchRanges = HelpCatalog.matchRanges(in: topic.string, query: query)
+        let sectionStart = matchedSectionAnchor.flatMap { sectionRanges[$0]?.location } ?? 0
+        activeMatchIndex = matchRanges.firstIndex { $0.location >= sectionStart } ?? 0
+        for index in matchRanges.indices {
+            paintMatch(at: index)
+        }
+        updateMatchControls()
+        if let activeMatchRange {
+            contentTextView.scrollRangeToVisible(activeMatchRange)
+        } else {
+            contentTextView.scrollToBeginningOfDocument(nil)
+        }
+    }
+
+    /// Every match gets a soft accent background; the active one gets the system find highlight.
+    private func paintMatch(at index: Int) {
+        guard let storage = contentTextView.textStorage else { return }
+        let range = matchRanges[index]
+        renderedTopic.enumerateAttributes(in: range) { attributes, subrange, _ in
+            storage.setAttributes(attributes, range: subrange)
+        }
+        if index == activeMatchIndex {
+            storage.addAttributes([.backgroundColor: NSColor.findHighlightColor, .foregroundColor: NSColor.black], range: range)
+        } else {
+            storage.addAttribute(.backgroundColor, value: NSColor.controlAccentColor.withAlphaComponent(0.28), range: range)
+        }
+    }
+
+    private func stepActiveMatch(by offset: Int) {
+        guard !matchRanges.isEmpty else { return }
+        let previous = activeMatchIndex
+        activeMatchIndex = (activeMatchIndex + offset + matchRanges.count) % matchRanges.count
+        paintMatch(at: previous)
+        paintMatch(at: activeMatchIndex)
+        updateMatchControls()
+        contentTextView.scrollRangeToVisible(matchRanges[activeMatchIndex])
+    }
+
+    private func updateMatchControls() {
+        if currentQuery.isEmpty {
+            matchCountLabel.stringValue = ""
+        } else if matchRanges.isEmpty {
+            matchCountLabel.stringValue = String(localized: "No matches", comment: "Help window counter shown when the search query does not occur in the selected topic.")
+        } else {
+            matchCountLabel.stringValue = String(localized: "\(activeMatchIndex + 1) / \(matchRanges.count)", comment: "Help window search match counter: the number of the active match, then the total number of matches in the topic. Example: 2 / 7.")
+        }
+        previousMatchButton.isEnabled = !matchRanges.isEmpty
+        nextMatchButton.isEnabled = !matchRanges.isEmpty
+    }
+
+    private func sectionHeadingRect(_ sectionAnchor: String) -> NSRect? {
+        guard let range = sectionRanges[sectionAnchor],
+              let layoutManager = contentTextView.layoutManager,
+              let container = contentTextView.textContainer else { return nil }
+        window?.contentView?.layoutSubtreeIfNeeded()
+        layoutManager.ensureLayout(for: container)
+        let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        return layoutManager.boundingRect(forGlyphRange: glyphs, in: container)
+            .offsetBy(dx: contentTextView.textContainerOrigin.x, dy: contentTextView.textContainerOrigin.y)
+    }
+
+    private func scrollToSection(_ sectionAnchor: String) {
+        guard let rect = sectionHeadingRect(sectionAnchor) else { return }
+        contentTextView.scroll(NSPoint(x: 0, y: max(0, rect.minY - 12)))
     }
 
     private func appendLiveShortcutsSection(
@@ -462,11 +673,7 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
     }
 
     private func matchingShortcutEntries(for query: String) -> [(CommandCategory, [ShortcutEntry])] {
-        let tokens = query
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
+        let tokens = HelpCatalog.queryTokens(query)
 
         var grouped: [CommandCategory: [ShortcutEntry]] = [:]
         for definition in commandRegistry.commands where !definition.isMenuGroup && !definition.isDynamicMenuEntry {
@@ -566,5 +773,22 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         case .pageDown: keyName = "PgDn"
         }
         return "\(prefix)\(keyName)"
+    }
+}
+
+/// Routes key presses to the Help window controller before the main menu or a focused view can
+/// claim them: ⌘F is otherwise Find Files, and Return in the search field has no match navigation.
+@MainActor
+private final class HelpWindow: NSWindow {
+    var onKeyDown: ((NSEvent) -> Bool)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, onKeyDown?(event) == true { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, onKeyDown?(event) == true { return }
+        super.sendEvent(event)
     }
 }

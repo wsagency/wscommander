@@ -64,7 +64,7 @@ These hold for every change. The guide explains how to check each one.
 - [ ] `Sources/WscommanderCore/` is still `AppKit`-free.
 - [ ] New UI strings are localized with Croatian (`hr`) and German (`de`) entries (`python3 Scripts/l10n-check.py --check`), and new controls have accessibility labels.
 - [ ] New commands and MCP tools are documented where the guide says.
-- [ ] For changes to Help or user-guide text: you edited `docs/guide/*.md`, ran `node Scripts/sync-docs.mjs`, and committed the regenerated files (`node Scripts/sync-docs.mjs --check` passes).
+- [ ] For changes to Help or user-guide text: you edited `docs/guide/*.md` following [`docs/STYLE_GUIDE.md`](docs/STYLE_GUIDE.md), ran `node Scripts/sync-docs.mjs`, and committed the regenerated files (`node Scripts/sync-docs.mjs --check` passes).
 - [ ] `git status` shows only files you meant to change: no `build/`, `.wrangler/`, keys, or credentials.
 - [ ] GitHub Actions is green on the pull request.
 

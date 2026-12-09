@@ -30,8 +30,8 @@ Welcome to **WS Commander** — the free, MIT-licensed native macOS (`13.0+`, Un
    - `wsc mcp` spawns `Contents/Helpers/wsc-mcp` over owner-only Unix domain socket `~/Library/Application Support/Wscommander/ipc/api.sock` (`0600` inside `0700` dir; zero TCP listeners).
    - `wsc guard` (`print` / `install claude-code|codex [--dry-run]`): embedded payloads in `Sources/wsc/wsc` MUST stay byte-identical to `Scripts/agent-guard/` (`force-wscommander.js`, `claude-settings.json`, `codex-wscommander.rules`, `agent-policy-snippet.md`), enforced by `Tests/wsc/test-wsc-guard.sh`. Installs MUST stay non-destructive, validate existing JSON before touching `~/.claude/settings.json` (backing up `.bak`), and remain idempotent.
 4. **`docs/guide/*.md` (single-source user guide) & `Scripts/sync-docs.mjs`**
-   - One Markdown file per `HelpTopicID` is the only place user-guide text is written. `node Scripts/sync-docs.mjs` (Node stdlib only) generates `Sources/WscommanderCore/HelpCatalog.swift`, `marketing-web/src/data/generatedDocs.ts` (`GUIDE_TOPICS` for `/docs`, `GUIDE_DOC_ARTICLES` appended to `DOC_ARTICLES` in `worker/data.ts`), and the `GENERATED USER GUIDE` block of `marketing-web/public/docs.md`.
-   - NEVER edit those generated outputs by hand: edit `docs/guide/*.md`, run the script, and commit source and outputs together. CI fails on drift (`node Scripts/sync-docs.mjs --check`).
+   - One Markdown file per `HelpTopicID` is the only place user-guide text is written; [`docs/STYLE_GUIDE.md`](docs/STYLE_GUIDE.md) says how to write it and which `diataxis` kind (`tutorials`, `how-to`, `reference`, `explanation`) each topic declares. `node Scripts/sync-docs.mjs` (Node stdlib only) generates `Sources/WscommanderCore/HelpCatalog.swift`, `marketing-web/src/data/generatedDocs.ts` (`DIATAXIS_META` and `GUIDE_TOPICS` for the docs portal at `/docs/<slug>`, `GUIDE_DOC_ARTICLES` appended to `DOC_ARTICLES` in `worker/data.ts`), one `marketing-web/public/docs/<slug>.md` per topic, the docs search index `marketing-web/public/docs-search.json`, and the `GENERATED USER GUIDE` block of `marketing-web/public/docs.md`.
+   - NEVER edit those generated outputs by hand: edit `docs/guide/*.md`, run the script, and commit source and outputs together. CI fails on drift (`node Scripts/sync-docs.mjs --check`). The search index also covers the numbered sections of `public/docs.md` and `public/docs/mcp-server.md` and every tool in `src/data/mcpTools.ts`, so rerun the script after editing those files too.
 5. **`marketing-web/` (`wscommander.com`) & `design-web/` (`design.wscommander.com`)**
    - Astro 5 static SSG + Cloudflare Workers (`ASSETS` binding + Markdown content negotiation + REST `/api/v1/*` + Streamable HTTP `/api/mcp` + NLWeb `/ask` + WebMCP).
    - Deployed automatically on push to `main` on GitHub via [`.github/workflows/deploy.yml`](.github/workflows/deploy.yml).
@@ -59,7 +59,7 @@ sh Tests/wsc/test-wsc-guard.sh
 # Homebrew cask (packaging/homebrew) and Scripts/update-homebrew-cask.sh
 sh Tests/packaging/test-update-homebrew-cask.sh
 
-# Single-source user guide: docs/guide/*.md -> HelpCatalog.swift, generatedDocs.ts, docs.md
+# Single-source user guide: docs/guide/*.md -> HelpCatalog.swift, generatedDocs.ts, docs/<slug>.md, docs-search.json, docs.md
 node Scripts/sync-docs.mjs --check
 node Tests/docs/test-sync-docs.mjs
 

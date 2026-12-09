@@ -12,8 +12,24 @@
 - [Agent Integration Walkthrough](/agents.md): How AI agents discover, verify, install, and automate WS Commander safely
 - [Pricing & License](/pricing.md): `$0 USD` MIT open source confirmation and free sandbox access policy
 
+## User Guide
+
+One page per topic at `/docs/{slug}`, with a Markdown twin at `/docs/{slug}.md` and a JSON form at `/api/v1/docs/{slug}`. The same topics ship offline in the app's Help window.
+
+- [Getting Started & Full Disk Access](/docs/getting-started.md): Tutorial: the two-pane workspace, Full Disk Access, function keys, themes, and updates
+- [Navigation, Selection & Folder Sizing](/docs/navigation-selection.md): How to switch locations, mark files, size folders, and open Branch View or Quick View
+- [Lister (F3) & Built-In Text Editor (F4)](/docs/viewer-editor.md): How to inspect files in the read-only Lister and edit them with atomic saves
+- [File Transfers, Parallel Queue & Direct SMB Copy](/docs/transfers-queue.md): How to copy and move with `F5`/`F6`, queue transfers, and use Direct Copy (SMB)
+- [Archives & Network Servers (SMB, SFTP, FTP)](/docs/archives-network.md): How to browse and change archives and connect to SMB, AFP, NFS, WebDAV, SFTP, and FTP servers
+- [Find Files, Batch Rename, Sync & Utilities](/docs/search-utilities.md): How to find files, rename many files at once, and compare, synchronize, and verify files
+- [Smart App Uninstaller & Safe Cleaner](/docs/maintenance.md): How to uninstall an app with its leftovers and reclaim disk space through the Trash
+- [CLI (wsc), Local MCP Server & Agent Guard](/docs/automation-mcp.md): How to connect an AI agent to `wsc mcp` and install `wsc guard` rules
+- [Keyboard Shortcuts Reference](/docs/keyboard-shortcuts.md): Reference: shortcut presets, default shortcuts, and custom bindings
+- [Troubleshooting & Reporting Issues](/docs/troubleshooting.md): Explanation: common problems, bug reports, and license and trademark terms
+
 ## Machine-Readable Specifications
 
 - [OpenAPI 3.1 Specification](/openapi.json): Typed request/response schemas, cursor pagination, and error models
 - [Docs MCP Server Card](/api/mcp/server-card): Streamable HTTP endpoint (`https://wscommander.com/api/mcp`)
+- [Docs Search Index](/docs-search.json): Static full-text index of guide sections, reference sections, and all 30 local MCP tools
 - [Full Reference (/llms-full.txt)](/llms-full.txt): Single-file complete reference

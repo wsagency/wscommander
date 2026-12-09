@@ -7,6 +7,7 @@ import {
   SERVER_CARD,
   SETUP_CONFIGS,
 } from './data';
+import { GUIDE_TOPICS } from '../src/data/generatedDocs';
 
 interface AssetsBinding {
   fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
@@ -25,6 +26,7 @@ const PAGE_TO_MARKDOWN: Record<string, string> = {
   '/compare/total-commander-alternatives-mac': '/compare/total-commander-alternatives-mac.md',
   '/docs': '/docs.md',
   '/docs/mcp-server': '/docs/mcp-server.md',
+  ...Object.fromEntries(GUIDE_TOPICS.map((topic) => [topic.path, `${topic.path}.md`])),
   '/developers': '/developers.md',
   '/mcp': '/mcp.md',
   '/pricing': '/pricing.md',
