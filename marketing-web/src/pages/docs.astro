@@ -3,6 +3,10 @@ import Base from '../layouts/Base.astro';
 import Navbar from '../components/Navbar.astro';
 import Footer from '../components/Footer.astro';
 import { site, wscPath } from '../data/site';
+import { GUIDE_TOPICS } from '../data/generatedDocs';
+
+// Guide text marks inline code with backticks; odd-numbered parts are the code spans.
+const inlineParts = (text: string) => text.split('`').map((value, index) => ({ value, code: index % 2 === 1 }));
 
 const howToJsonLd = {
   '@type': 'HowTo',
@@ -47,6 +51,7 @@ const howToJsonLd = {
           </p>
           <div class="actions">
             <a class="btn btn-primary" href="/docs/mcp-server">MCP Server Setup (30 Tools)</a>
+            <a class="btn" href="#guide">User Guide</a>
             <a class="btn" href="/developers">Developer Portal &amp; Sandbox</a>
             <a class="btn" href="/openapi.json">OpenAPI 3.1 JSON</a>
             <a class="btn" href="/mcp">MCP Security Overview</a>
@@ -132,6 +137,44 @@ wsc guard print <target>           # Print hook, settings, codex, or prompt snip
             <a href={`${site.repo}/blob/main/plugin.json`} rel="noopener">plugin.json</a>.
           </p>
         </article>
+
+        <header class="guide-head" id="guide">
+          <p class="eyebrow">User guide</p>
+          <h2>WS Commander User Guide</h2>
+          <p>
+            The same {GUIDE_TOPICS.length} topics ship offline in the app's Help window (<kbd>F1</kbd> or{' '}
+            <kbd>⌘?</kbd>), where the keyboard shortcuts topic also lists your live key bindings.
+          </p>
+          <nav aria-label="User guide topics">
+            <ul class="guide-toc">
+              {GUIDE_TOPICS.map((topic) => (
+                <li><a href={`#${topic.anchor}`}>{topic.title}</a></li>
+              ))}
+            </ul>
+          </nav>
+        </header>
+
+        {GUIDE_TOPICS.map((topic) => (
+          <article class="card pad" id={topic.anchor}>
+            <p class="guide-category">{topic.category}</p>
+            <h3>{topic.title}</h3>
+            <p>{topic.subtitle}</p>
+            {topic.sections.map((section) => (
+              <section class="guide-section" aria-labelledby={section.anchor}>
+                <h4 id={section.anchor}>{section.heading}</h4>
+                <p>{inlineParts(section.body).map((part) => (part.code ? <code>{part.value}</code> : part.value))}</p>
+                {section.bullets.length > 0 && (
+                  <ul class="endpoints">
+                    {section.bullets.map((bullet) => (
+                      <li>{inlineParts(bullet).map((part) => (part.code ? <code>{part.value}</code> : part.value))}</li>
+                    ))}
+                  </ul>
+                )}
+                {section.code !== null && <pre class="code" tabindex="0"><code>{section.code}</code></pre>}
+              </section>
+            ))}
+          </article>
+        ))}
       </div>
     </section>
   </main>
@@ -148,8 +191,42 @@ wsc guard print <target>           # Print hook, settings, codex, or prompt snip
     display: grid;
     gap: 12px;
   }
-  .pad h2 {
+  .pad h2,
+  .pad h3 {
     font-size: 1.28rem;
+  }
+  .pad h4 {
+    font-size: 1.05rem;
+  }
+  .guide-head {
+    display: grid;
+    gap: 12px;
+    margin-top: 28px;
+  }
+  .guide-head h2 {
+    font-size: 1.6rem;
+  }
+  .guide-head p,
+  .guide-toc {
+    color: var(--text-secondary);
+    line-height: 1.65;
+  }
+  .guide-toc {
+    padding-left: 20px;
+    columns: 2 280px;
+    column-gap: 32px;
+  }
+  .guide-category {
+    font-family: var(--font-mono);
+    font-size: 0.78rem;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .guide-section {
+    display: grid;
+    gap: 10px;
+    margin-top: 8px;
   }
   .pad p,
   .endpoints {

@@ -1,3 +1,5 @@
+// GENERATED FILE — DO NOT EDIT DIRECTLY. Edit docs/guide/*.md and run node Scripts/sync-docs.mjs
+
 import Foundation
 
 public enum HelpTopicID: String, CaseIterable, Codable, Hashable, Sendable {
@@ -84,9 +86,9 @@ public enum HelpCatalog {
             subtitle: "Dual-pane workspace, macOS permissions, themes, and software updates",
             symbolName: "sparkles",
             keywords: [
-                "welcome", "onboarding", "full disk access", "fda", "permissions",
-                "settings", "themes", "liquid glass", "icons", "updates", "check for updates",
-                "f1", "f12", "function keys", "beta"
+                "welcome", "onboarding", "full disk access", "fda", "permissions", "settings",
+                "themes", "liquid glass", "icons", "updates", "check for updates", "f1", "f12",
+                "function keys", "beta"
             ],
             sections: [
                 HelpSection(
@@ -123,10 +125,10 @@ public enum HelpCatalog {
             subtitle: "Tabs, volume badges, marquee drag-select, Space sizing, Branch View & Quick View",
             symbolName: "folder.badge.gearshape",
             keywords: [
-                "navigation", "tabs", "volumes", "server", "badge", "tooltip",
-                "selection", "marquee", "drag", "insert", "space", "folder size",
-                "calculate", "esc", "cancel", "branch view", "quick view", "tree",
-                "hotlist", "command line", "quick search", "filter", "columns"
+                "navigation", "tabs", "volumes", "server", "badge", "tooltip", "selection",
+                "marquee", "drag", "insert", "space", "folder size", "calculate", "esc", "cancel",
+                "branch view", "quick view", "tree", "hotlist", "command line", "quick search",
+                "filter", "columns"
             ],
             sections: [
                 HelpSection(
@@ -163,9 +165,9 @@ public enum HelpCatalog {
             subtitle: "6-mode read-only file inspector and atomic metadata-preserving editor",
             symbolName: "doc.text.magnifyingglass",
             keywords: [
-                "f3", "lister", "inspector", "hex", "text", "image", "preview", "web",
-                "markdown", "f4", "shift+f4", "editor", "atomic", "encoding", "utf-8",
-                "syntax", "sha-256", "boyer moore"
+                "f3", "lister", "inspector", "hex", "text", "image", "preview", "web", "markdown",
+                "f4", "shift+f4", "editor", "atomic", "encoding", "utf-8", "syntax", "sha-256",
+                "boyer moore"
             ],
             sections: [
                 HelpSection(
@@ -194,9 +196,9 @@ public enum HelpCatalog {
             subtitle: "APFS clonefile, F5/F6 destination sheets, F2 Queue, Run Now & Direct Copy",
             symbolName: "arrow.left.arrow.right.circle",
             keywords: [
-                "f5", "f6", "copy", "move", "queue", "f2", "run now", "operations",
-                "apfs", "clonefile", "checksum", "sha-256", "conflict", "direct copy",
-                "smb", "ssh", "nas", "trash", "f8", "shift+f8"
+                "f5", "f6", "copy", "move", "queue", "f2", "run now", "operations", "apfs",
+                "clonefile", "checksum", "sha-256", "conflict", "direct copy", "smb", "ssh", "nas",
+                "trash", "f8", "shift+f8"
             ],
             sections: [
                 HelpSection(
@@ -224,9 +226,9 @@ public enum HelpCatalog {
             subtitle: "Inline ZIP/TAR browsing and mutation, 7z/RAR/TAR extraction, Bonjour & Keychain",
             symbolName: "externaldrive.connected.to.line.below",
             keywords: [
-                "zip", "tar", "tar.gz", "7z", "rar", "pack", "unpack", "alt+f5", "alt+f9",
-                "sftp", "ftp", "ftps", "smb", "afp", "nfs", "webdav", "bonjour",
-                "connect to server", "network volumes", "keychain", "posix-rename"
+                "zip", "tar", "tar.gz", "7z", "rar", "pack", "unpack", "alt+f5", "alt+f9", "sftp",
+                "ftp", "ftps", "smb", "afp", "nfs", "webdav", "bonjour", "connect to server",
+                "network volumes", "keychain", "posix-rename"
             ],
             sections: [
                 HelpSection(
@@ -253,9 +255,9 @@ public enum HelpCatalog {
             subtitle: "Parallel search, multi-rename masks, directory sync, duplicates & checksums",
             symbolName: "wrench.and.screwdriver",
             keywords: [
-                "find", "search", "cmd+f", "regex", "batch rename", "cmd+shift+m",
-                "synchronize", "compare", "duplicates", "checksum", "blake3", "sha3",
-                "crc-32", "split", "combine", "symlink", "hardlink", "attributes"
+                "find", "search", "cmd+f", "regex", "batch rename", "cmd+shift+m", "synchronize",
+                "compare", "duplicates", "checksum", "blake3", "sha3", "crc-32", "split", "combine",
+                "symlink", "hardlink", "attributes"
             ],
             sections: [
                 HelpSection(
@@ -312,8 +314,7 @@ public enum HelpCatalog {
             symbolName: "terminal",
             keywords: [
                 "wsc", "cli", "mcp", "wsc mcp", "wsc guard", "api.sock", "automation",
-                "claude code", "claude desktop", "codex", "unix socket", "security",
-                "audit log"
+                "claude code", "claude desktop", "codex", "unix socket", "security", "audit log"
             ],
             sections: [
                 HelpSection(
@@ -346,8 +347,8 @@ public enum HelpCatalog {
             symbolName: "keyboard",
             keywords: [
                 "shortcuts", "keyboard", "hotkeys", "keybindings", "total commander",
-                "macos standard", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8",
-                "f9", "f10", "preset", "custom"
+                "macos standard", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10",
+                "preset", "custom"
             ],
             sections: [
                 HelpSection(
@@ -366,9 +367,9 @@ public enum HelpCatalog {
             subtitle: "Diagnostic logs, settings reset, update verification & GitHub feedback",
             symbolName: "lifepreserver",
             keywords: [
-                "troubleshooting", "bug", "issue", "github", "logs", "reset",
-                "permission", "update failed", "codesign", "support", "diagnostics",
-                "license", "mit", "trademark", "logo", "brand"
+                "troubleshooting", "bug", "issue", "github", "logs", "reset", "permission",
+                "update failed", "codesign", "support", "diagnostics", "license", "mit",
+                "trademark", "logo", "brand"
             ],
             sections: [
                 HelpSection(

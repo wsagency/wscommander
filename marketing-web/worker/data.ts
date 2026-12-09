@@ -1,5 +1,8 @@
 // Ground-truth dataset served by the Cloudflare Worker (/api/v1/*, /api/mcp, /ask, WebMCP backing).
 // Keep aligned with marketing-web/src/data/site.ts, Benchmarks.astro, and TechSection.astro.
+// User-guide articles come from docs/guide/*.md through Scripts/sync-docs.mjs (src/data/generatedDocs.ts).
+
+import { GUIDE_DOC_ARTICLES } from '../src/data/generatedDocs';
 
 export const RELEASE_INFO = {
   product: 'WS Commander',
@@ -433,6 +436,8 @@ export const DOC_ARTICLES: DocArticle[] = [
     tags: ['mcp', 'docs', 'claude-code', 'claude-desktop', 'codex', 'parameters', 'setup', 'security'],
     body: `Configure Claude Code (claude mcp add --transport stdio --scope user ws-commander -- "${RELEASE_INFO.wscBinaryPath}" mcp), Claude Desktop (claude_desktop_config.json), or OpenAI Codex (~/.codex/config.toml) to communicate over ${RELEASE_INFO.ipcSocketPath} (mode 0600 inside 0700 dir) with zero API keys, three off-by-default switches, protected root enforcement, human confirmation sheets, and 30 typed MCP tools.`,
   },
+  // User guide, one article per in-app Help topic. Generated: edit docs/guide/*.md, not this list.
+  ...GUIDE_DOC_ARTICLES,
 ];
 
 export const SERVER_CARD = {
