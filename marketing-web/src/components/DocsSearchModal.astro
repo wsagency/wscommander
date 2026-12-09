@@ -207,38 +207,44 @@
   const status = document.querySelector<HTMLElement>('#docs-search-status');
 
   // Case- and diacritic-insensitive form of one character; may be empty or longer than one.
-  const foldChar = (char: string) => char.normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const foldChar = (char: string) => char.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
   const fold = (value: string) => Array.from(value, foldChar).join('');
 
   if (dialog && input && results && status) {
     const idleStatus = status.textContent ?? '';
+    const unavailableMessage = 'Search is unavailable right now. Close this dialog and try again.';
     let groups: Record<string, string> = {};
     let prepared: Prepared[] | null = null;
     let loading: Promise<void> | null = null;
+    let loadFailed = false;
     let options: HTMLLIElement[] = [];
     let active = -1;
 
     const load = () => {
-      loading ??= fetch('/docs-search.json')
-        .then((response) => {
-          if (!response.ok) throw new Error(String(response.status));
-          return response.json() as Promise<SearchIndex>;
-        })
-        .then((index) => {
-          groups = index.groups;
-          prepared = index.entries.map((entry) => ({
-            entry,
-            heading: fold(entry.section ?? entry.page),
-            page: fold(entry.page),
-            keywords: (entry.keywords ?? []).map(fold),
-            text: fold(entry.text),
-          }));
-          render();
-        })
-        .catch(() => {
-          loading = null;
-          status.textContent = 'Search is unavailable right now. Close this dialog and try again.';
-        });
+      if (!loading) {
+        loadFailed = false;
+        loading = fetch('/docs-search.json')
+          .then((response) => {
+            if (!response.ok) throw new Error(String(response.status));
+            return response.json() as Promise<SearchIndex>;
+          })
+          .then((index) => {
+            groups = index.groups;
+            prepared = index.entries.map((entry) => ({
+              entry,
+              heading: fold(entry.section ?? entry.page),
+              page: fold(entry.page),
+              keywords: (entry.keywords ?? []).map(fold),
+              text: fold(entry.text),
+            }));
+            render();
+          })
+          .catch(() => {
+            loading = null;
+            loadFailed = true;
+            status.textContent = unavailableMessage;
+          });
+      }
       return loading;
     };
 
@@ -272,7 +278,6 @@
         folded += piece;
         offset += char.length;
       }
-      offsets.push(offset);
 
       const found: [number, number][] = [];
       for (const token of tokens) {
@@ -333,7 +338,7 @@
       options = [];
       input.setAttribute('aria-expanded', 'false');
       if (tokens.length === 0 || !prepared) {
-        status.textContent = tokens.length === 0 ? idleStatus : 'Loading the search index…';
+        status.textContent = tokens.length === 0 ? idleStatus : (loadFailed ? unavailableMessage : 'Loading the search index…');
         setActive(-1);
         return;
       }
@@ -351,7 +356,7 @@
         option.setAttribute('role', 'option');
 
         const link = document.createElement('a');
-        link.href = entry.url;
+        link.href = entry.url.startsWith('/') ? entry.url : '#';
         link.tabIndex = -1;
 
         const heading = document.createElement('span');
@@ -393,6 +398,7 @@
     const open = () => {
       if (dialog.open) return;
       dialog.showModal();
+      input.focus();
       input.select();
       void load();
     };

@@ -557,8 +557,12 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         matchRanges = HelpCatalog.matchRanges(in: topic.string, query: query)
         let sectionStart = matchedSectionAnchor.flatMap { sectionRanges[$0]?.location } ?? 0
         activeMatchIndex = matchRanges.firstIndex { $0.location >= sectionStart } ?? 0
-        for index in matchRanges.indices {
-            paintMatch(at: index)
+        if !matchRanges.isEmpty {
+            storage.beginEditing()
+            for index in matchRanges.indices {
+                paintMatch(at: index)
+            }
+            storage.endEditing()
         }
         updateMatchControls()
         if let activeMatchRange {
@@ -570,8 +574,11 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
 
     /// Every match gets a soft accent background; the active one gets the system find highlight.
     private func paintMatch(at index: Int) {
-        guard let storage = contentTextView.textStorage else { return }
+        guard let storage = contentTextView.textStorage,
+              matchRanges.indices.contains(index) else { return }
         let range = matchRanges[index]
+        guard NSMaxRange(range) <= storage.length,
+              NSMaxRange(range) <= renderedTopic.length else { return }
         renderedTopic.enumerateAttributes(in: range) { attributes, subrange, _ in
             storage.setAttributes(attributes, range: subrange)
         }
@@ -586,10 +593,16 @@ final class HelpWindowController: NSWindowController, NSWindowDelegate, NSTableV
         guard !matchRanges.isEmpty else { return }
         let previous = activeMatchIndex
         activeMatchIndex = (activeMatchIndex + offset + matchRanges.count) % matchRanges.count
-        paintMatch(at: previous)
-        paintMatch(at: activeMatchIndex)
+        if let storage = contentTextView.textStorage {
+            storage.beginEditing()
+            paintMatch(at: previous)
+            paintMatch(at: activeMatchIndex)
+            storage.endEditing()
+        }
         updateMatchControls()
-        contentTextView.scrollRangeToVisible(matchRanges[activeMatchIndex])
+        if let range = activeMatchRange {
+            contentTextView.scrollRangeToVisible(range)
+        }
     }
 
     private func updateMatchControls() {

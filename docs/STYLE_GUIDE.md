@@ -84,7 +84,7 @@ Write each troubleshooting entry in the same order, so that readers can scan for
 
 `docs/guide/<id>.md` is parsed strictly by `Scripts/sync-docs.mjs`; the header of that script lists every rule. In short:
 
-```markdown
+````markdown
 ---
 id: transfers-queue
 slug: transfers-queue
@@ -111,7 +111,7 @@ Exactly one body paragraph.
 ```bash
 optional code block, at most one per section
 ```
-```
+````
 
 Inline formatting inside a paragraph, bullet, or callout is limited to `**bold**` and `` `code` ``.
 

@@ -863,7 +863,7 @@ ${settingsCases}
     }
 
     private static func normalize(_ value: String) -> String {
-        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
     }
 }
 `;
@@ -1071,10 +1071,11 @@ function loadMcpTools() {
   const source = readSource(MCP_TOOLS_PATH);
   const literal = /export const MCP_TOOL_REFERENCE: McpToolReferenceItem\[\] = (\[\n[\s\S]*?\n\]);/.exec(source);
   let tools;
+  let parseError = '';
   try {
     tools = literal && runInNewContext(`(${literal[1]})`, Object.create(null), { timeout: 1000 });
-  } catch {
-    // Reported below.
+  } catch (error) {
+    parseError = error instanceof Error ? ` (${error.message})` : ` (${String(error)})`;
   }
   const fields = ['name', 'apiMethod', 'group', 'permissionSwitch', 'parameters', 'description'];
   const valid =
@@ -1083,7 +1084,7 @@ function loadMcpTools() {
     tools.every((tool) => fields.every((field) => typeof tool?.[field] === 'string' && tool[field] !== '') && tool.group in MCP_TOOL_GROUPS) &&
     new Set(tools.map((tool) => tool.name)).size === tools.length;
   if (!valid) {
-    throw new GuideError(`${MCP_TOOLS_PATH}: could not read MCP_TOOL_REFERENCE as an array of tools with unique names and the string fields ${fields.join(', ')}`);
+    throw new GuideError(`${MCP_TOOLS_PATH}: could not read MCP_TOOL_REFERENCE as an array of tools with unique names and the string fields ${fields.join(', ')}${parseError}`);
   }
   return tools;
 }
@@ -1217,11 +1218,13 @@ function main() {
   }
 
   // A topic Markdown file whose topic was renamed or removed would stay published; drop it.
+  const generatedComment = `<!-- ${GENERATED_NOTICE} -->`;
   const current = new Set(outputs.map(([path]) => path));
   const orphans = readdirSync(join(ROOT, TOPIC_MD_DIR))
     .filter((name) => name.endsWith('.md'))
     .map((name) => `${TOPIC_MD_DIR}/${name}`)
-    .filter((path) => !current.has(path) && readCommitted(path).includes(GENERATED_NOTICE));
+    .filter((path) => !current.has(path) && (readCommitted(path)?.includes(generatedComment) ?? false))
+    .sort();
 
   let stale = orphans.length;
   for (const path of orphans) {
