@@ -72,7 +72,7 @@ Maintainer checkouts name the public repository `github` and also carry an inter
 
 | Path | What it is | The rule to keep |
 |---|---|---|
-| `Sources/WscommanderCore/` | The headless engine, built as `WscommanderCore.framework`: listings, file operations, archives, `SFTPClient` and `FTPClient`, search, checksums, the command and key-binding catalogs, the automation API and MCP server (`AutomationMethods.swift`, `AutomationDispatcher.swift`, `AutomationMCP.swift`), `HelpCatalog`. | Foundation and Darwin only. It never imports `AppKit` or `Cocoa`; CI fails the pull request if it does. |
+| `Sources/WscommanderCore/` | The headless engine, built as `WscommanderCore.framework`: listings, file operations, archives, `SFTPClient` and `FTPClient`, search, checksums, the command and key-binding catalogs, the automation API and MCP server (`AutomationMethods.swift`, `AutomationDispatcher.swift`, `AutomationMCP.swift`), `HelpCatalog` (generated from `docs/guide/`). | Foundation and Darwin only. It never imports `AppKit` or `Cocoa`; CI fails the pull request if it does. |
 | `Sources/WscommanderApp/` | The AppKit application: `AppDelegate`, `CommandDispatcher` and the `*CommandRegistrar.swift` files, `PaneViewController` with its pane adapters, window controllers, `AutomationController`, `Localizable.xcstrings`. | Every user-facing string goes through `String(localized:)` and has Croatian (`hr`) and German (`de`) entries in the catalog (see [`TRANSLATING.md`](../TRANSLATING.md)). |
 | `Sources/wsc/wsc` | The `wsc` terminal launcher, a POSIX `/bin/sh` script copied into the app bundle. It also embeds the `wsc guard` payloads. | The embedded payloads stay byte-identical to the files in `Scripts/agent-guard/`. |
 | `Sources/wsc-mcp/` | The `wsc-mcp` helper: a stdio-to-Unix-socket MCP bridge. `main.swift` only calls `AutomationBridge.run()`; the logic is in Core. | Keep it a thin entry point. |
@@ -81,6 +81,7 @@ Maintainer checkouts name the public repository `github` and also carry an inter
 | `Tests/WscommanderAppSmoke/` | An executable that launches the real `AppDelegate` in an isolated home and drives the UI in-process. | It must never touch the real home folder. |
 | `Tests/wsc/` | Shell and Perl tests for `wsc`, `wsc mcp`, `wsc guard`, and Direct SMB Copy. | |
 | `Benchmarks/` | Stand-alone benchmark programs and their runner scripts. | Performance numbers in the README come from these. |
+| `docs/guide/` | The user guide: one Markdown file per Help topic. `Scripts/sync-docs.mjs` generates the in-app Help catalog and the website guide from it. | Edit the guide files, never the generated outputs; see [Change Help and user-guide text](#change-help-and-user-guide-text). |
 | `marketing-web/`, `design-web/` | Astro 5 static sites served by Cloudflare Workers at `wscommander.com` and `design.wscommander.com`. | No new npm dependencies; see the Workers invariants in [`../AGENTS.md`](../AGENTS.md). |
 
 Two rules about Core deserve detail:
@@ -105,6 +106,7 @@ Most features already have a home. Look for it before you write a parallel mecha
 | Something for scripts or AI agents | An `AutomationMethod` descriptor, which is also the MCP tool | A second transport or a separate tool list |
 | A persisted preference | `ApplicationSettings` through `SettingsStore` and `SettingsCoordinator` | `UserDefaults` keys scattered across controllers |
 | A string on screen | `String(localized:)` and the string catalog | A raw literal |
+| Help or user-guide text | A section in `docs/guide/<topic>.md`, then `node Scripts/sync-docs.mjs` | An edit to `HelpCatalog.swift`, `generatedDocs.ts`, or the guide block in `docs.md` |
 
 Each catalog has a Core test that fails when a registration is incomplete, so the tests tell you what you missed. [`architecture.md`](architecture.md) describes each of these mechanisms.
 
@@ -165,6 +167,31 @@ Every MCP tool is an automation API method. The tool list an MCP client receives
    - `MCP_TOOL_REFERENCE` in `marketing-web/src/data/mcpTools.ts`, which renders the tool tables on `wscommander.com/mcp` and `wscommander.com/docs/mcp-server`.
    - `LOCAL_MCP_TOOLS` in `marketing-web/worker/data.ts`, which serves `/api/v1/tools`.
    - If the number of tools changes, the count is written in many places. Find them with `git grep -n -e '30-tool' -e '30 tools' -e '30 local' -e '30 typed' -e '30 MCP'`. A change to either copy of `SKILL.md` also needs the `sha256:` update described in [`../AGENTS.md`](../AGENTS.md).
+
+### Change Help and user-guide text
+
+The offline Help window and the user guide on `wscommander.com/docs` show the same text. It is written once, in `docs/guide/*.md`, and `Scripts/sync-docs.mjs` generates the rest:
+
+| Generated output | Used by |
+|---|---|
+| `Sources/WscommanderCore/HelpCatalog.swift` | The Help window (`HelpWindowController`) and its search |
+| `marketing-web/src/data/generatedDocs.ts` | `GUIDE_TOPICS` renders the guide on `/docs`; `GUIDE_DOC_ARTICLES` is appended to `DOC_ARTICLES` in `marketing-web/worker/data.ts`, which serves `/api/v1/docs`, `/api/mcp`, and `/ask` |
+| `marketing-web/public/docs.md` | Only the block between the `GENERATED USER GUIDE` comments; the rest of the file is written by hand |
+
+1. **Edit the guide file.** Each file is one Help topic: YAML frontmatter, then `## ` sections. A section has exactly one body paragraph, then optional `- ` bullets (one line each), then at most one fenced code block. The parser is strict on purpose; the header of `Scripts/sync-docs.mjs` lists every frontmatter key and rule.
+
+2. **Regenerate and check.**
+
+   ```sh
+   node Scripts/sync-docs.mjs           # rewrite the three outputs
+   node Scripts/sync-docs.mjs --check   # what CI runs: exits 1 and prints the stale lines
+   ```
+
+   The script uses only the Node standard library; keep it that way. Commit the guide file and the regenerated outputs together.
+
+3. **Run the consumers.** `HelpCatalogTests` and the `--phase help-system` smoke lane cover the app; `npx astro check && npm run build` in `marketing-web/` covers the site.
+
+A new topic also needs a file named after its `id`, a new case in the exhaustive `localizedTopicTitle` switch in `Sources/WscommanderApp/HelpWindowController.swift` with its `hr` and `de` strings, and, if a Settings tab should open it, an entry in `SETTINGS_TAB_TOPICS` in the script. The web URL of a topic is `https://wscommander.com/docs#guide-<slug>`, and `<slug>` is also its `/api/v1/docs/{slug}` address, so do not rename a published slug.
 
 ### Write and run Core unit tests
 
@@ -328,6 +355,9 @@ Tests/WscommanderAppSmoke/verify-home-safety.sh build/DerivedData/Build/Products
 # Launcher, MCP helper lookup, agent guard, Direct SMB Copy, and Homebrew Cask
 sh Tests/wsc/test-wsc.sh && sh Tests/wsc/test-wsc-mcp.sh && sh Tests/wsc/test-wsc-guard.sh && /usr/bin/perl Tests/wsc/test-direct-copy.pl && sh Tests/packaging/test-update-homebrew-cask.sh
 
+# Generated Help catalog and website guide match docs/guide/*.md
+node Scripts/sync-docs.mjs --check
+
 # Websites, only if you changed them
 (cd marketing-web && npm ci && npx astro check && npm run build)
 (cd design-web && npm ci && npx astro check && npm run build)
@@ -335,6 +365,6 @@ sh Tests/wsc/test-wsc.sh && sh Tests/wsc/test-wsc-mcp.sh && sh Tests/wsc/test-ws
 
 The `xcodebuild … test` line also runs the hosted UI tests in `Tests/WscommanderUITests/`, which need Xcode UI automation enabled on your Mac. Without it, run the Core suite as shown in [the Core test recipe](#write-and-run-core-unit-tests) instead.
 
-CI (`.github/workflows/ci.yml`) repeats `Scripts/l10n-check.py --check`, the Core isolation check, the Core suite, the four launcher tests, and the Homebrew Cask updater test on every pull request. `.github/workflows/deploy.yml` type-checks and builds both websites. Neither runs the AppKit smoke, so say in the pull request which smoke run you did.
+CI (`.github/workflows/ci.yml`) repeats `Scripts/l10n-check.py --check`, `Scripts/sync-docs.mjs --check`, the Core isolation check, the Core suite, the four launcher tests, and the Homebrew Cask updater test on every pull request. `.github/workflows/deploy.yml` type-checks and builds both websites. Neither runs the AppKit smoke, so say in the pull request which smoke run you did.
 
 Then go through the [pull request checklist in `CONTRIBUTING.md`](../CONTRIBUTING.md#pull-request-checklist).
