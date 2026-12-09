@@ -99,3 +99,6 @@ jobs:
 
       - name: Direct SMB Copy tests
         run: /usr/bin/perl Tests/wsc/test-direct-copy.pl
+
+      - name: Homebrew cask tests
+        run: sh Tests/packaging/test-update-homebrew-cask.sh
