@@ -8,6 +8,7 @@
   <p><strong>Free, MIT-licensed native macOS dual-pane file manager in pure Swift 5 &amp; AppKit with zero third-party dependencies and a built-in 30-tool MCP server.</strong></p>
   <p>
     <a href="https://github.com/wsagency/wscommander/releases/tag/v1.0.15"><img src="https://img.shields.io/badge/release-v1.0.15%20Beta-0A66C2" alt="Release v1.0.15 Beta"></a>
+    <a href="https://github.com/wsagency/wscommander/actions/workflows/ci.yml"><img src="https://github.com/wsagency/wscommander/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status"></a>
     <img src="https://img.shields.io/badge/macOS-13.0%2B%20Universal-1C1E21" alt="macOS 13.0+ Universal">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1E7E34" alt="MIT License"></a>
     <a href="https://mcptry.com/servers/com.wscommander/docs"><img src="https://mcptry.com/badge/com.wscommander/docs" alt="mcptry"></a>

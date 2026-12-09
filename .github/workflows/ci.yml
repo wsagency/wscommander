@@ -1,0 +1,101 @@
+name: CI
+
+# The Astro sites (marketing-web, design-web) are already type-checked and built on every
+# pull request and on main by deploy.yml, so this workflow only covers the macOS side.
+
+on:
+  pull_request:
+    branches:
+      - main
+  push:
+    branches:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    name: macOS Core & CLI Checks
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+
+      - name: Core isolation check
+        run: |
+          set -u
+          core=Sources/WscommanderCore
+          # AppKit (or Cocoa, which re-exports it) must never be imported by the headless Core.
+          if grep -rnE --include='*.swift' '^[[:space:]]*(@[A-Za-z_]+[[:space:]]+)*((public|internal|private|fileprivate|package)[[:space:]]+)*import[[:space:]]+(AppKit|Cocoa)([^A-Za-z0-9_]|$)' "$core"; then
+            echo "::error::$core must stay AppKit-free (see AGENTS.md)."
+            exit 1
+          fi
+          echo "No AppKit imports in $core."
+          # AGENTS.md also asks for zero String(localized:) calls in Core, but main already has
+          # Core error text localized that way (dev-docs/architecture.md, checked by
+          # LocalizationCatalogTests). Until the rule and the code agree, this is reported as a
+          # warning rather than a failure; change the echo below to an error plus `exit 1` to enforce it.
+          count=$(grep -rnF 'String(localized:' --include='*.swift' "$core" | grep -vcE '^[^:]+:[0-9]+:[[:space:]]*//' || true)
+          if [ "$count" -gt 0 ]; then
+            echo "::warning::$core has $count String(localized:) call sites; AGENTS.md asks for zero."
+          else
+            echo "No String(localized:) calls in $core."
+          fi
+
+      - name: Build Core tests
+        run: >
+          xcodebuild build-for-testing
+          -project Wscommander.xcodeproj
+          -scheme Wscommander
+          -destination 'platform=macOS'
+          -derivedDataPath build/DerivedData
+          -only-testing:WscommanderCoreTests
+          CODE_SIGNING_ALLOWED=NO
+
+      - name: Run Core tests
+        run: |
+          set -u
+          log=$RUNNER_TEMP/core-tests.log
+          status=0
+          xcrun xctest build/DerivedData/Build/Products/Debug/WscommanderCoreTests.xctest >"$log" 2>&1 || status=$?
+          cat "$log"
+          [ "$status" -eq 0 ] && exit 0
+          # Known host quirk (AGENTS.md): on macOS 27.2+ the system /usr/bin/ar + bsdtar pair breaks
+          # ZipArchiveTests.testBsdtarReadsARArchive. Tolerate exactly that one failure on exactly
+          # those hosts, loudly; any other failure, or a run that ended without a summary, still fails.
+          quirk='-[WscommanderCoreTests.ZipArchiveTests testBsdtarReadsARArchive]'
+          failed=$(sed -n "s/^Test Case '\(.*\)' failed (.*$/\1/p" "$log" | sort -u)
+          version=$(sw_vers -productVersion)
+          major=${version%%.*}
+          rest=${version#*.}
+          minor=${rest%%.*}
+          if [ "$failed" = "$quirk" ] && grep -q '^Test Suite .All tests. failed' "$log" \
+            && { [ "$major" -gt 27 ] || { [ "$major" -eq 27 ] && [ "$minor" -ge 2 ]; }; }; then
+            echo "::warning::Ignoring known macOS $version host quirk: ZipArchiveTests.testBsdtarReadsARArchive failed (see AGENTS.md). All other Core tests passed."
+            exit 0
+          fi
+          echo "::error::Core tests failed (exit $status)."
+          exit "$status"
+
+      - name: CLI launcher tests
+        run: sh Tests/wsc/test-wsc.sh
+
+      - name: MCP dispatcher tests
+        run: sh Tests/wsc/test-wsc-mcp.sh
+
+      - name: Agent Guard tests
+        run: sh Tests/wsc/test-wsc-guard.sh
+
+      - name: Direct SMB Copy tests
+        run: /usr/bin/perl Tests/wsc/test-direct-copy.pl
