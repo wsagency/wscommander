@@ -11978,6 +11978,58 @@ private extension AppKitSmoke {
         print("SMOKE ASSERT PASS: Settings creates, edits and removes persisted themes and both switchers apply them live")
     }
 
+    /// Shows the shared color panel (driven by `well` when given), runs `action`, and requires the panel to be gone afterwards.
+    private func expectColorPanelDismissal(after step: String, well: NSColorWell? = nil, _ action: () throws -> Void) throws {
+        well?.activate(true)
+        NSColorPanel.shared.orderFront(nil)
+        guard NSColorPanel.shared.isVisible, well?.isActive != false else {
+            throw smokeFailure("The shared color panel could not be shown before \(step).")
+        }
+        try action()
+        guard !NSColorPanel.shared.isVisible, well?.isActive != true else {
+            throw smokeFailure("The shared color panel stayed open after \(step).")
+        }
+    }
+
+    private func verifyColorPanelAutoDismiss(settingsWindow: NSWindow, content: NSView, tabs: NSTabView) throws {
+        // The theme workflow above already switched tabs and saved editors; none of that may have created the panel.
+        guard !NSColorPanel.sharedColorPanelExists else {
+            throw smokeFailure("Settings created the shared color panel before any color well asked for it.")
+        }
+        guard let newTheme = findView(content, identifier: "settings-theme-new", as: NSButton.self) else {
+            throw smokeFailure("The New Theme button is missing for the color panel check.")
+        }
+        newTheme.performClick(nil)
+        try waitForSmokeCondition("The theme editor sheet did not open for the color panel check.") {
+            settingsWindow.attachedSheet?.contentView != nil
+        }
+        guard let editor = settingsWindow.attachedSheet?.contentView,
+              let inherit = findView(editor, identifier: "theme-editor-inherit-accent", as: NSButton.self),
+              let well = findView(editor, identifier: "theme-editor-color-accent", as: NSColorWell.self),
+              let italic = findView(editor, identifier: "theme-editor-italic", as: NSButton.self),
+              let cancel = findView(editor, identifier: "theme-editor-cancel", as: NSButton.self) else {
+            throw smokeFailure("The theme editor controls are missing for the color panel check.")
+        }
+        if inherit.state == .on { inherit.performClick(nil) }
+        guard well.isEnabled, !NSColorPanel.sharedColorPanelExists else {
+            throw smokeFailure("Overriding a theme color did not enable its well, or created the shared color panel early.")
+        }
+        try expectColorPanelDismissal(after: "changing a non-color Theme Editor control", well: well) {
+            italic.performClick(nil)
+        }
+        try expectColorPanelDismissal(after: "cancelling the Theme Editor", well: well) {
+            cancel.performClick(nil)
+            try waitForSmokeCondition("Cancelling the Theme Editor did not close it and its color panel.") {
+                settingsWindow.attachedSheet == nil && !NSColorPanel.shared.isVisible
+            }
+        }
+        try expectColorPanelDismissal(after: "switching Settings tabs") {
+            tabs.selectTabViewItem(withIdentifier: "panels")
+        }
+        tabs.selectTabViewItem(withIdentifier: "theme")
+        print("SMOKE ASSERT PASS: the shared color panel closes on non-color edits, Theme Editor cancel, and Settings tab switches")
+    }
+
     private func verifyThemeKeepsCursorVisible() throws {
         let folder = targetPath.appendingPathComponent("theme-scroll", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -12193,6 +12245,7 @@ private extension AppKitSmoke {
             try verifyCustomWorkspaceThemes(settingsWindow: settingsWindow, mainWindow: window, content: content,
                                             panes: panes, table: table, choice: themeChoice)
             try verifyToolbarSizes(mainWindow: window, content: content)
+            try verifyColorPanelAutoDismiss(settingsWindow: settingsWindow, content: content, tabs: tabs)
             try verifyThemeKeepsCursorVisible()
         }
         catch {
@@ -12454,7 +12507,12 @@ private extension AppKitSmoke {
         }
         print("SMOKE ASSERT PASS: Keyboard shortcut recorder handles hit-test, click-to-record, Escape cancel, and key capture")
 
-        settingsWindow.close()
+        do { try expectColorPanelDismissal(after: "closing the Settings window") { settingsWindow.close() } }
+        catch {
+            settingsWindow.close()
+            return error.localizedDescription
+        }
+        print("SMOKE ASSERT PASS: closing Settings dismisses the shared color panel")
         window.makeKeyAndOrderFront(nil)
         return nil
     }
