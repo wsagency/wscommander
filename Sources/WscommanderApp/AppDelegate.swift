@@ -1424,6 +1424,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         return NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
     }
 
+    private func toolbarControlSize(for size: ToolbarSizeOption) -> NSControl.ControlSize {
+        switch size {
+        case .compact: .small
+        case .regular: .regular
+        case .large: .large
+        }
+    }
+
+    /// Toolbar Size owns the toolbar region height; the theme only chooses the regular-size style.
+    private func applyToolbarStyle(_ panels: PanelSettings) {
+        let style: NSWindow.ToolbarStyle = switch panels.toolbarSize {
+        case .compact: .unifiedCompact
+        case .regular: panels.workspaceAppearance.theme.usesNativeStyle ? .unified : .automatic
+        case .large: .expanded
+        }
+        if window.toolbarStyle != style { window.toolbarStyle = style }
+    }
+
     private func applyChromeSettings(_ panels: PanelSettings) {
         workspaceController?.setFunctionBarVisible(panels.showFunctionBar)
         if panels.showCommandLine {
@@ -1456,13 +1474,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             if toolbar.isVisible != shouldBeVisible {
                 toolbar.isVisible = shouldBeVisible
             }
+            // The compact style forces icon-only items, so the display mode is restored after the style.
+            applyToolbarStyle(panels)
             toolbar.displayMode = panels.toolbarDisplayMode == .iconAndLabel ? .iconAndLabel : .iconOnly
+            // AppKit resizes item controls for the new style during layout; flush it so the sizes below win.
+            window.layoutIfNeeded()
             let symbolConfig = toolbarSymbolConfiguration(for: panels.toolbarSize)
-            let toolbarControlSize: NSControl.ControlSize = switch panels.toolbarSize {
-            case .compact: .small
-            case .regular: .regular
-            case .large: .large
-            }
+            let toolbarControlSize = self.toolbarControlSize(for: panels.toolbarSize)
             for item in toolbar.items {
                 if let segmented = item.view as? NSSegmentedControl {
                     segmented.controlSize = toolbarControlSize
@@ -1473,7 +1491,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                    let baseImage = NSImage(systemSymbolName: symbol, accessibilityDescription: item.label) {
                     let configured = baseImage.withSymbolConfiguration(symbolConfig) ?? baseImage
                     item.image = configured
-                    if let button = item.view as? NSButton {
+                    if let button = item.view as? NSButton
+                        ?? (item.view === operationsToolbarContainer ? operationsToolbarButton : nil) {
                         button.image = configured
                         button.controlSize = toolbarControlSize
                     }
@@ -3090,11 +3109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let item = NSToolbarItem(itemIdentifier: itemIdentifier)
             let control = NSSegmentedControl(labels: labels, trackingMode: .selectOne,
                                              target: self, action: #selector(paneViewModeToolbarAction(_:)))
-            control.controlSize = switch settingsCoordinator.effectivePanels.toolbarSize {
-            case .compact: .small
-            case .regular: .regular
-            case .large: .large
-            }
+            control.controlSize = toolbarControlSize(for: settingsCoordinator.effectivePanels.toolbarSize)
             control.setAccessibilityIdentifier("pane-view-mode-control")
             for index in ids.indices {
                 control.setImage(NSImage(systemSymbolName: symbols[index], accessibilityDescription: labels[index]),
@@ -3132,6 +3147,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             let button = NSButton(title: "", target: commandDispatcher,
                                   action: #selector(CommandDispatcher.dispatchCommand(_:)))
             button.bezelStyle = .toolbar
+            button.controlSize = toolbarControlSize(for: settingsCoordinator.effectivePanels.toolbarSize)
             button.image = item.image
             button.imagePosition = .imageOnly
             button.alignment = .center
@@ -3296,7 +3312,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if app.appearance?.name != theme.appearanceName {
             app.appearance = theme.appearanceName.flatMap { NSAppearance(named: $0) }
         }
-        window.toolbarStyle = theme.usesNativeStyle ? .unified : .automatic
+        applyToolbarStyle(settingsCoordinator.effectivePanels)
         window.titlebarSeparatorStyle = theme.usesGlass ? .none : .automatic
         workspaceController.applyTheme(appearance)
         applyApplicationIcon()
