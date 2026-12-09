@@ -17,6 +17,7 @@ export const site = {
   newIssue: 'https://github.com/wsagency/wscommander/issues/new',
   releases: 'https://github.com/wsagency/wscommander/releases',
   license: 'https://github.com/wsagency/wscommander/blob/main/LICENSE',
+  trademark: 'https://github.com/wsagency/wscommander/blob/main/TRADEMARK.md',
   changelog: 'https://github.com/wsagency/wscommander/blob/main/CHANGELOG.md',
   benchmarksDir: 'https://github.com/wsagency/wscommander/tree/main/Benchmarks',
   perfResults: 'https://github.com/wsagency/wscommander/blob/main/dev-docs/performance-results.md',

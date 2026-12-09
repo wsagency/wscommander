@@ -48,7 +48,8 @@ import { site } from '../data/site';
             </p>
             <p>
               Every release is signed with our Developer ID certificate (WEB rjesenja d.o.o.), notarized by Apple, and
-              published transparently under the MIT License with public SHA-256 checksums.
+              published transparently with public SHA-256 checksums. The source code is MIT-licensed; the WS Commander
+              name, WS logos, and app icons are reserved brand assets.
             </p>
           </article>
         </div>
@@ -60,7 +61,8 @@ import { site } from '../data/site';
             <div><dt>Author</dt><dd><a href={site.creator.url} rel="noopener">{site.creator.name} ({site.creator.handle})</a></dd></div>
             <div><dt>Organization</dt><dd>{site.agency.legal} ({site.agency.name})</dd></div>
             <div><dt>Location</dt><dd>{site.agency.address.street}, {site.agency.address.postalCode} {site.agency.address.city}, Croatia</dd></div>
-            <div><dt>License</dt><dd><a href={site.license} rel="noopener">MIT Open Source ($0 USD)</a></dd></div>
+            <div><dt>License</dt><dd><a href={site.license} rel="noopener">MIT Open Source ($0 USD)</a> · source code only</dd></div>
+            <div><dt>Trademarks</dt><dd>WS Commander name, WS logos, and app icons are reserved and not covered by the MIT License · <a href={site.trademark} rel="noopener">Trademark Policy</a></dd></div>
             <div><dt>Source &amp; Org</dt><dd><a href={site.repo} rel="noopener">{site.repo}</a> · <a href={site.orgUrl} rel="noopener">@wsagency</a></dd></div>
           </dl>
           <div class="actions">

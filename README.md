@@ -19,7 +19,7 @@
   </picture>
 </div>
 
-**Status:** Public Beta (`v1.0.15 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Compare:** [Total Commander Alternatives for Mac](https://wscommander.com/compare/total-commander-alternatives-mac) · **MCP Docs:** [30-Tool MCP Setup & Security](https://wscommander.com/docs/mcp-server) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE)
+**Status:** Public Beta (`v1.0.15 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Compare:** [Total Commander Alternatives for Mac](https://wscommander.com/compare/total-commander-alternatives-mac) · **MCP Docs:** [30-Tool MCP Setup & Security](https://wscommander.com/docs/mcp-server) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE) (source code) · **Brand:** [Trademark Policy](TRADEMARK.md)
 
 *Developed by [Kristijan Lukačin (@klukacin)](https://github.com/klukacin) · Made with love by [WS Agency](https://ws.agency/)*
 
@@ -502,6 +502,7 @@ Both the product site and its companion design system live in this repository as
 ## Releases, License & Credits
 
 - **Download & Issues:** Binary universal builds (Apple Silicon + Intel, Apple Developer ID signed and notarized) and bug reports / feature requests are hosted at **[github.com/wsagency/wscommander](https://github.com/wsagency/wscommander)** ([Releases](https://github.com/wsagency/wscommander/releases) · [Issues](https://github.com/wsagency/wscommander/issues)).
-- **License:** Released under the **[MIT License](LICENSE)**.
+- **License:** Source code is released under the **[MIT License](LICENSE)**.
+- **Trademarks & brand assets:** The WS Commander name, the WS monogram and WS Agency logos, and all app icons are reserved and are **not** covered by the MIT License. Forks and redistributions of modified versions must use a different product name and replace the logos and app icons unless written permission is granted. See **[TRADEMARK.md](TRADEMARK.md)** and [NOTICE](NOTICE).
 - **Author:** Developed by **[Kristijan Lukačin (@klukacin)](https://github.com/klukacin)**.
 - **Agency:** Made with love by **[WS Agency](https://ws.agency/)** (WEB solutions Ltd). Need an AI project, autonomous agent architecture, or custom native macOS software? [Contact WS Agency](https://ws.agency/contact) (`hello@ws.agency`).
