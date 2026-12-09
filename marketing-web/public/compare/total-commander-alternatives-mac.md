@@ -2,14 +2,14 @@
 title: Total Commander Alternatives for Mac (Free vs. Paid) — 2026 Comparison
 description: Compare WS Commander, Commander One, ForkLift 4, Nimble Commander, and Double Commander across price, Apple Silicon stack, archives, SFTP/FTP, F5/F6 shortcuts, and MCP AI support.
 canonical: https://wscommander.com/compare/total-commander-alternatives-mac
-last-updated: 2026-12-08
+last-updated: 2026-12-09
 ---
 
 # Total Commander Alternatives for Mac: Free vs. Paid
 
 **WS Commander** is the free (`$0`), MIT-licensed, zero-dependency pure Swift 5 and AppKit Total Commander alternative for macOS, matching Commander One, ForkLift 4, Nimble Commander, and Double Commander on dual-pane `F5`/`F6` workflows while uniquely shipping Darwin syscalls, Direct SMB Copy offload, and a 30-tool local MCP server (`wsc mcp`).
 
-- **Download Latest Universal Binary:** [WS-Commander-1.0.15-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.15/WS-Commander-1.0.15-universal-notarized.zip) (`SHA-256: de6312e03c55a785798012460af066a44d23ff1d29591cc16b18784cada6e858`)
+- **Download Latest Universal Binary:** [WS-Commander-1.0.16-universal-notarized.zip](https://github.com/wsagency/wscommander/releases/download/v1.0.16/WS-Commander-1.0.16-universal-notarized.zip) (`SHA-256: e48a7bfed59b9e02907bbf6c795675147d6c6b714eaa71182aa97ead006f5f7d`)
 - **MCP Server Setup & Parameter Guide:** [`/docs/mcp-server`](/docs/mcp-server.md)
 
 ## Free vs. Paid Feature Comparison Table

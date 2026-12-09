@@ -2,7 +2,7 @@
 title: Contact WS Commander & WEB solutions Ltd (WS Agency)
 description: Support email, GitHub Issues tracker, security vulnerability disclosure instructions, and company address for WS Commander.
 canonical: https://wscommander.com/contact
-last-updated: 2026-12-08
+last-updated: 2026-12-09
 ---
 
 # Contact WS Commander

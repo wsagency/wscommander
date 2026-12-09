@@ -12,16 +12,16 @@ Documentation index: [`/docs/llms.txt`](/docs/llms.txt) · OpenAPI 3.1: [`/opena
 ## 1. Installation, Apple Notarization & Checksum Verification
 
 ```bash
-curl -LO "https://github.com/wsagency/wscommander/releases/download/v1.0.15/WS-Commander-1.0.15-universal-notarized.zip"
-shasum -a 256 "WS-Commander-1.0.15-universal-notarized.zip"
-# Expected: de6312e03c55a785798012460af066a44d23ff1d29591cc16b18784cada6e858
+curl -LO "https://github.com/wsagency/wscommander/releases/download/v1.0.16/WS-Commander-1.0.16-universal-notarized.zip"
+shasum -a 256 "WS-Commander-1.0.16-universal-notarized.zip"
+# Expected: e48a7bfed59b9e02907bbf6c795675147d6c6b714eaa71182aa97ead006f5f7d
 
-unzip -q "WS-Commander-1.0.15-universal-notarized.zip"
+unzip -q "WS-Commander-1.0.16-universal-notarized.zip"
 mv "WS Commander.app" /Applications/
 spctl -a -vv "/Applications/WS Commander.app"
 ```
 
-Every build (`v1.0.15 Beta`, build `16`) targets macOS `13.0+` (Universal `arm64` + `x86_64`), is signed with Developer ID (`WEB rjesenja d.o.o.`), and notarized by Apple.
+Every build (`v1.0.16 Beta`, build `17`) targets macOS `13.0+` (Universal `arm64` + `x86_64`), is signed with Developer ID (`WEB rjesenja d.o.o.`), and notarized by Apple.
 
 ## 2. Command Line Tool (`wsc`), `wsc guard` & Local MCP Bridge
 

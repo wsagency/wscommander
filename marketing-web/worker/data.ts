@@ -6,11 +6,11 @@ import { GUIDE_DOC_ARTICLES } from '../src/data/generatedDocs';
 
 export const RELEASE_INFO = {
   product: 'WS Commander',
-  version: '1.0.15',
+  version: '1.0.16',
   stage: 'Beta',
-  versionLabel: '1.0.15 Beta',
-  build: '16',
-  releaseDate: '2026-12-08',
+  versionLabel: '1.0.16 Beta',
+  build: '17',
+  releaseDate: '2026-12-09',
   minMacOS: '13.0',
   testedThroughMacOS: '27.2',
   architecture: ['arm64', 'x86_64'],
@@ -20,12 +20,12 @@ export const RELEASE_INFO = {
   developerId: 'WEB rjesenja d.o.o. (5X68L55TNU)',
   notaryStatus: 'Apple Notarized (Accepted & stapled)',
   downloadUrl:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.15/WS-Commander-1.0.15-universal-notarized.zip',
-  downloadFile: 'WS-Commander-1.0.15-universal-notarized.zip',
-  sha256: 'de6312e03c55a785798012460af066a44d23ff1d29591cc16b18784cada6e858',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.16/WS-Commander-1.0.16-universal-notarized.zip',
+  downloadFile: 'WS-Commander-1.0.16-universal-notarized.zip',
+  sha256: 'e48a7bfed59b9e02907bbf6c795675147d6c6b714eaa71182aa97ead006f5f7d',
   sha256SumsUrl:
-    'https://github.com/wsagency/wscommander/releases/download/v1.0.15/SHA256SUMS.txt',
-  releaseNotesUrl: 'https://github.com/wsagency/wscommander/releases/tag/v1.0.15',
+    'https://github.com/wsagency/wscommander/releases/download/v1.0.16/SHA256SUMS.txt',
+  releaseNotesUrl: 'https://github.com/wsagency/wscommander/releases/tag/v1.0.16',
   repositoryUrl: 'https://github.com/wsagency/wscommander',
   websiteUrl: 'https://wscommander.com',
   designSystemUrl: 'https://design.wscommander.com',
@@ -444,7 +444,7 @@ export const SERVER_CARD = {
   $schema: 'https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json',
   name: 'com.wscommander/docs',
   title: 'WS Commander Docs',
-  version: '1.0.15',
+  version: '1.0.16',
   description: 'Search WS Commander docs, benchmarks, latest release SHA-256, and MCP setup guides.',
   websiteUrl: 'https://wscommander.com/mcp',
   icons: [
