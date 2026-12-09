@@ -61,6 +61,9 @@ jobs:
       - name: Docs sync check
         run: node Scripts/sync-docs.mjs --check
 
+      - name: Docs sync tests
+        run: node Tests/docs/test-sync-docs.mjs
+
       - name: Build Core tests
         run: >
           xcodebuild build-for-testing

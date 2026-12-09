@@ -356,7 +356,7 @@ Tests/WscommanderAppSmoke/verify-home-safety.sh build/DerivedData/Build/Products
 sh Tests/wsc/test-wsc.sh && sh Tests/wsc/test-wsc-mcp.sh && sh Tests/wsc/test-wsc-guard.sh && /usr/bin/perl Tests/wsc/test-direct-copy.pl && sh Tests/packaging/test-update-homebrew-cask.sh
 
 # Generated Help catalog and website guide match docs/guide/*.md
-node Scripts/sync-docs.mjs --check
+node Scripts/sync-docs.mjs --check && node Tests/docs/test-sync-docs.mjs
 
 # Websites, only if you changed them
 (cd marketing-web && npm ci && npx astro check && npm run build)
@@ -365,6 +365,6 @@ node Scripts/sync-docs.mjs --check
 
 The `xcodebuild … test` line also runs the hosted UI tests in `Tests/WscommanderUITests/`, which need Xcode UI automation enabled on your Mac. Without it, run the Core suite as shown in [the Core test recipe](#write-and-run-core-unit-tests) instead.
 
-CI (`.github/workflows/ci.yml`) repeats `Scripts/l10n-check.py --check`, `Scripts/sync-docs.mjs --check`, the Core isolation check, the Core suite, the four launcher tests, and the Homebrew Cask updater test on every pull request. `.github/workflows/deploy.yml` type-checks and builds both websites. Neither runs the AppKit smoke, so say in the pull request which smoke run you did.
+CI (`.github/workflows/ci.yml`) repeats `Scripts/l10n-check.py --check`, `Scripts/sync-docs.mjs --check`, `Tests/docs/test-sync-docs.mjs`, the Core isolation check, the Core suite, the four launcher tests, and the Homebrew Cask updater test on every pull request. `.github/workflows/deploy.yml` type-checks and builds both websites. Neither runs the AppKit smoke, so say in the pull request which smoke run you did.
 
 Then go through the [pull request checklist in `CONTRIBUTING.md`](../CONTRIBUTING.md#pull-request-checklist).

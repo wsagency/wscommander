@@ -88,6 +88,7 @@ const FRONTMATTER = {
 };
 
 const KEBAB = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
+const CONTROL_CHAR = /[\x00-\x1f\x7f]/;
 const DIFF_LINES = 12;
 const DIFF_WIDTH = 160;
 
@@ -98,26 +99,32 @@ class GuideError extends Error {}
 // ---------------------------------------------------------------------------------------------
 
 function parseScalar(raw, fail) {
+  let value;
   if (raw.startsWith('"')) {
     try {
-      const value = JSON.parse(raw);
-      if (typeof value === 'string' && value.trim() !== '') return value;
+      const parsed = JSON.parse(raw);
+      if (typeof parsed === 'string' && parsed.trim() !== '') value = parsed;
     } catch {
       // Reported below.
     }
-    fail('invalid double-quoted value (use JSON-style escapes)');
+    if (value === undefined) fail('invalid double-quoted value (use JSON-style escapes)');
+  } else {
+    const needsQuotes =
+      raw !== raw.trim() ||
+      /^['[\]{}>|*&!%@`#,]/.test(raw) ||
+      /^[-?:]( |$)/.test(raw) ||
+      raw.includes(': ') ||
+      raw.includes(' #') ||
+      raw.endsWith(':') ||
+      /^(true|false|null|yes|no|on|off|~)$/i.test(raw) ||
+      !Number.isNaN(Number(raw));
+    if (needsQuotes) fail(`wrap this value in double quotes: ${raw}`);
+    value = raw;
   }
-  const needsQuotes =
-    raw !== raw.trim() ||
-    /^['[\]{}>|*&!%@`#,]/.test(raw) ||
-    /^[-?:]( |$)/.test(raw) ||
-    raw.includes(': ') ||
-    raw.includes(' #') ||
-    raw.endsWith(':') ||
-    /^(true|false|null|yes|no|on|off|~)$/i.test(raw) ||
-    !Number.isNaN(Number(raw));
-  if (needsQuotes) fail(`wrap this value in double quotes: ${raw}`);
-  return raw;
+  if (CONTROL_CHAR.test(value)) {
+    fail('frontmatter values must be single-line without control characters');
+  }
+  return value;
 }
 
 function parseFrontmatter(lines, fail) {
@@ -189,12 +196,16 @@ function parseSections(lines, bodyStart, fail) {
     if (!section) fail(lineNumber, 'content must come after a `## ` section heading');
 
     if (line.startsWith('```')) {
+      if (section.body === null) fail(lineNumber, 'code block must come after the section body paragraph');
       if (section.code !== null) fail(lineNumber, 'a section can have only one code block');
       const language = line.slice(3);
       if (!/^[a-z0-9]*$/.test(language)) fail(lineNumber, 'invalid code fence language');
       const code = [];
       index += 1;
       while (index < lines.length && lines[index].trimEnd() !== '```') {
+        if (lines[index].includes('```')) {
+          fail(index + 1, 'nested or indented triple backticks are not allowed inside a code block');
+        }
         code.push(lines[index].trimEnd());
         index += 1;
       }
@@ -212,7 +223,9 @@ function parseSections(lines, bodyStart, fail) {
       if (section.code !== null) fail(lineNumber, 'bullets must come before the code block');
       section.bullets = [];
       while (index < lines.length && lines[index].startsWith('- ')) {
-        section.bullets.push(lines[index].slice(2).trim());
+        const text = lines[index].slice(2).trim();
+        if (text === '') fail(index + 1, 'bullet item cannot be empty');
+        section.bullets.push(text);
         index += 1;
       }
       continue;
@@ -284,14 +297,18 @@ function parseGuideFile(fileName) {
   if (!/^[a-z0-9.]+$/.test(data.symbolName)) fail(1, '`symbolName` must be an SF Symbol name');
 
   const anchor = `guide-${data.slug}`;
-  const sections = parseSections(lines, bodyStart, fail).map((section) => ({
-    heading: section.heading,
-    anchor: `${anchor}-${slugify(section.heading)}`,
-    body: section.body,
-    bullets: section.bullets,
-    code: section.code,
-    codeLanguage: section.codeLanguage,
-  }));
+  const sections = parseSections(lines, bodyStart, fail).map((section) => {
+    const headingSlug = slugify(section.heading);
+    if (headingSlug === '') fail(section.line, `heading "${section.heading}" produces an empty URL anchor`);
+    return {
+      heading: section.heading,
+      anchor: `${anchor}-${headingSlug}`,
+      body: section.body,
+      bullets: section.bullets,
+      code: section.code,
+      codeLanguage: section.codeLanguage,
+    };
+  });
   const anchors = sections.map((section) => section.anchor);
   if (new Set(anchors).size !== anchors.length) fail(bodyStart, 'two sections share the same heading');
 
@@ -344,6 +361,18 @@ function loadTopics() {
       }
     }
 
+    const seenAnchors = new Map();
+    for (const topic of topics) {
+      for (const candidateAnchor of [topic.anchor, ...topic.sections.map((section) => section.anchor)]) {
+        const other = seenAnchors.get(candidateAnchor);
+        if (other) {
+          errors.push(`${GUIDE_DIR}/${topic.id}.md:1: anchor "${candidateAnchor}" collides with ${other}.md`);
+        } else {
+          seenAnchors.set(candidateAnchor, topic.id);
+        }
+      }
+    }
+
     const ids = new Set(topics.map((topic) => topic.id));
     for (const id of [DEFAULT_TOPIC, ...SETTINGS_TAB_TOPICS.map(([, topicID]) => topicID)]) {
       if (!ids.has(id)) {
@@ -352,7 +381,7 @@ function loadTopics() {
     }
 
     const workerSlugs = new Set(
-      [...readFileSync(join(ROOT, WORKER_DATA_PATH), 'utf8').matchAll(/\bslug:\s*'([^']+)'/g)].map((match) => match[1]),
+      [...readFileSync(join(ROOT, WORKER_DATA_PATH), 'utf8').matchAll(/\bslug:\s*(['"`])([^'"`]+)\1/g)].map((match) => match[2]),
     );
     for (const topic of topics) {
       if (workerSlugs.has(topic.slug)) {
@@ -370,7 +399,12 @@ function loadTopics() {
 // ---------------------------------------------------------------------------------------------
 
 function swiftEscape(value) {
-  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t');
 }
 
 function swiftString(value) {
@@ -663,7 +697,7 @@ export const GUIDE_DOC_ARTICLES: GuideDocArticle[] = GUIDE_TOPICS.map((topic) =>
 }
 
 function renderDocsMarkdown(topics) {
-  const committed = readFileSync(join(ROOT, DOCS_MD_PATH), 'utf8');
+  const committed = readFileSync(join(ROOT, DOCS_MD_PATH), 'utf8').replace(/\r\n/g, '\n');
   const begin = committed.indexOf(GUIDE_BEGIN);
   const end = committed.indexOf(GUIDE_END);
   const single = begin !== -1 && end > begin && committed.indexOf(GUIDE_BEGIN, begin + 1) === -1 && committed.indexOf(GUIDE_END, end + 1) === -1;

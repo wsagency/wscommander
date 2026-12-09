@@ -61,6 +61,7 @@ sh Tests/packaging/test-update-homebrew-cask.sh
 
 # Single-source user guide: docs/guide/*.md -> HelpCatalog.swift, generatedDocs.ts, docs.md
 node Scripts/sync-docs.mjs --check
+node Tests/docs/test-sync-docs.mjs
 
 # Marketing website (wscommander.com) & Design system website (design.wscommander.com)
 (cd marketing-web && npm ci && npx astro check && npm run build)
