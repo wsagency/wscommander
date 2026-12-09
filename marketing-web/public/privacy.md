@@ -2,7 +2,7 @@
 title: Privacy Policy — WS Commander macOS App & wscommander.com
 description: Zero telemetry or analytics inside the WS Commander macOS application and zero tracking cookies on wscommander.com.
 canonical: https://wscommander.com/privacy
-last-updated: 2026-12-04
+last-updated: 2026-12-09
 ---
 
 # Privacy Policy
@@ -23,3 +23,7 @@ Effective `2026-12-04` · Operated by **WEB solutions Ltd (WS Agency)**, Markuš
 ## 3. Contact
 
 Privacy questions may be sent to [`hello@ws.agency`](mailto:hello@ws.agency).
+
+## 4. Licensing & Trademarks
+
+The WS Commander source code is open source under the [MIT License](https://github.com/wsagency/wscommander/blob/main/LICENSE). The WS Commander name, the WS monogram and WS Agency logos, and all app icons are reserved by WEB solutions Ltd and are not covered by that license. See the [Trademark Policy](https://github.com/wsagency/wscommander/blob/main/TRADEMARK.md).

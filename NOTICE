@@ -1,0 +1,21 @@
+WS Commander
+Copyright (c) 2026 Kristijan Lukačin (WEB solutions Ltd / WS Agency)
+
+The source code in this repository is licensed under the MIT License
+(see LICENSE).
+
+The following brand assets are NOT covered by the MIT License. All
+copyright and trademark rights in them are reserved by WEB solutions Ltd
+(WS Agency, https://ws.agency/) and Kristijan Lukačin:
+
+  - The "WS Commander" name and its brand trade dress.
+  - The WS geometric monogram and the WS Agency / WEB solutions Ltd
+    names, logos, and lockups (marketing-web/public/brand/,
+    design-web/public/brand/, Scripts/ws-agency-sign*.png).
+  - The WS Commander app icon in all of its finishes
+    (Sources/WscommanderApp/Assets.xcassets, marketing-web/public/icons/,
+    design-web/public/icons/).
+
+Forks and redistributions of modified versions must use a distinct
+product name and replace all WS logos and app icons unless written
+permission is granted. See TRADEMARK.md for the full policy.

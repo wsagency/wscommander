@@ -367,7 +367,8 @@ public enum HelpCatalog {
             symbolName: "lifepreserver",
             keywords: [
                 "troubleshooting", "bug", "issue", "github", "logs", "reset",
-                "permission", "update failed", "codesign", "support", "diagnostics"
+                "permission", "update failed", "codesign", "support", "diagnostics",
+                "license", "mit", "trademark", "logo", "brand"
             ],
             sections: [
                 HelpSection(
@@ -382,6 +383,10 @@ public enum HelpCatalog {
                 HelpSection(
                     heading: "Reporting Bugs on GitHub",
                     body: "Found a regression or want to suggest an improvement? Open a bug report or feature request on GitHub with your WS Commander version, macOS version, and reproduction steps (redacting any private paths or credentials)."
+                ),
+                HelpSection(
+                    heading: "License & Trademarks",
+                    body: "The WS Commander source code is open source under the MIT License. The WS Commander name, the WS monogram and WS Agency logos, and all app icons are reserved by WEB solutions Ltd (WS Agency) and are not covered by that license. Forks and redistributions of modified versions must use a different product name and replace the logos and app icons unless written permission is granted. See TRADEMARK.md in the GitHub repository for the full policy."
                 )
             ]
         )

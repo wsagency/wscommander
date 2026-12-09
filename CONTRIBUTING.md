@@ -58,3 +58,5 @@ sh Tests/wsc/test-wsc-guard.sh
 ## License
 
 By contributing to WS Commander, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+
+The MIT License covers the source code only. The WS Commander name, the WS monogram and WS Agency logos, and all app icons are reserved brand assets under [TRADEMARK.md](TRADEMARK.md). Contributing does not grant you any rights in them, and a fork you distribute must use its own name, logos, and app icons.
