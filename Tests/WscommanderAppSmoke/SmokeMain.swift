@@ -12082,6 +12082,86 @@ private extension AppKitSmoke {
         print("SMOKE ASSERT PASS: MCP configuration previews JSON and copies the displayed Codex TOML")
     }
 
+    private func verifyToolbarSizes(mainWindow: NSWindow, content: NSView) throws {
+        guard let sizeChoice = findView(content, identifier: "settings-panels-toolbarSize", as: NSPopUpButton.self),
+              let modeChoice = findView(content, identifier: "settings-panels-toolbarDisplayMode", as: NSPopUpButton.self),
+              let toolbar = mainWindow.toolbar else {
+            throw smokeFailure("The toolbar size and display mode settings controls are missing.")
+        }
+        let coordinator = appDelegate.settingsCoordinator!
+        let original = coordinator.settings
+        defer { _ = try? coordinator.replace(with: original, changedKeys: [.panels, .workspaceTheme]) }
+        func select(_ index: Int, in choice: NSPopUpButton) throws {
+            choice.selectItem(at: index)
+            guard let action = choice.action, application.sendAction(action, to: choice.target, from: choice) else {
+                throw smokeFailure("A toolbar settings control did not send its action.")
+            }
+        }
+        let custom = CustomWorkspaceTheme(name: "Toolbar Height", base: .nord, colors: .init(chrome: 0x212631),
+                                          fontName: "Menlo-Regular", fontSize: 13)
+        try coordinator.updateWorkspaceThemes { $0.saveCustomTheme(custom) }
+        let themes: [WorkspaceThemeSelection] = [.builtIn(.original), .builtIn(.macDark), .builtIn(.glassSystem), .custom(custom.id)]
+        var heights: [ToolbarDisplayModeOption: [ToolbarSizeOption: CGFloat]] = [:]
+        // Compact comes first so the larger sizes must also restore the labels that the compact style hides.
+        for (modeIndex, mode) in [(1, ToolbarDisplayModeOption.iconOnly), (0, .iconAndLabel)] {
+            try select(modeIndex, in: modeChoice)
+            for (sizeIndex, size) in ToolbarSizeOption.allCases.enumerated() {
+                try select(sizeIndex, in: sizeChoice)
+                let controlSize: NSControl.ControlSize = switch size {
+                case .compact: .small
+                case .regular: .regular
+                case .large: .large
+                }
+                for selection in themes {
+                    try coordinator.updateWorkspaceThemes { $0.selectTheme(selection) }
+                    let panels = coordinator.settings.panels
+                    let name = "\(size.rawValue)/\(mode.rawValue)/\(selection)"
+                    let style: NSWindow.ToolbarStyle = switch size {
+                    case .compact: .unifiedCompact
+                    case .regular: panels.theme.usesNativeStyle ? .unified : .automatic
+                    case .large: .expanded
+                    }
+                    guard panels.themeSelection == selection, panels.toolbarSize == size, panels.toolbarDisplayMode == mode,
+                          mainWindow.toolbarStyle == style else {
+                        throw smokeFailure("Toolbar style \(mainWindow.toolbarStyle.rawValue) did not follow \(name).")
+                    }
+                    mainWindow.layoutIfNeeded()
+                    let contentTop = mainWindow.contentLayoutRect.maxY
+                    let height = mainWindow.frame.height - contentTop
+                    guard height == heights[mode, default: [:]][size, default: height] else {
+                        throw smokeFailure("Switching the theme changed the toolbar height for \(name) to \(height).")
+                    }
+                    heights[mode, default: [:]][size] = height
+                    guard size == .compact || toolbar.displayMode == (mode == .iconAndLabel ? .iconAndLabel : .iconOnly) else {
+                        throw smokeFailure("The toolbar lost its display mode for \(name).")
+                    }
+                    for item in toolbar.items {
+                        guard let view = item.view, view.window === mainWindow else { continue }
+                        let frame = view.convert(view.bounds, to: nil)
+                        let control = view as? NSControl
+                            ?? findView(view, identifier: "toolbar-operations-button", as: NSButton.self)
+                        guard control?.controlSize == controlSize, frame.height >= view.fittingSize.height,
+                              frame.minY >= contentTop, frame.maxY <= mainWindow.frame.height else {
+                            throw smokeFailure("Toolbar item \(item.itemIdentifier.rawValue) was clipped or kept the wrong control size for \(name): controlSize=\(control?.controlSize.rawValue ?? 99), frame=\(frame), fitting=\(view.fittingSize), contentTop=\(contentTop).")
+                        }
+                    }
+                }
+            }
+        }
+        for (mode, bySize) in heights {
+            guard let compact = bySize[.compact], let regular = bySize[.regular], let large = bySize[.large],
+                  compact < regular, regular < large else {
+                throw smokeFailure("Toolbar height did not grow from compact to large for \(mode.rawValue): \(bySize).")
+            }
+        }
+        guard let icons = heights[.iconOnly], let labels = heights[.iconAndLabel],
+              let regularIcons = icons[.regular], let regularLabels = labels[.regular], regularLabels > regularIcons,
+              let largeIcons = icons[.large], let largeLabels = labels[.large], largeLabels > largeIcons else {
+            throw smokeFailure("Toolbar labels did not return after the compact size: \(heights).")
+        }
+        print("SMOKE ASSERT PASS: toolbar size sets the toolbar height (icons \(icons.sorted { $0.value < $1.value }.map { "\($0.key.rawValue)=\($0.value)" }), labels \(labels.sorted { $0.value < $1.value }.map { "\($0.key.rawValue)=\($0.value)" })) and survives theme switching")
+    }
+
     func verifySettingsWindowSmoke(window: NSWindow, panes: [PaneViewController]) -> String? {
         guard appDelegate.commandDispatcher.invoke("settings.open"),
               let settingsWindow = application.windows.first(where: { $0.title == "Settings" }),
@@ -12112,6 +12192,7 @@ private extension AppKitSmoke {
         do {
             try verifyCustomWorkspaceThemes(settingsWindow: settingsWindow, mainWindow: window, content: content,
                                             panes: panes, table: table, choice: themeChoice)
+            try verifyToolbarSizes(mainWindow: window, content: content)
             try verifyThemeKeepsCursorVisible()
         }
         catch {
