@@ -13810,8 +13810,185 @@ private extension AppKitSmoke {
             throw smokeFailure("Clicking Settings contextual ? on initial General tab selected \(String(describing: helpController.selectedTopicID)).")
         }
         settingsWindow.close()
+
+        try runHelpSearchSmoke(helpController: helpController, helpWindow: helpWindow)
         helpWindow.close()
         print("SMOKE_HELP_SYSTEM_PASS")
+    }
+
+    /// ⌘F, inline match highlighting, the match counter, Next/Previous navigation, and section deep links.
+    private func runHelpSearchSmoke(helpController: HelpWindowController, helpWindow: NSWindow) throws {
+        guard let content = helpWindow.contentView,
+              let searchField = findView(content, identifier: "help-search-field", as: NSSearchField.self),
+              let topicsTable = findView(content, identifier: "help-topics-table", as: NSTableView.self),
+              let contentText = findView(content, identifier: "help-content-text", as: NSTextView.self),
+              let matchLabel = findView(content, identifier: "help-match-count-label", as: NSTextField.self),
+              let previousButton = findView(content, identifier: "help-previous-match-button", as: NSButton.self),
+              let nextButton = findView(content, identifier: "help-next-match-button", as: NSButton.self),
+              let storage = contentText.textStorage,
+              let layoutManager = contentText.layoutManager, let textContainer = contentText.textContainer else {
+            throw smokeFailure("Help window is missing its search field, topic text, match counter, or match navigation buttons.")
+        }
+        func isVisible(_ range: NSRange) -> Bool {
+            let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+            let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
+                .offsetBy(dx: contentText.textContainerOrigin.x, dy: contentText.textContainerOrigin.y)
+            return contentText.visibleRect.intersects(rect)
+        }
+        // The smoke app is not frontmost, so it has no key window and NSApp would offer a key press to
+        // the main menu only. Deliver it the way NSApp does to a key window: as a key equivalent first,
+        // then as a key-down event. Returns whether the window claimed it as a key equivalent.
+        @discardableResult
+        func sendKey(_ keyCode: UInt16, _ characters: String, _ modifiers: NSEvent.ModifierFlags = []) -> Bool {
+            let event = functionMenuEvent(characters, keyCode: keyCode, modifiers: modifiers, window: helpWindow)
+            if helpWindow.performKeyEquivalent(with: event) { return true }
+            helpWindow.sendEvent(event)
+            return false
+        }
+        func background(at range: NSRange) -> NSColor? {
+            storage.attribute(.backgroundColor, at: range.location, effectiveRange: nil) as? NSColor
+        }
+
+        // With no query there is nothing to step through.
+        helpController.applySearchQuery("")
+        guard helpController.matchCount == 0, matchLabel.stringValue.isEmpty,
+              !previousButton.isEnabled, !nextButton.isEnabled else {
+            throw smokeFailure("Help match controls were active without a search query: '\(matchLabel.stringValue)'.")
+        }
+        for (control, name) in [(matchLabel as NSView, "match counter"), (previousButton, "Previous match"), (nextButton, "Next match")] {
+            guard !(control.accessibilityLabel() ?? "").isEmpty else {
+                throw smokeFailure("Help \(name) control has no accessibility label.")
+            }
+        }
+
+        // ⌘F focuses the Help search field and selects its text. The window claims it as a key
+        // equivalent, which is what keeps the main menu's Find Files (also ⌘F) from running.
+        helpWindow.makeKeyAndOrderFront(nil)
+        helpController.applySearchQuery("regular")
+        guard helpWindow.makeFirstResponder(topicsTable), helpWindow.firstResponder === topicsTable else {
+            throw smokeFailure("Could not move Help focus to the topics table before pressing Cmd+F.")
+        }
+        guard sendKey(3, "f", [.command]) else {
+            throw smokeFailure("The Help window did not claim Cmd+F as a key equivalent, so the main menu would open Find Files.")
+        }
+        guard let editor = searchField.currentEditor(), helpWindow.firstResponder === editor,
+              editor.selectedRange == NSRange(location: 0, length: ("regular" as NSString).length) else {
+            throw smokeFailure("Cmd+F in the Help window did not focus the search field with its text selected: first responder \(String(describing: helpWindow.firstResponder)).")
+        }
+
+        // Every occurrence is highlighted, the first one in the best-matching section is active, and the counter says so.
+        helpController.selectTopic(.searchUtilities)
+        let expected = HelpCatalog.matchRanges(in: helpController.renderedPlainText, query: "regular")
+        guard expected.count >= 2, helpController.matchCount == expected.count,
+              helpController.matchCounterText == "1 / \(expected.count)", matchLabel.stringValue == helpController.matchCounterText,
+              helpController.activeMatchRange == expected[0], previousButton.isEnabled, nextButton.isEnabled else {
+            throw smokeFailure("Help search for 'regular' showed '\(helpController.matchCounterText)' for \(expected.count) expected matches.")
+        }
+        guard expected.allSatisfy({ background(at: $0) != nil }),
+              background(at: expected[0]) == NSColor.findHighlightColor,
+              expected.dropFirst().allSatisfy({ background(at: $0) != NSColor.findHighlightColor }) else {
+            throw smokeFailure("Help search did not highlight every match with exactly one active match.")
+        }
+        guard helpWindow.firstResponder === searchField.currentEditor() else {
+            throw smokeFailure("Selecting a Help topic moved focus out of the search field.")
+        }
+
+        // Return / Cmd+G go forward and wrap; Shift+Return / Shift+Cmd+G go back; the buttons do the same.
+        let steps: [(String, () -> Void, Int)] = [
+            ("Return", { sendKey(36, "\r") }, 1),
+            ("Shift+Return", { sendKey(36, "\r", [.shift]) }, -1),
+            ("Cmd+G", { sendKey(5, "g", [.command]) }, 1),
+            ("Shift+Cmd+G", { sendKey(5, "G", [.command, .shift]) }, -1),
+            ("Next match button", { nextButton.performClick(nil) }, 1),
+            ("Previous match button", { previousButton.performClick(nil) }, -1),
+            ("Previous match button (wrap)", { previousButton.performClick(nil) }, -1),
+            ("Down Arrow", { sendKey(125, "\u{F701}", [.numericPad, .function]) }, 1)
+        ]
+        var active = 0
+        for (name, press, offset) in steps {
+            press()
+            active = (active + offset + expected.count) % expected.count
+            guard helpController.matchCounterText == "\(active + 1) / \(expected.count)",
+                  helpController.activeMatchRange == expected[active],
+                  background(at: expected[active]) == NSColor.findHighlightColor,
+                  expected.indices.filter({ background(at: expected[$0]) == NSColor.findHighlightColor }) == [active] else {
+                throw smokeFailure("\(name) in Help search left the counter at '\(helpController.matchCounterText)' instead of '\(active + 1) / \(expected.count)'.")
+            }
+            guard isVisible(expected[active]) else {
+                throw smokeFailure("\(name) in Help search did not scroll the active match into view.")
+            }
+        }
+
+        // A search result opens at the section that matched, not at the first occurrence in the title.
+        helpController.applySearchQuery("Direct Copy")
+        helpController.selectTopic(.transfersQueue)
+        guard let result = HelpCatalog.search(query: "Direct Copy").first(where: { $0.topic.id == .transfersQueue }),
+              let sectionAnchor = result.matchedSectionAnchor, let heading = result.matchedSnippet,
+              let activeRange = helpController.activeMatchRange else {
+            throw smokeFailure("Help search for 'Direct Copy' reported no matching section in .transfersQueue.")
+        }
+        let headingRange = (helpController.renderedPlainText as NSString).range(of: heading)
+        guard headingRange.location != NSNotFound, activeRange.location >= headingRange.location,
+              helpController.matchCounterText.hasSuffix(" / \(helpController.matchCount)"),
+              helpController.isSectionHeadingVisible(sectionAnchor) else {
+            throw smokeFailure("Help search for 'Direct Copy' did not start at the '\(heading)' section.")
+        }
+
+        // A query that occurs only in a topic's keywords selects the topic and reports no matches in its text.
+        helpController.applySearchQuery("hotkeys")
+        guard helpController.selectedTopicID == .keyboardShortcuts, helpController.matchCount == 0,
+              !matchLabel.stringValue.isEmpty, !matchLabel.stringValue.contains("/"),
+              !previousButton.isEnabled, !nextButton.isEnabled else {
+            throw smokeFailure("Help search with no in-topic match showed '\(matchLabel.stringValue)'.")
+        }
+
+        // A query that matches no topic shows the empty message without highlighting words in it.
+        helpController.applySearchQuery("zzzznonexistent12345")
+        guard helpController.visibleTopicIDs.isEmpty, helpController.matchCount == 0, !nextButton.isEnabled,
+              !matchLabel.stringValue.isEmpty, !matchLabel.stringValue.contains("/") else {
+            throw smokeFailure("Help search with no matching topic showed '\(matchLabel.stringValue)' with \(helpController.matchCount) matches.")
+        }
+
+        // Deep link to a section: the last heading of a long topic scrolls into view in a small window.
+        helpController.applySearchQuery("")
+        let originalFrame = helpWindow.frame
+        helpWindow.setContentSize(helpWindow.minSize)
+        defer { helpWindow.setFrame(originalFrame, display: true) }
+        guard let lastSection = HelpCatalog.topic(for: .navigationSelection).sections.last else {
+            throw smokeFailure("The navigation Help topic has no sections.")
+        }
+        helpController.selectTopic(.navigationSelection, sectionAnchor: lastSection.anchor)
+        guard helpController.selectedTopicID == .navigationSelection,
+              helpController.isSectionHeadingVisible(lastSection.anchor), contentText.visibleRect.minY > 0 else {
+            throw smokeFailure("Help deep link to '\(lastSection.heading)' did not scroll to the section heading.")
+        }
+        helpController.selectTopic(.navigationSelection)
+        guard contentText.visibleRect.minY < 1 else {
+            throw smokeFailure("Selecting a Help topic without a section did not return to the top of the topic.")
+        }
+        helpController.selectTopic(.navigationSelection, sectionAnchor: "no-such-section")
+        guard helpController.selectedTopicID == .navigationSelection, contentText.visibleRect.minY < 1 else {
+            throw smokeFailure("An unknown Help section anchor moved the topic away from its top.")
+        }
+
+        // The contextual ? of Batch Rename opens its own section.
+        appDelegate.showHelp(topic: HelpSectionLink.batchRename.topic, sectionAnchor: HelpSectionLink.batchRename.sectionAnchor)
+        guard helpController.selectedTopicID == .searchUtilities,
+              helpController.isSectionHeadingVisible(HelpSectionLink.batchRename.sectionAnchor) else {
+            throw smokeFailure("Contextual help for Batch Rename did not show its section heading.")
+        }
+
+        // Esc clears the query first and closes the window on the second press.
+        helpController.applySearchQuery("regular")
+        helpController.cancelOperation(nil)
+        guard helpWindow.isVisible, searchField.stringValue.isEmpty, helpController.matchCount == 0, matchLabel.stringValue.isEmpty else {
+            throw smokeFailure("The first Esc in Help did not clear the search query and its highlights.")
+        }
+        helpController.cancelOperation(nil)
+        guard !helpWindow.isVisible else {
+            throw smokeFailure("The second Esc in Help did not close the window.")
+        }
+        print("SMOKE ASSERT PASS: Help Cmd+F, match highlighting, counter, Next/Previous navigation, and section deep links.")
     }
 }
 
@@ -13980,6 +14157,8 @@ private func runAccessibilityAuditSmoke(home: URL, appDelegate: AppDelegate) thr
     ]
     for controller in controllers { controller.showWindow(nil) }
     if let palette = controllers[1] as? CommandPaletteWindowController { palette.showPalette() }
+    // Audit Help with an active search, so that its match navigation buttons are enabled controls.
+    (controllers.last as? HelpWindowController)?.applySearchQuery("copy")
 
     let tree = try DirectoryTreeViewController(root: auditRoot)
     let treeWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 460),

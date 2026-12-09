@@ -3,6 +3,7 @@ id: maintenance
 slug: maintenance
 helpTopicID: maintenance
 order: 7
+diataxis: how-to
 category: Tools
 title: Smart App Uninstaller & Safe Cleaner
 subtitle: Reviewable macOS app leftover cleanup and cache/build artifact Trash purge
@@ -22,16 +23,17 @@ keywords:
 summary: Remove an app together with its reviewable leftovers using Smart App Uninstaller, and reclaim space from caches and marker-verified build folders with Safe Cleaner & Project Purge, always through Trash.
 ---
 
-## Smart App Uninstaller
+## Uninstall an app with its leftovers
 
-Open Commands > Uninstall Application… (or right-click an .app bundle) to inspect bundle identifiers, Application Support, Preferences, Caches, Containers, LaunchAgents/Daemons, and .pkg receipts before cleanup.
+Choose **Commands > Uninstall Application…**, or right-click an `.app` bundle, to see everything that belongs to the app before you remove it: bundle identifiers, Application Support, Preferences, Caches, Containers, LaunchAgents and LaunchDaemons, and `.pkg` receipts.
 
-- Checks for running app processes and enforces system/SIP protection automatically.
-- Removes only the items you keep checked and routes deletions safely through WS Commander's Trash queue.
+- WS Commander checks whether the app is still running, and it refuses to remove system paths and paths protected by SIP.
+- Only the items you leave selected are removed, and they go to the Trash through the operations queue.
 
-## Safe Cleaner & Project Purge
+## Reclaim disk space with Safe Cleaner
 
-Open Commands > Safe Cleaner & Project Purge… to reclaim space across safe developer/system caches, old installers, and marker-verified project build directories (node_modules, .build, DerivedData, target, dist, .venv, Pods).
+Choose **Commands > Safe Cleaner & Project Purge…** to find developer and system caches, old installers, and project build folders such as `node_modules`, `.build`, `DerivedData`, `target`, `dist`, `.venv`, and `Pods`.
 
-- Every purgeable build folder requires verified project markers (such as package.json or Package.swift) before selection.
-- Protect paths permanently with the persistent JSON whitelist; all deletions go through Trash with live operation tracking.
+- A build folder is offered only when a project marker, such as `package.json` or `Package.swift`, confirms what it is.
+- Add a path to the whitelist to protect it permanently. The whitelist is saved as a JSON file.
+- Everything you remove goes to the Trash, and you can follow the progress in the Operations window.

@@ -3,6 +3,7 @@ id: viewer-editor
 slug: viewer-editor
 helpTopicID: viewerEditor
 order: 3
+diataxis: how-to
 category: Files & Transfers
 title: Lister (F3) & Built-In Text Editor (F4)
 subtitle: 6-mode read-only file inspector and atomic metadata-preserving editor
@@ -29,18 +30,19 @@ keywords:
 summary: Inspect files in the read-only F3 Lister (Text, Hex, Image, Preview, Web, and Markdown modes) and edit them in the F4 editor, which saves atomically and preserves metadata.
 ---
 
-## Read-Only F3 Lister Modes
+## Inspect a file in Lister
 
-Press F3 to inspect large text files, binary dumps, images, Quick Look previews, HTML, or Markdown with bounded random-access paging and multi-GB/s Boyer–Moore–Horspool search.
+Select a file and press F3 to open it in Lister, the read-only viewer. Lister pages through large text files, binary data, images, Quick Look previews, HTML, and Markdown without loading the whole file, and it searches with Boyer–Moore–Horspool at several gigabytes per second.
 
-- Press 1–5 to switch between Text, Hex, Image, Preview, and Web modes; Markdown files also render a formatted Markdown mode.
-- Press W to toggle word wrap, N/P for next/previous sibling file, Cmd+F (or F7) to Find, Cmd+G / F3 for Find Next, and Cmd+L to jump to a line or 0x hex byte offset.
-- Verify file integrity directly in the Lister using explicit SHA-256 Compute and Validate actions.
+- Press 1 through 5 to switch between **Text**, **Hex**, **Image**, **Preview**, and **Web** modes. Markdown files also offer a formatted **Markdown** mode.
+- Press W to turn word wrap on or off, and N or P to open the next or previous file in the folder.
+- Press Cmd+F or F7 to find text, Cmd+G or F3 to find the next match, and Cmd+L to go to a line number or a `0x` hexadecimal byte offset.
+- Use the SHA-256 compute and validate actions to check the integrity of the file you are viewing.
 
-## Atomic Metadata-Preserving F4 Editor
+## Edit a file
 
-Press F4 to edit the selected local file (or Shift+F4 to create and open a new text file) with automatic encoding and line-ending detection plus an optional live Markdown split preview.
+Select a local file and press F4 to edit it, or press Shift+F4 to create a text file and open it. The editor detects the text encoding and the line endings, and it can show a live Markdown preview next to the text.
 
-- Saving stages changes into a sibling temporary file, copies POSIX permissions, ACLs, extended attributes, Finder tags, and creation timestamps, and atomically swaps it into place.
-- Hard-linked or restricted-metadata files rewrite safely via a temporary backup so failed saves never corrupt originals.
-- Configure external viewer/editor apps or per-extension overrides in Settings > Viewer, Editor & Terminal.
+- When you save, the editor writes to a temporary file next to the original, copies the POSIX permissions, ACLs, extended attributes, Finder tags, and creation date, and then replaces the original in one atomic step.
+- For hard-linked files and files with restricted metadata, the editor rewrites the file through a temporary backup, so a failed save leaves the original intact.
+- To use another app, or a different app for each file extension, open **Settings > Viewer, Editor & Terminal**.

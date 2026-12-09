@@ -1138,7 +1138,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         WindowCentering.center(commandPaletteWindowController?.window, on: window)
     }
 
-    func showHelp(topic: HelpTopicID = .gettingStarted) {
+    func showHelp(topic: HelpTopicID = .gettingStarted, sectionAnchor: String? = nil) {
         if helpWindowController == nil {
             helpWindowController = HelpWindowController(
                 commandRegistry: commandRegistry,
@@ -1150,7 +1150,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 }
             )
         }
-        helpWindowController?.selectTopic(topic)
+        helpWindowController?.selectTopic(topic, sectionAnchor: sectionAnchor)
         helpWindowController?.showWindow(self)
         WindowCentering.center(helpWindowController?.window, on: window)
         helpWindowController?.window?.makeKeyAndOrderFront(self)
@@ -1661,8 +1661,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
                 )
             }
             controller.setSelectedRoots(selectedRoots)
-            controller.onOpenHelp = { [weak self] topic in
-                self?.showHelp(topic: topic)
+            controller.onOpenHelp = { [weak self] link in
+                self?.showHelp(topic: link.topic, sectionAnchor: link.sectionAnchor)
             }
             searchWindowController = controller
             controller.showWindow(self)
@@ -1694,8 +1694,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
             self?.leftPane.refresh()
             self?.rightPane.refresh()
         }
-        controller.onOpenHelp = { [weak self] topic in
-            self?.showHelp(topic: topic)
+        controller.onOpenHelp = { [weak self] link in
+            self?.showHelp(topic: link.topic, sectionAnchor: link.sectionAnchor)
         }
         batchRenameWindowController = controller
         controller.showWindow(self)

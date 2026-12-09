@@ -175,15 +175,17 @@ The offline Help window and the user guide on `wscommander.com/docs` show the sa
 | Generated output | Used by |
 |---|---|
 | `Sources/WscommanderCore/HelpCatalog.swift` | The Help window (`HelpWindowController`) and its search |
-| `marketing-web/src/data/generatedDocs.ts` | `GUIDE_TOPICS` renders the guide on `/docs`; `GUIDE_DOC_ARTICLES` is appended to `DOC_ARTICLES` in `marketing-web/worker/data.ts`, which serves `/api/v1/docs`, `/api/mcp`, and `/ask` |
+| `marketing-web/src/data/generatedDocs.ts` | `GUIDE_TOPICS` and `DIATAXIS_META` render the docs sidebar (`src/layouts/DocsLayout.astro`) and one page per topic (`src/pages/docs/[slug].astro`); `GUIDE_DOC_ARTICLES` is appended to `DOC_ARTICLES` in `marketing-web/worker/data.ts`, which serves `/api/v1/docs`, `/api/mcp`, and `/ask` |
+| `marketing-web/public/docs/<slug>.md` | The Markdown twin of each topic page, served for `Accept: text/markdown` |
+| `marketing-web/public/docs-search.json` | The search dialog of the docs portal (`src/components/DocsSearchModal.astro`). Besides the guide it indexes the numbered sections of `public/docs.md` and `public/docs/mcp-server.md` and every tool in `src/data/mcpTools.ts`, so a change to one of those files also needs a regeneration |
 | `marketing-web/public/docs.md` | Only the block between the `GENERATED USER GUIDE` comments; the rest of the file is written by hand |
 
-1. **Edit the guide file.** Each file is one Help topic: YAML frontmatter, then `## ` sections. A section has exactly one body paragraph, then optional `- ` bullets (one line each), then at most one fenced code block. The parser is strict on purpose; the header of `Scripts/sync-docs.mjs` lists every frontmatter key and rule.
+1. **Edit the guide file.** Each file is one Help topic: YAML frontmatter, then `## ` sections. A section has exactly one body paragraph, then optional `- ` bullets (one line each), then optional `> **Note:**`, `> **Tip:**`, or `> **Warning:**` callouts (one line each), then at most one fenced code block. Inline, only `` `code` `` and `**bold**` are allowed. The parser is strict on purpose; the header of `Scripts/sync-docs.mjs` lists every frontmatter key and rule, and [`docs/STYLE_GUIDE.md`](../docs/STYLE_GUIDE.md) says how to write the text and which `diataxis` kind to choose.
 
 2. **Regenerate and check.**
 
    ```sh
-   node Scripts/sync-docs.mjs           # rewrite the three outputs
+   node Scripts/sync-docs.mjs           # rewrite the generated outputs
    node Scripts/sync-docs.mjs --check   # what CI runs: exits 1 and prints the stale lines
    ```
 
@@ -191,7 +193,7 @@ The offline Help window and the user guide on `wscommander.com/docs` show the sa
 
 3. **Run the consumers.** `HelpCatalogTests` and the `--phase help-system` smoke lane cover the app; `npx astro check && npm run build` in `marketing-web/` covers the site.
 
-A new topic also needs a file named after its `id`, a new case in the exhaustive `localizedTopicTitle` switch in `Sources/WscommanderApp/HelpWindowController.swift` with its `hr` and `de` strings, and, if a Settings tab should open it, an entry in `SETTINGS_TAB_TOPICS` in the script. The web URL of a topic is `https://wscommander.com/docs#guide-<slug>`, and `<slug>` is also its `/api/v1/docs/{slug}` address, so do not rename a published slug.
+A new topic also needs a file named after its `id`, a new case in the exhaustive `localizedTopicTitle` switch in `Sources/WscommanderApp/HelpWindowController.swift` with its `hr` and `de` strings, and, if a Settings tab should open it, an entry in `SETTINGS_TAB_TOPICS` in the script. The web URL of a topic is `https://wscommander.com/docs/<slug>` (Markdown: `/docs/<slug>.md`), and `<slug>` is also its `/api/v1/docs/{slug}` address, so do not rename a published slug. A section heading becomes the anchor `/docs/<slug>#<heading-in-kebab-case>`, which search results and `HelpSectionLink` (`HELP_SECTION_LINKS` in the script) point at; renaming a heading changes its anchor. Add the new page to `marketing-web/public/sitemap.xml` and `marketing-web/public/docs/llms.txt` by hand.
 
 ### Write and run Core unit tests
 

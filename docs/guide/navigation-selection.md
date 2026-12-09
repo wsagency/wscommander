@@ -3,6 +3,7 @@ id: navigation-selection
 slug: navigation-selection
 helpTopicID: navigationSelection
 order: 2
+diataxis: how-to
 category: Basics
 title: Navigation, Selection & Folder Sizing
 subtitle: Tabs, volume badges, marquee drag-select, Space sizing, Branch View & Quick View
@@ -34,25 +35,27 @@ keywords:
 summary: Switch volumes and network locations, mark files with Insert or marquee drag, size folders in parallel with Space, and open Branch View or the Quick View pane.
 ---
 
-## Locations, Server Badges & Tooltips
+## Switch locations and volumes
 
-The pane location bar and popup menu group locations into Current, Volumes, Network (active mounts + remembered recent hosts), and Recent, displaying compact base · host badges and detailed hover tooltips with protocol and server URL.
+The location bar and its pop-up menu group locations into **Current**, **Volumes**, **Network** (active mounts and recently used hosts), and **Recent**. Network locations show a compact `base · host` badge, and a tooltip with the protocol and server URL appears when you hover over one.
 
-- Press Option+F1 (left pane) or Option+F2 (right pane) to open the volume switcher and filter by folder name or host.
-- Press Ctrl+D for Directory Hotlist, Ctrl+F8 to toggle the sidebar Directory Tree, or Option+F10 to open the tree chooser sheet.
-- Type directly in a pane for Quick Search / Filter, or press Ctrl+L to focus the bottom shell command line.
+- Press Option+F1 (left pane) or Option+F2 (right pane) to open the volume switcher, then type to filter by folder name or host.
+- Press Ctrl+D to open the **Directory Hotlist**, Ctrl+F8 to show or hide the **Directory Tree** sidebar, or Option+F10 to open the tree chooser.
+- Type in a pane to start Quick Search or a filter, or press Ctrl+L to move to the command line at the bottom of the window.
 
-## Commander Marking & Marquee Drag Selection
+## Mark files and select by dragging
 
-Selection stays sticky while moving the cursor with arrow keys. Mark individual rows with Insert or rubber-band drag across empty rows, secondary columns, the '..' row, or the 14 pt left gutter.
+Marked files stay marked while you move the cursor with the arrow keys. Press Insert to mark one row, or drag a selection rectangle starting from an empty row, a secondary column, the `..` row, or the 14 pt gutter at the left edge.
 
-- Hold Cmd, Shift, or Space while dragging to toggle or paint row selections without triggering Finder file drag.
-- Use Cmd+= / Keypad + and Cmd+- / Keypad - for wildcard Select/Unselect Group, Keypad * to invert, and Shift+Cmd+A to Deselect All.
+- Hold Cmd, Shift, or Space while you drag to toggle or paint the selection without starting a file drag.
+- Press Cmd+= or Keypad + to select a group by wildcard, and Cmd+- or Keypad - to unselect a group.
+- Press Keypad * to invert the selection, and Shift+Cmd+A to deselect all.
 
-## Fast Parallel Folder Sizing, Branch View & Quick View
+## Size folders and open Branch View or Quick View
 
-Press Space on selected local folders (even mixed with files) to compute recursive sizes in parallel via Darwin getattrlistbulk. Live progress spinners and partial byte counts render directly inside the Size column and status bar.
+Select local folders, with or without files, and press Space to calculate their total sizes in parallel. A progress spinner and the bytes counted so far appear in the **Size** column and in the status bar.
 
-- Press Esc to cancel active recursive folder sizing at any time; ambient FSEvents reloads preserve running calculations.
-- Press Space on a single regular file to toggle system Quick Look.
-- Press Option+Cmd+B for Branch View (Option+Shift+Cmd+B for selected folders), or Option+Cmd+Q for the split Quick View Pane.
+- Press Esc to cancel a size calculation. A folder reload caused by file-system changes does not interrupt a running calculation.
+- Press Space on a single file to open or close Quick Look.
+- Press Option+Cmd+B to open Branch View, a flat list of every file under the current folder, or Option+Shift+Cmd+B to open it for the selected folders only.
+- Press Option+Cmd+Q to open the Quick View pane, which previews the file under the cursor in place of the inactive pane.

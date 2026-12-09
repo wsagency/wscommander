@@ -65,7 +65,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
         didSet { revealButton.title = revealHandler == nil ? String(localized: "Reveal in Finder", comment: "Reveal a search result in Finder.") : String(localized: "Reveal in Pane", comment: "Reveal a search result in the active pane.") }
     }
     var revealArchiveHandler: ((URL, String, String) -> Void)?
-    var onOpenHelp: ((HelpTopicID) -> Void)?
+    var onOpenHelp: ((HelpSectionLink) -> Void)?
     private let status = NSTextField(labelWithString: String(localized: "Enter a query to search this folder and its descendants.", comment: "Initial search status prompt."))
     private let progress = NSProgressIndicator()
     private let searchButton = NSButton(title: String(localized: "Search", comment: "Start searching for files."), target: nil, action: nil)
@@ -727,7 +727,7 @@ final class SearchWindowController: NSWindowController, NSTableViewDataSource, N
 
     @objc private func cancelSearchAction(_ sender: Any?) { cancelSearch() }
 
-    @objc private func openHelp(_ sender: Any?) { onOpenHelp?(.searchUtilities) }
+    @objc private func openHelp(_ sender: Any?) { onOpenHelp?(.findFiles) }
 
     private func cancelSearch() {
         searchTask?.cancel()

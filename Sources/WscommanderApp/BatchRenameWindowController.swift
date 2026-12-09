@@ -58,7 +58,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     private var executionGeneration = UUID()
     private(set) var isRunning = false
     var onDidApply: (() -> Void)?
-    var onOpenHelp: ((HelpTopicID) -> Void)?
+    var onOpenHelp: ((HelpSectionLink) -> Void)?
 
     init(selection: [URL], undoDirectoryURL: URL? = nil, presetFileURL: URL? = nil, lastSettingsFileURL: URL? = nil) {
         self.selection = selection
@@ -654,7 +654,7 @@ final class BatchRenameWindowController: NSWindowController, NSTableViewDataSour
     }
 
     @objc private func openHelp(_ sender: Any?) {
-        onOpenHelp?(.searchUtilities)
+        onOpenHelp?(.batchRename)
     }
 
     private func persistUndoLog(from report: BatchRenameReport) -> String? {

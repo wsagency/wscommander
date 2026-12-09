@@ -1,0 +1,43 @@
+---
+// A code block with a copy button. The button is wired by the shared `[data-copy]` handler in
+// src/scripts/app.ts, which copies `data-copy-text`, so the block needs no element id.
+import Icon from './Icon.astro';
+
+interface Props {
+  code: string;
+  /** What the live region announces: "<name> copied to clipboard". */
+  name?: string;
+}
+
+const { code, name = 'Code' } = Astro.props;
+---
+
+<div class="code-block">
+  <pre class="code" tabindex="0"><code>{code}</code></pre>
+  <button type="button" class="btn btn-sm code-copy" data-copy data-copy-text={code} data-copy-name={name}>
+    <Icon name="copy" /><span data-copy-label>Copy</span>
+  </button>
+</div>
+
+<style>
+  .code-block {
+    position: relative;
+    min-width: 0;
+  }
+
+  .code-block .code {
+    padding-top: 52px;
+  }
+
+  .code-copy {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    min-height: 36px;
+    background: var(--surface-1);
+  }
+
+  .code-copy[data-copied='true'] {
+    border-color: var(--success);
+  }
+</style>

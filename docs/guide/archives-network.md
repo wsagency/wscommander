@@ -3,6 +3,7 @@ id: archives-network
 slug: archives-network
 helpTopicID: archivesNetwork
 order: 5
+diataxis: how-to
 category: Files & Transfers
 title: Archives & Network Servers (SMB, SFTP, FTP)
 subtitle: Inline ZIP/TAR browsing and mutation, 7z/RAR/TAR extraction, Bonjour & Keychain
@@ -32,16 +33,19 @@ keywords:
 summary: Browse and change ZIP and TAR archives like folders, pack and unpack with Option+F5 and Option+F9, and connect to SMB, AFP, NFS, WebDAV, SFTP, and FTP servers with Keychain-stored credentials.
 ---
 
-## Working Inside Archives
+## Browse and change archives
 
-Press Return on supported archives to browse their contents right inside a pane just like normal folders. Native writers support safe in-place ZIP and TAR-family updates.
+Press Return on a supported archive to open it in the pane like a folder. WS Commander writes changes to ZIP and TAR-family archives in place, so you do not unpack them first.
 
-- Press Option+F5 to Pack selected local items into the target pane and Option+F9 to Unpack selected archives.
-- Find Files (Cmd+F) can also scan inside ZIP, TAR, TAR.GZ, and 7z archives (up to 16 MiB per entry for text content).
+- Press Option+F5 to pack the selected local items into the other pane, and Option+F9 to unpack the selected archives.
+- Find Files (Cmd+F) can search inside ZIP, TAR, TAR.GZ, and 7z archives, and reads up to 16 MiB of text per entry.
 
-## Remote Connections & Network Volumes
+## Connect to servers and network volumes
 
-Connect to SMB, AFP, NFS, and WebDAV shares with File > Connect to Server… (Ctrl+K) or manage active mounts and Bonjour discovery via Network Volumes… in any pane location menu.
+Choose **File > Connect to Server…** (Ctrl+K) to mount SMB, AFP, NFS, and WebDAV shares. To see active mounts and the servers found with Bonjour, choose **Network Volumes…** from the location menu of either pane.
 
-- Use Ctrl+F for ad-hoc SFTP/FTP connections and Ctrl+N for saved profiles; credentials are stored in macOS Keychain, never workspace JSON.
-- Transfers respect SFTP posix-rename@openssh.com and server checksum extensions, warning whenever an FTP server lacks MLST/MLSD safety proof.
+- Press Ctrl+F to open a one-time SFTP or FTP connection, or Ctrl+N to connect with a saved profile.
+- Passwords are stored in the macOS Keychain, never in the workspace JSON file.
+- SFTP transfers use the `posix-rename@openssh.com` extension and the server checksum extensions when the server offers them.
+
+> **Note:** WS Commander warns you when an FTP server does not support `MLST` or `MLSD`, which it relies on to transfer files safely.
