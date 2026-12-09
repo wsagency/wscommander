@@ -366,6 +366,7 @@ enum WscommanderAppSmoke {
                         defaultLocation: .local(leftLocation)
                     )
                 }
+                try verifyUpdateRelaunchDoesNotDeadlockMainActor(appDelegate: appDelegate)
                 try verifyWorkspacePersistenceOnQuit(
                     appDelegate: appDelegate,
                     store: workspace,
@@ -13276,6 +13277,39 @@ private func runPaneRestoreEligibilitySmoke(root: URL, kept: URL) throws {
         sharedPane.tabs.activeIndex == 1 && sharedPane.navigation.location == expectedKept && !sharedPane.isListingInProgress
     }
     print("SMOKE_RESTORE_FALLBACK permission-denied=kept navigated-refresh=kept shared-tabs=fallback")
+}
+
+/// Verifies that triggering update termination from inside a `@MainActor` Swift `Task` schedules
+/// termination on `RunLoop.main` rather than blocking `DispatchQueue.main`, allowing nested
+/// `.terminateLater` `MainActor` cleanup tasks to run without deadlocking.
+@MainActor
+private func verifyUpdateRelaunchDoesNotDeadlockMainActor(appDelegate: AppDelegate) throws {
+    let originalHandler = appDelegate.terminateApplicationHandler
+    defer { appDelegate.terminateApplicationHandler = originalHandler }
+
+    var invoked = false
+    var drainedInsideHandler = false
+    appDelegate.terminateApplicationHandler = {
+        invoked = true
+        var drained = false
+        Task { @MainActor in
+            drained = true
+        }
+        let deadline = Date().addingTimeInterval(2)
+        while !drained, Date() < deadline {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+        }
+        drainedInsideHandler = drained
+    }
+
+    Task { @MainActor in
+        appDelegate.scheduleApplicationTermination()
+    }
+    try waitForSmokeCondition("Scheduled update termination did not invoke the handler.") { invoked }
+    guard drainedInsideHandler else {
+        throw smokeError("Update termination deadlocked MainActor while draining nested shutdown tasks.")
+    }
+    print("SMOKE ASSERT PASS: scheduled update termination drains MainActor tasks without deadlocking")
 }
 
 /// Verifies that the quit path writes the current workspace synchronously.

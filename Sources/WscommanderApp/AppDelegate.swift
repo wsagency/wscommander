@@ -54,6 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
     private var updateWindowController: UpdateWindowController?
     private(set) var helpWindowController: HelpWindowController?
     var externalURLOpener: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var terminateApplicationHandler: () -> Void = { NSApplication.shared.terminate(nil) }
     private var automaticUpdateCheckTask: Task<Void, Never>?
     private var pendingUpdateRelaunch: PendingUpdateRelaunch?
     var commandPaletteWindowController: CommandPaletteWindowController?
@@ -394,7 +395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         if textEditors.hasUnsavedChanges {
             textEditors.reviewUnsavedChanges { [weak self] proceed in
                 if proceed {
-                    NSApplication.shared.terminate(nil)
+                    self?.scheduleApplicationTermination()
                 } else {
                     self?.cancelPendingUpdateRelaunch()
                 }
@@ -1112,7 +1113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         controller.onRequestInstallAndRelaunch = { [weak self] pending in
             guard let self else { return }
             self.pendingUpdateRelaunch = pending
-            NSApplication.shared.terminate(nil)
+            self.scheduleApplicationTermination()
         }
         controller.onSkipVersion = { version in
             UserDefaults.standard.set(version, forKey: UpdateCheckPolicy.skippedVersionDefaultsKey)
@@ -1121,7 +1122,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTo
         return controller
     }
 
+    /// Schedules application termination on `RunLoop.main` outside any active
+    /// `DispatchQueue.main` / `@MainActor` Swift `Task` turn so `applicationShouldTerminate(_:)`'s
+    /// `.terminateLater` nested run loop can drain async `@MainActor` shutdown tasks without deadlocking.
+    func scheduleApplicationTermination() {
+        NSObject.cancelPreviousPerformRequests(
+            withTarget: self,
+            selector: #selector(performScheduledTermination),
+            object: nil
+        )
+        perform(#selector(performScheduledTermination), with: nil, afterDelay: 0, inModes: [.common])
+    }
+
+    @objc private func performScheduledTermination() {
+        terminateApplicationHandler()
+    }
+
     private func cancelPendingUpdateRelaunch() {
+        NSObject.cancelPreviousPerformRequests(
+            withTarget: self,
+            selector: #selector(performScheduledTermination),
+            object: nil
+        )
         if let pending = pendingUpdateRelaunch {
             pendingUpdateRelaunch = nil
             try? FileManager.default.removeItem(at: pending.stagingRootURL)
