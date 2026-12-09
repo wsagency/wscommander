@@ -22,7 +22,7 @@
 
 **Status:** Public Beta (`v1.0.15 Beta`) · **Website:** [wscommander.com](https://wscommander.com) · **Compare:** [Total Commander Alternatives for Mac](https://wscommander.com/compare/total-commander-alternatives-mac) · **MCP Docs:** [30-Tool MCP Setup & Security](https://wscommander.com/docs/mcp-server) · **Design System:** [design.wscommander.com](https://design.wscommander.com) · **Source & Releases:** [github.com/wsagency/wscommander](https://github.com/wsagency/wscommander) · **Issues:** [GitHub Issues](https://github.com/wsagency/wscommander/issues) · **License:** [MIT](LICENSE) (source code) · **Brand:** [Trademark Policy](TRADEMARK.md)
 
-*Developed by [Kristijan Lukačin (@klukacin)](https://github.com/klukacin) · Made with love by [WS Agency](https://ws.agency/)*
+*Developed by [Kristijan Lukačin (@klukacin)](https://github.com/klukacin) · Made with love by [WS Agency](https://ws.agency/) · [Hire us](#built-by-ws-agency--hire-us)*
 
 > [!WARNING]
 > **Public Beta — Use at Your Own Risk:** WS Commander is currently in **beta** and performs real filesystem operations (copy, move, rename, directory synchronization, archive modification, and deletion). Keep verified backups of important data before running bulk or remote transfers. Under the [MIT License](LICENSE), this software is provided **"AS IS"** without warranty of any kind — you use it strictly at your own risk.
@@ -500,10 +500,31 @@ Both the product site and its companion design system live in this repository as
 (cd design-web && npm ci && npx astro check && npm run build)      # outputs to design-web/dist/
 ```
 
+## Built by WS Agency — Hire Us
+
+<p>
+  <a href="https://ws.agency/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="marketing-web/public/brand/sign-white.svg">
+      <source media="(prefers-color-scheme: light)" srcset="marketing-web/public/brand/sign-color.svg">
+      <img src="marketing-web/public/brand/sign-color.svg" alt="WS Agency" width="140">
+    </picture>
+  </a>
+</p>
+
+WS Commander is designed, built, and maintained by **[WS Agency](https://ws.agency/)** (WEB solutions Ltd, Zagreb, Croatia). The team behind it is available for client work, engineered with the same care for speed, security, and accessibility you see in this repository:
+
+- **Custom native macOS & Swift software** — AppKit applications, Darwin-level system integration, and Developer ID signed, notarized distribution.
+- **Production AI & MCP integrations** — MCP servers, agent-facing APIs, and AI features shipped inside real products.
+- **Autonomous agent workflows** — agent architectures with guardrails, permission gating, and audit trails.
+- **High-performance engineering** — measured, benchmark-verified performance work on hot paths and developer tools.
+
+**[Start a project with WS Agency →](https://ws.agency/contact)** · [ws.agency](https://ws.agency/) · [hello@ws.agency](mailto:hello@ws.agency)
+
 ## Releases, License & Credits
 
 - **Download & Issues:** Binary universal builds (Apple Silicon + Intel, Apple Developer ID signed and notarized) and bug reports / feature requests are hosted at **[github.com/wsagency/wscommander](https://github.com/wsagency/wscommander)** ([Releases](https://github.com/wsagency/wscommander/releases) · [Issues](https://github.com/wsagency/wscommander/issues)).
 - **License:** Source code is released under the **[MIT License](LICENSE)**.
 - **Trademarks & brand assets:** The WS Commander name, the WS monogram and WS Agency logos, and all app icons are reserved and are **not** covered by the MIT License. Forks and redistributions of modified versions must use a different product name and replace the logos and app icons unless written permission is granted. See **[TRADEMARK.md](TRADEMARK.md)** and [NOTICE](NOTICE).
 - **Author:** Developed by **[Kristijan Lukačin (@klukacin)](https://github.com/klukacin)**.
-- **Agency:** Made with love by **[WS Agency](https://ws.agency/)** (WEB solutions Ltd). Need an AI project, autonomous agent architecture, or custom native macOS software? [Contact WS Agency](https://ws.agency/contact) (`hello@ws.agency`).
+- **Agency:** Made with love by **[WS Agency](https://ws.agency/)** (WEB solutions Ltd) — see [Built by WS Agency — Hire Us](#built-by-ws-agency--hire-us).
