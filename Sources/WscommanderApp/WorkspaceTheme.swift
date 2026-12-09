@@ -287,7 +287,7 @@ extension PanelSettings {
 }
 
 @MainActor
-final class WorkspaceThemeEditor: NSObject {
+final class WorkspaceThemeEditor: NSObject, NSTextFieldDelegate {
     private struct ColorControl {
         let key: WritableKeyPath<WorkspaceThemeColors, UInt32?>
         let inheritedColor: NSColor
@@ -313,6 +313,13 @@ final class WorkspaceThemeEditor: NSObject {
     var onPreviewChange: ((CustomWorkspaceTheme) -> Void)?
     var onCancelPreview: (() -> Void)?
 
+    /// Closes the shared color panel if one was ever opened, never creating it.
+    /// `close()` rather than `orderOut(_:)`, because only closing also deactivates the color well the panel was editing.
+    static func dismissSharedColorPanel() {
+        guard NSColorPanel.sharedColorPanelExists else { return }
+        NSColorPanel.shared.close()
+    }
+
     init(preset: CustomWorkspaceTheme, title: String, submit: @escaping (CustomWorkspaceTheme) -> String?) {
         id = preset.id
         savedFont = preset.fontName
@@ -321,12 +328,13 @@ final class WorkspaceThemeEditor: NSObject {
         self.submit = submit
         super.init()
         name.stringValue = preset.name
+        name.delegate = self
         font.stringValue = preset.fontName
         font.setControlAccessibility(identifier: "theme-editor-font", label: String(localized: "Font", comment: "Theme editor font label."))
-        font.onChange = { [weak self] _ in self?.emitLivePreview() }
+        font.onChange = { [weak self] _ in self?.nonColorControlChanged() }
 
         size.setControlAccessibility(identifier: "theme-editor-size", label: String(localized: "Font size", comment: "Theme editor font size label."))
-        size.onChange = { [weak self] _ in self?.emitLivePreview() }
+        size.onChange = { [weak self] _ in self?.nonColorControlChanged() }
 
         for theme in WorkspaceTheme.allCases {
             base.addItem(withTitle: theme.title)
@@ -452,6 +460,7 @@ final class WorkspaceThemeEditor: NSObject {
 
     func present(on parent: NSWindow) {
         parent.beginSheet(sheet) { [self] response in
+            Self.dismissSharedColorPanel()
             sheet.orderOut(nil)
             if response != .OK {
                 onCancelPreview?()
@@ -516,10 +525,20 @@ final class WorkspaceThemeEditor: NSObject {
 
     @objc private func refreshAndPreview() {
         refreshColors()
-        emitLivePreview()
+        nonColorControlChanged()
     }
 
     @objc private func typographyChanged() {
+        nonColorControlChanged()
+    }
+
+    func controlTextDidChange(_ notification: Notification) {
+        Self.dismissSharedColorPanel()
+    }
+
+    /// Editing anything other than a color well ends color picking, so the floating color panel does not linger.
+    private func nonColorControlChanged() {
+        Self.dismissSharedColorPanel()
         emitLivePreview()
     }
 

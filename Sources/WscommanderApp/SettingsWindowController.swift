@@ -6,7 +6,7 @@ private final class SettingsDocumentView: NSView {
 }
 
 @MainActor
-final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, NSSearchFieldDelegate, NSTabViewDelegate {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTextFieldDelegate, NSSearchFieldDelegate, NSTabViewDelegate {
     private struct SearchEntry {
         enum ActionKind {
             case checkbox(id: String)
@@ -68,6 +68,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         window.title = String(localized: "Settings", comment: "Settings window title.")
         window.minSize = NSSize(width: 700, height: 500)
         super.init(window: window)
+        window.delegate = self
         buildInterface()
         NotificationCenter.default.addObserver(self, selector: #selector(settingsDidChange(_:)),
                                                name: SettingsCoordinator.didChangeNotification, object: settings)
@@ -314,7 +315,12 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
         ordered.last?.nextKeyView = ordered.first
     }
 
+    func windowWillClose(_ notification: Notification) {
+        WorkspaceThemeEditor.dismissSharedColorPanel()
+    }
+
     func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
+        WorkspaceThemeEditor.dismissSharedColorPanel()
         if (tabViewItem?.identifier as? String) != "keyboard" {
             keyboardController.cancelRecording()
         }
@@ -358,6 +364,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     }
 
     @objc private func searchSettings(_ sender: NSSearchField) {
+        WorkspaceThemeEditor.dismissSharedColorPanel()
         let query = sender.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             searchResultsScrollView.isHidden = true
@@ -706,6 +713,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     }
 
     @objc private func chooseWorkspaceTheme(_ choice: NSPopUpButton) {
+        WorkspaceThemeEditor.dismissSharedColorPanel()
         guard let selection = choice.selectedItem?.representedObject as? WorkspaceThemeSelection else { return }
         do { try settings.updateWorkspaceThemes { $0.selectTheme(selection) } }
         catch {
@@ -903,6 +911,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     @objc private func valueChanged(_ sender: NSControl) { commit(sender) }
 
     private func commitFontName(_ fontName: String, forID id: String) {
+        WorkspaceThemeEditor.dismissSharedColorPanel()
         var updated = settings.settings
         switch id {
         case "panels.fontName":
@@ -920,6 +929,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     }
 
     private func commitFontSize(_ size: Double, forID id: String) {
+        WorkspaceThemeEditor.dismissSharedColorPanel()
         var updated = settings.settings
         switch id {
         case "panels.fontSize":
@@ -948,6 +958,7 @@ final class SettingsWindowController: NSWindowController, NSTextFieldDelegate, N
     }
 
     private func commit(_ sender: NSControl) {
+        WorkspaceThemeEditor.dismissSharedColorPanel()
         guard let id = sender.identifier?.rawValue else { return }
         var updated = settings.settings
         var changed: Set<SettingsChangedKey> = []
