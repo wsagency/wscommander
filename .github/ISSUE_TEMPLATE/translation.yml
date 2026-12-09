@@ -1,0 +1,73 @@
+name: Translation
+description: Propose or coordinate a new language, or report a problem in an existing translation
+title: "[Translation]: "
+labels: ["localization"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping localize WS Commander! Translations are contributed by pull request; [TRANSLATING.md](https://github.com/wsagency/wscommander/blob/main/TRANSLATING.md) explains the workflow. Use this form to coordinate a language before you start, or to report text that is wrong, awkward, untranslated, or cut off.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Request Type
+      options:
+        - New language (I would like to translate it)
+        - New language (request only)
+        - Continue or update an existing translation
+        - Wrong or awkward translation
+        - Untranslated (English) text
+        - Truncated or overlapping text
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: language
+    attributes:
+      label: Language & Locale Code
+      description: Language name and its macOS locale code.
+      placeholder: e.g. French (fr), Simplified Chinese (zh-Hans), Brazilian Portuguese (pt-BR)
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: For a new language, describe your plan (full or partial translation, co-translators). For a translation problem, quote the English text, the current translation, and your suggested wording.
+      placeholder: |
+        English: Move to Trash
+        Current: ...
+        Suggested: ...
+        Why: ...
+    validations:
+      required: true
+  - type: input
+    id: location
+    attributes:
+      label: Where It Appears
+      description: Optional window, menu, or dialog where the text is shown.
+      placeholder: e.g. Settings > Operations, F5 Copy dialog, Files menu
+    validations:
+      required: false
+  - type: input
+    id: version
+    attributes:
+      label: WS Commander Version & Build
+      description: Optional for new languages. Found under WS Commander > About WS Commander or via wsc --version.
+      placeholder: e.g. 1.0.15 (build 16)
+    validations:
+      required: false
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots
+      description: Optional screenshots, especially for truncated or overlapping text (please redact private paths).
+    validations:
+      required: false
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: Contribution
+      options:
+        - label: I am a native or fluent speaker of this language
+        - label: I can open a pull request for this

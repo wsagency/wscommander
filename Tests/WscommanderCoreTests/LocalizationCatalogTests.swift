@@ -3,7 +3,11 @@ import XCTest
 import WscommanderCore
 
 final class LocalizationCatalogTests: XCTestCase {
-    func testEveryCatalogEntryHasTranslatedCroatianAndMatchingFormatSpecifiers() throws {
+    /// Shipped locales must be complete and use these plural categories. Every other locale in the catalogs is a
+    /// community locale that may be partial. Keep in sync with `SHIPPED_LOCALES` in Scripts/l10n-check.py.
+    private let shippedLocales: [String: Set<String>] = ["hr": ["one", "few", "other"], "de": ["one", "other"]]
+
+    func testShippedLocalesAreCompleteAndEveryLocaleKeepsFormatSpecifiers() throws {
         for name in ["Localizable.xcstrings", "InfoPlist.xcstrings"] {
             let url = URL(fileURLWithPath: #filePath)
                 .deletingLastPathComponent()
@@ -13,16 +17,22 @@ final class LocalizationCatalogTests: XCTestCase {
             let strings = catalog["strings"] as! [String: Any]
             for (key, rawEntry) in strings {
                 let entry = rawEntry as! [String: Any]
-                let localizations = entry["localizations"] as? [String: Any]
-                let hr = try XCTUnwrap(localizations?["hr"] as? [String: Any], "Missing Croatian for \(name): \(key)")
-                try assertTranslated(hr, key: key)
-                let en = localizations?["en"] as? [String: Any]
-                let expected = en.flatMap { localizedValues($0).first }.map(formatSpecifiers) ?? formatSpecifiers(key)
-                for value in localizedValues(hr) {
-                    XCTAssertEqual(expected, formatSpecifiers(value), "Format specifiers differ for \(key)")
+                let localizations = entry["localizations"] as? [String: Any] ?? [:]
+                let countsItems = containsPluralVariation(entry) || key.contains("(s)") || key.contains("count: %")
+                for (locale, categories) in shippedLocales {
+                    let localization = try XCTUnwrap(localizations[locale] as? [String: Any], "Missing \(locale) for \(name): \(key)")
+                    try assertTranslated(localization, key: "\(locale): \(key)")
+                    if countsItems {
+                        XCTAssertTrue(hasPluralCategories(localization, required: categories), "\(locale) plural categories are incomplete for \(key)")
+                    }
                 }
-                if containsPluralVariation(entry) || key.contains("(s)") || key.contains("count: %") {
-                    XCTAssertTrue(hasPluralCategories(hr, required: ["one", "few", "other"]), "Croatian plural categories are incomplete for \(key)")
+                let en = localizations["en"] as? [String: Any]
+                let expected = en.flatMap { localizedValues($0).first }.map(formatSpecifiers) ?? formatSpecifiers(key)
+                // Community locales may translate only some keys, but every translation must keep the source arguments.
+                for (locale, localization) in localizations {
+                    for value in localizedValues(localization) {
+                        XCTAssertEqual(expected, formatSpecifiers(value), "Format specifiers differ for \(locale): \(key)")
+                    }
                 }
             }
         }
@@ -99,11 +109,11 @@ final class LocalizationCatalogTests: XCTestCase {
         }
     }
 
-    func testAppShortcutPhrasesHaveEnglishAndCroatianStrings() throws {
+    func testAppShortcutPhrasesHaveEnglishAndShippedLocaleStrings() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .appendingPathComponent("../../Sources/WscommanderApp").standardizedFileURL
         let expectedKeys: Set<String> = ["Open folder in ${applicationName}", "Get selected files from ${applicationName}"]
-        for locale in ["en", "hr"] {
+        for locale in ["en"] + shippedLocales.keys.sorted() {
             let url = root.appendingPathComponent("\(locale).lproj/AppShortcuts.strings")
             let data = try Data(contentsOf: url)
             let strings = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: String])

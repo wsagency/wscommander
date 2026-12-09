@@ -36,6 +36,7 @@ New here? Issues labeled [`good first issue`](https://github.com/wsagency/wscomm
 | Change `wscommander.com` or the design system site | [Change the websites](dev-docs/contributing-guide.md#change-the-websites) |
 | Inspect the automation socket, the audit log, or app logs | [Debugging](dev-docs/contributing-guide.md#5-debugging) |
 | Run everything before I push | [Run every check before you push](dev-docs/contributing-guide.md#6-run-every-check-before-you-push) |
+| Translate WS Commander into another language | [TRANSLATING.md](TRANSLATING.md) |
 
 Deeper background: [architecture](dev-docs/architecture.md), [automation API reference](dev-docs/automation-api.md), [decision records](dev-docs/decisions/), and the [glossary](CONTEXT.md).
 
@@ -46,7 +47,7 @@ These hold for every change. The guide explains how to check each one.
 - **Zero third-party dependencies.** No Swift packages and no new npm packages. WS Commander is pure Swift 5, AppKit, and Darwin system APIs.
 - **Core stays headless.** `Sources/WscommanderCore/` never imports `AppKit` and gets no new `String(localized:)` calls. UI belongs in `Sources/WscommanderApp/`.
 - **Reuse the existing mechanisms.** Commands go through the command registry, file changes through the operation queue, and automation through the method catalog. Do not build a parallel path.
-- **Every user-facing string is localized.** Use `String(localized:)` and add the Croatian (`hr`) translation to `Sources/WscommanderApp/Localizable.xcstrings`.
+- **Every user-facing string is localized.** Use `String(localized:)` and add both Croatian (`hr`) and German (`de`) translations to `Sources/WscommanderApp/Localizable.xcstrings` (see [TRANSLATING.md](TRANSLATING.md) and run `python3 Scripts/l10n-check.py --check --status`).
 - **Every new command is classified for automation** in `AutomationCommandPolicy`, and a default key binding must not conflict with an existing one.
 - **The agent guard copies match.** The payloads embedded in `Sources/wsc/wsc` stay byte-identical to `Scripts/agent-guard/`.
 - **Tests never touch a real home folder.** Core tests use temporary directories; the AppKit smoke runs in its own isolated home.
@@ -61,14 +62,14 @@ These hold for every change. The guide explains how to check each one.
 - [ ] For changes to `wsc`, `wsc-mcp`, or `Scripts/agent-guard/`: the tests in `Tests/wsc/` pass.
 - [ ] For changes to `marketing-web/` or `design-web/`: `npx astro check` and `npm run build` finish with zero errors, and `package.json` has no new dependencies.
 - [ ] `Sources/WscommanderCore/` is still `AppKit`-free.
-- [ ] New UI strings are localized with Croatian entries, and new controls have accessibility labels.
+- [ ] New UI strings are localized with Croatian (`hr`) and German (`de`) entries (`python3 Scripts/l10n-check.py --check`), and new controls have accessibility labels.
 - [ ] New commands and MCP tools are documented where the guide says.
 - [ ] `git status` shows only files you meant to change: no `build/`, `.wrangler/`, keys, or credentials.
 - [ ] GitHub Actions is green on the pull request.
 
 ## Questions and Security
 
-Ask questions about a change on its issue or pull request. If the guide is wrong or unclear, that is a bug: please open an issue or fix it in your PR.
+Ask questions about a change on its issue or pull request. To add or update translations, follow [TRANSLATING.md](TRANSLATING.md). If the guide is wrong or unclear, that is a bug: please open an issue or fix it in your PR.
 
 Please report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md) rather than in a public issue.
 

@@ -276,13 +276,13 @@ For bare F-keys only in WS Commander while the system is set to media keys, a ke
 
 ## Languages
 
-WS Commander ships in English and Croatian. macOS follows the system language by default; to choose a language for WS Commander only, open **System Settings → General → Language & Region → Applications**, add WS Commander, and select English or Croatian. For a one-off Croatian launch from Terminal, use:
+WS Commander ships in English, Croatian, and German. macOS follows the system language by default; to choose a language for WS Commander only, open **System Settings → General → Language & Region → Applications**, add WS Commander, and select English, Croatian, or German. For a one-off Croatian launch from Terminal, use:
 
 ```sh
 open -na "build/DerivedData/Build/Products/Debug/WS Commander.app" --args -AppleLanguages '(hr)' -AppleLocale hr_HR
 ```
 
-Strings not yet localized fall back to English.
+Strings not yet localized fall back to English. To add or improve a language, see [TRANSLATING.md](TRANSLATING.md).
 
 ## Run
 
