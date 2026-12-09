@@ -353,7 +353,7 @@ enum WscommanderAppSmoke {
             fflush(stdout)
             if smoke.succeeded, requestedPhase == nil || requestedPhase == .contextMenu {
                 try runPaneContextMenuSmoke(appDelegate: appDelegate, home: home)
-                print("SMOKE PHASE PASS: context-menu (row, marked-selection, empty-area, Brief, Copy Path, Open With)")
+                print("SMOKE PHASE PASS: context-menu (row, marked-selection, folder, mixed-selection, empty-area, Brief, Copy Path, Open With)")
             }
             if requestedPhase != .deleteNoTrash {
                 try runAccessibilityAuditSmoke(home: home, appDelegate: appDelegate)
@@ -13158,7 +13158,8 @@ private func verifyWorkspacePersistenceOnQuit(appDelegate: AppDelegate, store: W
 }
 
 /// Opens the pane context menu on real rows in Full and Brief modes, checks registry-backed items and
-/// validation, the marked-selection rule, the empty-area menu, and invokes Copy Path and Open With.
+/// validation, the marked-selection rule, the single-file, folder, and mixed-selection menus, the
+/// empty-area menu, and invokes Copy Path and Open With.
 @MainActor
 private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws {
     guard let pane = appDelegate.leftPane, let window = appDelegate.window else {
@@ -13168,6 +13169,9 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     let names = ["alpha.txt", "beta.txt", "gamma.txt"]
     for name in names { try Data(name.utf8).write(to: root.appendingPathComponent(name)) }
+    let folderName = "delta-folder"
+    try FileManager.default.createDirectory(at: root.appendingPathComponent(folderName, isDirectory: true),
+                                            withIntermediateDirectories: true)
     let previousLocation = pane.navigation.location
     let previousMode = pane.viewMode
     if previousMode != .full { pane.setViewMode(.full) }
@@ -13186,7 +13190,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     }
     try waitForSmokeCondition("Context menu smoke fixture did not list: \(tableNames()).") {
         pane.navigation.location == .local(root.standardizedFileURL) && !pane.isListingInProgress
-            && Set(names).isSubset(of: Set(tableNames()))
+            && Set(names + [folderName]).isSubset(of: Set(tableNames()))
     }
     func row(_ name: String) throws -> Int {
         guard let index = tableNames().firstIndex(of: name) else { throw smokeError("Context menu row \(name) is missing.") }
@@ -13201,6 +13205,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     }
     func commandIDs(_ menu: NSMenu) -> [String] { menu.items.compactMap { $0.representedObject as? String } }
     func item(_ id: String, in menu: NSMenu) -> NSMenuItem? { menu.items.first { ($0.representedObject as? String) == id } }
+    func hasOpenWith(_ menu: NSMenu) -> Bool { menu.items.contains { $0.identifier?.rawValue == "pane.context.openWith" } }
 
     _ = pane.selectEntries(named: ["alpha.txt", "beta.txt"])
     let betaRect = table.rect(ofRow: try row("beta.txt"))
@@ -13211,12 +13216,13 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
         throw smokeError("Right-clicking inside the marked selection changed it: \(pane.selectedEntries.map(\.name)).")
     }
     rowMenu.update()
-    let required = ["pane.open", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
-                    "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
-    guard commandIDs(rowMenu) == required else {
-        throw smokeError("The row context menu has unexpected commands: \(commandIDs(rowMenu)).")
+    // Several entries: View File, Edit, and single-item Rename give way to Batch Rename.
+    let multipleCommands = ["pane.open", "view.quickLook", "file.copy", "file.move", "file.batchRename",
+                            "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
+    guard commandIDs(rowMenu) == multipleCommands else {
+        throw smokeError("The multi-file context menu has unexpected commands: \(commandIDs(rowMenu)).")
     }
-    guard ["pane.open", "file.copy", "file.trash", "mark.copyPaths", "file.revealFinder"].allSatisfy({ item($0, in: rowMenu)?.isEnabled == true }) else {
+    guard ["pane.open", "file.copy", "file.batchRename", "file.trash", "mark.copyPaths", "file.revealFinder"].allSatisfy({ item($0, in: rowMenu)?.isEnabled == true }) else {
         throw smokeError("Row context menu items did not validate as enabled for a local selection.")
     }
     guard let openWith = rowMenu.items.first(where: { $0.identifier?.rawValue == "pane.context.openWith" }),
@@ -13255,10 +13261,72 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     }
 
     let gammaRect = table.rect(ofRow: try row("gamma.txt"))
-    _ = rightClick(table, at: NSPoint(x: gammaRect.midX, y: gammaRect.midY))
+    let fileMenu = rightClick(table, at: NSPoint(x: gammaRect.midX, y: gammaRect.midY))
     guard pane.selectedEntries.map(\.name) == ["gamma.txt"], pane.cursorEntry?.name == "gamma.txt" else {
         throw smokeError("Right-clicking an unmarked row did not move the cursor and selection to it: \(pane.selectedEntries.map(\.name)).")
     }
+    let singleFileCommands = ["pane.open", "file.inspect", "file.edit", "view.quickLook", "file.copy", "file.move", "file.rename",
+                              "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
+    guard let fileMenu, commandIDs(fileMenu) == singleFileCommands, hasOpenWith(fileMenu) else {
+        throw smokeError("The single-file context menu has unexpected items: \(fileMenu.map(commandIDs) ?? []).")
+    }
+
+    let folderRect = table.rect(ofRow: try row(folderName))
+    guard let folderMenu = rightClick(table, at: NSPoint(x: folderRect.midX, y: folderRect.midY)),
+          pane.selectedEntries.map(\.name) == [folderName] else {
+        throw smokeError("Right-clicking a folder row did not select it: \(pane.selectedEntries.map(\.name)).")
+    }
+    folderMenu.update()
+    let folderCommands = ["pane.open", "view.quickLook", "file.copy", "file.move", "file.rename",
+                          "file.trash", "archive.pack", "mark.copyPaths", "file.revealFinder", "file.createFolder"]
+    guard commandIDs(folderMenu) == folderCommands, !hasOpenWith(folderMenu),
+          item("file.rename", in: folderMenu)?.isEnabled == true else {
+        throw smokeError("The folder context menu must hide View File, Edit, and Open With: \(commandIDs(folderMenu)).")
+    }
+
+    _ = pane.selectEntries(named: ["alpha.txt", folderName])
+    let mixedRect = table.rect(ofRow: try row("alpha.txt"))
+    guard let mixedMenu = rightClick(table, at: NSPoint(x: mixedRect.midX, y: mixedRect.midY)),
+          Set(pane.selectedEntries.map(\.name)) == ["alpha.txt", folderName] else {
+        throw smokeError("Right-clicking inside a mixed selection changed it: \(pane.selectedEntries.map(\.name)).")
+    }
+    mixedMenu.update()
+    guard commandIDs(mixedMenu) == multipleCommands, !hasOpenWith(mixedMenu),
+          item("file.batchRename", in: mixedMenu)?.isEnabled == true else {
+        throw smokeError("The mixed-selection context menu must offer Batch Rename and hide View File, Edit, Open With, and Rename: \(commandIDs(mixedMenu)).")
+    }
+    // Bulk labels name the item count, and Quick Look's command is labelled by what it does for folders.
+    guard let bulkDelete = item("file.trash", in: mixedMenu)?.title, bulkDelete.contains("2"),
+          bulkDelete != item("file.trash", in: fileMenu)?.title,
+          item("archive.pack", in: mixedMenu)?.title.contains("2") == true,
+          item("mark.copyPaths", in: mixedMenu)?.title != item("mark.copyPaths", in: fileMenu)?.title,
+          item("view.quickLook", in: folderMenu)?.title != item("view.quickLook", in: fileMenu)?.title,
+          item("view.quickLook", in: mixedMenu)?.title == item("view.quickLook", in: folderMenu)?.title else {
+        throw smokeError("Selection-aware context menu titles are wrong: \(mixedMenu.items.map(\.title)).")
+    }
+    // Shortcut labels come from the active keyboard preset, exactly as the main menu shows them.
+    func mainMenuItem(_ id: String, in menu: NSMenu?) -> NSMenuItem? {
+        for candidate in menu?.items ?? [] {
+            if (candidate.representedObject as? String) == id { return candidate }
+            if let nested = mainMenuItem(id, in: candidate.submenu) { return nested }
+        }
+        return nil
+    }
+    for id in ["view.quickLook", "file.inspect", "file.edit", "file.rename", "file.trash"] {
+        guard let main = mainMenuItem(id, in: NSApp.mainMenu), let context = item(id, in: fileMenu),
+              context.keyEquivalent == main.keyEquivalent,
+              context.keyEquivalentModifierMask == main.keyEquivalentModifierMask else {
+            throw smokeError("The context menu shortcut for \(id) does not match the main menu's active binding.")
+        }
+    }
+    guard let mainBatchRename = mainMenuItem("file.batchRename", in: NSApp.mainMenu),
+          item("file.batchRename", in: mixedMenu)?.keyEquivalent == mainBatchRename.keyEquivalent,
+          item("file.batchRename", in: mixedMenu)?.keyEquivalentModifierMask == mainBatchRename.keyEquivalentModifierMask else {
+        throw smokeError("The context menu shortcut for Batch Rename does not match the main menu's active binding.")
+    }
+    print("SMOKE_CONTEXT_MENU selection-aware single-file=\(commandIDs(fileMenu).count) folder=\(commandIDs(folderMenu).count) mixed=\(commandIDs(mixedMenu).count)")
+    // Leave alpha.txt unmarked so the Brief-mode right-click below moves the selection to it.
+    _ = pane.selectEntries(named: ["gamma.txt"])
 
     guard let emptyMenu = pane.contextMenu(forRow: nil) else { throw smokeError("Empty-area context menu was not created.") }
     emptyMenu.update()
@@ -13274,7 +13342,7 @@ private func runPaneContextMenuSmoke(appDelegate: AppDelegate, home: URL) throws
     }
     try waitForSmokeCondition("The Brief collection view did not lay out its items.") {
         collection.layoutSubtreeIfNeeded()
-        return collection.numberOfItems(inSection: 0) >= names.count
+        return collection.numberOfItems(inSection: 0) >= names.count + 1
     }
     let alphaIndex = IndexPath(item: try row("alpha.txt"), section: 0)
     let alphaFrame = collection.layoutAttributesForItem(at: alphaIndex)?.frame ?? .zero

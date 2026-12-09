@@ -1371,10 +1371,10 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
             } else {
                 setCursorRow(row)
             }
-            if visibleEntries[row].name != ".." { target = .entries }
+            if visibleEntries[row].name != ".." { target = .entries(PaneContextMenuSelection(entries: selectedEntries)) }
         }
         return contextMenuController.menu(for: target, location: navigation.location, capabilities: currentCapabilities,
-                                          selectedLocalURLs: target == .entries ? localURLs(for: selectedEntries) : [],
+                                          selectedLocalURLs: target == .emptyArea ? [] : localURLs(for: selectedEntries),
                                           showsHiddenFiles: showHiddenFiles)
     }
     func focusPathField() { view.window?.makeFirstResponder(pathField); pathField.selectText(nil) }

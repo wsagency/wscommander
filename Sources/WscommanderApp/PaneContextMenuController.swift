@@ -37,7 +37,8 @@ final class PaneContextMenuController: NSObject {
             case .separator:
                 menu.addItem(.separator())
             case .command(let id):
-                let title = Self.contextTitle(for: id) ?? dispatcher.localizedTitle(for: id) ?? id.rawValue
+                let title = Self.contextTitle(for: id, PaneContextMenuLayout.title(for: id, target: target))
+                    ?? dispatcher.localizedTitle(for: id) ?? id.rawValue
                 let menuItem = NSMenuItem(title: title, action: #selector(CommandDispatcher.dispatchMenuItem(_:)),
                                           keyEquivalent: "")
                 menuItem.target = dispatcher
@@ -50,7 +51,7 @@ final class PaneContextMenuController: NSObject {
                 if id == "view.toggleHiddenFiles" { menuItem.state = showsHiddenFiles ? .on : .off }
                 menu.addItem(menuItem)
                 if id == "file.trash",
-                   target == .entries,
+                   target != .emptyArea,
                    kind == .local,
                    selectedLocalURLs.count == 1,
                    selectedLocalURLs[0].pathExtension.lowercased() == "app" {
@@ -75,15 +76,24 @@ final class PaneContextMenuController: NSObject {
         return menu
     }
 
-    /// Shorter context-menu labels for commands whose main-menu titles describe the pane relationship.
-    private static func contextTitle(for id: CommandID) -> String? {
-        switch id.rawValue {
-        case "pane.open": String(localized: "Open", comment: "Pane context menu: open the selected entry.")
-        case "file.inspect": String(localized: "View File", comment: "Pane context menu: inspect the selected file (F3).")
-        case "file.edit": String(localized: "Edit", comment: "Pane context menu: edit the selected file (F4).")
-        case "file.trash": String(localized: "Delete", comment: "Pane context menu: delete the selection (F8).")
-        case "mark.copyPaths": String(localized: "Copy Path", comment: "Pane context menu: copy full paths.")
-        case "archive.pack": String(localized: "Compress…", comment: "Pane context menu: pack the selection.")
+    /// Shorter context-menu labels for commands whose main-menu titles describe the pane relationship,
+    /// worded for the selection as `PaneContextMenuLayout.title` decides.
+    private static func contextTitle(for id: CommandID, _ variant: PaneContextMenuTitle) -> String? {
+        switch (id.rawValue, variant) {
+        case ("file.trash", .itemCount(let count)):
+            String(localized: "Delete \(count) Items", comment: "Pane context menu: delete several selected items (F8).")
+        case ("archive.pack", .itemCount(let count)):
+            String(localized: "Compress \(count) Items…", comment: "Pane context menu: pack several selected items.")
+        case ("mark.copyPaths", .itemCount):
+            String(localized: "Copy Paths", comment: "Pane context menu: copy the full paths of several selected items.")
+        case ("view.quickLook", .folderSize):
+            String(localized: "Calculate Folder Size", comment: "Pane context menu: the Quick Look command calculates sizes of selected folders.")
+        case ("pane.open", _): String(localized: "Open", comment: "Pane context menu: open the selected entry.")
+        case ("file.inspect", _): String(localized: "View File", comment: "Pane context menu: inspect the selected file (F3).")
+        case ("file.edit", _): String(localized: "Edit", comment: "Pane context menu: edit the selected file (F4).")
+        case ("file.trash", _): String(localized: "Delete", comment: "Pane context menu: delete the selection (F8).")
+        case ("mark.copyPaths", _): String(localized: "Copy Path", comment: "Pane context menu: copy full paths.")
+        case ("archive.pack", _): String(localized: "Compress…", comment: "Pane context menu: pack the selection.")
         default: nil
         }
     }
