@@ -2,15 +2,45 @@
 import Icon from './Icon.astro';
 import { site } from '../data/site';
 
-const links = [
+interface NavLink {
+  href: string;
+  label: string;
+  /** Route prefix this link owns when it is wider than `href`. */
+  match?: string;
+}
+
+const links: NavLink[] = [
   { href: '/#features', label: 'Features' },
-  { href: '/compare/total-commander-alternatives-mac', label: 'Compare' },
+  { href: '/compare/total-commander-alternatives-mac', label: 'Compare', match: '/compare' },
   { href: '/#benchmarks', label: 'Benchmarks' },
   { href: '/mcp', label: 'MCP' },
   { href: '/docs/mcp-server', label: 'MCP Docs' },
   { href: '/docs', label: 'Docs' },
   { href: '/developers', label: 'Developers' },
 ];
+
+// Routes are served without a trailing slash (`drop-trailing-slash`), but Astro builds them with one.
+const normalizePath = (path: string) => path.replace(/\/+$/, '') || '/';
+
+// In-page section links (`/#…`) own no route; the scroll-spy below handles them.
+const routeOf = (link: NavLink) => (link.href.includes('#') ? undefined : normalizePath(link.match ?? link.href));
+
+/** Most-specific route wins: `/docs/mcp-server` activates MCP Docs only, every other `/docs/*` activates Docs. */
+function isActiveNavLink(link: NavLink, currentPath: string, navLinks: NavLink[]): boolean {
+  const path = normalizePath(currentPath);
+  const best = navLinks
+    .map(routeOf)
+    .filter((route): route is string => route !== undefined && (path === route || path.startsWith(`${route}/`)))
+    .sort((a, b) => b.length - a.length)[0];
+  return best !== undefined && routeOf(link) === best;
+}
+
+const onHome = normalizePath(Astro.url.pathname) === '/';
+const navLinks = links.map((link) => ({
+  ...link,
+  current: isActiveNavLink(link, Astro.url.pathname, links) ? ('page' as const) : undefined,
+  section: onHome && link.href.startsWith('/#') ? link.href.slice(2) : undefined,
+}));
 ---
 
 <a class="skip-link" href="#main">Skip to main content</a>
@@ -25,7 +55,7 @@ const links = [
 
     <nav class="nav-links" aria-label="Primary">
       <ul>
-        {links.map((l) => <li><a href={l.href}>{l.label}</a></li>)}
+        {navLinks.map((l) => <li><a href={l.href} aria-current={l.current} data-nav-section={l.section}>{l.label}</a></li>)}
         <li>
           <a href={site.designSystem} rel="noopener">
             Design System <Icon name="external" class="ext" /><span class="sr-only">(opens design.wscommander.com)</span>
@@ -65,7 +95,7 @@ const links = [
 
   <nav id="mobile-menu" class="mobile-menu container" aria-label="Mobile" hidden data-menu>
     <ul>
-      {links.map((l) => <li><a href={l.href}>{l.label}</a></li>)}
+      {navLinks.map((l) => <li><a href={l.href} aria-current={l.current} data-nav-section={l.section}>{l.label}</a></li>)}
       <li><a href={site.designSystem} rel="noopener">Design System <span aria-hidden="true">↗</span></a></li>
       <li><a href={site.repo} rel="noopener">GitHub</a></li>
     </ul>
@@ -133,6 +163,7 @@ const links = [
 
   .nav-links a,
   .mobile-menu a {
+    position: relative;
     display: inline-flex;
     align-items: center;
     gap: 6px;
@@ -144,12 +175,61 @@ const links = [
     white-space: nowrap;
     font-size: 0.92rem;
     font-weight: 500;
+    transition:
+      background-color var(--dur-fast) var(--ease-out),
+      color var(--dur-fast) var(--ease-out),
+      box-shadow var(--dur-fast) var(--ease-out);
   }
 
   .nav-links a:hover,
   .mobile-menu a:hover {
     color: var(--text-primary);
     background: var(--surface-2);
+  }
+
+  /* Active item: `page` for the current route, `location` for the home scroll-spy. */
+  .nav-links a[aria-current],
+  .mobile-menu a[aria-current] {
+    color: var(--text-primary);
+    background: var(--surface-2);
+    box-shadow: inset 0 0 0 1px var(--border-ui);
+  }
+
+  .nav-links a[aria-current]::after,
+  .mobile-menu a[aria-current]::after {
+    content: '';
+    position: absolute;
+    left: 10px;
+    right: 10px;
+    bottom: 6px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--amber);
+  }
+
+  .mobile-menu a[aria-current]::after {
+    right: auto;
+    width: 24px;
+  }
+
+  html[data-motion='off'] .nav-links a,
+  html[data-motion='off'] .mobile-menu a {
+    transition: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .nav-links a,
+    .mobile-menu a {
+      transition: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    .nav-links a[aria-current],
+    .mobile-menu a[aria-current] {
+      outline: 2px solid Highlight;
+      outline-offset: -2px;
+    }
   }
 
   .nav-links :global(.ext) {
@@ -269,6 +349,28 @@ const links = [
         set(false);
         btn.focus();
       }
+    });
+  }
+
+  // Home scroll-spy: a section link is current while its section crosses a reading line
+  // 35% down the viewport, and clears again above it (hero) or below it.
+  const spyLinks = document.querySelectorAll<HTMLAnchorElement>('[data-nav-section]');
+  if (spyLinks.length && 'IntersectionObserver' in window) {
+    const spy = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          spyLinks.forEach((link) => {
+            if (link.dataset.navSection !== entry.target.id) return;
+            if (entry.isIntersecting) link.setAttribute('aria-current', 'location');
+            else link.removeAttribute('aria-current');
+          });
+        });
+      },
+      { rootMargin: '-35% 0px -64% 0px' },
+    );
+    new Set(Array.from(spyLinks, (link) => link.dataset.navSection)).forEach((id) => {
+      const section = id ? document.getElementById(id) : null;
+      if (section) spy.observe(section);
     });
   }
 </script>
