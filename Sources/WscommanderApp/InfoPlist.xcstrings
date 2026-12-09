@@ -1,8 +1,8 @@
 {
   "sourceLanguage" : "en",
   "strings" : {
-    "Open in WS Commander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori u WS Commanderu" } } } },
-    "Reveal in WS Commander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u WS Commanderu" } } } },
+    "Open in WS Commander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Otvori u WS Commanderu" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "In WS Commander öffnen" } } } },
+    "Reveal in WS Commander" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Prikaži u WS Commanderu" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "In WS Commander zeigen" } } } },
     "NSHumanReadableCopyright": {
       "extractionState": "manual",
       "localizations": {
@@ -16,6 +16,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "Autorsko pravo © 2026 WS Agency. Sva prava pridržana."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Copyright © 2026 WS Agency. Alle Rechte vorbehalten."
           }
         }
       }
@@ -34,6 +40,12 @@
             "state": "translated",
             "value": "Pronađite obližnje datotečne poslužitelje oglašene na lokalnoj mreži."
           }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dateiserver in der Nähe finden, die in Ihrem lokalen Netzwerk angekündigt werden."
+          }
         }
       }
     },
@@ -50,6 +62,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "WS Commander treba pristup mapama Radne površine kako biste mogli pregledavati i upravljati njihovim datotekama."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WS Commander benötigt Zugriff auf den Ordner „Schreibtisch“, damit Sie dessen Dateien durchsuchen und verwalten können."
           }
         }
       }
@@ -68,6 +86,12 @@
             "state": "translated",
             "value": "WS Commander treba pristup mapama Dokumenti kako biste mogli pregledavati i upravljati njihovim datotekama."
           }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WS Commander benötigt Zugriff auf den Ordner „Dokumente“, damit Sie dessen Dateien durchsuchen und verwalten können."
+          }
         }
       }
     },
@@ -84,6 +108,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "WS Commander treba pristup mapama Preuzimanja kako biste mogli pregledavati i upravljati njihovim datotekama."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WS Commander benötigt Zugriff auf den Ordner „Downloads“, damit Sie dessen Dateien durchsuchen und verwalten können."
           }
         }
       }
@@ -102,6 +132,12 @@
             "state": "translated",
             "value": "WS Commander treba pristup mrežnim volumenima kako biste mogli pregledavati i upravljati njihovim datotekama."
           }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WS Commander benötigt Zugriff auf Netzwerkvolumes, damit Sie deren Dateien durchsuchen und verwalten können."
+          }
         }
       }
     },
@@ -118,6 +154,12 @@
           "stringUnit": {
             "state": "translated",
             "value": "WS Commander treba pristup uklonjivim volumenima kako biste mogli pregledavati i upravljati njihovim datotekama."
+          }
+        },
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "WS Commander benötigt Zugriff auf Wechselmedien, damit Sie deren Dateien durchsuchen und verwalten können."
           }
         }
       }

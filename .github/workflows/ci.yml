@@ -53,6 +53,9 @@ jobs:
             echo "No String(localized:) calls in $core."
           fi
 
+      - name: Localization check
+        run: python3 Scripts/l10n-check.py --check --status
+
       - name: Build Core tests
         run: >
           xcodebuild build-for-testing

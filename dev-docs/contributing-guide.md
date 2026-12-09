@@ -73,7 +73,7 @@ Maintainer checkouts name the public repository `github` and also carry an inter
 | Path | What it is | The rule to keep |
 |---|---|---|
 | `Sources/WscommanderCore/` | The headless engine, built as `WscommanderCore.framework`: listings, file operations, archives, `SFTPClient` and `FTPClient`, search, checksums, the command and key-binding catalogs, the automation API and MCP server (`AutomationMethods.swift`, `AutomationDispatcher.swift`, `AutomationMCP.swift`), `HelpCatalog`. | Foundation and Darwin only. It never imports `AppKit` or `Cocoa`; CI fails the pull request if it does. |
-| `Sources/WscommanderApp/` | The AppKit application: `AppDelegate`, `CommandDispatcher` and the `*CommandRegistrar.swift` files, `PaneViewController` with its pane adapters, window controllers, `AutomationController`, `Localizable.xcstrings`. | Every user-facing string goes through `String(localized:)` and has a Croatian (`hr`) entry in the catalog. |
+| `Sources/WscommanderApp/` | The AppKit application: `AppDelegate`, `CommandDispatcher` and the `*CommandRegistrar.swift` files, `PaneViewController` with its pane adapters, window controllers, `AutomationController`, `Localizable.xcstrings`. | Every user-facing string goes through `String(localized:)` and has Croatian (`hr`) and German (`de`) entries in the catalog (see [`TRANSLATING.md`](../TRANSLATING.md)). |
 | `Sources/wsc/wsc` | The `wsc` terminal launcher, a POSIX `/bin/sh` script copied into the app bundle. It also embeds the `wsc guard` payloads. | The embedded payloads stay byte-identical to the files in `Scripts/agent-guard/`. |
 | `Sources/wsc-mcp/` | The `wsc-mcp` helper: a stdio-to-Unix-socket MCP bridge. `main.swift` only calls `AutomationBridge.run()`; the logic is in Core. | Keep it a thin entry point. |
 | `Scripts/agent-guard/` | The canonical AI agent guard templates: `force-wscommander.js`, `claude-settings.json`, `codex-wscommander.rules`, `agent-policy-snippet.md`. | Edit here first, then mirror into `Sources/wsc/wsc`. |
@@ -129,23 +129,24 @@ A command is declared once in Core and then appears in the menu, the command pal
 
 4. **Bind keys and check for conflicts.** `tc:` sets the Total Commander preset and `mac:` the macOS Standard preset; a command without `mac:` uses its `tc:` bindings in both. A new default binding must not collide with another command in the same scope or with a shortcut macOS reserves. Add an assertion with `KeyBindingAnalyzer.conflicts(in:)` for both presets; `testPermanentDeleteCommandHasPresetBindingsAndNoConflicts` in `Tests/WscommanderCoreTests/CommandSettingsTests.swift` is the pattern to copy.
 
-5. **Localize the title.** Add the title key with its Croatian translation to `Sources/WscommanderApp/Localizable.xcstrings`. The catalog keeps **one entry per line**; add yours in the same form and leave every other line alone:
+5. **Localize the title.** Add the title key with its Croatian (`hr`) and German (`de`) translations to `Sources/WscommanderApp/Localizable.xcstrings`. The catalog keeps **one entry per line**; add yours in the same form and leave every other line alone (see [`../TRANSLATING.md`](../TRANSLATING.md)):
 
    ```json
-       "My Command" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Moja naredba" } } } },
+       "My Command" : { "localizations" : { "hr" : { "stringUnit" : { "state" : "translated", "value" : "Moja naredba" } }, "de" : { "stringUnit" : { "state" : "translated", "value" : "Mein Befehl" } } } },
    ```
 
-   Edit the file as text. Saving it from Xcode's String Catalog editor rewrites all of it into multi-line JSON and makes the diff unreviewable. Check the result with `python3 -m json.tool Sources/WscommanderApp/Localizable.xcstrings >/dev/null`.
+   Edit the file as text. Saving it from Xcode's String Catalog editor rewrites all of it into multi-line JSON and makes the diff unreviewable. Check the result with `python3 Scripts/l10n-check.py --check --status`.
 
 6. **Run the tests that guard these steps** (build the bundle first, see [the Core test recipe](#write-and-run-core-unit-tests)):
 
    ```sh
+   python3 Scripts/l10n-check.py --check
    xcrun xctest \
      -XCTest WscommanderCoreTests.AutomationDispatcherTests/testCommandPolicyClassifiesEveryBuiltInCommandExactlyOnce,WscommanderCoreTests.KeyBindingTests,WscommanderCoreTests.CommandRegistryTests,WscommanderCoreTests.LocalizationCatalogTests \
      build/DerivedData/Build/Products/Debug/WscommanderCoreTests.xctest
    ```
 
-   The first test fails on a command that is unclassified or classified twice. `LocalizationCatalogTests` fails on a missing title key, a missing or untranslated Croatian entry, or format specifiers that differ between the two languages.
+   The first test fails on a command that is unclassified or classified twice. `LocalizationCatalogTests` and `l10n-check.py` fail on a missing title key, a missing or untranslated `hr`/`de` entry, or format specifiers that differ between languages.
 
 ### Add or update a local MCP tool
 
@@ -334,6 +335,6 @@ sh Tests/wsc/test-wsc.sh && sh Tests/wsc/test-wsc-mcp.sh && sh Tests/wsc/test-ws
 
 The `xcodebuild … test` line also runs the hosted UI tests in `Tests/WscommanderUITests/`, which need Xcode UI automation enabled on your Mac. Without it, run the Core suite as shown in [the Core test recipe](#write-and-run-core-unit-tests) instead.
 
-CI (`.github/workflows/ci.yml`) repeats the Core isolation check, the Core suite, the four launcher tests, and the Homebrew Cask updater test on every pull request. `.github/workflows/deploy.yml` type-checks and builds both websites. Neither runs the AppKit smoke, so say in the pull request which smoke run you did.
+CI (`.github/workflows/ci.yml`) repeats `Scripts/l10n-check.py --check`, the Core isolation check, the Core suite, the four launcher tests, and the Homebrew Cask updater test on every pull request. `.github/workflows/deploy.yml` type-checks and builds both websites. Neither runs the AppKit smoke, so say in the pull request which smoke run you did.
 
 Then go through the [pull request checklist in `CONTRIBUTING.md`](../CONTRIBUTING.md#pull-request-checklist).
