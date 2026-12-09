@@ -2,58 +2,75 @@
 
 Thank you for your interest in contributing to **WS Commander**! All issues, feature requests, and pull requests are tracked publicly on [GitHub](https://github.com/wsagency/wscommander).
 
+This page is the short version: the workflow, the rules every change must keep, and the pull request checklist. The commands and step-by-step recipes are in the **[Developer Contributor Guide](dev-docs/contributing-guide.md)**.
+
+## What You Can Contribute
+
+- **Bug fixes and features** in the macOS app (`Sources/`).
+- **Tests**: Core unit tests, AppKit smoke lanes, and the shell tests for the `wsc` launcher.
+- **CLI and MCP improvements**: the `wsc` launcher, the local automation API, and its MCP tools.
+- **Documentation and website updates**: `README.md`, `dev-docs/`, `marketing-web/`, and `design-web/`.
+
+New here? Issues labeled [`good first issue`](https://github.com/wsagency/wscommander/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22) are a good place to start.
+
 ## Workflow
 
 1. **Search existing issues** or open a new [Bug Report / Feature Request](https://github.com/wsagency/wscommander/issues/new/choose) before starting larger work so we can align on scope.
 2. **Fork or branch** from `main` using a descriptive branch name (`feat/...`, `fix/...`, `docs/...`).
-3. **Keep PRs focused** and reference the corresponding issue (`Closes #123`) using the PR template.
+3. **Build, change, and test** by following the [guide](dev-docs/contributing-guide.md). You need macOS 13.0+ and Xcode; no Apple Developer account and no third-party packages.
+4. **Commit** with an imperative subject line that says what the change does (`Add …`, `Fix …`, `Make …`).
+5. **Keep PRs focused** and reference the corresponding issue (`Closes #123`) using the PR template.
 
-## Architecture & Core Rules
+## Where to Look
 
-WS Commander is written in pure **Swift 5** and **AppKit** with **zero third-party runtime dependencies**:
+| I want to… | Read |
+|---|---|
+| Set up Xcode, build without a signing identity, and run the app | [Set up your environment](dev-docs/contributing-guide.md#1-set-up-your-environment) |
+| Understand which folder does what | [Tour of the codebase](dev-docs/contributing-guide.md#2-tour-of-the-codebase) |
+| Find the existing mechanism before adding a new one | [Reuse before you add](dev-docs/contributing-guide.md#3-reuse-before-you-add) |
+| Add a built-in command, with its shortcut and translation | [Add a built-in command](dev-docs/contributing-guide.md#add-a-built-in-command) |
+| Add or change a local MCP tool | [Add or update a local MCP tool](dev-docs/contributing-guide.md#add-or-update-a-local-mcp-tool) |
+| Write a Core test, or run one test class | [Write and run Core unit tests](dev-docs/contributing-guide.md#write-and-run-core-unit-tests) |
+| Run the AppKit smoke without touching my own settings | [Run the AppKit smoke tests safely](dev-docs/contributing-guide.md#run-the-appkit-smoke-tests-safely) |
+| Change the `wsc` launcher or the agent guard files | [Verify `wsc guard` payload parity](dev-docs/contributing-guide.md#verify-wsc-guard-payload-parity) |
+| Change `wscommander.com` or the design system site | [Change the websites](dev-docs/contributing-guide.md#change-the-websites) |
+| Inspect the automation socket, the audit log, or app logs | [Debugging](dev-docs/contributing-guide.md#5-debugging) |
+| Run everything before I push | [Run every check before you push](dev-docs/contributing-guide.md#6-run-every-check-before-you-push) |
 
-- **`Sources/WscommanderCore/` (`WscommanderCore.framework`)**
-  - Pure `Foundation` + Darwin syscalls (`getattrlistbulk`, `clonefile`, `fcopyfile`, `zlib`, `CryptoKit`, raw-byte Boyer–Moore–Horspool, `SFTPClient`, `FTPClient`).
-  - **Must remain strictly `AppKit`-free** and free of UI localization calls (`String(localized:)`).
-- **`Sources/WscommanderApp/` (`WS Commander.app`)**
-  - Native macOS (`13.0+`) dual-pane AppKit UI, keyboard routing, F3 Lister, F4 Editor, Settings, Help window, Smart App Uninstaller, Safe Cleaner, and local Automation API.
-  - All user-facing UI prose uses `String(localized:)` backed by `Sources/WscommanderApp/Localizable.xcstrings` (`en` and `hr` verified by `LocalizationCatalogTests`).
-- **`Sources/wsc/`, `Sources/wsc-mcp/`, & `Scripts/agent-guard/`**
-  - POSIX `/bin/sh` launcher (`wsc`), MCP stdio-to-Unix-socket bridge (`wsc-mcp`), and deterministic AI agent guard rules (`wsc guard`).
-  - Embedded payloads in `Sources/wsc/wsc` must stay byte-identical to `Scripts/agent-guard/` (enforced by `Tests/wsc/test-wsc-guard.sh`).
-- **`marketing-web/` & `design-web/`**
-  - Astro 5 static SSG + Cloudflare Workers (`wscommander.com` and `design.wscommander.com`), kept free of new npm dependencies.
+Deeper background: [architecture](dev-docs/architecture.md), [automation API reference](dev-docs/automation-api.md), [decision records](dev-docs/decisions/), and the [glossary](CONTEXT.md).
 
-## Building & Running Tests
+## Ground Rules
 
-```bash
-# Core + App unit tests
-xcodebuild -project Wscommander.xcodeproj -scheme Wscommander -destination 'platform=macOS' test
+These hold for every change. The guide explains how to check each one.
 
-# Headless Core unit tests only
-xcodebuild build-for-testing -project Wscommander.xcodeproj -scheme Wscommander -destination 'platform=macOS' -derivedDataPath build/DerivedData -only-testing:WscommanderCoreTests CODE_SIGNING_ALLOWED=NO
-xcrun xctest build/DerivedData/Build/Products/Debug/WscommanderCoreTests.xctest
+- **Zero third-party dependencies.** No Swift packages and no new npm packages. WS Commander is pure Swift 5, AppKit, and Darwin system APIs.
+- **Core stays headless.** `Sources/WscommanderCore/` never imports `AppKit` and gets no new `String(localized:)` calls. UI belongs in `Sources/WscommanderApp/`.
+- **Reuse the existing mechanisms.** Commands go through the command registry, file changes through the operation queue, and automation through the method catalog. Do not build a parallel path.
+- **Every user-facing string is localized.** Use `String(localized:)` and add the Croatian (`hr`) translation to `Sources/WscommanderApp/Localizable.xcstrings`.
+- **Every new command is classified for automation** in `AutomationCommandPolicy`, and a default key binding must not conflict with an existing one.
+- **The agent guard copies match.** The payloads embedded in `Sources/wsc/wsc` stay byte-identical to `Scripts/agent-guard/`.
+- **Tests never touch a real home folder.** Core tests use temporary directories; the AppKit smoke runs in its own isolated home.
+- **No secrets and no build output in Git.** Never commit signing keys, credentials, `.wrangler/` directories, or `build/` outputs.
+- **One public repository.** Pull requests target `main` of `wsagency/wscommander`. Maintainers push public commits and release tags to the `github` remote only.
 
-# AppKit smoke tests
-xcodebuild build -project Wscommander.xcodeproj -scheme WscommanderAppSmoke -destination 'platform=macOS' -derivedDataPath build/DerivedData CODE_SIGNING_ALLOWED=NO
-build/DerivedData/Build/Products/Debug/WscommanderAppSmoke all
+## Pull Request Checklist
 
-# CLI, MCP dispatcher, Agent Guard, and Direct SMB Copy tests
-sh Tests/wsc/test-wsc.sh
-sh Tests/wsc/test-wsc-mcp.sh
-sh Tests/wsc/test-wsc-guard.sh
-/usr/bin/perl Tests/wsc/test-direct-copy.pl
+- [ ] The PR does one thing, links its issue (`Closes #123`), and fills in the PR template.
+- [ ] `WscommanderCoreTests` passes locally. New Core behavior has a test.
+- [ ] For changes under `Sources/WscommanderApp/`: the AppKit smoke passes through `verify-home-safety.sh`, and the PR says which run you did.
+- [ ] For changes to `wsc`, `wsc-mcp`, or `Scripts/agent-guard/`: the tests in `Tests/wsc/` pass.
+- [ ] For changes to `marketing-web/` or `design-web/`: `npx astro check` and `npm run build` finish with zero errors, and `package.json` has no new dependencies.
+- [ ] `Sources/WscommanderCore/` is still `AppKit`-free.
+- [ ] New UI strings are localized with Croatian entries, and new controls have accessibility labels.
+- [ ] New commands and MCP tools are documented where the guide says.
+- [ ] `git status` shows only files you meant to change: no `build/`, `.wrangler/`, keys, or credentials.
+- [ ] GitHub Actions is green on the pull request.
 
-# Marketing & Design System sites
-(cd marketing-web && npm ci && npx astro check && npm run build)
-(cd design-web && npm ci && npx astro check && npm run build)
-```
+## Questions and Security
 
-## Localization & Safety Expectations
+Ask questions about a change on its issue or pull request. If the guide is wrong or unclear, that is a bug: please open an issue or fix it in your PR.
 
-- If you add a built-in command to `BuiltInCommands.definitions`, classify it explicitly in `AutomationCommandPolicy` (`Sources/WscommanderCore/AutomationMethods.swift`), add keyboard conflict checks if bound by default, and add its title key + Croatian translation to `Sources/WscommanderApp/Localizable.xcstrings`.
-- Never commit private signing keys, credentials, `.wrangler/` directories, or `build/` outputs.
-- Please report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md) rather than in a public issue.
+Please report security vulnerabilities privately as described in [SECURITY.md](SECURITY.md) rather than in a public issue.
 
 ## License
 

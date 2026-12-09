@@ -2,7 +2,7 @@
 import Base from '../layouts/Base.astro';
 import Navbar from '../components/Navbar.astro';
 import Footer from '../components/Footer.astro';
-import { wscPath } from '../data/site';
+import { site, wscPath } from '../data/site';
 ---
 
 <Base
@@ -77,6 +77,18 @@ curl -sS -X POST https://wscommander.com/ask \\
             <li><strong>llms.txt &amp; Full Reference:</strong> <a href="/llms.txt">/llms.txt</a> · <a href="/llms-full.txt">/llms-full.txt</a> · <a href="/agents.md">/agents.md</a></li>
             <li><strong>Local Desktop Bridge:</strong> <code>{wscPath} mcp</code> (<a href="/mcp">full local MCP docs</a>)</li>
           </ul>
+        </article>
+
+        <article class="card pad">
+          <h2>Contribute to WS Commander</h2>
+          <p>
+            WS Commander is developed in the open on GitHub. The{' '}
+            <a href={`${site.repo}/blob/main/dev-docs/contributing-guide.md`} rel="noopener">Developer Contributor Guide</a>{' '}
+            covers building without a signing identity, a tour of the codebase, recipes for adding commands and local
+            MCP tools, running the Core tests and the isolated AppKit smoke, and debugging the automation socket.{' '}
+            <a href={`${site.repo}/blob/main/CONTRIBUTING.md`} rel="noopener">CONTRIBUTING.md</a> has the workflow,
+            ground rules, and pull request checklist.
+          </p>
         </article>
       </div>
     </section>

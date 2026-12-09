@@ -508,6 +508,10 @@ Both the product site and its companion design system live in this repository as
 (cd design-web && npm ci && npx astro check && npm run build)      # outputs to design-web/dist/
 ```
 
+## Contributing
+
+Bug fixes, features, tests, CLI/MCP improvements, and documentation updates are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow, ground rules, and pull request checklist, then follow the [Developer Contributor Guide](dev-docs/contributing-guide.md) for local setup, the codebase tour, step-by-step recipes, and debugging.
+
 ## Built by WS Agency — Hire Us
 
 <p>
