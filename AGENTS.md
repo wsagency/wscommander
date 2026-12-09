@@ -53,6 +53,9 @@ sh Tests/wsc/test-wsc-mcp.sh
 sh Tests/wsc/test-wsc-guard.sh
 /usr/bin/perl Tests/wsc/test-direct-copy.pl
 
+# Homebrew cask (packaging/homebrew) and Scripts/update-homebrew-cask.sh
+sh Tests/packaging/test-update-homebrew-cask.sh
+
 # Marketing website (wscommander.com) & Design system website (design.wscommander.com)
 (cd marketing-web && npm ci && npx astro check && npm run build)
 (cd design-web && npm ci && npx astro check && npm run build)
@@ -86,6 +89,7 @@ sh Tests/wsc/test-wsc-guard.sh
   - Root: `README.md`, `CHANGELOG.md`, `server.json`, `plugin.json`, `skills/wscommander/SKILL.md`
   - `marketing-web/`: `src/data/site.ts`, `worker/data.ts`, `worker/index.ts`, `public/openapi.json`, `public/llms.txt`, `public/llms-full.txt`, `public/agents.md`, `public/*.md`, `public/feeds/schema.jsonl`, `public/.well-known/*`
   - `design-web/`: `src/components/Topbar.astro`, `Footer.astro`, `Hero.astro`
+  - Homebrew: `packaging/homebrew/Casks/ws-commander.rb` — run `Scripts/update-homebrew-cask.sh --version <version> --sha256 <sha256> [--dry-run]` (never edit by hand), confirm with `sh Tests/packaging/test-update-homebrew-cask.sh` (fails when the cask and `marketing-web/src/data/site.ts` disagree), then publish to `wsagency/homebrew-tap` per [`packaging/homebrew/README.md`](packaging/homebrew/README.md)
 - **Ora.ai / Agentic Web checklist:**
   - Recompute exact `sha256:` of `marketing-web/public/.well-known/agent-skills/wscommander/SKILL.md` and update `public/.well-known/agent-skills/index.json` on EVERY edit (and keep root `skills/wscommander/SKILL.md` identical).
   - Keep `public/.well-known/mcp/server-card.json` & `SERVER_CARD` `description <= 100` chars with **NO `tools[]` field**.

@@ -47,6 +47,14 @@ WS Commander is a native macOS dual-pane file manager for local APFS/HFS+ volume
    ln -sf "/Applications/WS Commander.app/Contents/Resources/bin/wsc" /usr/local/bin/wsc
    ```
 
+**Homebrew Cask (tap publication pending):** [`packaging/homebrew/Casks/ws-commander.rb`](packaging/homebrew/Casks/ws-commander.rb) installs the same notarized ZIP, checks the SHA-256 above, and links `wsc` into Homebrew's `bin`:
+
+```sh
+brew install --cask wsagency/tap/ws-commander
+```
+
+The cask is not yet published to the [`wsagency/homebrew-tap`](https://github.com/wsagency/homebrew-tap) tap; until it is, Homebrew reports it as unavailable and the manual steps above apply. The official `brew install --cask ws-commander` (from `homebrew/homebrew-cask`, without a tap) is planned and not available yet. Details: [`packaging/homebrew/README.md`](packaging/homebrew/README.md).
+
 > [!NOTE]
 > **Installation Notes**
 > - **Compatibility:** Universal Binary (`arm64` + `x86_64`) for macOS 13.0 or later, verified through macOS 27.2.
