@@ -24,12 +24,12 @@
 
 *Developed by [Kristijan Lukačin (@klukacin)](https://github.com/klukacin) · Made with love by [WS Agency](https://ws.agency/) · [Hire us](#built-by-ws-agency--hire-us)*
 
-> [!WARNING]
-> **Public Beta — Use at Your Own Risk:** WS Commander is currently in **beta** and performs real filesystem operations (copy, move, rename, directory synchronization, archive modification, and deletion). Keep verified backups of important data before running bulk or remote transfers. Under the [MIT License](LICENSE), this software is provided **"AS IS"** without warranty of any kind — you use it strictly at your own risk.
+> [!NOTE]
+> **Open-Source Public Beta — Free & Extensively Tested:** WS Commander is free (`$0`), 100% open source under the [MIT License](LICENSE) — every line of Swift & AppKit code is public and inspectable, with zero third-party dependencies. Each build is backed by **500+ hours of real-world testing** and **1,300+ automated Core, CLI, MCP, and AppKit smoke tests**. Because WS Commander is in Public Beta and performs real filesystem operations, keeping backups of irreplaceable data before major bulk or remote transfers is good practice; under the MIT License, it is provided "as is" without warranty.
 
 WS Commander is a native macOS dual-pane file manager for local APFS/HFS+ volumes, mounted network shares (SMB/AFP/NFS/WebDAV), ZIP and TAR-family archives, and remote FTP/FTPS and SFTP servers. The app is built in pure Swift and AppKit; all filesystem, queue, archive, transfer, and protocol engines live in a Foundation-only `WscommanderCore` framework with **zero third-party dependencies**. Deployment target: macOS 13.0+ (Universal Binary for Apple Silicon & Intel, verified through macOS 27.2, Apple Developer ID signed and notarized).
 
-## Installation, Notes & Warning
+## Installation & Notes
 
 1. Download **`WS-Commander-1.0.17-universal-notarized.zip`** from the [latest GitHub Release](https://github.com/wsagency/wscommander/releases/latest) (or via [wscommander.com](https://wscommander.com/#download)).
 2. Verify the SHA-256 checksum before installing:
@@ -62,9 +62,7 @@ The cask is not yet published to the [`wsagency/homebrew-tap`](https://github.co
 > - **Automation API & MCP (`wsc mcp`):** Disabled (**off**) by default. Enable read/mutate permissions explicitly in *Settings > Automation*.
 > - **Direct Copy (SMB):** Optional and opt-in; verifies SSH/SMB targets before copying directly between Macs and NAS shares.
 > - **Feedback & Bug Reports:** Report any beta regressions or feature requests on [GitHub Issues](https://github.com/wsagency/wscommander/issues).
-
-> [!WARNING]
-> **Beta Software Disclaimer:** While test suites and AppKit smokes cover core operations, this release is still a **Public Beta**. Always back up irreplaceable data before testing new features on live drives or production NAS shares, and use WS Commander at your own risk.
+> - **Public Beta & Backups:** Extensively tested across 500+ hours of real-world use and 1,300+ automated tests, with 100% open-source MIT code you can audit yourself. As good practice with any beta file manager, keep backups of irreplaceable data before major bulk or remote operations.
 
 ## Current slice
 

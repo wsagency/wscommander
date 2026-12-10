@@ -90,7 +90,7 @@ private final class OnboardingViewController: NSViewController {
         ])
 
         mainStack.addArrangedSubview(makeHeaderRow())
-        mainStack.addArrangedSubview(makeBetaWarningCard())
+        mainStack.addArrangedSubview(makeBetaStatusCard())
         mainStack.addArrangedSubview(makeFullDiskAccessCard())
         mainStack.addArrangedSubview(makeQuickTipsLabel())
         mainStack.addArrangedSubview(makeFooterRow())
@@ -150,12 +150,12 @@ private final class OnboardingViewController: NSViewController {
         titleField.textColor = .labelColor
 
         let badge = OnboardingPillView(
-            fillColor: NSColor.systemOrange.withAlphaComponent(0.16),
-            borderColor: NSColor.systemOrange.withAlphaComponent(0.45)
+            fillColor: NSColor.controlAccentColor.withAlphaComponent(0.12),
+            borderColor: NSColor.controlAccentColor.withAlphaComponent(0.35)
         )
         let subtitleField = NSTextField(labelWithString: String(localized: "Public Beta", comment: "Onboarding header beta pill label."))
         subtitleField.font = .systemFont(ofSize: 11, weight: .semibold)
-        subtitleField.textColor = .systemOrange
+        subtitleField.textColor = .controlAccentColor
         badge.addLabel(subtitleField, horizontalPadding: 8, verticalPadding: 2)
 
         let titleColumn = NSStackView(views: [titleField, badge])
@@ -170,19 +170,19 @@ private final class OnboardingViewController: NSViewController {
         return row
     }
 
-    private func makeBetaWarningCard() -> NSView {
+    private func makeBetaStatusCard() -> NSView {
         let card = OnboardingCardView(
-            fillColor: NSColor.systemOrange.withAlphaComponent(0.11),
-            borderColor: NSColor.systemOrange.withAlphaComponent(0.38)
+            fillColor: NSColor.controlAccentColor.withAlphaComponent(0.08),
+            borderColor: NSColor.controlAccentColor.withAlphaComponent(0.28)
         )
 
         let icon = NSImageView()
-        icon.image = NSImage(systemSymbolName: "exclamationmark.triangle.fill", accessibilityDescription: nil)?
+        icon.image = NSImage(systemSymbolName: "info.circle.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 15, weight: .semibold))
-        icon.contentTintColor = .systemOrange
+        icon.contentTintColor = .controlAccentColor
         icon.setContentHuggingPriority(.required, for: .horizontal)
 
-        let heading = NSTextField(labelWithString: String(localized: "Public Beta — Use at Your Own Risk", comment: "Beta warning card heading in onboarding."))
+        let heading = NSTextField(labelWithString: String(localized: "Open-Source Public Beta", comment: "Beta info card heading in onboarding."))
         heading.font = .systemFont(ofSize: 13, weight: .semibold)
         heading.textColor = .labelColor
 
@@ -191,7 +191,7 @@ private final class OnboardingViewController: NSViewController {
         headerRow.alignment = .centerY
         headerRow.spacing = 8
 
-        let body = NSTextField(wrappingLabelWithString: String(localized: "WS Commander is currently in public beta and performs real filesystem operations (copy, move, rename, sync, archive edits, and deletion). Keep verified backups of important data and use this software at your own risk.", comment: "Beta warning card explanation in onboarding."))
+        let body = NSTextField(wrappingLabelWithString: String(localized: "WS Commander is free, MIT open source (full code on GitHub), and backed by 500+ hours of testing and 1,300+ automated tests. As with any beta file manager, keep backups of irreplaceable data before large bulk or remote operations.", comment: "Beta info card explanation in onboarding."))
         body.font = .systemFont(ofSize: 12)
         body.textColor = .secondaryLabelColor
         body.maximumNumberOfLines = 0
