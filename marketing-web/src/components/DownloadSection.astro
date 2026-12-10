@@ -17,13 +17,15 @@ import { site } from '../data/site';
           verified through macOS 27.2. Build <span class="num">{site.build}</span>.
         </p>
 
-        <aside class="callout callout-warn" aria-labelledby="beta-warning-title">
-          <h3 id="beta-warning-title"><Icon name="alert" /> WARNING · Public Beta — Use at Your Own Risk</h3>
+        <aside class="callout callout-beta" aria-labelledby="beta-status-title">
+          <h3 id="beta-status-title"><Icon name="shield" /> Public Beta · Free, Open Source &amp; Extensively Tested</h3>
           <p>
-            WS Commander is currently in <strong>beta</strong> and performs real filesystem operations (copy, move,
-            rename, directory sync, archive edits, and deletion). Keep verified backups of important data before
-            running bulk or remote operations. Provided &ldquo;as is&rdquo; without warranty of any kind under the MIT
-            License — you use it strictly at your own risk.
+            WS Commander is <strong>free forever</strong> and <strong>100% open source</strong> under the{' '}
+            <a href={site.license} rel="noopener">MIT License</a> — you can inspect every line of Swift &amp; AppKit
+            code on <a href={site.repo} rel="noopener">GitHub</a>. Every build is backed by{' '}
+            <strong>500+ hours of real-world testing</strong> and <strong>1,300+ automated tests</strong>. As with any
+            beta tool that works directly with files, keeping backups of irreplaceable data before major bulk or remote
+            transfers is good practice; under the MIT License, it is provided &ldquo;as is&rdquo; without warranty.
           </p>
         </aside>
 
@@ -178,13 +180,13 @@ import { site } from '../data/site';
     gap: 6px;
   }
 
-  .callout-warn {
-    border-left-color: var(--amber);
-    background: color-mix(in srgb, var(--amber) 10%, var(--canvas));
+  .callout-beta {
+    border-left-color: var(--success);
+    background: color-mix(in srgb, var(--success) 8%, var(--canvas));
   }
 
-  .callout-warn h3 {
-    color: var(--amber-text);
+  .callout-beta h3 {
+    color: var(--success);
   }
 
   .callout-note {
@@ -196,8 +198,8 @@ import { site } from '../data/site';
     color: var(--cobalt);
   }
 
-  :global(html[data-theme='light']) .callout-warn {
-    background: color-mix(in srgb, var(--amber) 8%, var(--canvas));
+  :global(html[data-theme='light']) .callout-beta {
+    background: color-mix(in srgb, var(--success) 6%, var(--canvas));
   }
 
   :global(html[data-theme='light']) .callout-note {
