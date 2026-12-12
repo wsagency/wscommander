@@ -11,6 +11,11 @@ final class RemoteEditCoordinator {
         weak var editor: TextEditorWindowController?
         var baseline: RemoteEditSession.Version
         var latest: Data?
+        // Without a server digest, readback can verify only the handle we opened.
+        // Keep one recoverable local version even after a successful readback.
+        var readBackCopy: Data?
+        var recoveryData: Data? { latest ?? readBackCopy }
+        var remoteBackups: [String] = []
         var uploading = false
         var savedAs = false
         var quitCopy: URL?
@@ -111,17 +116,24 @@ final class RemoteEditCoordinator {
         let upload = RemoteEditUpload(session: edit.session, expected: expected, bytes: data)
         let operation = upload.operation
         app.operationPresenter.run(operation, in: app.window, notifyOnRemoval: true) { [weak self] report in
-            guard let self, !self.quitting else { return }
+            guard let self else { return }
+            if let path = upload.retainedBackup { edit.remoteBackups.append(path) }
+            guard !self.quitting else { return }
             edit.uploading = false
             switch upload.result {
             case .uploaded(let version):
                 edit.baseline = version
+                edit.readBackCopy = upload.needsLocalRecovery ? data : nil
                 if edit.latest == data { edit.latest = nil }
                 if edit.latest != nil, !edit.savedAs {
                     self.enqueue(edit, expected: version)
                     return
                 }
-                edit.editor?.window?.subtitle = String(localized: "Remote file · Uploaded")
+                if let path = upload.retainedBackup {
+                    edit.editor?.window?.subtitle = String(localized: "Uploaded · Remote backup at \(path)")
+                } else {
+                    edit.editor?.window?.subtitle = String(localized: "Remote file · Uploaded")
+                }
                 for pane in [self.app.leftPane, self.app.rightPane].compactMap({ $0 })
                     where pane.navigation.location == operation.destination && !pane.hasPendingLocationChange {
                     pane.refresh(origin: .ambient)
@@ -140,7 +152,7 @@ final class RemoteEditCoordinator {
     }
 
     private func failed(_ edit: Edit, message: String, conflict: RemoteEditSession.Version? = nil) {
-        guard let window = edit.editor?.window else { finishIfClosed(edit); return }
+        guard let window = edit.editor?.window else { finishIfClosed(edit, failure: message); return }
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = String(localized: "Remote changes not uploaded")
@@ -162,16 +174,22 @@ final class RemoteEditCoordinator {
         if let kept = session.cleanup() { app.activePane.setStatus(kept) }
     }
 
-    private func finishIfClosed(_ edit: Edit) {
+    private func backupNotice(_ edit: Edit) -> String {
+        guard !edit.remoteBackups.isEmpty else { return "" }
+        return "\n\n" + String(localized: "Backups kept on the server") + "\n" + edit.remoteBackups.joined(separator: "\n")
+    }
+
+    private func finishIfClosed(_ edit: Edit, failure: String? = nil) {
         guard edit.editor == nil, !edit.uploading, !quitting else { return }
-        if !edit.savedAs, let data = edit.latest {
+        if !edit.savedAs, let data = edit.recoveryData {
             do {
                 let copy = try edit.session.recoverOrKeepWorkingCopy(data, in: recoveryRoot)
                 if copy != edit.session.fileURL { cleanup(edit.session) }
                 let path = copy.path
                 let alert = NSAlert()
-                alert.messageText = String(localized: "Remote changes not uploaded")
-                alert.informativeText = String(localized: "Your local copy is at \(path).")
+                alert.messageText = edit.latest == nil ? String(localized: "Local copies kept") : String(localized: "Remote changes not uploaded")
+                alert.informativeText = String(localized: "Your local copy is at \(path).") + backupNotice(edit)
+                if let failure { alert.informativeText += "\n\n" + failure }
                 alert.beginSheetModal(for: app.window)
             } catch {
                 // Keep both the session and its exact saved bytes for retry, including on quit.
@@ -180,6 +198,12 @@ final class RemoteEditCoordinator {
             }
         } else {
             cleanup(edit.session)
+            if !edit.remoteBackups.isEmpty {
+                let alert = NSAlert()
+                alert.messageText = String(localized: "Backups kept on the server")
+                alert.informativeText = edit.remoteBackups.joined(separator: "\n")
+                alert.beginSheetModal(for: app.window)
+            }
         }
         edits.removeAll { $0 === edit }
     }
@@ -207,20 +231,20 @@ final class RemoteEditCoordinator {
             alert.addButton(withTitle: String(localized: "Cancel"))
             alert.addButton(withTitle: String(localized: "Keep Copies and Quit"))
             guard alert.runModal() == .alertSecondButtonReturn else { return false }
-            // Do this while shutdown can still be cancelled and all editors remain usable.
-            var copies: [(Edit, URL)] = []
-            for edit in edits where !edit.savedAs {
-                guard let data = edit.latest else { continue }
-                do { copies.append((edit, try edit.session.recoverOrKeepWorkingCopy(data, in: recoveryRoot))) }
-                catch {
-                    recoveryFailed(edit, kept: copies.compactMap { other, url in
-                        url == other.session.fileURL ? nil : url.path
-                    })
-                    return false
-                }
-            }
-            for (edit, copy) in copies { edit.quitCopy = copy }
         }
+        // Do this while shutdown can still be cancelled and all editors remain usable.
+        var copies: [(Edit, URL)] = []
+        for edit in edits where !edit.savedAs {
+            guard let data = edit.recoveryData else { continue }
+            do { copies.append((edit, try edit.session.recoverOrKeepWorkingCopy(data, in: recoveryRoot))) }
+            catch {
+                recoveryFailed(edit, kept: copies.compactMap { other, url in
+                    url == other.session.fileURL ? nil : url.path
+                })
+                return false
+            }
+        }
+        for (edit, copy) in copies { edit.quitCopy = copy }
         quitting = true
         for task in openings.values { task.cancel() }
         return true
@@ -230,7 +254,8 @@ final class RemoteEditCoordinator {
         for task in openings.values { await task.value }
         var paths: [String] = []
         for edit in edits {
-            if let copy = edit.quitCopy { paths.append(copy.path) }
+            if let copy = edit.quitCopy { paths.append(copy.path + backupNotice(edit)) }
+            else if !edit.remoteBackups.isEmpty { paths.append(backupNotice(edit)) }
             if edit.quitCopy != edit.session.fileURL { cleanup(edit.session) }
         }
         edits.removeAll()

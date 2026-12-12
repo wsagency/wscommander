@@ -635,14 +635,18 @@ final class RemoteTransferSafetyTests: XCTestCase {
     }
 
     func testRemoteEditRacesOnOpenSSH() async throws {
-        for race in EditRaceTransport.Race.allCases { try await exerciseEditRace(race, digestOnly: false) }
+        for race in EditRaceTransport.Race.allCases { try await exerciseEditRace(race, digest: false) }
     }
 
     func testRemoteEditRacesWithoutPosixRename() async throws {
-        for race in EditRaceTransport.Race.allCases { try await exerciseEditRace(race, digestOnly: true) }
+        for race in EditRaceTransport.Race.allCases { try await exerciseEditRace(race, digest: true, hidePosixRename: true) }
     }
 
-    private func exerciseEditRace(_ race: EditRaceTransport.Race, digestOnly: Bool) async throws {
+    func testRemoteEditRacesOnDigestAndPosixRename() async throws {
+        for race in EditRaceTransport.Race.allCases { try await exerciseEditRace(race, digest: true) }
+    }
+
+    private func exerciseEditRace(_ race: EditRaceTransport.Race, digest: Bool, hidePosixRename: Bool = false) async throws {
         let server = URL(fileURLWithPath: "/usr/libexec/sftp-server")
         try XCTSkipUnless(FileManager.default.isExecutableFile(atPath: server.path))
         let folder = fixture.left.appendingPathComponent(UUID().uuidString)
@@ -652,8 +656,8 @@ final class RemoteTransferSafetyTests: XCTestCase {
         try original.write(to: document)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: document.path)
         let hook = EditRaceTransport(server: server, document: document, race: race)
-        let transport: any SFTPByteTransport = digestOnly
-            ? DigestingSFTPTransport(base: hook, offering: "check-file", hidePosixRename: true) : hook
+        let transport: any SFTPByteTransport = digest
+            ? DigestingSFTPTransport(base: hook, offering: "check-file", hidePosixRename: hidePosixRename) : hook
         let client = SFTPClient(profile: profile, transport: transport)
         defer { Task { await client.disconnect() } }
         let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in client }
@@ -669,34 +673,58 @@ final class RemoteTransferSafetyTests: XCTestCase {
         await queue.waitUntilFinished(id)
         let report = await queue.snapshot().operations.first?.report
         let injected = await hook.fired
-        let label = "race=\(race), digestOnly=\(digestOnly)"
+        let label = "race=\(race), digest=\(digest), hidePosixRename=\(hidePosixRename)"
         XCTAssertEqual(injected, race != .none, label)
         XCTAssertEqual(report?.succeeded, race == .none, label)
         if race == .none {
             guard case .uploaded = upload.result else { return XCTFail(label) }
+            XCTAssertEqual(upload.needsLocalRecovery, !digest, label)
         } else {
             XCTAssertNil(upload.result, label)
             XCTAssertEqual(try Data(contentsOf: session.fileURL), mine, label)
         }
+        let remaining = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+            .filter { $0.lastPathComponent.hasPrefix(".ws-") }
+        func expectNamedBackup(_ bytes: Data) throws {
+            let backup = try XCTUnwrap(remaining.first, label)
+            XCTAssertEqual(try Data(contentsOf: backup), bytes, label)
+            guard case .failed(let reason) = report?.items.first?.outcome else { return XCTFail(label) }
+            XCTAssertTrue(reason.contains(backup.lastPathComponent), label)
+        }
+        let external = Data("external".utf8)
+        if race == .rollbackSubstitution {
+            XCTAssertFalse(FileManager.default.fileExists(atPath: document.path), label)
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("movedOriginal")), original, label)
+            try expectNamedBackup(external)
+            return
+        }
         let expected: Data
         switch race {
-        case .none, .publishedMode: expected = mine
-        case .originalSwap, .fillGap, .publishedSwap: expected = Data("external".utf8)
+        case .none, .publishedMode, .heldBackup, .backupSwap: expected = mine
+        case .originalSwap, .fillGap, .publishedSwap: expected = external
+        case .finalSwap: expected = Data("else".utf8)
         default: expected = original
         }
         XCTAssertEqual(try Data(contentsOf: document), expected, label)
         let mode = try FileManager.default.attributesOfItem(atPath: document.path)[.posixPermissions] as? NSNumber
         XCTAssertEqual(mode?.intValue, race == .publishedMode ? 0o644 : 0o600, label)
-        let remaining = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent != "document" }
         switch race {
         case .fillGap, .publishedMode, .publishedSwap:
-            let backup = try XCTUnwrap(remaining.first, label)
-            XCTAssertEqual(try Data(contentsOf: backup), original, label)
-            guard case .failed(let reason) = report?.items.first?.outcome else { return XCTFail(label) }
-            XCTAssertTrue(reason.contains(backup.lastPathComponent), label)
+            try expectNamedBackup(original)
+        case .heldBackup, .backupSwap:
+            try expectNamedBackup(external)
         case .stageSwap, .stageSwapAfterClaim:
             XCTAssertEqual(try Data(contentsOf: XCTUnwrap(remaining.first)), Data("else".utf8), label)
+        case .none, .finalSwap:
+            if digest {
+                XCTAssertNil(upload.retainedBackup, label)
+                XCTAssertTrue(remaining.isEmpty, label)
+            } else {
+                let backup = try XCTUnwrap(remaining.first, label)
+                let reported = URL(fileURLWithPath: try XCTUnwrap(upload.retainedBackup, label))
+                XCTAssertEqual(reported.resolvingSymlinksInPath(), backup.resolvingSymlinksInPath(), label)
+                XCTAssertEqual(try Data(contentsOf: backup), original, label)
+            }
         default: XCTAssertTrue(remaining.isEmpty, label)
         }
     }
@@ -1035,6 +1063,7 @@ private actor EditRaceTransport: SFTPByteTransport {
     enum Race: CaseIterable {
         case none, originalSwap, stageSwap, stageMode, stageSwapAfterClaim, stageModeAfterClaim
         case fillGap, publishedSwap, publishedMode
+        case heldBackup, backupSwap, finalSwap, rollbackSubstitution
     }
     private let base: SFTPProcessTransport
     private let document: URL
@@ -1043,6 +1072,10 @@ private actor EditRaceTransport: SFTPByteTransport {
     private var reading: String?
     private var claimed = false
     private var published = false
+    private var backup: URL?
+    private var held: FileHandle?
+    private var writeAfterReply = false
+    private var checkedBackupAfterPublication = false
     private(set) var fired = false
     nonisolated var stderrText: String { base.stderrText }
 
@@ -1054,7 +1087,17 @@ private actor EditRaceTransport: SFTPByteTransport {
 
     func start() async throws { try await base.start() }
     func close() async { await base.close() }
-    func readPacket() async throws -> SFTPPacket { try await base.readPacket() }
+    func readPacket() async throws -> SFTPPacket {
+        let reply = try await base.readPacket()
+        if writeAfterReply, reply.type == 103, let held {
+            writeAfterReply = false
+            try held.write(contentsOf: Data("external".utf8))
+            try held.synchronize()
+            try held.close()
+            fired = true
+        }
+        return reply
+    }
 
     private func replace(_ url: URL, with bytes: String) throws {
         let date = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate] as? Date) ?? Date()
@@ -1074,13 +1117,26 @@ private actor EditRaceTransport: SFTPByteTransport {
             let length = packet[9..<13].reduce(0) { ($0 << 8) | Int($1) }
             let path = String(decoding: packet[13..<(13 + length)], as: UTF8.self)
             if type == 3 {
-                if packet[16 + length] & 2 != 0 { stage = URL(fileURLWithPath: path) }
-                else { reading = path }
-            } else if path == document.path { claimed = true }
+                if packet[16 + length] & 2 != 0 {
+                    stage = URL(fileURLWithPath: path)
+                    if race == .heldBackup { held = try FileHandle(forWritingTo: document) }
+                } else { reading = path }
+            } else if path == document.path {
+                claimed = true
+                let offset = 13 + length
+                let size = packet[offset..<(offset + 4)].reduce(0) { ($0 << 8) | Int($1) }
+                let start = offset + 4
+                backup = URL(fileURLWithPath: String(decoding: packet[start..<(start + size)], as: UTF8.self))
+            }
             else if path == stage?.path {
                 if race == .fillGap { try replace(document, with: "external") }
                 published = true
             }
+        }
+        if !fired, let stage, let backup, type == 8, race == .rollbackSubstitution {
+            try FileManager.default.moveItem(at: backup, to: document.deletingLastPathComponent().appendingPathComponent("movedOriginal"))
+            try replace(backup, with: "external")
+            try widen(stage)
         }
         if !fired, let stage, type == 5, let reading, reading != stage.path {
             if reading == document.path && !claimed {
@@ -1090,6 +1146,12 @@ private actor EditRaceTransport: SFTPByteTransport {
                 case .stageMode: try widen(stage)
                 default: break
                 }
+            } else if published, let backup, reading == backup.path {
+                checkedBackupAfterPublication = true
+                if race == .heldBackup { writeAfterReply = true }
+                if race == .backupSwap { try replace(backup, with: "external") }
+            } else if checkedBackupAfterPublication, reading == document.path, race == .finalSwap {
+                try replace(document, with: "else")
             } else if claimed && !published {
                 if race == .stageSwapAfterClaim { try replace(stage, with: "else") }
                 if race == .stageModeAfterClaim { try widen(stage) }

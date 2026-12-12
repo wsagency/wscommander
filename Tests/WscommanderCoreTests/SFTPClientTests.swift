@@ -218,22 +218,27 @@ final class SFTPClientTests: XCTestCase {
         for mode in [0o600, 0o755] {
             let root = try temporaryRoot()
             defer { try? FileManager.default.removeItem(at: root) }
-            let before = root.appendingPathComponent("before")
             let destination = root.appendingPathComponent("document")
-            let saved = root.appendingPathComponent("saved")
-            try Data("original".utf8).write(to: before)
             try Data("original".utf8).write(to: destination)
             try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: destination.path)
-            try Data("mine".utf8).write(to: saved)
             let transport = EditTransport(base: try makeTransport(root: root)) { stage in
                 let attributes = try FileManager.default.attributesOfItem(atPath: stage)
                 XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, 0o600)
             }
-            let client = SFTPClient(profile: makeProfile(root: root), transport: transport)
+            let profile = makeProfile(root: root)
+            let client = SFTPClient(profile: profile, transport: transport)
             defer { Task { await client.disconnect() } }
-            _ = try await RemoteEditUpload.$replacing.withValue(before) {
-                try await client.upload(from: saved, to: destination.path, conflict: .replace)
-            }
+            let provider = RemotePaneLocationProvider(profiles: [profile]) { _ in client }
+            let location = PaneLocation.remote(profileID: profile.id, path: root.path)
+            let listing = try await provider.list(location)
+            let session = try await RemoteEditSession.open(XCTUnwrap(listing.entries.first), in: location,
+                                                           provider: provider, root: root)
+            defer { XCTAssertNil(session.cleanup()) }
+            let upload = RemoteEditUpload(session: session, expected: session.version, bytes: Data("mine".utf8))
+            let report = await PaneFileOperations(remote: provider).perform(upload.operation)
+            XCTAssertTrue(report.succeeded)
+            let backup = try XCTUnwrap(upload.retainedBackup)
+            XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: backup)), Data("original".utf8))
             let attributes = try FileManager.default.attributesOfItem(atPath: destination.path)
             XCTAssertEqual((attributes[.posixPermissions] as? NSNumber)?.intValue, mode)
             XCTAssertEqual(try Data(contentsOf: destination), Data("mine".utf8))
