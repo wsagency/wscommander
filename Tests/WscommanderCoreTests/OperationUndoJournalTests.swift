@@ -369,6 +369,152 @@ final class OperationUndoJournalTests: XCTestCase {
         }
     }
 
+    private struct ChangedClone: FileSystemCapabilities {
+        let added: Bool
+        func volumeIdentifier(for url: URL) throws -> UInt64 { try DarwinFileSystemCapabilities().volumeIdentifier(for: url) }
+
+        func cloneFile(from source: URL, to destination: URL) throws -> Bool {
+            let files = FileManager.default
+            if try !DarwinFileSystemCapabilities().cloneFile(from: source, to: destination) {
+                try files.copyItem(at: source, to: destination)
+            }
+            // Simulate a writer getting to the visible clone before the engine
+            // can enumerate it. Preserve length and mtime of an edited child.
+            let leaf = destination.appendingPathComponent(added ? "unrelated" : "a")
+            var info = stat()
+            guard added || lstat(leaf.path, &info) == 0 else { throw CocoaError(.fileReadUnknown) }
+            try Data("edited".utf8).write(to: leaf)
+            if !added {
+                var times = [info.st_atimespec, info.st_mtimespec]
+                guard utimensat(AT_FDCWD, leaf.path, &times, 0) == 0 else { throw CocoaError(.fileWriteUnknown) }
+            }
+            return true
+        }
+    }
+
+    func testDirectoryCloneDoesNotAdoptAddedOrEditedChildren() async throws {
+        let tree = try folder("source")
+        try payload.write(to: tree.appendingPathComponent("a"))
+        for added in [true, false] {
+            let destination = try folder(UUID().uuidString)
+            let service = LocalFileOperations(capabilities: ChangedClone(added: added)).withSettings(.init(cloneEnabled: true))
+            let report = await service.perform(.copy(sources: [tree], destinationDirectory: destination),
+                                               resolveConflict: { _ in .cancelRemaining }, progress: { _ in })
+            XCTAssertEqual(report.items.first?.outcome, .completed)
+            let copied = destination.appendingPathComponent("source")
+            XCTAssertEqual(try Data(contentsOf: copied.appendingPathComponent(added ? "unrelated" : "a")), Data("edited".utf8))
+            try journal.record(report)
+            XCTAssertNil(journal.latest)
+        }
+    }
+
+    func testChecksumRejectionDoesNotDiscardUnprovenCloneChildren() async throws {
+        let tree = try folder("source"), destination = try folder("dest")
+        try payload.write(to: tree.appendingPathComponent("a"))
+        let service = LocalFileOperations(capabilities: ChangedClone(added: true))
+            .withSettings(.init(verifyCopiesWithChecksum: true, cloneEnabled: true))
+        let report = await service.perform(.copy(sources: [tree], destinationDirectory: destination),
+                                           resolveConflict: { _ in .cancelRemaining }, progress: { _ in })
+        guard case .failed = report.items.first?.outcome else { return XCTFail("Expected checksum rejection.") }
+        try journal.record(report)
+        XCTAssertNil(journal.latest)
+        XCTAssertEqual(try Data(contentsOf: destination.appendingPathComponent("source/unrelated")), Data("edited".utf8))
+    }
+
+    func testLateDescendantEditRollsBackCopyUndoAndKeepsReceipt() async throws {
+        let tree = try folder("tree"), dest = try folder("to")
+        try payload.write(to: tree.appendingPathComponent("a"))
+        try payload.write(to: tree.appendingPathComponent("z"))
+        try journal.record(await run(.copy(sources: [tree], destinationDirectory: dest)))
+        let copy = try XCTUnwrap(journal.latest)
+        let leaf = dest.appendingPathComponent("tree/a")
+        let edited = Data("edited".utf8)
+        let report = await UndoReceipt.$afterValidation.withValue({ _, _ in
+            try? edited.write(to: leaf)
+        }) { await run(.undo(copy)) }
+        try journal.finish(copy, report: report)
+        XCTAssertNotEqual(report.items.first?.outcome, .completed)
+        XCTAssertEqual(try OperationUndoJournal(fileURL: fileURL).latest, copy)
+        XCTAssertEqual(try Data(contentsOf: leaf), edited)
+        XCTAssertEqual(try Data(contentsOf: tree.appendingPathComponent("a")), payload)
+    }
+
+    func testRollbackNeverOverwritesANameReusedAfterRelocation() async throws {
+        let tree = try folder("tree"), dest = try folder("to")
+        try payload.write(to: tree.appendingPathComponent("a"))
+        try journal.record(await run(.move(sources: [tree], destinationDirectory: dest)))
+        let transaction = try XCTUnwrap(journal.latest)
+        let edited = Data("edited".utf8), other = Data("unrelated".utf8)
+        let report = await UndoReceipt.$afterRelocation.withValue({ source, target in
+            try? edited.write(to: target.appendingPathComponent("a"))
+            try? other.write(to: URL(fileURLWithPath: source.path, isDirectory: false))
+        }) { await run(.undo(transaction)) }
+        try journal.finish(transaction, report: report)
+        guard case .partialOutput(let location, _) = report.items.first?.outcome else {
+            return XCTFail("Unrestored output must be reported.")
+        }
+        XCTAssertEqual(location?.path, tree.path)
+        XCTAssertEqual(try Data(contentsOf: tree.appendingPathComponent("a")), edited)
+        XCTAssertEqual(try Data(contentsOf: dest.appendingPathComponent("tree")), other)
+        XCTAssertEqual(try OperationUndoJournal(fileURL: fileURL).latest, transaction)
+    }
+
+    func testCopiedTreeSurvivesUndoOfChainsSiblingsAndCaseOnlyRenames() async throws {
+        journal = try OperationUndoJournal(fileURL: fileURL, capacity: 8)
+        for scenario in ["chain", "siblings", "case", "changed"] {
+            let tree = try folder(scenario), dest = try folder(UUID().uuidString)
+            for name in ["a", "sibling", "other"] { try payload.write(to: tree.appendingPathComponent(name)) }
+            try journal.record(await run(.copy(sources: [tree], destinationDirectory: dest)))
+            let output = dest.appendingPathComponent(scenario)
+            let pairs = scenario == "case" ? [("a", "A")] :
+                [("a", "b"), (scenario == "chain" ? "b" : "sibling", "z")]
+            for (from, to) in pairs {
+                try journal.record(await run(.rename(source: output.appendingPathComponent(from),
+                                                      destination: output.appendingPathComponent(to))))
+            }
+            for index in pairs.indices {
+                try await undo(.rename)
+                journal = try OperationUndoJournal(fileURL: fileURL)
+                if scenario == "changed", index == 0 {
+                    try Data("edited".utf8).write(to: output.appendingPathComponent("sibling"))
+                }
+            }
+            let result = try await undo(.copy, succeeds: scenario != "changed")
+            if let trash = result.items.first?.destination {
+                try files.moveItem(at: trash, to: root.appendingPathComponent(UUID().uuidString))
+            }
+            if scenario == "changed" {
+                XCTAssertEqual(try Data(contentsOf: output.appendingPathComponent("sibling")), Data("edited".utf8))
+            } else {
+                XCTAssertFalse(files.fileExists(atPath: output.path), scenario)
+            }
+        }
+    }
+
+    func testRolledBackBatchUndoCanRetryAfterRemovingCollisionAndReopening() async throws {
+        let a = try file("a"), b = try file("b")
+        let second = Data("second".utf8), unrelated = Data("unrelated".utf8)
+        try second.write(to: b)
+        let plan = BatchRenamePlan(pairs: [.init(source: a, newName: "x"), .init(source: b, newName: "y")])
+        try journal.record(BatchRenameExecutor().execute(plan))
+        let batch = try XCTUnwrap(journal.latest)
+        let report = await UndoReceipt.$afterValidation.withValue({ _, target in
+            if target.path == b.path { try? unrelated.write(to: b, options: .withoutOverwriting) }
+        }) { await run(.undo(batch)) }
+        try journal.finish(batch, report: report)
+        XCTAssertEqual(report.items.filter { $0.outcome == .completed }.count, 0)
+        XCTAssertEqual(try Data(contentsOf: b), unrelated)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("x")), payload)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("y")), second)
+        try files.removeItem(at: b)
+        journal = try OperationUndoJournal(fileURL: fileURL)
+        XCTAssertEqual(journal.latest?.count, 2)
+        try await undo(.batchRename)
+        XCTAssertEqual(try Data(contentsOf: a), payload)
+        XCTAssertEqual(try Data(contentsOf: b), second)
+        XCTAssertNil(journal.latest)
+    }
+
     func testUndoIsUserOnlyAndUnambiguousInBothPresets() throws {
         let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
         let id = CommandID("edit.undo")

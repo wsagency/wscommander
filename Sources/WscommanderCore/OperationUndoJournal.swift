@@ -62,7 +62,7 @@ public struct OperationUndoJournal {
     private static func valid(_ items: [UndoReceipt]) -> Bool {
         guard let first = items.first, items.count <= 1024 else { return false }
         return items.allSatisfy {
-            $0.kind == first.kind && $0.current.isFileURL && $0.original.isFileURL &&
+            ($0.pending?.count ?? 0) <= 64 && $0.kind == first.kind && $0.current.isFileURL && $0.original.isFileURL &&
             $0.current.path != $0.original.path && $0.current.path.hasPrefix("/") && $0.original.path.hasPrefix("/") &&
             ($0.kind == .copy ? $0.before == nil && $0.originalParent == nil :
                 $0.before?.matchesAfterRename($0.stamp) == true && $0.originalParent != nil)
@@ -105,8 +105,18 @@ public struct OperationUndoJournal {
     public mutating func finish(_ transaction: Transaction, report: FileOperationReport) throws {
         guard let index = records.firstIndex(where: { $0.id == transaction.id }) else { return }
         var updated = records
-        for result in report.items where result.outcome == .completed {
-            guard let item = updated[index].items.first(where: { $0.current == result.source }) else { continue }
+        for result in report.items {
+            guard let slot = updated[index].items.firstIndex(where: { $0.current == result.source }) else { continue }
+            let item = updated[index].items[slot]
+            guard result.outcome == .completed else {
+                // A failed staged undo can still have moved an item twice.
+                // Accept only a version traced through verified rollback steps.
+                if let change = result.rollbackChange, change.before == item.stamp,
+                   change.before.matchesAfterRename(change.after) {
+                    updated[index].items[slot].stamp = change.after
+                }
+                continue
+            }
             updated[index].items.removeAll { $0.current == item.current }
             // Our own inverse rename advances ctime. Rebase an earlier receipt only
             // when the next operation started with exactly that recorded version.
@@ -122,6 +132,7 @@ public struct OperationUndoJournal {
                             updated[previous].items[i].stamp = restored
                         } else if older.kind == .copy, let change = result.ancestorChanges[older.current], older.stamp == change.before {
                             updated[previous].items[i].stamp = change.after
+                            updated[previous].items[i].pending = change.pending
                         }
                     }
                 }
@@ -152,6 +163,15 @@ struct UndoReceipt: Codable, Equatable, Sendable {
     let before: Stamp?
     var stamp: Stamp
     var folderChange: Change?
+    // While other child names are still outstanding, keep only the proven
+    // transitions. They never authorize a removal by themselves.
+    var pending: [String: Change]?
+
+    struct AncestorUpdate: Equatable, Sendable {
+        let before: Stamp
+        let after: Stamp
+        let pending: [String: Change]?
+    }
 
     struct Change: Codable, Equatable, Sendable {
         let before: Stamp
@@ -225,6 +245,59 @@ struct UndoReceipt: Codable, Equatable, Sendable {
         }
     }
 
+    /// A clone is created in one syscall. A listing taken afterwards cannot
+    /// establish which files that call made. Hash the source before cloning,
+    /// then fingerprint the same entries used to issue the output receipt.
+    final class CloneDigest {
+        private var hash = SHA256()
+        private var remaining: off_t = 64 * 1024 * 1024
+        private let buffer = UnsafeMutableRawPointer.allocate(byteCount: 128 * 1024, alignment: 16)
+        deinit { buffer.deallocate() }
+
+        static func source(_ url: URL, expected: stat) -> Data? {
+            let digest = CloneDigest()
+            guard let root = Stamp.read(url, collecting: digest), root.shallow == Stamp(expected) else { return nil }
+            return digest.finish()
+        }
+
+        func include(_ entry: stat, name: String, depth: Int, in directory: Int32) -> Bool {
+            let type = entry.st_mode & S_IFMT
+            guard !Task.isCancelled, type == S_IFREG || type == S_IFDIR || type == S_IFLNK else { return false }
+            // APFS changes a cloned directory's mtime as it populates it.
+            // Its actual times remain part of the persisted destination stamp.
+            let header = [Int64(depth), Int64(name.utf8.count), Int64(entry.st_mode),
+                          type == S_IFDIR ? 0 : entry.st_size,
+                          type == S_IFDIR ? 0 : Int64(entry.st_mtimespec.tv_sec),
+                          type == S_IFDIR ? 0 : Int64(entry.st_mtimespec.tv_nsec)]
+            header.withUnsafeBytes { hash.update(bufferPointer: $0) }
+            hash.update(data: Data(name.utf8))
+            if type == S_IFDIR { return true }
+            guard entry.st_size >= 0, entry.st_size <= remaining else { return false }
+            remaining -= entry.st_size
+            if type == S_IFLNK {
+                let length = readlinkat(directory, name, buffer.assumingMemoryBound(to: CChar.self), 128 * 1024)
+                guard length >= 0, length == entry.st_size else { return false }
+                hash.update(bufferPointer: .init(start: buffer, count: length))
+                return true
+            }
+            let file = openat(directory, name, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+            guard file >= 0 else { return false }
+            defer { close(file) }
+            var info = stat()
+            guard fstat(file, &info) == 0, Stamp(info) == Stamp(entry) else { return false }
+            var offset: off_t = 0
+            while offset < entry.st_size {
+                let count = min(128 * 1024, Int(entry.st_size - offset))
+                guard !Task.isCancelled, pread(file, buffer, count, offset) == count else { return false }
+                hash.update(bufferPointer: .init(start: buffer, count: count))
+                offset += off_t(count)
+            }
+            return fstat(file, &info) == 0 && Stamp(info) == Stamp(entry)
+        }
+
+        func finish() -> Data { Data(hash.finalize()) }
+    }
+
     struct Stamp: Codable, Equatable, Sendable {
         let identity: Identity
         let mode: mode_t
@@ -261,17 +334,17 @@ struct UndoReceipt: Codable, Equatable, Sendable {
 
         static func read(_ url: URL, in directory: Int32 = AT_FDCWD,
                          created: StagedEntry.Manifest? = nil, versions: CopyVersions? = nil,
-                         proving proof: AncestorProof? = nil) -> Self? {
+                         proving proof: AncestorProof? = nil, collecting digest: CloneDigest? = nil) -> Self? {
             var info = stat()
             let name = directory == AT_FDCWD ? url.path : url.lastPathComponent
             guard fstatat(directory, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
                   versions?.matches(info) != false else { return nil }
-            if info.st_mode & S_IFMT != S_IFDIR { return proof == nil ? Self(info) : nil }
-            // Hash metadata, never file contents. A directory mtime alone does not
+            if info.st_mode & S_IFMT != S_IFDIR { return proof == nil && digest == nil ? Self(info) : nil }
+            // The persistent stamp hashes metadata. A directory mtime alone does not
             // detect a write to an existing descendant. Fail closed on large trees.
             var hash = SHA256()
             var prior = SHA256()
-            var foundLeaf = false
+            var substitutions = 0
             var remaining = 4096
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
@@ -288,18 +361,18 @@ struct UndoReceipt: Codable, Equatable, Sendable {
                     var entry = stat()
                     guard fstatat(folder, child, &entry, AT_SYMLINK_NOFOLLOW) == 0, entry.st_dev == info.st_dev,
                           created?.contains(StagedEntry.Identity(entry)) != false, versions?.matches(entry) != false,
+                          digest?.include(entry, name: child, depth: depth, in: folder) != false,
                           let bytes = try? encoder.encode(Self(entry)) else { return false }
                     hash.update(data: Data(child.utf8))
                     hash.update(data: bytes)
                     let childPath = proof == nil ? "" : path + "/" + child
                     if let proof {
                         var old = bytes
-                        if childPath == proof.leafPath || childPath == proof.folderPath {
-                            let change = childPath == proof.leafPath ? proof.leaf : proof.folder
+                        if let change = proof.changes[childPath] {
                             guard Self(entry) == change.after.shallow,
                                   let original = try? encoder.encode(change.before.shallow) else { return false }
                             old = original
-                            if childPath == proof.leafPath { foundLeaf = true }
+                            substitutions += 1
                         }
                         prior.update(data: Data(child.utf8))
                         prior.update(data: old)
@@ -312,12 +385,15 @@ struct UndoReceipt: Codable, Equatable, Sendable {
             }
             guard visit(directory, name, info, depth: 0, path: url.path) else { return nil }
             if let proof {
-                // Reconstruct the prior snapshot, substituting only the two
-                // versions changed by the forward and inverse renames. Every
-                // sibling and all other directory metadata must still match.
-                let direct = url.path == proof.folderPath
-                guard foundLeaf, !direct || Self(info) == proof.folder.after,
-                      (direct ? proof.folder.before : Self(info)) == proof.ancestor.shallow,
+                // Reconstruct every byte of the original metadata snapshot.
+                // Unrelated entries must match without any substitutions.
+                var root = Self(info)
+                if let change = proof.changes[url.path] {
+                    guard root == change.after else { return nil }
+                    root = change.before
+                    substitutions += 1
+                }
+                guard substitutions == proof.changes.count, root == proof.ancestor.shallow,
                       Data(prior.finalize()) == proof.ancestor.tree else { return nil }
             }
             return Self(info, tree: Data(hash.finalize()))
@@ -326,10 +402,36 @@ struct UndoReceipt: Codable, Equatable, Sendable {
 
     struct AncestorProof {
         let ancestor: Stamp
-        let leafPath: String
-        let folderPath: String
-        let leaf: Change
-        let folder: Change
+        let changes: [String: Change]
+    }
+
+    /// Compose inverse renames in reverse order. A sibling may still have its
+    /// new name, so publish a new stamp only once the entire old tree matches.
+    func reconcile(_ item: UndoReceipt, restored: Stamp, inverse: Change) -> AncestorUpdate? {
+        guard kind == .copy, stamp.tree != nil, let forward = item.folderChange,
+              let original = item.before else { return nil }
+        func path(_ url: URL) -> String { "/" + url.path.split(separator: "/").joined(separator: "/") }
+        let leaf = path(item.original)
+        guard leaf.hasPrefix(current.path + "/") else { return nil }
+        let folder = (leaf as NSString).deletingLastPathComponent
+        var changes = pending ?? [:]
+        if let prior = changes[folder] {
+            guard prior.before == forward.after, prior.after == inverse.before else { return nil }
+        } else if forward.after != inverse.before {
+            return nil
+        }
+        // In a→b→c, the verified c→b transition has already advanced b's
+        // receipt. The next inverse replaces that intermediate name with a.
+        if let prior = changes.removeValue(forKey: path(item.current)), prior.after != item.stamp { return nil }
+        guard changes[leaf] == nil else { return nil }
+        changes[leaf] = Change(before: original, after: restored)
+        changes[folder] = Change(before: forward.before, after: inverse.after)
+        guard changes.count <= 64 else { return nil }
+        let proof = AncestorProof(ancestor: stamp, changes: changes)
+        if let new = Stamp.read(current, proving: proof) {
+            return AncestorUpdate(before: stamp, after: new, pending: nil)
+        }
+        return AncestorUpdate(before: stamp, after: stamp, pending: changes)
     }
 
     /// Capture the source before it goes away. Do not follow a link at the leaf.
@@ -348,9 +450,11 @@ struct UndoReceipt: Codable, Equatable, Sendable {
 
     static func capture(_ kind: OperationUndoJournal.Kind, from original: URL, to current: URL,
                         expected: StagedEntry.Identity?, source: Source? = nil, created: StagedEntry.Manifest? = nil,
-                        versions: CopyVersions? = nil) -> Self? {
+                        versions: CopyVersions? = nil, cloneSource: Data? = nil) -> Self? {
+        let digest = cloneSource.map { _ in CloneDigest() }
         guard let expected, original.path != current.path, let parent = Identity.parent(of: current),
-              let stamp = Stamp.read(current, created: created, versions: versions),
+              let stamp = Stamp.read(current, created: created, versions: versions, collecting: digest),
+              digest?.finish() == cloneSource,
               stamp.identity.device == expected.device, stamp.identity.inode == expected.inode,
               kind == .copy || source?.stamp.matchesAfterRename(stamp) == true else { return nil }
         var receipt = Self(kind: kind, original: original, current: current, parent: parent,
@@ -365,16 +469,22 @@ struct UndoReceipt: Codable, Equatable, Sendable {
         guard Stamp.read(current) == stamp, Identity.parent(of: current) == parent,
               kind == .copy || (originalParent != nil && Identity.parent(of: original) == originalParent) else { return false }
         var info = stat()
-        return lstat(current.path, &info) == 0 && Stamp(info, tree: stamp.tree) == stamp
+        return lstat(current.path, &info) == 0 && Stamp(info) == stamp.shallow
     }
 
     // Test seam at the boundary between the potentially long tree walk and
     // the final checks. Both parent descriptors are already held here.
     @TaskLocal static var afterValidation: (@Sendable (URL, URL) -> Void)?
 
+    @TaskLocal static var afterRelocation: (@Sendable (URL, URL) -> Void)?
+
+    struct Unrestored: Error {
+        let location: URL
+    }
+
     struct RenameResult {
         let destination: URL
-        let restored: Stamp?
+        let restored: Stamp
         let folder: Change?
     }
 
@@ -402,13 +512,26 @@ struct UndoReceipt: Codable, Equatable, Sendable {
         try ProtectedLocations().validate(source)
         guard Identity.parent(of: source) == parent, Identity.parent(of: destination) == targetParent,
               fstat(from, &fromInfo) == 0, fstatat(from, source.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) == 0,
-              Stamp(entry, tree: expected.tree) == expected else { throw CocoaError(.fileReadUnknown) }
+              Stamp(entry) == expected.shallow else { throw CocoaError(.fileReadUnknown) }
         guard renameatx_np(from, source.lastPathComponent, to, destination.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else {
             throw CorePOSIXError(code: errno, path: destination.path)
         }
         let folder = parent == targetParent && fstat(to, &toInfo) == 0
             ? Change(before: Stamp(fromInfo), after: Stamp(toInfo)) : nil
-        let restored = Stamp.read(destination, in: to).flatMap { expected.matchesAfterRename($0) ? $0 : nil }
+        afterRelocation?(source, destination)
+        // The first leaf may have changed while we scanned its siblings.
+        // Verify the entire relocated tree, including its new name, before
+        // consuming the undo. Never roll a replacement or overwrite a collision.
+        guard let restored = Stamp.read(destination, in: to), expected.matchesAfterRename(restored),
+              fstatat(to, destination.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+              Stamp(entry) == restored.shallow, Identity.parent(of: destination) == targetParent else {
+            guard fstatat(to, destination.lastPathComponent, &entry, AT_SYMLINK_NOFOLLOW) == 0,
+                  Identity(entry) == expected.identity,
+                  renameatx_np(to, destination.lastPathComponent, from, source.lastPathComponent, UInt32(RENAME_EXCL)) == 0 else {
+                throw Unrestored(location: destination)
+            }
+            throw CocoaError(.fileReadUnknown)
+        }
         return RenameResult(destination: destination, restored: restored, folder: folder)
     }
 
@@ -445,8 +568,13 @@ extension OperationUndoJournal.Transaction {
         var results: [FileOperationItemResult] = []
 
         func failure(_ item: UndoReceipt, _ error: Error) -> FileOperationReport {
-            results.append(.init(source: item.current, destination: kind == .copy ? nil : item.original,
-                                 outcome: .failed(error.localizedDescription)))
+            if let partial = error as? UndoReceipt.Unrestored {
+                results.append(.init(source: item.current, destination: partial.location,
+                                     outcome: .partialOutput(partial.location, CocoaError(.fileWriteUnknown).localizedDescription)))
+            } else {
+                results.append(.init(source: item.current, destination: kind == .copy ? nil : item.original,
+                                     outcome: .failed(error.localizedDescription)))
+            }
             return FileOperationReport(items: results, wasCancelled: false)
         }
         // Check the whole selection before changing its first item, then check each
@@ -464,13 +592,43 @@ extension OperationUndoJournal.Transaction {
             }
         }
 
+        func completed(_ item: UndoReceipt, _ inverse: UndoReceipt.RenameResult) -> FileOperationItemResult {
+            var result = FileOperationItemResult(source: item.current, destination: inverse.destination, outcome: .completed)
+            guard item.before != nil else { return result }
+            result.restoredStamp = inverse.restored
+            if let folder = inverse.folder {
+                for record in snapshot[..<position] {
+                    for older in record.items {
+                        if let update = older.reconcile(item, restored: inverse.restored, inverse: folder) {
+                            result.ancestorChanges[older.current] = update
+                        }
+                    }
+                }
+            }
+            return result
+        }
+
         if staged {
             let plan = BatchRenamePlan(pairs: items.map { BatchRenamePair(source: $0.current, destination: $0.original) })
-            let executor = BatchRenameExecutor(fileSystem: CheckedRenameFileSystem(items))
-            let report = executor.execute(plan)
+            let checked = CheckedRenameFileSystem(items)
+            let report = BatchRenameExecutor(fileSystem: checked).execute(plan)
             var renamed = report.items
-            for index in renamed.indices where renamed[index].outcome == .completed {
-                renamed[index].restoredStamp = UndoReceipt.Stamp.read(items[index].original)
+            for index in renamed.indices {
+                let item = items[index]
+                if let partial = checked.unrestored(for: item) {
+                    renamed[index] = .init(source: item.current, destination: partial,
+                                           outcome: .partialOutput(partial, CocoaError(.fileWriteUnknown).localizedDescription))
+                } else if renamed[index].outcome == .completed {
+                    guard let version = checked.verifiedVersion(at: item.original, matching: item.stamp) else {
+                        renamed[index] = .init(source: item.current, destination: item.original,
+                                               outcome: .partialOutput(item.original, CocoaError(.fileReadUnknown).localizedDescription))
+                        continue
+                    }
+                    renamed[index] = completed(item, .init(destination: item.original, restored: version,
+                                                           folder: count == 1 ? checked.folderChange : nil))
+                } else if let version = checked.verifiedVersion(at: item.current, matching: item.stamp), version != item.stamp {
+                    renamed[index].rollbackChange = .init(before: item.stamp, after: version)
+                }
             }
             return FileOperationReport(items: renamed, wasCancelled: report.wasCancelled)
         }
@@ -481,30 +639,10 @@ extension OperationUndoJournal.Transaction {
             if Task.isCancelled { return FileOperationReport(items: results, wasCancelled: true) }
             do {
                 let inverse = try item.reverse()
-                var result = FileOperationItemResult(source: item.current, destination: inverse.destination, outcome: .completed)
-                if let restored = inverse.restored, let before = item.before {
-                    result.restoredStamp = restored
-                    for next in items.indices where next > index && items[next].stamp == item.stamp {
-                        items[next].stamp = restored
-                    }
-                    if let forward = item.folderChange, let back = inverse.folder, forward.after == back.before {
-                        // URL construction can leave repeated separators. Compare
-                        // components without resolving links or traversing "..".
-                        let leafPath = "/" + item.original.path.split(separator: "/").joined(separator: "/")
-                        for older in snapshot[..<position].flatMap(\.items) where older.kind == .copy && older.stamp.tree != nil &&
-                            leafPath.hasPrefix(older.current.path + "/") {
-                            let proof = UndoReceipt.AncestorProof(
-                                ancestor: older.stamp, leafPath: leafPath,
-                                folderPath: (leafPath as NSString).deletingLastPathComponent,
-                                leaf: .init(before: before, after: restored),
-                                folder: .init(before: forward.before, after: back.after))
-                            if let new = UndoReceipt.Stamp.read(older.current, proving: proof) {
-                                result.ancestorChanges[older.current] = .init(before: older.stamp, after: new)
-                            }
-                        }
-                    }
+                for next in items.indices where next > index && items[next].stamp == item.stamp {
+                    items[next].stamp = inverse.restored
                 }
-                results.append(result)
+                results.append(completed(item, inverse))
             } catch { return failure(item, error) }
         }
         progress(.init(completedItems: count, totalItems: count, currentPath: nil, bytesCopied: 0))
@@ -519,6 +657,29 @@ private final class CheckedRenameFileSystem: BatchRenameFileSystem, @unchecked S
     private let lock = NSLock()
     private var expected: [String: UndoReceipt.Stamp] = [:]
     private let parent: UndoReceipt.Identity
+    private var partial: [(UndoReceipt.Identity, URL)] = []
+    private var firstFolder: UndoReceipt.Stamp?
+    private var lastFolder: UndoReceipt.Stamp?
+    private var continuous = true
+
+    var folderChange: UndoReceipt.Change? {
+        lock.withLock {
+            guard continuous, let firstFolder, let lastFolder else { return nil }
+            return .init(before: firstFolder, after: lastFolder)
+        }
+    }
+
+    func unrestored(for item: UndoReceipt) -> URL? {
+        lock.withLock { partial.first { $0.0 == item.stamp.identity }?.1 }
+    }
+
+    func verifiedVersion(at url: URL, matching original: UndoReceipt.Stamp) -> UndoReceipt.Stamp? {
+        lock.withLock {
+            guard let stamp = expected[url.path], original.matchesAfterRename(stamp),
+                  UndoReceipt.Identity.parent(of: url) == parent, UndoReceipt.Stamp.read(url) == stamp else { return nil }
+            return stamp
+        }
+    }
 
     init(_ items: [UndoReceipt]) {
         parent = items[0].parent
@@ -532,12 +693,21 @@ private final class CheckedRenameFileSystem: BatchRenameFileSystem, @unchecked S
     func renameExclusively(_ source: URL, to destination: URL) throws {
         try lock.withLock {
             guard let stamp = expected[source.path] else { throw CocoaError(.fileReadUnknown) }
-            let moved = try UndoReceipt.rename(source, parent: parent, expected: stamp, to: destination, targetParent: parent)
-            expected[source.path] = nil
-            if let next = moved.restored {
-                for (path, value) in expected where value == stamp { expected[path] = next }
-                expected[destination.path] = next
+            let moved: UndoReceipt.RenameResult
+            do {
+                moved = try UndoReceipt.rename(source, parent: parent, expected: stamp, to: destination, targetParent: parent)
+            } catch let error as UndoReceipt.Unrestored {
+                partial.append((stamp.identity, error.location))
+                throw error
             }
+            if let folder = moved.folder {
+                if let lastFolder, lastFolder != folder.before { continuous = false }
+                firstFolder = firstFolder ?? folder.before
+                lastFolder = folder.after
+            } else { continuous = false }
+            expected[source.path] = nil
+            for (path, value) in expected where value == stamp { expected[path] = moved.restored }
+            expected[destination.path] = moved.restored
         }
     }
 }

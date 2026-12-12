@@ -420,7 +420,8 @@ public struct FileOperationItemResult: Sendable, Equatable {
     public let outcome: FileOperationOutcome
     var undoReceipt: UndoReceipt?
     var restoredStamp: UndoReceipt.Stamp?
-    var ancestorChanges: [URL: UndoReceipt.Change] = [:]
+    var rollbackChange: UndoReceipt.Change?
+    var ancestorChanges: [URL: UndoReceipt.AncestorUpdate] = [:]
 
     public init(source: URL?, destination: URL?, outcome: FileOperationOutcome) {
         self.source = source
@@ -1016,11 +1017,15 @@ public struct LocalFileOperations: FileOperations {
                     let isDirectory = rootInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
                     let sourceIsUbiquitous = isUbiquitousSource(source)
                     var usedDirectoryClone = false
+                    var cloneSource: Data?
                     if isDirectory {
                         let sourceVolume = try capabilities.volumeIdentifier(for: source)
                         let destinationVolume = try capabilities.volumeIdentifier(for: output.deletingLastPathComponent())
                         if sourceVolume == destinationVolume && !sourceIsUbiquitous {
                             try Task.checkCancellation()
+                            if operationSettings.cloneEnabled, streamingBuffer.undoVersions != nil {
+                                cloneSource = UndoReceipt.CloneDigest.source(source, expected: rootInfo)
+                            }
                             usedDirectoryClone = operationSettings.cloneEnabled
                                 ? try cloneDirectoryRoot(source, expected: rootInfo, to: output, created: created,
                                                          contents: streamingBuffer.contents)
@@ -1035,23 +1040,28 @@ public struct LocalFileOperations: FileOperations {
                             streamingBuffer.cancellation.cancel()
                         }
                     }
-                    if replacementDestination == nil, let versions = streamingBuffer.undoVersions {
+                    if replacementDestination == nil, let versions = streamingBuffer.undoVersions,
+                       !usedDirectoryClone || cloneSource != nil {
                         undoReceipt = .capture(.copy, from: source, to: output, expected: created.identity,
                                                created: streamingBuffer.contents,
-                                               versions: usedDirectoryClone ? nil : versions)
+                                               versions: usedDirectoryClone ? nil : versions,
+                                               cloneSource: usedDirectoryClone ? cloneSource : nil)
                     }
                     if !usedDirectoryClone { transfer?.flush() }
                     if operationSettings.verifyCopiesWithChecksum {
+                        // A post-clone listing cannot authorize recursive removal
+                        // of a visible tree after a mismatch. Preserve it for review.
+                        let discardIdentity = usedDirectoryClone && replacementDestination == nil ? nil : created.identity
                         do {
                             guard try copiedContentMatches(source, output) else {
                                 transfer?.restoreCompletedBytes(0)
                                 return FileOperationItemResult(source: source, destination: destination,
-                                                              outcome: .failed(afterDiscarding(output, created.identity, streamingBuffer.contents, String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure."))))
+                                                              outcome: .failed(afterDiscarding(output, discardIdentity, streamingBuffer.contents, String(localized: "SHA-256 verification failed; the destination was not accepted.", bundle: .main, comment: "File operation item failure."))))
                             }
                         } catch {
                             transfer?.restoreCompletedBytes(0)
                             return FileOperationItemResult(source: source, destination: destination,
-                                                          outcome: .failed(afterDiscarding(output, created.identity, streamingBuffer.contents, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))))
+                                                          outcome: .failed(afterDiscarding(output, discardIdentity, streamingBuffer.contents, String(localized: "SHA-256 verification could not complete: \(error.localizedDescription)", bundle: .main, comment: "File operation item failure."))))
                         }
                     }
                     if replacementDestination != nil { try confirmReplacement(of: destination) }
