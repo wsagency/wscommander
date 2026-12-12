@@ -241,6 +241,134 @@ final class OperationUndoJournalTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: fileURL), Data("bad".utf8))
     }
 
+    func testStreamedCopyDoesNotAdoptBytesWrittenDuringProgress() async throws {
+        let source = try file("large"), target = root.appendingPathComponent("streamed")
+        let bytes = Data(repeating: 1, count: 8 * 1024 * 1024)
+        try bytes.write(to: source)
+        let edited = Data("EDIT".utf8)
+        let report = await LocalFileOperations().withSettings(.init(cloneEnabled: false)).perform(
+            .copyItem(source: source, destination: target), resolveConflict: { _ in .cancelRemaining }
+        ) { update in
+            guard update.completedItems == 0, update.completedBytes > 0,
+                  let file = try? FileHandle(forWritingTo: target) else { return }
+            defer { try? file.close() }
+            try? file.write(contentsOf: edited)
+        }
+        XCTAssertEqual(report.items.first?.outcome, .completed)
+        XCTAssertEqual(try Data(contentsOf: target).prefix(4), edited)
+        try journal.record(report)
+        XCTAssertNil(journal.latest)
+        XCTAssertEqual(try Data(contentsOf: source), bytes)
+    }
+
+    func testParentReplacementAfterValidationCannotRedirectMoveOrTrashRestore() async throws {
+        for trash in [false, true] {
+            let origin = try folder(UUID().uuidString), previous = root.appendingPathComponent(UUID().uuidString)
+            let source = origin.appendingPathComponent(UUID().uuidString)
+            try payload.write(to: source)
+            let report = await run(trash ? .trash(sources: [source]) : .move(sources: [source], destinationDirectory: root))
+            let output = try XCTUnwrap(report.items.first?.destination)
+            defer { if trash { try? files.moveItem(at: output, to: root.appendingPathComponent(UUID().uuidString)) } }
+            try journal.record(report)
+            let transaction = try XCTUnwrap(journal.latest)
+            let result = await UndoReceipt.$afterValidation.withValue({ _, _ in
+                try? FileManager.default.moveItem(at: origin, to: previous)
+                try? FileManager.default.createDirectory(at: origin, withIntermediateDirectories: false)
+            }) { await run(.undo(transaction)) }
+            XCTAssertTrue(files.fileExists(atPath: previous.path))
+            XCTAssertEqual(result.items.filter { $0.outcome == .completed }.count, 0)
+            XCTAssertFalse(files.fileExists(atPath: source.path))
+            XCTAssertEqual(try Data(contentsOf: output), payload)
+        }
+    }
+
+    func testParentReplacementCannotTrashOrBatchRenameAnUnrelatedEntry() async throws {
+        for batch in [false, true] {
+            let parent = try folder(UUID().uuidString), previous = root.appendingPathComponent(UUID().uuidString)
+            let target = parent.appendingPathComponent("output")
+            if batch {
+                let source = parent.appendingPathComponent("input")
+                try payload.write(to: source)
+                try journal.record(BatchRenameExecutor().execute(.init(pairs: [.init(source: source, destination: target)])))
+            } else {
+                try journal.record(await run(.copyItem(source: try file("source"), destination: target)))
+            }
+            let transaction = try XCTUnwrap(journal.latest)
+            let unrelated = Data("UNRELATED".utf8)
+            let result = await UndoReceipt.$afterValidation.withValue({ _, _ in
+                try? FileManager.default.moveItem(at: parent, to: previous)
+                try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false)
+                try? unrelated.write(to: target)
+            }) { await run(.undo(transaction)) }
+            XCTAssertEqual(result.items.filter { $0.outcome == .completed }.count, 0)
+            XCTAssertEqual(try Data(contentsOf: target), unrelated)
+            XCTAssertEqual(try Data(contentsOf: previous.appendingPathComponent("output")), payload)
+        }
+    }
+
+    func testHardLinkMovesAdvanceOnlyTheVerifiedSharedVersion() async throws {
+        let a = try file("a"), b = root.appendingPathComponent("b"), dest = try folder("to")
+        try files.linkItem(at: a, to: b)
+        try journal.record(await run(.move(sources: [a, b], destinationDirectory: dest)))
+        XCTAssertEqual(journal.latest?.count, 2)
+        journal = try OperationUndoJournal(fileURL: fileURL)
+        try await undo(.move)
+        XCTAssertEqual(try Data(contentsOf: a), payload)
+        XCTAssertEqual(try Data(contentsOf: b), payload)
+        XCTAssertEqual(StagedEntry.identity(at: a), StagedEntry.identity(at: b))
+
+        let first = dest.appendingPathComponent("a")
+        let edited = Data("edited".utf8)
+        let report = await LocalFileOperations().perform(.move(sources: [a, b], destinationDirectory: dest),
+                                                          resolveConflict: { _ in .cancelRemaining }) { progress in
+            if progress.completedItems == 1 { try? edited.write(to: first) }
+        }
+        try journal.record(report)
+        try await undo(.move, succeeds: false)
+        XCTAssertEqual(try Data(contentsOf: first), edited)
+        XCTAssertFalse(files.fileExists(atPath: a.path))
+        XCTAssertFalse(files.fileExists(atPath: b.path))
+    }
+
+    func testChildRenameReconcilesOnlyProvenAncestorVersions() async throws {
+        for scenario in ["direct", "nested", "stale", "sibling"] {
+            let tree = try folder(scenario), dest = try folder(UUID().uuidString)
+            let relative = scenario == "nested" ? "sub" : ""
+            let source = tree.appendingPathComponent(relative, isDirectory: true)
+            try files.createDirectory(at: source, withIntermediateDirectories: true)
+            try payload.write(to: source.appendingPathComponent("leaf"))
+            try payload.write(to: tree.appendingPathComponent("other"))
+            let copied = await run(.copy(sources: [tree], destinationDirectory: dest))
+            try journal.record(copied)
+            let receipt = try XCTUnwrap(copied.items.first?.undoReceipt)
+            let copy = try XCTUnwrap(journal.latest)
+            let output = dest.appendingPathComponent(scenario, isDirectory: true)
+            let leaf = output.appendingPathComponent(relative, isDirectory: true).appendingPathComponent("leaf")
+            let other = output.appendingPathComponent("other")
+            let edited = Data("edited".utf8)
+            if scenario == "stale" { try edited.write(to: leaf) }
+            let renamed = await run(.rename(source: leaf, destination: leaf.deletingLastPathComponent().appendingPathComponent("renamed")))
+            try journal.record(renamed)
+            if scenario == "sibling" { try edited.write(to: other) }
+            let forward = try XCTUnwrap(renamed.items.first?.undoReceipt)
+            let inverse = try await undo(.rename)
+            if scenario == "direct" {
+                XCTAssertEqual(forward.folderChange?.before, receipt.stamp.shallow)
+                XCTAssertEqual(inverse.items.first?.ancestorChanges.count, 1)
+            }
+            let candidate = try XCTUnwrap(journal.latest)
+            XCTAssertEqual(try OperationUndoJournal(fileURL: fileURL).latest, candidate)
+            let result = await run(.undo(copy))
+            let success = scenario == "direct" || scenario == "nested"
+            XCTAssertEqual(result.items.first?.outcome == .completed, success, scenario)
+            if let trash = result.items.first?.destination {
+                try files.moveItem(at: trash, to: root.appendingPathComponent(UUID().uuidString))
+            }
+            if !success { XCTAssertEqual(try Data(contentsOf: scenario == "stale" ? leaf : other), edited) }
+            try journal.finish(copy, report: result)
+        }
+    }
+
     func testUndoIsUserOnlyAndUnambiguousInBothPresets() throws {
         let registry = try CommandRegistry(definitions: BuiltInCommands.definitions)
         let id = CommandID("edit.undo")

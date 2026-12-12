@@ -420,6 +420,7 @@ public struct FileOperationItemResult: Sendable, Equatable {
     public let outcome: FileOperationOutcome
     var undoReceipt: UndoReceipt?
     var restoredStamp: UndoReceipt.Stamp?
+    var ancestorChanges: [URL: UndoReceipt.Change] = [:]
 
     public init(source: URL?, destination: URL?, outcome: FileOperationOutcome) {
         self.source = source
@@ -891,7 +892,6 @@ public struct LocalFileOperations: FileOperations {
                                  askedAgain: askedAgain + (becauseItChanged ? 1 : 0))
         }
         var item = item
-        let streamingBuffer = CopyContext(transfer: transfer, recordsCopies: item.kind == .copy)
         var sourceInfo: stat?
         var replacementDestination: URL?
         /// For overwrites: the destination entry the decision was made about.
@@ -1009,6 +1009,8 @@ public struct LocalFileOperations: FileOperations {
                 guard let source = item.source, let destination = item.destination else { throw OperationFailure.invalidRequest }
                 let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 let created = CreatedOutput()
+                let streamingBuffer = CopyContext(transfer: transfer, recordsCopies: replacementDestination == nil &&
+                                                  UndoReceipt.Identity.parent(of: output) != nil)
                 do {
                     let rootInfo = try sourceInfo ?? fileStat(source)
                     let isDirectory = rootInfo.st_mode & mode_t(S_IFMT) == mode_t(S_IFDIR)
@@ -1033,10 +1035,10 @@ public struct LocalFileOperations: FileOperations {
                             streamingBuffer.cancellation.cancel()
                         }
                     }
-                    if replacementDestination == nil {
+                    if replacementDestination == nil, let versions = streamingBuffer.undoVersions {
                         undoReceipt = .capture(.copy, from: source, to: output, expected: created.identity,
                                                created: streamingBuffer.contents,
-                                               versions: usedDirectoryClone ? nil : streamingBuffer.undoVersions)
+                                               versions: usedDirectoryClone ? nil : versions)
                     }
                     if !usedDirectoryClone { transfer?.flush() }
                     if operationSettings.verifyCopiesWithChecksum {
@@ -1148,6 +1150,7 @@ public struct LocalFileOperations: FileOperations {
                 let output = replacementDestination == nil ? destination : stagingSibling(for: destination)
                 let created = CreatedOutput()
                 let copied: CopiedEntry
+                let streamingBuffer = CopyContext(transfer: transfer)
                 try protectedLocations?.validate(source)
                 do {
                     let moveSourceInfo = try sourceInfo ?? fileStat(source)
@@ -2615,8 +2618,9 @@ public struct LocalFileOperations: FileOperations {
         streamingBuffer: CopyContext, created: CreatedOutput, isSelectedRoot: Bool
     ) throws -> Int64 {
         try streamingBuffer.cancellation.check()
+        let verifyStream = sourceInfo.st_size > 64 * 1024 && streamingBuffer.undoVersions != nil
         let destinationDescriptor = destinationName.withCString {
-            Darwin.openat(destinationParent, $0, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, sourceInfo.st_mode & 0o7777)
+            Darwin.openat(destinationParent, $0, (verifyStream ? O_RDWR : O_WRONLY) | O_CREAT | O_EXCL | O_NOFOLLOW, sourceInfo.st_mode & 0o7777)
         }
         guard destinationDescriptor >= 0 else { throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName)) }
         created.identity = StagedEntry.identity(of: destinationDescriptor)
@@ -2703,10 +2707,7 @@ public struct LocalFileOperations: FileOperations {
             throw CorePOSIXError(code: errno, path: filePath(destinationParentURL, destinationName))
         }
         keepOutput = true
-        if let versions = streamingBuffer.undoVersions {
-            var info = stat()
-            if Darwin.fstat(destinationDescriptor, &info) == 0 { versions.record(info) }
-        }
+        streamingBuffer.undoVersions?.verifyStream(from: sourceDescriptor, expected: sourceInfo, to: destinationDescriptor)
         streamingBuffer.transfer?.discard(callbackContext.bytesReported - size)
         return size
     }
