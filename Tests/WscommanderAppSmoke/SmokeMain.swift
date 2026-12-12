@@ -8036,15 +8036,15 @@ private final class AppKitSmoke {
             leftPane.recursiveSizeMeasurer = defaultMeasurer
             try? FileManager.default.removeItem(at: ambientWatchURL)
         }
-        leftPane.recursiveSizeMeasurer = { url, isCancelled, onProgress in
-            if url.lastPathComponent == "size-dir-a" {
+        leftPane.recursiveSizeMeasurer = { target, isCancelled, onProgress in
+            if target.url.lastPathComponent == "size-dir-a" {
                 onProgress(77)
             }
             while !sizeGate.isOpen {
                 if isCancelled() { return nil }
                 Thread.sleep(forTimeInterval: 0.01)
             }
-            return defaultMeasurer(url, isCancelled, onProgress)
+            return defaultMeasurer(target, isCancelled, onProgress)
         }
         leftPane.toggleQuickLook()
         let expectedPartialA = PaneStatusModel.formatSize(77, format: sizeFormat) + "…"
@@ -8121,6 +8121,45 @@ private final class AppKitSmoke {
             return false
         }
         leftPane.recursiveSizeMeasurer = defaultMeasurer
+
+        // A Branch View row can outlive an ancestor. Space must use the listed
+        // directory's identity, even when the path still resolves to a folder.
+        do {
+            let ancestor = sizeDirA.appendingPathComponent("ancestor", isDirectory: true)
+            let name = "branch-size-child"
+            for (folder, count) in [(ancestor, 41), (sizeDirB, 6_501)] {
+                let child = folder.appendingPathComponent(name, isDirectory: true)
+                try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+                try Data(repeating: 65, count: count).write(to: child.appendingPathComponent("payload"))
+            }
+            _ = leftPane.selectEntries(named: ["size-dir-a"])
+            leftPane.toggleBranchView(selectedOnly: true)
+            defer { if leftPane.isBranchViewActive { leftPane.toggleBranchView(selectedOnly: false) } }
+            try waitForSmokeCondition("The Branch View size fixture did not appear.") {
+                leftPane.isBranchViewActive && !leftPane.canCancelBranchListing && self.rowIndex(named: name, in: leftTable) != nil
+            }
+            guard leftPane.selectEntries(named: [name]).isEmpty,
+                  let identity = leftPane.selectedEntries.first?.localIdentity else {
+                throw smokeError("The Branch View row had no listing identity.")
+            }
+            let rejected = SizeGate()
+            leftPane.recursiveSizeMeasurer = { target, isCancelled, progress in
+                let result = defaultMeasurer(target, isCancelled, progress)
+                if target.entry.localIdentity == identity, !isCancelled(), result == nil { rejected.open() }
+                return result
+            }
+            defer { leftPane.recursiveSizeMeasurer = defaultMeasurer }
+            try FileManager.default.moveItem(at: ancestor, to: sizeDirA.appendingPathComponent("original"))
+            try FileManager.default.createSymbolicLink(at: ancestor, withDestinationURL: sizeDirB)
+            leftPane.toggleQuickLook()
+            try waitForSmokeCondition("Space accepted a replacement reached through a symlink.") {
+                rejected.isOpen && !leftPane.isCalculatingRecursiveSizes
+            }
+            print("SMOKE_SPACE_BRANCH_IDENTITY_PASS")
+        } catch {
+            fputs("SMOKE FAIL: Branch View Space did not reject a swapped ancestor.\n", stderr)
+            return false
+        }
         for url in [sizeDirA, sizeDirB, sizeFile, ambientWatchURL] { try? FileManager.default.removeItem(at: url) }
         let cleanupSizeGen = leftPane.listingSnapshot.generation
         leftPane.refresh()

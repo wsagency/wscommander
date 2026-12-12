@@ -45,9 +45,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
     private var displayedCalculatingRecursiveSizeIDs: Set<PaneEntryID> = []
     private var recursiveSizeProgress: [PaneEntryID: Int64] = [:]
     var isCalculatingRecursiveSizes: Bool { !calculatingRecursiveSizeIDs.isEmpty }
-    var recursiveSizeMeasurer: @Sendable (URL, () -> Bool, @escaping @Sendable (Int64) -> Void) -> Int64? = { url, isCancelled, onProgress in
-        DirectorySizeCalculator.recursiveSize(
-            of: url,
+    typealias RecursiveSizeMeasurer = @Sendable (LocalDirectoryTarget, () -> Bool, @escaping @Sendable (Int64) -> Void) -> Int64?
+    var recursiveSizeMeasurer: RecursiveSizeMeasurer = { target, isCancelled, onProgress in
+        guard let identity = target.entry.localIdentity else { return nil }
+        return DirectorySizeCalculator.recursiveSize(
+            of: target.url, expected: identity,
             isCancelled: isCancelled,
             progressIntervalNanoseconds: 150_000_000,
             onProgress: onProgress
@@ -1252,11 +1254,11 @@ final class PaneViewController: NSViewController, NSTextFieldDelegate, NSSearchF
 
     private nonisolated static func measureRecursiveSize(
         target: LocalDirectoryTarget,
-        measurer: @escaping @Sendable (URL, () -> Bool, @escaping @Sendable (Int64) -> Void) -> Int64?,
+        measurer: @escaping RecursiveSizeMeasurer,
         onProgress: @escaping @Sendable (Int64) -> Void
     ) async -> (PaneEntryID, Int64?) {
         let worker = Task.detached(priority: .userInitiated) {
-            measurer(target.url, { Task.isCancelled }, onProgress)
+            measurer(target, { Task.isCancelled }, onProgress)
         }
         let size = await withTaskCancellationHandler(operation: { await worker.value }, onCancel: { worker.cancel() })
         return (target.entry.id, size)

@@ -30,15 +30,19 @@ public enum DirectorySizeCalculator {
     /// Computes the total byte size of regular files inside `url`, skipping symlink descendants.
     /// Uses Darwin `getattrlistbulk` with a single reusable buffer and open descriptor per directory,
     /// falling back per directory to `readdir` when the filesystem rejects bulk queries.
-    /// Returns `nil` if `isCancelled()` becomes `true`.
+    /// Space can display a partial value as progress, but only cache a complete result.
+    /// Returns `nil` on cancellation, an incomplete scan or a replaced listing target.
     public static func recursiveSize(
         of url: URL,
+        expected: LocalListingIdentity? = nil,
         isCancelled: () -> Bool = { false },
         progressIntervalNanoseconds: UInt64 = 150_000_000,
         onProgress: ((Int64) -> Void)? = nil
     ) -> Int64? {
-        scan(url, includeAllocation: false, isCancelled: isCancelled,
-             progressIntervalNanoseconds: progressIntervalNanoseconds, onProgress: onProgress)?.bytes
+        guard let result = scan(url, includeAllocation: false, expected: expected, isCancelled: isCancelled,
+                                progressIntervalNanoseconds: progressIntervalNanoseconds, onProgress: onProgress),
+              !result.incomplete else { return nil }
+        return result.bytes
     }
 
     public struct Summary: Sendable {
@@ -82,13 +86,8 @@ public enum DirectorySizeCalculator {
 
         // Pin the root but never retain one descriptor per queued folder or per level.
         // O_NOFOLLOW alone protects only the leaf, not intermediate components.
-        typealias Version = LocalFileOperations.EntryVersion
-        func matches(_ version: Version, _ info: stat) -> Bool {
-            let actual = Version(info: info)
-            return version.matchesIdentity(actual) && version.matches(actual)
-        }
-        let rootVersion = Version(info: root)
-        var stack: [(path: String, version: Version)] = [("", rootVersion)]
+        let rootSnapshot = DirectorySnapshot(root)
+        var stack: [(path: String, snapshot: DirectorySnapshot)] = [("", rootSnapshot)]
         var result = Summary()
         var lastReportedTotal: Int64 = -1
         var lastReportTime = DispatchTime.now().uptimeNanoseconds
@@ -110,10 +109,12 @@ public enum DirectorySizeCalculator {
             guard fd >= 0 else { result.incomplete = true; continue }
             defer { if !isRoot { close(fd) } }
             var opened = stat()
-            guard fstat(fd, &opened) == 0, matches(current.version, opened) else {
+            guard fstat(fd, &opened) == 0, current.snapshot.identity == LocalListingIdentity(opened) else {
                 result.incomplete = true
                 continue
             }
+
+            if current.snapshot.contentsChanged(opened) { result.incomplete = true }
 
             func inspect(_ name: String, expectingDirectory: Bool) {
                 var st = stat()
@@ -123,7 +124,7 @@ public enum DirectorySizeCalculator {
                 }
                 if st.st_mode & S_IFMT == S_IFDIR {
                     let path = isRoot ? name : current.path + "/" + name
-                    stack.append((path, Version(info: st)))
+                    stack.append((path, DirectorySnapshot(st)))
                 } else if expectingDirectory {
                     result.incomplete = true
                 } else if st.st_mode & S_IFMT == S_IFREG {
@@ -253,20 +254,43 @@ public enum DirectorySizeCalculator {
             }
 
             // Detect a directory moved or replaced while its descriptor was being read.
-            if !isRoot && includeAllocation {
+            if !isRoot {
                 let check = openat(rootFD, current.path, flags | O_NOFOLLOW_ANY)
                 guard check >= 0 else { result.incomplete = true; continue }
                 defer { close(check) }
-                if fstat(check, &opened) != 0 || !matches(current.version, opened) {
+                if fstat(check, &opened) != 0 || !current.snapshot.stillBound(to: opened) {
                     result.incomplete = true
                 }
             }
         }
         if isCancelled() { return nil }
-        if lstat(url.path, &root) != 0 || !matches(rootVersion, root) {
+        if lstat(url.path, &root) != 0 || !rootSnapshot.stillBound(to: root) {
             result.incomplete = true
         }
         return result
+    }
+
+    // chmod changes ctime without changing a directory's contents. Use identity
+    // to decide whether to enter it, and track membership changes separately.
+    private struct DirectorySnapshot {
+        let identity: LocalListingIdentity
+        let modified: timespec
+        let size: off_t
+
+        init(_ info: stat) {
+            identity = LocalListingIdentity(info)
+            modified = info.st_mtimespec
+            size = info.st_size
+        }
+
+        func contentsChanged(_ info: stat) -> Bool {
+            info.st_size != size || info.st_mtimespec.tv_sec != modified.tv_sec
+                || info.st_mtimespec.tv_nsec != modified.tv_nsec
+        }
+
+        func stillBound(to info: stat) -> Bool {
+            info.st_mode & S_IFMT == S_IFDIR && identity == LocalListingIdentity(info) && !contentsChanged(info)
+        }
     }
 
     private static func addSaturated(_ bytes: Int64, to total: inout Int64) {

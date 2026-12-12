@@ -76,12 +76,77 @@ final class DirectorySizeCalculatorTests: XCTestCase {
         XCTAssertEqual(reported.last, 425)
         XCTAssertEqual(reported, reported.sorted())
 
-        // Unreadable subdirectory should not prevent counting accessible sibling files.
+        // Only the inspector can label partial totals. Space must not cache one.
         let locked = root.appendingPathComponent("locked", isDirectory: true)
         try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path) }
-        XCTAssertEqual(DirectorySizeCalculator.recursiveSize(of: root), 425)
+        let partial = try XCTUnwrap(DirectorySizeCalculator.recursiveSummary(of: root))
+        XCTAssertEqual(partial.bytes, 425)
+        if geteuid() != 0 {
+            XCTAssertTrue(partial.incomplete)
+            XCTAssertNil(DirectorySizeCalculator.recursiveSize(of: root))
+        }
+    }
+
+    func testModeChangesDuringProgressDoNotDropQueuedDirectories() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let siblings = ["first", "second"].map { root.appendingPathComponent($0, isDirectory: true) }
+        for directory in siblings {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            XCTAssertEqual(chmod(directory.path, 0o750), 0)
+            try Data(repeating: 65, count: 41).write(to: directory.appendingPathComponent("file"))
+        }
+        var progress: [Int64] = []
+        let size = DirectorySizeCalculator.recursiveSize(of: root, progressIntervalNanoseconds: 0) { bytes in
+            if progress.isEmpty {
+                for directory in siblings { XCTAssertEqual(chmod(directory.path, 0o755), 0) }
+            }
+            progress.append(bytes)
+        }
+        XCTAssertEqual(progress, [41, 82])
+        XCTAssertEqual(size, 82)
+    }
+
+    func testSpaceRejectsSwappedBranchAncestorBeforeProgress() throws {
+        let fm = FileManager.default
+        let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: fixture) }
+        let branch = fixture.appendingPathComponent("branch", isDirectory: true)
+        let ancestor = branch.appendingPathComponent("ancestor", isDirectory: true)
+        let outside = fixture.appendingPathComponent("outside", isDirectory: true)
+        for (folder, count) in [(ancestor, 41), (outside, 6_501)] {
+            let child = folder.appendingPathComponent("child", isDirectory: true)
+            try fm.createDirectory(at: child, withIntermediateDirectories: true)
+            try Data(repeating: 65, count: count).write(to: child.appendingPathComponent("file"))
+        }
+        let listing = try BranchListing.list(root: branch, includeDirectories: true)
+        let entry = try XCTUnwrap(listing.entries.first { $0.name == "child" })
+        let identity = try XCTUnwrap(entry.localIdentity)
+        XCTAssertEqual(DirectorySizeCalculator.recursiveSize(of: entry.url, expected: identity), 41)
+        try fm.moveItem(at: ancestor, to: fixture.appendingPathComponent("moved"))
+        try fm.createSymbolicLink(at: ancestor, withDestinationURL: outside)
+        XCTAssertNil(DirectorySizeCalculator.recursiveSize(of: entry.url, expected: identity, progressIntervalNanoseconds: 0) { _ in
+            XCTFail("The displaced Branch View row reported progress from another tree")
+        })
+    }
+
+    func testSpaceDiscardsPartialProgressAfterDirectoryReplacement() throws {
+        let fm = FileManager.default
+        let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? fm.removeItem(at: fixture) }
+        let root = fixture.appendingPathComponent("root", isDirectory: true)
+        let child = root.appendingPathComponent("child", isDirectory: true)
+        try fm.createDirectory(at: child, withIntermediateDirectories: true)
+        try Data(repeating: 65, count: 41).write(to: child.appendingPathComponent("file"))
+        var progress: [Int64] = []
+        let size = DirectorySizeCalculator.recursiveSize(of: root, progressIntervalNanoseconds: 0) { bytes in
+            progress.append(bytes)
+            XCTAssertEqual(rename(child.path, fixture.appendingPathComponent("moved").path), 0)
+        }
+        XCTAssertEqual(progress, [41])
+        XCTAssertNil(size)
     }
 
     func testScanCannotFollowSwappedAncestorOrAcceptReplacedRoot() throws {
